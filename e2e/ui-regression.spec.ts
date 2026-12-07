@@ -417,7 +417,7 @@ test.describe.serial('CC-AGENT Full UI, Theme, Kanban, Plan, Timeline & Touch Ge
 
     // Automations & Usage Disclaimer (FR-USG-02)
     await page.getByRole('button', { name: '自动化与用量' }).click();
-    await expect(page.getByText(/估算|订阅/).first()).toBeVisible();
+    await expect(page.getByText('基于适配器上报数据尽力统计，不保证与官方账单完全一致')).toBeVisible();
   });
 
   test('3. Verifies Mobile iOS viewport (390x844): 5-tab bar, swipe right (>48px) allow, swipe left (<-48px) deny, and New Task team mode toggle', async ({
