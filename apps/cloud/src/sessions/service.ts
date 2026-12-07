@@ -41,6 +41,7 @@ export class SessionService {
     task: TaskRow,
     project: ProjectRow,
     opts: {
+      sessionId?: string;
       harness?: HarnessKind;
       model?: string;
       effort?: string;
@@ -56,7 +57,7 @@ export class SessionService {
       throw new Error('Task worktree is not initialized');
     }
 
-    const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const sessionId = opts.sessionId ?? `ses_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const harness = (opts.harness ?? task.harness) as HarnessKind;
     const model = opts.model ?? task.model;
     const effort = opts.effort ?? task.effort;

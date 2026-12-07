@@ -396,20 +396,13 @@ export class WorkflowEngine {
       }
     }
 
-    const session = await this.sessionService.startSessionForTask(task, proj, {
-      harness: step.harness,
-      model: chosenModel,
-      effort: chosenEffort,
-      permissionLevel: step.permissionLevel,
-      initialPrompt: resolvedPrompt,
-    });
-
+    const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     await this.db.insert(stepRuns).values({
       id: stepRunId,
       workflowRunId,
       stepIndex,
       stepName: step.name,
-      sessionId: session.id,
+      sessionId,
       harness: step.harness,
       model: chosenModel,
       status: 'running',
@@ -421,7 +414,8 @@ export class WorkflowEngine {
       .set({ currentStepIndex: stepIndex })
       .where(eq(workflowRuns.id, workflowRunId));
 
-    this.activeStepsBySession.set(session.id, {
+    // Register tracker BEFORE dispatching session.start so fast turns never race ahead of registration!
+    this.activeStepsBySession.set(sessionId, {
       workflowRunId,
       stepRunId,
       taskId: task.id,
@@ -430,6 +424,20 @@ export class WorkflowEngine {
       steps,
       collectedText: [],
     });
+
+    try {
+      await this.sessionService.startSessionForTask(task, proj, {
+        sessionId,
+        harness: step.harness,
+        model: chosenModel,
+        effort: chosenEffort,
+        permissionLevel: step.permissionLevel,
+        initialPrompt: resolvedPrompt,
+      });
+    } catch (err) {
+      this.activeStepsBySession.delete(sessionId);
+      throw err;
+    }
   }
 
   private async handleHostEvent(_hostId: string, env: SequencedEventEnvelope): Promise<void> {

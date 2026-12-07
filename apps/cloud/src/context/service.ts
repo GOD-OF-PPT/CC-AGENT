@@ -373,16 +373,8 @@ export class ContextService {
     const revEffort = opts.reviewerEffort?.trim() || defaultModels[opts.reviewerHarness].effort;
 
     const latest = await this.sessionService.getLatestSession(task.id);
-    const revSession = await this.sessionService.startSessionForTask(task, proj, {
-      harness: opts.reviewerHarness,
-      model: revModel,
-      effort: revEffort,
-      permissionLevel: 'read_only',
-      initialPrompt: reviewPrompt,
-      parentSessionId: latest?.id,
-    });
-
-    this.activeReviews.set(revSession.id, {
+    const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    this.activeReviews.set(sessionId, {
       taskId: task.id,
       hostId: task.hostId,
       worktreePath: task.worktreePath,
@@ -392,6 +384,22 @@ export class ContextService {
       prevEffort,
       collectedText: [],
     });
+
+    let revSession;
+    try {
+      revSession = await this.sessionService.startSessionForTask(task, proj, {
+        sessionId,
+        harness: opts.reviewerHarness,
+        model: revModel,
+        effort: revEffort,
+        permissionLevel: 'read_only',
+        initialPrompt: reviewPrompt,
+        parentSessionId: latest?.id,
+      });
+    } catch (err) {
+      this.activeReviews.delete(sessionId);
+      throw err;
+    }
 
     await recordAudit(this.db, {
       actor: opts.actor,

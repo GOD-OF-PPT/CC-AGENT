@@ -143,7 +143,34 @@ function runCodex() {
           });
         };
 
-        if (text.includes('[NEED_APPROVAL]')) {
+        if (text.includes('[GENERATE_IMAGE]')) {
+          const assetsDir = path.join(process.cwd(), '.agents', 'task', 'assets');
+          fs.mkdirSync(assetsDir, { recursive: true });
+          const imgName = `design-${Date.now().toString(36)}.png`;
+          const savedPath = path.join(assetsDir, imgName);
+          // Minimal valid 1x1 transparent PNG
+          const pngB64 =
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+          fs.writeFileSync(savedPath, Buffer.from(pngB64, 'base64'));
+          send({
+            jsonrpc: '2.0',
+            method: 'item/completed',
+            params: {
+              item: {
+                type: 'imageGeneration',
+                savedPath,
+                prompt: text.slice(0, 140),
+              },
+            },
+          });
+          finishTurn(`Codex generated design asset at ${imgName}`);
+        } else if (text.includes('[WORKFLOW_FIX]')) {
+          fs.writeFileSync(
+            path.join(process.cwd(), 'workflow_fixed.txt'),
+            `fixed review issues at ${new Date().toISOString()}\n`,
+          );
+          finishTurn('Codex applied workflow review fixes.');
+        } else if (text.includes('[NEED_APPROVAL]')) {
           const reqId = `apr_codex_${crypto.randomBytes(3).toString('hex')}`;
           pendingApproval = {
             id: reqId,
@@ -403,6 +430,7 @@ function runAcp(harness) {
           .filter((b) => b.type === 'text')
           .map((b) => b.text)
           .join('\n');
+        const imageBlocks = blocks.filter((b) => b.type === 'image').length;
         const promptReqId = msg.id;
 
         const finishPrompt = (replyText) => {
@@ -442,7 +470,34 @@ function runAcp(harness) {
           send({ jsonrpc: '2.0', id: promptReqId, result: { stopReason: 'end_turn' } });
         };
 
-        if (text.includes('[NEED_APPROVAL]')) {
+        if (text.includes('[GENERATE_IMAGE]')) {
+          const assetsDir = path.join(process.cwd(), '.agents', 'task', 'assets');
+          fs.mkdirSync(assetsDir, { recursive: true });
+          const imgName = `design-${Date.now().toString(36)}.png`;
+          const savedPath = path.join(assetsDir, imgName);
+          // Minimal valid 1x1 transparent PNG
+          const pngB64 =
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+          fs.writeFileSync(savedPath, Buffer.from(pngB64, 'base64'));
+          send({
+            jsonrpc: '2.0',
+            method: 'item/completed',
+            params: {
+              item: {
+                type: 'imageGeneration',
+                savedPath,
+                prompt: text.slice(0, 140),
+              },
+            },
+          });
+          finishTurn(`Codex generated design asset at ${imgName}`);
+        } else if (text.includes('[WORKFLOW_FIX]')) {
+          fs.writeFileSync(
+            path.join(process.cwd(), 'workflow_fixed.txt'),
+            `fixed review issues at ${new Date().toISOString()}\n`,
+          );
+          finishTurn('Codex applied workflow review fixes.');
+        } else if (text.includes('[NEED_APPROVAL]')) {
           const permId = `acp_perm_${crypto.randomBytes(3).toString('hex')}`;
           pendingPerm = {
             id: permId,
@@ -476,13 +531,24 @@ function runAcp(harness) {
           return;
         }
 
+        if (text.includes('[WORKFLOW_REVIEW]')) {
+          const fixedExists = fs.existsSync(path.join(process.cwd(), 'workflow_fixed.txt'));
+          const verdict = fixedExists
+            ? 'All findings addressed cleanly. VERDICT: PASS'
+            : 'Missing regression check. VERDICT: NEEDS_CHANGES';
+          finishPrompt(`${harness} review result: ${verdict}`);
+          return;
+        }
+
         const handoffPath = path.join(process.cwd(), '.agents', 'task', 'handoff.md');
         const handoffFound = fs.existsSync(handoffPath);
         fs.writeFileSync(
           path.join(process.cwd(), `${harness}_output.txt`),
-          `${harness} model=${selectedModel} handoffFound=${handoffFound}\n`,
+          `${harness} model=${selectedModel} handoffFound=${handoffFound} imageBlocks=${imageBlocks}\n`,
         );
-        finishPrompt(`${harness} completed (model=${selectedModel}, handoffFound=${handoffFound})`);
+        finishPrompt(
+          `${harness} completed (model=${selectedModel}, handoffFound=${handoffFound}, imageBlocks=${imageBlocks})`,
+        );
         break;
       }
     }
