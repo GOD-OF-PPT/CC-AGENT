@@ -313,7 +313,11 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 				handleSessionCommand(client, adapterMgr, frame)
 			case protocol.WSFrameTypeQuotaPoll:
 				go func() {
-					items := adapterMgr.PollAllQuotas(cmdCtx, cfg.DefaultCloneRoot)
+					pollDir := cfg.DefaultCloneRoot
+					if st, err := os.Stat(pollDir); err != nil || !st.IsDir() {
+						pollDir = ""
+					}
+					items := adapterMgr.PollAllQuotas(cmdCtx, pollDir)
 					raw, _ := json.Marshal(map[string]any{"items": items})
 					_ = client.SendFrame(protocol.WSFrame{
 						Type:    protocol.WSFrameTypeQuotaReport,
