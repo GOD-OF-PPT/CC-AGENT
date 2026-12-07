@@ -16,7 +16,28 @@ import {
   tasks,
   type TaskRow,
 } from '../db/schema.js';
+import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from './service.js';
+
+const sendMessageSchema = z.object({
+  prompt: z.string().min(1).max(100_000),
+  attachments: z
+    .array(
+      z.object({
+        name: z.string().min(1).max(200),
+        mimeType: z.string().min(1).max(120),
+        dataBase64: z.string().min(1),
+      }),
+    )
+    .optional(),
+});
+
+const patchTaskSettingsSchema = z.object({
+  harness: z.enum(HARNESS_KINDS).optional(),
+  model: z.string().max(120).optional(),
+  effort: z.string().max(40).optional(),
+  permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
+});
 
 const createTaskSchema = z.object({
   projectId: z.string().min(1),
@@ -64,7 +85,11 @@ function formatTask(t: TaskRow) {
   };
 }
 
-export function createTaskRoutes(db: AppDb, taskService: TaskService): Hono<AuthEnv> {
+export function createTaskRoutes(
+  db: AppDb,
+  taskService: TaskService,
+  sessionService?: SessionService,
+): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
 
   router.get('/', async (c) => {
@@ -237,6 +262,69 @@ export function createTaskRoutes(db: AppDb, taskService: TaskService): Hono<Auth
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
     }
+  });
+
+  router.post('/:id/messages', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = sendMessageSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid message payload' }, 400);
+
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+
+    try {
+      const res = await sessionService.sendMessage(
+        task,
+        parsed.data.prompt,
+        parsed.data.attachments,
+        auth.user.username,
+        getClientIp(c),
+        c.req.header('user-agent'),
+      );
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 502);
+    }
+  });
+
+  router.post('/:id/interrupt', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    await sessionService.interruptTask(task, auth.user.username);
+    return c.json({ ok: true });
+  });
+
+  router.patch('/:id/settings', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = patchTaskSettingsSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid settings update' }, 400);
+
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+
+    const updates: Record<string, unknown> = { updatedAt: new Date() };
+    if (parsed.data.harness) updates.harness = parsed.data.harness;
+    if (parsed.data.model) updates.model = parsed.data.model;
+    if (parsed.data.effort) updates.effort = parsed.data.effort;
+    if (parsed.data.permissionLevel) updates.permissionLevel = parsed.data.permissionLevel;
+
+    await db.update(tasks).set(updates).where(eq(tasks.id, id));
+    await recordAudit(db, {
+      actor: auth.user.username,
+      action: 'task.settings.updated',
+      targetType: 'task',
+      targetId: id,
+      detail: parsed.data,
+      ip: getClientIp(c),
+      userAgent: c.req.header('user-agent'),
+    });
+    return c.json({ ok: true, id, ...parsed.data });
   });
 
   return router;

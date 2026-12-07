@@ -1,0 +1,90 @@
+package adapters
+
+import (
+	"context"
+
+	"cc-agent/host/internal/protocol"
+)
+
+type ModelInfo struct {
+	ID            string   `json:"id"`
+	DisplayName   string   `json:"displayName,omitempty"`
+	Provider      string   `json:"provider,omitempty"`
+	Efforts       []string `json:"efforts,omitempty"`
+	DefaultEffort string   `json:"defaultEffort,omitempty"`
+}
+
+type StagedFile struct {
+	Name     string
+	MimeType string
+	Path     string
+}
+
+type ApprovalRequest struct {
+	RPCRequestID string
+	Category     string
+	Title        string
+	CommandText  string
+	FilePath     string
+	RawInput     any
+}
+
+type ApprovalResolution struct {
+	Decision protocol.ApprovalDecisionKind
+	Note     string
+}
+
+type PolicyDecision struct {
+	Action   string // "allow" | "deny" | "ask"
+	Category string
+	Reason   string
+}
+
+type PolicyEvaluator func(
+	level protocol.PermissionLevel,
+	worktreeRoot string,
+	safeCommands []string,
+	toolName string,
+	commandText string,
+	targetPath string,
+) PolicyDecision
+
+type EventEmitter func(sessionID, taskID string, eventType protocol.UnifiedEventType, payload any)
+
+type StartParams struct {
+	SessionID       string
+	TaskID          string
+	WorktreePath    string
+	Model           string
+	Effort          string
+	PermissionLevel protocol.PermissionLevel
+	SafeCommands    []string
+	ResumeThreadID  string
+	InitialPrompt   string
+	StagedFiles     []StagedFile
+}
+
+type SessionCallbacks struct {
+	Emit             EventEmitter
+	EvaluatePolicy   PolicyEvaluator
+	RequestApproval  func(ctx context.Context, req ApprovalRequest) (ApprovalResolution, error)
+	OnQuotaUpdate    func(item protocol.QuotaSnapshotItem)
+	OnTurnStarted    func()
+	OnTurnFinished   func()
+}
+
+type SessionHandle interface {
+	Send(ctx context.Context, prompt string, files []StagedFile) error
+	Interrupt(ctx context.Context) error
+	SetModel(model, effort string) error
+	SetPermission(level protocol.PermissionLevel) error
+	ExternalThreadID() string
+	Close() error
+}
+
+type Adapter interface {
+	Kind() protocol.HarnessKind
+	StartSession(ctx context.Context, params StartParams, cb SessionCallbacks) (SessionHandle, error)
+	ListModels(ctx context.Context, cwd string) ([]ModelInfo, error)
+	PollQuota(ctx context.Context, cwd string) ([]protocol.QuotaSnapshotItem, error)
+}

@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"cc-agent/host/internal/adapters"
+	"cc-agent/host/internal/adapters/codex"
 	"cc-agent/host/internal/config"
 	"cc-agent/host/internal/gitops"
 	"cc-agent/host/internal/guard"
@@ -198,6 +200,30 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 
 	var client *transport.Client
 	var ptyMgr *hostpty.Manager
+	var adapterMgr *adapters.Manager
+
+	adapterMgr = adapters.NewManager(
+		inhibitor,
+		func(sessionID, taskID string, eventType protocol.UnifiedEventType, payload any) {
+			if client != nil {
+				_, _ = client.SendEvent(sessionID, taskID, eventType, payload)
+			}
+		},
+		func(item protocol.QuotaSnapshotItem) {
+			if client == nil {
+				return
+			}
+			raw, _ := json.Marshal(map[string]any{"items": []protocol.QuotaSnapshotItem{item}})
+			_ = client.SendFrame(protocol.WSFrame{
+				Type:    protocol.WSFrameTypeQuotaReport,
+				TS:      time.Now().UTC().Format(time.RFC3339Nano),
+				Payload: raw,
+			})
+		},
+	)
+	adapterMgr.Register(codex.New())
+	defer adapterMgr.CloseAll()
+
 	ptyMgr = hostpty.NewManager(cfg.HostID, inhibitor, func(ev protocol.PtyOutputEvent) {
 		if client == nil {
 			return
@@ -220,7 +246,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 		Keepalive:      &ka,
 		HeartbeatEvery: hbEvery,
 		MetricsProvider: func() (protocol.HostMetrics, []protocol.CLIProbeInfo) {
-			return sysinfo.CollectMetrics(cfg.DefaultCloneRoot, 0, ptyMgr.ActiveCount(), inhibitor.Active()), cachedCLIs
+			return sysinfo.CollectMetrics(cfg.DefaultCloneRoot, adapterMgr.ActiveCount(), ptyMgr.ActiveCount(), inhibitor.Active()), cachedCLIs
 		},
 		OnCommand: func(cmdCtx context.Context, frame protocol.WSFrame) {
 			_ = cmdCtx
@@ -271,6 +297,11 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 				protocol.WSFrameTypeGitWorktreeFinish,
 				protocol.WSFrameTypeGitWriteHandoff:
 				handleGitCommand(client, frame)
+			case protocol.WSFrameTypeSessionStart,
+				protocol.WSFrameTypeSessionSend,
+				protocol.WSFrameTypeSessionInterrupt,
+				protocol.WSFrameTypeSessionApprove:
+				handleSessionCommand(client, adapterMgr, frame)
 			}
 		},
 	})
@@ -392,6 +423,68 @@ func handleGitCommand(client *transport.Client, frame protocol.WSFrame) {
 		}
 		filePath, err := gitops.WriteHandoff(cmd.WorktreePath, cmd.Content)
 		sendResp(err == nil, map[string]string{"path": filePath}, err)
+	}
+}
+
+func handleSessionCommand(client *transport.Client, mgr *adapters.Manager, frame protocol.WSFrame) {
+	sendResp := func(ok bool, data any, err error) {
+		if frame.ID == "" {
+			return
+		}
+		resp := protocol.GitResponsePayload{Ok: ok}
+		if err != nil {
+			resp.Error = err.Error()
+		}
+		if data != nil {
+			if raw, merr := json.Marshal(data); merr == nil {
+				resp.Data = raw
+			}
+		}
+		rawPayload, _ := json.Marshal(resp)
+		_ = client.SendFrame(protocol.WSFrame{
+			Type:    protocol.WSFrameTypeSessionResponse,
+			ID:      frame.ID,
+			TS:      time.Now().UTC().Format(time.RFC3339Nano),
+			Payload: rawPayload,
+		})
+	}
+
+	switch frame.Type {
+	case protocol.WSFrameTypeSessionStart:
+		var cmd protocol.SessionStartCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		data, err := mgr.StartSession(cmd)
+		sendResp(err == nil, data, err)
+
+	case protocol.WSFrameTypeSessionSend:
+		var cmd protocol.SessionSendCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		err := mgr.Send(cmd)
+		sendResp(err == nil, map[string]any{"sent": true}, err)
+
+	case protocol.WSFrameTypeSessionInterrupt:
+		var cmd protocol.SessionInterruptCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		err := mgr.Interrupt(cmd)
+		sendResp(err == nil, map[string]any{"interrupted": true}, err)
+
+	case protocol.WSFrameTypeSessionApprove:
+		var cmd protocol.ApprovalDecisionCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		err := mgr.ResolveApproval(cmd)
+		sendResp(err == nil, map[string]any{"resolved": true}, err)
 	}
 }
 

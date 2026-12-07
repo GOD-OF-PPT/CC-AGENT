@@ -14,6 +14,7 @@ import type { DbHandle } from './db/index.js';
 import type { HostHub } from './hosts/hub.js';
 import { createHostRoutes, createPublicHostPairRoute } from './hosts/routes.js';
 import { createProjectRoutes } from './projects/routes.js';
+import type { SessionService } from './sessions/service.js';
 import { createTaskRoutes } from './tasks/routes.js';
 import type { TaskService } from './tasks/service.js';
 
@@ -21,6 +22,7 @@ export interface CloudAppOptions {
   dbHandle: DbHandle;
   hub: HostHub;
   taskService: TaskService;
+  sessionService: SessionService;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
@@ -77,7 +79,7 @@ export function createApp(options: CloudAppOptions): Hono {
   protectedApi.route('/audit-logs', createAuditRoutes(options.dbHandle.db));
   protectedApi.route('/hosts', createHostRoutes(options.dbHandle.db, options.hub, options.publicOrigin));
   protectedApi.route('/projects', createProjectRoutes(options.dbHandle.db));
-  protectedApi.route('/tasks', createTaskRoutes(options.dbHandle.db, options.taskService));
+  protectedApi.route('/tasks', createTaskRoutes(options.dbHandle.db, options.taskService, options.sessionService));
   app.route('/api', protectedApi);
 
   // Serve built PWA static assets if WEB_DIST_DIR exists (production VPS / single container)

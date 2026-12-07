@@ -1,0 +1,506 @@
+package codex
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"cc-agent/host/internal/adapters"
+	"cc-agent/host/internal/protocol"
+	"cc-agent/host/internal/redact"
+	"cc-agent/host/internal/rpc"
+)
+
+type Adapter struct{}
+
+func New() *Adapter { return &Adapter{} }
+
+func (a *Adapter) Kind() protocol.HarnessKind { return protocol.HarnessKindCodex }
+
+func mapPermission(level protocol.PermissionLevel) (sandbox, approvalPolicy string) {
+	switch level {
+	case protocol.PermissionLevelReadOnly:
+		return "read-only", "untrusted"
+	case protocol.PermissionLevelApproveWrites:
+		return "workspace-write", "untrusted"
+	case protocol.PermissionLevelFullAuto:
+		return "danger-full-access", "never"
+	default:
+		return "workspace-write", "on-request"
+	}
+}
+
+func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelInfo, error) {
+	bin, err := rpc.ResolveBinary("CC_BIN_CODEX", "codex")
+	if err != nil {
+		return nil, err
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	proc, err := rpc.Start(pCtx, cwd, bin, "app-server")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = proc.Close() }()
+
+	if _, err := proc.Call(pCtx, "initialize", map[string]any{
+		"clientInfo": map[string]any{"name": "cc-agent", "version": "0.2.0"},
+	}); err != nil {
+		return nil, err
+	}
+	_ = proc.Notify("initialized", map[string]any{})
+
+	resp, err := proc.Call(pCtx, "model/list", map[string]any{"limit": 100})
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		Data []struct {
+			ID                       string `json:"id"`
+			Model                    string `json:"model"`
+			DisplayName              string `json:"displayName"`
+			SupportedReasoningEffort []struct {
+				ReasoningEffort string `json:"reasoningEffort"`
+				Effort          string `json:"effort"`
+			} `json:"supportedReasoningEfforts"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(resp.Result, &parsed)
+	out := make([]adapters.ModelInfo, 0, len(parsed.Data))
+	for _, m := range parsed.Data {
+		id := m.ID
+		if id == "" {
+			id = m.Model
+		}
+		var efforts []string
+		for _, e := range m.SupportedReasoningEffort {
+			if e.ReasoningEffort != "" {
+				efforts = append(efforts, e.ReasoningEffort)
+			} else if e.Effort != "" {
+				efforts = append(efforts, e.Effort)
+			}
+		}
+		out = append(out, adapters.ModelInfo{
+			ID:          id,
+			DisplayName: m.DisplayName,
+			Provider:    "openai",
+			Efforts:     efforts,
+		})
+	}
+	return out, nil
+}
+
+func (a *Adapter) PollQuota(ctx context.Context, cwd string) ([]protocol.QuotaSnapshotItem, error) {
+	bin, err := rpc.ResolveBinary("CC_BIN_CODEX", "codex")
+	if err != nil {
+		return nil, err
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	proc, err := rpc.Start(pCtx, cwd, bin, "app-server")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = proc.Close() }()
+
+	if _, err := proc.Call(pCtx, "initialize", map[string]any{
+		"clientInfo": map[string]any{"name": "cc-agent", "version": "0.2.0"},
+	}); err != nil {
+		return nil, err
+	}
+	_ = proc.Notify("initialized", map[string]any{})
+
+	resp, err := proc.Call(pCtx, "account/rateLimits/read", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	return parseCodexRateLimits(resp.Result, "active_rpc"), nil
+}
+
+func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSnapshotItem {
+	var body struct {
+		RateLimits struct {
+			Primary struct {
+				UsedPercent float64 `json:"usedPercent"`
+				ResetsAt    int64   `json:"resetsAt"`
+			} `json:"primary"`
+		} `json:"rateLimits"`
+		Primary struct {
+			UsedPercent float64 `json:"usedPercent"`
+			ResetsAt    int64   `json:"resetsAt"`
+		} `json:"primary"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return nil
+	}
+	used := body.RateLimits.Primary.UsedPercent
+	resets := body.RateLimits.Primary.ResetsAt
+	if used == 0 && resets == 0 {
+		used = body.Primary.UsedPercent
+		resets = body.Primary.ResetsAt
+	}
+	status := protocol.QuotaStatusNormal
+	if used >= 100 {
+		status = protocol.QuotaStatusExhausted
+	} else if used >= 80 {
+		status = protocol.QuotaStatusWarning
+	}
+	resetISO := ""
+	if resets > 0 {
+		resetISO = time.Unix(resets, 0).UTC().Format(time.RFC3339)
+	}
+	return []protocol.QuotaSnapshotItem{
+		{
+			Harness:     protocol.HarnessKindCodex,
+			ModelKey:    "gpt-6.2-sol",
+			UsedPercent: used,
+			Status:      status,
+			ResetAt:     resetISO,
+			Source:      source,
+			Detail:      raw,
+		},
+	}
+}
+
+type codexSession struct {
+	ctx       context.Context
+	proc      *rpc.Process
+	params    adapters.StartParams
+	cb        adapters.SessionCallbacks
+	mu        sync.Mutex
+	threadID  string
+	turnID    string
+	model     string
+	effort    string
+	permLevel protocol.PermissionLevel
+}
+
+func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams, cb adapters.SessionCallbacks) (adapters.SessionHandle, error) {
+	bin, err := rpc.ResolveBinary("CC_BIN_CODEX", "codex")
+	if err != nil {
+		return nil, fmt.Errorf("codex binary not found: %w", err)
+	}
+
+	proc, err := rpc.Start(ctx, params.WorktreePath, bin, "app-server")
+	if err != nil {
+		return nil, err
+	}
+
+	s := &codexSession{
+		ctx:       ctx,
+		proc:      proc,
+		params:    params,
+		cb:        cb,
+		model:     params.Model,
+		effort:    params.Effort,
+		permLevel: params.PermissionLevel,
+	}
+	if s.model == "" {
+		s.model = "gpt-6.2-sol"
+	}
+
+	proc.SetServerRequestHandler(s.handleApprovalRPC)
+	proc.SetLineHandler(s.handleNotification)
+
+	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if _, err := proc.Call(initCtx, "initialize", map[string]any{
+		"clientInfo": map[string]any{"name": "cc-agent", "version": "0.2.0"},
+	}); err != nil {
+		_ = proc.Close()
+		return nil, fmt.Errorf("codex initialize: %w", err)
+	}
+	_ = proc.Notify("initialized", map[string]any{})
+
+	sandbox, approvalPolicy := mapPermission(params.PermissionLevel)
+	var threadResp rpc.RawMessage
+	if params.ResumeThreadID != "" {
+		threadResp, err = proc.Call(initCtx, "thread/resume", map[string]any{
+			"threadId":       params.ResumeThreadID,
+			"cwd":            params.WorktreePath,
+			"approvalPolicy": approvalPolicy,
+			"sandbox":        sandbox,
+		})
+	} else {
+		threadResp, err = proc.Call(initCtx, "thread/start", map[string]any{
+			"cwd":            params.WorktreePath,
+			"approvalPolicy": approvalPolicy,
+			"sandbox":        sandbox,
+			"model":          s.model,
+		})
+	}
+	if err != nil {
+		_ = proc.Close()
+		return nil, fmt.Errorf("codex thread start/resume: %w", err)
+	}
+
+	var tsOut struct {
+		Thread struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+		ThreadID string `json:"threadId"`
+	}
+	_ = json.Unmarshal(threadResp.Result, &tsOut)
+	if tsOut.Thread.ID != "" {
+		s.threadID = tsOut.Thread.ID
+	} else if tsOut.ThreadID != "" {
+		s.threadID = tsOut.ThreadID
+	} else {
+		s.threadID = params.ResumeThreadID
+	}
+
+	if cb.Emit != nil {
+		cb.Emit(params.SessionID, params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+			"status":           "ready",
+			"harness":          "codex",
+			"externalThreadId": s.threadID,
+			"model":            s.model,
+		})
+	}
+
+	if strings.TrimSpace(params.InitialPrompt) != "" {
+		if err := s.Send(ctx, params.InitialPrompt, params.StagedFiles); err != nil {
+			return s, err
+		}
+	}
+	return s, nil
+}
+
+func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
+	isLegacy := msg.Method == "execCommandApproval" || msg.Method == "applyPatchApproval"
+	acceptVal := "accept"
+	declineVal := "decline"
+	if isLegacy {
+		acceptVal = "approved"
+		declineVal = "denied"
+	}
+
+	var p struct {
+		Command        any    `json:"command"`
+		ParsedCmd      string `json:"parsedCmd"`
+		FilePath       string `json:"filePath"`
+		Path           string `json:"path"`
+		Reason         string `json:"reason"`
+	}
+	_ = json.Unmarshal(msg.Params, &p)
+
+	cmdText := p.ParsedCmd
+	if cmdText == "" {
+		switch v := p.Command.(type) {
+		case string:
+			cmdText = v
+		case []any:
+			parts := make([]string, 0, len(v))
+			for _, item := range v {
+				parts = append(parts, fmt.Sprintf("%v", item))
+			}
+			cmdText = strings.Join(parts, " ")
+		}
+	}
+	targetPath := p.FilePath
+	if targetPath == "" {
+		targetPath = p.Path
+	}
+
+	s.mu.Lock()
+	level := s.permLevel
+	s.mu.Unlock()
+
+	if s.cb.EvaluatePolicy != nil {
+		pol := s.cb.EvaluatePolicy(level, s.params.WorktreePath, s.params.SafeCommands, msg.Method, cmdText, targetPath)
+		switch pol.Action {
+		case "allow":
+			return map[string]any{"decision": acceptVal}, nil
+		case "deny":
+			if s.cb.Emit != nil {
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
+					"blocked":  true,
+					"category": pol.Category,
+					"message":  pol.Reason,
+					"command":  redact.String(cmdText),
+				})
+			}
+			return map[string]any{"decision": declineVal}, nil
+		}
+	}
+
+	if s.cb.RequestApproval == nil {
+		return map[string]any{"decision": declineVal}, nil
+	}
+
+	rpcReqID := strings.Trim(string(msg.ID), `"`)
+	title := "Codex 请求执行操作"
+	if strings.Contains(strings.ToLower(msg.Method), "file") || strings.Contains(strings.ToLower(msg.Method), "patch") {
+		title = "Codex 请求修改文件"
+	}
+	res, err := s.cb.RequestApproval(s.ctx, adapters.ApprovalRequest{
+		RPCRequestID: rpcReqID,
+		Category:     "tool_permission",
+		Title:        title,
+		CommandText:  redact.String(cmdText),
+		FilePath:     targetPath,
+		RawInput:     json.RawMessage(msg.Params),
+	})
+	if err != nil || res.Decision != protocol.ApprovalDecisionKindAllowOnce {
+		return map[string]any{"decision": declineVal}, nil
+	}
+	return map[string]any{"decision": acceptVal}, nil
+}
+
+func (s *codexSession) handleNotification(msg rpc.RawMessage) {
+	if msg.Method == "" || s.cb.Emit == nil {
+		return
+	}
+	switch msg.Method {
+	case "item/agentMessage/delta":
+		var d struct {
+			Delta string `json:"delta"`
+		}
+		if json.Unmarshal(msg.Params, &d) == nil && d.Delta != "" {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeMessage, map[string]any{
+				"role":  "assistant",
+				"delta": true,
+				"text":  redact.String(d.Delta),
+			})
+		}
+	case "item/reasoning/delta", "item/reasoning/summaryTextDelta":
+		var d struct {
+			Delta string `json:"delta"`
+		}
+		if json.Unmarshal(msg.Params, &d) == nil && d.Delta != "" {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeReasoning, map[string]any{
+				"delta": true,
+				"text":  redact.String(d.Delta),
+			})
+		}
+	case "item/started":
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, json.RawMessage(msg.Params))
+	case "item/completed":
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolResult, json.RawMessage(msg.Params))
+	case "thread/tokenUsage/updated":
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeUsage, json.RawMessage(msg.Params))
+	case "account/rateLimits/updated":
+		items := parseCodexRateLimits(msg.Params, "active_push")
+		for _, item := range items {
+			if s.cb.OnQuotaUpdate != nil {
+				s.cb.OnQuotaUpdate(item)
+			}
+		}
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Params))
+	case "turn/completed":
+		if s.cb.OnTurnFinished != nil {
+			s.cb.OnTurnFinished()
+		}
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+			"status": "idle",
+			"turn":   "completed",
+		})
+	case "error":
+		rawStr := strings.ToLower(string(msg.Params))
+		if strings.Contains(rawStr, "rate") || strings.Contains(rawStr, "quota") || strings.Contains(rawStr, "429") {
+			if s.cb.OnQuotaUpdate != nil {
+				s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
+					Harness:  protocol.HarnessKindCodex,
+					ModelKey: s.model,
+					Status:   protocol.QuotaStatusExhausted,
+					Source:   "passive_event",
+					Detail:   msg.Params,
+				})
+			}
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Params))
+		} else {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, json.RawMessage(msg.Params))
+		}
+	}
+}
+
+func (s *codexSession) Send(ctx context.Context, prompt string, files []adapters.StagedFile) error {
+	if s.cb.OnTurnStarted != nil {
+		s.cb.OnTurnStarted()
+	}
+	inputs := make([]map[string]any, 0, len(files)+1)
+	for _, f := range files {
+		if strings.HasPrefix(f.MimeType, "image/") {
+			inputs = append(inputs, map[string]any{"type": "localImage", "path": f.Path})
+		} else {
+			prompt = fmt.Sprintf("%s\n\n[Attached file: %s]", prompt, f.Path)
+		}
+	}
+	inputs = append(inputs, map[string]any{"type": "text", "text": prompt})
+
+	params := map[string]any{
+		"threadId": s.threadID,
+		"input":    inputs,
+	}
+	s.mu.Lock()
+	if s.effort != "" {
+		params["effort"] = s.effort
+	}
+	s.mu.Unlock()
+
+	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	resp, err := s.proc.Call(callCtx, "turn/start", params)
+	if err != nil {
+		if s.cb.OnTurnFinished != nil {
+			s.cb.OnTurnFinished()
+		}
+		return err
+	}
+	var out struct {
+		Turn struct {
+			ID string `json:"id"`
+		} `json:"turn"`
+	}
+	if json.Unmarshal(resp.Result, &out) == nil && out.Turn.ID != "" {
+		s.mu.Lock()
+		s.turnID = out.Turn.ID
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+func (s *codexSession) Interrupt(ctx context.Context) error {
+	s.mu.Lock()
+	tid := s.threadID
+	turnID := s.turnID
+	s.mu.Unlock()
+	if tid == "" || turnID == "" {
+		return nil
+	}
+	iCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := s.proc.Call(iCtx, "turn/interrupt", map[string]any{
+		"threadId": tid,
+		"turnId":   turnID,
+	})
+	return err
+}
+
+func (s *codexSession) SetModel(model, effort string) error {
+	s.mu.Lock()
+	if model != "" {
+		s.model = model
+	}
+	if effort != "" {
+		s.effort = effort
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *codexSession) SetPermission(level protocol.PermissionLevel) error {
+	s.mu.Lock()
+	s.permLevel = level
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *codexSession) ExternalThreadID() string { return s.threadID }
+
+func (s *codexSession) Close() error { return s.proc.Close() }
