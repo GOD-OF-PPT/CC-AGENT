@@ -7,8 +7,8 @@
 | 里程碑 | 范围 | 详细技术计划 | 开发状态 | 基本测试 / 云端 CI |
 |---|---|---|---|---|
 | **M0** | `S01`–`S04`（端到端骨架） | [M0-plan.md](plans/M0-plan.md) | ✅ 已完成 | ✅ 本机 PGlite + 云端 `ci-basic` `#47839513378` 全绿（Ubuntu PG16 59s / Windows ConPTY 46s） |
-| **M1** | `S05`–`S12`（单 Agent 深度控制） | [M1-plan.md](plans/M1-plan.md) | 🚧 进行中 | 待执行 |
-| **M2** | `S13`–`S15`（GitHub 与接管） | 待编写 | ⏳ 待开始 | 待执行 |
+| **M1** | `S05`–`S12`（单 Agent 深度控制） | [M1-plan.md](plans/M1-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (7/7) + Go 9 包 + 云端 `ci-basic` `#47846173584` 全绿（Ubuntu PG16 1m1s / Windows Host 43s） |
+| **M2** | `S13`–`S15`（GitHub 与接管） | [M2-plan.md](plans/M2-plan.md) | 🚧 进行中 | 待执行 |
 | **M3** | `S16`–`S19`（确定性协作、生图与自动化） | 待编写 | ⏳ 待开始 | 待执行 |
 | **M4** | `S20`–`S22`（看板、经理 MCP 与监督者） | 待编写 | ⏳ 待开始 | 待执行 |
 | **全量收官** | `ci-full.yml` 详尽深度测试 + 验收包 | — | ⏳ 待开始 | 待执行 |
@@ -28,7 +28,7 @@
 | `S09` | M1 | Claude Code 适配器（`stream-json` + `stdio` 审批） | ✅ 已完成 | `9b5d55e` | `stream-json` + `control_request`/`updatedInput` + `--resume` |
 | `S10` | M1 | 共享 Go ACP 内核 + Factory Droid 与 Antigravity 适配器 | ✅ 已完成 | `6fbabd3` | D36 纯 Go ACP 内核 + Droid + Antigravity(D38 归一化) |
 | `S11` | M1 | 额度监控、三家 `opus-5.5` 等价组与一键切换 | ✅ 已完成 | `96d3c80` | 三家 opus-5.5 等价组 + 默认备选链拖拽 + 一键切换写 handoff.md |
-| `S12` | M1 | 四平台本地外部会话只读扫描导入 | ✅ 已完成 | 待写入 | 四平台只读增量扫描 + 敏感脱敏 + 活跃写入隔离 |
+| `S12` | M1 | 四平台本地外部会话只读扫描导入 + M1 E2E 闭环 | ✅ 已完成 | `f40bdc3` / `c412611` | 四平台扫描脱敏隔离 + 4-Harness Mock E2E + 云端 PG16 & Windows 全绿 |
 | `S13` | M2 | 外部历史会话一键接管 | ⏳ 待开始 | — | 可与 `S14` 并行 |
 | `S14` | M2 | GitHub 仓库浏览、托管 Clone 与一键建 PR | ⏳ 待开始 | — | 可与 `S13` 并行 |
 | `S15` | M2 | GitHub Issue 转任务与 PR Review 评论修复闭环 | ⏳ 待开始 | — | — |
