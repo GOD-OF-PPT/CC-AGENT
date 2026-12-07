@@ -10,8 +10,8 @@
 | **M1** | `S05`–`S12`（单 Agent 深度控制） | [M1-plan.md](plans/M1-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (7/7) + Go 9 包 + 云端 `ci-basic` `#47846173584` 全绿（Ubuntu PG16 1m1s / Windows Host 43s） |
 | **M2** | `S13`–`S15`（GitHub 与接管） | [M2-plan.md](plans/M2-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (9/9) + Go 10 包 + 云端 `ci-basic` `#47849559117` 全绿（Ubuntu PG16 1m7s / Windows Host 42s） |
 | **M3** | `S16`–`S19`（确定性协作、生图与自动化） | [M3-plan.md](plans/M3-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (13/13) + Go 10 包 + 云端 `ci-basic` `#47855182163` 全绿（Ubuntu PG16 1m8s / Windows Host 49s） |
-| **M4** | `S20`–`S22`（看板、经理 MCP 与监督者） | [M4-plan.md](plans/M4-plan.md) | ✅ 已完成 | 🚧 本机 PGlite (16/16) + Go 11 包全绿，待跑云端 `ci-basic` & `ci-full` |
-| **全量收官** | `e2e/` Playwright + Windows 验收脚本 + VPS 部署包 + `ci-full.yml` | — | ✅ 本地 deliverables 已就绪 | 待推送触发云端 `ci-basic` (M4) & `ci-full` |
+| **M4** | `S20`–`S22`（看板、经理 MCP 与监督者） | [M4-plan.md](plans/M4-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (16/16) + Go 11 包 + 云端 `ci-basic` `#47943335401` 全绿（Ubuntu PG16 1m16s / Windows Host 33s） |
+| **全量收官** | `e2e/` Playwright + Windows 验收脚本 + VPS 部署包 + `ci-full.yml` | — | ✅ 已完成 | ✅ 云端 `ci-full` `#47947865611` 全绿（Ubuntu PG16 + 16/16 E2E + Playwright Chromium 3/3 4m18s / Windows 11 全套 56s） |
 
 ## 切片明细看板（S01–S22）
 

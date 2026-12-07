@@ -14,7 +14,7 @@
 | **Go Host 单元测试（11 个测试包）** | Mac 本地 & Windows/Ubuntu CI | ✅ 11/11 PASS | 含 `cc-host mcp-stdio`、Antigravity D38 归一化、`gh` CLI、GitOps Worktree、PowerShell 防关机 AST 拦截、四档策略、防休眠、ConPTY/Unix PTY、脱敏、四平台扫描、WSS 重放 |
 | **Windows 交叉编译 (`GOOS=windows GOARCH=amd64`)** | Mac 本地 & GitHub Actions | ✅ PASS | 零 CGO 纯 Go 编译 `cc-host.exe`（含原生 ConPTY 与 Windows Service） |
 | **Cloud + Live Go Host 端到端集成测试 (`pnpm test`)** | 本机 PGlite & 云端 PostgreSQL 16 | ✅ 5 套件 / 16 测试全绿 | `m0-e2e` (3)、`m1-e2e` (4)、`m2-e2e` (2)、`m3-e2e` (4)、`m4-scenarios-e2e` (3) |
-| **Playwright Chromium UI 与触摸手势回归 (`@cc-agent/e2e`)** | GitHub Actions `ci-full.yml` / 高配机 | 见下方云端 CI 记录 | 严格遵守本机 Mac 零 Docker、零本地无头浏览器约束 |
+| **Playwright Chromium UI 与触摸手势回归 (`@cc-agent/e2e`)** | GitHub Actions `ci-full.yml` (`#47947865611`) | ✅ 3/3 PASS | 严格遵守本机 Mac 零 Docker、零本地无头浏览器约束 |
 | **全仓敏感信息脱敏扫描** | 每次提交前 | ✅ PASS | 0 真实密钥 / JWT / PAT / 硬编码 IP 泄露 |
 
 ---
@@ -27,8 +27,8 @@
 | **M1 (`S05`–`S12`)** | `ci-basic.yml` | `#47846173584` | ✅ PASS (1m1s) | ✅ PASS (43s) | ✅ 全绿 |
 | **M2 (`S13`–`S15`)** | `ci-basic.yml` | `#47849559117` | ✅ PASS (1m7s) | ✅ PASS (42s) | ✅ 全绿 |
 | **M3 (`S16`–`S19`)** | `ci-basic.yml` | `#47855182163` | ✅ PASS (1m8s) | ✅ PASS (49s) | ✅ 全绿 |
-| **M4 (`S20`–`S22`)** | `ci-basic.yml` | 待云端触发更新 | — | — | 待运行 |
-| **全量详尽验收** | `ci-full.yml` | 待云端触发更新 | PostgreSQL 16 + 16 E2E + Playwright Chromium | Windows 11 Go 全套 + `cc-host.exe` | 待运行 |
+| **M4 (`S20`–`S22`)** | `ci-basic.yml` | `#47943335401` | ✅ PASS (1m16s) | ✅ PASS (33s) | ✅ 全绿 |
+| **全量详尽验收** | `ci-full.yml` | `#47947865611` | ✅ PASS (4m18s，PG16 + 16/16 E2E + Playwright Chromium 3/3) | ✅ PASS (56s，11 Go 包 + `cc-host.exe`) | ✅ 全绿 |
 
 ---
 
@@ -64,7 +64,7 @@
 
 ## 4. Playwright UI 与触摸手势回归套件（`e2e/ui-regression.spec.ts`）
 
-- 深/浅色设计系统 CSS Token 校验（`#0b0d10` / `#f6f7f9`）；
+- 深/浅色设计系统 CSS Token 校验（`#111318` / `#fbfcfe`，严格对齐 `design/CC-AGENT.html`）；
 - 单用户 Bootstrap TOTP 激活、10 组恢复码渲染与全局 `Cmd/Ctrl+K` 任务搜索；
 - 桌面三栏工作台、`Cmd/Ctrl+Enter` 发送、统一/分栏 Diff 切换、移动端 **340ms 长按 Diff 行**添加行内评论；
 - 7 列并行看板（`待办`/`计划待确认`/`进行中`/`待审批`/`待审查`/`完成`/`失败`）、经理计划确认编辑与派发、任务时间线与监督者笔记提交；
