@@ -222,7 +222,7 @@ test.describe.serial('CC-AGENT Full UI, Theme, Kanban, Plan, Timeline & Touch Ge
     await expect(page.getByText('保存一次性恢复码')).toBeVisible();
     await expect(page.locator('.cc-recovery-item')).toHaveCount(10);
     await page.getByRole('button', { name: '已保存，进入工作台' }).click();
-    await expect(page.getByRole('button', { name: '+ 新建任务' })).toBeVisible();
+    await expect(page.getByRole('banner').getByRole('button', { name: '+ 新建任务' })).toBeVisible();
 
     // Read CSRF token for seeding API calls
     const status = await apiInBrowser<{ csrfToken: string }>(page, '/api/auth/status');
@@ -348,37 +348,40 @@ test.describe.serial('CC-AGENT Full UI, Theme, Kanban, Plan, Timeline & Touch Ge
   }) => {
     await page.context().addCookies(savedCookies);
     await page.goto(BASE_URL);
-    await expect(page.getByRole('button', { name: '+ 新建任务' })).toBeVisible();
+    await expect(page.getByRole('banner').getByRole('button', { name: '+ 新建任务' })).toBeVisible();
 
     // Global Cmd/Ctrl+K search modal
     await page.keyboard.press('Control+k');
-    await expect(page.getByRole('dialog', { name: '全局任务搜索' })).toBeVisible();
-    await page.getByPlaceholder('搜索任务标题、分支名或描述…').fill('PW Diff');
-    await expect(page.getByRole('button', { name: /PW Diff & Long-Press Review Task/ }).first()).toBeVisible();
-    await page.getByRole('button', { name: /PW Diff & Long-Press Review Task/ }).first().click();
+    const searchDialog = page.getByRole('dialog', { name: '全局任务搜索' });
+    await expect(searchDialog).toBeVisible();
+    await searchDialog.getByPlaceholder('搜索任务标题、分支名或描述…').fill('PW Diff');
+    const searchHit = searchDialog.getByRole('button', { name: /PW Diff & Long-Press Review Task/ }).first();
+    await expect(searchHit).toBeVisible();
+    await searchHit.click();
+    await expect(page.getByRole('heading', { name: 'PW Diff & Long-Press Review Task' })).toBeVisible();
 
     // Workbench Cmd/Ctrl+Enter send
     const composer = page.locator('textarea').first();
     await composer.fill('Verify Cmd/Ctrl+Enter shortcut works');
     await composer.press('Control+Enter');
-    await expect(page.getByText('Verify Cmd/Ctrl+Enter shortcut works').first()).toBeVisible();
+    await expect(page.locator('.cc-feed').getByText('Verify Cmd/Ctrl+Enter shortcut works')).toBeVisible();
 
     // Diff Review: Unified -> Split -> Unified + 340ms touch long-press comment + bundled send
-    await page.getByRole('button', { name: 'Diff 审查' }).click();
+    await page.getByRole('button', { name: 'Diff 审查', exact: true }).click();
     await expect(page.getByText(/Diff 审查：PW Diff/)).toBeVisible();
-    await page.getByRole('button', { name: '分栏' }).click();
-    await page.getByRole('button', { name: '统一' }).click();
+    await page.getByRole('button', { name: '分栏', exact: true }).click();
+    await page.getByRole('button', { name: '统一', exact: true }).click();
 
     const diffRow = page.locator('.cc-diff-row.add, .cc-diff-row').first();
     await expect(diffRow).toBeVisible();
     await diffRow.dispatchEvent('touchstart');
-    await page.waitForTimeout(400);
+    await page.waitForTimeout(420);
     await diffRow.dispatchEvent('touchend');
 
     const commentBox = page.locator('textarea[placeholder*="审查意见"], textarea[placeholder*="评论"]').first();
     await expect(commentBox).toBeVisible();
     await commentBox.fill('Long-press 340ms inline comment test');
-    await page.getByRole('button', { name: /保存评论|添加评论/ }).click();
+    await page.getByRole('button', { name: '保存评论', exact: true }).click();
     await expect(page.getByText('Long-press 340ms inline comment test')).toBeVisible();
     await page.getByRole('button', { name: /打包评论发回 agent/ }).click();
     await expect(page.getByText(/已打包 1 条行内评论发回/)).toBeVisible();
@@ -391,20 +394,20 @@ test.describe.serial('CC-AGENT Full UI, Theme, Kanban, Plan, Timeline & Touch Ge
 
     // Click plan_review card -> opens Manager Plan Approval -> edit & approve
     await page.getByTestId('kanban-col-plan_review').getByRole('button', { name: /PW Team Plan/ }).click();
-    await expect(page.getByText(/经理计划确认/)).toBeVisible();
-    await page.getByRole('button', { name: '确认并派发' }).click();
+    await expect(page.getByRole('heading', { name: /经理计划确认 · PW Team Plan/ })).toBeVisible();
+    await page.getByRole('button', { name: '确认并派发', exact: true }).click();
     await expect(page.getByText(/计划已确认/)).toBeVisible();
 
     // Back to Workbench -> open Timeline / Supervisor -> add supervisor note
     await page.getByRole('button', { name: '← 返回工作台' }).click();
     await page.getByRole('button', { name: '时间线 / 监督者' }).click();
-    await expect(page.getByText('任务时间线与监督者视图')).toBeVisible();
+    await expect(page.getByRole('heading', { name: '任务时间线与监督者视图' })).toBeVisible();
     await page.getByPlaceholder(/请实施者补齐响应式断点测试/).fill('Playwright verified timeline progress');
     await page.getByRole('button', { name: '提交监督动作' }).click();
-    await expect(page.getByText('Playwright verified timeline progress')).toBeVisible();
+    await expect(page.getByText('Playwright verified timeline progress').first()).toBeVisible();
 
     // Team Templates & Loop Workflows
-    await page.getByRole('button', { name: '工作流' }).click();
+    await page.getByRole('button', { name: '工作流', exact: true }).click();
     await expect(page.getByText('5 角色团队模板 (FR-ROLE-01~05)')).toBeVisible();
     await expect(page.getByText('规划 → 实现 → 审查 → 修复（循环）')).toBeVisible();
 
@@ -437,9 +440,17 @@ test.describe.serial('CC-AGENT Full UI, Theme, Kanban, Plan, Timeline & Touch Ge
     await firstCard.evaluate((el) => {
       const mkTouch = (x: number) =>
         new Touch({ identifier: 1, target: el, clientX: x, clientY: 120, pageX: x, pageY: 120 });
-      el.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [mkTouch(100)] }));
-      el.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [mkTouch(190)] }));
-      el.dispatchEvent(new TouchEvent('touchend', { bubbles: true, changedTouches: [mkTouch(190)] }));
+      const tStart = mkTouch(100);
+      const tEnd = mkTouch(190);
+      el.dispatchEvent(
+        new TouchEvent('touchstart', { bubbles: true, cancelable: true, touches: [tStart], targetTouches: [tStart], changedTouches: [tStart] }),
+      );
+      el.dispatchEvent(
+        new TouchEvent('touchmove', { bubbles: true, cancelable: true, touches: [tEnd], targetTouches: [tEnd], changedTouches: [tEnd] }),
+      );
+      el.dispatchEvent(
+        new TouchEvent('touchend', { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [tEnd] }),
+      );
     });
     await expect.poll(() => cards.count()).toBe(initialCount - 1);
 
@@ -448,17 +459,26 @@ test.describe.serial('CC-AGENT Full UI, Theme, Kanban, Plan, Timeline & Touch Ge
     await nextCard.evaluate((el) => {
       const mkTouch = (x: number) =>
         new Touch({ identifier: 2, target: el, clientX: x, clientY: 120, pageX: x, pageY: 120 });
-      el.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [mkTouch(220)] }));
-      el.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [mkTouch(120)] }));
-      el.dispatchEvent(new TouchEvent('touchend', { bubbles: true, changedTouches: [mkTouch(120)] }));
+      const tStart = mkTouch(220);
+      const tEnd = mkTouch(120);
+      el.dispatchEvent(
+        new TouchEvent('touchstart', { bubbles: true, cancelable: true, touches: [tStart], targetTouches: [tStart], changedTouches: [tStart] }),
+      );
+      el.dispatchEvent(
+        new TouchEvent('touchmove', { bubbles: true, cancelable: true, touches: [tEnd], targetTouches: [tEnd], changedTouches: [tEnd] }),
+      );
+      el.dispatchEvent(
+        new TouchEvent('touchend', { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [tEnd] }),
+      );
     });
     await expect.poll(() => cards.count()).toBe(initialCount - 2);
 
     // Open New Task modal from mobile 5-tab bar and test Team Template toggle
     await tabbar.getByRole('button', { name: /新建/ }).click();
-    await expect(page.getByRole('dialog', { name: '新建任务' })).toBeVisible();
-    await page.getByRole('button', { name: '团队模板 (5 角色编排)' }).click();
-    await expect(page.getByText('选择团队模板')).toBeVisible();
-    await page.getByRole('button', { name: '关闭' }).click();
+    const newTaskDialog = page.getByRole('dialog', { name: '新建任务' });
+    await expect(newTaskDialog).toBeVisible();
+    await newTaskDialog.getByRole('button', { name: '团队模板 (5 角色编排)' }).click();
+    await expect(newTaskDialog.getByText('选择团队模板')).toBeVisible();
+    await newTaskDialog.getByRole('button', { name: '关闭', exact: true }).click();
   });
 });
