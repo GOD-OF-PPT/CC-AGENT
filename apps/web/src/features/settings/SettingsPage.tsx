@@ -1,0 +1,421 @@
+import { startRegistration } from '@simplewebauthn/browser';
+import { useEffect, useState, type FormEvent } from 'react';
+import {
+  authApi,
+  hostsApi,
+  type AuditLogItem,
+  type AuthUser,
+  type CredentialItem,
+  type HostItem,
+  type PairingCodeResponse,
+} from '../../lib/api';
+import { CopyIcon, KeyIcon, RefreshIcon } from '../../components/ui/icons';
+import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
+
+interface SettingsPageProps {
+  user: AuthUser;
+  hosts: HostItem[];
+  onRefreshHosts: () => Promise<void>;
+  onUserUpdated: (user: AuthUser) => void;
+}
+
+export function SettingsPage({
+  user,
+  hosts,
+  onRefreshHosts,
+  onUserUpdated,
+}: SettingsPageProps) {
+  const [labelHint, setLabelHint] = useState('');
+  const [pairingCode, setPairingCode] = useState<PairingCodeResponse | null>(null);
+  const [credentials, setCredentials] = useState<CredentialItem[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [passkeyLabel, setPasskeyLabel] = useState('');
+  const [winClone, setWinClone] = useState(user.preferences.defaultCloneRootWindows);
+  const [macClone, setMacClone] = useState(user.preferences.defaultCloneRootMac);
+  const [dndEnabled, setDndEnabled] = useState(user.preferences.dndEnabled);
+  const [dndStart, setDndStart] = useState(user.preferences.dndStart);
+  const [dndEnd, setDndEnd] = useState(user.preferences.dndEnd);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function loadSecurityData() {
+    try {
+      const [credsRes, auditRes] = await Promise.all([
+        authApi.listCredentials(),
+        authApi.listAuditLogs(40),
+      ]);
+      setCredentials(credsRes.items);
+      setAuditLogs(auditRes.items);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载安全数据失败');
+    }
+  }
+
+  useEffect(() => {
+    void loadSecurityData();
+  }, []);
+
+  async function handleGeneratePairingCode(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const res = await hostsApi.createPairingCode(labelHint.trim() || undefined);
+      setPairingCode(res);
+      setLabelHint('');
+      setNotice('已生成 10 分钟一次性配对码');
+      void loadSecurityData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '生成配对码失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRevokeHost(host: HostItem) {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      await hostsApi.revoke(host.id);
+      await onRefreshHosts();
+      await loadSecurityData();
+      setNotice(`已立即吊销主机「${host.name}」的设备令牌并断开连接`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '吊销主机失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSavePreferences(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const res = await authApi.updatePreferences({
+        defaultCloneRootWindows: winClone.trim(),
+        defaultCloneRootMac: macClone.trim(),
+        dndEnabled,
+        dndStart,
+        dndEnd,
+      });
+      onUserUpdated({ ...user, preferences: res.preferences });
+      setNotice('默认目录与免打扰设置已保存');
+      void loadSecurityData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存设置失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddPasskey() {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const { challengeId, options } = await authApi.addPasskeyOptions();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const reg = await startRegistration({ optionsJSON: options as any });
+      await authApi.addPasskeyVerify(challengeId, reg, passkeyLabel.trim() || undefined);
+      setPasskeyLabel('');
+      setNotice('新设备 Passkey 绑定成功');
+      await loadSecurityData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '添加 Passkey 失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeletePasskey(id: string) {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      await authApi.deletePasskey(id);
+      setNotice('Passkey 已移除');
+      await loadSecurityData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '移除 Passkey 失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const loginFactorCount = credentials.filter((c) => c.kind === 'passkey' || c.kind === 'totp').length;
+
+  return (
+    <div style={{ display: 'grid', gap: 16, maxWidth: 1120 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+        <div>
+          <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>设置与安全中心</h1>
+          <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
+            管理宿主机配对、默认代码仓库根目录、Passkey 凭证、免打扰时段与只读审计日志
+          </p>
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          onClick={() => {
+            void onRefreshHosts();
+            void loadSecurityData();
+          }}
+        >
+          <RefreshIcon size={14} /> 刷新
+        </Button>
+      </div>
+
+      {error && <Banner tone="error">{error}</Banner>}
+      {notice && <Banner tone="green">{notice}</Banner>}
+
+      <div className="cc-settings-grid">
+        <Card
+          title="主机配对与设备令牌"
+          subtitle="宿主机主动出站 WSS 连接 Cloud，无需内网穿透或公网入站端口"
+        >
+          <form onSubmit={handleGeneratePairingCode} style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+            <input
+              className="cc-input"
+              value={labelHint}
+              onChange={(e) => setLabelHint(e.target.value)}
+              placeholder="主机别名（如 Win11-PC / Mac-Dev）"
+            />
+            <Button type="submit" variant="primary" disabled={busy}>
+              生成配对码
+            </Button>
+          </form>
+
+          {pairingCode && (
+            <div style={{ display: 'grid', gap: 8, marginBottom: 14 }}>
+              <Banner tone="amber">
+                一次性配对码：<strong className="mono">{pairingCode.code}</strong>（有效期至{' '}
+                {new Date(pairingCode.expiresAt).toLocaleTimeString()}）
+              </Banner>
+              <div className="cc-code-block">{pairingCode.cliCommand}</div>
+              <div>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => navigator.clipboard?.writeText(pairingCode.cliCommand)}
+                >
+                  <CopyIcon size={13} /> 复制配对命令
+                </Button>
+              </div>
+            </div>
+          )}
+
+          <div style={{ display: 'grid', gap: 8 }}>
+            {hosts.length === 0 ? (
+              <div style={{ color: 'var(--dim)', fontSize: 12.5 }}>尚未配对任何宿主机。</div>
+            ) : (
+              hosts.map((h) => (
+                <div
+                  key={h.id}
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    border: '1px solid var(--hair)',
+                    background: 'var(--well)',
+                    display: 'grid',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <StatusDot status={h.revokedAt ? 'red' : h.online ? 'online' : 'offline'} />
+                      <strong style={{ color: 'var(--ink)' }}>{h.name}</strong>
+                      <Badge>{h.os}/{h.arch}</Badge>
+                      {h.revokedAt && <Badge tone="red">已吊销</Badge>}
+                    </div>
+                    {!h.revokedAt && (
+                      <Button
+                        type="button"
+                        variant="danger"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => handleRevokeHost(h)}
+                      >
+                        吊销令牌
+                      </Button>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--dim)' }} className="mono">
+                    ID: {h.id} · v{h.version} · ack_seq={h.lastAckSeq} · clone={h.cloneRoot || '—'}
+                  </div>
+                  {h.clis && h.clis.length > 0 && (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {h.clis
+                        .filter((c) => c.installed)
+                        .map((c) => (
+                          <HarnessBadge key={c.kind} kind={c.kind} />
+                        ))}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </Card>
+
+        <Card
+          title="默认 Clone 目录与通知免打扰"
+          subtitle="GitHub 托管 Clone 默认目标根目录（D32）与推送静默时段"
+        >
+          <form onSubmit={handleSavePreferences} style={{ display: 'grid', gap: 12 }}>
+            <label className="cc-field">
+              <span className="cc-label">Windows 默认 Clone 根目录</span>
+              <input
+                className="cc-input mono"
+                value={winClone}
+                onChange={(e) => setWinClone(e.target.value)}
+              />
+            </label>
+            <label className="cc-field">
+              <span className="cc-label">macOS 默认 Clone 根目录</span>
+              <input
+                className="cc-input mono"
+                value={macClone}
+                onChange={(e) => setMacClone(e.target.value)}
+              />
+            </label>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <input
+                id="dnd-toggle"
+                type="checkbox"
+                checked={dndEnabled}
+                onChange={(e) => setDndEnabled(e.target.checked)}
+              />
+              <label htmlFor="dnd-toggle" style={{ color: 'var(--ink)', fontSize: 13 }}>
+                启用夜间免打扰（DND，仅普通通知静默，审批请求保持可见）
+              </label>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <label className="cc-field">
+                <span className="cc-label">开始时间</span>
+                <input
+                  className="cc-input mono"
+                  type="time"
+                  value={dndStart}
+                  onChange={(e) => setDndStart(e.target.value)}
+                />
+              </label>
+              <label className="cc-field">
+                <span className="cc-label">结束时间</span>
+                <input
+                  className="cc-input mono"
+                  type="time"
+                  value={dndEnd}
+                  onChange={(e) => setDndEnd(e.target.value)}
+                />
+              </label>
+            </div>
+            <div>
+              <Button type="submit" variant="primary" disabled={busy}>
+                保存偏好设置
+              </Button>
+            </div>
+          </form>
+        </Card>
+
+        <Card
+          title="Passkey 与认证凭证"
+          subtitle="支持在 iPhone / MacBook / Windows 等多设备分别绑定 Passkey"
+        >
+          <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+            <input
+              className="cc-input"
+              value={passkeyLabel}
+              onChange={(e) => setPasskeyLabel(e.target.value)}
+              placeholder="新设备名称（如 iPhone Face ID）"
+            />
+            <Button type="button" onClick={handleAddPasskey} disabled={busy}>
+              <KeyIcon size={14} /> 添加 Passkey
+            </Button>
+          </div>
+
+          <div style={{ display: 'grid', gap: 8 }}>
+            {credentials.map((cr) => (
+              <div
+                key={cr.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  border: '1px solid var(--hair)',
+                  background: 'var(--well)',
+                }}
+              >
+                <div>
+                  <div style={{ color: 'var(--ink)', fontWeight: 500 }}>
+                    {cr.label}{' '}
+                    <Badge tone={cr.kind === 'passkey' ? 'blue' : 'default'}>{cr.kind}</Badge>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                    {cr.kind === 'recovery_codes'
+                      ? `剩余可用一次性恢复码：${cr.remainingRecoveryCodes ?? 0} 个`
+                      : `创建于 ${new Date(cr.createdAt).toLocaleString()}`}
+                  </div>
+                </div>
+                {cr.kind === 'passkey' && (
+                  <Button
+                    type="button"
+                    variant="danger"
+                    size="sm"
+                    disabled={busy || loginFactorCount <= 1}
+                    onClick={() => handleDeletePasskey(cr.id)}
+                  >
+                    移除
+                  </Button>
+                )}
+              </div>
+            ))}
+          </div>
+        </Card>
+
+        <Card
+          title="不可篡改安全审计日志（只读）"
+          subtitle="记录认证、主机配对、令牌吊销与远程会话操作（FR-SEC-06）"
+        >
+          <div style={{ maxHeight: 320, overflowY: 'auto', display: 'grid', gap: 6 }}>
+            {auditLogs.length === 0 ? (
+              <div style={{ color: 'var(--dim)', fontSize: 12 }}>暂无审计记录。</div>
+            ) : (
+              auditLogs.map((log) => (
+                <div
+                  key={log.id}
+                  style={{
+                    padding: '7px 10px',
+                    borderRadius: 6,
+                    border: '1px solid var(--hair)',
+                    background: 'var(--well)',
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                    <span className="mono" style={{ color: 'var(--blue)' }}>
+                      {log.action}
+                    </span>
+                    <span style={{ color: 'var(--quiet)', fontSize: 11 }}>
+                      {new Date(log.createdAt).toLocaleString()}
+                    </span>
+                  </div>
+                  <div style={{ color: 'var(--dim)', fontSize: 11.5, marginTop: 2 }}>
+                    actor={log.actor} · target={log.targetType}
+                    {log.targetId ? `/${log.targetId.slice(0, 12)}` : ''} · ip={log.ip || '—'}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </Card>
+      </div>
+    </div>
+  );
+}

@@ -3,6 +3,7 @@ import http from 'node:http';
 import { getRequestListener } from '@hono/node-server';
 import { createApp } from './app.js';
 import { createDb, type DbHandle } from './db/index.js';
+import { HostHub } from './hosts/hub.js';
 
 export interface CloudServerOptions {
   port?: number;
@@ -13,13 +14,16 @@ export interface CloudServerOptions {
   sessionSecret?: string;
   publicOrigin?: string;
   rateLimitMax?: number;
+  webDistDir?: string;
 }
 
 export interface RunningCloudServer {
   server: http.Server;
   dbHandle: DbHandle;
+  hub: HostHub;
   port: number;
   url: string;
+  wsUrl: string;
   bootstrapToken: string;
   close(): Promise<void>;
 }
@@ -41,16 +45,21 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     process.env.SESSION_SECRET?.trim() ??
     crypto.randomBytes(32).toString('hex');
 
+  const hub = new HostHub(dbHandle.db);
+
   const app = createApp({
     dbHandle,
+    hub,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),
     rateLimitMax: options.rateLimitMax,
+    webDistDir: options.webDistDir ?? process.env.WEB_DIST_DIR?.trim(),
   });
 
   const listener = getRequestListener(app.fetch);
   const server = http.createServer(listener);
+  hub.attach(server);
 
   const bindHost = options.host ?? process.env.HOST ?? '127.0.0.1';
   const bindPort = options.port ?? Number(process.env.PORT ?? 8787);
@@ -66,14 +75,18 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : bindPort;
   const url = `http://${bindHost}:${actualPort}`;
+  const wsUrl = `ws://${bindHost}:${actualPort}`;
 
   return {
     server,
     dbHandle,
+    hub,
     port: actualPort,
     url,
+    wsUrl,
     bootstrapToken,
     close: async () => {
+      await hub.closeAll();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });

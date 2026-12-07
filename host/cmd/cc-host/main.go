@@ -1,20 +1,335 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
+	"os/signal"
 	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
 
+	"cc-agent/host/internal/config"
+	"cc-agent/host/internal/guard"
+	"cc-agent/host/internal/power"
 	"cc-agent/host/internal/protocol"
+	"cc-agent/host/internal/service"
+	"cc-agent/host/internal/sysinfo"
+	"cc-agent/host/internal/transport"
 )
 
 const HostVersion = "0.1.0"
 
 func main() {
-	if len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version") {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(1)
+	}
+
+	var err error
+	switch os.Args[1] {
+	case "version", "--version":
 		fmt.Printf("cc-host %s (protocol %s, %s/%s)\n", HostVersion, protocol.ProtocolVersion, runtime.GOOS, runtime.GOARCH)
 		return
+	case "pair":
+		err = cmdPair(os.Args[2:])
+	case "run":
+		err = cmdRun(os.Args[2:])
+	case "service":
+		err = cmdService(os.Args[2:])
+	case "doctor":
+		err = cmdDoctor(os.Args[2:])
+	default:
+		printUsage()
+		os.Exit(1)
 	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[cc-host] error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
 	fmt.Printf("cc-host %s (protocol %s)\n", HostVersion, protocol.ProtocolVersion)
-	fmt.Println("Usage: cc-host <pair|run|service|doctor|version>")
+	fmt.Println("Usage:")
+	fmt.Println("  cc-host pair --cloud <url> --code <code> [--name <name>] [--config <path>]")
+	fmt.Println("  cc-host run [--config <path>]")
+	fmt.Println("  cc-host service <install|uninstall|status> [--config <path>] [--user .\\<User>]")
+	fmt.Println("  cc-host doctor [--config <path>]")
+	fmt.Println("  cc-host version")
+}
+
+func cmdPair(args []string) error {
+	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
+	cloudURL := fs.String("cloud", "", "Cloud server URL (e.g. https://cc.example.com)")
+	code := fs.String("code", "", "One-time pairing code generated in Cloud Settings")
+	name := fs.String("name", "", "Friendly host name (defaults to hostname)")
+	cloneRoot := fs.String("clone-root", "", "Default repository clone root")
+	cfgPath := fs.String("config", config.DefaultPath(), "Path to host.json config file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(*cloudURL) == "" || strings.TrimSpace(*code) == "" {
+		return errors.New("--cloud and --code are required")
+	}
+
+	hostName := strings.TrimSpace(*name)
+	if hostName == "" {
+		if hn, err := os.Hostname(); err == nil && hn != "" {
+			hostName = hn
+		} else {
+			hostName = runtime.GOOS + "-host"
+		}
+	}
+
+	root := strings.TrimSpace(*cloneRoot)
+	if root == "" {
+		root = config.DefaultCloneRootForOS()
+	}
+
+	clis := sysinfo.ProbeCLIs()
+	reqBody := map[string]any{
+		"code":      strings.TrimSpace(*code),
+		"name":      hostName,
+		"os":        runtime.GOOS,
+		"arch":      runtime.GOARCH,
+		"version":   HostVersion,
+		"cloneRoot": root,
+		"clis":      clis,
+	}
+	encoded, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+
+	endpoint := strings.TrimRight(strings.TrimSpace(*cloudURL), "/") + "/api/hosts/pair"
+	httpClient := &http.Client{Timeout: 15 * time.Second}
+	resp, err := httpClient.Post(endpoint, "application/json", bytes.NewReader(encoded))
+	if err != nil {
+		return fmt.Errorf("pairing request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("pairing rejected (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+	}
+
+	var pairResp struct {
+		HostID      string `json:"hostId"`
+		DeviceToken string `json:"deviceToken"`
+		Name        string `json:"name"`
+	}
+	if err := json.Unmarshal(bodyBytes, &pairResp); err != nil {
+		return fmt.Errorf("decode pairing response: %w", err)
+	}
+	if pairResp.HostID == "" || pairResp.DeviceToken == "" {
+		return errors.New("pairing response missing hostId or deviceToken")
+	}
+
+	cfg := &config.HostConfig{
+		HostID:           pairResp.HostID,
+		Name:             pairResp.Name,
+		CloudURL:         strings.TrimRight(strings.TrimSpace(*cloudURL), "/"),
+		DeviceToken:      pairResp.DeviceToken,
+		DefaultCloneRoot: root,
+		HeartbeatSec:     15,
+	}
+	if err := config.Save(*cfgPath, cfg); err != nil {
+		return fmt.Errorf("save host config: %w", err)
+	}
+
+	fmt.Printf("[cc-host] paired successfully! hostId=%s name=%s config=%s\n", cfg.HostID, cfg.Name, *cfgPath)
+	return nil
+}
+
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	cfgPath := fs.String("config", config.DefaultPath(), "Path to host.json config file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	return service.RunMaybeAsService(ctx, func(runCtx context.Context) error {
+		return runAgentLoop(runCtx, cfg)
+	})
+}
+
+func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
+	inhibitor := power.NewInhibitor(10 * time.Minute)
+	defer func() { _ = inhibitor.ForceRelease() }()
+
+	cachedCLIs := sysinfo.ProbeCLIs()
+
+	ka := transport.DefaultKeepaliveConfig()
+	if msStr := strings.TrimSpace(os.Getenv("CC_HOST_BASE_BACKOFF_MS")); msStr != "" {
+		if ms, err := strconv.Atoi(msStr); err == nil && ms > 0 {
+			ka.BaseBackoff = time.Duration(ms) * time.Millisecond
+			ka.MaxBackoff = time.Duration(ms*8) * time.Millisecond
+		}
+	}
+
+	hbEvery := time.Duration(cfg.HeartbeatSec) * time.Second
+	if msStr := strings.TrimSpace(os.Getenv("CC_HOST_HEARTBEAT_MS")); msStr != "" {
+		if ms, err := strconv.Atoi(msStr); err == nil && ms > 0 {
+			hbEvery = time.Duration(ms) * time.Millisecond
+		}
+	}
+
+	var client *transport.Client
+	client = transport.NewClient(transport.ClientOptions{
+		Config:         cfg,
+		HostVersion:    HostVersion,
+		Keepalive:      &ka,
+		HeartbeatEvery: hbEvery,
+		MetricsProvider: func() (protocol.HostMetrics, []protocol.CLIProbeInfo) {
+			return sysinfo.CollectMetrics(cfg.DefaultCloneRoot, 0, 0, inhibitor.Active()), cachedCLIs
+		},
+		OnCommand: func(cmdCtx context.Context, frame protocol.WSFrame) {
+			// PTY & adapter commands will be dispatched here (S04+)
+			_ = cmdCtx
+			_ = frame
+		},
+	})
+
+	// Emit startup status event into replay buffer (verified end-to-end via seq/ack_seq)
+	_, _ = client.SendEvent("", "", protocol.UnifiedEventTypeStatus, map[string]any{
+		"event":   "host_started",
+		"version": HostVersion,
+		"os":      runtime.GOOS,
+		"arch":    runtime.GOARCH,
+	})
+
+	// Optional deterministic periodic event emission for E2E reconnect/replay tests
+	if msStr := strings.TrimSpace(os.Getenv("CC_HOST_EMIT_INTERVAL_MS")); msStr != "" {
+		if ms, err := strconv.Atoi(msStr); err == nil && ms >= 50 {
+			go func() {
+				ticker := time.NewTicker(time.Duration(ms) * time.Millisecond)
+				defer ticker.Stop()
+				n := 0
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						n++
+						_, _ = client.SendEvent("", "", protocol.UnifiedEventTypeStatus, map[string]any{
+							"event": "test_tick",
+							"tick":  n,
+						})
+					}
+				}
+			}()
+		}
+	}
+
+	fmt.Printf("[cc-host] starting outbound WSS loop hostId=%s cloud=%s\n", cfg.HostID, cfg.CloudURL)
+	err := client.Run(ctx)
+	if errors.Is(err, transport.ErrTokenRevoked) {
+		fmt.Fprintln(os.Stderr, "[cc-host] device token revoked; exiting cleanly.")
+		return err
+	}
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+func cmdService(args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: cc-host service <install|uninstall|status>")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("service", flag.ContinueOnError)
+	cfgPath := fs.String("config", config.DefaultPath(), "Path to host.json config file")
+	username := fs.String("user", "", "Windows service Log On As user (e.g. .\\User)")
+	password := fs.String("password", "", "Windows service account password")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "install":
+		if err := service.Install(service.InstallOptions{
+			BinaryPath: exePath,
+			ConfigPath: *cfgPath,
+			Username:   *username,
+			Password:   *password,
+		}); err != nil {
+			return err
+		}
+		fmt.Println("[cc-host] service installed successfully.")
+		return nil
+	case "uninstall":
+		if err := service.Uninstall(); err != nil {
+			return err
+		}
+		fmt.Println("[cc-host] service uninstalled successfully.")
+		return nil
+	case "status":
+		st, err := service.Status()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("installed=%v running=%v details=%s\n", st.Installed, st.Running, strings.TrimSpace(st.Details))
+		return nil
+	default:
+		return fmt.Errorf("unknown service action: %s", sub)
+	}
+}
+
+func cmdDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	cfgPath := fs.String("config", config.DefaultPath(), "Path to host.json config file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	fmt.Printf("CC-AGENT Host Doctor (%s, protocol %s)\n", HostVersion, protocol.ProtocolVersion)
+	fmt.Printf("  OS/Arch:          %s/%s\n", runtime.GOOS, runtime.GOARCH)
+	fmt.Printf("  Default Clone:    %s\n", config.DefaultCloneRootForOS())
+	fmt.Printf("  Config Path:      %s\n", *cfgPath)
+
+	if cfg, err := config.Load(*cfgPath); err == nil {
+		fmt.Printf("  Paired Host:      %s (%s -> %s)\n", cfg.HostID, cfg.Name, cfg.CloudURL)
+	} else {
+		fmt.Printf("  Paired Host:      not paired (%v)\n", err)
+	}
+
+	// Verify shutdown/reboot hard guard is active
+	res := guard.CheckCommand("shutdown -h now")
+	fmt.Printf("  Power Guard:      blocked_shutdown=%v (%s)\n", !res.Allowed, res.Rule)
+
+	fmt.Println("  Local CLIs:")
+	for _, cli := range sysinfo.ProbeCLIs() {
+		status := "missing"
+		if cli.Installed {
+			status = fmt.Sprintf("installed (%s) credDirPresent=%v", cli.Version, cli.CredentialPresent)
+		}
+		fmt.Printf("    - %-12s %s\n", cli.Kind, status)
+	}
+	return nil
 }

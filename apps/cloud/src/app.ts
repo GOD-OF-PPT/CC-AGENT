@@ -1,17 +1,40 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { PROTOCOL_VERSION } from '@cc-agent/protocol';
 import { Hono } from 'hono';
 import { createAuditRoutes } from './audit/routes.js';
-import { createAuthMiddleware, createCsrfMiddleware, type AuthEnv } from './auth/middleware.js';
+import {
+  createAuthMiddleware,
+  createCsrfMiddleware,
+  createRateLimiter,
+  type AuthEnv,
+} from './auth/middleware.js';
 import { createAuthRoutes } from './auth/routes.js';
 import type { DbHandle } from './db/index.js';
+import type { HostHub } from './hosts/hub.js';
+import { createHostRoutes, createPublicHostPairRoute } from './hosts/routes.js';
 
 export interface CloudAppOptions {
   dbHandle: DbHandle;
+  hub: HostHub;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
   rateLimitMax?: number;
+  webDistDir?: string;
 }
+
+const CONTENT_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.map': 'application/json',
+};
 
 export function createApp(options: CloudAppOptions): Hono {
   const app = new Hono();
@@ -37,12 +60,44 @@ export function createApp(options: CloudAppOptions): Hono {
     }),
   );
 
+  // Public rate-limited pairing redemption endpoint for cc-host pair
+  const publicHostApi = new Hono();
+  publicHostApi.use('/pair', createRateLimiter({ maxRequests: options.rateLimitMax ?? 30 }));
+  publicHostApi.route('/', createPublicHostPairRoute(options.dbHandle.db));
+  app.route('/api/hosts', publicHostApi);
+
   // Protected API routes (authenticated + CSRF enforced on mutations)
   const protectedApi = new Hono<AuthEnv>();
   protectedApi.use('*', createAuthMiddleware(options.dbHandle.db));
   protectedApi.use('*', createCsrfMiddleware());
   protectedApi.route('/audit-logs', createAuditRoutes(options.dbHandle.db));
+  protectedApi.route('/hosts', createHostRoutes(options.dbHandle.db, options.hub, options.publicOrigin));
   app.route('/api', protectedApi);
+
+  // Serve built PWA static assets if WEB_DIST_DIR exists (production VPS / single container)
+  const webDist = options.webDistDir ? path.resolve(options.webDistDir) : null;
+  if (webDist && fs.existsSync(webDist)) {
+    app.get('*', (c) => {
+      if (c.req.path.startsWith('/api/') || c.req.path.startsWith('/ws/')) {
+        return c.json({ error: 'Not found' }, 404);
+      }
+      const rel = c.req.path === '/' ? 'index.html' : c.req.path.replace(/^\/+/, '');
+      const candidate = path.resolve(webDist, rel);
+      const safeTarget =
+        candidate.startsWith(webDist) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
+          ? candidate
+          : path.join(webDist, 'index.html');
+      if (!fs.existsSync(safeTarget)) {
+        return c.text('Not found', 404);
+      }
+      const ext = path.extname(safeTarget).toLowerCase();
+      const body = fs.readFileSync(safeTarget);
+      return new Response(body, {
+        status: 200,
+        headers: { 'content-type': CONTENT_TYPES[ext] ?? 'application/octet-stream' },
+      });
+    });
+  }
 
   return app;
 }

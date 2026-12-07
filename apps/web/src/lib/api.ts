@@ -1,3 +1,5 @@
+import type { CLIProbeInfo, HostMetrics } from '@cc-agent/protocol';
+
 export interface UserPreferences {
   theme: 'dark' | 'light';
   defaultCloneRootWindows: string;
@@ -44,6 +46,29 @@ export interface AuditLogItem {
   ip: string | null;
   userAgent: string | null;
   createdAt: string;
+}
+
+export interface HostItem {
+  id: string;
+  name: string;
+  os: string;
+  arch: string;
+  version: string;
+  online: boolean;
+  lastSeenAt: string | null;
+  lastAckSeq: number;
+  metrics: Partial<HostMetrics>;
+  clis: CLIProbeInfo[];
+  cloneRoot: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+export interface PairingCodeResponse {
+  id: string;
+  code: string;
+  expiresAt: string;
+  cliCommand: string;
 }
 
 let currentCsrfToken: string | null = null;
@@ -218,5 +243,42 @@ export const authApi = {
 
   listAuditLogs(limit = 50) {
     return apiFetch<{ items: AuditLogItem[] }>(`/api/audit-logs?limit=${limit}`);
+  },
+};
+
+export const hostsApi = {
+  list() {
+    return apiFetch<{ items: HostItem[] }>('/api/hosts');
+  },
+
+  createPairingCode(labelHint?: string) {
+    return apiFetch<PairingCodeResponse>('/api/hosts/pairing-codes', {
+      method: 'POST',
+      body: JSON.stringify(labelHint ? { labelHint } : {}),
+    });
+  },
+
+  update(id: string, patch: { name?: string; cloneRoot?: string }) {
+    return apiFetch<{ ok: true }>(`/api/hosts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  revoke(id: string) {
+    return apiFetch<{ ok: true; revokedAt: string }>(`/api/hosts/${encodeURIComponent(id)}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
+  rotateToken(id: string) {
+    return apiFetch<{ ok: true; hostId: string; deviceToken: string }>(
+      `/api/hosts/${encodeURIComponent(id)}/rotate-token`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
   },
 };

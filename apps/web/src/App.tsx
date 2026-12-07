@@ -1,8 +1,11 @@
-import { PROTOCOL_VERSION } from '@cc-agent/protocol';
-import { useEffect, useState } from 'react';
-import { authApi, type AuthUser } from './lib/api';
+import type { HostStatusEvent } from '@cc-agent/protocol';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AppShell, type NavTab } from './components/layout/AppShell';
+import { Card } from './components/ui/primitives';
 import { LoginPage } from './features/auth/LoginPage';
-import { Badge, Button, Card, HarnessBadge, ThemeToggle } from './components/ui/primitives';
+import { SettingsPage } from './features/settings/SettingsPage';
+import { authApi, hostsApi, type AuthUser, type HostItem } from './lib/api';
+import { CloudWSClient } from './lib/ws';
 
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -12,15 +15,34 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [bootstrapped, setBootstrapped] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [hosts, setHosts] = useState<HostItem[]>([]);
+  const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<NavTab>('settings');
+  const [wsConnected, setWsConnected] = useState(false);
+  const wsRef = useRef<CloudWSClient | null>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     try {
       localStorage.setItem('cc_theme', theme);
     } catch {
-      // ignore storage errors in restricted contexts
+      // ignore storage errors
     }
   }, [theme]);
+
+  const refreshHosts = useCallback(async () => {
+    try {
+      const res = await hostsApi.list();
+      setHosts(res.items);
+      setSelectedHostId((prev) => {
+        if (prev && res.items.some((h) => h.id === prev && !h.revokedAt)) return prev;
+        const online = res.items.find((h) => h.online && !h.revokedAt);
+        return online?.id ?? res.items.find((h) => !h.revokedAt)?.id ?? null;
+      });
+    } catch {
+      // ignore
+    }
+  }, []);
 
   useEffect(() => {
     authApi
@@ -32,11 +54,52 @@ export function App() {
           setTheme(res.user.preferences.theme);
         }
       })
-      .catch(() => {
-        // leave unauthenticated
-      })
+      .catch(() => {})
       .finally(() => setLoading(false));
   }, []);
+
+  useEffect(() => {
+    if (!user) {
+      wsRef.current?.disconnect();
+      wsRef.current = null;
+      return;
+    }
+
+    void refreshHosts();
+    const ws = new CloudWSClient();
+    wsRef.current = ws;
+    const unsubStatus = ws.onStatus(setWsConnected);
+    const unsubFrame = ws.onFrame((frame) => {
+      if (frame.type === 'host.status' && frame.payload) {
+        const ev = frame.payload as HostStatusEvent;
+        setHosts((prev) => {
+          const exists = prev.some((h) => h.id === ev.hostId);
+          if (!exists) {
+            void refreshHosts();
+            return prev;
+          }
+          return prev.map((h) =>
+            h.id === ev.hostId
+              ? {
+                  ...h,
+                  online: ev.online,
+                  lastSeenAt: ev.lastSeenAt ?? h.lastSeenAt,
+                  metrics: ev.metrics ?? h.metrics,
+                  clis: ev.clis ?? h.clis,
+                }
+              : h,
+          );
+        });
+      }
+    });
+    ws.connect();
+
+    return () => {
+      unsubStatus();
+      unsubFrame();
+      ws.disconnect();
+    };
+  }, [user, refreshHosts]);
 
   function toggleTheme() {
     const next = theme === 'dark' ? 'light' : 'dark';
@@ -49,6 +112,7 @@ export function App() {
   async function handleLogout() {
     await authApi.logout();
     setUser(null);
+    setHosts([]);
   }
 
   if (loading) {
@@ -74,30 +138,36 @@ export function App() {
   }
 
   return (
-    <div className="cc-shell">
-      <header className="cc-appbar">
-        <div className="cc-appbar-left">
-          <div className="cc-brand-mark">CC</div>
-          <strong style={{ color: 'var(--ink)' }}>CC-AGENT</strong>
-          <Badge tone="blue">Protocol v{PROTOCOL_VERSION}</Badge>
-        </div>
-        <div className="cc-appbar-right">
-          <ThemeToggle theme={theme} onToggle={toggleTheme} />
-          <Button size="sm" onClick={handleLogout}>
-            退出登录
-          </Button>
-        </div>
-      </header>
-      <main className="cc-main">
-        <Card title={`欢迎回来，${user.displayName}`} subtitle="认证与设计系统基座已就绪">
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <HarnessBadge kind="codex" />
-            <HarnessBadge kind="claude" />
-            <HarnessBadge kind="droid" />
-            <HarnessBadge kind="antigravity" />
-          </div>
+    <AppShell
+      user={user}
+      theme={theme}
+      wsConnected={wsConnected}
+      hosts={hosts}
+      selectedHostId={selectedHostId}
+      activeTab={activeTab}
+      onSelectTab={setActiveTab}
+      onSelectHost={setSelectedHostId}
+      onToggleTheme={toggleTheme}
+      onLogout={handleLogout}
+    >
+      {activeTab === 'settings' ? (
+        <SettingsPage
+          user={user}
+          hosts={hosts}
+          onRefreshHosts={refreshHosts}
+          onUserUpdated={setUser}
+        />
+      ) : activeTab === 'terminal' ? (
+        <Card title="远程终端 (PTY)" subtitle="将在 S04 中挂载跨平台 ConPTY / Unix PTY 与 xterm.js">
+          <p style={{ color: 'var(--dim)', margin: 0 }}>
+            当前选中主机：{selectedHostId || '未选择'}
+          </p>
         </Card>
-      </main>
-    </div>
+      ) : (
+        <Card title="添加到主屏幕 (PWA)" subtitle="将在 S04 中启用完整 iOS PWA 引导与离线壳">
+          <p style={{ color: 'var(--dim)', margin: 0 }}>敬请期待下一切片 S04。</p>
+        </Card>
+      )}
+    </AppShell>
   );
 }
