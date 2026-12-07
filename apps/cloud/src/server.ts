@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { getRequestListener } from '@hono/node-server';
 import { createApp } from './app.js';
@@ -8,6 +9,10 @@ export interface CloudServerOptions {
   host?: string;
   databaseUrl?: string;
   dbHandle?: DbHandle;
+  bootstrapToken?: string;
+  sessionSecret?: string;
+  publicOrigin?: string;
+  rateLimitMax?: number;
 }
 
 export interface RunningCloudServer {
@@ -15,6 +20,7 @@ export interface RunningCloudServer {
   dbHandle: DbHandle;
   port: number;
   url: string;
+  bootstrapToken: string;
   close(): Promise<void>;
 }
 
@@ -25,7 +31,24 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     (await createDb(options.databaseUrl ?? process.env.DATABASE_URL ?? 'pglite://./.data/pglite'));
   await dbHandle.ensureSchema();
 
-  const app = createApp({ dbHandle });
+  const bootstrapToken =
+    options.bootstrapToken ??
+    process.env.BOOTSTRAP_TOKEN?.trim() ??
+    crypto.randomBytes(24).toString('hex');
+
+  const sessionSecret =
+    options.sessionSecret ??
+    process.env.SESSION_SECRET?.trim() ??
+    crypto.randomBytes(32).toString('hex');
+
+  const app = createApp({
+    dbHandle,
+    bootstrapToken,
+    sessionSecret,
+    publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),
+    rateLimitMax: options.rateLimitMax,
+  });
+
   const listener = getRequestListener(app.fetch);
   const server = http.createServer(listener);
 
@@ -49,6 +72,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     dbHandle,
     port: actualPort,
     url,
+    bootstrapToken,
     close: async () => {
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
@@ -68,6 +92,9 @@ if (isMain) {
   startCloudServer()
     .then((running) => {
       console.log(`[cc-cloud] listening on ${running.url} (driver=${running.dbHandle.driver})`);
+      if (!process.env.BOOTSTRAP_TOKEN) {
+        console.log(`[cc-cloud] initial single-owner BOOTSTRAP_TOKEN: ${running.bootstrapToken}`);
+      }
     })
     .catch((err) => {
       console.error('[cc-cloud] failed to start:', err);
