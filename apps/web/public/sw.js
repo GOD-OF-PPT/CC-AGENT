@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cc-agent-shell-v1';
+const CACHE_NAME = 'cc-agent-shell-v2';
 const SHELL_URLS = ['/', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -21,11 +21,47 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  // Never intercept API or WebSocket traffic
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws/')) {
     return;
   }
   event.respondWith(
     fetch(req).catch(() => caches.match(req).then((hit) => hit || caches.match('/'))),
+  );
+});
+
+// Web Push notification handler with deep-link payload (FR-NTF-01 / FR-NTF-03)
+self.addEventListener('push', (event) => {
+  let data = { title: 'CC-AGENT 通知', body: '有新的待审批请求', url: '/' };
+  if (event.data) {
+    try {
+      data = { ...data, ...event.data.json() };
+    } catch {
+      data.body = event.data.text() || data.body;
+    }
+  }
+  event.waitUntil(
+    self.registration.showNotification(data.title, {
+      body: data.body,
+      icon: '/icon.svg',
+      badge: '/icon.svg',
+      tag: data.tag || 'cc-agent-alert',
+      data: { url: data.url || '/' },
+    }),
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if ('focus' in client) {
+          client.navigate(targetUrl);
+          return client.focus();
+        }
+      }
+      return self.clients.openWindow(targetUrl);
+    }),
   );
 });

@@ -1,0 +1,63 @@
+package policy
+
+import (
+	"path/filepath"
+	"testing"
+
+	"cc-agent/host/internal/protocol"
+)
+
+func TestPolicyFourTierMatrixAndHardGuard(t *testing.T) {
+	wt := filepath.Join(t.TempDir(), "wt-1")
+	outside := filepath.Join(filepath.Dir(wt), "outside.txt")
+
+	// 1. Power guard is NEVER overridable even in full_auto
+	d := Evaluate(protocol.PermissionLevelFullAuto, wt, nil, "Bash", "shutdown -h now", "")
+	if d.Action != "deny" || d.Category != "power_guard" {
+		t.Fatalf("expected power_guard deny in full_auto, got %+v", d)
+	}
+
+	// 2. auto_in_worktree allows normal edits & tests inside worktree
+	d = Evaluate(protocol.PermissionLevelAutoInWorktree, wt, nil, "Bash", "pnpm test", "")
+	if d.Action != "allow" {
+		t.Fatalf("expected pnpm test allowed in auto_in_worktree, got %+v", d)
+	}
+
+	// 3. auto_in_worktree suspends on high-risk git push, rm -rf, network install, out-of-worktree write
+	for _, tc := range []struct {
+		cmd  string
+		path string
+		cat  string
+	}{
+		{"git push origin agent/t-142", "", "git_push"},
+		{"rm -rf /tmp/foo", "", "destructive_delete"},
+		{"pnpm exec playwright install chromium", "", "network_install"},
+		{"", outside, "out_of_worktree"},
+		{"sudo systemctl restart ssh", "", "system_config"},
+	} {
+		res := Evaluate(protocol.PermissionLevelAutoInWorktree, wt, nil, "Bash", tc.cmd, tc.path)
+		if res.Action != "ask" || res.Category != tc.cat {
+			t.Fatalf("case (%q, %q): expected ask/%s, got %+v", tc.cmd, tc.path, tc.cat, res)
+		}
+	}
+
+	// 4. read_only blocks writes/commands but allows safe reads
+	d = Evaluate(protocol.PermissionLevelReadOnly, wt, nil, "Write", "", filepath.Join(wt, "a.ts"))
+	if d.Action != "deny" {
+		t.Fatalf("expected write denied in read_only, got %+v", d)
+	}
+	d = Evaluate(protocol.PermissionLevelReadOnly, wt, nil, "Read", "", filepath.Join(wt, "a.ts"))
+	if d.Action != "allow" {
+		t.Fatalf("expected read allowed in read_only, got %+v", d)
+	}
+
+	// 5. approve_writes respects project safeCommands allowlist
+	d = Evaluate(protocol.PermissionLevelApproveWrites, wt, []string{"go test"}, "Bash", "go test ./...", "")
+	if d.Action != "allow" {
+		t.Fatalf("expected allowlisted command allowed in approve_writes, got %+v", d)
+	}
+	d = Evaluate(protocol.PermissionLevelApproveWrites, wt, []string{"go test"}, "Bash", "npm run build", "")
+	if d.Action != "ask" {
+		t.Fatalf("expected non-allowlisted command to ask in approve_writes, got %+v", d)
+	}
+}

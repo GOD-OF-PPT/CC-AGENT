@@ -22,6 +22,7 @@ import (
 	"cc-agent/host/internal/config"
 	"cc-agent/host/internal/gitops"
 	"cc-agent/host/internal/guard"
+	"cc-agent/host/internal/policy"
 	"cc-agent/host/internal/power"
 	"cc-agent/host/internal/protocol"
 	hostpty "cc-agent/host/internal/pty"
@@ -221,6 +222,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 			})
 		},
 	)
+	adapterMgr.SetPolicyEvaluator(policy.Evaluate)
 	adapterMgr.Register(codex.New())
 	defer adapterMgr.CloseAll()
 

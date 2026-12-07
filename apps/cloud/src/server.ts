@@ -2,9 +2,11 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { getRequestListener } from '@hono/node-server';
 import { createApp } from './app.js';
+import { ApprovalService } from './approvals/routes.js';
 import { createDb, type DbHandle } from './db/index.js';
 import { HostHub } from './hosts/hub.js';
 import { PtyRelay } from './pty/relay.js';
+import { PushService } from './push/service.js';
 import { SessionService } from './sessions/service.js';
 import { TaskService } from './tasks/service.js';
 
@@ -51,6 +53,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const hub = new HostHub(dbHandle.db);
   const ptyRelay = new PtyRelay(dbHandle.db, hub);
   ptyRelay.attach();
+  const pushService = new PushService(dbHandle.db);
+  const approvalService = new ApprovalService(dbHandle.db, hub, pushService);
   const taskService = new TaskService(dbHandle.db, hub);
   const sessionService = new SessionService(dbHandle.db, hub);
   taskService.setOnTaskDispatched(async (task, project) => {
@@ -64,6 +68,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     hub,
     taskService,
     sessionService,
+    approvalService,
+    pushService,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),

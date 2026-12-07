@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PROTOCOL_VERSION } from '@cc-agent/protocol';
 import { Hono } from 'hono';
+import { createApprovalRoutes, type ApprovalService } from './approvals/routes.js';
 import { createAuditRoutes } from './audit/routes.js';
 import {
   createAuthMiddleware,
@@ -14,6 +15,7 @@ import type { DbHandle } from './db/index.js';
 import type { HostHub } from './hosts/hub.js';
 import { createHostRoutes, createPublicHostPairRoute } from './hosts/routes.js';
 import { createProjectRoutes } from './projects/routes.js';
+import { createPushRoutes, type PushService } from './push/service.js';
 import type { SessionService } from './sessions/service.js';
 import { createTaskRoutes } from './tasks/routes.js';
 import type { TaskService } from './tasks/service.js';
@@ -23,6 +25,8 @@ export interface CloudAppOptions {
   hub: HostHub;
   taskService: TaskService;
   sessionService: SessionService;
+  approvalService: ApprovalService;
+  pushService: PushService;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
@@ -80,6 +84,8 @@ export function createApp(options: CloudAppOptions): Hono {
   protectedApi.route('/hosts', createHostRoutes(options.dbHandle.db, options.hub, options.publicOrigin));
   protectedApi.route('/projects', createProjectRoutes(options.dbHandle.db));
   protectedApi.route('/tasks', createTaskRoutes(options.dbHandle.db, options.taskService, options.sessionService));
+  protectedApi.route('/approvals', createApprovalRoutes(options.dbHandle.db, options.approvalService));
+  protectedApi.route('/push', createPushRoutes(options.dbHandle.db, options.pushService));
   app.route('/api', protectedApi);
 
   // Serve built PWA static assets if WEB_DIST_DIR exists (production VPS / single container)

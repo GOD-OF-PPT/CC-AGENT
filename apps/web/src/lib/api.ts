@@ -1,4 +1,13 @@
-import type { CLIProbeInfo, HostMetrics } from '@cc-agent/protocol';
+import type {
+  ApprovalDecisionKind,
+  CLIProbeInfo,
+  GitDiffFile,
+  HarnessKind,
+  HostMetrics,
+  PermissionLevel,
+  TaskStatus,
+  WorktreeMode,
+} from '@cc-agent/protocol';
 
 export interface UserPreferences {
   theme: 'dark' | 'light';
@@ -280,5 +289,216 @@ export const hostsApi = {
         body: JSON.stringify({}),
       },
     );
+  },
+};
+
+export interface ProjectItem {
+  id: string;
+  hostId: string;
+  name: string;
+  repoPath: string;
+  defaultBranch: string;
+  safeCommands: string[];
+  createdAt: string;
+}
+
+export interface TaskItem {
+  id: string;
+  projectId: string;
+  hostId: string;
+  title: string;
+  description: string;
+  status: TaskStatus;
+  mode: WorktreeMode;
+  branchName: string | null;
+  worktreePath: string | null;
+  baseBranch: string;
+  harness: HarnessKind;
+  model: string;
+  effort: string;
+  permissionLevel: PermissionLevel;
+  queueOrder: number;
+  queuedOffline: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DiffCommentItem {
+  id: string;
+  taskId: string;
+  filePath: string;
+  lineNumber: number;
+  side: string;
+  body: string;
+  sentToAgent: boolean;
+  createdAt: string;
+}
+
+export interface TaskDetailResponse {
+  task: TaskItem;
+  sessions: Array<{
+    id: string;
+    harness: HarnessKind;
+    model: string;
+    effort: string;
+    status: string;
+    externalThreadId: string | null;
+    parentSessionId: string | null;
+    handoffSummary: string | null;
+  }>;
+  events: Array<{
+    id: string;
+    seq: number;
+    sessionId: string | null;
+    eventType: string;
+    payload: Record<string, unknown>;
+    createdAt: string;
+  }>;
+  approvals: Array<{
+    id: string;
+    taskId: string;
+    sessionId: string;
+    hostId: string;
+    harness: HarnessKind;
+    category: string;
+    title: string;
+    commandText: string | null;
+    filePath: string | null;
+    status: 'pending' | 'allowed' | 'denied';
+    decisionNote: string | null;
+    requestedAt: string;
+    resolvedAt: string | null;
+  }>;
+  comments: DiffCommentItem[];
+  artifacts: Array<{ id: string; kind: string; title: string; filePath: string | null; createdAt: string }>;
+  switches: Array<{
+    id: string;
+    fromHarness: HarnessKind;
+    toHarness: HarnessKind;
+    reason: string;
+    handoffMarkdown: string;
+    createdAt: string;
+  }>;
+}
+
+export const projectsApi = {
+  list(hostId?: string) {
+    const qs = hostId ? `?hostId=${encodeURIComponent(hostId)}` : '';
+    return apiFetch<{ items: ProjectItem[] }>(`/api/projects${qs}`);
+  },
+  create(payload: { hostId: string; name: string; repoPath: string; defaultBranch?: string; safeCommands?: string[] }) {
+    return apiFetch<ProjectItem>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  delete(id: string) {
+    return apiFetch<{ ok: true }>(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+};
+
+export const tasksApi = {
+  list(params?: { q?: string; hostId?: string; projectId?: string; status?: string }) {
+    const sp = new URLSearchParams();
+    if (params?.q) sp.set('q', params.q);
+    if (params?.hostId) sp.set('hostId', params.hostId);
+    if (params?.projectId) sp.set('projectId', params.projectId);
+    if (params?.status) sp.set('status', params.status);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    return apiFetch<{ items: TaskItem[] }>(`/api/tasks${qs}`);
+  },
+  create(payload: {
+    projectId: string;
+    title: string;
+    description?: string;
+    mode?: WorktreeMode;
+    harness?: HarnessKind;
+    model?: string;
+    effort?: string;
+    permissionLevel?: PermissionLevel;
+  }) {
+    return apiFetch<TaskItem>('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
+  },
+  detail(id: string) {
+    return apiFetch<TaskDetailResponse>(`/api/tasks/${encodeURIComponent(id)}`);
+  },
+  sendMessage(id: string, prompt: string, attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>) {
+    return apiFetch<{ sessionId: string }>(`/api/tasks/${encodeURIComponent(id)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ prompt, attachments }),
+    });
+  },
+  interrupt(id: string) {
+    return apiFetch<{ ok: true }>(`/api/tasks/${encodeURIComponent(id)}/interrupt`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+  diff(id: string) {
+    return apiFetch<{ files: GitDiffFile[]; totalAdditions: number; totalDeletions: number }>(
+      `/api/tasks/${encodeURIComponent(id)}/diff`,
+    );
+  },
+  files(id: string) {
+    return apiFetch<{ items: Array<{ path: string; isDir: boolean; size: number }> }>(
+      `/api/tasks/${encodeURIComponent(id)}/files`,
+    );
+  },
+  readFile(id: string, filePath: string) {
+    return apiFetch<{ path: string; content: string; size: number; truncated: boolean }>(
+      `/api/tasks/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`,
+    );
+  },
+  finish(id: string, action: 'commit' | 'merge' | 'discard', commitMessage?: string) {
+    return apiFetch<{ ok: true; status: string }>(`/api/tasks/${encodeURIComponent(id)}/finish`, {
+      method: 'POST',
+      body: JSON.stringify({ action, commitMessage }),
+    });
+  },
+  addComment(id: string, payload: { filePath: string; lineNumber: number; side?: string; body: string }) {
+    return apiFetch<DiffCommentItem>(`/api/tasks/${encodeURIComponent(id)}/comments`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  sendComments(id: string) {
+    return apiFetch<{ ok: true; sentCount: number }>(`/api/tasks/${encodeURIComponent(id)}/comments/send`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+  switchExecutor(id: string, payload: { targetHarness: HarnessKind; targetModel?: string; targetEffort?: string; reason?: string }) {
+    return apiFetch<{ ok: true; sessionId: string; handoffPath: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/switch-executor`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+};
+
+export const approvalsApi = {
+  list(status?: string) {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return apiFetch<{ items: TaskDetailResponse['approvals'] }>(`/api/approvals${qs}`);
+  },
+  decide(id: string, decision: ApprovalDecisionKind, note?: string) {
+    return apiFetch<{ ok: true; status: string }>(`/api/approvals/${encodeURIComponent(id)}/decide`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, note }),
+    });
+  },
+};
+
+export const pushApi = {
+  vapidPublicKey() {
+    return apiFetch<{ publicKey: string }>('/api/push/vapid-public-key');
+  },
+  subscribe(sub: { endpoint: string; keys: { p256dh: string; auth: string } }) {
+    return apiFetch<{ ok: true; id: string }>('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify(sub),
+    });
   },
 };

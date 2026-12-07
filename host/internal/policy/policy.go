@@ -1,0 +1,167 @@
+package policy
+
+import (
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"cc-agent/host/internal/adapters"
+	"cc-agent/host/internal/guard"
+	"cc-agent/host/internal/protocol"
+)
+
+var (
+	reDestructiveDelete = regexp.MustCompile(`(?i)(\brm\s+-[a-z]*[rf][a-z]*\b|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-z]*f|\bremove-item\b.*(-recurse|-force)|\brmdir\s+/s\b|\bdel\s+/[sqf])`)
+	reGitPush           = regexp.MustCompile(`(?i)\bgit\s+push\b`)
+	reNetworkInstall    = regexp.MustCompile(`(?i)((curl|wget)\b[^|]*\|\s*(sh|bash|zsh|pwsh|powershell)|\b(npm|pnpm|yarn)\s+(i|install|add)\s+(-g|--global)\b|\bpip3?\s+install\b|\bbrew\s+install\b|\bapt(-get)?\s+install\b|\bplaywright\s+install\b|\b(choco|winget)\s+install\b)`)
+	reSystemConfig      = regexp.MustCompile(`(?i)(\bsudo\b|\blaunchctl\b|\bsystemctl\b|\bsc\.exe\b|\breg\s+(add|delete)\b|/etc/|/Library/Launch|C:\\Windows\\System32)`)
+)
+
+// Evaluate applies the unified 4-tier permission matrix plus non-overridable
+// FR-HOST-06 power guard, FR-PRM-03 high-risk classification, and FR-PRM-04 safe allowlist.
+func Evaluate(
+	level protocol.PermissionLevel,
+	worktreeRoot string,
+	safeCommands []string,
+	toolName string,
+	commandText string,
+	targetPath string,
+) adapters.PolicyDecision {
+	cmd := strings.TrimSpace(commandText)
+	path := strings.TrimSpace(targetPath)
+
+	// Layer 0: Non-overridable power/shutdown guard (applies even in full_auto!)
+	if cmd != "" {
+		if dec := guard.CheckCommand(cmd); !dec.Allowed {
+			return adapters.PolicyDecision{
+				Action:   "deny",
+				Category: "power_guard",
+				Reason:   dec.Reason,
+			}
+		}
+	}
+
+	// Layer 1: High-risk operation classification (FR-PRM-03)
+	highRiskCat, highRiskReason := classifyHighRisk(worktreeRoot, cmd, path)
+
+	// Layer 2: Project safe-command allowlist (FR-PRM-04)
+	isSafeAllowlisted := cmd != "" && matchesAllowlist(cmd, safeCommands)
+
+	// Layer 3: 4-tier matrix (FR-PRM-01)
+	switch level {
+	case protocol.PermissionLevelReadOnly:
+		if isReadOnlyTool(toolName, cmd) && highRiskCat == "" {
+			return adapters.PolicyDecision{Action: "allow", Category: "read_only_safe"}
+		}
+		return adapters.PolicyDecision{
+			Action:   "deny",
+			Category: "read_only",
+			Reason:   "writes and command execution are blocked in read_only mode",
+		}
+
+	case protocol.PermissionLevelApproveWrites:
+		if isReadOnlyTool(toolName, cmd) && highRiskCat == "" {
+			return adapters.PolicyDecision{Action: "allow", Category: "read_only_safe"}
+		}
+		if isSafeAllowlisted && highRiskCat == "" {
+			return adapters.PolicyDecision{Action: "allow", Category: "safe_allowlist"}
+		}
+		cat := highRiskCat
+		reason := highRiskReason
+		if cat == "" {
+			cat = "write_or_exec"
+			reason = "approve_writes mode requires confirmation for writes and shell commands"
+		}
+		return adapters.PolicyDecision{Action: "ask", Category: cat, Reason: reason}
+
+	case protocol.PermissionLevelAutoInWorktree:
+		if highRiskCat != "" {
+			return adapters.PolicyDecision{Action: "ask", Category: highRiskCat, Reason: highRiskReason}
+		}
+		return adapters.PolicyDecision{Action: "allow", Category: "worktree_auto"}
+
+	case protocol.PermissionLevelFullAuto:
+		return adapters.PolicyDecision{Action: "allow", Category: "full_auto"}
+
+	default:
+		if highRiskCat != "" {
+			return adapters.PolicyDecision{Action: "ask", Category: highRiskCat, Reason: highRiskReason}
+		}
+		return adapters.PolicyDecision{Action: "allow", Category: "worktree_auto"}
+	}
+}
+
+func classifyHighRisk(worktreeRoot, cmd, targetPath string) (string, string) {
+	if targetPath != "" && worktreeRoot != "" && !isInsideDir(worktreeRoot, targetPath) {
+		return "out_of_worktree", "target path escapes task worktree boundary"
+	}
+	if cmd == "" {
+		return "", ""
+	}
+	if reGitPush.MatchString(cmd) {
+		return "git_push", "pushing to remote repository requires explicit approval"
+	}
+	if reDestructiveDelete.MatchString(cmd) {
+		return "destructive_delete", "destructive delete/reset command requires explicit approval"
+	}
+	if reNetworkInstall.MatchString(cmd) {
+		return "network_install", "network package or binary installation requires explicit approval"
+	}
+	if reSystemConfig.MatchString(cmd) {
+		return "system_config", "system-level configuration or privileged command requires explicit approval"
+	}
+	return "", ""
+}
+
+func matchesAllowlist(cmd string, allowlist []string) bool {
+	low := strings.ToLower(strings.TrimSpace(cmd))
+	for _, entry := range allowlist {
+		e := strings.ToLower(strings.TrimSpace(entry))
+		if e == "" {
+			continue
+		}
+		if low == e || strings.HasPrefix(low, e+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+func isReadOnlyTool(toolName, cmd string) bool {
+	lowTool := strings.ToLower(toolName)
+	if lowTool == "read" || lowTool == "glob" || lowTool == "grep" || lowTool == "ls" || lowTool == "view_file" {
+		return true
+	}
+	if cmd == "" {
+		return false
+	}
+	lowCmd := strings.ToLower(strings.TrimSpace(cmd))
+	for _, prefix := range []string{"git status", "git diff", "git log", "ls", "pwd", "cat "} {
+		if lowCmd == prefix || strings.HasPrefix(lowCmd, prefix+" ") || strings.HasPrefix(lowCmd, prefix) {
+			if !strings.ContainsAny(lowCmd, "|&;><`$") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isInsideDir(root, candidate string) bool {
+	absRoot, err1 := filepath.Abs(root)
+	if err1 != nil {
+		return false
+	}
+	target := candidate
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(absRoot, target)
+	}
+	absTarget, err2 := filepath.Abs(target)
+	if err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
