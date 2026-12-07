@@ -551,6 +551,28 @@ export const tasksApi = {
       { method: 'POST', body: JSON.stringify(payload) },
     );
   },
+  generateImage(id: string, payload: { prompt: string; refs?: string[]; size?: string; n?: number }) {
+    return apiFetch<{ ok: true; sessionId: string; backend: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/capabilities/generate-image`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+  adoptArtifact(id: string, artifactId: string) {
+    return apiFetch<{ ok: true; id: string; status: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/adopt`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+  },
+  implementArtifact(
+    id: string,
+    artifactId: string,
+    payload: { targetHarness?: HarnessKind; targetModel?: string; prompt?: string } = {},
+  ) {
+    return apiFetch<{ ok: true; sessionId: string; harness: HarnessKind }>(
+      `/api/tasks/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/implement`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
 };
 
 export const approvalsApi = {

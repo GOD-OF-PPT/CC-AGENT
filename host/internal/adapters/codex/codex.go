@@ -2,13 +2,17 @@ package codex
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"cc-agent/host/internal/adapters"
+	"cc-agent/host/internal/gitops"
 	"cc-agent/host/internal/protocol"
 	"cc-agent/host/internal/redact"
 	"cc-agent/host/internal/rpc"
@@ -381,6 +385,7 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 	case "item/started":
 		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, json.RawMessage(msg.Params))
 	case "item/completed":
+		s.handleItemCompleted(msg.Params)
 		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolResult, json.RawMessage(msg.Params))
 	case "thread/tokenUsage/updated":
 		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeUsage, json.RawMessage(msg.Params))
@@ -416,6 +421,115 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 		} else {
 			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, json.RawMessage(msg.Params))
 		}
+	}
+}
+
+func (s *codexSession) handleItemCompleted(raw json.RawMessage) {
+	var env struct {
+		Item struct {
+			Type      string `json:"type"`
+			SavedPath string `json:"savedPath"`
+			Prompt    string `json:"prompt"`
+			Failure   *struct {
+				Type               string `json:"type"`
+				UsageLimitExceeded bool   `json:"usageLimitExceeded"`
+				ResetsAt           int64  `json:"resetsAt"`
+				Message            string `json:"message"`
+			} `json:"failure"`
+		} `json:"item"`
+		Type      string `json:"type"`
+		SavedPath string `json:"savedPath"`
+		Prompt    string `json:"prompt"`
+	}
+	if json.Unmarshal(raw, &env) != nil {
+		return
+	}
+
+	itemType := strings.ToLower(env.Item.Type)
+	if itemType == "" {
+		itemType = strings.ToLower(env.Type)
+	}
+	if itemType != "imagegeneration" && itemType != "image_generation" && env.Item.SavedPath == "" && env.SavedPath == "" {
+		return
+	}
+
+	if env.Item.Failure != nil && (env.Item.Failure.UsageLimitExceeded || strings.Contains(strings.ToLower(env.Item.Failure.Type), "usagelimit")) {
+		resetISO := ""
+		if env.Item.Failure.ResetsAt > 0 {
+			resetISO = time.Unix(env.Item.Failure.ResetsAt, 0).UTC().Format(time.RFC3339)
+		}
+		if s.cb.OnQuotaUpdate != nil {
+			s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
+				Harness:     protocol.HarnessKindCodex,
+				ModelKey:    "gpt-image",
+				UsedPercent: 100,
+				Status:      protocol.QuotaStatusExhausted,
+				ResetAt:     resetISO,
+				Source:      "passive_event",
+				Detail:      raw,
+			})
+		}
+		if s.cb.Emit != nil {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(raw))
+		}
+		return
+	}
+
+	savedPath := env.Item.SavedPath
+	if savedPath == "" {
+		savedPath = env.SavedPath
+	}
+	if savedPath == "" {
+		return
+	}
+
+	// Copy generated image into `<worktree>/.agents/task/assets/` (FR-CAP-02, FR-CAP-03)
+	srcPath := savedPath
+	if !filepath.IsAbs(srcPath) && s.params.WorktreePath != "" {
+		srcPath = filepath.Join(s.params.WorktreePath, srcPath)
+	}
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		return
+	}
+
+	baseName := filepath.Base(srcPath)
+	if baseName == "" || baseName == "." {
+		baseName = fmt.Sprintf("design-%d.png", time.Now().UnixMilli())
+	}
+	relAssetPath := ".agents/task/assets/" + baseName
+	destPath := srcPath
+	if s.params.WorktreePath != "" {
+		_ = gitops.EnsureAgentsExclude(s.params.WorktreePath)
+		assetsDir := filepath.Join(s.params.WorktreePath, ".agents", "task", "assets")
+		if os.MkdirAll(assetsDir, 0o755) == nil {
+			destPath = filepath.Join(assetsDir, baseName)
+			if filepath.Clean(destPath) != filepath.Clean(srcPath) {
+				_ = os.WriteFile(destPath, data, 0o644)
+			}
+		}
+	}
+
+	b64 := ""
+	if len(data) <= 4*1024*1024 {
+		b64 = base64.StdEncoding.EncodeToString(data)
+	}
+	promptText := env.Item.Prompt
+	if promptText == "" {
+		promptText = env.Prompt
+	}
+
+	if s.cb.Emit != nil {
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeFileChange, map[string]any{
+			"artifactKind": "image",
+			"savedPath":    destPath,
+			"relAssetPath": relAssetPath,
+			"fileName":     baseName,
+			"mimeType":     "image/png",
+			"dataBase64":   b64,
+			"prompt":       redact.String(promptText),
+			"backend":      "codex-builtin",
+		})
 	}
 }
 

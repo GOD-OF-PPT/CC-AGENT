@@ -17,6 +17,7 @@ import {
   tasks,
   type TaskRow,
 } from '../db/schema.js';
+import type { ImageCapabilityService } from '../capabilities/image.js';
 import type { ContextService } from '../context/service.js';
 import type { GithubService } from '../github/routes.js';
 import type { SessionService } from '../sessions/service.js';
@@ -112,6 +113,26 @@ const writeArtifactSchema = z.object({
   isBase64: z.boolean().optional(),
 });
 
+const generateImageSchema = z.object({
+  prompt: z.string().min(1).max(4000),
+  refs: z.array(z.string()).optional(),
+  size: z.string().max(40).optional(),
+  n: z.number().int().min(1).max(4).optional(),
+});
+
+const editImageSchema = z.object({
+  imagePath: z.string().min(1).max(400),
+  prompt: z.string().min(1).max(4000),
+  maskPath: z.string().max(400).optional(),
+});
+
+const implementImageSchema = z.object({
+  targetHarness: z.enum(HARNESS_KINDS).optional(),
+  targetModel: z.string().max(120).optional(),
+  targetEffort: z.string().max(40).optional(),
+  prompt: z.string().max(10_000).optional(),
+});
+
 function formatTask(t: TaskRow) {
   return {
     id: t.id,
@@ -151,6 +172,7 @@ export function createTaskRoutes(
   sessionService?: SessionService,
   githubService?: GithubService,
   contextService?: ContextService,
+  imageService?: ImageCapabilityService,
 ): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
 
@@ -685,6 +707,90 @@ export function createTaskRoutes(
       return c.json(res);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 502);
+    }
+  });
+
+  // Codex Built-in Image Generation & Multimodal Design Handoff (S18: FR-CAP-01..05)
+  router.post('/:id/capabilities/generate-image', async (c) => {
+    if (!imageService) return c.json({ error: 'Image capability service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = generateImageSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid generate-image payload' }, 400);
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await imageService.generateImage(task, {
+        ...parsed.data,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res, 201);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.post('/:id/capabilities/edit-image', async (c) => {
+    if (!imageService) return c.json({ error: 'Image capability service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = editImageSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid edit-image payload' }, 400);
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await imageService.editImage(task, {
+        ...parsed.data,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res, 201);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.post('/:id/artifacts/:artifactId/adopt', async (c) => {
+    if (!imageService) return c.json({ error: 'Image capability service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const artifactId = c.req.param('artifactId');
+    try {
+      const res = await imageService.adoptArtifact(
+        id,
+        artifactId,
+        auth.user.username,
+        getClientIp(c),
+        c.req.header('user-agent'),
+      );
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 404);
+    }
+  });
+
+  router.post('/:id/artifacts/:artifactId/implement', async (c) => {
+    if (!imageService) return c.json({ error: 'Image capability service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const artifactId = c.req.param('artifactId');
+    const parsed = implementImageSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: 'Invalid implement-image payload' }, 400);
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await imageService.dispatchImageToImplementer(task, artifactId, {
+        ...parsed.data,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
     }
   });
 

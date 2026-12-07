@@ -3,6 +3,7 @@ import http from 'node:http';
 import { getRequestListener } from '@hono/node-server';
 import { createApp } from './app.js';
 import { ApprovalService } from './approvals/routes.js';
+import { ImageCapabilityService } from './capabilities/image.js';
 import { ContextService } from './context/service.js';
 import { createDb, type DbHandle } from './db/index.js';
 import { ExternalSessionService } from './external/routes.js';
@@ -68,6 +69,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   externalService.setSessionService(sessionService);
   const githubService = new GithubService(dbHandle.db, hub, taskService);
   const contextService = new ContextService(dbHandle.db, hub, taskService, sessionService);
+  const imageService = new ImageCapabilityService(dbHandle.db, hub, sessionService, contextService);
   const workflowEngine = new WorkflowEngine(dbHandle.db, hub, taskService, sessionService, contextService, pushService);
   await workflowEngine.seedBuiltins();
   taskService.setOnTaskDispatched(async (task, project) => {
@@ -87,6 +89,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     externalService,
     githubService,
     contextService,
+    imageService,
     workflowEngine,
     bootstrapToken,
     sessionSecret,

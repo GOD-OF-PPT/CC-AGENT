@@ -11,6 +11,7 @@ import {
   type AuthEnv,
 } from './auth/middleware.js';
 import { createAuthRoutes } from './auth/routes.js';
+import type { ImageCapabilityService } from './capabilities/image.js';
 import type { ContextService } from './context/service.js';
 import type { DbHandle } from './db/index.js';
 import { createExternalSessionRoutes, type ExternalSessionService } from './external/routes.js';
@@ -37,6 +38,7 @@ export interface CloudAppOptions {
   externalService: ExternalSessionService;
   githubService: GithubService;
   contextService: ContextService;
+  imageService: ImageCapabilityService;
   workflowEngine: WorkflowEngine;
   bootstrapToken: string;
   sessionSecret: string;
@@ -102,6 +104,7 @@ export function createApp(options: CloudAppOptions): Hono {
       options.sessionService,
       options.githubService,
       options.contextService,
+      options.imageService,
     ),
   );
   protectedApi.route('/github', createGithubRoutes(options.githubService));

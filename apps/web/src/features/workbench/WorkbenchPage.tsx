@@ -2,6 +2,7 @@ import type { ApprovalDecisionKind, HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import { projectsApi, tasksApi, type TaskDetailResponse } from '../../lib/api';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
+import { DesignGalleryView } from '../artifacts/DesignGalleryView';
 import { Badge, Banner, Button, Card, HarnessBadge } from '../../components/ui/primitives';
 
 interface WorkbenchPageProps {
@@ -416,6 +417,7 @@ export function WorkbenchPage({
               )
             ) : (
               <div style={{ display: 'grid', gap: 8 }}>
+                <DesignGalleryView taskId={task.id} artifacts={artifacts} onRefresh={onRefreshDetail} />
                 <div style={{ padding: 8, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)', display: 'grid', gap: 6 }}>
                   <strong style={{ fontSize: 12, color: 'var(--ink)' }}>交叉审查与规范同步</strong>
                   <div style={{ display: 'flex', gap: 6 }}>
