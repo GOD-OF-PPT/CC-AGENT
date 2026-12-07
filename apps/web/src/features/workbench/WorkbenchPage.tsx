@@ -1,4 +1,4 @@
-import type { ApprovalDecisionKind } from '@cc-agent/protocol';
+import type { ApprovalDecisionKind, HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import { tasksApi, type TaskDetailResponse } from '../../lib/api';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
@@ -27,6 +27,8 @@ export function WorkbenchPage({
   const [inspectorTab, setInspectorTab] = useState<'diff' | 'files' | 'artifacts'>('diff');
   const [fileList, setFileList] = useState<Array<{ path: string; isDir: boolean; size: number }>>([]);
   const [previewFile, setPreviewFile] = useState<{ path: string; content: string } | null>(null);
+  const [switchOpen, setSwitchOpen] = useState(false);
+  const [switchTarget, setSwitchTarget] = useState<HarnessKind>('droid');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -171,6 +173,9 @@ export function WorkbenchPage({
             </div>
 
             <div style={{ display: 'flex', gap: 6 }}>
+              <Button type="button" size="sm" onClick={() => setSwitchOpen((v) => !v)}>
+                切换执行器
+              </Button>
               <a
                 className="cc-btn cc-btn-sm"
                 href={`/api/tasks/${encodeURIComponent(task.id)}/export.md`}
@@ -194,6 +199,47 @@ export function WorkbenchPage({
         </header>
 
         {error && <Banner tone="error">{error}</Banner>}
+
+        {switchOpen && (
+          <div className="cc-card" style={{ padding: 12, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', borderColor: 'var(--amberline)', background: 'var(--amberwash)' }}>
+            <strong style={{ color: 'var(--ink)' }}>同 worktree 一键切换执行器：</strong>
+            <select
+              className="cc-input"
+              style={{ width: 170, height: 30 }}
+              value={switchTarget}
+              onChange={(e) => setSwitchTarget(e.target.value as HarnessKind)}
+            >
+              <option value="codex">Codex (gpt-6.2-sol)</option>
+              <option value="claude">Claude Code (opus)</option>
+              <option value="droid">Factory Droid (opus-5.5)</option>
+              <option value="antigravity">Antigravity (gemini4-carbon)</option>
+            </select>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                setError(null);
+                try {
+                  await tasksApi.switchExecutor(task.id, { targetHarness: switchTarget, reason: '用户一键切换' });
+                  setSwitchOpen(false);
+                  await onRefreshDetail();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : '切换失败');
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              生成 handoff.md 并切换
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setSwitchOpen(false)}>
+              取消
+            </Button>
+          </div>
+        )}
 
         <div className="cc-feed">
           {messages.length === 0 ? (

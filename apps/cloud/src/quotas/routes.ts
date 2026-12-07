@@ -1,0 +1,254 @@
+import crypto from 'node:crypto';
+import { createWSFrame, type QuotaSnapshotItem, type WSFrame } from '@cc-agent/protocol';
+import { and, desc, eq } from 'drizzle-orm';
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { recordAudit } from '../audit/service.js';
+import type { AuthEnv } from '../auth/middleware.js';
+import { getClientIp } from '../auth/session.js';
+import type { AppDb } from '../db/index.js';
+import { hosts, modelGroups, quotaStates } from '../db/schema.js';
+import type { HostHub } from '../hosts/hub.js';
+import type { PushService } from '../push/service.js';
+
+export interface ModelGroupMember {
+  harness: string;
+  model: string;
+  effort: string;
+}
+
+const DEFAULT_GROUPS: Array<{ slug: string; name: string; kind: string; members: ModelGroupMember[] }> = [
+  {
+    slug: 'opus-5.5',
+    name: 'Claude Opus 5.5 三家等价组 (D37)',
+    kind: 'equivalence',
+    members: [
+      { harness: 'claude', model: 'opus', effort: 'high' },
+      { harness: 'droid', model: 'claude-opus-5-5', effort: 'high' },
+      { harness: 'antigravity', model: 'claude-opus-5-5-high', effort: 'high' },
+    ],
+  },
+  {
+    slug: 'default-fallback',
+    name: '默认编码备选链 (D33 / D38)',
+    kind: 'fallback_chain',
+    members: [
+      { harness: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' },
+      { harness: 'antigravity', model: 'gemini4-carbon', effort: 'high' },
+      { harness: 'droid', model: 'claude-opus-5-5', effort: 'high' },
+    ],
+  },
+];
+
+export class QuotaService {
+  private readonly db: AppDb;
+  private readonly hub: HostHub;
+  private readonly push: PushService;
+
+  constructor(db: AppDb, hub: HostHub, push: PushService) {
+    this.db = db;
+    this.hub = hub;
+    this.push = push;
+    this.hub.setHostFrameHandler((hostId, frame) => this.handleHostFrame(hostId, frame));
+  }
+
+  async seedDefaults(): Promise<void> {
+    for (const grp of DEFAULT_GROUPS) {
+      await this.db
+        .insert(modelGroups)
+        .values({
+          id: `grp_${grp.slug.replace(/[^a-z0-9]/g, '_')}`,
+          slug: grp.slug,
+          name: grp.name,
+          kind: grp.kind,
+          membersJson: grp.members,
+        })
+        .onConflictDoNothing({ target: modelGroups.slug });
+    }
+  }
+
+  private async handleHostFrame(hostId: string, frame: WSFrame): Promise<void> {
+    if (frame.type !== 'quota.report') return;
+    const body = (frame.payload ?? {}) as { items?: QuotaSnapshotItem[] };
+    const items = Array.isArray(body.items) ? body.items : [];
+    for (const item of items) {
+      await this.upsertQuota(hostId, item);
+    }
+  }
+
+  async upsertQuota(hostId: string, item: QuotaSnapshotItem): Promise<void> {
+    const now = new Date();
+    const resetAt = item.resetAt ? new Date(item.resetAt) : null;
+    const validResetAt = resetAt && !Number.isNaN(resetAt.getTime()) ? resetAt : null;
+
+    const existing = await this.db
+      .select()
+      .from(quotaStates)
+      .where(
+        and(
+          eq(quotaStates.hostId, hostId),
+          eq(quotaStates.harness, item.harness),
+          eq(quotaStates.modelKey, item.modelKey),
+        ),
+      )
+      .limit(1);
+
+    const prevStatus = existing[0]?.status;
+
+    if (existing.length > 0) {
+      await this.db
+        .update(quotaStates)
+        .set({
+          usedPercent: item.usedPercent ?? existing[0].usedPercent,
+          status: item.status,
+          resetAt: validResetAt ?? existing[0].resetAt,
+          source: item.source,
+          detailJson: (item.detail as Record<string, unknown>) ?? {},
+          updatedAt: now,
+        })
+        .where(eq(quotaStates.id, existing[0].id));
+    } else {
+      await this.db.insert(quotaStates).values({
+        id: `qst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        hostId,
+        harness: item.harness,
+        modelKey: item.modelKey,
+        usedPercent: item.usedPercent ?? null,
+        status: item.status,
+        resetAt: validResetAt,
+        source: item.source,
+        detailJson: (item.detail as Record<string, unknown>) ?? {},
+        updatedAt: now,
+      });
+    }
+
+    if ((item.status === 'warning' || item.status === 'exhausted') && prevStatus !== item.status) {
+      await this.push.notifyOwner({
+        title:
+          item.status === 'exhausted'
+            ? `额度已耗尽：${item.harness} · ${item.modelKey}`
+            : `额度预警 (${Math.round(item.usedPercent ?? 80)}%)：${item.harness} · ${item.modelKey}`,
+        body: '可一键切换至同组等价执行器或备选链继续当前 worktree 任务。',
+        url: '/?tab=quotas',
+        tag: `quota-${hostId}-${item.harness}-${item.modelKey}`,
+        urgent: item.status === 'exhausted',
+      });
+    }
+
+    this.hub.broadcastToClients(
+      createWSFrame('quota.report', {
+        hostId,
+        item,
+      }),
+    );
+  }
+}
+
+const updateGroupSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  members: z
+    .array(
+      z.object({
+        harness: z.string().min(1),
+        model: z.string().min(1),
+        effort: z.string().default('high'),
+      }),
+    )
+    .min(1),
+});
+
+export function createQuotaRoutes(db: AppDb, hub: HostHub, quotaService: QuotaService): Hono<AuthEnv> {
+  const router = new Hono<AuthEnv>();
+
+  router.get('/', async (c) => {
+    await quotaService.seedDefaults();
+    const [items, groups] = await Promise.all([
+      db.select().from(quotaStates).orderBy(desc(quotaStates.updatedAt)),
+      db.select().from(modelGroups),
+    ]);
+    return c.json({
+      items: items.map((q) => ({
+        id: q.id,
+        hostId: q.hostId,
+        harness: q.harness,
+        modelKey: q.modelKey,
+        usedPercent: q.usedPercent,
+        status: q.status,
+        resetAt: q.resetAt instanceof Date ? q.resetAt.toISOString() : q.resetAt,
+        source: q.source,
+        updatedAt: q.updatedAt instanceof Date ? q.updatedAt.toISOString() : String(q.updatedAt),
+      })),
+      groups: groups.map((g) => ({
+        id: g.id,
+        slug: g.slug,
+        name: g.name,
+        kind: g.kind,
+        members: g.membersJson,
+        updatedAt: g.updatedAt instanceof Date ? g.updatedAt.toISOString() : String(g.updatedAt),
+      })),
+    });
+  });
+
+  router.post('/refresh', async (c) => {
+    const allHosts = await db.select().from(hosts);
+    let polled = 0;
+    for (const h of allHosts) {
+      if (!h.revokedAt && hub.isHostOnline(h.id)) {
+        hub.sendToHost(h.id, createWSFrame('quota.poll', {}));
+        polled++;
+      }
+    }
+    return c.json({ ok: true, polledHosts: polled });
+  });
+
+  router.get('/groups', async (c) => {
+    await quotaService.seedDefaults();
+    const groups = await db.select().from(modelGroups);
+    return c.json({
+      items: groups.map((g) => ({
+        id: g.id,
+        slug: g.slug,
+        name: g.name,
+        kind: g.kind,
+        members: g.membersJson,
+      })),
+    });
+  });
+
+  router.put('/groups/:slug', async (c) => {
+    const auth = c.get('auth');
+    const slug = c.req.param('slug');
+    const parsed = updateGroupSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid model group payload' }, 400);
+    }
+
+    const [existing] = await db.select().from(modelGroups).where(eq(modelGroups.slug, slug)).limit(1);
+    if (!existing) {
+      return c.json({ error: 'Model group not found' }, 404);
+    }
+
+    await db
+      .update(modelGroups)
+      .set({
+        name: parsed.data.name ?? existing.name,
+        membersJson: parsed.data.members,
+        updatedAt: new Date(),
+      })
+      .where(eq(modelGroups.slug, slug));
+
+    await recordAudit(db, {
+      actor: auth.user.username,
+      action: 'quota.group.updated',
+      targetType: 'model_group',
+      targetId: slug,
+      detail: { membersCount: parsed.data.members.length },
+      ip: getClientIp(c),
+      userAgent: c.req.header('user-agent'),
+    });
+
+    return c.json({ ok: true, slug, members: parsed.data.members });
+  });
+
+  return router;
+}

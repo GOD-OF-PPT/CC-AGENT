@@ -502,3 +502,41 @@ export const pushApi = {
     });
   },
 };
+
+export interface QuotaStateItem {
+  id: string;
+  hostId: string;
+  harness: HarnessKind;
+  modelKey: string;
+  usedPercent: number | null;
+  status: 'normal' | 'warning' | 'exhausted' | 'unknown';
+  resetAt: string | null;
+  source: string;
+  updatedAt: string;
+}
+
+export interface ModelGroupItem {
+  id: string;
+  slug: string;
+  name: string;
+  kind: 'equivalence' | 'fallback_chain';
+  members: Array<{ harness: HarnessKind; model: string; effort: string }>;
+}
+
+export const quotasApi = {
+  get() {
+    return apiFetch<{ items: QuotaStateItem[]; groups: ModelGroupItem[] }>('/api/quotas');
+  },
+  refresh() {
+    return apiFetch<{ ok: true; polledHosts: number }>('/api/quotas/refresh', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+  updateGroup(slug: string, members: ModelGroupItem['members']) {
+    return apiFetch<{ ok: true }>(`/api/quotas/groups/${encodeURIComponent(slug)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ members }),
+    });
+  },
+};

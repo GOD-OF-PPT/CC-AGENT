@@ -1,11 +1,12 @@
 import type { ApprovalDecisionKind, HostStatusEvent } from '@cc-agent/protocol';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppShell, type NavTab } from './components/layout/AppShell';
-import { Button, Card } from './components/ui/primitives';
+import { Button } from './components/ui/primitives';
 import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
 import { LoginPage } from './features/auth/LoginPage';
 import { MobileInboxView } from './features/inbox/MobileInboxView';
 import { AddToHomeScreenGuide } from './features/pwa/AddToHomeScreenGuide';
+import { QuotaPage } from './features/quotas/QuotaPage';
 import { DiffReviewView } from './features/review/DiffReviewView';
 import { SettingsPage } from './features/settings/SettingsPage';
 import { NewTaskModal } from './features/tasks/NewTaskModal';
@@ -284,9 +285,7 @@ export function App() {
             onBack={() => setActiveTab('workbench')}
           />
         ) : activeTab === 'quotas' ? (
-          <Card title="额度监控与一键切换" subtitle="将在 S11 中接入主机额度采集、三家 opus-5.5 等价组与备选链拖拽排序">
-            <p style={{ margin: 0, color: 'var(--dim)' }}>S11 即将上线。</p>
-          </Card>
+          <QuotaPage hosts={hosts} />
         ) : activeTab === 'terminal' ? (
           <TerminalView
             ws={wsRef.current}

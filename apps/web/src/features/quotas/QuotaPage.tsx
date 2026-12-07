@@ -1,0 +1,236 @@
+import { useEffect, useState } from 'react';
+import { quotasApi, type HostItem, type ModelGroupItem, type QuotaStateItem } from '../../lib/api';
+import { RefreshIcon } from '../../components/ui/icons';
+import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
+
+export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
+  const [items, setItems] = useState<QuotaStateItem[]>([]);
+  const [groups, setGroups] = useState<ModelGroupItem[]>([]);
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function load() {
+    try {
+      const res = await quotasApi.get();
+      setItems(res.items);
+      setGroups(res.groups);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载额度失败');
+    }
+  }
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  async function handleRefresh() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await quotasApi.refresh();
+      setNotice(`已向 ${res.polledHosts} 台在线主机发起实时额度采集`);
+      setTimeout(() => void load(), 1200);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '刷新失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const equivGroup = groups.find((g) => g.slug === 'opus-5.5');
+  const fallbackGroup = groups.find((g) => g.slug === 'default-fallback');
+
+  async function reorderFallback(fromIdx: number, toIdx: number) {
+    if (!fallbackGroup || fromIdx === toIdx || toIdx < 0 || toIdx >= fallbackGroup.members.length) return;
+    const next = [...fallbackGroup.members];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    setGroups((prev) => prev.map((g) => (g.slug === 'default-fallback' ? { ...g, members: next } : g)));
+    try {
+      await quotasApi.updateGroup('default-fallback', next);
+      setNotice('已保存默认备选链排序');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存备选链失败');
+    }
+  }
+
+  const activeHosts = hosts.filter((h) => !h.revokedAt);
+
+  return (
+    <div style={{ display: 'grid', gap: 16, maxWidth: 1120 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+        <div>
+          <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>执行器额度与切换策略</h1>
+          <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
+            Codex 主动每 5 分钟精准采集 + 四平台被动限流事件感知，支持三家 Opus 5.5 互通与拖拽重排备选链
+          </p>
+        </div>
+        <Button type="button" variant="primary" size="sm" disabled={busy} onClick={handleRefresh}>
+          <RefreshIcon size={14} /> 立即刷新额度
+        </Button>
+      </div>
+
+      {error && <Banner tone="error">{error}</Banner>}
+      {notice && <Banner tone="green">{notice}</Banner>}
+
+      <div className="cc-settings-grid">
+        <div style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
+          {activeHosts.length === 0 ? (
+            <Card title="暂无已配对主机">
+              <p style={{ margin: 0, color: 'var(--dim)' }}>配对主机后将自动上报各 CLI 额度状态。</p>
+            </Card>
+          ) : (
+            activeHosts.map((h) => {
+              const hostQuotas = items.filter((q) => q.hostId === h.id);
+              return (
+                <Card
+                  key={h.id}
+                  title={h.name}
+                  subtitle={`${h.os}/${h.arch}`}
+                  action={
+                    <Badge tone={h.online ? 'green' : 'default'}>
+                      <StatusDot status={h.online ? 'online' : 'offline'} />
+                      {h.online ? '在线' : '离线'}
+                    </Badge>
+                  }
+                >
+                  {hostQuotas.length === 0 ? (
+                    <div style={{ fontSize: 12, color: 'var(--dim)' }}>
+                      暂无额度快照（点击右上角「立即刷新额度」或运行一次任务后自动更新）。
+                    </div>
+                  ) : (
+                    <div style={{ display: 'grid', gap: 10 }}>
+                      {hostQuotas.map((q) => {
+                        const pct = q.usedPercent ?? 0;
+                        const color =
+                          q.status === 'exhausted'
+                            ? 'var(--red)'
+                            : q.status === 'warning'
+                              ? 'var(--amber)'
+                              : 'var(--green)';
+                        return (
+                          <div
+                            key={q.id}
+                            style={{
+                              padding: 10,
+                              borderRadius: 8,
+                              background: 'var(--well)',
+                              border: '1px solid var(--hair)',
+                              display: 'grid',
+                              gap: 6,
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                <HarnessBadge kind={q.harness} />
+                                <code style={{ fontSize: 12, color: 'var(--ink)' }}>{q.modelKey}</code>
+                              </div>
+                              <Badge tone={q.status === 'exhausted' ? 'red' : q.status === 'warning' ? 'amber' : 'green'}>
+                                {q.usedPercent !== null ? `${Math.round(pct)}% · ` : ''}
+                                {q.status}
+                              </Badge>
+                            </div>
+                            <div style={{ height: 6, borderRadius: 99, background: 'var(--raised)', overflow: 'hidden' }}>
+                              <div style={{ width: `${Math.min(100, Math.max(0, pct))}%`, height: '100%', background: color }} />
+                            </div>
+                            <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                              来源：{q.source} {q.resetAt ? `· 重置：${new Date(q.resetAt).toLocaleString()}` : ''}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </Card>
+              );
+            })
+          )}
+        </div>
+
+        <div style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
+          {equivGroup && (
+            <Card title={equivGroup.name} subtitle="任意一家 Opus 5.5 限流时可一键无损同档切换">
+              <div style={{ display: 'grid', gap: 8 }}>
+                {equivGroup.members.map((m, i) => (
+                  <div
+                    key={`${m.harness}-${m.model}`}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: 'var(--well)',
+                      border: '1px solid var(--hair)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span className="mono" style={{ color: 'var(--quiet)' }}>0{i + 1}</span>
+                      <HarnessBadge kind={m.harness} />
+                      <code style={{ fontSize: 12 }}>{m.model}</code>
+                    </div>
+                    <Badge>{m.effort}</Badge>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+
+          {fallbackGroup && (
+            <Card title={fallbackGroup.name} subtitle="支持拖拽排序或点击上/下移调整切换优先级">
+              <div role="list" style={{ display: 'grid', gap: 8 }}>
+                {fallbackGroup.members.map((m, i) => (
+                  <div
+                    key={`${m.harness}-${m.model}-${i}`}
+                    role="listitem"
+                    draggable
+                    onDragStart={() => setDragIdx(i)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => {
+                      if (dragIdx !== null) {
+                        void reorderFallback(dragIdx, i);
+                        setDragIdx(null);
+                      }
+                    }}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: 'var(--well)',
+                      border: '1px solid var(--hair)',
+                      cursor: 'grab',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span className="mono" style={{ color: 'var(--quiet)' }}>⋮⋮ 0{i + 1}</span>
+                      <HarnessBadge kind={m.harness} />
+                      <code style={{ fontSize: 12 }}>{m.model} · {m.effort}</code>
+                    </div>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      <Button type="button" size="sm" variant="ghost" disabled={i === 0} onClick={() => reorderFallback(i, i - 1)}>
+                        ↑
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={i === fallbackGroup.members.length - 1}
+                        onClick={() => reorderFallback(i, i + 1)}
+                      >
+                        ↓
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

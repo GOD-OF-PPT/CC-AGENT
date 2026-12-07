@@ -310,6 +310,16 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 				protocol.WSFrameTypeSessionInterrupt,
 				protocol.WSFrameTypeSessionApprove:
 				handleSessionCommand(client, adapterMgr, frame)
+			case protocol.WSFrameTypeQuotaPoll:
+				go func() {
+					items := adapterMgr.PollAllQuotas(cmdCtx, cfg.DefaultCloneRoot)
+					raw, _ := json.Marshal(map[string]any{"items": items})
+					_ = client.SendFrame(protocol.WSFrame{
+						Type:    protocol.WSFrameTypeQuotaReport,
+						TS:      time.Now().UTC().Format(time.RFC3339Nano),
+						Payload: raw,
+					})
+				}()
 			}
 		},
 	})

@@ -7,6 +7,7 @@ import { createDb, type DbHandle } from './db/index.js';
 import { HostHub } from './hosts/hub.js';
 import { PtyRelay } from './pty/relay.js';
 import { PushService } from './push/service.js';
+import { QuotaService } from './quotas/routes.js';
 import { SessionService } from './sessions/service.js';
 import { TaskService } from './tasks/service.js';
 
@@ -55,6 +56,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   ptyRelay.attach();
   const pushService = new PushService(dbHandle.db);
   const approvalService = new ApprovalService(dbHandle.db, hub, pushService);
+  const quotaService = new QuotaService(dbHandle.db, hub, pushService);
+  await quotaService.seedDefaults();
   const taskService = new TaskService(dbHandle.db, hub);
   const sessionService = new SessionService(dbHandle.db, hub);
   taskService.setOnTaskDispatched(async (task, project) => {
@@ -70,6 +73,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     sessionService,
     approvalService,
     pushService,
+    quotaService,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),

@@ -47,6 +47,13 @@ const addCommentSchema = z.object({
   body: z.string().min(1).max(4000),
 });
 
+const switchExecutorSchema = z.object({
+  targetHarness: z.enum(HARNESS_KINDS),
+  targetModel: z.string().max(120).optional(),
+  targetEffort: z.string().max(40).optional(),
+  reason: z.string().max(400).optional(),
+});
+
 const createTaskSchema = z.object({
   projectId: z.string().min(1),
   title: z.string().min(1).max(200),
@@ -474,6 +481,30 @@ export function createTaskRoutes(
         'content-disposition': `attachment; filename="${task.id}.md"`,
       },
     });
+  });
+
+  // One-click cross-executor handoff inside same worktree (FR-QUO-04, FR-QUO-08)
+  router.post('/:id/switch-executor', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = switchExecutorSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid switch-executor payload' }, 400);
+
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+
+    try {
+      const res = await sessionService.switchExecutor(task, taskService, {
+        ...parsed.data,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json({ ok: true, ...res });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 502);
+    }
   });
 
   return router;

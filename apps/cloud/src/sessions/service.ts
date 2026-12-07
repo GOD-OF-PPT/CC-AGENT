@@ -8,12 +8,24 @@ import {
   type SessionInterruptCommand,
   type SessionSendCommand,
   type SessionStartCommand,
+  type WriteHandoffCommand,
 } from '@cc-agent/protocol';
-import { desc, eq } from 'drizzle-orm';
+import { asc, desc, eq } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
-import { hostEvents, projects, sessions, tasks, type ProjectRow, type SessionRow, type TaskRow } from '../db/schema.js';
+import {
+  artifacts,
+  executorSwitches,
+  hostEvents,
+  projects,
+  sessions,
+  tasks,
+  type ProjectRow,
+  type SessionRow,
+  type TaskRow,
+} from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import type { TaskService } from '../tasks/service.js';
 
 export class SessionService {
   private readonly db: AppDb;
@@ -232,6 +244,173 @@ export class SessionService {
       .orderBy(desc(sessions.startedAt))
       .limit(1);
     return rows[0] ?? null;
+  }
+
+  /**
+   * One-click cross-executor handoff inside the SAME worktree (FR-QUO-04, FR-QUO-08).
+   * Synthesizes `.agents/task/handoff.md` from Cloud persisted events + live git diff
+   * so switching succeeds even when the source harness is completely rate-limited.
+   */
+  async switchExecutor(
+    task: TaskRow,
+    taskService: TaskService,
+    opts: {
+      targetHarness: HarnessKind;
+      targetModel?: string;
+      targetEffort?: string;
+      reason?: string;
+      actor: string;
+      ip?: string;
+      userAgent?: string;
+    },
+  ): Promise<{ sessionId: string; handoffPath: string; handoffMarkdown: string }> {
+    if (!task.worktreePath) {
+      throw new Error('Task worktree is not initialized');
+    }
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, task.projectId))
+      .limit(1);
+    if (!project) throw new Error('Project not found');
+
+    const prevSession = await this.getLatestSession(task.id);
+    if (prevSession) {
+      await this.interruptTask(task, opts.actor);
+    }
+
+    // Gather recent persisted conversation & live worktree diff summary
+    const [recentEvents, diffSummary] = await Promise.all([
+      this.db
+        .select()
+        .from(hostEvents)
+        .where(eq(hostEvents.taskId, task.id))
+        .orderBy(asc(hostEvents.createdAt)),
+      taskService.getDiff(task).catch(() => ({ files: [], totalAdditions: 0, totalDeletions: 0 })),
+    ]);
+
+    const recentMsgLines: string[] = [];
+    for (const ev of recentEvents.slice(-20)) {
+      const p = (ev.payloadJson ?? {}) as Record<string, unknown>;
+      if (ev.eventType === 'message' && typeof p.text === 'string') {
+        const who = p.role === 'user' ? 'User' : task.harness;
+        recentMsgLines.push(`- **${who}**: ${p.text.slice(0, 400)}`);
+      }
+    }
+
+    const changedFiles = Array.isArray(diffSummary.files)
+      ? diffSummary.files.map((f) => {
+          const obj = f as { path?: string; additions?: number; deletions?: number };
+          return `- \`${obj.path ?? 'unknown'}\` (+${obj.additions ?? 0} / -${obj.deletions ?? 0})`;
+        })
+      : [];
+
+    const reason = opts.reason?.trim() || 'Manual or quota-triggered cross-executor switch';
+    const handoffMarkdown = [
+      `# CC-AGENT Cross-Executor Handoff (${task.id})`,
+      '',
+      `- **Task**: ${task.title}`,
+      `- **From**: ${task.harness} (${task.model}) → **To**: ${opts.targetHarness} (${opts.targetModel || 'default'})`,
+      `- **Reason**: ${reason}`,
+      `- **Branch / Worktree**: \`${task.branchName ?? task.baseBranch}\` (\`${task.worktreePath}\`)`,
+      '',
+      '## Original Goal',
+      task.description || task.title,
+      '',
+      '## Current Worktree Diff Summary',
+      changedFiles.length > 0 ? changedFiles.join('\n') : '- (No uncommitted diffs yet)',
+      '',
+      '## Recent Context Summary',
+      recentMsgLines.length > 0 ? recentMsgLines.join('\n') : '- (First turn handoff)',
+      '',
+      '## Instructions for Incoming Agent',
+      'Inspect the current worktree state and continue completing the goal above without repeating already-finished changes.',
+      '',
+    ].join('\n');
+
+    const writeRes = await this.hub.requestHost<{ path: string }>(
+      task.hostId,
+      createWSFrame<WriteHandoffCommand>('git.write_handoff', {
+        worktreePath: task.worktreePath,
+        content: handoffMarkdown,
+      }),
+    );
+
+    const defaultModels: Record<HarnessKind, { model: string; effort: string }> = {
+      codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
+      claude: { model: 'opus', effort: 'high' },
+      droid: { model: 'claude-opus-5-5', effort: 'high' },
+      antigravity: { model: 'gemini4-carbon', effort: 'high' },
+      pty: { model: '', effort: '' },
+    };
+
+    const nextModel = opts.targetModel?.trim() || defaultModels[opts.targetHarness].model;
+    const nextEffort = opts.targetEffort?.trim() || defaultModels[opts.targetHarness].effort;
+
+    const handoffPrompt = `你正在接手任务 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness}，沿用同一 worktree）。请先阅读 \`.agents/task/handoff.md\` 了解上下文与当前改动，并继续完成任务：${task.title}`;
+
+    const newSession = await this.startSessionForTask(task, project, {
+      harness: opts.targetHarness,
+      model: nextModel,
+      effort: nextEffort,
+      initialPrompt: handoffPrompt,
+      parentSessionId: prevSession?.id,
+      handoffSummary: handoffMarkdown,
+    });
+
+    const swId = `sw_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    await this.db.insert(executorSwitches).values({
+      id: swId,
+      taskId: task.id,
+      fromSessionId: prevSession?.id ?? null,
+      toSessionId: newSession.id,
+      fromHarness: task.harness,
+      toHarness: opts.targetHarness,
+      reason,
+      handoffMarkdown,
+    });
+
+    await this.db.insert(artifacts).values({
+      id: `art_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      taskId: task.id,
+      sessionId: newSession.id,
+      kind: 'handoff',
+      title: `交接摘要 (${task.harness} → ${opts.targetHarness})`,
+      filePath: '.agents/task/handoff.md',
+      mimeType: 'text/markdown',
+      contentText: handoffMarkdown,
+    });
+
+    await recordAudit(this.db, {
+      actor: opts.actor,
+      action: 'task.executor.switched',
+      targetType: 'task',
+      targetId: task.id,
+      detail: {
+        fromHarness: task.harness,
+        toHarness: opts.targetHarness,
+        toModel: nextModel,
+        reason,
+        handoffPath: writeRes.path,
+      },
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId: task.id,
+        harness: opts.targetHarness,
+        model: nextModel,
+        switchedFrom: task.harness,
+      }),
+    );
+
+    return {
+      sessionId: newSession.id,
+      handoffPath: writeRes.path,
+      handoffMarkdown,
+    };
   }
 
   private async recordUserMessageEvent(
