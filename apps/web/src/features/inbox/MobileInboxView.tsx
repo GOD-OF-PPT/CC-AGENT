@@ -10,6 +10,7 @@ interface MobileInboxViewProps {
   onDecideApproval: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onOpenApproval: (approval: ApprovalItem) => void;
   onOpenTask: (taskId: string) => void;
+  onOpenPlan?: (taskId: string) => void;
 }
 
 type InboxGroup = 'approvals' | 'plans' | 'diffs';
@@ -20,6 +21,7 @@ export function MobileInboxView({
   onDecideApproval,
   onOpenApproval,
   onOpenTask,
+  onOpenPlan,
 }: MobileInboxViewProps) {
   const [group, setGroup] = useState<InboxGroup>('approvals');
   const [swipeDx, setSwipeDx] = useState<Record<string, number>>({});
@@ -156,8 +158,8 @@ export function MobileInboxView({
           <div style={{ display: 'grid', gap: 8 }}>
             {planTasks.map((t) => (
               <Card key={t.id} title={t.title} subtitle={`${t.id} · ${t.branchName || t.baseBranch}`}>
-                <Button type="button" size="sm" onClick={() => onOpenTask(t.id)}>
-                  查看计划 →
+                <Button type="button" variant="primary" size="sm" onClick={() => (onOpenPlan ? onOpenPlan(t.id) : onOpenTask(t.id))}>
+                  审批并派发计划 →
                 </Button>
               </Card>
             ))}

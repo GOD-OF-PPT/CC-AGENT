@@ -1,0 +1,1230 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import {
+  createWSFrame,
+  HARNESS_KINDS,
+  type AttachmentPayload,
+  type HarnessKind,
+  type McpToolCallCommand,
+  type McpToolResultPayload,
+} from '@cc-agent/protocol';
+import { and, asc, desc, eq } from 'drizzle-orm';
+import { recordAudit } from '../audit/service.js';
+import type { ImageCapabilityService } from '../capabilities/image.js';
+import type { ContextService } from '../context/service.js';
+import type { AppDb } from '../db/index.js';
+import {
+  approvals,
+  artifacts,
+  hosts,
+  projects,
+  quotaStates,
+  sessions,
+  supervisorNotes,
+  taskPlans,
+  tasks,
+  type TaskPlanRow,
+  type TaskRow,
+} from '../db/schema.js';
+import type { HostHub } from '../hosts/hub.js';
+import type { PushService } from '../push/service.js';
+import type { SessionService } from '../sessions/service.js';
+import type { TaskService } from '../tasks/service.js';
+import { STANDARD_ROLES, type StandardRole, type TeamService } from '../teams/routes.js';
+
+export interface PlanStepItem {
+  stepNo: number;
+  title: string;
+  role: StandardRole;
+  goal: string;
+  harness?: HarnessKind;
+  model?: string;
+  effort?: string;
+  dependsOn: number[];
+  designArtifactId?: string;
+  subtaskId?: string | null;
+  status?: 'pending' | 'dispatched' | 'completed' | 'failed';
+}
+
+export interface McpCallContext {
+  hostId?: string;
+  taskId?: string;
+  sessionId?: string;
+  actor?: string;
+}
+
+export interface SupervisorToolHandler {
+  handleTool(
+    action: 'post_note' | 'request_changes' | 'pause_task' | 'escalate' | 'approve_milestone',
+    args: Record<string, unknown>,
+    ctx: McpCallContext,
+  ): Promise<Record<string, unknown>>;
+}
+
+export interface McpToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
+  {
+    name: 'list_agents',
+    description: '列出当前宿主机可用 CLI 执行器、实时额度状态及团队模板角色映射。',
+    inputSchema: {
+      type: 'object',
+      properties: { hostId: { type: 'string' }, teamTemplateId: { type: 'string' } },
+    },
+  },
+  {
+    name: 'list_hosts',
+    description: '列出已配对宿主机在线状态、默认克隆目录及并发配额。',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'submit_plan',
+    description: '编排者提交多步骤任务拆解计划，默认进入「计划待确认」(plan_review) 等待用户审批确认。',
+    inputSchema: {
+      type: 'object',
+      required: ['steps'],
+      properties: {
+        taskId: { type: 'string' },
+        requireApproval: { type: 'boolean' },
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['title', 'role', 'goal'],
+            properties: {
+              stepNo: { type: 'integer' },
+              title: { type: 'string' },
+              role: { type: 'string', enum: [...STANDARD_ROLES] },
+              goal: { type: 'string' },
+              harness: { type: 'string', enum: [...HARNESS_KINDS] },
+              model: { type: 'string' },
+              effort: { type: 'string' },
+              dependsOn: { type: 'array', items: { type: 'integer' } },
+              designArtifactId: { type: 'string' },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: 'create_task',
+    description: '在指定项目下创建一个新的隔离 worktree 任务。',
+    inputSchema: {
+      type: 'object',
+      required: ['projectId', 'title'],
+      properties: {
+        projectId: { type: 'string' },
+        title: { type: 'string' },
+        description: { type: 'string' },
+        harness: { type: 'string' },
+        model: { type: 'string' },
+        role: { type: 'string' },
+        teamTemplateId: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'dispatch',
+    description: '按角色非阻塞派发子任务至隔离 worktree，自动结合团队模板与额度选择执行器并立即返回 subtaskId。',
+    inputSchema: {
+      type: 'object',
+      required: ['role', 'title', 'goal'],
+      properties: {
+        parentTaskId: { type: 'string' },
+        role: { type: 'string', enum: [...STANDARD_ROLES] },
+        title: { type: 'string' },
+        goal: { type: 'string' },
+        harness: { type: 'string', enum: [...HARNESS_KINDS] },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        designArtifactId: { type: 'string' },
+        stepNo: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'wait_result',
+    description: '短超时查询或等待子任务状态（上限 10 秒，严禁长阻塞；长任务依赖事件驱动 resume 唤醒）。',
+    inputSchema: {
+      type: 'object',
+      required: ['taskId'],
+      properties: { taskId: { type: 'string' }, timeoutMs: { type: 'integer' } },
+    },
+  },
+  {
+    name: 'get_diff',
+    description: '获取指定任务隔离 worktree 的结构化 Git Diff 摘要与变更文件。',
+    inputSchema: {
+      type: 'object',
+      required: ['taskId'],
+      properties: { taskId: { type: 'string' } },
+    },
+  },
+  {
+    name: 'get_artifact',
+    description: '读取指定任务 `.agents/task/` 下的协作产物文件（如 plan.md、review.md、handoff.md、supervisor.md）。',
+    inputSchema: {
+      type: 'object',
+      required: ['taskId', 'name'],
+      properties: { taskId: { type: 'string' }, name: { type: 'string' } },
+    },
+  },
+  {
+    name: 'ask_human',
+    description: '向用户发起人工确认或决策请求并推送 Web Push 通知。',
+    inputSchema: {
+      type: 'object',
+      required: ['question'],
+      properties: { taskId: { type: 'string' }, question: { type: 'string' } },
+    },
+  },
+  {
+    name: 'generate_image',
+    description: '调用 Codex 内置图像生成工具生成 UI 设计稿并保存到 `.agents/task/assets/`（零外部 API Key）。',
+    inputSchema: {
+      type: 'object',
+      required: ['prompt'],
+      properties: {
+        taskId: { type: 'string' },
+        prompt: { type: 'string' },
+        size: { type: 'string' },
+        n: { type: 'integer' },
+        refs: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
+  {
+    name: 'edit_image',
+    description: '调用 Codex 内置图像工具对既有设计稿进行局部/整体修改。',
+    inputSchema: {
+      type: 'object',
+      required: ['imagePath', 'prompt'],
+      properties: {
+        taskId: { type: 'string' },
+        imagePath: { type: 'string' },
+        prompt: { type: 'string' },
+        maskPath: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'post_note',
+    description: '监督者写入结构化进度笔记并同步至 `.agents/task/supervisor.md`。',
+    inputSchema: {
+      type: 'object',
+      required: ['summary'],
+      properties: { taskId: { type: 'string' }, summary: { type: 'string' } },
+    },
+  },
+  {
+    name: 'request_changes',
+    description: '监督者向指定角色（如 implementer）发出纠偏与返工指令。',
+    inputSchema: {
+      type: 'object',
+      required: ['targetRole', 'summary'],
+      properties: {
+        taskId: { type: 'string' },
+        targetRole: { type: 'string' },
+        summary: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'pause_task',
+    description: '监督者暂停异常或偏航中的任务会话。',
+    inputSchema: {
+      type: 'object',
+      required: ['summary'],
+      properties: {
+        taskId: { type: 'string' },
+        summary: { type: 'string' },
+        requiresConfirmation: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'escalate',
+    description: '监督者将阻塞、死循环或连续失败升级上报给用户并推送 Web Push。',
+    inputSchema: {
+      type: 'object',
+      required: ['summary'],
+      properties: { taskId: { type: 'string' }, summary: { type: 'string' } },
+    },
+  },
+  {
+    name: 'approve_milestone',
+    description: '监督者确认阶段性里程碑验收通过。',
+    inputSchema: {
+      type: 'object',
+      required: ['summary'],
+      properties: { taskId: { type: 'string' }, summary: { type: 'string' } },
+    },
+  },
+];
+
+export interface McpOrchestrationDeps {
+  db: AppDb;
+  hub: HostHub;
+  taskService: TaskService;
+  sessionService: SessionService;
+  contextService: ContextService;
+  imageService: ImageCapabilityService;
+  teamService: TeamService;
+  pushService: PushService;
+}
+
+export class McpOrchestrationService {
+  private readonly deps: McpOrchestrationDeps;
+  private supervisorHandler: SupervisorToolHandler | null = null;
+  private readonly settledSubtaskKeys = new Set<string>();
+
+  constructor(deps: McpOrchestrationDeps) {
+    this.deps = deps;
+    this.deps.hub.setMcpCallHandler((hostId, cmd) => this.handleHostMcpCall(hostId, cmd));
+    this.deps.sessionService.onTaskTurnSettled((info) => this.handleSubtaskTurnSettled(info));
+  }
+
+  setSupervisorHandler(handler: SupervisorToolHandler): void {
+    this.supervisorHandler = handler;
+  }
+
+  private async handleHostMcpCall(hostId: string, cmd: McpToolCallCommand): Promise<McpToolResultPayload> {
+    try {
+      const args =
+        cmd.arguments && typeof cmd.arguments === 'object'
+          ? (cmd.arguments as Record<string, unknown>)
+          : {};
+      const res = await this.callTool(cmd.tool, args, {
+        hostId,
+        taskId: cmd.taskId,
+        sessionId: cmd.sessionId,
+        actor: `host:${hostId}`,
+      });
+      return { ok: true, result: res };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  }
+
+  async handleJsonRpc(
+    body: unknown,
+    ctx: McpCallContext = {},
+  ): Promise<Record<string, unknown>> {
+    const req = (body ?? {}) as {
+      jsonrpc?: string;
+      id?: string | number | null;
+      method?: string;
+      params?: Record<string, unknown>;
+    };
+    const id = req.id ?? null;
+    const method = req.method ?? '';
+
+    try {
+      if (method === 'initialize') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: '2024-11-05',
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: 'cc-agent-orchestrator', version: '0.5.0' },
+          },
+        };
+      }
+
+      if (method === 'notifications/initialized' || method === 'ping') {
+        return { jsonrpc: '2.0', id, result: {} };
+      }
+
+      if (method === 'tools/list') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { tools: MCP_TOOL_DEFINITIONS },
+        };
+      }
+
+      if (method === 'tools/call') {
+        const params = req.params ?? {};
+        const name = typeof params.name === 'string' ? params.name : '';
+        const args =
+          params.arguments && typeof params.arguments === 'object'
+            ? (params.arguments as Record<string, unknown>)
+            : {};
+        if (!name) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32602, message: 'Missing tools/call params.name' },
+          };
+        }
+
+        const out = await this.callTool(name, args, ctx);
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(out) }],
+            structuredContent: out,
+            isError: false,
+          },
+        };
+      }
+
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      };
+    } catch (err) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32000, message: (err as Error).message },
+      };
+    }
+  }
+
+  async callTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    ctx: McpCallContext = {},
+  ): Promise<Record<string, unknown>> {
+    const { db } = this.deps;
+    const effectiveTaskId = (typeof args.taskId === 'string' && args.taskId) || ctx.taskId || undefined;
+    const actor = ctx.actor || 'mcp-orchestrator';
+
+    switch (toolName) {
+      case 'list_hosts': {
+        const rows = await db.select().from(hosts).orderBy(desc(hosts.createdAt));
+        return {
+          hosts: rows
+            .filter((h) => !h.revokedAt)
+            .map((h) => ({
+              id: h.id,
+              name: h.name,
+              os: h.os,
+              arch: h.arch,
+              online: this.deps.hub.isHostOnline(h.id) || h.online,
+              maxConcurrentTasks: h.maxConcurrentTasks ?? null,
+              clis: h.clisJson,
+            })),
+        };
+      }
+
+      case 'list_agents': {
+        const hostId = (typeof args.hostId === 'string' && args.hostId) || ctx.hostId;
+        const tplId = typeof args.teamTemplateId === 'string' ? args.teamTemplateId : undefined;
+        const [quotas, tpl] = await Promise.all([
+          hostId
+            ? db.select().from(quotaStates).where(eq(quotaStates.hostId, hostId))
+            : db.select().from(quotaStates),
+          this.deps.teamService.getTemplate(tplId),
+        ]);
+        return {
+          harnesses: HARNESS_KINDS.filter((h) => h !== 'pty'),
+          teamTemplate: tpl
+            ? { id: tpl.id, name: tpl.name, roles: tpl.rolesJson }
+            : null,
+          quotas: quotas.map((q) => ({
+            hostId: q.hostId,
+            harness: q.harness,
+            modelKey: q.modelKey,
+            usedPercent: q.usedPercent,
+            status: q.status,
+            resetAt: q.resetAt instanceof Date ? q.resetAt.toISOString() : q.resetAt,
+          })),
+        };
+      }
+
+      case 'submit_plan': {
+        if (!effectiveTaskId) throw new Error('submit_plan requires taskId');
+        const rawSteps = Array.isArray(args.steps) ? args.steps : [];
+        if (rawSteps.length === 0) throw new Error('submit_plan requires at least one step');
+        const requireApproval = args.requireApproval !== false;
+        return this.submitPlan(effectiveTaskId, rawSteps as Partial<PlanStepItem>[], requireApproval, actor);
+      }
+
+      case 'create_task': {
+        const projectId = typeof args.projectId === 'string' ? args.projectId : '';
+        const title = typeof args.title === 'string' ? args.title : '';
+        if (!projectId || !title) throw new Error('create_task requires projectId and title');
+        const created = await this.deps.taskService.createTask({
+          projectId,
+          title,
+          description: typeof args.description === 'string' ? args.description : '',
+          harness: typeof args.harness === 'string' ? (args.harness as HarnessKind) : undefined,
+          model: typeof args.model === 'string' ? args.model : undefined,
+          role: typeof args.role === 'string' ? args.role : undefined,
+          teamTemplateId: typeof args.teamTemplateId === 'string' ? args.teamTemplateId : undefined,
+          actor,
+        });
+        return {
+          taskId: created.id,
+          status: created.status,
+          harness: created.harness,
+          model: created.model,
+          branchName: created.branchName,
+        };
+      }
+
+      case 'dispatch': {
+        const parentTaskId =
+          (typeof args.parentTaskId === 'string' && args.parentTaskId) || effectiveTaskId;
+        if (!parentTaskId) throw new Error('dispatch requires parentTaskId');
+        const role = (typeof args.role === 'string' ? args.role : 'implementer') as StandardRole;
+        const title = typeof args.title === 'string' ? args.title : `${role} subtask`;
+        const goal = typeof args.goal === 'string' ? args.goal : title;
+        return this.dispatchSubtask({
+          parentTaskId,
+          role,
+          title,
+          goal,
+          harness: typeof args.harness === 'string' ? (args.harness as HarnessKind) : undefined,
+          model: typeof args.model === 'string' ? args.model : undefined,
+          effort: typeof args.effort === 'string' ? args.effort : undefined,
+          designArtifactId:
+            typeof args.designArtifactId === 'string' ? args.designArtifactId : undefined,
+          stepNo: typeof args.stepNo === 'number' ? args.stepNo : undefined,
+          actor,
+        });
+      }
+
+      case 'wait_result': {
+        const targetId = typeof args.taskId === 'string' ? args.taskId : effectiveTaskId;
+        if (!targetId) throw new Error('wait_result requires taskId');
+        const timeoutMs = Math.max(100, Math.min(Number(args.timeoutMs ?? 2000), 10_000));
+        const deadline = Date.now() + timeoutMs;
+        let row: TaskRow | undefined;
+        while (Date.now() <= deadline) {
+          const found = await db.select().from(tasks).where(eq(tasks.id, targetId)).limit(1);
+          row = found[0];
+          if (!row) throw new Error('Task not found');
+          if (row.status === 'review' || row.status === 'completed' || row.status === 'failed' || row.status === 'cancelled') {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        return {
+          taskId: targetId,
+          status: row?.status ?? 'unknown',
+          branchName: row?.branchName ?? null,
+          harness: row?.harness ?? null,
+          model: row?.model ?? null,
+        };
+      }
+
+      case 'get_diff': {
+        const targetId = typeof args.taskId === 'string' ? args.taskId : effectiveTaskId;
+        if (!targetId) throw new Error('get_diff requires taskId');
+        const diff = await this.deps.taskService.getTaskDiff(targetId);
+        return { taskId: targetId, ...diff };
+      }
+
+      case 'get_artifact': {
+        const targetId = typeof args.taskId === 'string' ? args.taskId : effectiveTaskId;
+        const name = typeof args.name === 'string' ? args.name : '';
+        if (!targetId || !name) throw new Error('get_artifact requires taskId and name');
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, targetId)).limit(1);
+        if (!task) throw new Error('Task not found');
+        const readRes = await this.deps.contextService.readTaskArtifact(task, name, false);
+        return { taskId: targetId, name, ...readRes };
+      }
+
+      case 'ask_human': {
+        if (!effectiveTaskId) throw new Error('ask_human requires taskId');
+        const question = typeof args.question === 'string' ? args.question : '需要人工确认';
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1);
+        if (!task) throw new Error('Task not found');
+        const approvalId = `apr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        const latestSes = await this.deps.sessionService.getLatestSession(task.id);
+        await db.insert(approvals).values({
+          id: approvalId,
+          taskId: task.id,
+          sessionId: ctx.sessionId ?? latestSes?.id ?? `mcp_${task.id}`,
+          hostId: task.hostId,
+          harness: task.harness,
+          rpcRequestId: `mcp_${approvalId}`,
+          category: 'ask_human',
+          title: '编排者请求人工确认',
+          commandText: question,
+          rawInputJson: { source: 'mcp.ask_human', question },
+          status: 'pending',
+        });
+        await db
+          .update(tasks)
+          .set({ status: 'waiting_approval', updatedAt: new Date() })
+          .where(eq(tasks.id, task.id));
+        this.deps.hub.broadcastToClients(
+          createWSFrame('approval.updated', { approvalId, taskId: task.id, status: 'pending' }),
+        );
+        this.deps.hub.broadcastToClients(
+          createWSFrame('task.updated', { taskId: task.id, status: 'waiting_approval' }),
+        );
+        await this.deps.pushService
+          .notifyOwner({
+            title: 'CC-AGENT · 需要人工确认',
+            body: question.slice(0, 140),
+            url: `/?task=${encodeURIComponent(task.id)}&approval=${encodeURIComponent(approvalId)}`,
+            urgent: true,
+          })
+          .catch(() => {});
+        return { approvalId, taskId: task.id, status: 'pending' };
+      }
+
+      case 'generate_image': {
+        if (!effectiveTaskId) throw new Error('generate_image requires taskId');
+        const prompt = typeof args.prompt === 'string' ? args.prompt : '';
+        if (!prompt) throw new Error('generate_image requires prompt');
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1);
+        if (!task) throw new Error('Task not found');
+        const res = await this.deps.imageService.generateImage(task, {
+          prompt,
+          size: typeof args.size === 'string' ? args.size : undefined,
+          n: typeof args.n === 'number' ? args.n : undefined,
+          refs: Array.isArray(args.refs) ? args.refs.map(String) : undefined,
+          actor,
+        });
+        return res as unknown as Record<string, unknown>;
+      }
+
+      case 'edit_image': {
+        if (!effectiveTaskId) throw new Error('edit_image requires taskId');
+        const imagePath = typeof args.imagePath === 'string' ? args.imagePath : '';
+        const prompt = typeof args.prompt === 'string' ? args.prompt : '';
+        if (!imagePath || !prompt) throw new Error('edit_image requires imagePath and prompt');
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1);
+        if (!task) throw new Error('Task not found');
+        const res = await this.deps.imageService.editImage(task, {
+          imagePath,
+          prompt,
+          maskPath: typeof args.maskPath === 'string' ? args.maskPath : undefined,
+          actor,
+        });
+        return res as unknown as Record<string, unknown>;
+      }
+
+      case 'post_note':
+      case 'request_changes':
+      case 'pause_task':
+      case 'escalate':
+      case 'approve_milestone': {
+        if (this.supervisorHandler) {
+          return this.supervisorHandler.handleTool(toolName, args, ctx);
+        }
+        return this.handleSupervisorActionFallback(toolName, args, ctx);
+      }
+
+      default:
+        throw new Error(`Unknown MCP tool: ${toolName}`);
+    }
+  }
+
+  async submitPlan(
+    taskId: string,
+    rawSteps: Partial<PlanStepItem>[],
+    requireApproval = true,
+    actor = 'orchestrator',
+  ): Promise<Record<string, unknown>> {
+    const { db } = this.deps;
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!task) throw new Error('Task not found');
+
+    const normalized: PlanStepItem[] = [];
+    for (let i = 0; i < rawSteps.length; i++) {
+      const s = rawSteps[i] ?? {};
+      const role = (STANDARD_ROLES.includes(s.role as StandardRole)
+        ? s.role
+        : 'implementer') as StandardRole;
+      const resolved = await this.deps.teamService.resolveRoleExecutor(
+        task.hostId,
+        task.teamTemplateId,
+        role,
+      );
+      normalized.push({
+        stepNo: typeof s.stepNo === 'number' && s.stepNo > 0 ? Math.floor(s.stepNo) : i + 1,
+        title: (s.title || `步骤 ${i + 1}`).trim(),
+        role,
+        goal: (s.goal || s.title || '').trim(),
+        harness: (s.harness as HarnessKind) || resolved.harness,
+        model: s.model || resolved.model,
+        effort: s.effort || resolved.effort,
+        dependsOn: Array.isArray(s.dependsOn)
+          ? s.dependsOn.map((d) => Number(d)).filter((n) => Number.isFinite(n) && n > 0)
+          : [],
+        designArtifactId: s.designArtifactId,
+        subtaskId: null,
+        status: 'pending',
+      });
+    }
+
+    const planId = `pln_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = new Date();
+    const initialStatus = requireApproval ? 'pending_review' : 'approved';
+
+    const [existing] = await db.select().from(taskPlans).where(eq(taskPlans.taskId, taskId)).limit(1);
+    if (existing) {
+      await db
+        .update(taskPlans)
+        .set({
+          status: initialStatus,
+          stepsJson: normalized,
+          feedbackNote: null,
+          updatedAt: now,
+        })
+        .where(eq(taskPlans.id, existing.id));
+    } else {
+      await db.insert(taskPlans).values({
+        id: planId,
+        taskId,
+        status: initialStatus,
+        stepsJson: normalized,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    // Also persist human-readable .agents/task/plan.md if worktree exists
+    if (task.worktreePath) {
+      const md = [
+        `# 任务执行计划：${task.title}`,
+        '',
+        ...normalized.map(
+          (st) =>
+            `- **${String(st.stepNo).padStart(2, '0')} [${st.role}] ${st.title}** (${st.harness}/${st.model})` +
+            (st.dependsOn.length ? ` · 依赖步骤 ${st.dependsOn.join(', ')}` : '') +
+            `\n  ${st.goal}`,
+        ),
+      ].join('\n');
+      await this.deps.contextService
+        .writeTaskArtifact(task, { relPath: 'plan.md', content: md, kind: 'plan', title: '经理拆解计划' })
+        .catch(() => {});
+    }
+
+    await recordAudit(db, {
+      actor,
+      action: 'plan.submitted',
+      targetType: 'task',
+      targetId: taskId,
+      detail: { stepsCount: normalized.length, requireApproval },
+    });
+
+    if (requireApproval) {
+      await db
+        .update(tasks)
+        .set({ status: 'plan_review', updatedAt: now })
+        .where(eq(tasks.id, taskId));
+      this.deps.hub.broadcastToClients(
+        createWSFrame('task.updated', { taskId, status: 'plan_review', planStatus: 'pending_review' }),
+      );
+      await this.deps.pushService
+        .notifyOwner({
+          title: 'CC-AGENT · 经理计划待确认',
+          body: `「${task.title}」已拆解 ${normalized.length} 个子任务，等待确认派发。`,
+          url: `/?task=${encodeURIComponent(taskId)}`,
+          urgent: true,
+        })
+        .catch(() => {});
+      return {
+        planId: existing?.id ?? planId,
+        taskId,
+        status: 'pending_review',
+        steps: normalized,
+      };
+    }
+
+    const approvedRes = await this.approvePlan(taskId, actor);
+    return approvedRes;
+  }
+
+  async getPlan(taskId: string): Promise<{ plan: TaskPlanRow | null; steps: PlanStepItem[]; subtasks: TaskRow[] }> {
+    const { db } = this.deps;
+    const [[plan], subtasks] = await Promise.all([
+      db.select().from(taskPlans).where(eq(taskPlans.taskId, taskId)).limit(1),
+      db.select().from(tasks).where(eq(tasks.parentTaskId, taskId)).orderBy(asc(tasks.createdAt)),
+    ]);
+    return {
+      plan: plan ?? null,
+      steps: ((plan?.stepsJson ?? []) as PlanStepItem[]),
+      subtasks,
+    };
+  }
+
+  async updatePlan(
+    taskId: string,
+    steps: Partial<PlanStepItem>[],
+    actor: string,
+  ): Promise<{ plan: TaskPlanRow; steps: PlanStepItem[] }> {
+    const { db } = this.deps;
+    const [existing] = await db.select().from(taskPlans).where(eq(taskPlans.taskId, taskId)).limit(1);
+    if (!existing) throw new Error('Plan not found for task');
+
+    const normalized: PlanStepItem[] = steps.map((s, idx) => ({
+      stepNo: typeof s.stepNo === 'number' && s.stepNo > 0 ? Math.floor(s.stepNo) : idx + 1,
+      title: (s.title || `步骤 ${idx + 1}`).trim(),
+      role: (STANDARD_ROLES.includes(s.role as StandardRole) ? s.role : 'implementer') as StandardRole,
+      goal: (s.goal || '').trim(),
+      harness: s.harness,
+      model: s.model,
+      effort: s.effort,
+      dependsOn: Array.isArray(s.dependsOn)
+        ? s.dependsOn.map((d) => Number(d)).filter((n) => Number.isFinite(n) && n > 0)
+        : [],
+      designArtifactId: s.designArtifactId,
+      subtaskId: s.subtaskId ?? null,
+      status: s.status ?? 'pending',
+    }));
+
+    await db
+      .update(taskPlans)
+      .set({ stepsJson: normalized, updatedAt: new Date() })
+      .where(eq(taskPlans.id, existing.id));
+
+    await recordAudit(db, {
+      actor,
+      action: 'plan.updated',
+      targetType: 'task',
+      targetId: taskId,
+      detail: { stepsCount: normalized.length },
+    });
+
+    const [fresh] = await db.select().from(taskPlans).where(eq(taskPlans.id, existing.id)).limit(1);
+    return { plan: fresh, steps: normalized };
+  }
+
+  async approvePlan(
+    taskId: string,
+    actor: string,
+    ip?: string,
+    userAgent?: string,
+  ): Promise<Record<string, unknown>> {
+    const { db } = this.deps;
+    const [[task], [plan]] = await Promise.all([
+      db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1),
+      db.select().from(taskPlans).where(eq(taskPlans.taskId, taskId)).limit(1),
+    ]);
+    if (!task) throw new Error('Task not found');
+    if (!plan) throw new Error('No submitted plan found for task');
+
+    const steps = [...((plan.stepsJson ?? []) as PlanStepItem[])];
+    const now = new Date();
+    await db
+      .update(taskPlans)
+      .set({ status: 'approved', updatedAt: now })
+      .where(eq(taskPlans.id, plan.id));
+    await db
+      .update(tasks)
+      .set({ status: 'running', updatedAt: now })
+      .where(eq(tasks.id, taskId));
+
+    const dispatchedSubtaskIds: string[] = [];
+    for (const step of steps) {
+      if ((step.status ?? 'pending') === 'pending' && step.dependsOn.length === 0) {
+        const res = await this.dispatchSubtask({
+          parentTaskId: taskId,
+          role: step.role,
+          title: step.title,
+          goal: step.goal,
+          harness: step.harness,
+          model: step.model,
+          effort: step.effort,
+          designArtifactId: step.designArtifactId,
+          stepNo: step.stepNo,
+          actor,
+        });
+        step.subtaskId = String(res.subtaskId);
+        step.status = 'dispatched';
+        dispatchedSubtaskIds.push(step.subtaskId);
+      }
+    }
+
+    await db
+      .update(taskPlans)
+      .set({ stepsJson: steps, updatedAt: new Date() })
+      .where(eq(taskPlans.id, plan.id));
+
+    await recordAudit(db, {
+      actor,
+      action: 'plan.approved',
+      targetType: 'task',
+      targetId: taskId,
+      detail: { dispatchedSubtaskIds },
+      ip,
+      userAgent,
+    });
+
+    this.deps.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId,
+        status: 'running',
+        planStatus: 'approved',
+        dispatchedSubtaskIds,
+      }),
+    );
+
+    // Statelessly wake parent orchestrator (D39) if it already has an orchestrator session
+    await this.wakeParentOrchestrator(
+      task,
+      `[PLAN_APPROVED] 用户已确认计划。已自动并行派发无前置依赖子任务：${dispatchedSubtaskIds.join(', ') || '无'}。后续子任务完成时系统将自动通过 resume 唤醒你。`,
+      actor,
+    ).catch(() => {});
+
+    return {
+      ok: true,
+      planId: plan.id,
+      taskId,
+      status: 'approved',
+      dispatchedSubtaskIds,
+      steps,
+    };
+  }
+
+  async rejectPlan(
+    taskId: string,
+    feedbackNote: string,
+    actor: string,
+    ip?: string,
+    userAgent?: string,
+  ): Promise<Record<string, unknown>> {
+    const { db } = this.deps;
+    const [[task], [plan]] = await Promise.all([
+      db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1),
+      db.select().from(taskPlans).where(eq(taskPlans.taskId, taskId)).limit(1),
+    ]);
+    if (!task) throw new Error('Task not found');
+    if (!plan) throw new Error('No submitted plan found for task');
+
+    const now = new Date();
+    await db
+      .update(taskPlans)
+      .set({ status: 'rejected', feedbackNote, updatedAt: now })
+      .where(eq(taskPlans.id, plan.id));
+    await db
+      .update(tasks)
+      .set({ status: 'running', updatedAt: now })
+      .where(eq(tasks.id, taskId));
+
+    await recordAudit(db, {
+      actor,
+      action: 'plan.rejected',
+      targetType: 'task',
+      targetId: taskId,
+      detail: { feedbackNote },
+      ip,
+      userAgent,
+    });
+
+    this.deps.hub.broadcastToClients(
+      createWSFrame('task.updated', { taskId, status: 'running', planStatus: 'rejected' }),
+    );
+
+    await this.wakeParentOrchestrator(
+      task,
+      `[PLAN_REJECTED] 用户退回了执行计划并提出修改意见：\n${feedbackNote}\n请修订计划后再次调用 submit_plan。`,
+      actor,
+    ).catch(() => {});
+
+    return { ok: true, planId: plan.id, taskId, status: 'rejected', feedbackNote };
+  }
+
+  /**
+   * Non-blocking subtask dispatch (FR-ORC-08): creates an isolated child worktree task,
+   * resolves executor by role & live quota, attaches adopted design image if requested,
+   * and returns immediately with `{ subtaskId, status, ... }`.
+   */
+  async dispatchSubtask(opts: {
+    parentTaskId: string;
+    role: StandardRole;
+    title: string;
+    goal: string;
+    harness?: HarnessKind;
+    model?: string;
+    effort?: string;
+    designArtifactId?: string;
+    stepNo?: number;
+    actor: string;
+  }): Promise<Record<string, unknown>> {
+    const { db } = this.deps;
+    const [parent] = await db.select().from(tasks).where(eq(tasks.id, opts.parentTaskId)).limit(1);
+    if (!parent) throw new Error(`Parent task ${opts.parentTaskId} not found`);
+    const [proj] = await db.select().from(projects).where(eq(projects.id, parent.projectId)).limit(1);
+    if (!proj) throw new Error('Project not found');
+
+    const resolved = await this.deps.teamService.resolveRoleExecutor(
+      parent.hostId,
+      parent.teamTemplateId,
+      opts.role,
+    );
+    const chosenHarness = opts.harness ?? resolved.harness;
+    const chosenModel = opts.model ?? resolved.model;
+    const chosenEffort = opts.effort ?? resolved.effort;
+    const chosenPerm = resolved.permissionLevel;
+
+    // Create child task without auto-starting default session so we can attach multimodal design images if needed
+    const child = await this.deps.taskService.createTask({
+      projectId: parent.projectId,
+      title: opts.title,
+      description: opts.goal,
+      mode: 'worktree',
+      baseBranch: parent.baseBranch,
+      harness: chosenHarness,
+      model: chosenModel,
+      effort: chosenEffort,
+      permissionLevel: chosenPerm,
+      parentTaskId: parent.id,
+      role: opts.role,
+      teamTemplateId: parent.teamTemplateId,
+      autoStart: false,
+      actor: opts.actor,
+    });
+
+    let attachments: AttachmentPayload[] | undefined;
+    let attachedImagePath: string | null = null;
+
+    if (opts.role === 'implementer' || opts.designArtifactId) {
+      const parentArts = await db
+        .select()
+        .from(artifacts)
+        .where(and(eq(artifacts.taskId, parent.id), eq(artifacts.kind, 'image')))
+        .orderBy(desc(artifacts.createdAt));
+
+      const chosenArt = opts.designArtifactId
+        ? parentArts.find((a) => a.id === opts.designArtifactId)
+        : parentArts.find((a) => (a.metaJson as Record<string, unknown>)?.status === 'adopted');
+
+      if (chosenArt && chosenArt.filePath) {
+        let dataBase64 =
+          typeof (chosenArt.metaJson as Record<string, unknown>)?.dataBase64 === 'string'
+            ? String((chosenArt.metaJson as Record<string, unknown>).dataBase64)
+            : '';
+        if (!dataBase64 && parent.worktreePath) {
+          const readRes = await this.deps.contextService
+            .readTaskArtifact(parent, chosenArt.filePath, true)
+            .catch(() => ({ exists: false, content: '' }));
+          if (readRes.exists && readRes.content) {
+            dataBase64 = readRes.content;
+          }
+        }
+        if (dataBase64) {
+          attachments = [
+            {
+              name: path.basename(chosenArt.filePath),
+              mimeType: chosenArt.mimeType || 'image/png',
+              dataBase64,
+            },
+          ];
+          attachedImagePath = chosenArt.filePath;
+        }
+      }
+    }
+
+    let sessionId: string | null = null;
+    if (child.worktreePath && child.status !== 'queued') {
+      const prompt = attachedImagePath
+        ? `[ROLE:${opts.role.toUpperCase()}] 请参照附带的设计稿图片（${attachedImagePath}）完成以下子任务：\n\n${opts.goal}`
+        : `[ROLE:${opts.role.toUpperCase()}] 请在当前隔离 worktree 中完成以下子任务：\n\n${opts.goal}`;
+
+      const ses = await this.deps.sessionService.startSessionForTask(child, proj, {
+        harness: chosenHarness,
+        role: opts.role,
+        model: chosenModel,
+        effort: chosenEffort,
+        permissionLevel: chosenPerm,
+        initialPrompt: prompt,
+        attachments,
+      });
+      sessionId = ses.id;
+    }
+
+    const [freshChild] = await db.select().from(tasks).where(eq(tasks.id, child.id)).limit(1);
+    return {
+      subtaskId: child.id,
+      parentTaskId: parent.id,
+      sessionId,
+      role: opts.role,
+      harness: chosenHarness,
+      model: chosenModel,
+      effort: chosenEffort,
+      status: freshChild?.status ?? child.status,
+      branchName: freshChild?.branchName ?? child.branchName,
+      attachedImagePath,
+    };
+  }
+
+  /**
+   * Stateless event-driven Orchestrator wakeup (FR-ORC-10, D39):
+   * Uses existing `externalThreadId` via `SessionService.sendMessage` (`--resume` / `thread/resume` / `session/load`)
+   * without keeping an idle Orchestrator daemon process resident in memory.
+   */
+  async wakeParentOrchestrator(
+    parentTask: TaskRow,
+    eventMessage: string,
+    actor = 'system-wakeup',
+  ): Promise<{ sessionId: string } | null> {
+    if (!parentTask.worktreePath) return null;
+    const { db } = this.deps;
+    const [proj] = await db.select().from(projects).where(eq(projects.id, parentTask.projectId)).limit(1);
+    if (!proj) return null;
+
+    // Look for latest orchestrator session (or any non-supervisor session) on parent task
+    const parentSessions = await db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.taskId, parentTask.id))
+      .orderBy(desc(sessions.startedAt));
+    const orchSession =
+      parentSessions.find((s) => s.role === 'orchestrator') ??
+      parentSessions.find((s) => s.role !== 'supervisor');
+
+    if (orchSession && orchSession.externalThreadId) {
+      // Stateless resume wakeup: startSessionForTask with resumeThreadId or sendMessage
+      const created = await this.deps.sessionService.startSessionForTask(parentTask, proj, {
+        harness: orchSession.harness as HarnessKind,
+        role: 'orchestrator',
+        model: orchSession.model,
+        effort: orchSession.effort,
+        permissionLevel: parentTask.permissionLevel as 'auto_in_worktree',
+        resumeThreadId: orchSession.externalThreadId,
+        parentSessionId: orchSession.id,
+        initialPrompt: eventMessage,
+      });
+      await recordAudit(db, {
+        actor,
+        action: 'orchestrator.resumed',
+        targetType: 'task',
+        targetId: parentTask.id,
+        detail: {
+          sessionId: created.id,
+          resumedFromThreadId: orchSession.externalThreadId,
+          reason: eventMessage.slice(0, 160),
+        },
+      });
+      return { sessionId: created.id };
+    }
+
+    if (orchSession) {
+      const sent = await this.deps.sessionService.sendMessage(
+        parentTask,
+        eventMessage,
+        undefined,
+        actor,
+      );
+      return sent;
+    }
+
+    return null;
+  }
+
+  private async handleSubtaskTurnSettled(info: {
+    hostId: string;
+    taskId: string;
+    sessionId?: string;
+    sessionRole?: string | null;
+    status: 'idle' | 'failed';
+  }): Promise<void> {
+    if (info.sessionRole === 'supervisor') return;
+    const dedupKey = `${info.taskId}:${info.sessionId ?? 'none'}:${info.status}`;
+    if (this.settledSubtaskKeys.has(dedupKey)) return;
+    this.settledSubtaskKeys.add(dedupKey);
+
+    const { db } = this.deps;
+    const [child] = await db.select().from(tasks).where(eq(tasks.id, info.taskId)).limit(1);
+    if (!child || !child.parentTaskId) return;
+
+    const [parent] = await db.select().from(tasks).where(eq(tasks.id, child.parentTaskId)).limit(1);
+    if (!parent) return;
+
+    // 1. Update parent plan step & auto-dispatch newly unblocked dependent steps
+    const [plan] = await db.select().from(taskPlans).where(eq(taskPlans.taskId, parent.id)).limit(1);
+    const newlyDispatched: string[] = [];
+    if (plan && plan.status === 'approved') {
+      const steps = [...((plan.stepsJson ?? []) as PlanStepItem[])];
+      let touched = false;
+      for (const st of steps) {
+        if (st.subtaskId === child.id) {
+          st.status = info.status === 'failed' ? 'failed' : 'completed';
+          touched = true;
+        }
+      }
+
+      if (info.status !== 'failed') {
+        const completedNos = new Set(steps.filter((s) => s.status === 'completed').map((s) => s.stepNo));
+        for (const st of steps) {
+          if (
+            (st.status ?? 'pending') === 'pending' &&
+            st.dependsOn.length > 0 &&
+            st.dependsOn.every((dep) => completedNos.has(dep))
+          ) {
+            const disp = await this.dispatchSubtask({
+              parentTaskId: parent.id,
+              role: st.role,
+              title: st.title,
+              goal: st.goal,
+              harness: st.harness,
+              model: st.model,
+              effort: st.effort,
+              designArtifactId: st.designArtifactId,
+              stepNo: st.stepNo,
+              actor: 'plan-dag-scheduler',
+            }).catch(() => null);
+            if (disp && typeof disp.subtaskId === 'string') {
+              st.subtaskId = disp.subtaskId;
+              st.status = 'dispatched';
+              newlyDispatched.push(disp.subtaskId);
+              touched = true;
+            }
+          }
+        }
+      }
+
+      if (touched) {
+        await db
+          .update(taskPlans)
+          .set({ stepsJson: steps, updatedAt: new Date() })
+          .where(eq(taskPlans.id, plan.id));
+      }
+    }
+
+    // 2. Statelessly wake parent Orchestrator via resume (FR-ORC-10, D39)
+    const msg =
+      `[SUBTASK_EVENT] subtaskId=${child.id} role=${child.role ?? 'worker'} ` +
+      `status=${info.status === 'failed' ? 'failed' : 'completed'} title="${child.title}"` +
+      (newlyDispatched.length > 0 ? ` newlyDispatched=${newlyDispatched.join(',')}` : '');
+    await this.wakeParentOrchestrator(parent, msg, 'subtask-wakeup').catch(() => {});
+  }
+
+  private async handleSupervisorActionFallback(
+    action: 'post_note' | 'request_changes' | 'pause_task' | 'escalate' | 'approve_milestone',
+    args: Record<string, unknown>,
+    ctx: McpCallContext,
+  ): Promise<Record<string, unknown>> {
+    const { db } = this.deps;
+    const taskId = (typeof args.taskId === 'string' && args.taskId) || ctx.taskId;
+    if (!taskId) throw new Error(`${action} requires taskId`);
+    const summary = typeof args.summary === 'string' ? args.summary : action;
+    const targetRole = typeof args.targetRole === 'string' ? args.targetRole : null;
+    const requiresConfirmation = Boolean(args.requiresConfirmation);
+
+    const noteId = `sup_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    await db.insert(supervisorNotes).values({
+      id: noteId,
+      taskId,
+      sessionId: ctx.sessionId ?? null,
+      action,
+      summary,
+      targetRole,
+      requiresConfirmation,
+      confirmed: !requiresConfirmation,
+    });
+
+    this.deps.hub.broadcastToClients(
+      createWSFrame('task.updated', { taskId, supervisorAction: action, supervisorNoteId: noteId }),
+    );
+    return { ok: true, noteId, taskId, action, summary };
+  }
+}

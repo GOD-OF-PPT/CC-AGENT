@@ -605,6 +605,27 @@ export const tasksApi = {
       { method: 'POST', body: JSON.stringify(payload) },
     );
   },
+  getPlan(id: string) {
+    return apiFetch<TaskPlanResponse>(`/api/tasks/${encodeURIComponent(id)}/plan`);
+  },
+  updatePlan(id: string, steps: PlanStepItem[]) {
+    return apiFetch<{ ok: true; id: string; status: string; steps: PlanStepItem[] }>(
+      `/api/tasks/${encodeURIComponent(id)}/plan`,
+      { method: 'PUT', body: JSON.stringify({ steps }) },
+    );
+  },
+  approvePlan(id: string) {
+    return apiFetch<{ ok: true; planId: string; status: string; dispatchedSubtaskIds: string[] }>(
+      `/api/tasks/${encodeURIComponent(id)}/plan/approve`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+  },
+  rejectPlan(id: string, feedbackNote: string) {
+    return apiFetch<{ ok: true; planId: string; status: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/plan/reject`,
+      { method: 'POST', body: JSON.stringify({ feedbackNote }) },
+    );
+  },
 };
 
 export const approvalsApi = {
@@ -950,6 +971,41 @@ export const usageApi = {
     return apiFetch<UsageSummaryResponse>(`/api/usage/summary?days=${days}`);
   },
 };
+
+export interface PlanStepItem {
+  stepNo: number;
+  title: string;
+  role: StandardRole;
+  goal: string;
+  harness?: HarnessKind;
+  model?: string;
+  effort?: string;
+  dependsOn: number[];
+  designArtifactId?: string;
+  subtaskId?: string | null;
+  status?: 'pending' | 'dispatched' | 'completed' | 'failed';
+}
+
+export interface TaskPlanResponse {
+  plan: {
+    id: string;
+    taskId: string;
+    status: 'pending_review' | 'approved' | 'rejected';
+    feedbackNote: string | null;
+    steps: PlanStepItem[];
+    createdAt: string;
+    updatedAt: string;
+  } | null;
+  subtasks: Array<{
+    id: string;
+    title: string;
+    role: StandardRole | null;
+    status: string;
+    harness: HarnessKind;
+    model: string;
+    branchName: string | null;
+  }>;
+}
 
 export const teamsApi = {
   list() {

@@ -7,6 +7,7 @@ import { AutomationsUsagePage } from './features/automations/AutomationsUsagePag
 import { LoginPage } from './features/auth/LoginPage';
 import { KanbanBoardPage } from './features/board/KanbanBoardPage';
 import { MobileInboxView } from './features/inbox/MobileInboxView';
+import { PlanApprovalPage } from './features/plans/PlanApprovalPage';
 import { AddToHomeScreenGuide } from './features/pwa/AddToHomeScreenGuide';
 import { QuotaPage } from './features/quotas/QuotaPage';
 import { DiffReviewView } from './features/review/DiffReviewView';
@@ -305,6 +306,10 @@ export function App() {
               setSelectedTaskId(tid);
               setActiveTab('workbench');
             }}
+            onOpenPlan={(tid) => {
+              setSelectedTaskId(tid);
+              setActiveTab('plan');
+            }}
           />
         ) : activeTab === 'board' ? (
           <KanbanBoardPage
@@ -313,9 +318,23 @@ export function App() {
             tasks={tasks}
             onOpenTask={(tid) => {
               setSelectedTaskId(tid);
-              setActiveTab('workbench');
+              const t = tasks.find((x) => x.id === tid);
+              setActiveTab(t?.status === 'plan_review' ? 'plan' : 'workbench');
             }}
             onOpenNewTask={() => setNewTaskOpen(true)}
+          />
+        ) : activeTab === 'plan' && taskDetail ? (
+          <PlanApprovalPage
+            task={taskDetail.task}
+            onBack={() => setActiveTab('workbench')}
+            onOpenSubtask={(subId) => {
+              setSelectedTaskId(subId);
+              setActiveTab('workbench');
+            }}
+            onPlanChanged={async () => {
+              await refreshWorkspace();
+              await refreshTaskDetail(selectedTaskId);
+            }}
           />
         ) : activeTab === 'workbench' ? (
           <WorkbenchPage
@@ -324,6 +343,7 @@ export function App() {
             onRefreshDetail={() => refreshTaskDetail(selectedTaskId)}
             onDecideApproval={handleDecideApproval}
             onOpenDiffReview={() => setActiveTab('diff')}
+            onOpenPlanApproval={() => setActiveTab('plan')}
             onOpenNewTask={() => setNewTaskOpen(true)}
           />
         ) : activeTab === 'diff' && taskDetail ? (

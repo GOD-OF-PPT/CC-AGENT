@@ -10,6 +10,7 @@ import { createDb, type DbHandle } from './db/index.js';
 import { ExternalSessionService } from './external/routes.js';
 import { GithubService } from './github/routes.js';
 import { HostHub } from './hosts/hub.js';
+import { McpOrchestrationService } from './mcp/server.js';
 import { PtyRelay } from './pty/relay.js';
 import { PushService } from './push/service.js';
 import { QuotaService } from './quotas/routes.js';
@@ -86,6 +87,16 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   await workflowEngine.seedBuiltins();
   const automationScheduler = new AutomationScheduler(dbHandle.db, hub, taskService, workflowEngine);
   automationScheduler.start();
+  const mcpService = new McpOrchestrationService({
+    db: dbHandle.db,
+    hub,
+    taskService,
+    sessionService,
+    contextService,
+    imageService,
+    teamService,
+    pushService,
+  });
   taskService.setOnTaskDispatched(async (task, project) => {
     if (task.description && task.description.trim() !== '') {
       await sessionService.startSessionForTask(task, project);
@@ -107,6 +118,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     workflowEngine,
     automationScheduler,
     teamService,
+    mcpService,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),

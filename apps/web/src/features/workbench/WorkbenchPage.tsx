@@ -11,6 +11,7 @@ interface WorkbenchPageProps {
   onRefreshDetail: () => Promise<void>;
   onDecideApproval: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onOpenDiffReview: () => void;
+  onOpenPlanApproval?: () => void;
   onOpenNewTask: () => void;
 }
 
@@ -20,6 +21,7 @@ export function WorkbenchPage({
   onRefreshDetail,
   onDecideApproval,
   onOpenDiffReview,
+  onOpenPlanApproval,
   onOpenNewTask,
 }: WorkbenchPageProps) {
   const [prompt, setPrompt] = useState('');
@@ -178,7 +180,17 @@ export function WorkbenchPage({
               </span>
             </div>
 
-            <div style={{ display: 'flex', gap: 6 }}>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {onOpenPlanApproval && (task.status === 'plan_review' || task.teamTemplateId) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={task.status === 'plan_review' ? 'primary' : 'default'}
+                  onClick={onOpenPlanApproval}
+                >
+                  {task.status === 'plan_review' ? '确认经理计划' : '执行计划'}
+                </Button>
+              )}
               <Button type="button" size="sm" onClick={() => setSwitchOpen((v) => !v)}>
                 切换执行器
               </Button>

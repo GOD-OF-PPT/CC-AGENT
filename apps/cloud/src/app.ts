@@ -19,6 +19,8 @@ import { createExternalSessionRoutes, type ExternalSessionService } from './exte
 import { createGithubRoutes, type GithubService } from './github/routes.js';
 import type { HostHub } from './hosts/hub.js';
 import { createHostRoutes, createPublicHostPairRoute } from './hosts/routes.js';
+import { createHostMcpRoute, createMcpRoutes } from './mcp/routes.js';
+import type { McpOrchestrationService } from './mcp/server.js';
 import { createProjectRoutes } from './projects/routes.js';
 import { createPushRoutes, type PushService } from './push/service.js';
 import { createQuotaRoutes, type QuotaService } from './quotas/routes.js';
@@ -45,6 +47,7 @@ export interface CloudAppOptions {
   workflowEngine: WorkflowEngine;
   automationScheduler: AutomationScheduler;
   teamService: TeamService;
+  mcpService: McpOrchestrationService;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
@@ -94,6 +97,9 @@ export function createApp(options: CloudAppOptions): Hono {
   publicHostApi.route('/', createPublicHostPairRoute(options.dbHandle.db));
   app.route('/api/hosts', publicHostApi);
 
+  // Host-authenticated MCP JSON-RPC endpoint invoked by `cc-host mcp-stdio`
+  app.route('/api/mcp/host', createHostMcpRoute(options.dbHandle.db, options.mcpService));
+
   // Protected API routes (authenticated + CSRF enforced on mutations)
   const protectedApi = new Hono<AuthEnv>();
   protectedApi.use('*', createAuthMiddleware(options.dbHandle.db));
@@ -110,8 +116,10 @@ export function createApp(options: CloudAppOptions): Hono {
       options.githubService,
       options.contextService,
       options.imageService,
+      options.mcpService,
     ),
   );
+  protectedApi.route('/mcp', createMcpRoutes(options.mcpService));
   protectedApi.route('/github', createGithubRoutes(options.githubService));
   protectedApi.route('/workflows', createWorkflowRoutes(options.dbHandle.db, options.workflowEngine));
   protectedApi.route('/team-templates', createTeamRoutes(options.dbHandle.db, options.teamService));

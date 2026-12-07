@@ -57,6 +57,8 @@ func main() {
 		err = cmdService(os.Args[2:])
 	case "doctor":
 		err = cmdDoctor(os.Args[2:])
+	case "mcp-stdio":
+		err = cmdMcpStdio(os.Args[2:])
 	default:
 		printUsage()
 		os.Exit(1)
@@ -75,6 +77,7 @@ func printUsage() {
 	fmt.Println("  cc-host run [--config <path>]")
 	fmt.Println("  cc-host service <install|uninstall|status> [--config <path>] [--user .\\<User>]")
 	fmt.Println("  cc-host doctor [--config <path>]")
+	fmt.Println("  cc-host mcp-stdio [--cloud <url>] [--token <deviceToken>] [--config <path>]")
 	fmt.Println("  cc-host version")
 }
 

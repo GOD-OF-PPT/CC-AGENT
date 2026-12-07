@@ -20,6 +20,8 @@ import {
 import type { ImageCapabilityService } from '../capabilities/image.js';
 import type { ContextService } from '../context/service.js';
 import type { GithubService } from '../github/routes.js';
+import { mountPlanRoutes } from '../mcp/routes.js';
+import type { McpOrchestrationService } from '../mcp/server.js';
 import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from './service.js';
 
@@ -182,8 +184,12 @@ export function createTaskRoutes(
   githubService?: GithubService,
   contextService?: ContextService,
   imageService?: ImageCapabilityService,
+  mcpService?: McpOrchestrationService,
 ): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
+  if (mcpService) {
+    mountPlanRoutes(router, mcpService);
+  }
 
   router.get('/', async (c) => {
     const q = c.req.query('q')?.trim().toLowerCase();
