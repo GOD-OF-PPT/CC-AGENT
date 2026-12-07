@@ -3,6 +3,7 @@ import http from 'node:http';
 import { getRequestListener } from '@hono/node-server';
 import { createApp } from './app.js';
 import { ApprovalService } from './approvals/routes.js';
+import { ContextService } from './context/service.js';
 import { createDb, type DbHandle } from './db/index.js';
 import { ExternalSessionService } from './external/routes.js';
 import { GithubService } from './github/routes.js';
@@ -65,6 +66,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const sessionService = new SessionService(dbHandle.db, hub);
   externalService.setSessionService(sessionService);
   const githubService = new GithubService(dbHandle.db, hub, taskService);
+  const contextService = new ContextService(dbHandle.db, hub, taskService, sessionService);
   taskService.setOnTaskDispatched(async (task, project) => {
     if (task.description && task.description.trim() !== '') {
       await sessionService.startSessionForTask(task, project);
@@ -81,6 +83,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     quotaService,
     externalService,
     githubService,
+    contextService,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),

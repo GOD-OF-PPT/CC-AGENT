@@ -305,7 +305,11 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 				protocol.WSFrameTypeGitWorktreeFiles,
 				protocol.WSFrameTypeGitWorktreeReadFile,
 				protocol.WSFrameTypeGitWorktreeFinish,
-				protocol.WSFrameTypeGitWriteHandoff:
+				protocol.WSFrameTypeGitWriteHandoff,
+				protocol.WSFrameTypeGitArtifactRead,
+				protocol.WSFrameTypeGitArtifactWrite,
+				protocol.WSFrameTypeGitAgentsMdPreviewSync,
+				protocol.WSFrameTypeGitAgentsMdApplySync:
 				handleGitCommand(client, frame)
 			case protocol.WSFrameTypeSessionStart,
 				protocol.WSFrameTypeSessionSend,
@@ -488,6 +492,42 @@ func handleGitCommand(client *transport.Client, frame protocol.WSFrame) {
 		}
 		filePath, err := gitops.WriteHandoff(cmd.WorktreePath, cmd.Content)
 		sendResp(err == nil, map[string]string{"path": filePath}, err)
+
+	case protocol.WSFrameTypeGitArtifactRead:
+		var cmd protocol.ArtifactReadCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.ReadTaskArtifact(cmd.WorktreePath, cmd.RelPath, cmd.AsBase64)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitArtifactWrite:
+		var cmd protocol.ArtifactWriteCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.WriteTaskArtifact(cmd.WorktreePath, cmd.RelPath, cmd.Content, cmd.IsBase64)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitAgentsMdPreviewSync:
+		var cmd protocol.AgentsMdSyncCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.SyncAgentsMd(cmd.RepoPath, cmd.TargetFiles, false)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitAgentsMdApplySync:
+		var cmd protocol.AgentsMdSyncCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.SyncAgentsMd(cmd.RepoPath, cmd.TargetFiles, true)
+		sendResp(err == nil, res, err)
 	}
 }
 

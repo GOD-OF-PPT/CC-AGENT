@@ -181,6 +181,11 @@ export const tasks = pgTable(
     sourceRefJson: jsonb('source_ref_json').$type<Record<string, unknown>>().notNull().default({}),
     prUrl: text('pr_url'),
     prNumber: integer('pr_number'),
+    autoSwitchEnabled: boolean('auto_switch_enabled').notNull().default(false),
+    safeReturnEnabled: boolean('safe_return_enabled').notNull().default(false),
+    originalHarness: text('original_harness'),
+    originalModel: text('original_model'),
+    imageBudgetLimit: integer('image_budget_limit'),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -385,6 +390,104 @@ export const externalSessions = pgTable(
   ],
 );
 
+// ================= M3 Tables =================
+
+export const workflows = pgTable('workflows', {
+  id: text('id').primaryKey(),
+  slug: text('slug').notNull().unique(),
+  name: text('name').notNull(),
+  description: text('description').notNull().default(''),
+  stepsJson: jsonb('steps_json').$type<unknown[]>().notNull().default([]),
+  isBuiltin: boolean('is_builtin').notNull().default(false),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const workflowRuns = pgTable(
+  'workflow_runs',
+  {
+    id: text('id').primaryKey(),
+    workflowId: text('workflow_id')
+      .notNull()
+      .references(() => workflows.id, { onDelete: 'cascade' }),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    status: text('status').notNull().default('running'),
+    currentStepIndex: integer('current_step_index').notNull().default(0),
+    loopCount: integer('loop_count').notNull().default(0),
+    autoSwitchEnabled: boolean('auto_switch_enabled').notNull().default(false),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+    endedAt: timestamp('ended_at', { withTimezone: true }),
+  },
+  (table) => [index('idx_workflow_runs_task_id').on(table.taskId)],
+);
+
+export const stepRuns = pgTable(
+  'step_runs',
+  {
+    id: text('id').primaryKey(),
+    workflowRunId: text('workflow_run_id')
+      .notNull()
+      .references(() => workflowRuns.id, { onDelete: 'cascade' }),
+    stepIndex: integer('step_index').notNull(),
+    stepName: text('step_name').notNull(),
+    sessionId: text('session_id'),
+    harness: text('harness').notNull(),
+    model: text('model').notNull().default(''),
+    status: text('status').notNull().default('running'),
+    iteration: integer('iteration').notNull().default(1),
+    outputArtifactPath: text('output_artifact_path'),
+    verdict: text('verdict'),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+    endedAt: timestamp('ended_at', { withTimezone: true }),
+  },
+  (table) => [index('idx_step_runs_workflow_run_id').on(table.workflowRunId)],
+);
+
+export const automations = pgTable(
+  'automations',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    cronExpr: text('cron_expr').notNull(),
+    timezone: text('timezone').notNull().default('Asia/Shanghai'),
+    mode: text('mode').notNull().default('task'),
+    workflowId: text('workflow_id'),
+    prompt: text('prompt').notNull().default(''),
+    harness: text('harness').notNull().default('codex'),
+    model: text('model').notNull().default('gpt-6.2-sol'),
+    effort: text('effort').notNull().default('high'),
+    offlinePolicy: text('offline_policy').notNull().default('queue'),
+    enabled: boolean('enabled').notNull().default(true),
+    lastRunAt: timestamp('last_run_at', { withTimezone: true }),
+    nextRunAt: timestamp('next_run_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_automations_project_id').on(table.projectId)],
+);
+
+export const automationRuns = pgTable(
+  'automation_runs',
+  {
+    id: text('id').primaryKey(),
+    automationId: text('automation_id')
+      .notNull()
+      .references(() => automations.id, { onDelete: 'cascade' }),
+    taskId: text('task_id'),
+    status: text('status').notNull(),
+    note: text('note'),
+    triggeredAt: timestamp('triggered_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_automation_runs_automation_id').on(table.automationId)],
+);
+
 export const schema = {
   users,
   credentials,
@@ -406,6 +509,11 @@ export const schema = {
   quotaStates,
   executorSwitches,
   externalSessions,
+  workflows,
+  workflowRuns,
+  stepRuns,
+  automations,
+  automationRuns,
 };
 
 export type Schema = typeof schema;

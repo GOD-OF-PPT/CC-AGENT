@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
+import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
 import { hosts, projects } from '../db/schema.js';
 
@@ -24,7 +25,7 @@ const patchProjectSchema = z.object({
   safeCommands: z.array(z.string().min(1).max(200)).optional(),
 });
 
-export function createProjectRoutes(db: AppDb): Hono<AuthEnv> {
+export function createProjectRoutes(db: AppDb, contextService?: ContextService): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
 
   router.get('/', async (c) => {
@@ -149,6 +150,38 @@ export function createProjectRoutes(db: AppDb): Hono<AuthEnv> {
       userAgent: c.req.header('user-agent'),
     });
     return c.json({ ok: true });
+  });
+
+  // AGENTS.md -> CLAUDE.md rule synchronization with preview diff (FR-CTX-03)
+  router.post('/:id/sync-rules/preview', async (c) => {
+    if (!contextService) return c.json({ error: 'Context service not configured' }, 500);
+    const id = c.req.param('id');
+    const body = (await c.req.json().catch(() => ({}))) as { targetFiles?: string[] };
+    try {
+      const res = await contextService.previewAgentsMdSync(id, body.targetFiles);
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.post('/:id/sync-rules/apply', async (c) => {
+    if (!contextService) return c.json({ error: 'Context service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = (await c.req.json().catch(() => ({}))) as { targetFiles?: string[] };
+    try {
+      const res = await contextService.applyAgentsMdSync(
+        id,
+        body.targetFiles,
+        auth.user.username,
+        getClientIp(c),
+        c.req.header('user-agent'),
+      );
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
   });
 
   return router;

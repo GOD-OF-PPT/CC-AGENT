@@ -1,0 +1,550 @@
+import crypto from 'node:crypto';
+import {
+  createWSFrame,
+  type AgentsMdSyncCommand,
+  type ArtifactReadCommand,
+  type ArtifactWriteCommand,
+  type HarnessKind,
+  type SequencedEventEnvelope,
+} from '@cc-agent/protocol';
+import { asc, desc, eq } from 'drizzle-orm';
+import { recordAudit } from '../audit/service.js';
+import type { AppDb } from '../db/index.js';
+import { artifacts, hostEvents, projects, sessions, tasks, type TaskRow } from '../db/schema.js';
+import type { HostHub } from '../hosts/hub.js';
+import type { SessionService } from '../sessions/service.js';
+import type { TaskService } from '../tasks/service.js';
+
+export interface SyncFileDiff {
+  targetFile: string;
+  changed: boolean;
+  unifiedDiff: string;
+  before: string;
+  after: string;
+}
+
+export interface AgentsMdSyncResult {
+  sourceFile: string;
+  applied: boolean;
+  files: SyncFileDiff[];
+}
+
+export interface StandardHandoffInput {
+  task: TaskRow;
+  fromHarness: string;
+  toHarness: string;
+  completedWork: string[];
+  remainingTodos: string[];
+  keyFiles: string[];
+  constraints: string[];
+  extraNote?: string;
+}
+
+/**
+ * Standardized 5-section handoff template (FR-CTX-02) reused across manual handoff & auto-switch.
+ */
+export function buildStandardHandoffMarkdown(input: StandardHandoffInput): string {
+  const { task, fromHarness, toHarness, completedWork, remainingTodos, keyFiles, constraints, extraNote } = input;
+  return [
+    `# CC-AGENT 标准交接摘要 (${task.id})`,
+    '',
+    `- **交接方向**: ${fromHarness} → ${toHarness}`,
+    `- **分支 / Worktree**: \`${task.branchName ?? task.baseBranch}\` (\`${task.worktreePath ?? ''}\`)`,
+    extraNote ? `- **交接附言**: ${extraNote}` : '',
+    '',
+    '## 任务目标',
+    task.description?.trim() || task.title,
+    '',
+    '## 已完成工作',
+    completedWork.length > 0 ? completedWork.map((x) => `- ${x}`).join('\n') : '- 尚未完成代码提交，详见当前 worktree 状态',
+    '',
+    '## 剩余待办',
+    remainingTodos.length > 0 ? remainingTodos.map((x) => `- ${x}`).join('\n') : `- 继续完成任务「${task.title}」并运行回归测试`,
+    '',
+    '## 涉及的关键文件与路径',
+    keyFiles.length > 0 ? keyFiles.map((x) => `- ${x}`).join('\n') : '- （当前尚无未提交文件变更）',
+    '',
+    '## 已发现的约束或坑点',
+    constraints.length > 0
+      ? constraints.map((x) => `- ${x}`).join('\n')
+      : '- 严禁执行系统关机/重启命令；`.agents/task/` 已自动排除出 git 提交。',
+    '',
+  ]
+    .filter((line, i, arr) => !(line === '' && arr[i - 1] === ''))
+    .join('\n');
+}
+
+interface PendingCrossReview {
+  taskId: string;
+  hostId: string;
+  worktreePath: string;
+  reviewerHarness: HarnessKind;
+  prevHarness: HarnessKind;
+  prevModel: string;
+  prevEffort: string;
+  collectedText: string[];
+}
+
+export class ContextService {
+  private readonly db: AppDb;
+  private readonly hub: HostHub;
+  private readonly taskService: TaskService;
+  private readonly sessionService: SessionService;
+  private readonly activeReviews = new Map<string, PendingCrossReview>();
+
+  constructor(db: AppDb, hub: HostHub, taskService: TaskService, sessionService: SessionService) {
+    this.db = db;
+    this.hub = hub;
+    this.taskService = taskService;
+    this.sessionService = sessionService;
+    this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
+  }
+
+  private async handleHostEvent(_hostId: string, env: SequencedEventEnvelope): Promise<void> {
+    if (!env.sessionId) return;
+    const rev = this.activeReviews.get(env.sessionId);
+    if (!rev) return;
+
+    const p = (env.payload ?? {}) as Record<string, unknown>;
+    if (env.eventType === 'message' && p.role !== 'user' && typeof p.text === 'string') {
+      rev.collectedText.push(p.text);
+    }
+
+    if (env.eventType === 'status' && p.status === 'idle') {
+      this.activeReviews.delete(env.sessionId);
+      const reviewBody =
+        rev.collectedText.join('\n').trim() || `Cross-review completed by ${rev.reviewerHarness}.`;
+      const reviewMd = [
+        `# Cross-Review Report (${rev.taskId})`,
+        '',
+        `- **Reviewer**: ${rev.reviewerHarness}`,
+        `- **Generated At**: ${new Date().toISOString()}`,
+        '',
+        reviewBody,
+        '',
+      ].join('\n');
+
+      await this.hub
+        .requestHost(
+          rev.hostId,
+          createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+            worktreePath: rev.worktreePath,
+            relPath: 'review.md',
+            content: reviewMd,
+          }),
+          15_000,
+        )
+        .catch(() => {});
+
+      await this.db.insert(artifacts).values({
+        id: `art_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        taskId: rev.taskId,
+        sessionId: env.sessionId,
+        kind: 'review',
+        title: `交叉审查报告 (${rev.reviewerHarness})`,
+        filePath: '.agents/task/review.md',
+        mimeType: 'text/markdown',
+        contentText: reviewMd,
+        metaJson: { reviewerHarness: rev.reviewerHarness, originalHarness: rev.prevHarness },
+      });
+
+      // Restore task's primary implementer harness metadata so user can apply review directly back
+      await this.db
+        .update(tasks)
+        .set({
+          harness: rev.prevHarness,
+          model: rev.prevModel,
+          effort: rev.prevEffort,
+          status: 'review',
+          updatedAt: new Date(),
+        })
+        .where(eq(tasks.id, rev.taskId));
+
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', {
+          taskId: rev.taskId,
+          status: 'review',
+          artifact: '.agents/task/review.md',
+        }),
+      );
+    }
+  }
+
+  async readTaskArtifact(task: TaskRow, relPath: string, asBase64 = false) {
+    if (!task.worktreePath) throw new Error('Task worktree is not initialized');
+    return this.hub.requestHost<{
+      path: string;
+      relPath: string;
+      exists: boolean;
+      content: string;
+      size: number;
+      isBase64: boolean;
+    }>(
+      task.hostId,
+      createWSFrame<ArtifactReadCommand>('git.artifact.read', {
+        worktreePath: task.worktreePath,
+        relPath,
+        asBase64,
+      }),
+      20_000,
+    );
+  }
+
+  async writeTaskArtifact(
+    task: TaskRow,
+    opts: {
+      relPath: string;
+      content: string;
+      kind?: string;
+      title?: string;
+      mimeType?: string;
+      isBase64?: boolean;
+      sessionId?: string;
+      metaJson?: Record<string, unknown>;
+    },
+  ) {
+    if (!task.worktreePath) throw new Error('Task worktree is not initialized');
+    const res = await this.hub.requestHost<{ path: string; relPath: string; size: number }>(
+      task.hostId,
+      createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+        worktreePath: task.worktreePath,
+        relPath: opts.relPath,
+        content: opts.content,
+        isBase64: opts.isBase64,
+      }),
+      20_000,
+    );
+
+    const artId = `art_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    await this.db.insert(artifacts).values({
+      id: artId,
+      taskId: task.id,
+      sessionId: opts.sessionId ?? null,
+      kind: opts.kind ?? 'file',
+      title: opts.title ?? res.relPath,
+      filePath: res.relPath,
+      mimeType: opts.mimeType ?? (opts.isBase64 ? 'application/octet-stream' : 'text/markdown'),
+      contentText: opts.isBase64 ? null : opts.content,
+      metaJson: opts.metaJson ?? {},
+    });
+
+    return { id: artId, ...res };
+  }
+
+  /**
+   * Resolves workflow/prompt template variables from `.agents/task/` & task metadata (FR-CTX-04).
+   */
+  async resolvePromptVariables(template: string, task: TaskRow): Promise<string> {
+    let out = template
+      .replaceAll('{{task_id}}', task.id)
+      .replaceAll('{{task_title}}', task.title)
+      .replaceAll('{{task_goal}}', task.description || task.title)
+      .replaceAll('{{branch}}', task.branchName || task.baseBranch);
+
+    const artifactVars: Array<[string, string]> = [
+      ['{{plan}}', 'plan.md'],
+      ['{{review}}', 'review.md'],
+      ['{{handoff}}', 'handoff.md'],
+      ['{{supervisor}}', 'supervisor.md'],
+    ];
+
+    for (const [token, relPath] of artifactVars) {
+      if (out.includes(token) && task.worktreePath) {
+        const res = await this.readTaskArtifact(task, relPath, false).catch(() => null);
+        out = out.replaceAll(token, res?.exists ? res.content : `(暂无 .agents/task/${relPath})`);
+      }
+    }
+
+    if (out.includes('{{diff_summary}}')) {
+      const diff = await this.taskService
+        .getDiff(task)
+        .catch(() => ({ files: [], totalAdditions: 0, totalDeletions: 0 }));
+      const files = Array.isArray(diff.files)
+        ? diff.files.map((f) => {
+            const o = f as { path?: string; additions?: number; deletions?: number };
+            return `- ${o.path ?? 'unknown'} (+${o.additions ?? 0}/-${o.deletions ?? 0})`;
+          })
+        : [];
+      out = out.replaceAll('{{diff_summary}}', files.length ? files.join('\n') : '(无未提交变更)');
+    }
+
+    if (out.includes('{{assets}}')) {
+      const taskArts = await this.db
+        .select()
+        .from(artifacts)
+        .where(eq(artifacts.taskId, task.id))
+        .orderBy(desc(artifacts.createdAt));
+      const imgs = taskArts
+        .filter((a) => a.kind === 'image' && a.filePath)
+        .map((a) => `- ${a.filePath} (${a.title})`);
+      out = out.replaceAll('{{assets}}', imgs.length ? imgs.join('\n') : '(暂无设计稿图片)');
+    }
+
+    return out;
+  }
+
+  async previewAgentsMdSync(projectId: string, targetFiles?: string[]): Promise<AgentsMdSyncResult> {
+    const [proj] = await this.db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
+    if (!proj) throw new Error('Project not found');
+    return this.hub.requestHost<AgentsMdSyncResult>(
+      proj.hostId,
+      createWSFrame<AgentsMdSyncCommand>('git.agents_md.preview_sync', {
+        repoPath: proj.repoPath,
+        targetFiles,
+      }),
+      20_000,
+    );
+  }
+
+  async applyAgentsMdSync(
+    projectId: string,
+    targetFiles: string[] | undefined,
+    actor: string,
+    ip?: string,
+    userAgent?: string,
+  ): Promise<AgentsMdSyncResult> {
+    const [proj] = await this.db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
+    if (!proj) throw new Error('Project not found');
+    const res = await this.hub.requestHost<AgentsMdSyncResult>(
+      proj.hostId,
+      createWSFrame<AgentsMdSyncCommand>('git.agents_md.apply_sync', {
+        repoPath: proj.repoPath,
+        targetFiles,
+      }),
+      20_000,
+    );
+
+    await recordAudit(this.db, {
+      actor,
+      action: 'project.agents_md.synced',
+      targetType: 'project',
+      targetId: projectId,
+      detail: { targets: res.files.map((f) => ({ file: f.targetFile, changed: f.changed })) },
+      ip,
+      userAgent,
+    });
+
+    return res;
+  }
+
+  /**
+   * One-click Cross-Review (FR-ORC-03): invokes another harness in read-only mode on the same
+   * worktree to inspect current diff and write `.agents/task/review.md`.
+   */
+  async startCrossReview(
+    task: TaskRow,
+    opts: {
+      reviewerHarness: HarnessKind;
+      reviewerModel?: string;
+      reviewerEffort?: string;
+      focusNote?: string;
+      actor: string;
+      ip?: string;
+      userAgent?: string;
+    },
+  ) {
+    if (!task.worktreePath) throw new Error('Task worktree is not initialized');
+    const [proj] = await this.db.select().from(projects).where(eq(projects.id, task.projectId)).limit(1);
+    if (!proj) throw new Error('Project not found');
+
+    const diffSummary = await this.resolvePromptVariables('{{diff_summary}}', task);
+    const reviewPrompt = [
+      `你正在对任务 ${task.id}（${task.title}）执行独立交叉代码审查（只读审查，不要直接修改业务代码）。`,
+      '',
+      '## 当前变更文件摘要',
+      diffSummary,
+      opts.focusNote ? `\n## 审查重点\n${opts.focusNote}` : '',
+      '',
+      '请输出问题清单（含文件路径、行号、风险说明与修复建议），并在末尾给出明确结论 `VERDICT: PASS` 或 `VERDICT: NEEDS_CHANGES`。',
+    ].join('\n');
+
+    const defaultModels: Record<HarnessKind, { model: string; effort: string }> = {
+      codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
+      claude: { model: 'opus', effort: 'high' },
+      droid: { model: 'claude-opus-5-5', effort: 'high' },
+      antigravity: { model: 'gemini4-carbon', effort: 'high' },
+      pty: { model: '', effort: '' },
+    };
+
+    const prevHarness = task.harness as HarnessKind;
+    const prevModel = task.model;
+    const prevEffort = task.effort;
+    const revModel = opts.reviewerModel?.trim() || defaultModels[opts.reviewerHarness].model;
+    const revEffort = opts.reviewerEffort?.trim() || defaultModels[opts.reviewerHarness].effort;
+
+    const latest = await this.sessionService.getLatestSession(task.id);
+    const revSession = await this.sessionService.startSessionForTask(task, proj, {
+      harness: opts.reviewerHarness,
+      model: revModel,
+      effort: revEffort,
+      permissionLevel: 'read_only',
+      initialPrompt: reviewPrompt,
+      parentSessionId: latest?.id,
+    });
+
+    this.activeReviews.set(revSession.id, {
+      taskId: task.id,
+      hostId: task.hostId,
+      worktreePath: task.worktreePath,
+      reviewerHarness: opts.reviewerHarness,
+      prevHarness,
+      prevModel,
+      prevEffort,
+      collectedText: [],
+    });
+
+    await recordAudit(this.db, {
+      actor: opts.actor,
+      action: 'task.cross_review.started',
+      targetType: 'task',
+      targetId: task.id,
+      detail: { reviewerHarness: opts.reviewerHarness, reviewerModel: revModel, sessionId: revSession.id },
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+
+    return { ok: true, sessionId: revSession.id, reviewerHarness: opts.reviewerHarness };
+  }
+
+  /**
+   * Sends `.agents/task/review.md` back to the implementer agent to fix issues (FR-ORC-03).
+   */
+  async applyCrossReviewFeedback(
+    task: TaskRow,
+    opts: { targetHarness?: HarnessKind; actor: string; ip?: string; userAgent?: string },
+  ) {
+    const revFile = await this.readTaskArtifact(task, 'review.md', false);
+    const content = revFile.exists && revFile.content.trim()
+      ? revFile.content
+      : (
+          await this.db
+            .select()
+            .from(artifacts)
+            .where(eq(artifacts.taskId, task.id))
+            .orderBy(desc(artifacts.createdAt))
+        ).find((a) => a.kind === 'review')?.contentText ?? '';
+
+    if (!content.trim()) {
+      throw new Error('No review.md cross-review report found for this task');
+    }
+
+    const fixPrompt = [
+      '请根据独立交叉审查报告（`.agents/task/review.md`）中的意见逐条修复代码并验证测试：',
+      '',
+      content,
+    ].join('\n');
+
+    if (opts.targetHarness && opts.targetHarness !== task.harness) {
+      return this.sessionService.switchExecutor(task, this.taskService, {
+        targetHarness: opts.targetHarness,
+        reason: '回传交叉审查意见至指定执行器修复',
+        actor: opts.actor,
+        ip: opts.ip,
+        userAgent: opts.userAgent,
+      });
+    }
+
+    const [proj] = await this.db.select().from(projects).where(eq(projects.id, task.projectId)).limit(1);
+    if (!proj) throw new Error('Project not found');
+
+    // Start/resume implementer session (avoid sending back to the read-only reviewer session)
+    const taskSessions = await this.db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.taskId, task.id))
+      .orderBy(desc(sessions.startedAt));
+    const implSession = taskSessions.find((s) => s.harness === task.harness && s.permissionLevel !== 'read_only');
+
+    const started = await this.sessionService.startSessionForTask(task, proj, {
+      harness: task.harness as HarnessKind,
+      model: task.model,
+      effort: task.effort,
+      permissionLevel: task.permissionLevel as 'auto_in_worktree',
+      resumeThreadId: implSession?.externalThreadId ?? undefined,
+      initialPrompt: fixPrompt,
+      parentSessionId: implSession?.id,
+    });
+
+    await recordAudit(this.db, {
+      actor: opts.actor,
+      action: 'task.cross_review.applied',
+      targetType: 'task',
+      targetId: task.id,
+      detail: { sessionId: started.id, harness: task.harness },
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+
+    return { ok: true, sessionId: started.id };
+  }
+
+  /**
+   * Manual handoff using the standardized 5-section handoff template (FR-CTX-02, FR-ORC-04).
+   */
+  async manualHandoff(
+    task: TaskRow,
+    opts: {
+      targetHarness: HarnessKind;
+      targetModel?: string;
+      targetEffort?: string;
+      note?: string;
+      actor: string;
+      ip?: string;
+      userAgent?: string;
+    },
+  ) {
+    const [events, diff] = await Promise.all([
+      this.db
+        .select()
+        .from(hostEvents)
+        .where(eq(hostEvents.taskId, task.id))
+        .orderBy(asc(hostEvents.createdAt)),
+      this.taskService.getDiff(task).catch(() => ({ files: [], totalAdditions: 0, totalDeletions: 0 })),
+    ]);
+
+    const completedWork = events
+      .filter((e) => e.eventType === 'message' && (e.payloadJson as Record<string, unknown>)?.role !== 'user')
+      .slice(-5)
+      .map((e) => String((e.payloadJson as Record<string, unknown>)?.text ?? '').slice(0, 200))
+      .filter(Boolean);
+
+    const keyFiles = Array.isArray(diff.files)
+      ? diff.files.map((f) => {
+          const o = f as { path?: string; additions?: number; deletions?: number };
+          return `\`${o.path ?? 'unknown'}\` (+${o.additions ?? 0}/-${o.deletions ?? 0})`;
+        })
+      : [];
+
+    const md = buildStandardHandoffMarkdown({
+      task,
+      fromHarness: task.harness,
+      toHarness: opts.targetHarness,
+      completedWork,
+      remainingTodos: opts.note ? [opts.note] : [],
+      keyFiles,
+      constraints: [],
+      extraNote: opts.note,
+    });
+
+    const sw = await this.sessionService.switchExecutor(task, this.taskService, {
+      targetHarness: opts.targetHarness,
+      targetModel: opts.targetModel,
+      targetEffort: opts.targetEffort,
+      reason: opts.note?.trim() || '手动标准交接 (FR-ORC-04)',
+      actor: opts.actor,
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+
+    // Overwrite handoff.md with the strict 5-section standard template
+    await this.writeTaskArtifact(task, {
+      relPath: 'handoff.md',
+      content: md,
+      kind: 'handoff',
+      title: `标准交接摘要 (${task.harness} → ${opts.targetHarness})`,
+      sessionId: sw.sessionId,
+    }).catch(() => {});
+
+    return { ok: true, sessionId: sw.sessionId, handoffMarkdown: md };
+  }
+}

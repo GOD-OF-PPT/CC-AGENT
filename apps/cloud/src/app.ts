@@ -11,6 +11,7 @@ import {
   type AuthEnv,
 } from './auth/middleware.js';
 import { createAuthRoutes } from './auth/routes.js';
+import type { ContextService } from './context/service.js';
 import type { DbHandle } from './db/index.js';
 import { createExternalSessionRoutes, type ExternalSessionService } from './external/routes.js';
 import { createGithubRoutes, type GithubService } from './github/routes.js';
@@ -33,6 +34,7 @@ export interface CloudAppOptions {
   quotaService: QuotaService;
   externalService: ExternalSessionService;
   githubService: GithubService;
+  contextService: ContextService;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
@@ -88,10 +90,16 @@ export function createApp(options: CloudAppOptions): Hono {
   protectedApi.use('*', createCsrfMiddleware());
   protectedApi.route('/audit-logs', createAuditRoutes(options.dbHandle.db));
   protectedApi.route('/hosts', createHostRoutes(options.dbHandle.db, options.hub, options.publicOrigin));
-  protectedApi.route('/projects', createProjectRoutes(options.dbHandle.db));
+  protectedApi.route('/projects', createProjectRoutes(options.dbHandle.db, options.contextService));
   protectedApi.route(
     '/tasks',
-    createTaskRoutes(options.dbHandle.db, options.taskService, options.sessionService, options.githubService),
+    createTaskRoutes(
+      options.dbHandle.db,
+      options.taskService,
+      options.sessionService,
+      options.githubService,
+      options.contextService,
+    ),
   );
   protectedApi.route('/github', createGithubRoutes(options.githubService));
   protectedApi.route('/approvals', createApprovalRoutes(options.dbHandle.db, options.approvalService));

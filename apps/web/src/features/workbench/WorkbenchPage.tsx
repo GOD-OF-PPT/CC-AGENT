@@ -1,6 +1,6 @@
 import type { ApprovalDecisionKind, HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
-import { tasksApi, type TaskDetailResponse } from '../../lib/api';
+import { projectsApi, tasksApi, type TaskDetailResponse } from '../../lib/api';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
 import { Badge, Banner, Button, Card, HarnessBadge } from '../../components/ui/primitives';
 
@@ -29,6 +29,11 @@ export function WorkbenchPage({
   const [previewFile, setPreviewFile] = useState<{ path: string; content: string } | null>(null);
   const [switchOpen, setSwitchOpen] = useState(false);
   const [switchTarget, setSwitchTarget] = useState<HarnessKind>('droid');
+  const [crossReviewHarness, setCrossReviewHarness] = useState<HarnessKind>('droid');
+  const [rulesSyncDiff, setRulesSyncDiff] = useState<{
+    files: Array<{ targetFile: string; changed: boolean; unifiedDiff: string }>;
+  } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -199,6 +204,7 @@ export function WorkbenchPage({
         </header>
 
         {error && <Banner tone="error">{error}</Banner>}
+        {notice && <Banner tone="green">{notice}</Banner>}
 
         {switchOpen && (
           <div className="cc-card" style={{ padding: 12, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', borderColor: 'var(--amberline)', background: 'var(--amberwash)' }}>
@@ -408,14 +414,150 @@ export function WorkbenchPage({
                     </button>
                   ))
               )
-            ) : artifacts.length === 0 ? (
-              <div style={{ fontSize: 12, color: 'var(--dim)' }}>暂无任务产物。</div>
             ) : (
-              artifacts.map((art) => (
-                <div key={art.id} className="cc-code-block">
-                  <strong>{art.title}</strong> ({art.kind})
+              <div style={{ display: 'grid', gap: 8 }}>
+                <div style={{ padding: 8, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)', display: 'grid', gap: 6 }}>
+                  <strong style={{ fontSize: 12, color: 'var(--ink)' }}>交叉审查与规范同步</strong>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <select
+                      className="cc-input"
+                      style={{ height: 28, flex: 1, fontSize: 11.5 }}
+                      value={crossReviewHarness}
+                      onChange={(e) => setCrossReviewHarness(e.target.value as HarnessKind)}
+                    >
+                      <option value="droid">Droid 审查</option>
+                      <option value="claude">Claude 审查</option>
+                      <option value="codex">Codex 审查</option>
+                      <option value="antigravity">Antigravity 审查</option>
+                    </select>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        setError(null);
+                        setNotice(null);
+                        try {
+                          await tasksApi.startCrossReview(task.id, { reviewerHarness: crossReviewHarness });
+                          setNotice(`已启动 ${crossReviewHarness} 只读交叉审查，结果将写入 .agents/task/review.md`);
+                          await onRefreshDetail();
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : '启动交叉审查失败');
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      交叉审查
+                    </Button>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {artifacts.some((a) => a.kind === 'review') && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          setError(null);
+                          try {
+                            await tasksApi.applyCrossReview(task.id);
+                            setNotice('已将 .agents/task/review.md 一键发回原执行器修复');
+                            await onRefreshDetail();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : '回传审查意见失败');
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        回传 review.md 修复
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        setError(null);
+                        try {
+                          const preview = await projectsApi.previewSyncRules(task.projectId);
+                          setRulesSyncDiff({ files: preview.files });
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : '无法读取 AGENTS.md 预览同步');
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      同步 AGENTS.md
+                    </Button>
+                  </div>
                 </div>
-              ))
+
+                {rulesSyncDiff && (
+                  <div className="cc-card" style={{ padding: 8, display: 'grid', gap: 6, borderColor: 'var(--blueborder)' }}>
+                    <strong style={{ fontSize: 12, color: 'var(--ink)' }}>AGENTS.md → CLAUDE.md Diff 预览</strong>
+                    {rulesSyncDiff.files.map((f) => (
+                      <div key={f.targetFile}>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--blue)' }}>
+                          {f.targetFile} ({f.changed ? '有变更' : '已一致'})
+                        </div>
+                        {f.unifiedDiff && (
+                          <pre className="cc-code-block" style={{ maxHeight: 120, overflow: 'auto', margin: '4px 0 0', fontSize: 10.5 }}>
+                            {f.unifiedDiff}
+                          </pre>
+                        )}
+                      </div>
+                    ))}
+                    <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                      <Button type="button" size="sm" onClick={() => setRulesSyncDiff(null)}>
+                        取消
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="primary"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            await projectsApi.applySyncRules(task.projectId);
+                            setRulesSyncDiff(null);
+                            setNotice('已确认并同步 AGENTS.md → CLAUDE.md');
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : '应用同步失败');
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        确认写入
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {artifacts.length === 0 ? (
+                  <div style={{ fontSize: 12, color: 'var(--dim)' }}>暂无任务产物。</div>
+                ) : (
+                  artifacts.map((art) => (
+                    <div key={art.id} className="cc-code-block" style={{ display: 'grid', gap: 4 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <strong>{art.title}</strong>
+                        <Badge>{art.kind}</Badge>
+                      </div>
+                      {art.filePath && (
+                        <code style={{ fontSize: 10.5, color: 'var(--dim)' }}>{art.filePath}</code>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
             )}
           </div>
         </aside>

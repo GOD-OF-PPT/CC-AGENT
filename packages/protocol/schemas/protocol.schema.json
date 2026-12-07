@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "CC-AGENT Cross-Language Protocol",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "enums": {
     "HarnessKind": [
       "codex",
@@ -79,6 +79,10 @@
       "git.worktree.read_file",
       "git.worktree.finish",
       "git.write_handoff",
+      "git.artifact.read",
+      "git.artifact.write",
+      "git.agents_md.preview_sync",
+      "git.agents_md.apply_sync",
       "git.response",
       "session.start",
       "session.send",
@@ -292,6 +296,30 @@
       "fields": [
         { "name": "worktreePath", "type": "string", "required": true },
         { "name": "content", "type": "string", "required": true }
+      ]
+    },
+    "ArtifactReadCommand": {
+      "description": "Read a shared artifact under .agents/task/ (text or base64 for binary images).",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "relPath", "type": "string", "required": true },
+        { "name": "asBase64", "type": "boolean", "required": false }
+      ]
+    },
+    "ArtifactWriteCommand": {
+      "description": "Write a shared artifact under .agents/task/ (ensuring git info/exclude protection).",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "relPath", "type": "string", "required": true },
+        { "name": "content", "type": "string", "required": true },
+        { "name": "isBase64", "type": "boolean", "required": false }
+      ]
+    },
+    "AgentsMdSyncCommand": {
+      "description": "Preview or apply AGENTS.md -> CLAUDE.md rule synchronization in repoPath.",
+      "fields": [
+        { "name": "repoPath", "type": "string", "required": true },
+        { "name": "targetFiles", "type": "string[]", "required": false }
       ]
     },
     "GitDiffLine": {

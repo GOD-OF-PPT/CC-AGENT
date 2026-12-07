@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { HARNESS_KINDS, PERMISSION_LEVELS, WORKTREE_MODES } from '@cc-agent/protocol';
+import { HARNESS_KINDS, PERMISSION_LEVELS, WORKTREE_MODES, type HarnessKind } from '@cc-agent/protocol';
 import { and, asc, desc, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -17,6 +17,7 @@ import {
   tasks,
   type TaskRow,
 } from '../db/schema.js';
+import type { ContextService } from '../context/service.js';
 import type { GithubService } from '../github/routes.js';
 import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from './service.js';
@@ -83,6 +84,28 @@ const createPrSchema = z.object({
   commitMessage: z.string().max(500).optional(),
 });
 
+const crossReviewSchema = z.object({
+  reviewerHarness: z.enum(HARNESS_KINDS),
+  reviewerModel: z.string().max(120).optional(),
+  reviewerEffort: z.string().max(40).optional(),
+  focusNote: z.string().max(2000).optional(),
+});
+
+const manualHandoffSchema = z.object({
+  targetHarness: z.enum(HARNESS_KINDS),
+  targetModel: z.string().max(120).optional(),
+  targetEffort: z.string().max(40).optional(),
+  note: z.string().max(2000).optional(),
+});
+
+const writeArtifactSchema = z.object({
+  relPath: z.string().min(1).max(200),
+  content: z.string(),
+  kind: z.string().max(40).optional(),
+  title: z.string().max(200).optional(),
+  isBase64: z.boolean().optional(),
+});
+
 function formatTask(t: TaskRow) {
   return {
     id: t.id,
@@ -105,6 +128,11 @@ function formatTask(t: TaskRow) {
     sourceRef: t.sourceRefJson,
     prUrl: t.prUrl,
     prNumber: t.prNumber,
+    autoSwitchEnabled: t.autoSwitchEnabled,
+    safeReturnEnabled: t.safeReturnEnabled,
+    originalHarness: t.originalHarness,
+    originalModel: t.originalModel,
+    imageBudgetLimit: t.imageBudgetLimit,
     archivedAt: t.archivedAt instanceof Date ? t.archivedAt.toISOString() : t.archivedAt,
     createdAt: t.createdAt instanceof Date ? t.createdAt.toISOString() : String(t.createdAt),
     updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : String(t.updatedAt),
@@ -116,6 +144,7 @@ export function createTaskRoutes(
   taskService: TaskService,
   sessionService?: SessionService,
   githubService?: GithubService,
+  contextService?: ContextService,
 ): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
 
@@ -551,6 +580,100 @@ export function createTaskRoutes(
         userAgent: c.req.header('user-agent'),
       });
       return c.json(res, 201);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 502);
+    }
+  });
+
+  // Shared .agents/task/ artifacts, Cross-Review & Manual Handoff (S16: FR-CTX-01..04, FR-ORC-03..04)
+  router.get('/:id/artifacts/read', async (c) => {
+    if (!contextService) return c.json({ error: 'Context service not configured' }, 500);
+    const id = c.req.param('id');
+    const relPath = c.req.query('path')?.trim();
+    const asBase64 = c.req.query('base64') === 'true';
+    if (!relPath) return c.json({ error: 'path query param required' }, 400);
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await contextService.readTaskArtifact(task, relPath, asBase64);
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.post('/:id/artifacts/write', async (c) => {
+    if (!contextService) return c.json({ error: 'Context service not configured' }, 500);
+    const id = c.req.param('id');
+    const parsed = writeArtifactSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid artifact write payload' }, 400);
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await contextService.writeTaskArtifact(task, parsed.data);
+      return c.json(res, 201);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.post('/:id/cross-review', async (c) => {
+    if (!contextService) return c.json({ error: 'Context service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = crossReviewSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid cross-review payload' }, 400);
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await contextService.startCrossReview(task, {
+        ...parsed.data,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res, 201);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 502);
+    }
+  });
+
+  router.post('/:id/cross-review/apply', async (c) => {
+    if (!contextService) return c.json({ error: 'Context service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = (await c.req.json().catch(() => ({}))) as { targetHarness?: HarnessKind };
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await contextService.applyCrossReviewFeedback(task, {
+        targetHarness: body.targetHarness,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.post('/:id/handoff', async (c) => {
+    if (!contextService) return c.json({ error: 'Context service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = manualHandoffSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid handoff payload' }, 400);
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await contextService.manualHandoff(task, {
+        ...parsed.data,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 502);
     }

@@ -375,7 +375,16 @@ export interface TaskDetailResponse {
     resolvedAt: string | null;
   }>;
   comments: DiffCommentItem[];
-  artifacts: Array<{ id: string; kind: string; title: string; filePath: string | null; createdAt: string }>;
+  artifacts: Array<{
+    id: string;
+    kind: string;
+    title: string;
+    filePath: string | null;
+    mimeType?: string | null;
+    contentText?: string | null;
+    metaJson?: Record<string, unknown>;
+    createdAt: string;
+  }>;
   switches: Array<{
     id: string;
     fromHarness: HarnessKind;
@@ -399,6 +408,26 @@ export const projectsApi = {
   },
   delete(id: string) {
     return apiFetch<{ ok: true }>(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+  previewSyncRules(id: string, targetFiles?: string[]) {
+    return apiFetch<{
+      sourceFile: string;
+      applied: boolean;
+      files: Array<{ targetFile: string; changed: boolean; unifiedDiff: string; before: string; after: string }>;
+    }>(`/api/projects/${encodeURIComponent(id)}/sync-rules/preview`, {
+      method: 'POST',
+      body: JSON.stringify({ targetFiles }),
+    });
+  },
+  applySyncRules(id: string, targetFiles?: string[]) {
+    return apiFetch<{
+      sourceFile: string;
+      applied: boolean;
+      files: Array<{ targetFile: string; changed: boolean; unifiedDiff: string }>;
+    }>(`/api/projects/${encodeURIComponent(id)}/sync-rules/apply`, {
+      method: 'POST',
+      body: JSON.stringify({ targetFiles }),
+    });
   },
 };
 
@@ -490,6 +519,35 @@ export const tasksApi = {
   createPr(id: string, payload: { title: string; body: string; commitMessage?: string }) {
     return apiFetch<{ ok: true; number: number; url: string; title: string; branchName: string }>(
       `/api/tasks/${encodeURIComponent(id)}/pr`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+  readArtifact(id: string, relPath: string, asBase64 = false) {
+    return apiFetch<{ path: string; relPath: string; exists: boolean; content: string; size: number }>(
+      `/api/tasks/${encodeURIComponent(id)}/artifacts/read?path=${encodeURIComponent(relPath)}&base64=${asBase64}`,
+    );
+  },
+  writeArtifact(id: string, payload: { relPath: string; content: string; kind?: string; title?: string; isBase64?: boolean }) {
+    return apiFetch<{ id: string; path: string; relPath: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/artifacts/write`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+  startCrossReview(id: string, payload: { reviewerHarness: HarnessKind; reviewerModel?: string; focusNote?: string }) {
+    return apiFetch<{ ok: true; sessionId: string; reviewerHarness: HarnessKind }>(
+      `/api/tasks/${encodeURIComponent(id)}/cross-review`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+  applyCrossReview(id: string, targetHarness?: HarnessKind) {
+    return apiFetch<{ ok: true; sessionId: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/cross-review/apply`,
+      { method: 'POST', body: JSON.stringify(targetHarness ? { targetHarness } : {}) },
+    );
+  },
+  manualHandoff(id: string, payload: { targetHarness: HarnessKind; targetModel?: string; note?: string }) {
+    return apiFetch<{ ok: true; sessionId: string; handoffMarkdown: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/handoff`,
       { method: 'POST', body: JSON.stringify(payload) },
     );
   },
