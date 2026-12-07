@@ -81,8 +81,11 @@ jobs:
           CC_HOST_BIN: ${{ github.workspace }}/host/bin/cc-host
         run: |
           if [ -f "e2e/playwright.config.ts" ]; then
-            pnpm --filter @cc-agent/e2e exec playwright install --with-deps chromium
-            pnpm --filter @cc-agent/e2e run test
+            cd e2e
+            pnpm install --ignore-workspace
+            pnpm exec playwright install --with-deps chromium
+            pnpm run typecheck
+            pnpm run test
           else
             echo "Playwright e2e suite not yet enabled in this milestone; skipping."
           fi

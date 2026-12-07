@@ -15,9 +15,10 @@ services:
       retries: 10
 
   cloud:
-    image: node:22-alpine
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     restart: unless-stopped
-    working_dir: /app
     depends_on:
       postgres:
         condition: service_healthy
@@ -31,10 +32,10 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:?Set 32+ char SESSION_SECRET}
       BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN:-}
       CF_ACCESS_AUD: ${CF_ACCESS_AUD:-}
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:owner@cc-agent.local}
       WEB_DIST_DIR: /app/apps/web/dist
-    volumes:
-      - ..:/app
-    command: ["node", "apps/cloud/dist/server.js"]
     expose:
       - "8787"
 
