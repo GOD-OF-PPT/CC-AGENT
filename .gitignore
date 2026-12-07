@@ -1,0 +1,5 @@
+.DS_Store
+spikes/bin/
+spikes/out/
+spikes/schemas/
+spikes/**/.venv/

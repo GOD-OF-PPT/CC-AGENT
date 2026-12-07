@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>CC-AGENT iOS PWA &amp; Web Push 自检页（Spike 7）</title>
+  <style>
+    :root { color-scheme: dark; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
+    body { margin: 0; padding: env(safe-area-inset-top) 16px env(safe-area-inset-bottom); background: #0d1117; color: #e6edf3; }
+    h1 { font-size: 18px; margin-top: 16px; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 14px; margin: 12px 0; }
+    .row { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid #21262d; font-size: 14px; }
+    .row:last-child { border-bottom: none; }
+    .ok { color: #3fb950; font-weight: 600; }
+    .warn { color: #d29922; font-weight: 600; }
+    .bad { color: #f85149; font-weight: 600; }
+    button { width: 100%; padding: 12px; border-radius: 8px; border: none; background: #2f81f7; color: #fff; font-size: 15px; font-weight: 600; margin-top: 8px; }
+    pre { font-size: 12px; background: #0b0f14; padding: 10px; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>CC-AGENT iOS Safari PWA &amp; Web Push 自检（Spike 7）</h1>
+  <div class="card" id="checks"></div>
+  <div class="card">
+    <div style="font-size:13px;color:#8b949e;margin-bottom:8px;">
+      提示：iOS 16.4+ 必须先在 Safari 点击「分享 → 添加到主屏幕」，再从桌面图标启动，才支持 <code>Notification</code> 与 <code>PushManager</code>。
+    </div>
+    <button id="btnPerm">请求通知权限（Notification.requestPermission）</button>
+    <pre id="log">就绪。</pre>
+  </div>
+  <script>
+    const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+    const isHTTPS = location.protocol === 'https:' || location.hostname === 'localhost';
+    const hasSW = 'serviceWorker' in navigator;
+    const hasNotif = 'Notification' in window;
+    const hasPush = 'PushManager' in window;
+
+    const items = [
+      ['安全上下文 (HTTPS/localhost)', isHTTPS ? 'PASS' : 'FAIL', isHTTPS ? 'ok' : 'bad'],
+      ['PWA Standalone 模式（添加到主屏幕）', isStandalone ? '已启用' : '未启用（浏览器标签页）', isStandalone ? 'ok' : 'warn'],
+      ['Service Worker 支持', hasSW ? '支持' : '不支持', hasSW ? 'ok' : 'bad'],
+      ['Notification API', hasNotif ? Notification.permission : '不可用', hasNotif ? 'ok' : 'warn'],
+      ['PushManager (Web Push)', hasPush ? '支持' : '不可用', hasPush ? 'ok' : 'warn'],
+    ];
+
+    document.getElementById('checks').innerHTML = items.map(
+      ([k, v, cls]) => `<div class="row"><span>${k}</span><span class="${cls}">${v}</span></div>`
+    ).join('');
+
+    const log = (msg) => { document.getElementById('log').textContent = msg; };
+    document.getElementById('btnPerm').addEventListener('click', async () => {
+      if (!hasNotif) {
+        log('当前上下文不支持 Notification API（iOS 请先添加到主屏幕后从桌面打开）。');
+        return;
+      }
+      try {
+        const perm = await Notification.requestPermission();
+        log('权限结果: ' + perm + '\n后续接入 VPS VAPID 公钥即可调用 registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey })。');
+      } catch (e) {
+        log('请求异常: ' + e);
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,13 +1,14 @@
-# CC-AGENT 需求文档 v1.4
+# CC-AGENT 需求文档 v1.5
 
-- **文档版本**：v1.4
+- **文档版本**：v1.5
 - **创建日期**：2026-12-07
-- **文档状态**：需求已全部对齐定稿（Q1–Q21、D1–D35），可进入 Spike 与 M0
+- **文档状态**：需求已对齐定稿并完成 Spike 实测架构回写（Q1–Q21、D1–D39），可正式启动 M0
 - **变更记录**：
   - v1.1（2026-12-07）新增执行器三元组与等价模型组、额度监控与一键切换、角色/团队模板、监督者、能力工具（图片生成）、编排者事件驱动唤醒；新增第 14 节场景走查。
   - v1.2（2026-12-07）图片生成改为仅经 Codex 会话（ChatGPT 订阅）内置能力完成，移除 OpenAI API Key 渠道；撤销 D27 对 D13 的修订。
   - v1.3（2026-12-07）确认第 13 节配置：海外 VPS、iOS 主力、正式名称 CC-AGENT、默认 clone 目录、默认备选链（`gpt-6.2-sol` xhigh → `gemini4-carbon` high）、经理 agent 默认无预算上限。
   - v1.4（2026-12-07）用户确认 Mac clone 目录 `/Users/gordon/githome/` 与额度预警 80% / 监督 15 分钟 / 卡住 20 分钟默认值；需求定稿。
+  - v1.5（2026-12-07）回写 Spike 1–14 实测结论（详见 [spike-report.md](file:///Users/gordon/githome/CC-AGENT/docs/spike-report.md)）：移除 Antigravity Python sidecar（改由 Go Host 原生驱动 `agy acp --stdio` 并与 Factory Droid 共用 ACP 内核）、将 `opus-5.5` 等价模型组扩展为 Claude Code / Droid / Antigravity 三家互通、固化 `gemini4-carbon` → `gemini-4-carbon` 别名归一化与备选链解析事实、明确长会话采用按事件无状态 `resume` 唤醒及 Windows 服务以登录用户运行。
 - **作者**：用户 + AI
 
 ---
@@ -64,7 +65,7 @@
 | 权限档位 | Permission Level | 平台定义的四档统一权限策略（只读、写操作需审批、worktree 内自动、完全放开），由适配器映射到各平台原生机制。 |
 | Harness | Harness | 承载模型的 agent 工具本身（Claude Code / Codex / Factory Droid / Antigravity）。 |
 | 执行器 | Executor | Harness × 模型 × 账号 的三元组，是任务、步骤、角色实际绑定的执行单元。 |
-| 等价模型组 | Model Group | 跨 Harness 的同一底层模型集合，如 `opus-5.5` 组包含 Claude Code·Opus 5.5 与 Droid·Opus 5.5。 |
+| 等价模型组 | Model Group | 跨 Harness 的同一底层模型集合，如 `opus-5.5` 组同时包含 Claude Code·Opus 5.5、Droid·`claude-opus-5-5` 与 Antigravity·`claude-opus-5-5-high`。 |
 | 额度状态 | Quota State | 按（主机、Harness、账号、模型）维护的正常 / 预警 / 耗尽 / 未知状态及重置时间。 |
 | 角色 | Role | 任务中的职责槽位（编排者、设计者、实施者、审查者、监督者，可自定义），绑定执行器或能力工具及备选列表。 |
 | 团队模板 | Team Template | 可复用的角色绑定组合，供新建任务时快速选用。 |
@@ -81,7 +82,7 @@
 
 - **无入站暴露**：Windows PC 与 Mac 上的 Host Agent 仅主动向云端控制面发起出站 WSS 长连接，本地主机不开放任何公网入站端口，无需配置内网穿透或端口映射。
 - **单一接入点**：桌面与移动端浏览器仅连接云端控制面（经 Cloudflare 域名代理），不与主机直连。
-- **部署形态**：云端控制面以 Docker Compose 部署在用户自有 VPS 上（Node 控制面服务 + Postgres + Caddy 或由 Cloudflare 代理 HTTPS），域名托管在 Cloudflare（需开启 WebSocket 代理，并配置心跳防止代理空闲断连）。
+- **部署形态**：云端控制面以 Docker Compose 部署在用户自有 VPS 上（Node 控制面服务 + Postgres + Caddy 或由 Cloudflare 代理 HTTPS），域名托管在 Cloudflare（需开启 WebSocket 代理，实测采用 30s Ping / 10s Pong 心跳保活，远低于 Cloudflare 100s 空闲断连阈值）。
 
 ### 4.2 职责边界
 
@@ -91,7 +92,7 @@
   - 会话事件流持久化（消息、思考过程、工具调用、审批记录、diff 摘要、用量与审计日志），确保主机离线时仍可浏览历史、检索与排队新任务；
   - Web Push 通知派发、cron 定时任务调度、离线任务队列管理、GitHub 交互协同与平台 MCP Server 暴露。
 - **主机端（Host Agent）职责**：
-  - 以系统服务形态常驻运行，拉起并监管各类 AI CLI、Antigravity Python sidecar 与 PTY 终端进程；
+  - 以系统服务形态常驻运行，拉起并监管各类 AI CLI 与 PTY 终端进程；
   - 执行 git / worktree 创建、diff 计算、分支合并与推送、本地文件只读读取；
   - 适配器协议双向转换、本地权限与高危命令拦截、系统防休眠控制、本地外部会话扫描导入；
   - **数据与凭据留本地**：完整代码仓库以及各 AI 平台的登录态/凭据仅留在主机本地，绝不上传至云端存储。
@@ -119,8 +120,8 @@ flowchart LR
         WinDaemon["Host Agent（ConPTY / worktree / 权限拦截）"]
         WinCodex["Codex（codex app-server）"]
         WinClaude["Claude Code（stream-json）"]
-        WinDroid["Factory Droid（droid exec）"]
-        WinAGY["Antigravity（Python sidecar）"]
+        WinDroid["Factory Droid（ACP / stream-jsonrpc）"]
+        WinAGY["Antigravity（agy acp --stdio）"]
         WinPTY["PTY 兜底终端"]
         WinDaemon --> WinCodex
         WinDaemon --> WinClaude
@@ -147,7 +148,7 @@ flowchart LR
 
 ## 5. 决策记录
 
-以下决策均已在访谈阶段（Q1–Q21）、场景评审（D22–D28）及配置确认（D29–D35）中与用户逐项确认，作为后续架构与实现基线：
+以下决策均已在访谈阶段（Q1–Q21）、场景评审（D22–D28）、配置确认（D29–D35）及 Spike 实测回写（D36–D39）中与用户逐项确认，作为后续架构与实现基线：
 
 | 编号 | 决策结论 | 来源与备注 |
 |---|---|---|
@@ -166,7 +167,7 @@ flowchart LR
 | D13 | 复用主机上各 CLI 已登录状态（订阅为主），平台不存 AI 凭据；用量面板尽力而为 | Q13；以限流/额度错误事件触发切换 |
 | D14 | 跨 agent 上下文共享采用三层机制：任务产物目录 + 结构化交接摘要 + `AGENTS.md` 单一来源自动同步 | Q14；长期记忆库后置 |
 | D15 | UI 形态主参考 Codex desktop，移动端采用同源组件单栏布局与待办收件箱 | Q15；贴合用户日常最高频工具习惯 |
-| D16 | 技术栈：Web 与云端用 TypeScript，Host Agent 用 Go，Antigravity 桥接用 Python sidecar | Q16；单文件低占用与跨平台部署 |
+| D16 | 技术栈：Web 与云端用 TypeScript，Host Agent 为纯 Go 单文件（移除 Python sidecar，Antigravity 直接对接 `agy acp --stdio`） | Q16；已由 D36 根据 Spike 1 实测简化 |
 | D17 | 主机常驻自启、崩溃自动拉起、重启自动恢复可恢复会话、硬拦截 agent 发出的关机/重启命令、运行中防休眠、支持离线排队 | Q17；保障主机高可用在线，不干预系统自身更新重启 |
 | D18 | MVP 支持 Windows 与 Mac 双主机对等接入；单任务绑定单一主机，跨主机流水线放 P2 | Q18；Go Host 跨平台原生支持 |
 | D19 | 按 M0→M4 分阶段交付，M1 完成即可日常使用，M4 完成即 MVP 达成 | Q19；渐进验证与可用优先 |
@@ -186,6 +187,10 @@ flowchart LR
 | D33 | 默认备选链按“模型 + 推理强度”定义：`gpt-6.2-sol`（xhigh）→ `gemini4-carbon`（high），与 Harness 无关、按额度解析（默认偏好 GPT 系优先 Codex、Gemini 系优先 Antigravity，亦可解析到 Droid 等其他提供该模型的 Harness）；同模型跨 Harness 优先 | 待定问题确认 |
 | D34 | 经理 agent 及编排默认不设预算/安全上限（子任务数、循环次数、token、图片数、并发数均不限，保留为可选配置）；计划确认环节保留（D7） | 待定问题确认 |
 | D35 | 默认阈值：额度预警 80%、监督者定时检查 15 分钟、卡住检测 20 分钟（均可配置） | 待定问题确认 |
+| D36 | 移除 Antigravity Python sidecar：Go Host 直接驱动 `agy acp --stdio`（标准 ACP JSON-RPC 2.0），并与 Factory Droid（`droid exec --output-format acp` + `stream-jsonrpc` 模型枚举）共用同一套 Go ACP 客户端内核，实现纯 Go 单文件零 Python 依赖 | Spike 1 & 2 实测回写（修订 D16） |
+| D37 | `opus-5.5` 等价模型组扩展为三家 Harness 互通：`Claude Code·opus` ↔ `Factory Droid·claude-opus-5-5` ↔ `Antigravity·claude-opus-5-5-high` | Spike 10 & 14 实测回写 |
+| D38 | 固化模型别名归一化与额度采集事实：逻辑模型 `gemini4-carbon`（`high`）由适配器自动映射为 `gemini-4-carbon-high`（ACP）或 `--model gemini-4-carbon --effort high`（CLI）；默认备选链中 `gpt-6.2-sol` 当前由 Codex 提供、`gemini-4-carbon` 当前由 Antigravity 提供；额度 80% 主动预警由 Codex `account/rateLimits/read` 原生精确提供，其余平台以被动限流事件 + 本地统计为主 | Spike 9 & 14 实测回写 |
+| D39 | 编排者与监督者长会话统一采用“按事件无状态 `resume` 唤醒”模式（Codex `thread/resume`、Claude `--resume`、Droid/Antigravity ACP `session/load`），不维持长时常驻空闲子进程；Windows 服务默认以当前登录用户账号（`.\<User>`）运行以直接复用 `%USERPROFILE%` 下全部 CLI 凭据与代理配置 | Spike 6、8 & 13 实测回写 |
 
 ---
 
@@ -195,7 +200,7 @@ flowchart LR
 
 ### 6.1 主机与连接
 
-- **FR-HOST-01 `[M0]`**：Host Agent 编译为 Go 单文件可执行程序，在 Windows 上注册为系统服务（`x/sys/windows/svc`），在 macOS 上通过 `launchd` 托管，支持开机自启及进程异常崩溃后的自动拉起。
+- **FR-HOST-01 `[M0]`**：Host Agent 编译为 Go 单文件可执行程序，在 Windows 上注册为系统服务（`x/sys/windows/svc`），在 macOS 上通过 `launchd` 托管，支持开机自启及进程异常崩溃后的自动拉起。Windows 服务默认配置以当前登录用户账号（`.\<User>`）运行，直接继承 `%USERPROFILE%` 下各 CLI 登录态与用户代理配置（D39）。
 - **FR-HOST-02 `[M0]`**：支持主机安全配对流程：用户在云端控制面生成带有效期的一次性配对码，Host Agent 启动配对后换取长期设备令牌并本地持久化存储。
 - **FR-HOST-03 `[M0]`**：Host Agent 仅主动向云端控制面建立出站 WSS 长连接；断线后执行指数退避自动重连；所有上行事件携带递增序号，支持断线期间本地缓冲与重连后断点续传。
 - **FR-HOST-04 `[M1]`**：Host Agent 或宿主机重启上线后，自动检查此前处于运行态的托管会话，调用对应 CLI 的 `resume` 能力自动恢复可恢复的会话；无法恢复的会话自动标记为“已中断”并通知用户。
@@ -218,18 +223,18 @@ flowchart LR
 - **FR-ADP-01 `[M1]`**：主机端定义统一的 `Adapter` 接口，抽象 `start`、`resume`、`send`、`interrupt`、`approve`、`setModel`、`setPermission` 与 `events` 流，隔离各 AI 平台的协议差异。
 - **FR-ADP-02 `[M1]`**：定义平台统一事件模型，所有结构化适配器必须将原始协议转换为标准事件类型：`message`、`reasoning`、`tool_call`、`tool_result`、`approval_request`、`file_change`（含 diff）、`usage`、`rate_limit`、`error`、`status`。
 - **FR-ADP-03 `[M1]`**：实现 **Codex 适配器**（M1 首个交付），通过 stdio 对接 `codex app-server` 的 JSON-RPC 双向协议，支持流式输出、审批交互、会话恢复、模型与推理强度切换。
-- **FR-ADP-04 `[M1]`**：实现 **Claude Code 适配器**（M1 第二个交付），在 Go 中直接对接 `claude` CLI 的 `--input-format stream-json --output-format stream-json` 双向控制协议（参考官方 Agent SDK 协议行为），支持工具审批交互、流式输出与会话恢复。
-- **FR-ADP-05 `[M1]`**：实现 **Factory Droid 适配器**（M1 第三个交付），通过 `droid exec` 的结构化/流式 JSON 能力接入并映射至统一事件模型；若底层不支持原生交互式审批或长会话，按 Spike 结论提供可控降级策略。
-- **FR-ADP-06 `[M1]`**：实现 **Antigravity 适配器**（M1 第四个交付），使用官方 `google-antigravity` Python SDK 编写轻量 Python sidecar，由 Go Host Agent 拉起、保活并通过 stdio JSON 协议桥接。
+- **FR-ADP-04 `[M1]`**：实现 **Claude Code 适配器**（M1 第二个交付），在 Go 中直接对接 `claude` CLI 的 `-p --verbose --input-format stream-json --output-format stream-json --include-partial-messages --permission-prompt-tool stdio` 双向控制协议（捕获 `control_request` `can_use_tool`，允许时 `updatedInput` 原样保留原始入参），支持工具审批交互、流式输出与会话恢复。
+- **FR-ADP-05 `[M1]`**：实现 **Factory Droid 适配器**（M1 第三个交付），以 `droid exec --output-format acp`（标准 ACP JSON-RPC 2.0，原生支持 `session/request_permission`、`session/load` 与多模态）为主控协议，辅以 `stream-jsonrpc`（`droid.list_models`、`droid.update_session_settings`）获取完整内置模型目录与动态调参，无需降级。
+- **FR-ADP-06 `[M1]`**：实现 **Antigravity 适配器**（M1 第四个交付），由 Go Host 直接通过 stdio 对接 **`agy acp --stdio`**（标准 ACP JSON-RPC 2.0，与 Factory Droid 共用 Go ACP 客户端内核），原生支持完整模型枚举、`session/request_permission` 审批拦截、ACP `image` 块多模态读图、`session/load` 恢复与 `usage_update` 实时推送（保留 `agy -p --output-format stream-json` 作为轻量单步辅助），不再依赖 Python sidecar（D36）。
 - **FR-ADP-07 `[M0]`**：实现 **PTY 兜底适配器**，Windows 基于 ConPTY、macOS 基于 Unix PTY 运行任意命令行工具，Web 端通过 `xterm.js` 提供完整交互终端，供无结构化协议工具或人工直接敲命令使用。
 - **FR-ADP-08 `[M1]`**：各结构化适配器须在对应平台支持的前提下统一暴露以下控制与观测能力：模型选择、推理强度切换、任务实时中断（interrupt）、会话恢复（resume）、token 用量上报及限流/额度耗尽事件识别上报。
 
 | 平台 | 接入协议与实现方式 | 交付顺序 |
 |---|---|---|
-| Codex | `codex app-server`（JSON-RPC over stdio） | `[M1]` 第 1 个 |
-| Claude Code | `claude` CLI `--input-format stream-json --output-format stream-json` 双向协议（Go 实现） | `[M1]` 第 2 个 |
-| Factory Droid | `droid exec`（结构化/流式 JSON） | `[M1]` 第 3 个 |
-| Antigravity | `google-antigravity` Python SDK + Python sidecar（stdio JSON 桥接） | `[M1]` 第 4 个 |
+| Codex | `codex app-server`（JSON-RPC 2.0 over stdio） | `[M1]` 第 1 个 |
+| Claude Code | `claude` CLI `stream-json` + `--permission-prompt-tool stdio` 双向控制协议（Go 实现） | `[M1]` 第 2 个 |
+| Factory Droid | `droid exec --output-format acp`（共用 Go ACP 内核）+ `stream-jsonrpc` 模型枚举 | `[M1]` 第 3 个 |
+| Antigravity | `agy acp --stdio`（共用 Go ACP 内核，零 Python 依赖） | `[M1]` 第 4 个 |
 | PTY 兜底 | Windows ConPTY / Unix PTY + Web `xterm.js` | `[M0]` |
 
 - **FR-ADP-09 `[M1]`**：适配器上报本机可用模型目录（模型 ID、显示名、能力标签：代码 / 多模态输入 / 图像生成）与账号信息（登录方式、订阅等级若可得）；会话启动时支持指定模型（若对应 Harness 支持）。
@@ -284,7 +289,7 @@ flowchart LR
 - **FR-ORC-07 `[M4]`**：支持按主机与项目维度配置最大并发任务数与并发会话上限（默认不限制，可选开启），超出上限的任务自动排队等待槽位释放。
 - **FR-ORC-08 `[M4]`**：平台内置并向 agent 暴露 **MCP Server**，提供以下编排工具：`list_agents`、`list_hosts`、`create_task`、`dispatch`（支持 `dispatch(role=...)` 按角色派发，见 6.18）、`wait_result`、`get_diff`、`get_artifact`、`ask_human`，使任意支持 MCP 的 agent 均可担任“经理 agent”（默认 Claude Code，可配置）。
 - **FR-ORC-09 `[M4]`**：经理 agent 拆解生成的子任务清单（含每个子任务的目标、指派 agent、依赖顺序）不直接执行，而是进入看板的“计划待确认”状态并推送手机通知；用户在 Web/手机上审核、修改并点击确认后才真正派发执行；并发上限与预算上限为可选配置，默认不限制（D34）。
-- **FR-ORC-10 `[M4]`**：编排者不以阻塞调用长时间等待：`dispatch` 立即返回任务 ID；子任务完成、失败或需决策时，平台向编排者会话注入事件消息唤醒（会话已结束则自动 `resume`）；`wait_result` 仅用于带超时的短等待。
+- **FR-ORC-10 `[M4]`**：编排者统一采用**按事件无状态 `resume` 唤醒**机制（D39），不以阻塞调用长时间等待，也不在空闲期维持常驻子进程：`dispatch` 立即返回任务 ID；子任务完成、失败或需决策时，平台通过对应适配器 `resume` / `session/load` 唤醒编排者会话并注入事件消息；`wait_result` 仅用于带超时的短等待。
 
 ### 6.9 跨 Agent 上下文共享
 
@@ -315,8 +320,8 @@ flowchart LR
 
 ### 6.13 外部会话导入与接管
 
-- **FR-EXT-01 `[M1]`**：Host Agent 定期扫描本机各 AI CLI 默认的本地会话存储目录（如 `~/.codex/sessions`、`~/.claude/projects` 等，具体路径与格式以 Spike 验证结果为准），将外部发起的历史会话以只读模式增量同步至控制面，支持浏览与全文搜索。
-- **FR-EXT-02 `[M2]`**：用户可在 Web 端对任意已导入的外部历史会话点击**一键接管**，由 Host Agent 通过对应平台的 `resume` 能力将其转为平台托管会话继续对话（优先保证 Codex 与 Claude Code，其余视底层能力而定）。
+- **FR-EXT-01 `[M1]`**：Host Agent 定期扫描本机各 AI CLI 实测确认的本地会话存储目录（Codex `~/.codex/session_index.jsonl` + `sessions/` + `thread_history_1.sqlite`、Claude Code `~/.claude/projects/*/*.jsonl`、Factory Droid `~/.factory/sessions/`、Antigravity `~/.gemini/antigravity-cli/conversations/` + `ConversationService`），将外部发起的历史会话以只读模式增量同步至控制面，支持浏览与全文搜索。
+- **FR-EXT-02 `[M2]`**：用户可在 Web 端对任意已导入的外部历史会话点击**一键接管**，由 Host Agent 通过各平台原生恢复协议将其转为平台托管会话继续对话（Codex `thread/resume`、Claude Code `--resume <uuid>`、Factory Droid 与 Antigravity ACP `session/load`）。
 - **FR-EXT-03 `[M1]`**：明确交互边界：外部会话仅做静态导入与显式接管，**不实时镜像**用户当前正在桌面端或本地终端中并发操作的活跃会话，接管前如检测到进程仍活跃须提示用户避免冲突。
 
 ### 6.14 用量面板
@@ -336,10 +341,10 @@ flowchart LR
 
 ### 6.17 额度监控与执行器切换
 
-- **FR-QUO-01 `[M1]`**：控制面维护等价模型组映射（内置默认配置 + 设置页可编辑），基于各主机上报的模型目录自动归组；等价模型组条目支持附带推理强度，用于备选链定义。
-- **FR-QUO-02 `[M1]`**：额度状态采集采用双渠道：被动（解析适配器上报的限流/额度错误事件、剩余额度与重置时间信息）+ 主动（定时调用各 CLI 可用的用量查询方式，频率可配置，默认 5 分钟）；状态粒度细化到（主机、Harness、账号、模型），包含正常 / 预警 / 耗尽 / 未知四态及重置时间，无法获取时明确标记为“未知”。
+- **FR-QUO-01 `[M1]`**：控制面维护等价模型组映射（内置默认配置 + 设置页可编辑），基于各主机上报的模型目录自动归组；等价模型组条目支持附带推理强度与适配器别名归一化规则（例如将逻辑模型 `gemini4-carbon` 映射为 Antigravity ACP `gemini-4-carbon-high` 或 CLI `--model gemini-4-carbon --effort high`，见 D38）。
+- **FR-QUO-02 `[M1]`**：额度状态采集采用双渠道：被动（解析适配器上报的限流/额度错误事件、剩余额度与重置时间信息）+ 主动（定时调用各 CLI 可用的用量查询方式，频率可配置，默认 5 分钟；其中 Codex 实测通过 `account/rateLimits/read` 与实时 `account/rateLimits/updated` 精确提供使用百分比与重置时间，其余三家以被动限流事件 + 本地统计为主）；状态粒度细化到（主机、Harness、账号、模型），包含正常 / 预警 / 耗尽 / 未知四态及重置时间，无法获取百分比时明确标记为“未知”。
 - **FR-QUO-03 `[M1]`**：提供额度状态展示与预警通知：独立额度面板按 Harness / 模型展示当前状态与重置时间；会话头部实时显示当前执行器额度状态；当额度达到预警阈值（默认 80%，数据可得时）或耗尽时发送 Web Push 通知。
-- **FR-QUO-04 `[M1]`**：支持**一键切换**：额度预警或耗尽时，推送通知与会话内卡片给出推荐目标列表，排序规则为：① 同等价模型组且额度正常的其他 Harness（例：Claude Code·Opus 5.5 → Droid·Opus 5.5）；② 项目备选链（默认 `gpt-6.2-sol`·xhigh → `gemini4-carbon`·high，在任一提供该模型且额度正常的 Harness 上解析）；③ 其他可用执行器。用户点击后自动执行：中断源会话（若仍在运行）→ 生成交接摘要（源执行器可用时由源生成，否则由平台基于事件流生成）→ 在同一 worktree / 分支以目标执行器新建会话，注入 `handoff.md` + 最近若干轮对话摘要 + 当前 diff 摘要 → 源会话标记“已切换”并在时间线与新会话互相链接。同时支持用户在任意时刻手动发起跨执行器切换（不限于额度场景）。
+- **FR-QUO-04 `[M1]`**：支持**一键切换**：额度预警或耗尽时，推送通知与会话内卡片给出推荐目标列表，排序规则为：① 同等价模型组且额度正常的其他 Harness（例：`opus-5.5` 三家互通：Claude Code·Opus 5.5 ↔ Droid·`claude-opus-5-5` ↔ Antigravity·`claude-opus-5-5-high`，见 D37）；② 项目备选链（默认 `gpt-6.2-sol`·xhigh → `gemini4-carbon`·high，在提供该模型且额度正常的 Harness 上按归一化规则解析）；③ 其他可用执行器。用户点击后自动执行：中断源会话（若仍在运行）→ 生成交接摘要（源执行器可用时由源生成，否则由平台基于事件流生成）→ 在同一 worktree / 分支以目标执行器新建会话，注入 `handoff.md` + 最近若干轮对话摘要 + 当前 diff 摘要 → 源会话标记“已切换”并在时间线与新会话互相链接。同时支持用户在任意时刻手动发起跨执行器切换（不限于额度场景）。
 - **FR-QUO-05 `[M3]`**：支持**自动切换**：作为任务/工作流级开关，默认关闭；开启后在触发额度耗尽或故障时按 `FR-QUO-04` 排序自动完成切换并推送通知。
 - **FR-QUO-06 `[M3]`**：支持**安全点切回**：首选执行器额度重置恢复正常后，可配置在当前步骤结束的安全点自动或一键切回原执行器，绝不在步骤执行中途打断切回。
 - **FR-QUO-07 `[M3]`**：提供**共享额度保护**：当同一订阅账号被任务内多个角色共用时（如编排者与监督者共用 Claude 订阅），可配置角色优先级与预留策略；额度进入预警时，低优先级角色（默认监督者）优先降频或降级到更轻量的模型，保障关键角色执行。
@@ -355,7 +360,7 @@ flowchart LR
 
 ### 6.19 监督者
 
-- **FR-SUP-01 `[M4]`**：监督者（Supervisor）作为独立长期会话挂载在任务上，默认使用只读权限档位，不直接修改仓库代码。
+- **FR-SUP-01 `[M4]`**：监督者（Supervisor）作为独立会话逻辑挂载在任务上，默认使用只读权限档位，不直接修改仓库代码；采用无状态按事件/定时 `resume` 唤醒，空闲期不保持常驻后台子进程（D39）。
 - **FR-SUP-02 `[M4]`**：监督者支持三种触发唤醒方式：事件驱动（步骤/子任务完成、审批产生、错误与重试、执行器切换）+ 定时轮询（默认 15 分钟，仅在距上次检查有新进展时唤醒）+ 卡住检测（连续 N 分钟无新进展，默认 20 分钟）。
 - **FR-SUP-03 `[M4]`**：每次唤醒监督者时，输入为平台聚合生成的精简进度摘要（任务目标、计划清单、各子任务状态、近期关键事件摘要、diff 统计、当前额度状态），不灌入全量原始事件流，以节约上下文与订阅额度。
 - **FR-SUP-04 `[M4]`**：监督者通过平台 MCP 工具可执行以下动作：`post_note`（在任务时间线展示监督笔记）、`request_changes`（向指定角色会话注入纠偏意见）、`pause_task`（暂停任务）、`escalate`（推送通知上报用户）、`approve_milestone`（确认阶段里程碑）；其中暂停任务、改派等高影响动作可配置为需用户确认后生效。
@@ -364,9 +369,9 @@ flowchart LR
 ### 6.20 能力工具与多模态产物
 
 - **FR-CAP-01 `[M3]`**：平台 MCP Server 暴露标准化图像能力工具 `generate_image(prompt, refs[], size, n)` 与 `edit_image(image, prompt, mask?)`，任务内任意 agent（含编排者）均可调用，用户亦可在 Web UI 中手动触发调用；工具内部由平台以 Codex 执行器承载。
-- **FR-CAP-02 `[M3]`**：图片能力后端为 Codex 会话：平台为生图请求在任务 worktree 中启动（或复用）专用 Codex 会话（设计者角色），以提示词 + 参考图驱动其内置图片生成，并要求将输出图片保存到 `.agents/task/assets/`；适配器捕获生图相关事件与产出文件路径回传调用方。不引入任何额外 API Key，额度计入 Codex（ChatGPT 订阅）额度并受 6.17 额度监控与切换规则约束（Codex 额度耗尽时提示用户，无其他生图后端可切）。
+- **FR-CAP-02 `[M3]`**：图片能力后端为 Codex 会话：平台为生图请求在任务 worktree 中启动（或复用）专用 Codex 会话（设计者角色），以提示词 + 参考图驱动其内置图片生成（`image_generation` 特性）；适配器捕获 Codex `ImageGenerationThreadItem` 事件中的 `savedPath` 并将图片复制至 `.agents/task/assets/` 回传调用方，同时解析 `failure.usageLimitExceeded`（含 `resetsAt`）联动 6.17 额度监控。不引入任何额外 API Key，额度计入 Codex（ChatGPT 订阅）额度（Codex 额度耗尽时提示用户，无其他生图后端可切）。
 - **FR-CAP-03 `[M3]`**：生成的图像文件保存至任务共享目录 `.agents/task/assets/`，并在控制面登记为 `Artifact`（类型 `image`，记录提示词、后端来源与生成参数）；Web 端（含移动端）提供缩略图与大图预览，支持用户标记“采用”或“重新生成”。
-- **FR-CAP-04 `[M3]`**：支持多模态产物向下游执行器传递：下游执行器通过本地图片路径或附件机制读取 `.agents/task/assets/` 中的设计稿作为实施输入（Claude Code、Codex、Droid 按各自原生多模态能力接入；Antigravity 视 Python SDK 多模态支持情况而定，待 Spike 验证）。
+- **FR-CAP-04 `[M3]`**：支持多模态产物向下游执行器传递：下游执行器通过本地图片路径或原生多模态协议读取 `.agents/task/assets/` 中的设计稿作为实施输入（Antigravity 与 Droid 均已实测支持 ACP `image` content block，Claude Code 与 Codex 按各自原生多模态能力接入）。
 - **FR-CAP-05 `[M3]`**：能力工具的所有调用次数与开销估算统一计入用量面板并计入 Codex 账号额度，同时支持单任务预算上限约束（默认不限制张数，可按任务配置上限）。
 
 ---
@@ -392,8 +397,7 @@ flowchart LR
 |---|---|---|
 | `apps/web` | TypeScript + React + Vite + Tailwind CSS + shadcn/ui + xterm.js | 响应式 PWA 前端（桌面类 Codex desktop，移动收件箱与审批） |
 | `apps/cloud` | TypeScript + Node.js + Hono / Fastify + WebSocket + PostgreSQL + Drizzle ORM | 云端厚控制面（REST/WS API、编排引擎、MCP Server、cron、Web Push） |
-| `host/` | Go（`x/sys/windows/svc`、ConPTY / Unix PTY、`os/exec` git） | 跨平台单文件 Host Agent（Windows 服务 / macOS launchd） |
-| `host/sidecars/antigravity` | Python + `google-antigravity` SDK | Antigravity 轻量桥接 sidecar，由 Go Host 拉起并通过 stdio JSON 通信 |
+| `host/` | Go（`x/sys/windows/svc`、ConPTY / Unix PTY、`os/exec` git） | 跨平台纯 Go 单文件 Host Agent（Windows 服务 / macOS launchd），内置统一 ACP / JSON-RPC / stream-json 适配器，零 Python 依赖（D36） |
 | `packages/protocol` | JSON Schema / Protobuf + 代码生成脚本 | 控制面、Web 与 Go Host 共享的协议与统一事件模型定义 |
 
 **部署方式**：云端使用 Docker Compose 部署在自有 VPS（包含控制面容器、Postgres 容器与反向代理），通过 Cloudflare 域名代理暴露 HTTPS 与 WSS。
@@ -461,6 +465,9 @@ flowchart LR
 
 ## 12. 风险与待验证项（Spike）
 
+> [!NOTE]
+> **Spike 实测状态（v1.5）**：以下 1–14 项已在本机 Mac 完成全量协议实测与 Windows 交叉编译诊断包构建（详实报文与结论见 [spike-report.md](file:///Users/gordon/githome/CC-AGENT/docs/spike-report.md) 及仓库 `spikes/` 目录），核心架构结论已回写为 D36–D39；Windows PC 实机补测可随时运行 `.\spikes\windows\run-win-spike.ps1`。
+
 以下技术与运行风险须在 **M0 / M1 开发前** 通过小型技术验证（Spike）确认，避免架构返工：
 
 1. **Antigravity 能力边界验证**：确认 `google-antigravity` Python SDK 是否支持交互式审批钩子（tool call interception）、会话持久化恢复及 Windows 平台稳定运行；调研 `agy` CLI 是否具备 headless 结构化输出模式；评估 Antigravity 2.0 本地会话管理 HTTP 接口是否可用于外部会话导入与接管。
@@ -502,22 +509,22 @@ flowchart LR
 
 ## 14. 场景走查
 
-本节对两类核心复杂场景进行端到端走查，验证现有需求（v1.4）的完整性与里程碑落点。
+本节对两类核心复杂场景进行端到端走查，验证现有需求（v1.5）的完整性与里程碑落点。
 
 ### 14.1 场景 1：Claude Opus 5.5 额度耗尽 → 一键切到 Droid Opus 5.5
 
-**前置条件**：主机已上报 Claude Code 与 Factory Droid 的模型目录（`FR-ADP-09`），控制面等价模型组 `opus-5.5` 同时包含 `Claude Code·Opus 5.5` 与 `Droid·Opus 5.5`（`FR-QUO-01`）。
+**前置条件**：主机已上报各 Harness 模型目录（`FR-ADP-09`），控制面等价模型组 `opus-5.5` 同时包含 `Claude Code·Opus 5.5`、`Droid·claude-opus-5-5` 与 `Antigravity·claude-opus-5-5-high`（`FR-QUO-01`、D37）。
 
 **走查步骤**：
 1. 任务在目标主机的独立 worktree（分支 `agent/<task-id>`）中由执行器 `Claude Code·Opus 5.5` 持续运行。
 2. 当主动查询监测到该执行器额度达到 80% 预警线（若平台数据可得）时发送预警推送；当额度耗尽时，适配器上报 `rate_limit` 事件（`FR-QUO-02`），当前会话挂起。
-3. 平台查询等价模型组 `opus-5.5` 与实时 `QuotaState`，发现 `Droid·Opus 5.5` 额度正常，向用户手机推送通知并在会话内展示“一键切换”推荐卡片（`FR-QUO-03`、`FR-QUO-04`），同时提示跨 Harness 切换不迁移原生内部状态（`FR-QUO-08`）；若同模型组无可用 Harness，则按默认备选链推荐 `gpt-6.2-sol`·xhigh → `gemini4-carbon`·high。
-4. 用户在手机点击一键切换：平台中断源会话（如未结束），生成结构化交接摘要 `.agents/task/handoff.md`（源 Claude 不可用时由控制面基于已有事件流与 diff 自动生成，`FR-ORC-04`），并在**同一 worktree 与分支**启动 `Droid·Opus 5.5` 会话，注入 `handoff.md` + 最近若干轮对话摘要 + 当前 diff 摘要继续推进（`FR-QUO-04`）。
+3. 平台查询等价模型组 `opus-5.5` 与实时 `QuotaState`，发现 `Droid·claude-opus-5-5`（及 `Antigravity·claude-opus-5-5-high`）额度正常，向用户手机推送通知并在会话内展示“一键切换”推荐卡片（`FR-QUO-03`、`FR-QUO-04`），同时提示跨 Harness 切换不迁移原生内部状态（`FR-QUO-08`）；若同模型组无可用 Harness，则按默认备选链推荐 `gpt-6.2-sol`·xhigh（Codex）→ `gemini4-carbon`·high（归一化为 Antigravity `gemini-4-carbon-high`）。
+4. 用户在手机点击一键切换：平台中断源会话（如未结束），生成结构化交接摘要 `.agents/task/handoff.md`（源 Claude 不可用时由控制面基于已有事件流与 diff 自动生成，`FR-ORC-04`），并在**同一 worktree 与分支**启动 `Droid·claude-opus-5-5` 会话，注入 `handoff.md` + 最近若干轮对话摘要 + 当前 diff 摘要继续推进（`FR-QUO-04`）。
 5. 源会话标记为“已切换”，任务时间线记录 `ExecutorSwitch` 并双向链接新旧会话。
 6. （`[M3]`）若任务开启自动切换（`FR-QUO-05`、`FR-ORC-05`），步骤 3–4 自动执行并通知；当 `Claude Code·Opus 5.5` 额度到达重置时间恢复正常后，系统可在当前步骤结束的安全点提示或自动切回原执行器（`FR-QUO-06`）。
 
 - **涉及需求**：`FR-QUO-01`–`FR-QUO-08`、`FR-ADP-09`、`FR-ORC-04`、`FR-ORC-05`。
-- **支持结论**：`M1` 完整支持监控与一键切换，`M3` 支持自动切换与安全点切回；实施前提为完成 Spike 9、10。
+- **支持结论**：`M1` 完整支持监控与一键切换，`M3` 支持自动切换与安全点切回；Spike 9、10 已实测验证通过。
 
 ### 14.2 场景 2：多角色团队协作（Claude 编排 + GPT Image 出图 + Antigravity 实施 + Claude 监督审查）
 
@@ -538,7 +545,7 @@ flowchart LR
 
 - **额度协同**：编排者、审查者与监督者共用同一 Claude 订阅额度，按 `FR-QUO-07` 配置优先级，额度预警时优先降低监督者触发频率或降级至轻量模型；设计者消耗 Codex 订阅额度；任一角色执行器额度耗尽时均按 `FR-QUO-04` 推荐或切换至同等价模型组的其他 Harness（如 Droid），若同模型组无可用 Harness，则按默认备选链推荐 `gpt-6.2-sol`·xhigh → `gemini4-carbon`·high。
 - **涉及需求**：`FR-ROLE-01`–`FR-ROLE-05`、`FR-SUP-01`–`FR-SUP-05`、`FR-CAP-01`–`FR-CAP-05`、`FR-ORC-08`–`FR-ORC-10`、`FR-CTX-01`–`FR-CTX-04`、`FR-QUO-04`、`FR-QUO-07`。
-- **支持结论**：`M4` 完整支持全流程（其中图像能力工具在 `M3` 提前可用）；实施前提为完成 Spike 11、12、13。
+- **支持结论**：`M4` 完整支持全流程（其中图像能力工具在 `M3` 提前可用）；Spike 11（Antigravity ACP 多模态读图）、Spike 12（Codex `ImageGenerationThreadItem` Schema）与 Spike 13（无状态 `resume` 唤醒）核心协议已实测验证通过。
 
 ```mermaid
 sequenceDiagram
