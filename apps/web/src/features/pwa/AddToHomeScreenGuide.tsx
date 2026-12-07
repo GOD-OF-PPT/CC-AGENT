@@ -1,0 +1,76 @@
+import { useMemo } from 'react';
+import { CopyIcon } from '../../components/ui/icons';
+import { Badge, Banner, Button, Card } from '../../components/ui/primitives';
+
+export function AddToHomeScreenGuide() {
+  const { isStandalone, isIOS } = useMemo(() => {
+    const nav = window.navigator as Navigator & { standalone?: boolean };
+    const standalone =
+      Boolean(nav.standalone) || window.matchMedia?.('(display-mode: standalone)').matches;
+    const ios = /iPad|iPhone|iPod/.test(navigator.userAgent);
+    return { isStandalone: standalone, isIOS: ios };
+  }, []);
+
+  const currentUrl = typeof window !== 'undefined' ? window.location.origin : '';
+
+  return (
+    <div style={{ display: 'grid', gap: 16, maxWidth: 720 }}>
+      <div>
+        <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>添加到 iOS 主屏幕 (PWA)</h1>
+        <p style={{ margin: '3px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
+          安装为主屏幕独立应用后，可使用 Face ID Passkey 快速登录并接收 iOS Web Push 审批推送。
+        </p>
+      </div>
+
+      {isStandalone ? (
+        <Banner tone="green">
+          当前已运行在独立 PWA（Standalone）模式下，可直接使用全屏体验与系统推送。
+        </Banner>
+      ) : (
+        <Banner tone={isIOS ? 'amber' : 'info'}>
+          {isIOS
+            ? '检测到当前在 iOS Safari 标签页中打开，请按以下 3 步添加到主屏幕。'
+            : '在 iPhone 上用 Safari 打开下方地址，即可安装为原生全屏体验的 PWA。'}
+        </Banner>
+      )}
+
+      <Card title="3 步完成安装" subtitle="对齐 iOS 16.4+ Safari Web Push 要求">
+        <ol style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 12, color: 'var(--text)' }}>
+          <li>
+            <strong style={{ color: 'var(--ink)' }}>用 iPhone Safari 打开控制台地址</strong>
+            <div style={{ marginTop: 6, display: 'flex', gap: 8, alignItems: 'center' }}>
+              <div className="cc-code-block" style={{ flex: 1 }}>
+                {currentUrl}
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => navigator.clipboard?.writeText(currentUrl)}
+              >
+                <CopyIcon size={13} /> 复制
+              </Button>
+            </div>
+          </li>
+          <li>
+            <strong style={{ color: 'var(--ink)' }}>点击底部「分享」按钮，选择「添加到主屏幕」</strong>
+            <div style={{ fontSize: 12, color: 'var(--dim)', marginTop: 3 }}>
+              确认应用名称为 <code>CC-AGENT</code> 并点击右上角「添加」。
+            </div>
+          </li>
+          <li>
+            <strong style={{ color: 'var(--ink)' }}>从桌面图标启动，并在「设置」中绑定 iPhone Face ID Passkey</strong>
+            <div style={{ fontSize: 12, color: 'var(--dim)', marginTop: 3 }}>
+              独立模式下支持全屏手势审批与后续 M1 阶段的 iOS Web Push 实时通知。
+            </div>
+          </li>
+        </ol>
+
+        <div style={{ display: 'flex', gap: 8, marginTop: 14, flexWrap: 'wrap' }}>
+          <Badge tone="blue">HTTPS + Passkey</Badge>
+          <Badge tone="green">Standalone 全屏</Badge>
+          <Badge tone="amber">安全区 Safe-Area 适配</Badge>
+        </div>
+      </Card>
+    </div>
+  );
+}

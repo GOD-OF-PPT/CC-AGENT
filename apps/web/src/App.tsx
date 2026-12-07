@@ -1,9 +1,10 @@
 import type { HostStatusEvent } from '@cc-agent/protocol';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppShell, type NavTab } from './components/layout/AppShell';
-import { Card } from './components/ui/primitives';
 import { LoginPage } from './features/auth/LoginPage';
+import { AddToHomeScreenGuide } from './features/pwa/AddToHomeScreenGuide';
 import { SettingsPage } from './features/settings/SettingsPage';
+import { TerminalView } from './features/terminal/TerminalView';
 import { authApi, hostsApi, type AuthUser, type HostItem } from './lib/api';
 import { CloudWSClient } from './lib/ws';
 
@@ -158,15 +159,15 @@ export function App() {
           onUserUpdated={setUser}
         />
       ) : activeTab === 'terminal' ? (
-        <Card title="远程终端 (PTY)" subtitle="将在 S04 中挂载跨平台 ConPTY / Unix PTY 与 xterm.js">
-          <p style={{ color: 'var(--dim)', margin: 0 }}>
-            当前选中主机：{selectedHostId || '未选择'}
-          </p>
-        </Card>
+        <TerminalView
+          ws={wsRef.current}
+          hosts={hosts}
+          selectedHostId={selectedHostId}
+          theme={theme}
+          onSelectHost={setSelectedHostId}
+        />
       ) : (
-        <Card title="添加到主屏幕 (PWA)" subtitle="将在 S04 中启用完整 iOS PWA 引导与离线壳">
-          <p style={{ color: 'var(--dim)', margin: 0 }}>敬请期待下一切片 S04。</p>
-        </Card>
+        <AddToHomeScreenGuide />
       )}
     </AppShell>
   );

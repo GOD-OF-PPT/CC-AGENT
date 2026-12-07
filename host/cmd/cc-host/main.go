@@ -21,6 +21,7 @@ import (
 	"cc-agent/host/internal/guard"
 	"cc-agent/host/internal/power"
 	"cc-agent/host/internal/protocol"
+	hostpty "cc-agent/host/internal/pty"
 	"cc-agent/host/internal/service"
 	"cc-agent/host/internal/sysinfo"
 	"cc-agent/host/internal/transport"
@@ -195,18 +196,74 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 	}
 
 	var client *transport.Client
+	var ptyMgr *hostpty.Manager
+	ptyMgr = hostpty.NewManager(cfg.HostID, inhibitor, func(ev protocol.PtyOutputEvent) {
+		if client == nil {
+			return
+		}
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return
+		}
+		_ = client.SendFrame(protocol.WSFrame{
+			Type:    protocol.WSFrameTypePtyOutput,
+			TS:      time.Now().UTC().Format(time.RFC3339Nano),
+			Payload: raw,
+		})
+	})
+	defer ptyMgr.CloseAll()
+
 	client = transport.NewClient(transport.ClientOptions{
 		Config:         cfg,
 		HostVersion:    HostVersion,
 		Keepalive:      &ka,
 		HeartbeatEvery: hbEvery,
 		MetricsProvider: func() (protocol.HostMetrics, []protocol.CLIProbeInfo) {
-			return sysinfo.CollectMetrics(cfg.DefaultCloneRoot, 0, 0, inhibitor.Active()), cachedCLIs
+			return sysinfo.CollectMetrics(cfg.DefaultCloneRoot, 0, ptyMgr.ActiveCount(), inhibitor.Active()), cachedCLIs
 		},
 		OnCommand: func(cmdCtx context.Context, frame protocol.WSFrame) {
-			// PTY & adapter commands will be dispatched here (S04+)
 			_ = cmdCtx
-			_ = frame
+			switch frame.Type {
+			case protocol.WSFrameTypePtyOpen:
+				var cmd protocol.PtyOpenCommand
+				if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+					return
+				}
+				if err := ptyMgr.Open(hostpty.OpenOptions{
+					PtyID: cmd.PtyID,
+					Cwd:   cmd.Cwd,
+					Shell: cmd.Shell,
+					Cols:  int(cmd.Cols),
+					Rows:  int(cmd.Rows),
+				}); err != nil {
+					raw, _ := json.Marshal(protocol.PtyOutputEvent{
+						PtyID:  cmd.PtyID,
+						HostID: cfg.HostID,
+						Closed: true,
+						Error:  err.Error(),
+					})
+					_ = client.SendFrame(protocol.WSFrame{
+						Type:    protocol.WSFrameTypePtyOutput,
+						TS:      time.Now().UTC().Format(time.RFC3339Nano),
+						Payload: raw,
+					})
+				}
+			case protocol.WSFrameTypePtyInput:
+				var cmd protocol.PtyInputCommand
+				if err := json.Unmarshal(frame.Payload, &cmd); err == nil {
+					_ = ptyMgr.WriteBase64(cmd.PtyID, cmd.DataBase64)
+				}
+			case protocol.WSFrameTypePtyResize:
+				var cmd protocol.PtyResizeCommand
+				if err := json.Unmarshal(frame.Payload, &cmd); err == nil {
+					_ = ptyMgr.Resize(cmd.PtyID, int(cmd.Cols), int(cmd.Rows))
+				}
+			case protocol.WSFrameTypePtyClose:
+				var cmd protocol.PtyCloseCommand
+				if err := json.Unmarshal(frame.Payload, &cmd); err == nil {
+					_ = ptyMgr.Close(cmd.PtyID)
+				}
+			}
 		},
 	})
 

@@ -4,6 +4,7 @@ import { getRequestListener } from '@hono/node-server';
 import { createApp } from './app.js';
 import { createDb, type DbHandle } from './db/index.js';
 import { HostHub } from './hosts/hub.js';
+import { PtyRelay } from './pty/relay.js';
 
 export interface CloudServerOptions {
   port?: number;
@@ -46,6 +47,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     crypto.randomBytes(32).toString('hex');
 
   const hub = new HostHub(dbHandle.db);
+  const ptyRelay = new PtyRelay(dbHandle.db, hub);
+  ptyRelay.attach();
 
   const app = createApp({
     dbHandle,

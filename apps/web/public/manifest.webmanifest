@@ -1,0 +1,18 @@
+{
+  "name": "CC-AGENT",
+  "short_name": "CC-AGENT",
+  "description": "Remote AI Coding Control Plane & Interactive PTY Console",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#111318",
+  "theme_color": "#111318",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

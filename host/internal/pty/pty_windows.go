@@ -1,0 +1,199 @@
+//go:build windows
+
+package pty
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+type windowsSession struct {
+	hpc      windows.Handle
+	inWrite  windows.Handle
+	outRead  windows.Handle
+	proc     windows.Handle
+	thread   windows.Handle
+	attrList *windows.ProcThreadAttributeListContainer
+
+	once     sync.Once
+	waitOnce sync.Once
+	exitCode int
+}
+
+func pickWindowsShell(requested string) string {
+	if strings.TrimSpace(requested) != "" {
+		return strings.TrimSpace(requested)
+	}
+	if comspec := strings.TrimSpace(os.Getenv("COMSPEC")); comspec != "" {
+		return comspec
+	}
+	return `C:\Windows\System32\cmd.exe`
+}
+
+func startPlatformPTY(opts OpenOptions) (platformSession, error) {
+	var inRead, inWrite windows.Handle
+	var outRead, outWrite windows.Handle
+
+	if err := windows.CreatePipe(&inRead, &inWrite, nil, 0); err != nil {
+		return nil, fmt.Errorf("CreatePipe stdin: %w", err)
+	}
+	if err := windows.CreatePipe(&outRead, &outWrite, nil, 0); err != nil {
+		_ = windows.CloseHandle(inRead)
+		_ = windows.CloseHandle(inWrite)
+		return nil, fmt.Errorf("CreatePipe stdout: %w", err)
+	}
+
+	coord := windows.Coord{X: int16(opts.Cols), Y: int16(opts.Rows)}
+	var hpc windows.Handle
+	if err := windows.CreatePseudoConsole(coord, inRead, outWrite, 0, &hpc); err != nil {
+		_ = windows.CloseHandle(inRead)
+		_ = windows.CloseHandle(inWrite)
+		_ = windows.CloseHandle(outRead)
+		_ = windows.CloseHandle(outWrite)
+		return nil, fmt.Errorf("CreatePseudoConsole: %w", err)
+	}
+
+	// Close the ConPTY-owned ends immediately so EOF propagates on close.
+	_ = windows.CloseHandle(inRead)
+	_ = windows.CloseHandle(outWrite)
+
+	attrList, err := windows.NewProcThreadAttributeList(1)
+	if err != nil {
+		windows.ClosePseudoConsole(hpc)
+		_ = windows.CloseHandle(inWrite)
+		_ = windows.CloseHandle(outRead)
+		return nil, fmt.Errorf("NewProcThreadAttributeList: %w", err)
+	}
+
+	if err := attrList.Update(
+		windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+		unsafe.Pointer(hpc),
+		unsafe.Sizeof(hpc),
+	); err != nil {
+		attrList.Delete()
+		windows.ClosePseudoConsole(hpc)
+		_ = windows.CloseHandle(inWrite)
+		_ = windows.CloseHandle(outRead)
+		return nil, fmt.Errorf("UpdateProcThreadAttribute: %w", err)
+	}
+
+	cmdLine, err := windows.UTF16PtrFromString(pickWindowsShell(opts.Shell))
+	if err != nil {
+		attrList.Delete()
+		windows.ClosePseudoConsole(hpc)
+		_ = windows.CloseHandle(inWrite)
+		_ = windows.CloseHandle(outRead)
+		return nil, err
+	}
+
+	var cwdPtr *uint16
+	cwd := opts.Cwd
+	if cwd == "" {
+		cwd, _ = os.UserHomeDir()
+	}
+	if cwd != "" {
+		if st, statErr := os.Stat(cwd); statErr == nil && st.IsDir() {
+			cwdPtr, _ = windows.UTF16PtrFromString(cwd)
+		}
+	}
+
+	var siEx windows.StartupInfoEx
+	siEx.Cb = uint32(unsafe.Sizeof(siEx))
+	siEx.ProcThreadAttributeList = attrList.List()
+
+	var pi windows.ProcessInformation
+	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT)
+	if err := windows.CreateProcess(
+		nil,
+		cmdLine,
+		nil,
+		nil,
+		false,
+		flags,
+		nil,
+		cwdPtr,
+		&siEx.StartupInfo,
+		&pi,
+	); err != nil {
+		attrList.Delete()
+		windows.ClosePseudoConsole(hpc)
+		_ = windows.CloseHandle(inWrite)
+		_ = windows.CloseHandle(outRead)
+		return nil, fmt.Errorf("CreateProcess ConPTY: %w", err)
+	}
+
+	return &windowsSession{
+		hpc:      hpc,
+		inWrite:  inWrite,
+		outRead:  outRead,
+		proc:     pi.Process,
+		thread:   pi.Thread,
+		attrList: attrList,
+	}, nil
+}
+
+func (s *windowsSession) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	var n uint32
+	err := windows.ReadFile(s.outRead, p, &n, nil)
+	if err != nil {
+		if n > 0 {
+			return int(n), nil
+		}
+		return 0, io.EOF
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return int(n), nil
+}
+
+func (s *windowsSession) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	var n uint32
+	if err := windows.WriteFile(s.inWrite, p, &n, nil); err != nil {
+		return int(n), err
+	}
+	return int(n), nil
+}
+
+func (s *windowsSession) Resize(cols, rows int) error {
+	return windows.ResizePseudoConsole(s.hpc, windows.Coord{X: int16(cols), Y: int16(rows)})
+}
+
+func (s *windowsSession) WaitExitCode() int {
+	s.waitOnce.Do(func() {
+		_, _ = windows.WaitForSingleObject(s.proc, 5000)
+		var code uint32
+		if err := windows.GetExitCodeProcess(s.proc, &code); err == nil {
+			s.exitCode = int(code)
+		}
+	})
+	return s.exitCode
+}
+
+func (s *windowsSession) Close() error {
+	s.once.Do(func() {
+		_ = windows.TerminateProcess(s.proc, 0)
+		windows.ClosePseudoConsole(s.hpc)
+		_ = windows.CloseHandle(s.inWrite)
+		_ = windows.CloseHandle(s.outRead)
+		_ = s.WaitExitCode()
+		_ = windows.CloseHandle(s.thread)
+		_ = windows.CloseHandle(s.proc)
+		if s.attrList != nil {
+			s.attrList.Delete()
+		}
+	})
+	return nil
+}
