@@ -15,6 +15,7 @@ import { PtyRelay } from './pty/relay.js';
 import { PushService } from './push/service.js';
 import { QuotaService } from './quotas/routes.js';
 import { SessionService } from './sessions/service.js';
+import { SupervisorEngine } from './supervisor/engine.js';
 import { TaskService } from './tasks/service.js';
 import { TeamService } from './teams/routes.js';
 import { WorkflowEngine } from './workflows/engine.js';
@@ -97,6 +98,17 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     teamService,
     pushService,
   });
+  const supervisorEngine = new SupervisorEngine({
+    db: dbHandle.db,
+    hub,
+    taskService,
+    sessionService,
+    contextService,
+    teamService,
+    pushService,
+  });
+  mcpService.setSupervisorHandler(supervisorEngine);
+  supervisorEngine.start();
   taskService.setOnTaskDispatched(async (task, project) => {
     if (task.description && task.description.trim() !== '') {
       await sessionService.startSessionForTask(task, project);
@@ -119,6 +131,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     automationScheduler,
     teamService,
     mcpService,
+    supervisorEngine,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),
@@ -155,6 +168,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     wsUrl,
     bootstrapToken,
     close: async () => {
+      supervisorEngine.stop();
       automationScheduler.stop();
       await hub.closeAll();
       await new Promise<void>((resolve, reject) => {

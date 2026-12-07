@@ -361,6 +361,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS role TEXT;`,
   `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS team_template_id TEXT;`,
   `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS role TEXT;`,
+  `ALTER TABLE step_runs ADD COLUMN IF NOT EXISTS role TEXT;`,
   `CREATE TABLE IF NOT EXISTS team_templates (
     id TEXT PRIMARY KEY,
     slug TEXT NOT NULL UNIQUE,

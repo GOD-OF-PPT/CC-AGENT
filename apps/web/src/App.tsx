@@ -14,6 +14,7 @@ import { DiffReviewView } from './features/review/DiffReviewView';
 import { SettingsPage } from './features/settings/SettingsPage';
 import { NewTaskModal } from './features/tasks/NewTaskModal';
 import { TerminalView } from './features/terminal/TerminalView';
+import { TaskTimelinePage } from './features/timeline/TaskTimelinePage';
 import { WorkbenchPage } from './features/workbench/WorkbenchPage';
 import { WorkflowPage } from './features/workflows/WorkflowPage';
 import {
@@ -336,6 +337,15 @@ export function App() {
               await refreshTaskDetail(selectedTaskId);
             }}
           />
+        ) : activeTab === 'timeline' && taskDetail ? (
+          <TaskTimelinePage
+            task={taskDetail.task}
+            onBack={() => setActiveTab('workbench')}
+            onOpenSubtask={(subId) => {
+              setSelectedTaskId(subId);
+              setActiveTab('workbench');
+            }}
+          />
         ) : activeTab === 'workbench' ? (
           <WorkbenchPage
             taskId={selectedTaskId}
@@ -344,6 +354,7 @@ export function App() {
             onDecideApproval={handleDecideApproval}
             onOpenDiffReview={() => setActiveTab('diff')}
             onOpenPlanApproval={() => setActiveTab('plan')}
+            onOpenTimeline={() => setActiveTab('timeline')}
             onOpenNewTask={() => setNewTaskOpen(true)}
           />
         ) : activeTab === 'diff' && taskDetail ? (

@@ -626,6 +626,35 @@ export const tasksApi = {
       { method: 'POST', body: JSON.stringify({ feedbackNote }) },
     );
   },
+  getTimeline(id: string) {
+    return apiFetch<TaskTimelineResponse>(`/api/tasks/${encodeURIComponent(id)}/timeline`);
+  },
+  wakeSupervisor(id: string, reason: 'manual' | 'event' | 'periodic' | 'stall' = 'manual') {
+    return apiFetch<{
+      ok: true;
+      sessionId?: string | null;
+      skippedByQuotaProtection?: boolean;
+      sharedQuotaProtection?: TaskTimelineResponse['sharedQuotaProtection'];
+      progress?: { completedSteps: number; totalSteps: number };
+    }>(`/api/tasks/${encodeURIComponent(id)}/supervisor/wake`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    });
+  },
+  addSupervisorNote(
+    id: string,
+    payload: {
+      action: 'post_note' | 'request_changes' | 'pause_task' | 'escalate' | 'approve_milestone';
+      summary: string;
+      targetRole?: string;
+      requiresConfirmation?: boolean;
+    },
+  ) {
+    return apiFetch<{ ok: true; noteId: string; action: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/supervisor/notes`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
 };
 
 export const approvalsApi = {
@@ -1004,6 +1033,42 @@ export interface TaskPlanResponse {
     harness: HarnessKind;
     model: string;
     branchName: string | null;
+  }>;
+}
+
+export interface TaskTimelineResponse {
+  taskId: string;
+  title: string;
+  status: string;
+  progress: { completedSteps: number; totalSteps: number };
+  sharedQuotaProtection: {
+    active: boolean;
+    role: string;
+    priority: number;
+    quotaStatus: string;
+    throttleMultiplier: number;
+    downgradeModel?: string;
+    downgradeEffort?: string;
+    reason: string;
+  };
+  supervisorMarkdown: string;
+  notes: Array<{
+    id: string;
+    action: string;
+    summary: string;
+    targetRole: string | null;
+    requiresConfirmation: boolean;
+    confirmed: boolean;
+    createdAt: string;
+  }>;
+  items: Array<{
+    id: string;
+    ts: string;
+    kind: string;
+    tone: 'default' | 'blue' | 'purple' | 'amber' | 'green' | 'red';
+    title: string;
+    detail: string;
+    meta?: Record<string, unknown>;
   }>;
 }
 

@@ -44,7 +44,10 @@ func TestInhibitor_LifecycleAndGrace(t *testing.T) {
 	if err := inh.Release(); err != nil {
 		t.Fatalf("final Release failed: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for inh.Active() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
 	if inh.Active() {
 		t.Fatalf("expected inhibitor released after grace period")
 	}

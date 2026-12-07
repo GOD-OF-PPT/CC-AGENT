@@ -23,6 +23,7 @@ import type { GithubService } from '../github/routes.js';
 import { mountPlanRoutes } from '../mcp/routes.js';
 import type { McpOrchestrationService } from '../mcp/server.js';
 import type { SessionService } from '../sessions/service.js';
+import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engine.js';
 import type { TaskService } from './service.js';
 
 const sendMessageSchema = z.object({
@@ -185,10 +186,14 @@ export function createTaskRoutes(
   contextService?: ContextService,
   imageService?: ImageCapabilityService,
   mcpService?: McpOrchestrationService,
+  supervisorEngine?: SupervisorEngine,
 ): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
   if (mcpService) {
     mountPlanRoutes(router, mcpService);
+  }
+  if (supervisorEngine) {
+    mountSupervisorRoutes(router, supervisorEngine);
   }
 
   router.get('/', async (c) => {

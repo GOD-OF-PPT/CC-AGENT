@@ -10,7 +10,7 @@
 | **M1** | `S05`–`S12`（单 Agent 深度控制） | [M1-plan.md](plans/M1-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (7/7) + Go 9 包 + 云端 `ci-basic` `#47846173584` 全绿（Ubuntu PG16 1m1s / Windows Host 43s） |
 | **M2** | `S13`–`S15`（GitHub 与接管） | [M2-plan.md](plans/M2-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (9/9) + Go 10 包 + 云端 `ci-basic` `#47849559117` 全绿（Ubuntu PG16 1m7s / Windows Host 42s） |
 | **M3** | `S16`–`S19`（确定性协作、生图与自动化） | [M3-plan.md](plans/M3-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (13/13) + Go 10 包 + 云端 `ci-basic` `#47855182163` 全绿（Ubuntu PG16 1m8s / Windows Host 49s） |
-| **M4** | `S20`–`S22`（看板、经理 MCP 与监督者） | [M4-plan.md](plans/M4-plan.md) | 🚧 进行中 | 待执行 |
+| **M4** | `S20`–`S22`（看板、经理 MCP 与监督者） | [M4-plan.md](plans/M4-plan.md) | ✅ 已完成 | 🚧 本机 PGlite (16/16) + Go 11 包全绿，待跑云端 `ci-basic` & `ci-full` |
 | **全量收官** | `ci-full.yml` 详尽深度测试 + 验收包 | — | ⏳ 待开始 | 待执行 |
 
 ## 切片明细看板（S01–S22）
@@ -37,5 +37,5 @@
 | `S18` | M3 | Codex 内置生图能力工具与多模态设计稿链路 | ✅ 已完成 | `d10932c` | Codex ImageGeneration 捕获 + `.agents/task/assets/` 多模态 ACP 传递 + 设计稿网格/预览 |
 | `S19` | M3 | Cron 定时自动化与用量统计面板 | ✅ 已完成 | `94012a6` / `d830bcc` | 5 段 Cron 调度 + 离线策略 + 用量面板 + M3 E2E 云端 PG16 & Windows 全绿 |
 | `S20` | M4 | 七列并行看板、角色体系与团队模板 | ✅ 已完成 | `1e7dced` | 协议 v0.5.0 + M4 表结构 + 5 角色默认编码团队 + 并发槽位排队 + 7 列看板与团队模板 UI |
-| `S21` | M4 | 平台编排 MCP Server、经理计划确认与无状态唤醒 | ✅ 已完成 | `734813d` | Cloud MCP Server (`/api/mcp` & `/api/mcp/host`) + `cc-host mcp-stdio` + 计划审批与 DAG 派发 + 无状态 `resume` 唤醒 |
-| `S22` | M4 | 监督者引擎与第 14 节双核心场景 E2E 验收 | ⏳ 待开始 | — | — |
+| `S21` | M4 | 平台编排 MCP Server、经理计划确认与无状态唤醒 | ✅ 已完成 | `0aed950` | Cloud MCP Server (`/api/mcp` & `/api/mcp/host`) + `cc-host mcp-stdio` + 计划审批与 DAG 派发 + 无状态 `resume` 唤醒 |
+| `S22` | M4 | 监督者引擎与第 14 节双核心场景 E2E 验收 | ✅ 已完成 | `4ba0225` | 独立只读监督者三触发器 + 精简摘要 + `supervisor.md` + 任务时间线 UI + 第 14 节场景 1&2 全链路 E2E (16/16) |

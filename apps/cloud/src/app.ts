@@ -25,6 +25,7 @@ import { createProjectRoutes } from './projects/routes.js';
 import { createPushRoutes, type PushService } from './push/service.js';
 import { createQuotaRoutes, type QuotaService } from './quotas/routes.js';
 import type { SessionService } from './sessions/service.js';
+import type { SupervisorEngine } from './supervisor/engine.js';
 import { createTaskRoutes } from './tasks/routes.js';
 import type { TaskService } from './tasks/service.js';
 import { createTeamRoutes, type TeamService } from './teams/routes.js';
@@ -48,6 +49,7 @@ export interface CloudAppOptions {
   automationScheduler: AutomationScheduler;
   teamService: TeamService;
   mcpService: McpOrchestrationService;
+  supervisorEngine: SupervisorEngine;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
@@ -117,6 +119,7 @@ export function createApp(options: CloudAppOptions): Hono {
       options.contextService,
       options.imageService,
       options.mcpService,
+      options.supervisorEngine,
     ),
   );
   protectedApi.route('/mcp', createMcpRoutes(options.mcpService));

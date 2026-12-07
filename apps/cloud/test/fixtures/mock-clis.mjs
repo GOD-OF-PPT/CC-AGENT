@@ -255,6 +255,28 @@ function runClaude() {
       const blocks = Array.isArray(msg.message?.content) ? msg.message.content : [];
       const text = blocks.map((b) => b.text || '').join('\n');
 
+      if (text.includes('[SUPERVISOR_WAKE]')) {
+        send({
+          type: 'assistant',
+          session_id: sessionId,
+          message: {
+            content: [
+              {
+                type: 'text',
+                text: 'Supervisor read-only review complete: progress aligned with plan, no drift detected.',
+              },
+            ],
+          },
+        });
+        send({
+          type: 'result',
+          session_id: sessionId,
+          is_error: false,
+          usage: { inputTokens: 210, outputTokens: 80 },
+        });
+        return;
+      }
+
       if (text.includes('[SIMULATE_RATE_LIMIT]')) {
         fs.writeFileSync(
           path.join(process.cwd(), 'claude_partial.txt'),
@@ -475,28 +497,18 @@ function runAcp(harness) {
           fs.mkdirSync(assetsDir, { recursive: true });
           const imgName = `design-${Date.now().toString(36)}.png`;
           const savedPath = path.join(assetsDir, imgName);
-          // Minimal valid 1x1 transparent PNG
           const pngB64 =
             'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
           fs.writeFileSync(savedPath, Buffer.from(pngB64, 'base64'));
-          send({
-            jsonrpc: '2.0',
-            method: 'item/completed',
-            params: {
-              item: {
-                type: 'imageGeneration',
-                savedPath,
-                prompt: text.slice(0, 140),
-              },
-            },
-          });
-          finishTurn(`Codex generated design asset at ${imgName}`);
+          finishPrompt(`${harness} generated design asset at ${imgName}`);
+          return;
         } else if (text.includes('[WORKFLOW_FIX]')) {
           fs.writeFileSync(
             path.join(process.cwd(), 'workflow_fixed.txt'),
             `fixed review issues at ${new Date().toISOString()}\n`,
           );
-          finishTurn('Codex applied workflow review fixes.');
+          finishPrompt(`${harness} applied workflow review fixes.`);
+          return;
         } else if (text.includes('[NEED_APPROVAL]')) {
           const permId = `acp_perm_${crypto.randomBytes(3).toString('hex')}`;
           pendingPerm = {

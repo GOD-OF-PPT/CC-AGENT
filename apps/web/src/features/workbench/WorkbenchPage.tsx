@@ -12,6 +12,7 @@ interface WorkbenchPageProps {
   onDecideApproval: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onOpenDiffReview: () => void;
   onOpenPlanApproval?: () => void;
+  onOpenTimeline?: () => void;
   onOpenNewTask: () => void;
 }
 
@@ -22,6 +23,7 @@ export function WorkbenchPage({
   onDecideApproval,
   onOpenDiffReview,
   onOpenPlanApproval,
+  onOpenTimeline,
   onOpenNewTask,
 }: WorkbenchPageProps) {
   const [prompt, setPrompt] = useState('');
@@ -189,6 +191,11 @@ export function WorkbenchPage({
                   onClick={onOpenPlanApproval}
                 >
                   {task.status === 'plan_review' ? '确认经理计划' : '执行计划'}
+                </Button>
+              )}
+              {onOpenTimeline && (
+                <Button type="button" size="sm" onClick={onOpenTimeline}>
+                  时间线 / 监督者
                 </Button>
               )}
               <Button type="button" size="sm" onClick={() => setSwitchOpen((v) => !v)}>

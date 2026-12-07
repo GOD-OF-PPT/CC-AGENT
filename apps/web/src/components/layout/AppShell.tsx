@@ -10,7 +10,7 @@ import {
 } from '../ui/icons';
 import { Badge, Button, HarnessBadge, StatusDot, ThemeToggle } from '../ui/primitives';
 
-export type NavTab = 'inbox' | 'board' | 'workbench' | 'plan' | 'diff' | 'workflows' | 'automations' | 'quotas' | 'terminal' | 'settings' | 'pwa';
+export type NavTab = 'inbox' | 'board' | 'workbench' | 'plan' | 'timeline' | 'diff' | 'workflows' | 'automations' | 'quotas' | 'terminal' | 'settings' | 'pwa';
 
 interface AppShellProps {
   user: AuthUser;
