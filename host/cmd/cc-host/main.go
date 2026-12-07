@@ -18,8 +18,10 @@ import (
 	"time"
 
 	"cc-agent/host/internal/adapters"
+	"cc-agent/host/internal/adapters/antigravity"
 	"cc-agent/host/internal/adapters/claude"
 	"cc-agent/host/internal/adapters/codex"
+	"cc-agent/host/internal/adapters/droid"
 	"cc-agent/host/internal/config"
 	"cc-agent/host/internal/gitops"
 	"cc-agent/host/internal/guard"
@@ -226,6 +228,8 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 	adapterMgr.SetPolicyEvaluator(policy.Evaluate)
 	adapterMgr.Register(codex.New())
 	adapterMgr.Register(claude.New())
+	adapterMgr.Register(droid.New())
+	adapterMgr.Register(antigravity.New())
 	defer adapterMgr.CloseAll()
 
 	ptyMgr = hostpty.NewManager(cfg.HostID, inhibitor, func(ev protocol.PtyOutputEvent) {

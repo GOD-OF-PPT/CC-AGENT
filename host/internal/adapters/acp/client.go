@@ -1,0 +1,392 @@
+package acp
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"cc-agent/host/internal/adapters"
+	"cc-agent/host/internal/protocol"
+	"cc-agent/host/internal/redact"
+	"cc-agent/host/internal/rpc"
+)
+
+type Config struct {
+	Harness     protocol.HarnessKind
+	Binary      string
+	Args        []string
+	InitTimeout time.Duration
+	Model       string
+}
+
+type Session struct {
+	ctx          context.Context
+	proc         *rpc.Process
+	cfg          Config
+	params       adapters.StartParams
+	cb           adapters.SessionCallbacks
+	mu           sync.Mutex
+	acpSessionID string
+	model        string
+	effort       string
+	permLevel    protocol.PermissionLevel
+}
+
+// StartSession launches a pure-Go ACP JSON-RPC 2.0 client (D36: zero Python sidecar)
+// shared by Factory Droid (`droid exec --output-format acp`) and Antigravity (`agy acp --stdio`).
+func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, cb adapters.SessionCallbacks) (*Session, error) {
+	proc, err := rpc.Start(ctx, params.WorktreePath, cfg.Binary, cfg.Args...)
+	if err != nil {
+		return nil, err
+	}
+
+	initTimeout := cfg.InitTimeout
+	if initTimeout <= 0 {
+		initTimeout = 15 * time.Second
+	}
+
+	s := &Session{
+		ctx:       ctx,
+		proc:      proc,
+		cfg:       cfg,
+		params:    params,
+		cb:        cb,
+		model:     cfg.Model,
+		effort:    params.Effort,
+		permLevel: params.PermissionLevel,
+	}
+	if s.model == "" {
+		s.model = params.Model
+	}
+
+	proc.SetServerRequestHandler(s.handleServerRequest)
+	proc.SetLineHandler(s.handleUpdate)
+
+	initCtx, cancel := context.WithTimeout(ctx, initTimeout)
+	defer cancel()
+
+	if _, err := proc.Call(initCtx, "initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{},
+		"clientInfo":         map[string]any{"name": "cc-agent", "version": "0.2.0"},
+	}); err != nil {
+		_ = proc.Close()
+		return nil, fmt.Errorf("%s acp initialize: %w", cfg.Harness, err)
+	}
+
+	if params.ResumeThreadID != "" {
+		loadParams := map[string]any{
+			"sessionId":  params.ResumeThreadID,
+			"cwd":        params.WorktreePath,
+			"mcpServers": []any{},
+		}
+		if _, err := proc.Call(initCtx, "session/load", loadParams); err != nil {
+			_ = proc.Close()
+			return nil, fmt.Errorf("%s acp session/load: %w", cfg.Harness, err)
+		}
+		s.acpSessionID = params.ResumeThreadID
+	} else {
+		newParams := map[string]any{
+			"cwd":        params.WorktreePath,
+			"mcpServers": []any{},
+		}
+		if s.model != "" {
+			newParams["model"] = s.model
+		}
+		resp, err := proc.Call(initCtx, "session/new", newParams)
+		if err != nil {
+			_ = proc.Close()
+			return nil, fmt.Errorf("%s acp session/new: %w", cfg.Harness, err)
+		}
+		var out struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(resp.Result, &out)
+		s.acpSessionID = out.SessionID
+	}
+
+	if cb.Emit != nil {
+		cb.Emit(params.SessionID, params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+			"status":           "ready",
+			"harness":          string(cfg.Harness),
+			"externalThreadId": s.acpSessionID,
+			"model":            s.model,
+		})
+	}
+
+	if strings.TrimSpace(params.InitialPrompt) != "" {
+		go func() {
+			_ = s.Send(ctx, params.InitialPrompt, params.StagedFiles)
+		}()
+	}
+
+	return s, nil
+}
+
+func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
+	if msg.Method != "session/request_permission" {
+		return nil, nil
+	}
+
+	var p struct {
+		ToolCall struct {
+			Title    string          `json:"title"`
+			Kind     string          `json:"kind"`
+			RawInput json.RawMessage `json:"rawInput"`
+		} `json:"toolCall"`
+		Options []struct {
+			OptionID string `json:"optionId"`
+			Kind     string `json:"kind"`
+			Name     string `json:"name"`
+		} `json:"options"`
+	}
+	_ = json.Unmarshal(msg.Params, &p)
+
+	cmdText := ""
+	targetPath := ""
+	var rawMap map[string]any
+	if len(p.ToolCall.RawInput) > 0 && json.Unmarshal(p.ToolCall.RawInput, &rawMap) == nil {
+		if v, ok := rawMap["command"].(string); ok {
+			cmdText = v
+		}
+		for _, k := range []string{"file_path", "path", "target_file"} {
+			if v, ok := rawMap[k].(string); ok && v != "" {
+				targetPath = v
+				break
+			}
+		}
+	}
+	if cmdText == "" && strings.Contains(strings.ToLower(p.ToolCall.Title), "git ") {
+		cmdText = p.ToolCall.Title
+	}
+
+	pickOption := func(allow bool) map[string]any {
+		chosen := ""
+		for _, o := range p.Options {
+			lowID := strings.ToLower(o.OptionID + " " + o.Kind + " " + o.Name)
+			if allow && (o.Kind == "allow_once" || strings.Contains(lowID, "allow")) {
+				chosen = o.OptionID
+				break
+			}
+			if !allow && (o.Kind == "reject_once" || strings.Contains(lowID, "reject") || strings.Contains(lowID, "deny")) {
+				chosen = o.OptionID
+				break
+			}
+		}
+		if chosen == "" {
+			if allow && len(p.Options) > 0 {
+				chosen = p.Options[0].OptionID
+			} else {
+				return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+			}
+		}
+		return map[string]any{
+			"outcome": map[string]any{
+				"outcome":  "selected",
+				"optionId": chosen,
+			},
+		}
+	}
+
+	s.mu.Lock()
+	level := s.permLevel
+	s.mu.Unlock()
+
+	if s.cb.EvaluatePolicy != nil {
+		pol := s.cb.EvaluatePolicy(level, s.params.WorktreePath, s.params.SafeCommands, p.ToolCall.Kind, cmdText, targetPath)
+		switch pol.Action {
+		case "allow":
+			return pickOption(true), nil
+		case "deny":
+			if s.cb.Emit != nil {
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
+					"blocked":  true,
+					"category": pol.Category,
+					"message":  pol.Reason,
+					"command":  redact.String(cmdText),
+				})
+			}
+			return pickOption(false), nil
+		}
+	}
+
+	if s.cb.RequestApproval == nil {
+		return pickOption(false), nil
+	}
+
+	rpcReqID := strings.Trim(string(msg.ID), `"`)
+	title := p.ToolCall.Title
+	if title == "" {
+		title = fmt.Sprintf("%s 请求执行工具操作", s.cfg.Harness)
+	}
+
+	res, err := s.cb.RequestApproval(s.ctx, adapters.ApprovalRequest{
+		RPCRequestID: rpcReqID,
+		Category:     "tool_permission",
+		Title:        title,
+		CommandText:  redact.String(cmdText),
+		FilePath:     targetPath,
+		RawInput:     json.RawMessage(msg.Params),
+	})
+	if err != nil || res.Decision != protocol.ApprovalDecisionKindAllowOnce {
+		return pickOption(false), nil
+	}
+	return pickOption(true), nil
+}
+
+func (s *Session) handleUpdate(msg rpc.RawMessage) {
+	if msg.Method != "session/update" || s.cb.Emit == nil {
+		return
+	}
+	var p struct {
+		Update struct {
+			SessionUpdate string `json:"sessionUpdate"`
+			Content       struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(msg.Params, &p) != nil {
+		return
+	}
+
+	lowRaw := strings.ToLower(string(msg.Params))
+	if strings.Contains(lowRaw, "rate_limit") || strings.Contains(lowRaw, "quota exceeded") || strings.Contains(lowRaw, "429") {
+		if s.cb.OnQuotaUpdate != nil {
+			s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
+				Harness:     s.cfg.Harness,
+				ModelKey:    s.model,
+				UsedPercent: 100,
+				Status:      protocol.QuotaStatusExhausted,
+				Source:      "passive_event",
+				Detail:      msg.Params,
+			})
+		}
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Params))
+	}
+
+	switch p.Update.SessionUpdate {
+	case "agent_message_chunk":
+		if p.Update.Content.Text != "" {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeMessage, map[string]any{
+				"role":  "assistant",
+				"delta": true,
+				"text":  redact.String(p.Update.Content.Text),
+			})
+		}
+	case "agent_thought_chunk":
+		if p.Update.Content.Text != "" {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeReasoning, map[string]any{
+				"delta": true,
+				"text":  redact.String(p.Update.Content.Text),
+			})
+		}
+	case "tool_call":
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, json.RawMessage(msg.Params))
+	case "tool_call_update":
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolResult, json.RawMessage(msg.Params))
+	case "usage_update":
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeUsage, json.RawMessage(msg.Params))
+	}
+}
+
+func (s *Session) Send(ctx context.Context, prompt string, files []adapters.StagedFile) error {
+	if s.cb.OnTurnStarted != nil {
+		s.cb.OnTurnStarted()
+	}
+	defer func() {
+		if s.cb.OnTurnFinished != nil {
+			s.cb.OnTurnFinished()
+		}
+	}()
+
+	blocks := make([]map[string]any, 0, len(files)+1)
+	for _, f := range files {
+		if strings.HasPrefix(f.MimeType, "image/") {
+			if raw, err := os.ReadFile(f.Path); err == nil {
+				blocks = append(blocks, map[string]any{
+					"type":     "image",
+					"mimeType": f.MimeType,
+					"data":     base64.StdEncoding.EncodeToString(raw),
+				})
+				continue
+			}
+		}
+		prompt = fmt.Sprintf("%s\n\n[Attached file: %s]", prompt, f.Path)
+	}
+	blocks = append(blocks, map[string]any{"type": "text", "text": prompt})
+
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+
+	_, err := s.proc.Call(callCtx, "session/prompt", map[string]any{
+		"sessionId": s.acpSessionID,
+		"prompt":    blocks,
+	})
+	if err != nil {
+		errLow := strings.ToLower(err.Error())
+		if strings.Contains(errLow, "rate_limit") || strings.Contains(errLow, "quota") || strings.Contains(errLow, "429") {
+			if s.cb.OnQuotaUpdate != nil {
+				s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
+					Harness:     s.cfg.Harness,
+					ModelKey:    s.model,
+					UsedPercent: 100,
+					Status:      protocol.QuotaStatusExhausted,
+					Source:      "passive_event",
+				})
+			}
+			if s.cb.Emit != nil {
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, map[string]any{
+					"message": redact.String(err.Error()),
+				})
+			}
+		} else if s.cb.Emit != nil {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
+				"message": redact.String(err.Error()),
+			})
+		}
+		return err
+	}
+
+	if s.cb.Emit != nil {
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+			"status": "idle",
+			"turn":   "completed",
+		})
+	}
+	return nil
+}
+
+func (s *Session) Interrupt(_ context.Context) error {
+	_ = s.proc.Notify("session/cancel", map[string]any{"sessionId": s.acpSessionID})
+	return nil
+}
+
+func (s *Session) SetModel(model, effort string) error {
+	s.mu.Lock()
+	if model != "" {
+		s.model = model
+	}
+	if effort != "" {
+		s.effort = effort
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Session) SetPermission(level protocol.PermissionLevel) error {
+	s.mu.Lock()
+	s.permLevel = level
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Session) ExternalThreadID() string { return s.acpSessionID }
+
+func (s *Session) Close() error { return s.proc.Close() }

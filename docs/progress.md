@@ -25,9 +25,9 @@
 | `S06` | M1 | 统一 Adapter 运行时 + Codex 适配器 | ✅ 已完成 | `d4acd95` | 晋升 rpc 复用器 + Adapter 管理器 + Codex app-server + Cloud 会话编排 |
 | `S07` | M1 | 四档权限引擎、审批挂起与 iOS Web Push | ✅ 已完成 | `8a8003d` | 四档策略+高危分类+挂起审批(绝不超时放行)+VAPID Web Push+审批弹层 |
 | `S08` | M1 | 桌面三栏工作台、Diff 行内评论与 iOS 收件箱 UI | ✅ 已完成 | `268efd6` | 三栏工作台+统一/分栏 Diff+行内评论打包发回+iOS 左右滑收件箱+全文搜索+MD 导出 |
-| `S09` | M1 | Claude Code 适配器（`stream-json` + `stdio` 审批） | ✅ 已完成 | 待写入 | `stream-json` + `control_request`/`updatedInput` + `--resume` |
-| `S10` | M1 | 共享 Go ACP 内核 + Factory Droid 与 Antigravity 适配器 | 🚧 进行中 | — | 纯 Go ACP 内核 + Droid + Antigravity(D38 归一化) |
-| `S11` | M1 | 额度监控、三家 `opus-5.5` 等价组与一键切换 | ⏳ 待开始 | — | — |
+| `S09` | M1 | Claude Code 适配器（`stream-json` + `stdio` 审批） | ✅ 已完成 | `9b5d55e` | `stream-json` + `control_request`/`updatedInput` + `--resume` |
+| `S10` | M1 | 共享 Go ACP 内核 + Factory Droid 与 Antigravity 适配器 | ✅ 已完成 | 待写入 | D36 纯 Go ACP 内核 + Droid + Antigravity(D38 归一化) |
+| `S11` | M1 | 额度监控、三家 `opus-5.5` 等价组与一键切换 | 🚧 进行中 | — | — |
 | `S12` | M1 | 四平台本地外部会话只读扫描导入 | ⏳ 待开始 | — | — |
 | `S13` | M2 | 外部历史会话一键接管 | ⏳ 待开始 | — | 可与 `S14` 并行 |
 | `S14` | M2 | GitHub 仓库浏览、托管 Clone 与一键建 PR | ⏳ 待开始 | — | 可与 `S13` 并行 |
