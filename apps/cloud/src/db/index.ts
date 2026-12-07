@@ -117,6 +117,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     repo_path TEXT NOT NULL,
+    github_repo TEXT,
     default_branch TEXT NOT NULL DEFAULT 'main',
     safe_commands_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -139,6 +140,10 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     permission_level TEXT NOT NULL DEFAULT 'auto_in_worktree',
     queue_order INTEGER NOT NULL DEFAULT 0,
     queued_offline BOOLEAN NOT NULL DEFAULT FALSE,
+    source TEXT NOT NULL DEFAULT 'manual',
+    source_ref_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    pr_url TEXT,
+    pr_number INTEGER,
     archived_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -270,6 +275,12 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
   `CREATE UNIQUE INDEX IF NOT EXISTS uq_external_sessions_host_harness_ext ON external_sessions(host_id, harness, external_id);`,
+  // M2 Schema Migrations (idempotent for existing DBs)
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS github_repo TEXT;`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'manual';`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_ref_json JSONB NOT NULL DEFAULT '{}'::jsonb;`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pr_url TEXT;`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pr_number INTEGER;`,
 ];
 
 export async function createDb(databaseUrl = process.env.DATABASE_URL): Promise<DbHandle> {

@@ -336,6 +336,29 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 						Payload: raw,
 					})
 				}()
+			case protocol.WSFrameTypeExternalCheckLock:
+				go func() {
+					var cmd protocol.ExternalCheckLockCommand
+					if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+						raw, _ := json.Marshal(protocol.GitResponsePayload{Ok: false, Error: err.Error()})
+						_ = client.SendFrame(protocol.WSFrame{
+							Type:    protocol.WSFrameTypeExternalReport,
+							ID:      frame.ID,
+							TS:      time.Now().UTC().Format(time.RFC3339Nano),
+							Payload: raw,
+						})
+						return
+					}
+					st := scanner.CheckActiveLock(cmd.Harness, cmd.ExternalId)
+					data, _ := json.Marshal(st)
+					raw, _ := json.Marshal(protocol.GitResponsePayload{Ok: true, Data: data})
+					_ = client.SendFrame(protocol.WSFrame{
+						Type:    protocol.WSFrameTypeExternalReport,
+						ID:      frame.ID,
+						TS:      time.Now().UTC().Format(time.RFC3339Nano),
+						Payload: raw,
+					})
+				}()
 			}
 		},
 	})

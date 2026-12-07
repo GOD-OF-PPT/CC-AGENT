@@ -550,6 +550,7 @@ export interface ExternalSessionItem {
   cwd: string | null;
   updatedAt: string;
   activeWriting: boolean;
+  takenOverTaskId?: string | null;
   syncedAt: string;
 }
 
@@ -562,6 +563,12 @@ export const externalApi = {
     return apiFetch<{ ok: true; syncedHosts: number; totalDiscovered: number }>(
       '/api/external-sessions/sync',
       { method: 'POST', body: JSON.stringify({}) },
+    );
+  },
+  takeover(id: string, opts: { force?: boolean; projectId?: string; initialPrompt?: string } = {}) {
+    return apiFetch<{ ok: true; taskId: string; sessionId: string; harness: HarnessKind; externalThreadId: string }>(
+      `/api/external-sessions/${encodeURIComponent(id)}/takeover`,
+      { method: 'POST', body: JSON.stringify(opts) },
     );
   },
 };

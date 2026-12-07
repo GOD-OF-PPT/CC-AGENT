@@ -28,6 +28,7 @@ interface AppShellProps {
   onSelectHost: (hostId: string) => void;
   onSelectTask: (taskId: string) => void;
   onSyncExternal?: () => void;
+  onTakeoverExternal?: (ext: ExternalSessionItem) => void;
   onOpenNewTask: () => void;
   onOpenSearch: () => void;
   onToggleTheme: () => void;
@@ -51,6 +52,7 @@ export function AppShell({
   onSelectHost,
   onSelectTask,
   onSyncExternal,
+  onTakeoverExternal,
   onOpenNewTask,
   onOpenSearch,
   onToggleTheme,
@@ -243,6 +245,43 @@ export function AppShell({
                   <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                     <HarnessBadge kind={ext.harness} />
                     {ext.activeWriting && <Badge tone="amber">活跃写入中</Badge>}
+                    <span style={{ flex: 1 }} />
+                    {ext.takenOverTaskId ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectTask(ext.takenOverTaskId!);
+                          onSelectTab('workbench');
+                        }}
+                        style={{
+                          background: 'transparent',
+                          border: 'none',
+                          color: 'var(--green)',
+                          fontSize: 10.5,
+                          cursor: 'pointer',
+                          padding: 0,
+                        }}
+                      >
+                        已接管 →
+                      </button>
+                    ) : (
+                      onTakeoverExternal && (
+                        <button
+                          type="button"
+                          onClick={() => onTakeoverExternal(ext)}
+                          style={{
+                            background: 'transparent',
+                            border: 'none',
+                            color: 'var(--blue)',
+                            fontSize: 10.5,
+                            cursor: 'pointer',
+                            padding: 0,
+                          }}
+                        >
+                          一键接管
+                        </button>
+                      )
+                    )}
                   </div>
                   <div style={{ color: 'var(--text)', marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {ext.title}

@@ -62,6 +62,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const externalService = new ExternalSessionService(dbHandle.db, hub);
   const taskService = new TaskService(dbHandle.db, hub);
   const sessionService = new SessionService(dbHandle.db, hub);
+  externalService.setSessionService(sessionService);
   taskService.setOnTaskDispatched(async (task, project) => {
     if (task.description && task.description.trim() !== '') {
       await sessionService.startSessionForTask(task, project);

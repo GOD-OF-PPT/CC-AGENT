@@ -349,7 +349,8 @@ export class HostHub {
     if (
       (frame.type === 'git.response' ||
         frame.type === 'session.response' ||
-        frame.type === 'external.report') &&
+        frame.type === 'external.report' ||
+        frame.type === 'gh.response') &&
       frame.id
     ) {
       const pending = this.pendingRpcs.get(frame.id);

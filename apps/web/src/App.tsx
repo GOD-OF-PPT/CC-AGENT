@@ -13,6 +13,7 @@ import { NewTaskModal } from './features/tasks/NewTaskModal';
 import { TerminalView } from './features/terminal/TerminalView';
 import { WorkbenchPage } from './features/workbench/WorkbenchPage';
 import {
+  ApiError,
   approvalsApi,
   authApi,
   externalApi,
@@ -49,6 +50,8 @@ export function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<TaskItem[]>([]);
+  const [takeoverConflict, setTakeoverConflict] = useState<{ ext: ExternalSessionItem; reason: string } | null>(null);
+  const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [activeTab, setActiveTab] = useState<NavTab>(() =>
     typeof window !== 'undefined' && window.innerWidth <= 860 ? 'inbox' : 'workbench',
   );
@@ -198,6 +201,23 @@ export function App() {
     return () => window.clearTimeout(t);
   }, [searchOpen, searchQuery]);
 
+  async function handleTakeoverExternal(ext: ExternalSessionItem, force = false) {
+    setTakeoverBusy(true);
+    try {
+      const res = await externalApi.takeover(ext.id, { force });
+      setTakeoverConflict(null);
+      await refreshWorkspace();
+      setSelectedTaskId(res.taskId);
+      setActiveTab('workbench');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setTakeoverConflict({ ext, reason: err.message });
+      }
+    } finally {
+      setTakeoverBusy(false);
+    }
+  }
+
   async function handleDecideApproval(id: string, decision: ApprovalDecisionKind, note?: string) {
     await approvalsApi.decide(id, decision, note);
     await refreshWorkspace();
@@ -263,6 +283,9 @@ export function App() {
             .sync()
             .then(() => refreshWorkspace())
             .catch(() => {});
+        }}
+        onTakeoverExternal={(ext) => {
+          void handleTakeoverExternal(ext, false);
         }}
         onOpenNewTask={() => setNewTaskOpen(true)}
         onOpenSearch={() => setSearchOpen(true)}
@@ -337,6 +360,47 @@ export function App() {
         onClose={() => setActiveApproval(null)}
         onDecide={handleDecideApproval}
       />
+
+      {takeoverConflict && (
+        <div
+          role="dialog"
+          aria-label="外部会话冲突警告"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 90,
+            background: 'rgba(0,0,0,0.6)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+        >
+          <div className="cc-card" style={{ width: '100%', maxWidth: 440, display: 'grid', gap: 12 }}>
+            <strong style={{ color: 'var(--amber)' }}>检测到桌面/终端活跃会话</strong>
+            <div style={{ fontSize: 13, color: 'var(--text)' }}>
+              外部会话「{takeoverConflict.ext.title}」正在活跃写入中：{takeoverConflict.reason}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--dim)' }}>
+              为避免与桌面端并发写入冲突，建议先退出本地 CLI 后再接管，或确认强制接管。
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <Button type="button" size="sm" onClick={() => setTakeoverConflict(null)}>
+                取消
+              </Button>
+              <Button
+                type="button"
+                variant="danger"
+                size="sm"
+                disabled={takeoverBusy}
+                onClick={() => void handleTakeoverExternal(takeoverConflict.ext, true)}
+              >
+                {takeoverBusy ? '接管中…' : '确认强制接管'}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {searchOpen && (
         <div

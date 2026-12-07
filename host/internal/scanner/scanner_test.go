@@ -70,4 +70,14 @@ func TestScanAllFourPlatformsAndActiveIsolation(t *testing.T) {
 			t.Fatalf("missing harness %s in scan results", k)
 		}
 	}
+
+	// Verify live CheckActiveLock distinguishes active vs idle sessions
+	claudeLock := CheckActiveLock("claude", "claude-uuid-1")
+	if !claudeLock.Found || !claudeLock.ActiveWriting {
+		t.Fatalf("expected active lock for recent claude session, got %+v", claudeLock)
+	}
+	codexLock := CheckActiveLock("codex", "codex-thr-1")
+	if !codexLock.Found || codexLock.ActiveWriting {
+		t.Fatalf("expected idle lock for old codex session, got %+v", codexLock)
+	}
 }

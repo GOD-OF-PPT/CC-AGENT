@@ -249,3 +249,33 @@ func truncate(s string, maxLen int) string {
 	}
 	return s[:maxLen] + "…"
 }
+
+type LockStatus struct {
+	Found         bool   `json:"found"`
+	ActiveWriting bool   `json:"activeWriting"`
+	Reason        string `json:"reason,omitempty"`
+	Cwd           string `json:"cwd,omitempty"`
+	UpdatedAt     string `json:"updatedAt,omitempty"`
+}
+
+// CheckActiveLock re-checks whether an external local CLI session is currently actively
+// modified (within activeWriteWindow) before Cloud takes it over (FR-EXT-02, FR-EXT-03).
+func CheckActiveLock(harness protocol.HarnessKind, externalID string) LockStatus {
+	items := ScanAll()
+	for _, item := range items {
+		if item.Harness == harness && item.ExternalId == externalID {
+			reason := ""
+			if item.ActiveWriting {
+				reason = "session file was modified within the last 60 seconds; local desktop/terminal CLI may still be active"
+			}
+			return LockStatus{
+				Found:         true,
+				ActiveWriting: item.ActiveWriting,
+				Reason:        reason,
+				Cwd:           item.Cwd,
+				UpdatedAt:     item.UpdatedAt,
+			}
+		}
+	}
+	return LockStatus{Found: false, ActiveWriting: false}
+}

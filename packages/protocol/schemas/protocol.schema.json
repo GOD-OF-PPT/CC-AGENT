@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "CC-AGENT Cross-Language Protocol",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "enums": {
     "HarnessKind": [
       "codex",
@@ -90,7 +90,15 @@
       "quota.poll",
       "quota.report",
       "external.scan",
+      "external.check_lock",
       "external.report",
+      "gh.repos.list",
+      "gh.repo.clone",
+      "gh.pr.create",
+      "gh.issues.list",
+      "gh.prs.list",
+      "gh.pr.comments",
+      "gh.response",
       "client.subscribe",
       "host.status",
       "task.updated",
@@ -385,6 +393,67 @@
         { "name": "updatedAt", "type": "string", "required": true },
         { "name": "activeWriting", "type": "boolean", "required": true },
         { "name": "snippet", "type": "string", "required": false }
+      ]
+    },
+    "ExternalCheckLockCommand": {
+      "description": "Check whether a local external session file is currently actively written before takeover.",
+      "fields": [
+        { "name": "harness", "type": "HarnessKind", "required": true },
+        { "name": "externalId", "type": "string", "required": true },
+        { "name": "cwd", "type": "string", "required": false }
+      ]
+    },
+    "GhReposListCommand": {
+      "description": "List accessible GitHub repositories via host gh CLI.",
+      "fields": [
+        { "name": "limit", "type": "integer", "required": false }
+      ]
+    },
+    "GhRepoCloneCommand": {
+      "description": "Clone a GitHub repository into host managed cloneRoot.",
+      "fields": [
+        { "name": "nameWithOwner", "type": "string", "required": true },
+        { "name": "cloneUrl", "type": "string", "required": false },
+        { "name": "repoName", "type": "string", "required": true },
+        { "name": "cloneRoot", "type": "string", "required": false }
+      ]
+    },
+    "GhPrCreateCommand": {
+      "description": "Commit (if dirty), push task branch, and create a GitHub Pull Request.",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "branchName", "type": "string", "required": true },
+        { "name": "baseBranch", "type": "string", "required": true },
+        { "name": "title", "type": "string", "required": true },
+        { "name": "body", "type": "string", "required": true },
+        { "name": "commitMessage", "type": "string", "required": false },
+        { "name": "githubRepo", "type": "string", "required": false }
+      ]
+    },
+    "GhIssuesListCommand": {
+      "description": "List GitHub issues for a project repository.",
+      "fields": [
+        { "name": "repoPath", "type": "string", "required": true },
+        { "name": "githubRepo", "type": "string", "required": false },
+        { "name": "state", "type": "string", "required": false },
+        { "name": "limit", "type": "integer", "required": false }
+      ]
+    },
+    "GhPrsListCommand": {
+      "description": "List GitHub pull requests for a project repository.",
+      "fields": [
+        { "name": "repoPath", "type": "string", "required": true },
+        { "name": "githubRepo", "type": "string", "required": false },
+        { "name": "state", "type": "string", "required": false },
+        { "name": "limit", "type": "integer", "required": false }
+      ]
+    },
+    "GhPrCommentsCommand": {
+      "description": "Fetch review and inline comments for a GitHub pull request.",
+      "fields": [
+        { "name": "repoPath", "type": "string", "required": true },
+        { "name": "githubRepo", "type": "string", "required": false },
+        { "name": "prNumber", "type": "integer", "required": true }
       ]
     }
   }

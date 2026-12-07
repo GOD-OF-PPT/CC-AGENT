@@ -29,7 +29,7 @@
 | `S10` | M1 | 共享 Go ACP 内核 + Factory Droid 与 Antigravity 适配器 | ✅ 已完成 | `6fbabd3` | D36 纯 Go ACP 内核 + Droid + Antigravity(D38 归一化) |
 | `S11` | M1 | 额度监控、三家 `opus-5.5` 等价组与一键切换 | ✅ 已完成 | `96d3c80` | 三家 opus-5.5 等价组 + 默认备选链拖拽 + 一键切换写 handoff.md |
 | `S12` | M1 | 四平台本地外部会话只读扫描导入 + M1 E2E 闭环 | ✅ 已完成 | `f40bdc3` / `c412611` | 四平台扫描脱敏隔离 + 4-Harness Mock E2E + 云端 PG16 & Windows 全绿 |
-| `S13` | M2 | 外部历史会话一键接管 | ⏳ 待开始 | — | 可与 `S14` 并行 |
+| `S13` | M2 | 外部历史会话一键接管 | ✅ 已完成 | `S13` | 协议 v0.3.0 + CheckActiveLock 冲突保护 + 原生 resume/session/load 接管 |
 | `S14` | M2 | GitHub 仓库浏览、托管 Clone 与一键建 PR | ⏳ 待开始 | — | 可与 `S13` 并行 |
 | `S15` | M2 | GitHub Issue 转任务与 PR Review 评论修复闭环 | ⏳ 待开始 | — | — |
 | `S16` | M3 | 三层上下文、`AGENTS.md` 同步、交叉审查与手动交接 | ⏳ 待开始 | — | — |
