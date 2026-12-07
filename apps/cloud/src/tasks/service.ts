@@ -51,6 +51,7 @@ export class TaskService {
   private teamService: TeamService | null = null;
   private onTaskDispatched: TaskDispatchedHook | null = null;
   private readonly drainingHosts = new Set<string>();
+  private readonly dispatchingTasks = new Set<string>();
 
   constructor(db: AppDb, hub: HostHub) {
     this.db = db;
@@ -137,66 +138,75 @@ export class TaskService {
       resolvedPermission = input.permissionLevel ?? resolved.permissionLevel;
     }
 
-    await this.db.insert(tasks).values({
-      id: taskId,
-      projectId: project.id,
-      hostId: project.hostId,
-      title: input.title,
-      description: input.description ?? '',
-      status: 'queued',
-      mode,
-      baseBranch,
-      harness: resolvedHarness,
-      model: resolvedModel,
-      effort: resolvedEffort,
-      permissionLevel: resolvedPermission,
-      queueOrder: nextOrder,
-      queuedOffline: !hostOnline,
-      autoSwitchEnabled: Boolean(input.autoSwitchEnabled),
-      safeReturnEnabled: Boolean(input.safeReturnEnabled),
-      imageBudgetLimit: input.imageBudgetLimit ?? null,
-      parentTaskId: input.parentTaskId ?? null,
-      role: effectiveRole,
-      teamTemplateId: input.teamTemplateId ?? null,
-      source: input.source ?? 'manual',
-      sourceRefJson: input.sourceRefJson ?? {},
-    });
-
-    await recordAudit(this.db, {
-      actor: input.actor,
-      action: hostOnline ? 'task.created' : 'task.queued_offline',
-      targetType: 'task',
-      targetId: taskId,
-      detail: {
+    // Guard against drainConcurrencyQueue double-dispatching this task while worktree/session init is in flight
+    this.dispatchingTasks.add(taskId);
+    try {
+      await this.db.insert(tasks).values({
+        id: taskId,
         projectId: project.id,
         hostId: project.hostId,
-        harness: resolvedHarness,
+        title: input.title,
+        description: input.description ?? '',
+        status: 'queued',
         mode,
+        baseBranch,
+        harness: resolvedHarness,
+        model: resolvedModel,
+        effort: resolvedEffort,
+        permissionLevel: resolvedPermission,
+        queueOrder: nextOrder,
+        queuedOffline: !hostOnline,
+        autoSwitchEnabled: Boolean(input.autoSwitchEnabled),
+        safeReturnEnabled: Boolean(input.safeReturnEnabled),
+        imageBudgetLimit: input.imageBudgetLimit ?? null,
+        parentTaskId: input.parentTaskId ?? null,
         role: effectiveRole,
         teamTemplateId: input.teamTemplateId ?? null,
-        parentTaskId: input.parentTaskId ?? null,
-        queuedOffline: !hostOnline,
-      },
-      ip: input.ip,
-      userAgent: input.userAgent,
-    });
+        source: input.source ?? 'manual',
+        sourceRefJson: input.sourceRefJson ?? {},
+      });
 
-    const [created] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-    if (!hostOnline) {
-      this.hub.broadcastToClients(createWSFrame('task.updated', { taskId, status: 'queued', queuedOffline: true }));
-      return created;
+      await recordAudit(this.db, {
+        actor: input.actor,
+        action: hostOnline ? 'task.created' : 'task.queued_offline',
+        targetType: 'task',
+        targetId: taskId,
+        detail: {
+          projectId: project.id,
+          hostId: project.hostId,
+          harness: resolvedHarness,
+          mode,
+          role: effectiveRole,
+          teamTemplateId: input.teamTemplateId ?? null,
+          parentTaskId: input.parentTaskId ?? null,
+          queuedOffline: !hostOnline,
+        },
+        ip: input.ip,
+        userAgent: input.userAgent,
+      });
+
+      const [created] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+      if (!hostOnline) {
+        this.hub.broadcastToClients(createWSFrame('task.updated', { taskId, status: 'queued', queuedOffline: true }));
+        return created;
+      }
+
+      // Optional concurrency slot guard (FR-ORC-07, default null = unlimited per D34)
+      const hasSlot = await this.hasConcurrencyCapacity(project.hostId, project.id);
+      if (!hasSlot) {
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', { taskId, status: 'queued', queuedOffline: false, reason: 'concurrency_limit' }),
+        );
+        queueMicrotask(() => {
+          void this.drainConcurrencyQueue(project.hostId).catch(() => {});
+        });
+        return created;
+      }
+
+      return await this.dispatchTask(created, project, input.autoStart !== false);
+    } finally {
+      this.dispatchingTasks.delete(taskId);
     }
-
-    // Optional concurrency slot guard (FR-ORC-07, default null = unlimited per D34)
-    const hasSlot = await this.hasConcurrencyCapacity(project.hostId, project.id);
-    if (!hasSlot) {
-      this.hub.broadcastToClients(
-        createWSFrame('task.updated', { taskId, status: 'queued', queuedOffline: false, reason: 'concurrency_limit' }),
-      );
-      return created;
-    }
-
-    return this.dispatchTask(created, project, input.autoStart !== false);
   }
 
   async dispatchTask(task: TaskRow, project: ProjectRow, autoStartSession = true): Promise<TaskRow> {
@@ -264,10 +274,12 @@ export class TaskService {
 
       for (const t of queued) {
         if (!this.hub.isHostOnline(hostId)) break;
+        if (this.dispatchingTasks.has(t.id)) continue;
         const [proj] = await this.db.select().from(projects).where(eq(projects.id, t.projectId)).limit(1);
         if (!proj) continue;
         const hasSlot = await this.hasConcurrencyCapacity(hostId, proj.id);
         if (!hasSlot) continue;
+        this.dispatchingTasks.add(t.id);
         try {
           await this.dispatchTask(t, proj, true);
         } catch (err) {
@@ -282,6 +294,8 @@ export class TaskService {
             targetId: t.id,
             detail: { error: (err as Error).message },
           });
+        } finally {
+          this.dispatchingTasks.delete(t.id);
         }
       }
     } finally {
