@@ -9,8 +9,8 @@
 | **M0** | `S01`–`S04`（端到端骨架） | [M0-plan.md](plans/M0-plan.md) | ✅ 已完成 | ✅ 本机 PGlite + 云端 `ci-basic` `#47839513378` 全绿（Ubuntu PG16 59s / Windows ConPTY 46s） |
 | **M1** | `S05`–`S12`（单 Agent 深度控制） | [M1-plan.md](plans/M1-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (7/7) + Go 9 包 + 云端 `ci-basic` `#47846173584` 全绿（Ubuntu PG16 1m1s / Windows Host 43s） |
 | **M2** | `S13`–`S15`（GitHub 与接管） | [M2-plan.md](plans/M2-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (9/9) + Go 10 包 + 云端 `ci-basic` `#47849559117` 全绿（Ubuntu PG16 1m7s / Windows Host 42s） |
-| **M3** | `S16`–`S19`（确定性协作、生图与自动化） | [M3-plan.md](plans/M3-plan.md) | 🚧 进行中 | 待执行 |
-| **M4** | `S20`–`S22`（看板、经理 MCP 与监督者） | 待编写 | ⏳ 待开始 | 待执行 |
+| **M3** | `S16`–`S19`（确定性协作、生图与自动化） | [M3-plan.md](plans/M3-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (13/13) + Go 10 包 + 云端 `ci-basic` `#47855182163` 全绿（Ubuntu PG16 1m8s / Windows Host 49s） |
+| **M4** | `S20`–`S22`（看板、经理 MCP 与监督者） | [M4-plan.md](plans/M4-plan.md) | 🚧 进行中 | 待执行 |
 | **全量收官** | `ci-full.yml` 详尽深度测试 + 验收包 | — | ⏳ 待开始 | 待执行 |
 
 ## 切片明细看板（S01–S22）
@@ -35,7 +35,7 @@
 | `S16` | M3 | 三层上下文、`AGENTS.md` 同步、交叉审查与手动交接 | ✅ 已完成 | `a22ce1f` | 协议 v0.4.0 + M3 表结构 + `.agents/task/` 读写 + AGENTS.md Diff 确认同步 + 交叉审查回传 |
 | `S17` | M3 | 工作流循环引擎、自动切换、安全切回与共享额度保护 | ✅ 已完成 | `a4c12b5` | 内置规划→实现→审查→修复循环引擎 + 限流自动切换 + 安全点切回 + 共享额度保护 |
 | `S18` | M3 | Codex 内置生图能力工具与多模态设计稿链路 | ✅ 已完成 | `d10932c` | Codex ImageGeneration 捕获 + `.agents/task/assets/` 多模态 ACP 传递 + 设计稿网格/预览 |
-| `S19` | M3 | Cron 定时自动化与用量统计面板 | ✅ 已完成 | `S19` | 5 段 Cron 调度器 + 离线排队/跳过策略 + 用量与限流聚合面板（含 FR-USG-02 声明） |
+| `S19` | M3 | Cron 定时自动化与用量统计面板 | ✅ 已完成 | `94012a6` / `d830bcc` | 5 段 Cron 调度 + 离线策略 + 用量面板 + M3 E2E 云端 PG16 & Windows 全绿 |
 | `S20` | M4 | 七列并行看板、角色体系与团队模板 | ⏳ 待开始 | — | — |
 | `S21` | M4 | 平台编排 MCP Server、经理计划确认与无状态唤醒 | ⏳ 待开始 | — | — |
 | `S22` | M4 | 监督者引擎与第 14 节双核心场景 E2E 验收 | ⏳ 待开始 | — | — |
