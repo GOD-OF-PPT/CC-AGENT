@@ -1,0 +1,59 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ccagent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-ccagent}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ccagent} -d ${POSTGRES_DB:-ccagent}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  cloud:
+    image: node:22-alpine
+    restart: unless-stopped
+    working_dir: /app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 8787
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ccagent}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ccagent}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN e.g. https://cc.example.com}
+      RP_ID: ${RP_ID:?Set RP_ID e.g. cc.example.com}
+      SESSION_SECRET: ${SESSION_SECRET:?Set 32+ char SESSION_SECRET}
+      BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN:-}
+      CF_ACCESS_AUD: ${CF_ACCESS_AUD:-}
+      WEB_DIST_DIR: /app/apps/web/dist
+    volumes:
+      - ..:/app
+    command: ["node", "apps/cloud/dist/server.js"]
+    expose:
+      - "8787"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - cloud
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      CADDY_DOMAIN: ${RP_ID:?Set RP_ID e.g. cc.example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

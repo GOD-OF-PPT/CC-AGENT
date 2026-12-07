@@ -1,0 +1,23 @@
+{
+  "name": "cc-agent",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.6.2",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "protocol:gen": "pnpm --filter @cc-agent/protocol run gen",
+    "protocol:check": "pnpm --filter @cc-agent/protocol run check",
+    "typecheck": "pnpm --filter @cc-agent/protocol run build && pnpm -r --workspace-concurrency=1 run typecheck",
+    "build": "pnpm --filter @cc-agent/protocol run build && pnpm --filter @cc-agent/cloud run build && pnpm --filter @cc-agent/web run build",
+    "test": "pnpm --filter @cc-agent/protocol run test && pnpm --filter @cc-agent/cloud run test && pnpm --filter @cc-agent/web run test",
+    "dev:cloud": "pnpm --filter @cc-agent/cloud run dev",
+    "dev:web": "pnpm --filter @cc-agent/web run dev"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

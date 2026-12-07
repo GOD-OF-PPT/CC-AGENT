@@ -1,0 +1,112 @@
+name: CI Full (Deep E2E + Playwright + Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Run reason (e.g. final-m4-verification)'
+        required: false
+        default: 'full-verification'
+
+permissions:
+  contents: read
+
+jobs:
+  full-ubuntu:
+    name: Full E2E (PostgreSQL 16 + Mock CLIs + Playwright)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ccagent
+          POSTGRES_PASSWORD: ccagent_ci_password
+          POSTGRES_DB: ccagent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ccagent -d ccagent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.6.2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: host/go.sum
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify cross-language protocol codegen
+        run: pnpm protocol:check
+
+      - name: Typecheck & build all JS workspaces
+        run: |
+          pnpm typecheck
+          pnpm build
+
+      - name: Build & test Go Host (Linux + Windows cross-compile)
+        working-directory: host
+        run: |
+          go test -v -count=1 ./...
+          mkdir -p bin
+          go build -o bin/cc-host ./cmd/cc-host
+          GOOS=windows GOARCH=amd64 go build -o bin/cc-host.exe ./cmd/cc-host
+
+      - name: Run full backend & E2E test suite (PostgreSQL 16)
+        env:
+          DATABASE_URL: postgresql://ccagent:ccagent_ci_password@127.0.0.1:5432/ccagent
+          CC_HOST_BIN: ${{ github.workspace }}/host/bin/cc-host
+        run: pnpm test
+
+      - name: Run Playwright UI regression suite (if configured)
+        env:
+          DATABASE_URL: postgresql://ccagent:ccagent_ci_password@127.0.0.1:5432/ccagent
+          CC_HOST_BIN: ${{ github.workspace }}/host/bin/cc-host
+        run: |
+          if [ -f "e2e/playwright.config.ts" ]; then
+            pnpm --filter @cc-agent/e2e exec playwright install --with-deps chromium
+            pnpm --filter @cc-agent/e2e run test
+          else
+            echo "Playwright e2e suite not yet enabled in this milestone; skipping."
+          fi
+
+  full-windows:
+    name: Full Windows Runner Verification
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: host/go.sum
+
+      - name: Run full Go Host tests on Windows
+        working-directory: host
+        run: go test -v -count=1 ./...
+
+      - name: Build & smoke test cc-host.exe on Windows
+        working-directory: host
+        run: |
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          go build -o bin/cc-host.exe ./cmd/cc-host
+          .\bin\cc-host.exe version

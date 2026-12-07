@@ -1,0 +1,24 @@
+{
+  "name": "@cc-agent/protocol",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "gen": "node ./scripts/codegen.mjs",
+    "check": "node ./scripts/codegen.mjs --check",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "node ./scripts/codegen.mjs --check"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3"
+  }
+}

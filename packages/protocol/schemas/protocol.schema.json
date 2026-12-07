@@ -1,0 +1,194 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CC-AGENT Cross-Language Protocol",
+  "version": "0.1.0",
+  "enums": {
+    "HarnessKind": [
+      "codex",
+      "claude",
+      "droid",
+      "antigravity",
+      "pty"
+    ],
+    "PermissionLevel": [
+      "read_only",
+      "approve_writes",
+      "auto_in_worktree",
+      "full_auto"
+    ],
+    "QuotaStatus": [
+      "normal",
+      "warning",
+      "exhausted",
+      "unknown"
+    ],
+    "UnifiedEventType": [
+      "message",
+      "reasoning",
+      "tool_call",
+      "tool_result",
+      "approval_request",
+      "file_change",
+      "usage",
+      "rate_limit",
+      "error",
+      "status"
+    ],
+    "WSFrameType": [
+      "host.hello",
+      "cloud.welcome",
+      "host.heartbeat",
+      "host.event",
+      "cloud.ack",
+      "pty.open",
+      "pty.input",
+      "pty.resize",
+      "pty.close",
+      "pty.output",
+      "client.subscribe",
+      "host.status",
+      "error"
+    ]
+  },
+  "types": {
+    "CLIProbeInfo": {
+      "description": "Detected local CLI harness metadata and credential presence.",
+      "fields": [
+        { "name": "kind", "type": "HarnessKind", "required": true },
+        { "name": "installed", "type": "boolean", "required": true },
+        { "name": "version", "type": "string", "required": false },
+        { "name": "binaryPath", "type": "string", "required": false },
+        { "name": "credentialDir", "type": "string", "required": false },
+        { "name": "credentialPresent", "type": "boolean", "required": false }
+      ]
+    },
+    "HostMetrics": {
+      "description": "Periodic resource and runtime telemetry reported by cc-host.",
+      "fields": [
+        { "name": "cpuPercent", "type": "number", "required": true },
+        { "name": "memUsedBytes", "type": "integer", "required": true },
+        { "name": "memTotalBytes", "type": "integer", "required": true },
+        { "name": "diskFreeBytes", "type": "integer", "required": true },
+        { "name": "activeSessions", "type": "integer", "required": true },
+        { "name": "activePtys", "type": "integer", "required": true },
+        { "name": "awakeInhibited", "type": "boolean", "required": true }
+      ]
+    },
+    "WSFrame": {
+      "description": "Top-level WebSocket frame envelope shared by Host, Cloud, and Web.",
+      "fields": [
+        { "name": "type", "type": "WSFrameType", "required": true },
+        { "name": "id", "type": "string", "required": false },
+        { "name": "seq", "type": "integer", "required": false },
+        { "name": "ackSeq", "type": "integer", "required": false },
+        { "name": "ts", "type": "string", "required": true },
+        { "name": "payload", "type": "json", "required": false }
+      ]
+    },
+    "HostHelloPayload": {
+      "description": "Sent by cc-host immediately after WSS connect.",
+      "fields": [
+        { "name": "hostId", "type": "string", "required": true },
+        { "name": "name", "type": "string", "required": true },
+        { "name": "os", "type": "string", "required": true },
+        { "name": "arch", "type": "string", "required": true },
+        { "name": "version", "type": "string", "required": true },
+        { "name": "defaultCloneRoot", "type": "string", "required": false },
+        { "name": "lastSeq", "type": "integer", "required": true },
+        { "name": "clis", "type": "CLIProbeInfo[]", "required": true }
+      ]
+    },
+    "CloudWelcomePayload": {
+      "description": "Sent by Cloud in response to host.hello with last persisted ack_seq.",
+      "fields": [
+        { "name": "hostId", "type": "string", "required": true },
+        { "name": "lastAckSeq", "type": "integer", "required": true },
+        { "name": "replayFromSeq", "type": "integer", "required": true },
+        { "name": "serverTime", "type": "string", "required": true }
+      ]
+    },
+    "HostHeartbeatPayload": {
+      "description": "Periodic host health and optional CLI probe refresh.",
+      "fields": [
+        { "name": "hostId", "type": "string", "required": true },
+        { "name": "metrics", "type": "HostMetrics", "required": true },
+        { "name": "clis", "type": "CLIProbeInfo[]", "required": false }
+      ]
+    },
+    "SequencedEventEnvelope": {
+      "description": "Monotonically sequenced event payload emitted by Host and deduplicated by Cloud.",
+      "fields": [
+        { "name": "seq", "type": "integer", "required": true },
+        { "name": "hostId", "type": "string", "required": true },
+        { "name": "sessionId", "type": "string", "required": false },
+        { "name": "taskId", "type": "string", "required": false },
+        { "name": "eventType", "type": "UnifiedEventType", "required": true },
+        { "name": "ts", "type": "string", "required": true },
+        { "name": "payload", "type": "json", "required": false }
+      ]
+    },
+    "AckFrame": {
+      "description": "Cloud acknowledgement advancing host replay buffer watermark.",
+      "fields": [
+        { "name": "ackSeq", "type": "integer", "required": true }
+      ]
+    },
+    "PtyOpenCommand": {
+      "description": "Open an interactive PTY session on the target Host.",
+      "fields": [
+        { "name": "ptyId", "type": "string", "required": true },
+        { "name": "hostId", "type": "string", "required": true },
+        { "name": "cwd", "type": "string", "required": false },
+        { "name": "shell", "type": "string", "required": false },
+        { "name": "cols", "type": "integer", "required": true },
+        { "name": "rows", "type": "integer", "required": true }
+      ]
+    },
+    "PtyInputCommand": {
+      "description": "Send base64-encoded UTF-8 input bytes to an open PTY.",
+      "fields": [
+        { "name": "ptyId", "type": "string", "required": true },
+        { "name": "hostId", "type": "string", "required": true },
+        { "name": "dataBase64", "type": "string", "required": true }
+      ]
+    },
+    "PtyResizeCommand": {
+      "description": "Resize an open PTY viewport.",
+      "fields": [
+        { "name": "ptyId", "type": "string", "required": true },
+        { "name": "hostId", "type": "string", "required": true },
+        { "name": "cols", "type": "integer", "required": true },
+        { "name": "rows", "type": "integer", "required": true }
+      ]
+    },
+    "PtyCloseCommand": {
+      "description": "Terminate an open PTY session.",
+      "fields": [
+        { "name": "ptyId", "type": "string", "required": true },
+        { "name": "hostId", "type": "string", "required": true }
+      ]
+    },
+    "PtyOutputEvent": {
+      "description": "Stream base64-encoded output bytes or close status from Host PTY.",
+      "fields": [
+        { "name": "ptyId", "type": "string", "required": true },
+        { "name": "hostId", "type": "string", "required": true },
+        { "name": "dataBase64", "type": "string", "required": false },
+        { "name": "closed", "type": "boolean", "required": false },
+        { "name": "exitCode", "type": "integer", "required": false, "pointer": true },
+        { "name": "error", "type": "string", "required": false }
+      ]
+    },
+    "HostStatusEvent": {
+      "description": "Broadcast by Cloud to subscribed Web clients when a Host updates.",
+      "fields": [
+        { "name": "hostId", "type": "string", "required": true },
+        { "name": "name", "type": "string", "required": true },
+        { "name": "online", "type": "boolean", "required": true },
+        { "name": "lastSeenAt", "type": "string", "required": false },
+        { "name": "metrics", "type": "HostMetrics", "required": false },
+        { "name": "clis", "type": "CLIProbeInfo[]", "required": false }
+      ]
+    }
+  }
+}

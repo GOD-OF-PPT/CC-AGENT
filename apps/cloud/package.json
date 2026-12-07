@@ -1,0 +1,32 @@
+{
+  "name": "@cc-agent/cloud",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "node dist/server.js",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@cc-agent/protocol": "workspace:*",
+    "@electric-sql/pglite": "^0.2.17",
+    "@hono/node-server": "^1.14.1",
+    "@simplewebauthn/server": "^13.1.1",
+    "drizzle-orm": "^0.41.0",
+    "hono": "^4.7.6",
+    "pg": "^8.14.1",
+    "ws": "^8.18.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@types/pg": "^8.11.11",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
+  }
+}
