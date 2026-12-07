@@ -842,3 +842,79 @@ export const workflowsApi = {
     return apiFetch<{ items: WorkflowRunItem[] }>('/api/workflows/runs');
   },
 };
+
+export interface AutomationItem {
+  id: string;
+  projectId: string;
+  hostId: string;
+  name: string;
+  cronExpr: string;
+  timezone: string;
+  mode: 'task' | 'workflow';
+  workflowId: string | null;
+  prompt: string;
+  harness: HarnessKind;
+  model: string;
+  effort: string;
+  offlinePolicy: 'queue' | 'skip';
+  enabled: boolean;
+  lastRunAt: string | null;
+}
+
+export interface UsageSummaryResponse {
+  disclaimer: string;
+  days: number;
+  totals: {
+    sessions: number;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    rateLimits: number;
+    imageCalls: number;
+  };
+  byHarness: Array<{
+    harness: string;
+    sessions: number;
+    inputTokens: number;
+    outputTokens: number;
+    rateLimits: number;
+    imageCalls: number;
+  }>;
+}
+
+export const automationsApi = {
+  list() {
+    return apiFetch<{
+      items: AutomationItem[];
+      recentRuns: Array<{ id: string; automationId: string; taskId: string | null; status: string; note: string | null; triggeredAt: string }>;
+    }>('/api/automations');
+  },
+  create(payload: {
+    projectId: string;
+    name: string;
+    cronExpr: string;
+    prompt: string;
+    harness?: HarnessKind;
+    offlinePolicy?: 'queue' | 'skip';
+  }) {
+    return apiFetch<AutomationItem>('/api/automations', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  trigger(id: string) {
+    return apiFetch<{ ok: true; runId: string; status: string; taskId: string | null }>(
+      `/api/automations/${encodeURIComponent(id)}/trigger`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+  },
+  delete(id: string) {
+    return apiFetch<{ ok: true }>(`/api/automations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+};
+
+export const usageApi = {
+  summary(days = 30) {
+    return apiFetch<UsageSummaryResponse>(`/api/usage/summary?days=${days}`);
+  },
+};

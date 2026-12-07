@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppShell, type NavTab } from './components/layout/AppShell';
 import { Button } from './components/ui/primitives';
 import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
+import { AutomationsUsagePage } from './features/automations/AutomationsUsagePage';
 import { LoginPage } from './features/auth/LoginPage';
 import { MobileInboxView } from './features/inbox/MobileInboxView';
 import { AddToHomeScreenGuide } from './features/pwa/AddToHomeScreenGuide';
@@ -322,6 +323,14 @@ export function App() {
           />
         ) : activeTab === 'workflows' ? (
           <WorkflowPage
+            projects={projects}
+            onOpenTask={(tid) => {
+              setSelectedTaskId(tid);
+              setActiveTab('workbench');
+            }}
+          />
+        ) : activeTab === 'automations' ? (
+          <AutomationsUsagePage
             projects={projects}
             onOpenTask={(tid) => {
               setSelectedTaskId(tid);

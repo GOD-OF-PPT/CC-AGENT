@@ -4,6 +4,7 @@ import { PROTOCOL_VERSION } from '@cc-agent/protocol';
 import { Hono } from 'hono';
 import { createApprovalRoutes, type ApprovalService } from './approvals/routes.js';
 import { createAuditRoutes } from './audit/routes.js';
+import { createAutomationRoutes, type AutomationScheduler } from './automations/routes.js';
 import {
   createAuthMiddleware,
   createCsrfMiddleware,
@@ -24,6 +25,7 @@ import { createQuotaRoutes, type QuotaService } from './quotas/routes.js';
 import type { SessionService } from './sessions/service.js';
 import { createTaskRoutes } from './tasks/routes.js';
 import type { TaskService } from './tasks/service.js';
+import { createUsageRoutes } from './usage/routes.js';
 import type { WorkflowEngine } from './workflows/engine.js';
 import { createWorkflowRoutes } from './workflows/routes.js';
 
@@ -40,6 +42,7 @@ export interface CloudAppOptions {
   contextService: ContextService;
   imageService: ImageCapabilityService;
   workflowEngine: WorkflowEngine;
+  automationScheduler: AutomationScheduler;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
@@ -109,6 +112,8 @@ export function createApp(options: CloudAppOptions): Hono {
   );
   protectedApi.route('/github', createGithubRoutes(options.githubService));
   protectedApi.route('/workflows', createWorkflowRoutes(options.dbHandle.db, options.workflowEngine));
+  protectedApi.route('/automations', createAutomationRoutes(options.dbHandle.db, options.automationScheduler));
+  protectedApi.route('/usage', createUsageRoutes(options.dbHandle.db));
   protectedApi.route('/approvals', createApprovalRoutes(options.dbHandle.db, options.approvalService));
   protectedApi.route('/push', createPushRoutes(options.dbHandle.db, options.pushService));
   protectedApi.route('/quotas', createQuotaRoutes(options.dbHandle.db, options.hub, options.quotaService));

@@ -3,6 +3,7 @@ import http from 'node:http';
 import { getRequestListener } from '@hono/node-server';
 import { createApp } from './app.js';
 import { ApprovalService } from './approvals/routes.js';
+import { AutomationScheduler } from './automations/routes.js';
 import { ImageCapabilityService } from './capabilities/image.js';
 import { ContextService } from './context/service.js';
 import { createDb, type DbHandle } from './db/index.js';
@@ -72,6 +73,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const imageService = new ImageCapabilityService(dbHandle.db, hub, sessionService, contextService);
   const workflowEngine = new WorkflowEngine(dbHandle.db, hub, taskService, sessionService, contextService, pushService);
   await workflowEngine.seedBuiltins();
+  const automationScheduler = new AutomationScheduler(dbHandle.db, hub, taskService, workflowEngine);
+  automationScheduler.start();
   taskService.setOnTaskDispatched(async (task, project) => {
     if (task.description && task.description.trim() !== '') {
       await sessionService.startSessionForTask(task, project);
@@ -91,6 +94,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     contextService,
     imageService,
     workflowEngine,
+    automationScheduler,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),
@@ -127,6 +131,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     wsUrl,
     bootstrapToken,
     close: async () => {
+      automationScheduler.stop();
       await hub.closeAll();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
