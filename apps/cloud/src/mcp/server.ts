@@ -282,6 +282,7 @@ export class McpOrchestrationService {
   private readonly deps: McpOrchestrationDeps;
   private supervisorHandler: SupervisorToolHandler | null = null;
   private readonly settledSubtaskKeys = new Set<string>();
+  private readonly parentWakeChains = new Map<string, Promise<unknown>>();
 
   constructor(deps: McpOrchestrationDeps) {
     this.deps = deps;
@@ -1065,6 +1066,25 @@ export class McpOrchestrationService {
     parentTask: TaskRow,
     eventMessage: string,
     actor = 'system-wakeup',
+  ): Promise<{ sessionId: string } | null> {
+    const prev = this.parentWakeChains.get(parentTask.id) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => this.runWakeParentOrchestrator(parentTask, eventMessage, actor));
+    this.parentWakeChains.set(parentTask.id, next);
+    try {
+      return await next;
+    } finally {
+      if (this.parentWakeChains.get(parentTask.id) === next) {
+        this.parentWakeChains.delete(parentTask.id);
+      }
+    }
+  }
+
+  private async runWakeParentOrchestrator(
+    parentTask: TaskRow,
+    eventMessage: string,
+    actor: string,
   ): Promise<{ sessionId: string } | null> {
     if (!parentTask.worktreePath) return null;
     const { db } = this.deps;

@@ -78,6 +78,7 @@ export class SupervisorEngine implements SupervisorToolHandler {
   private timer: NodeJS.Timeout | null = null;
   private readonly lastCheckedSeqByTask = new Map<string, number>();
   private readonly lastWakeAtByTask = new Map<string, number>();
+  private readonly activeWakes = new Set<string>();
 
   constructor(deps: SupervisorEngineDeps) {
     this.deps = deps;
@@ -111,11 +112,11 @@ export class SupervisorEngine implements SupervisorToolHandler {
   private async handleEventTrigger(taskId: string, status: 'idle' | 'failed'): Promise<void> {
     const { db } = this.deps;
     const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-    if (!task) return;
-    const rootId = task.parentTaskId ?? (task.teamTemplateId ? task.id : null);
-    if (!rootId) return;
-    const [rootTask] = await db.select().from(tasks).where(eq(tasks.id, rootId)).limit(1);
+    // Only wake on child subtask events so root orchestrator wakeup turns never recursively re-wake Supervisor
+    if (!task || !task.parentTaskId) return;
+    const [rootTask] = await db.select().from(tasks).where(eq(tasks.id, task.parentTaskId)).limit(1);
     if (!rootTask || !rootTask.teamTemplateId) return;
+    if (this.activeWakes.has(rootTask.id)) return;
 
     await this.wakeSupervisor(
       rootTask.id,
@@ -269,6 +270,23 @@ export class SupervisorEngine implements SupervisorToolHandler {
     reason: SupervisorWakeReason = 'manual',
     triggerNote = '',
     actor = 'supervisor-engine',
+  ): Promise<Record<string, unknown>> {
+    if (reason !== 'manual' && this.activeWakes.has(taskId)) {
+      return { ok: true, coalesced: true };
+    }
+    this.activeWakes.add(taskId);
+    try {
+      return await this.runWakeSupervisor(taskId, reason, triggerNote, actor);
+    } finally {
+      this.activeWakes.delete(taskId);
+    }
+  }
+
+  private async runWakeSupervisor(
+    taskId: string,
+    reason: SupervisorWakeReason,
+    triggerNote: string,
+    actor: string,
   ): Promise<Record<string, unknown>> {
     const { db } = this.deps;
     const digest = await this.buildProgressDigest(taskId);

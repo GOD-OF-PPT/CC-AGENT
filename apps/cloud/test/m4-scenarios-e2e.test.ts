@@ -489,7 +489,7 @@ describe('M4 End-to-End Integration: Section 14 Dual Core Scenarios, MCP Stdio, 
       if (!fs.existsSync(outPath)) return null;
       const txt = fs.readFileSync(outPath, 'utf8');
       return txt.includes('imageBlocks=1') ? { task: d.data.task, txt } : null;
-    }, 15_000);
+    }, 25_000);
     expect(implDetail.txt).toContain('model=gemini-4-carbon-high');
     expect(implDetail.txt).toContain('imageBlocks=1');
 

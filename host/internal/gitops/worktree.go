@@ -9,7 +9,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
+
+var worktreeMu sync.Mutex
 
 type WorktreeResult struct {
 	WorktreePath string `json:"worktreePath"`
@@ -97,6 +100,9 @@ func EnsureAgentsExclude(repoOrWorktree string) error {
 // CreateWorktree creates an isolated git worktree on branch `agent/<taskId>` or
 // binds `main_dir` directly (FR-GIT-01 / FR-GIT-02 / FR-GIT-03).
 func CreateWorktree(repoPath, taskID, baseBranch, mode string) (*WorktreeResult, error) {
+	worktreeMu.Lock()
+	defer worktreeMu.Unlock()
+
 	absRepo, err := filepath.Abs(repoPath)
 	if err != nil {
 		return nil, err
@@ -187,6 +193,9 @@ func WriteHandoff(worktreePath, content string) (string, error) {
 
 // FinishWorktree executes commit, merge-to-base, or discard+cleanup (FR-GIT-06).
 func FinishWorktree(repoPath, worktreePath, branchName, baseBranch, action, commitMessage string) (map[string]any, error) {
+	worktreeMu.Lock()
+	defer worktreeMu.Unlock()
+
 	absRepo, err := filepath.Abs(repoPath)
 	if err != nil {
 		return nil, err
