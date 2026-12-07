@@ -12,6 +12,7 @@ import { SettingsPage } from './features/settings/SettingsPage';
 import { NewTaskModal } from './features/tasks/NewTaskModal';
 import { TerminalView } from './features/terminal/TerminalView';
 import { WorkbenchPage } from './features/workbench/WorkbenchPage';
+import { WorkflowPage } from './features/workflows/WorkflowPage';
 import {
   ApiError,
   approvalsApi,
@@ -318,6 +319,14 @@ export function App() {
             comments={taskDetail.comments}
             onRefresh={() => refreshTaskDetail(selectedTaskId)}
             onBack={() => setActiveTab('workbench')}
+          />
+        ) : activeTab === 'workflows' ? (
+          <WorkflowPage
+            projects={projects}
+            onOpenTask={(tid) => {
+              setSelectedTaskId(tid);
+              setActiveTab('workbench');
+            }}
           />
         ) : activeTab === 'quotas' ? (
           <QuotaPage hosts={hosts} />

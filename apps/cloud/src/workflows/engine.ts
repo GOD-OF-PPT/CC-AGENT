@@ -1,0 +1,666 @@
+import crypto from 'node:crypto';
+import {
+  createWSFrame,
+  type HarnessKind,
+  type PermissionLevel,
+  type SequencedEventEnvelope,
+} from '@cc-agent/protocol';
+import { and, desc, eq } from 'drizzle-orm';
+import { recordAudit } from '../audit/service.js';
+import type { ContextService } from '../context/service.js';
+import type { AppDb } from '../db/index.js';
+import {
+  modelGroups,
+  projects,
+  quotaStates,
+  stepRuns,
+  tasks,
+  workflowRuns,
+  workflows,
+  type TaskRow,
+} from '../db/schema.js';
+import type { HostHub } from '../hosts/hub.js';
+import type { PushService } from '../push/service.js';
+import type { ModelGroupMember } from '../quotas/routes.js';
+import type { SessionService } from '../sessions/service.js';
+import type { TaskService } from '../tasks/service.js';
+
+export interface WorkflowStepDef {
+  name: string;
+  role?: string;
+  harness: HarnessKind;
+  model: string;
+  effort: string;
+  permissionLevel: PermissionLevel;
+  promptTemplate: string;
+  outputArtifact?: string;
+  reviewGate?: boolean;
+  loopBackToStep?: number;
+  maxLoops?: number | null; // null = unlimited (D34)
+}
+
+export interface SharedQuotaDecision {
+  active: boolean;
+  role: string;
+  priority: number;
+  quotaStatus: string;
+  throttleMultiplier: number;
+  downgradeModel?: string;
+  downgradeEffort?: string;
+  reason: string;
+}
+
+const ROLE_PRIORITIES: Record<string, number> = {
+  orchestrator: 1,
+  implementer: 2,
+  designer: 2,
+  reviewer: 3,
+  supervisor: 4,
+};
+
+/**
+ * Shared Quota Protection (FR-QUO-07):
+ * When multiple roles share the same subscription harness and quota hits `warning` (>=80%)
+ * or `exhausted`, lower-priority roles (default `supervisor`) throttle polling frequency
+ * and/or downgrade to a lighter model/effort to preserve quota for critical roles.
+ */
+export async function evaluateSharedQuotaProtection(
+  db: AppDb,
+  hostId: string,
+  harness: string,
+  role: string,
+): Promise<SharedQuotaDecision> {
+  const normRole = role.toLowerCase();
+  const priority = ROLE_PRIORITIES[normRole] ?? 3;
+  const rows = await db
+    .select()
+    .from(quotaStates)
+    .where(and(eq(quotaStates.hostId, hostId), eq(quotaStates.harness, harness)));
+
+  const worst = rows.find((r) => r.status === 'exhausted') ?? rows.find((r) => r.status === 'warning') ?? rows[0];
+  const status = worst?.status ?? 'normal';
+
+  if (status === 'warning' || status === 'exhausted') {
+    if (priority >= 4) {
+      return {
+        active: true,
+        role: normRole,
+        priority,
+        quotaStatus: status,
+        throttleMultiplier: status === 'exhausted' ? 4 : 2,
+        downgradeModel: harness === 'claude' ? 'sonnet' : undefined,
+        downgradeEffort: 'low',
+        reason: `Shared ${harness} subscription in ${status} state; throttling ${normRole} and downgrading effort to protect higher-priority roles`,
+      };
+    }
+    if (priority === 3) {
+      return {
+        active: true,
+        role: normRole,
+        priority,
+        quotaStatus: status,
+        throttleMultiplier: 1.5,
+        downgradeEffort: 'medium',
+        reason: `Shared ${harness} subscription in ${status} state; reducing ${normRole} effort to medium`,
+      };
+    }
+  }
+
+  return {
+    active: false,
+    role: normRole,
+    priority,
+    quotaStatus: status,
+    throttleMultiplier: 1,
+    reason: 'Quota healthy or high-priority role protected',
+  };
+}
+
+const BUILTIN_WORKFLOW_STEPS: WorkflowStepDef[] = [
+  {
+    name: '规划',
+    role: 'orchestrator',
+    harness: 'claude',
+    model: 'opus',
+    effort: 'high',
+    permissionLevel: 'read_only',
+    promptTemplate:
+      '[WORKFLOW_PLAN] 请分析任务「{{task_title}}」的目标并输出详细实施计划：\n\n{{task_goal}}',
+    outputArtifact: 'plan.md',
+  },
+  {
+    name: '实现',
+    role: 'implementer',
+    harness: 'codex',
+    model: 'gpt-6.2-sol',
+    effort: 'xhigh',
+    permissionLevel: 'auto_in_worktree',
+    promptTemplate:
+      '[WORKFLOW_IMPL] 请按照以下规划在当前 worktree 中实现代码与测试：\n\n{{plan}}',
+  },
+  {
+    name: '审查',
+    role: 'reviewer',
+    harness: 'droid',
+    model: 'claude-opus-5-5',
+    effort: 'high',
+    permissionLevel: 'read_only',
+    promptTemplate:
+      '[WORKFLOW_REVIEW] 请独立审查以下变更并在末尾输出 `VERDICT: PASS` 或 `VERDICT: NEEDS_CHANGES`：\n\n{{diff_summary}}',
+    outputArtifact: 'review.md',
+    reviewGate: true,
+  },
+  {
+    name: '修复',
+    role: 'implementer',
+    harness: 'codex',
+    model: 'gpt-6.2-sol',
+    effort: 'xhigh',
+    permissionLevel: 'auto_in_worktree',
+    promptTemplate:
+      '[WORKFLOW_FIX] 请根据审查报告逐条修复问题：\n\n{{review}}',
+    loopBackToStep: 2,
+    maxLoops: null, // D34: unlimited by default until review passes
+  },
+];
+
+interface ActiveStepTracker {
+  workflowRunId: string;
+  stepRunId: string;
+  taskId: string;
+  stepIndex: number;
+  iteration: number;
+  steps: WorkflowStepDef[];
+  collectedText: string[];
+}
+
+export class WorkflowEngine {
+  private readonly db: AppDb;
+  private readonly hub: HostHub;
+  private readonly taskService: TaskService;
+  private readonly sessionService: SessionService;
+  private readonly contextService: ContextService;
+  private readonly push: PushService;
+  private readonly activeStepsBySession = new Map<string, ActiveStepTracker>();
+  private readonly switchingTasks = new Set<string>();
+
+  constructor(
+    db: AppDb,
+    hub: HostHub,
+    taskService: TaskService,
+    sessionService: SessionService,
+    contextService: ContextService,
+    push: PushService,
+  ) {
+    this.db = db;
+    this.hub = hub;
+    this.taskService = taskService;
+    this.sessionService = sessionService;
+    this.contextService = contextService;
+    this.push = push;
+    this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
+  }
+
+  async seedBuiltins(): Promise<void> {
+    await this.db
+      .insert(workflows)
+      .values({
+        id: 'wf_builtin_pirf',
+        slug: 'builtin-plan-impl-review-fix',
+        name: '规划 → 实现 → 审查 → 修复（循环）',
+        description:
+          '标准多 Agent 确定性流水线：Claude 规划 → Codex 实现 → Factory Droid 审查 → Codex 修复，自动循环直至审查通过（默认不限循环次数，D34）。',
+        stepsJson: BUILTIN_WORKFLOW_STEPS,
+        isBuiltin: true,
+      })
+      .onConflictDoNothing({ target: workflows.slug });
+  }
+
+  /**
+   * Selects the best fallback executor following FR-QUO-04 priority:
+   * 1) Equivalence model group (e.g. `opus-5.5`: claude <-> droid <-> antigravity)
+   * 2) Project/default fallback chain (`gpt-6.2-sol` xhigh -> `gemini4-carbon` high -> `claude-opus-5-5` high)
+   * 3) Any remaining non-exhausted harness.
+   */
+  async selectFallbackTarget(
+    hostId: string,
+    currentHarness: string,
+    currentModel: string,
+  ): Promise<{ harness: HarnessKind; model: string; effort: string; via: string } | null> {
+    const [groups, quotas] = await Promise.all([
+      this.db.select().from(modelGroups),
+      this.db.select().from(quotaStates).where(eq(quotaStates.hostId, hostId)),
+    ]);
+
+    const isExhausted = (harness: string) =>
+      quotas.some((q) => q.harness === harness && q.status === 'exhausted');
+
+    // 1. Same equivalence group first
+    for (const grp of groups.filter((g) => g.kind === 'equivalence')) {
+      const members = (grp.membersJson ?? []) as ModelGroupMember[];
+      const belongs = members.some(
+        (m) =>
+          m.harness === currentHarness &&
+          (m.model.toLowerCase() === currentModel.toLowerCase() ||
+            currentModel.toLowerCase().includes('opus') ||
+            m.model.toLowerCase().includes('opus')),
+      );
+      if (belongs) {
+        for (const cand of members) {
+          if (cand.harness !== currentHarness && !isExhausted(cand.harness)) {
+            return {
+              harness: cand.harness as HarnessKind,
+              model: cand.model,
+              effort: cand.effort || 'high',
+              via: `equivalence:${grp.slug}`,
+            };
+          }
+        }
+      }
+    }
+
+    // 2. Fallback chain
+    for (const grp of groups.filter((g) => g.kind === 'fallback_chain')) {
+      const members = (grp.membersJson ?? []) as ModelGroupMember[];
+      for (const cand of members) {
+        if (cand.harness !== currentHarness && !isExhausted(cand.harness)) {
+          return {
+            harness: cand.harness as HarnessKind,
+            model: cand.model,
+            effort: cand.effort || 'high',
+            via: `fallback_chain:${grp.slug}`,
+          };
+        }
+      }
+    }
+
+    // 3. Any other non-exhausted harness
+    const defaults: Array<{ harness: HarnessKind; model: string; effort: string }> = [
+      { harness: 'droid', model: 'claude-opus-5-5', effort: 'high' },
+      { harness: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' },
+      { harness: 'antigravity', model: 'gemini4-carbon', effort: 'high' },
+      { harness: 'claude', model: 'opus', effort: 'high' },
+    ];
+    for (const d of defaults) {
+      if (d.harness !== currentHarness && !isExhausted(d.harness)) {
+        return { ...d, via: 'any_available' };
+      }
+    }
+    return null;
+  }
+
+  async startWorkflowRun(input: {
+    workflowId: string;
+    projectId: string;
+    title: string;
+    description?: string;
+    autoSwitchEnabled?: boolean;
+    safeReturnEnabled?: boolean;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }) {
+    await this.seedBuiltins();
+    const [wf] = await this.db
+      .select()
+      .from(workflows)
+      .where(eq(workflows.id, input.workflowId))
+      .limit(1);
+    if (!wf) throw new Error('Workflow not found');
+
+    const steps = (wf.stepsJson ?? []) as WorkflowStepDef[];
+    if (steps.length === 0) throw new Error('Workflow has no steps');
+
+    const first = steps[0];
+    const task = await this.taskService.createTask({
+      projectId: input.projectId,
+      title: input.title,
+      description: input.description ?? input.title,
+      harness: first.harness,
+      model: first.model,
+      effort: first.effort,
+      permissionLevel: first.permissionLevel,
+      autoStart: false,
+      source: 'workflow',
+      sourceRefJson: { workflowId: wf.id, workflowSlug: wf.slug },
+      actor: input.actor,
+      ip: input.ip,
+      userAgent: input.userAgent,
+    });
+
+    await this.db
+      .update(tasks)
+      .set({
+        autoSwitchEnabled: Boolean(input.autoSwitchEnabled),
+        safeReturnEnabled: Boolean(input.safeReturnEnabled),
+        updatedAt: new Date(),
+      })
+      .where(eq(tasks.id, task.id));
+
+    const runId = `wfr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    await this.db.insert(workflowRuns).values({
+      id: runId,
+      workflowId: wf.id,
+      taskId: task.id,
+      status: 'running',
+      currentStepIndex: 0,
+      loopCount: 0,
+      autoSwitchEnabled: Boolean(input.autoSwitchEnabled),
+    });
+
+    await recordAudit(this.db, {
+      actor: input.actor,
+      action: 'workflow.run.started',
+      targetType: 'workflow_run',
+      targetId: runId,
+      detail: { workflowId: wf.id, taskId: task.id, stepsCount: steps.length },
+      ip: input.ip,
+      userAgent: input.userAgent,
+    });
+
+    const [freshTask] = await this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+    if (freshTask.worktreePath) {
+      await this.launchStep(runId, freshTask, steps, 0, 1);
+    }
+
+    return { runId, taskId: task.id, workflowId: wf.id, status: 'running' };
+  }
+
+  private async launchStep(
+    workflowRunId: string,
+    task: TaskRow,
+    steps: WorkflowStepDef[],
+    stepIndex: number,
+    iteration: number,
+  ): Promise<void> {
+    const step = steps[stepIndex];
+    if (!step) return;
+    const [proj] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, task.projectId))
+      .limit(1);
+    if (!proj) return;
+
+    const resolvedPrompt = await this.contextService.resolvePromptVariables(step.promptTemplate, task);
+    const stepRunId = `sr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+
+    // Apply shared quota protection if applicable (FR-QUO-07)
+    let chosenModel = step.model;
+    let chosenEffort = step.effort;
+    if (step.role) {
+      const sq = await evaluateSharedQuotaProtection(this.db, task.hostId, step.harness, step.role);
+      if (sq.active) {
+        if (sq.downgradeModel) chosenModel = sq.downgradeModel;
+        if (sq.downgradeEffort) chosenEffort = sq.downgradeEffort;
+      }
+    }
+
+    const session = await this.sessionService.startSessionForTask(task, proj, {
+      harness: step.harness,
+      model: chosenModel,
+      effort: chosenEffort,
+      permissionLevel: step.permissionLevel,
+      initialPrompt: resolvedPrompt,
+    });
+
+    await this.db.insert(stepRuns).values({
+      id: stepRunId,
+      workflowRunId,
+      stepIndex,
+      stepName: step.name,
+      sessionId: session.id,
+      harness: step.harness,
+      model: chosenModel,
+      status: 'running',
+      iteration,
+    });
+
+    await this.db
+      .update(workflowRuns)
+      .set({ currentStepIndex: stepIndex })
+      .where(eq(workflowRuns.id, workflowRunId));
+
+    this.activeStepsBySession.set(session.id, {
+      workflowRunId,
+      stepRunId,
+      taskId: task.id,
+      stepIndex,
+      iteration,
+      steps,
+      collectedText: [],
+    });
+  }
+
+  private async handleHostEvent(_hostId: string, env: SequencedEventEnvelope): Promise<void> {
+    const p = (env.payload ?? {}) as Record<string, unknown>;
+
+    // 1. Auto Quota Switch on rate_limit (FR-ORC-05, FR-QUO-05)
+    if (env.eventType === 'rate_limit' && env.taskId) {
+      await this.maybeAutoSwitch(env.taskId, env.sessionId);
+      return;
+    }
+
+    // Track workflow step output messages
+    if (env.sessionId && env.eventType === 'message' && p.role !== 'user' && typeof p.text === 'string') {
+      const tracker = this.activeStepsBySession.get(env.sessionId);
+      if (tracker) {
+        tracker.collectedText.push(p.text);
+      }
+    }
+
+    // 2. On turn idle -> check Safe-Point Return (FR-QUO-06) and advance Workflow Step
+    if (env.eventType === 'status' && p.status === 'idle') {
+      if (env.sessionId) {
+        const tracker = this.activeStepsBySession.get(env.sessionId);
+        if (tracker) {
+          this.activeStepsBySession.delete(env.sessionId);
+          await this.completeWorkflowStep(tracker);
+          return;
+        }
+      }
+      if (env.taskId) {
+        await this.maybeSafePointReturn(env.taskId);
+      }
+    }
+  }
+
+  private async maybeAutoSwitch(taskId: string, failedSessionId?: string): Promise<void> {
+    if (this.switchingTasks.has(taskId)) return;
+    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!task || !task.autoSwitchEnabled || !task.worktreePath) return;
+
+    const target = await this.selectFallbackTarget(task.hostId, task.harness, task.model);
+    if (!target) return;
+
+    this.switchingTasks.add(taskId);
+    try {
+      // Preserve original primary executor so safe-point return (FR-QUO-06) knows where to return
+      if (!task.originalHarness) {
+        await this.db
+          .update(tasks)
+          .set({
+            originalHarness: task.harness,
+            originalModel: task.model,
+            updatedAt: new Date(),
+          })
+          .where(eq(tasks.id, task.id));
+      }
+
+      const sw = await this.sessionService.switchExecutor(task, this.taskService, {
+        targetHarness: target.harness,
+        targetModel: target.model,
+        targetEffort: target.effort,
+        reason: `额度自动切换 (${target.via})`,
+        actor: 'system:auto_switch',
+      });
+
+      // Re-attach workflow step tracker to the newly switched session if part of a workflow
+      if (failedSessionId) {
+        const tracker = this.activeStepsBySession.get(failedSessionId);
+        if (tracker) {
+          this.activeStepsBySession.delete(failedSessionId);
+          this.activeStepsBySession.set(sw.sessionId, tracker);
+          await this.db
+            .update(stepRuns)
+            .set({ sessionId: sw.sessionId, harness: target.harness, model: target.model })
+            .where(eq(stepRuns.id, tracker.stepRunId));
+        }
+      }
+
+      await this.push.notifyOwner({
+        title: `已自动切换执行器：${task.harness} → ${target.harness}`,
+        body: `任务「${task.title}」因额度耗尽自动切换至 ${target.harness} (${target.model})，沿用同一 worktree。`,
+        url: `/?task=${encodeURIComponent(task.id)}`,
+        tag: `autoswitch-${task.id}`,
+        urgent: true,
+      });
+    } finally {
+      this.switchingTasks.delete(taskId);
+    }
+  }
+
+  /**
+   * Safe-Point Return (FR-QUO-06): only executes at turn completion (never mid-turn!)
+   * once the original preferred executor's quota recovers to `normal`.
+   */
+  private async maybeSafePointReturn(taskId: string): Promise<void> {
+    if (this.switchingTasks.has(taskId)) return;
+    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (
+      !task ||
+      !task.safeReturnEnabled ||
+      !task.originalHarness ||
+      task.originalHarness === task.harness ||
+      !task.worktreePath
+    ) {
+      return;
+    }
+
+    const qRows = await this.db
+      .select()
+      .from(quotaStates)
+      .where(and(eq(quotaStates.hostId, task.hostId), eq(quotaStates.harness, task.originalHarness)));
+    const recovered =
+      qRows.length > 0 &&
+      qRows.every((q) => q.status === 'normal' || (q.resetAt && q.resetAt.getTime() <= Date.now()));
+    if (!recovered) return;
+
+    this.switchingTasks.add(taskId);
+    try {
+      const targetHarness = task.originalHarness as HarnessKind;
+      const targetModel = task.originalModel || undefined;
+      await this.db
+        .update(tasks)
+        .set({ originalHarness: null, originalModel: null, updatedAt: new Date() })
+        .where(eq(tasks.id, task.id));
+
+      await this.sessionService.switchExecutor(task, this.taskService, {
+        targetHarness,
+        targetModel,
+        reason: '首选执行器额度已重置，安全点自动切回 (FR-QUO-06)',
+        actor: 'system:safe_return',
+      });
+
+      await recordAudit(this.db, {
+        actor: 'system:safe_return',
+        action: 'quota.safe_return.executed',
+        targetType: 'task',
+        targetId: task.id,
+        detail: { fromHarness: task.harness, toHarness: targetHarness, toModel: targetModel },
+      });
+    } finally {
+      this.switchingTasks.delete(taskId);
+    }
+  }
+
+  private async completeWorkflowStep(tracker: ActiveStepTracker): Promise<void> {
+    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, tracker.taskId)).limit(1);
+    if (!task) return;
+
+    const step = tracker.steps[tracker.stepIndex];
+    const outputText = tracker.collectedText.join('\n').trim();
+    let verdict: string | null = null;
+
+    if (step.outputArtifact) {
+      await this.contextService
+        .writeTaskArtifact(task, {
+          relPath: step.outputArtifact,
+          content: outputText || `# ${step.name} output (iteration ${tracker.iteration})\n`,
+          kind: step.outputArtifact.includes('review') ? 'review' : 'plan',
+          title: `${step.name}产物 (${step.outputArtifact} #${tracker.iteration})`,
+        })
+        .catch(() => {});
+    }
+
+    if (step.reviewGate) {
+      const upper = outputText.toUpperCase();
+      const passed = upper.includes('VERDICT: PASS') || outputText.includes('审查通过');
+      verdict = passed ? 'PASS' : 'NEEDS_CHANGES';
+    }
+
+    await this.db
+      .update(stepRuns)
+      .set({
+        status: 'completed',
+        outputArtifactPath: step.outputArtifact ? `.agents/task/${step.outputArtifact}` : null,
+        verdict,
+        endedAt: new Date(),
+      })
+      .where(eq(stepRuns.id, tracker.stepRunId));
+
+    // If review gate passed -> terminate loop cleanly and complete workflow!
+    if (step.reviewGate && verdict === 'PASS') {
+      await this.finishWorkflowRun(tracker.workflowRunId, task.id, 'completed');
+      return;
+    }
+
+    // If step loops back (e.g., Fix -> Review)
+    if (typeof step.loopBackToStep === 'number' && step.loopBackToStep >= 0 && step.loopBackToStep < tracker.steps.length) {
+      const [run] = await this.db
+        .select()
+        .from(workflowRuns)
+        .where(eq(workflowRuns.id, tracker.workflowRunId))
+        .limit(1);
+      const nextLoops = (run?.loopCount ?? 0) + 1;
+      await this.db
+        .update(workflowRuns)
+        .set({ loopCount: nextLoops })
+        .where(eq(workflowRuns.id, tracker.workflowRunId));
+
+      if (step.maxLoops === null || step.maxLoops === undefined || nextLoops < step.maxLoops) {
+        await this.launchStep(tracker.workflowRunId, task, tracker.steps, step.loopBackToStep, nextLoops + 1);
+        return;
+      }
+      await this.finishWorkflowRun(tracker.workflowRunId, task.id, 'completed');
+      return;
+    }
+
+    const nextIdx = tracker.stepIndex + 1;
+    if (nextIdx < tracker.steps.length) {
+      await this.launchStep(tracker.workflowRunId, task, tracker.steps, nextIdx, tracker.iteration);
+    } else {
+      await this.finishWorkflowRun(tracker.workflowRunId, task.id, 'completed');
+    }
+  }
+
+  private async finishWorkflowRun(workflowRunId: string, taskId: string, status: 'completed' | 'failed'): Promise<void> {
+    const now = new Date();
+    await this.db
+      .update(workflowRuns)
+      .set({ status, endedAt: now })
+      .where(eq(workflowRuns.id, workflowRunId));
+    await this.db
+      .update(tasks)
+      .set({ status: status === 'completed' ? 'review' : 'failed', updatedAt: now })
+      .where(eq(tasks.id, taskId));
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId,
+        workflowRunId,
+        workflowStatus: status,
+        status: status === 'completed' ? 'review' : 'failed',
+      }),
+    );
+  }
+}

@@ -62,7 +62,7 @@ export function Badge({
   tone = 'default',
   children,
 }: {
-  tone?: 'default' | 'blue' | 'green' | 'amber' | 'red';
+  tone?: 'default' | 'blue' | 'green' | 'amber' | 'red' | 'purple';
   children: ReactNode;
 }) {
   const cls = tone === 'default' ? 'cc-badge' : `cc-badge cc-badge-${tone}`;

@@ -1,0 +1,248 @@
+import type { HarnessKind } from '@cc-agent/protocol';
+import { useEffect, useState } from 'react';
+import { workflowsApi, type ProjectItem, type WorkflowItem, type WorkflowRunItem } from '../../lib/api';
+import { Badge, Banner, Button, Card, HarnessBadge } from '../../components/ui/primitives';
+
+interface WorkflowPageProps {
+  projects: ProjectItem[];
+  onOpenTask: (taskId: string) => void;
+}
+
+export function WorkflowPage({ projects, onOpenTask }: WorkflowPageProps) {
+  const [items, setItems] = useState<WorkflowItem[]>([]);
+  const [runs, setRuns] = useState<WorkflowRunItem[]>([]);
+  const [selectedWfId, setSelectedWfId] = useState<string>('');
+  const [projectId, setProjectId] = useState(projects[0]?.id || '');
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [autoSwitch, setAutoSwitch] = useState(true);
+  const [safeReturn, setSafeReturn] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function refresh() {
+    try {
+      const [wfRes, runRes] = await Promise.all([workflowsApi.list(), workflowsApi.listRuns()]);
+      setItems(wfRes.items);
+      setRuns(runRes.items);
+      if (!selectedWfId && wfRes.items[0]) {
+        setSelectedWfId(wfRes.items[0].id);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载工作流失败');
+    }
+  }
+
+  useEffect(() => {
+    void refresh();
+  }, []);
+
+  useEffect(() => {
+    if (!projectId && projects[0]) setProjectId(projects[0].id);
+  }, [projects, projectId]);
+
+  const activeWf = items.find((w) => w.id === selectedWfId) ?? items[0] ?? null;
+
+  async function handleRunWorkflow() {
+    if (!activeWf) return;
+    const pid = projectId || projects[0]?.id;
+    if (!pid) {
+      setError('请先在「+ 新建任务」中登记至少一个项目');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await workflowsApi.run(activeWf.id, {
+        projectId: pid,
+        title: title.trim() || `${activeWf.name} 任务`,
+        description: description.trim() || title.trim() || '按标准工作流执行研发任务',
+        autoSwitchEnabled: autoSwitch,
+        safeReturnEnabled: safeReturn,
+      });
+      setNotice(`已启动工作流运行 ${res.runId}（任务 ${res.taskId}），各步骤将共享同一 worktree`);
+      setTitle('');
+      setDescription('');
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '启动工作流失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div style={{ display: 'grid', gap: 14 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+        <div>
+          <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>多 Agent 确定性工作流</h1>
+          <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
+            有序步骤共享同一 worktree · 默认不限审查-修复循环次数（D34）· 支持额度自动切换与安全点切回
+          </p>
+        </div>
+        <Button type="button" size="sm" onClick={() => void refresh()}>
+          刷新列表
+        </Button>
+      </div>
+
+      {error && <Banner tone="error">{error}</Banner>}
+      {notice && <Banner tone="green">{notice}</Banner>}
+
+      {activeWf && (
+        <Card
+          title={activeWf.name}
+          subtitle={activeWf.description}
+          action={activeWf.isBuiltin ? <Badge tone="purple">内置模板</Badge> : <Badge>自定义</Badge>}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '8px 0' }}>
+            {activeWf.steps.map((step, idx) => (
+              <div key={`${step.name}-${idx}`} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                {idx > 0 && <span style={{ color: 'var(--quiet)', fontWeight: 600 }}>→</span>}
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 10,
+                    background: 'var(--well)',
+                    border: '1px solid var(--line)',
+                    minWidth: 148,
+                    display: 'grid',
+                    gap: 5,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                    <strong style={{ color: 'var(--ink)', fontSize: 13 }}>
+                      {String(idx + 1).padStart(2, '0')} {step.name}
+                    </strong>
+                    {step.reviewGate && <Badge tone="blue">审查门禁</Badge>}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <HarnessBadge kind={step.harness as HarnessKind} />
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                      {step.model || 'default'}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                    {step.outputArtifact
+                      ? `产物：.agents/task/${step.outputArtifact}`
+                      : typeof step.loopBackToStep === 'number'
+                        ? `循环回到步骤 ${String(step.loopBackToStep + 1).padStart(2, '0')}`
+                        : `权限：${step.permissionLevel}`}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div
+            style={{
+              marginTop: 8,
+              padding: '6px 10px',
+              borderRadius: 8,
+              background: 'var(--bluewash)',
+              border: '1px solid var(--blueborder)',
+              fontSize: 12,
+              color: 'var(--blue)',
+              display: 'inline-block',
+            }}
+          >
+            ↺ 修复后重新审查 · 审查通过（VERDICT: PASS）自动结束循环
+          </div>
+
+          <div
+            style={{
+              marginTop: 14,
+              paddingTop: 12,
+              borderTop: '1px solid var(--hair)',
+              display: 'grid',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.6fr', gap: 10 }}>
+              <label className="cc-field">
+                <span className="cc-label">目标项目</span>
+                <select className="cc-input" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="cc-field">
+                <span className="cc-label">任务标题</span>
+                <input
+                  className="cc-input"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="例如：实现通知中心分页并补充单元测试"
+                />
+              </label>
+            </div>
+            <textarea
+              className="cc-input"
+              style={{ height: 64, padding: 8, resize: 'vertical' }}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="输入详细任务目标（将注入 {{task_goal}} 供规划步骤使用）…"
+            />
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+              <div style={{ display: 'flex', gap: 14, fontSize: 12, color: 'var(--text)' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={autoSwitch} onChange={(e) => setAutoSwitch(e.target.checked)} />
+                  限流/故障自动切换执行器 (FR-QUO-05)
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={safeReturn} onChange={(e) => setSafeReturn(e.target.checked)} />
+                  额度恢复后安全点切回 (FR-QUO-06)
+                </label>
+              </div>
+              <Button type="button" variant="primary" size="sm" disabled={busy} onClick={() => void handleRunWorkflow()}>
+                {busy ? '正在启动…' : '运行此工作流'}
+              </Button>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      <Card title={`工作流执行记录 (${runs.length})`}>
+        {runs.length === 0 ? (
+          <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>尚未运行过工作流。</div>
+        ) : (
+          <div style={{ display: 'grid', gap: 6 }}>
+            {runs.map((r) => (
+              <div
+                key={r.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--well)',
+                  border: '1px solid var(--hair)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Badge tone={r.status === 'completed' ? 'green' : r.status === 'failed' ? 'red' : 'blue'}>
+                    {r.status}
+                  </Badge>
+                  <span className="mono" style={{ fontSize: 12, color: 'var(--ink)' }}>
+                    {r.id}
+                  </span>
+                  <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                    步骤 {r.currentStepIndex + 1} · 循环 {r.loopCount} 次
+                  </span>
+                </div>
+                <Button type="button" size="sm" variant="ghost" onClick={() => onOpenTask(r.taskId)}>
+                  查看任务 →
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}

@@ -40,6 +40,9 @@ const patchTaskSettingsSchema = z.object({
   model: z.string().max(120).optional(),
   effort: z.string().max(40).optional(),
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
+  autoSwitchEnabled: z.boolean().optional(),
+  safeReturnEnabled: z.boolean().optional(),
+  imageBudgetLimit: z.number().int().min(1).nullable().optional(),
 });
 
 const addCommentSchema = z.object({
@@ -67,6 +70,9 @@ const createTaskSchema = z.object({
   effort: z.string().max(40).optional(),
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
   autoStart: z.boolean().optional(),
+  autoSwitchEnabled: z.boolean().optional(),
+  safeReturnEnabled: z.boolean().optional(),
+  imageBudgetLimit: z.number().int().min(1).nullable().optional(),
 });
 
 const reorderSchema = z.object({
@@ -369,6 +375,9 @@ export function createTaskRoutes(
     if (parsed.data.model) updates.model = parsed.data.model;
     if (parsed.data.effort) updates.effort = parsed.data.effort;
     if (parsed.data.permissionLevel) updates.permissionLevel = parsed.data.permissionLevel;
+    if (parsed.data.autoSwitchEnabled !== undefined) updates.autoSwitchEnabled = parsed.data.autoSwitchEnabled;
+    if (parsed.data.safeReturnEnabled !== undefined) updates.safeReturnEnabled = parsed.data.safeReturnEnabled;
+    if (parsed.data.imageBudgetLimit !== undefined) updates.imageBudgetLimit = parsed.data.imageBudgetLimit;
 
     await db.update(tasks).set(updates).where(eq(tasks.id, id));
     await recordAudit(db, {

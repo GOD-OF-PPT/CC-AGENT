@@ -10,6 +10,7 @@ import type { AppDb } from '../db/index.js';
 import { hosts, modelGroups, quotaStates } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { PushService } from '../push/service.js';
+import { evaluateSharedQuotaProtection } from '../workflows/engine.js';
 
 export interface ModelGroupMember {
   harness: string;
@@ -157,6 +158,16 @@ const updateGroupSchema = z.object({
     .min(1),
 });
 
+const upsertQuotaStateSchema = z.object({
+  hostId: z.string().min(1),
+  harness: z.enum(['codex', 'claude', 'droid', 'antigravity', 'pty']),
+  modelKey: z.string().min(1),
+  usedPercent: z.number().min(0).max(100).optional(),
+  status: z.enum(['normal', 'warning', 'exhausted', 'unknown']),
+  resetAt: z.string().optional(),
+  source: z.string().default('manual'),
+});
+
 export function createQuotaRoutes(db: AppDb, hub: HostHub, quotaService: QuotaService): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
 
@@ -248,6 +259,31 @@ export function createQuotaRoutes(db: AppDb, hub: HostHub, quotaService: QuotaSe
     });
 
     return c.json({ ok: true, slug, members: parsed.data.members });
+  });
+
+  // Shared Quota Protection evaluator (FR-QUO-07)
+  router.get('/shared-protection', async (c) => {
+    const hostId = c.req.query('hostId')?.trim();
+    const harness = c.req.query('harness')?.trim() || 'claude';
+    const role = c.req.query('role')?.trim() || 'supervisor';
+    if (!hostId) return c.json({ error: 'hostId query param required' }, 400);
+    const decision = await evaluateSharedQuotaProtection(db, hostId, harness, role);
+    return c.json(decision);
+  });
+
+  // Update quota state (useful for manual reset or quota testing)
+  router.put('/state', async (c) => {
+    const parsed = upsertQuotaStateSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid quota state payload' }, 400);
+    await quotaService.upsertQuota(parsed.data.hostId, {
+      harness: parsed.data.harness,
+      modelKey: parsed.data.modelKey,
+      usedPercent: parsed.data.usedPercent,
+      status: parsed.data.status,
+      resetAt: parsed.data.resetAt,
+      source: parsed.data.source,
+    });
+    return c.json({ ok: true });
   });
 
   return router;

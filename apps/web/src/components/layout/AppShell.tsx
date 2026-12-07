@@ -10,7 +10,7 @@ import {
 } from '../ui/icons';
 import { Badge, Button, HarnessBadge, StatusDot, ThemeToggle } from '../ui/primitives';
 
-export type NavTab = 'inbox' | 'workbench' | 'diff' | 'quotas' | 'terminal' | 'settings' | 'pwa';
+export type NavTab = 'inbox' | 'workbench' | 'diff' | 'workflows' | 'quotas' | 'terminal' | 'settings' | 'pwa';
 
 interface AppShellProps {
   user: AuthUser;
@@ -113,6 +113,13 @@ export function AppShell({
               >
                 <ServerIcon size={15} />
                 <span>主工作台</span>
+              </button>
+              <button
+                type="button"
+                className={`cc-nav-item ${activeTab === 'workflows' ? 'active' : ''}`}
+                onClick={() => onSelectTab('workflows')}
+              >
+                <span>工作流</span>
               </button>
               <button
                 type="button"

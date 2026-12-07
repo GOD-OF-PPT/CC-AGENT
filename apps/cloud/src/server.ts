@@ -13,6 +13,7 @@ import { PushService } from './push/service.js';
 import { QuotaService } from './quotas/routes.js';
 import { SessionService } from './sessions/service.js';
 import { TaskService } from './tasks/service.js';
+import { WorkflowEngine } from './workflows/engine.js';
 
 export interface CloudServerOptions {
   port?: number;
@@ -67,6 +68,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   externalService.setSessionService(sessionService);
   const githubService = new GithubService(dbHandle.db, hub, taskService);
   const contextService = new ContextService(dbHandle.db, hub, taskService, sessionService);
+  const workflowEngine = new WorkflowEngine(dbHandle.db, hub, taskService, sessionService, contextService, pushService);
+  await workflowEngine.seedBuiltins();
   taskService.setOnTaskDispatched(async (task, project) => {
     if (task.description && task.description.trim() !== '') {
       await sessionService.startSessionForTask(task, project);
@@ -84,6 +87,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     externalService,
     githubService,
     contextService,
+    workflowEngine,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),

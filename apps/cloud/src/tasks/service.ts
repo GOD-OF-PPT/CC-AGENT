@@ -29,6 +29,9 @@ export interface CreateTaskInput {
   effort?: string;
   permissionLevel?: PermissionLevel;
   autoStart?: boolean;
+  autoSwitchEnabled?: boolean;
+  safeReturnEnabled?: boolean;
+  imageBudgetLimit?: number | null;
   source?: string;
   sourceRefJson?: Record<string, unknown>;
   actor: string;
@@ -90,6 +93,9 @@ export class TaskService {
       permissionLevel: input.permissionLevel ?? 'auto_in_worktree',
       queueOrder: nextOrder,
       queuedOffline: !hostOnline,
+      autoSwitchEnabled: Boolean(input.autoSwitchEnabled),
+      safeReturnEnabled: Boolean(input.safeReturnEnabled),
+      imageBudgetLimit: input.imageBudgetLimit ?? null,
       source: input.source ?? 'manual',
       sourceRefJson: input.sourceRefJson ?? {},
     });

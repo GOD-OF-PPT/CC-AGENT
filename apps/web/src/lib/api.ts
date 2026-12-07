@@ -760,3 +760,63 @@ export const githubApi = {
     );
   },
 };
+
+export interface WorkflowStepDef {
+  name: string;
+  role?: string;
+  harness: HarnessKind;
+  model: string;
+  effort: string;
+  permissionLevel: PermissionLevel;
+  promptTemplate: string;
+  outputArtifact?: string;
+  reviewGate?: boolean;
+  loopBackToStep?: number;
+  maxLoops?: number | null;
+}
+
+export interface WorkflowItem {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  steps: WorkflowStepDef[];
+  isBuiltin: boolean;
+  updatedAt: string;
+}
+
+export interface WorkflowRunItem {
+  id: string;
+  workflowId: string;
+  taskId: string;
+  status: string;
+  currentStepIndex: number;
+  loopCount: number;
+  autoSwitchEnabled: boolean;
+  startedAt: string;
+  endedAt: string | null;
+}
+
+export const workflowsApi = {
+  list() {
+    return apiFetch<{ items: WorkflowItem[] }>('/api/workflows');
+  },
+  run(
+    workflowId: string,
+    payload: {
+      projectId: string;
+      title: string;
+      description?: string;
+      autoSwitchEnabled?: boolean;
+      safeReturnEnabled?: boolean;
+    },
+  ) {
+    return apiFetch<{ runId: string; taskId: string; workflowId: string; status: string }>(
+      `/api/workflows/${encodeURIComponent(workflowId)}/run`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+  listRuns() {
+    return apiFetch<{ items: WorkflowRunItem[] }>('/api/workflows/runs');
+  },
+};
