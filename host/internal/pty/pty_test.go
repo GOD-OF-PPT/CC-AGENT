@@ -62,7 +62,7 @@ func TestPTYOpenEchoResizeGuardClose(t *testing.T) {
 	eol := "\n"
 	if runtime.GOOS == "windows" {
 		shell = `C:\Windows\System32\cmd.exe`
-		eol = "\r\n"
+		eol = "\r"
 	}
 
 	if err := mgr.Open(OpenOptions{
@@ -84,6 +84,9 @@ func TestPTYOpenEchoResizeGuardClose(t *testing.T) {
 	if err := mgr.Resize("pty_1", 100, 30); err != nil {
 		t.Fatalf("Resize failed: %v", err)
 	}
+
+	// Allow ConPTY/shell brief initialization settle before sending input
+	time.Sleep(300 * time.Millisecond)
 
 	// Verify power guard blocks shutdown even over interactive PTY
 	if err := mgr.Write("pty_1", []byte("shutdown -h now"+eol)); err == nil {

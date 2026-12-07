@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -28,11 +29,12 @@ type platformSession interface {
 }
 
 type managedSession struct {
-	id      string
-	plat    platformSession
-	lineMu  sync.Mutex
-	lineBuf []byte
-	closed  bool
+	id         string
+	plat       platformSession
+	lineMu     sync.Mutex
+	lineBuf    []byte
+	sentOnLine bool
+	closed     bool
 }
 
 type OutputCallback func(ev protocol.PtyOutputEvent)
@@ -175,11 +177,11 @@ func (m *Manager) Write(ptyID string, data []byte) error {
 		switch b {
 		case '\r', '\n':
 			line := strings.TrimSpace(string(sess.lineBuf))
+			hadPriorBytes := sess.sentOnLine
 			sess.lineBuf = sess.lineBuf[:0]
+			sess.sentOnLine = false
 			if line != "" {
 				if dec := guard.CheckCommand(line); !dec.Allowed {
-					// Flush any buffered bytes before newline? No — cancel current typed line cleanly.
-					forward = append(forward[:0], 0x03) // Ctrl+C to cancel typed line in shell
 					if m.onOutput != nil {
 						warn := fmt.Sprintf("\r\n\x1b[31m[CC-AGENT GUARD BLOCKED (%s)] %s\x1b[0m\r\n", dec.Rule, dec.Reason)
 						m.onOutput(protocol.PtyOutputEvent{
@@ -188,7 +190,16 @@ func (m *Manager) Write(ptyID string, data []byte) error {
 							DataBase64: base64.StdEncoding.EncodeToString([]byte(warn)),
 						})
 					}
-					_, _ = sess.plat.Write(forward)
+					// Only send a safe line-clear key if earlier characters of this line
+					// were already delivered to the PTY in prior interactive writes.
+					// Never send Ctrl+C (0x03) on Windows ConPTY as it terminates cmd.exe.
+					if hadPriorBytes {
+						cancelByte := byte(0x15) // Ctrl+U clears line in Unix shells
+						if runtime.GOOS == "windows" {
+							cancelByte = 0x1b // ESC clears input line in Windows cmd.exe
+						}
+						_, _ = sess.plat.Write([]byte{cancelByte})
+					}
 					return fmt.Errorf("command blocked by power guard: %s", dec.Rule)
 				}
 			}
@@ -200,6 +211,7 @@ func (m *Manager) Write(ptyID string, data []byte) error {
 			forward = append(forward, b)
 		case 0x03, 0x15: // Ctrl+C / Ctrl+U clears line buffer
 			sess.lineBuf = sess.lineBuf[:0]
+			sess.sentOnLine = false
 			forward = append(forward, b)
 		default:
 			if b >= 0x20 && len(sess.lineBuf) < 4096 {
@@ -211,6 +223,9 @@ func (m *Manager) Write(ptyID string, data []byte) error {
 
 	if len(forward) == 0 {
 		return nil
+	}
+	if len(sess.lineBuf) > 0 {
+		sess.sentOnLine = true
 	}
 	_, err := sess.plat.Write(forward)
 	return err

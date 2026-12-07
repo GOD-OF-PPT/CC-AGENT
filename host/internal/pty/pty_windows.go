@@ -105,6 +105,12 @@ func startPlatformPTY(opts OpenOptions) (platformSession, error) {
 
 	var siEx windows.StartupInfoEx
 	siEx.Cb = uint32(unsafe.Sizeof(siEx))
+	// Explicitly bind null std handles so headless runners (CI / Windows Service)
+	// do not leak invalid parent pipe handles instead of attaching to ConPTY.
+	siEx.StartupInfo.Flags = windows.STARTF_USESTDHANDLES
+	siEx.StartupInfo.StdInput = 0
+	siEx.StartupInfo.StdOutput = 0
+	siEx.StartupInfo.StdErr = 0
 	siEx.ProcThreadAttributeList = attrList.List()
 
 	var pi windows.ProcessInformation
