@@ -99,5 +99,12 @@ export function createApp(options: CloudAppOptions): Hono {
     });
   }
 
+  app.notFound((c) => {
+    if (c.req.path.startsWith('/api/')) {
+      return c.json({ error: 'Not found' }, 404);
+    }
+    return c.text('Not found', 404);
+  });
+
   return app;
 }
