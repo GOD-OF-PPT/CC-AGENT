@@ -619,3 +619,163 @@ pre,
     color: var(--blue);
   }
 }
+
+/* M1 Workbench, Diff Review & Inbox styles */
+.cc-workarea {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 14px;
+  height: calc(100vh - 88px);
+}
+
+.cc-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+}
+
+.cc-feed {
+  flex: 1;
+  overflow-y: auto;
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  padding-right: 4px;
+}
+
+.cc-composer {
+  flex-shrink: 0;
+  padding: 12px;
+}
+
+.cc-inspector {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cc-segment {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--well);
+  border: 1px solid var(--hair);
+  gap: 3px;
+}
+
+.cc-segment button {
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.cc-segment button.active {
+  background: var(--raised);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.cc-review-grid {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.cc-diff-table {
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--well);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.cc-diff-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 2px 8px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.cc-diff-row.add {
+  background: var(--greenwash);
+  color: var(--green);
+}
+
+.cc-diff-row.del {
+  background: var(--redwash);
+  color: var(--red);
+}
+
+.cc-diff-row.hunk {
+  background: var(--bluewash);
+  color: var(--blue);
+  font-weight: 600;
+}
+
+.cc-diff-ln {
+  width: 34px;
+  flex-shrink: 0;
+  text-align: right;
+  color: var(--quiet);
+  user-select: none;
+}
+
+.cc-diff-sig {
+  width: 12px;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.cc-diff-code {
+  flex: 1;
+}
+
+.cc-diff-cmt-btn {
+  border: 1px solid var(--blueborder);
+  background: var(--bluewash);
+  color: var(--blue);
+  border-radius: 4px;
+  width: 20px;
+  height: 20px;
+  line-height: 16px;
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.cc-comment-card {
+  margin: 6px 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--blueborder);
+  background: var(--surface);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+}
+
+.cc-inbox-card {
+  touch-action: pan-y;
+}
+
+@media (max-width: 980px) {
+  .cc-workarea {
+    grid-template-columns: 1fr;
+    height: auto;
+  }
+  .cc-inspector {
+    display: none !important;
+  }
+  .cc-review-grid {
+    grid-template-columns: 1fr;
+  }
+}

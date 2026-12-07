@@ -1,0 +1,379 @@
+import type { ApprovalDecisionKind } from '@cc-agent/protocol';
+import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import { tasksApi, type TaskDetailResponse } from '../../lib/api';
+import { ApprovalCard } from '../approvals/ApprovalSheet';
+import { Badge, Banner, Button, Card, HarnessBadge } from '../../components/ui/primitives';
+
+interface WorkbenchPageProps {
+  taskId: string | null;
+  detail: TaskDetailResponse | null;
+  onRefreshDetail: () => Promise<void>;
+  onDecideApproval: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  onOpenDiffReview: () => void;
+  onOpenNewTask: () => void;
+}
+
+export function WorkbenchPage({
+  taskId,
+  detail,
+  onRefreshDetail,
+  onDecideApproval,
+  onOpenDiffReview,
+  onOpenNewTask,
+}: WorkbenchPageProps) {
+  const [prompt, setPrompt] = useState('');
+  const [attachments, setAttachments] = useState<Array<{ name: string; mimeType: string; dataBase64: string }>>([]);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<'diff' | 'files' | 'artifacts'>('diff');
+  const [fileList, setFileList] = useState<Array<{ path: string; isDir: boolean; size: number }>>([]);
+  const [previewFile, setPreviewFile] = useState<{ path: string; content: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!taskId || !detail?.task.worktreePath) return;
+    if (inspectorTab === 'files') {
+      tasksApi
+        .files(taskId)
+        .then((res) => setFileList(res.items ?? []))
+        .catch(() => {});
+    }
+  }, [taskId, detail?.task.worktreePath, inspectorTab]);
+
+  if (!taskId || !detail) {
+    return (
+      <Card
+        title="工作台"
+        subtitle="从左侧选择一个任务，或创建新任务在隔离 Git Worktree 中启动编码代理。"
+      >
+        <Button type="button" variant="primary" onClick={onOpenNewTask}>
+          + 新建任务
+        </Button>
+      </Card>
+    );
+  }
+
+  const { task, events, approvals, comments, artifacts, switches } = detail;
+  const unsentComments = comments.filter((c) => !c.sentToAgent).length;
+
+  async function handleSend() {
+    if (!prompt.trim() && attachments.length === 0) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await tasksApi.sendMessage(task.id, prompt.trim() || '请查看附件', attachments.length ? attachments : undefined);
+      setPrompt('');
+      setAttachments([]);
+      await onRefreshDetail();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '发送指令失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      void handleSend();
+    }
+  }
+
+  async function handleAttachFile(e: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    for (const f of files) {
+      const buf = await f.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      setAttachments((prev) => [
+        ...prev,
+        { name: f.name, mimeType: f.type || 'application/octet-stream', dataBase64: btoa(bin) },
+      ]);
+    }
+    e.target.value = '';
+  }
+
+  async function handleInterrupt() {
+    setBusy(true);
+    try {
+      await tasksApi.interrupt(task.id);
+      await onRefreshDetail();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openReadOnlyFile(relPath: string) {
+    try {
+      const res = await tasksApi.readFile(task.id, relPath);
+      setPreviewFile({ path: res.path, content: res.content });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '读取文件失败');
+    }
+  }
+
+  // Group contiguous assistant delta events into readable bubbles
+  const messages: Array<{ id: string; role: string; text: string; kind: string; raw?: Record<string, unknown> }> = [];
+  for (const ev of events) {
+    const p = ev.payload ?? {};
+    if (ev.eventType === 'message') {
+      const role = p.role === 'user' ? 'user' : 'assistant';
+      const text = String(p.text ?? '');
+      const last = messages[messages.length - 1];
+      if (role === 'assistant' && p.delta && last && last.role === 'assistant' && last.kind === 'message') {
+        last.text += text;
+      } else {
+        messages.push({ id: ev.id, role, text, kind: 'message' });
+      }
+    } else if (ev.eventType === 'reasoning') {
+      const text = String(p.text ?? '');
+      const last = messages[messages.length - 1];
+      if (last && last.kind === 'reasoning') {
+        last.text += text;
+      } else {
+        messages.push({ id: ev.id, role: 'assistant', text, kind: 'reasoning' });
+      }
+    } else if (ev.eventType === 'tool_call' || ev.eventType === 'tool_result' || ev.eventType === 'error') {
+      messages.push({ id: ev.id, role: 'system', text: JSON.stringify(p), kind: ev.eventType, raw: p });
+    }
+  }
+
+  return (
+    <div className="cc-workarea">
+      <section className="cc-thread">
+        <header className="cc-card" style={{ padding: '12px 14px', display: 'grid', gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span className="mono" style={{ fontSize: 12, color: 'var(--dim)' }}>
+                {task.id}
+              </span>
+              <Badge
+                tone={
+                  task.status === 'waiting_approval'
+                    ? 'amber'
+                    : task.status === 'running'
+                      ? 'blue'
+                      : task.status === 'completed'
+                        ? 'green'
+                        : task.status === 'failed'
+                          ? 'red'
+                          : 'default'
+                }
+              >
+                {task.status}
+              </Badge>
+              <HarnessBadge kind={task.harness} />
+              <span className="mono" style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                {task.model} · {task.effort}
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', gap: 6 }}>
+              <a
+                className="cc-btn cc-btn-sm"
+                href={`/api/tasks/${encodeURIComponent(task.id)}/export.md`}
+                style={{ textDecoration: 'none' }}
+              >
+                导出 MD
+              </a>
+              <Button type="button" size="sm" onClick={onOpenDiffReview}>
+                Diff 审查
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={() => setInspectorOpen((v) => !v)}>
+                {inspectorOpen ? '收起右栏' : '展开右栏'}
+              </Button>
+            </div>
+          </div>
+
+          <h1 style={{ margin: 0, fontSize: 16, color: 'var(--ink)' }}>{task.title}</h1>
+          <div style={{ fontSize: 12, color: 'var(--dim)' }} className="mono">
+            分支：{task.branchName || '(离线排队中)'} → {task.baseBranch} · 权限：{task.permissionLevel}
+          </div>
+        </header>
+
+        {error && <Banner tone="error">{error}</Banner>}
+
+        <div className="cc-feed">
+          {messages.length === 0 ? (
+            <div style={{ color: 'var(--dim)', padding: 14 }}>暂无对话事件，在下方输入框下达指令即可开始。</div>
+          ) : (
+            messages.map((m) =>
+              m.kind === 'reasoning' ? (
+                <details key={m.id} className="cc-card" style={{ padding: '8px 12px' }}>
+                  <summary style={{ cursor: 'pointer', color: 'var(--dim)', fontSize: 12 }}>查看思考过程摘要</summary>
+                  <pre style={{ margin: '8px 0 0', whiteSpace: 'pre-wrap', fontSize: 12, color: 'var(--text)' }}>
+                    {m.text}
+                  </pre>
+                </details>
+              ) : m.kind === 'tool_call' || m.kind === 'tool_result' ? (
+                <details key={m.id} className="cc-card" style={{ padding: '8px 12px', background: 'var(--well)' }}>
+                  <summary className="mono" style={{ cursor: 'pointer', fontSize: 12, color: 'var(--blue)' }}>
+                    {m.kind === 'tool_call' ? '工具调用' : '工具结果'}
+                  </summary>
+                  <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap', fontSize: 11.5, color: 'var(--dim)' }}>
+                    {m.text}
+                  </pre>
+                </details>
+              ) : m.kind === 'error' ? (
+                <Banner key={m.id} tone="error">
+                  {m.text}
+                </Banner>
+              ) : (
+                <article
+                  key={m.id}
+                  className="cc-card"
+                  style={{
+                    background: m.role === 'user' ? 'var(--bluewash)' : 'var(--surface)',
+                    borderColor: m.role === 'user' ? 'var(--blueborder)' : 'var(--line)',
+                  }}
+                >
+                  <div style={{ fontSize: 11.5, color: 'var(--dim)', marginBottom: 4 }}>
+                    {m.role === 'user' ? '你' : task.harness}
+                  </div>
+                  <div style={{ whiteSpace: 'pre-wrap', color: 'var(--ink)' }}>{m.text}</div>
+                </article>
+              ),
+            )
+          )}
+
+          {switches.map((sw) => (
+            <div key={sw.id} className="cc-banner cc-banner-info">
+              已从 <strong>{sw.fromHarness}</strong> 切换至 <strong>{sw.toHarness}</strong>（{sw.reason}）· 沿用同一 worktree 并已写入交接摘要
+            </div>
+          ))}
+
+          {approvals.map((ap) => (
+            <ApprovalCard key={ap.id} approval={ap} onDecide={onDecideApproval} />
+          ))}
+        </div>
+
+        <div className="cc-composer cc-card">
+          {attachments.length > 0 && (
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+              {attachments.map((att, idx) => (
+                <Badge key={idx} tone="blue">
+                  {att.name}
+                </Badge>
+              ))}
+            </div>
+          )}
+          <textarea
+            className="cc-input"
+            style={{ height: 72, padding: 10, resize: 'vertical' }}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={handleComposerKeyDown}
+            placeholder="继续给 Agent 下达指令（Cmd/Ctrl + Enter 发送）…"
+          />
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8, gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                style={{ display: 'none' }}
+                onChange={handleAttachFile}
+              />
+              <Button type="button" size="sm" onClick={() => fileInputRef.current?.click()}>
+                + 附件
+              </Button>
+              <span style={{ fontSize: 11.5, color: 'var(--quiet)' }} className="mono">
+                ⌘↵ 发送
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <Button type="button" size="sm" variant="danger" disabled={busy} onClick={handleInterrupt}>
+                中断
+              </Button>
+              <Button type="button" size="sm" variant="primary" disabled={busy} onClick={handleSend}>
+                发送指令
+              </Button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {inspectorOpen && (
+        <aside className="cc-inspector cc-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="cc-segment" style={{ width: '100%' }}>
+            <button
+              type="button"
+              className={inspectorTab === 'diff' ? 'active' : ''}
+              style={{ flex: 1 }}
+              onClick={() => setInspectorTab('diff')}
+            >
+              Diff ({unsentComments})
+            </button>
+            <button
+              type="button"
+              className={inspectorTab === 'files' ? 'active' : ''}
+              style={{ flex: 1 }}
+              onClick={() => setInspectorTab('files')}
+            >
+              文件
+            </button>
+            <button
+              type="button"
+              className={inspectorTab === 'artifacts' ? 'active' : ''}
+              style={{ flex: 1 }}
+              onClick={() => setInspectorTab('artifacts')}
+            >
+              产物 ({artifacts.length})
+            </button>
+          </div>
+
+          <div style={{ flex: 1, overflowY: 'auto', display: 'grid', gap: 6, alignContent: 'start' }}>
+            {inspectorTab === 'diff' ? (
+              <>
+                <p style={{ margin: 0, fontSize: 12, color: 'var(--dim)' }}>
+                  待发回行内评论：{unsentComments} 条。点击下方按钮进入完整统一/分栏 Diff 审查。
+                </p>
+                <Button type="button" variant="primary" size="sm" block onClick={onOpenDiffReview}>
+                  打开完整 Diff 审查
+                </Button>
+              </>
+            ) : inspectorTab === 'files' ? (
+              previewFile ? (
+                <div style={{ display: 'grid', gap: 6 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <code style={{ fontSize: 11.5 }}>{previewFile.path}</code>
+                    <Button type="button" size="sm" onClick={() => setPreviewFile(null)}>
+                      返回列表
+                    </Button>
+                  </div>
+                  <pre className="cc-code-block" style={{ maxHeight: 360, overflow: 'auto', margin: 0 }}>
+                    {previewFile.content}
+                  </pre>
+                </div>
+              ) : (
+                fileList
+                  .filter((f) => !f.isDir)
+                  .map((f) => (
+                    <button
+                      key={f.path}
+                      type="button"
+                      className="cc-nav-item"
+                      style={{ fontSize: 12 }}
+                      onClick={() => openReadOnlyFile(f.path)}
+                    >
+                      <span className="mono">{f.path}</span>
+                    </button>
+                  ))
+              )
+            ) : artifacts.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--dim)' }}>暂无任务产物。</div>
+            ) : (
+              artifacts.map((art) => (
+                <div key={art.id} className="cc-code-block">
+                  <strong>{art.title}</strong> ({art.kind})
+                </div>
+              ))
+            )}
+          </div>
+        </aside>
+      )}
+    </div>
+  );
+}

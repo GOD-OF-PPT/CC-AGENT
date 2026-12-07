@@ -1,0 +1,309 @@
+import type { HarnessKind, PermissionLevel, WorktreeMode } from '@cc-agent/protocol';
+import { useState, type FormEvent } from 'react';
+import { projectsApi, tasksApi, type HostItem, type ProjectItem, type TaskItem } from '../../lib/api';
+import { Banner, Button } from '../../components/ui/primitives';
+
+interface NewTaskModalProps {
+  open: boolean;
+  hosts: HostItem[];
+  projects: ProjectItem[];
+  defaultHostId: string | null;
+  onClose: () => void;
+  onProjectCreated: (p: ProjectItem) => void;
+  onTaskCreated: (t: TaskItem) => void;
+}
+
+const MODEL_DEFAULTS: Record<HarnessKind, { model: string; effort: string }> = {
+  codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
+  claude: { model: 'opus', effort: 'high' },
+  droid: { model: 'claude-opus-5-5', effort: 'high' },
+  antigravity: { model: 'gemini4-carbon', effort: 'high' },
+  pty: { model: '', effort: '' },
+};
+
+export function NewTaskModal({
+  open,
+  hosts,
+  projects,
+  defaultHostId,
+  onClose,
+  onProjectCreated,
+  onTaskCreated,
+}: NewTaskModalProps) {
+  const activeHosts = hosts.filter((h) => !h.revokedAt);
+  const [hostId, setHostId] = useState(defaultHostId || activeHosts[0]?.id || '');
+  const hostProjects = projects.filter((p) => !hostId || p.hostId === hostId);
+  const [projectId, setProjectId] = useState(hostProjects[0]?.id || '');
+  const [showNewProj, setShowNewProj] = useState(false);
+  const [projName, setProjName] = useState('');
+  const [projPath, setProjPath] = useState('');
+
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [harness, setHarness] = useState<HarnessKind>('codex');
+  const [model, setModel] = useState(MODEL_DEFAULTS.codex.model);
+  const [effort, setEffort] = useState(MODEL_DEFAULTS.codex.effort);
+  const [mode, setMode] = useState<WorktreeMode>('worktree');
+  const [permissionLevel, setPermissionLevel] = useState<PermissionLevel>('auto_in_worktree');
+  const [listening, setListening] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!open) return null;
+
+  function handleHarnessChange(next: HarnessKind) {
+    setHarness(next);
+    setModel(MODEL_DEFAULTS[next].model);
+    setEffort(MODEL_DEFAULTS[next].effort);
+  }
+
+  function triggerVoiceInput() {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SR) {
+      setError('当前浏览器不支持 Web Speech API，请直接使用键盘输入或 iOS 系统语音听写。');
+      return;
+    }
+    const rec = new SR();
+    rec.lang = 'zh-CN';
+    rec.interimResults = false;
+    setListening(true);
+    rec.onresult = (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => {
+      const text = ev.results?.[0]?.[0]?.transcript || '';
+      if (text) setDescription((prev) => (prev ? `${prev}\n${text}` : text));
+    };
+    rec.onend = () => setListening(false);
+    rec.onerror = () => setListening(false);
+    rec.start();
+  }
+
+  async function handleQuickRegisterProject() {
+    if (!hostId || !projName.trim() || !projPath.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await projectsApi.create({
+        hostId,
+        name: projName.trim(),
+        repoPath: projPath.trim(),
+      });
+      onProjectCreated(created);
+      setProjectId(created.id);
+      setShowNewProj(false);
+      setProjName('');
+      setProjPath('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '登记项目失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    const pid = projectId || hostProjects[0]?.id;
+    if (!pid) {
+      setError('请先选择一个项目，或点击「登记本地仓库」添加项目。');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await tasksApi.create({
+        projectId: pid,
+        title: title.trim() || description.trim().slice(0, 48) || '新编码任务',
+        description: description.trim(),
+        mode,
+        harness,
+        model,
+        effort,
+        permissionLevel,
+      });
+      onTaskCreated(created);
+      setTitle('');
+      setDescription('');
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '创建任务失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const selectedHost = activeHosts.find((h) => h.id === hostId);
+
+  return (
+    <div
+      role="dialog"
+      aria-label="新建任务"
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 75,
+        background: 'rgba(0,0,0,0.55)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 16,
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="cc-card" style={{ width: '100%', maxWidth: 520, maxHeight: '92vh', overflowY: 'auto' }}>
+        <div className="cc-card-header">
+          <div>
+            <h2 className="cc-card-title">新建编码任务</h2>
+            <p className="cc-card-subtitle">
+              {selectedHost?.online
+                ? `将在 ${selectedHost.name} 创建隔离 worktree 并立即执行`
+                : '目标主机当前离线，任务将进入离线排队并在重连后自动派发'}
+            </p>
+          </div>
+          <Button type="button" variant="ghost" size="sm" onClick={onClose}>
+            关闭
+          </Button>
+        </div>
+
+        {error && (
+          <div style={{ marginBottom: 12 }}>
+            <Banner tone="error">{error}</Banner>
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <label className="cc-field">
+              <span className="cc-label">宿主机</span>
+              <select className="cc-input" value={hostId} onChange={(e) => setHostId(e.target.value)}>
+                {activeHosts.map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.online ? '● ' : '○ '}
+                    {h.name} ({h.os})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <div className="cc-field">
+              <span className="cc-label">
+                项目{' '}
+                <button
+                  type="button"
+                  onClick={() => setShowNewProj((v) => !v)}
+                  style={{ background: 'none', border: 0, color: 'var(--blue)', cursor: 'pointer', fontSize: 11 }}
+                >
+                  + 登记本地仓库
+                </button>
+              </span>
+              <select className="cc-input" value={projectId || hostProjects[0]?.id || ''} onChange={(e) => setProjectId(e.target.value)}>
+                {hostProjects.length === 0 ? (
+                  <option value="">请先登记项目</option>
+                ) : (
+                  hostProjects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+          </div>
+
+          {showNewProj && (
+            <div style={{ padding: 10, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)', display: 'grid', gap: 8 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.6fr', gap: 8 }}>
+                <input className="cc-input" value={projName} onChange={(e) => setProjName(e.target.value)} placeholder="项目名称（如 CC-AGENT）" />
+                <input className="cc-input mono" value={projPath} onChange={(e) => setProjPath(e.target.value)} placeholder="本地路径（如 E:/githome/CC-AGENT）" />
+              </div>
+              <div>
+                <Button type="button" size="sm" variant="primary" disabled={busy} onClick={handleQuickRegisterProject}>
+                  确认登记仓库
+                </Button>
+              </div>
+            </div>
+          )}
+
+          <label className="cc-field">
+            <span className="cc-label">任务标题</span>
+            <input
+              className="cc-input"
+              required
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="例如：修复 Passkey 回调过期校验并补回归测试"
+            />
+          </label>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+            <label className="cc-field">
+              <span className="cc-label">执行器</span>
+              <select className="cc-input" value={harness} onChange={(e) => handleHarnessChange(e.target.value as HarnessKind)}>
+                <option value="codex">Codex</option>
+                <option value="claude">Claude Code</option>
+                <option value="droid">Factory Droid</option>
+                <option value="antigravity">Antigravity</option>
+              </select>
+            </label>
+            <label className="cc-field">
+              <span className="cc-label">模型</span>
+              <input className="cc-input mono" value={model} onChange={(e) => setModel(e.target.value)} />
+            </label>
+            <label className="cc-field">
+              <span className="cc-label">推理强度</span>
+              <select className="cc-input" value={effort} onChange={(e) => setEffort(e.target.value)}>
+                <option value="xhigh">xhigh</option>
+                <option value="high">high</option>
+                <option value="medium">medium</option>
+                <option value="low">low</option>
+              </select>
+            </label>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <label className="cc-field">
+              <span className="cc-label">工作目录隔离</span>
+              <select className="cc-input" value={mode} onChange={(e) => setMode(e.target.value as WorktreeMode)}>
+                <option value="worktree">隔离 Worktree（默认，可并发）</option>
+                <option value="main_dir">主目录模式（单任务直写）</option>
+              </select>
+            </label>
+            <label className="cc-field">
+              <span className="cc-label">权限档位</span>
+              <select
+                className="cc-input"
+                value={permissionLevel}
+                onChange={(e) => setPermissionLevel(e.target.value as PermissionLevel)}
+              >
+                <option value="read_only">只读模式</option>
+                <option value="approve_writes">写操作需审批</option>
+                <option value="auto_in_worktree">worktree 内自动（默认）</option>
+                <option value="full_auto">完全放开（仍拦截关机）</option>
+              </select>
+            </label>
+          </div>
+
+          <label className="cc-field">
+            <span className="cc-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span>任务指令</span>
+              <Button type="button" size="sm" variant="ghost" onClick={triggerVoiceInput}>
+                {listening ? '正在听写…' : '语音输入'}
+              </Button>
+            </span>
+            <textarea
+              className="cc-input"
+              style={{ height: 96, padding: 10, resize: 'vertical' }}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="描述要完成的功能、修复细节和验收标准…"
+            />
+          </label>
+
+          <Button type="submit" variant="primary" block disabled={busy}>
+            {busy ? '正在创建…' : selectedHost?.online ? '创建并开始执行' : '加入离线任务队列'}
+          </Button>
+        </form>
+      </div>
+    </div>
+  );
+}

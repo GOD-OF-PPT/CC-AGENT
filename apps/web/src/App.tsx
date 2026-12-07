@@ -1,11 +1,28 @@
-import type { HostStatusEvent } from '@cc-agent/protocol';
+import type { ApprovalDecisionKind, HostStatusEvent } from '@cc-agent/protocol';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppShell, type NavTab } from './components/layout/AppShell';
+import { Button, Card } from './components/ui/primitives';
+import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
 import { LoginPage } from './features/auth/LoginPage';
+import { MobileInboxView } from './features/inbox/MobileInboxView';
 import { AddToHomeScreenGuide } from './features/pwa/AddToHomeScreenGuide';
+import { DiffReviewView } from './features/review/DiffReviewView';
 import { SettingsPage } from './features/settings/SettingsPage';
+import { NewTaskModal } from './features/tasks/NewTaskModal';
 import { TerminalView } from './features/terminal/TerminalView';
-import { authApi, hostsApi, type AuthUser, type HostItem } from './lib/api';
+import { WorkbenchPage } from './features/workbench/WorkbenchPage';
+import {
+  approvalsApi,
+  authApi,
+  hostsApi,
+  projectsApi,
+  tasksApi,
+  type AuthUser,
+  type HostItem,
+  type ProjectItem,
+  type TaskDetailResponse,
+  type TaskItem,
+} from './lib/api';
 import { CloudWSClient } from './lib/ws';
 
 export function App() {
@@ -17,8 +34,20 @@ export function App() {
   const [bootstrapped, setBootstrapped] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [hosts, setHosts] = useState<HostItem[]>([]);
+  const [projects, setProjects] = useState<ProjectItem[]>([]);
+  const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<NavTab>('settings');
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
+  const [activeApproval, setActiveApproval] = useState<ApprovalItem | null>(null);
+  const [newTaskOpen, setNewTaskOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<TaskItem[]>([]);
+  const [activeTab, setActiveTab] = useState<NavTab>(() =>
+    typeof window !== 'undefined' && window.innerWidth <= 860 ? 'inbox' : 'workbench',
+  );
   const [wsConnected, setWsConnected] = useState(false);
   const wsRef = useRef<CloudWSClient | null>(null);
 
@@ -27,19 +56,54 @@ export function App() {
     try {
       localStorage.setItem('cc_theme', theme);
     } catch {
-      // ignore storage errors
+      // ignore
     }
   }, [theme]);
 
-  const refreshHosts = useCallback(async () => {
+  // Global Cmd/Ctrl+K search shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((v) => !v);
+      } else if (e.key === 'Escape') {
+        setSearchOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const refreshWorkspace = useCallback(async () => {
     try {
-      const res = await hostsApi.list();
-      setHosts(res.items);
+      const [hRes, pRes, tRes, aRes] = await Promise.all([
+        hostsApi.list(),
+        projectsApi.list(),
+        tasksApi.list(),
+        approvalsApi.list(),
+      ]);
+      setHosts(hRes.items);
+      setProjects(pRes.items);
+      setTasks(tRes.items);
+      setApprovals(aRes.items);
       setSelectedHostId((prev) => {
-        if (prev && res.items.some((h) => h.id === prev && !h.revokedAt)) return prev;
-        const online = res.items.find((h) => h.online && !h.revokedAt);
-        return online?.id ?? res.items.find((h) => !h.revokedAt)?.id ?? null;
+        if (prev && hRes.items.some((h) => h.id === prev && !h.revokedAt)) return prev;
+        return hRes.items.find((h) => h.online && !h.revokedAt)?.id ?? hRes.items[0]?.id ?? null;
       });
+      setSelectedTaskId((prev) => prev ?? tRes.items[0]?.id ?? null);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshTaskDetail = useCallback(async (id: string | null) => {
+    if (!id) {
+      setTaskDetail(null);
+      return;
+    }
+    try {
+      const d = await tasksApi.detail(id);
+      setTaskDetail(d);
     } catch {
       // ignore
     }
@@ -65,55 +129,86 @@ export function App() {
       wsRef.current = null;
       return;
     }
-
-    void refreshHosts();
+    void refreshWorkspace();
     const ws = new CloudWSClient();
     wsRef.current = ws;
     const unsubStatus = ws.onStatus(setWsConnected);
     const unsubFrame = ws.onFrame((frame) => {
       if (frame.type === 'host.status' && frame.payload) {
         const ev = frame.payload as HostStatusEvent;
-        setHosts((prev) => {
-          const exists = prev.some((h) => h.id === ev.hostId);
-          if (!exists) {
-            void refreshHosts();
-            return prev;
-          }
-          return prev.map((h) =>
-            h.id === ev.hostId
-              ? {
-                  ...h,
-                  online: ev.online,
-                  lastSeenAt: ev.lastSeenAt ?? h.lastSeenAt,
-                  metrics: ev.metrics ?? h.metrics,
-                  clis: ev.clis ?? h.clis,
-                }
-              : h,
-          );
-        });
+        setHosts((prev) =>
+          prev.some((h) => h.id === ev.hostId)
+            ? prev.map((h) =>
+                h.id === ev.hostId
+                  ? { ...h, online: ev.online, lastSeenAt: ev.lastSeenAt ?? h.lastSeenAt, metrics: ev.metrics ?? h.metrics, clis: ev.clis ?? h.clis }
+                  : h,
+              )
+            : prev,
+        );
+      }
+      if (frame.type === 'task.updated' || frame.type === 'approval.updated' || frame.type === 'host.event') {
+        void refreshWorkspace();
+        if (selectedTaskId) void refreshTaskDetail(selectedTaskId);
       }
     });
     ws.connect();
-
     return () => {
       unsubStatus();
       unsubFrame();
       ws.disconnect();
     };
-  }, [user, refreshHosts]);
+  }, [user, refreshWorkspace, refreshTaskDetail, selectedTaskId]);
+
+  useEffect(() => {
+    if (user && selectedTaskId) {
+      void refreshTaskDetail(selectedTaskId);
+    }
+  }, [user, selectedTaskId, refreshTaskDetail]);
+
+  // Deep-link support from Web Push notifications (/?task=...&approval=...)
+  useEffect(() => {
+    if (!user) return;
+    const sp = new URLSearchParams(window.location.search);
+    const tid = sp.get('task');
+    const aid = sp.get('approval');
+    if (tid) {
+      setSelectedTaskId(tid);
+      setActiveTab('workbench');
+    }
+    if (aid) {
+      const hit = approvals.find((a) => a.id === aid);
+      if (hit) setActiveApproval(hit);
+    }
+  }, [user, approvals]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const t = window.setTimeout(() => {
+      tasksApi
+        .list({ q: searchQuery.trim() || undefined })
+        .then((res) => setSearchResults(res.items))
+        .catch(() => {});
+    }, 150);
+    return () => window.clearTimeout(t);
+  }, [searchOpen, searchQuery]);
+
+  async function handleDecideApproval(id: string, decision: ApprovalDecisionKind, note?: string) {
+    await approvalsApi.decide(id, decision, note);
+    await refreshWorkspace();
+    if (selectedTaskId) await refreshTaskDetail(selectedTaskId);
+  }
 
   function toggleTheme() {
     const next = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
-    if (user) {
-      authApi.updatePreferences({ theme: next }).catch(() => {});
-    }
+    if (user) authApi.updatePreferences({ theme: next }).catch(() => {});
   }
 
   async function handleLogout() {
     await authApi.logout();
     setUser(null);
     setHosts([]);
+    setTasks([]);
   }
 
   if (loading) {
@@ -138,37 +233,156 @@ export function App() {
     );
   }
 
+  const pendingApprovalCount = approvals.filter((a) => a.status === 'pending').length;
+
   return (
-    <AppShell
-      user={user}
-      theme={theme}
-      wsConnected={wsConnected}
-      hosts={hosts}
-      selectedHostId={selectedHostId}
-      activeTab={activeTab}
-      onSelectTab={setActiveTab}
-      onSelectHost={setSelectedHostId}
-      onToggleTheme={toggleTheme}
-      onLogout={handleLogout}
-    >
-      {activeTab === 'settings' ? (
-        <SettingsPage
-          user={user}
-          hosts={hosts}
-          onRefreshHosts={refreshHosts}
-          onUserUpdated={setUser}
-        />
-      ) : activeTab === 'terminal' ? (
-        <TerminalView
-          ws={wsRef.current}
-          hosts={hosts}
-          selectedHostId={selectedHostId}
-          theme={theme}
-          onSelectHost={setSelectedHostId}
-        />
-      ) : (
-        <AddToHomeScreenGuide />
+    <>
+      <AppShell
+        user={user}
+        theme={theme}
+        wsConnected={wsConnected}
+        hosts={hosts}
+        projects={projects}
+        tasks={tasks}
+        pendingApprovalCount={pendingApprovalCount}
+        selectedHostId={selectedHostId}
+        selectedTaskId={selectedTaskId}
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onSelectHost={setSelectedHostId}
+        onSelectTask={setSelectedTaskId}
+        onOpenNewTask={() => setNewTaskOpen(true)}
+        onOpenSearch={() => setSearchOpen(true)}
+        onToggleTheme={toggleTheme}
+        onLogout={handleLogout}
+      >
+        {activeTab === 'inbox' ? (
+          <MobileInboxView
+            approvals={approvals}
+            tasks={tasks}
+            onDecideApproval={handleDecideApproval}
+            onOpenApproval={setActiveApproval}
+            onOpenTask={(tid) => {
+              setSelectedTaskId(tid);
+              setActiveTab('workbench');
+            }}
+          />
+        ) : activeTab === 'workbench' ? (
+          <WorkbenchPage
+            taskId={selectedTaskId}
+            detail={taskDetail}
+            onRefreshDetail={() => refreshTaskDetail(selectedTaskId)}
+            onDecideApproval={handleDecideApproval}
+            onOpenDiffReview={() => setActiveTab('diff')}
+            onOpenNewTask={() => setNewTaskOpen(true)}
+          />
+        ) : activeTab === 'diff' && taskDetail ? (
+          <DiffReviewView
+            task={taskDetail.task}
+            comments={taskDetail.comments}
+            onRefresh={() => refreshTaskDetail(selectedTaskId)}
+            onBack={() => setActiveTab('workbench')}
+          />
+        ) : activeTab === 'quotas' ? (
+          <Card title="额度监控与一键切换" subtitle="将在 S11 中接入主机额度采集、三家 opus-5.5 等价组与备选链拖拽排序">
+            <p style={{ margin: 0, color: 'var(--dim)' }}>S11 即将上线。</p>
+          </Card>
+        ) : activeTab === 'terminal' ? (
+          <TerminalView
+            ws={wsRef.current}
+            hosts={hosts}
+            selectedHostId={selectedHostId}
+            theme={theme}
+            onSelectHost={setSelectedHostId}
+          />
+        ) : activeTab === 'settings' ? (
+          <SettingsPage
+            user={user}
+            hosts={hosts}
+            onRefreshHosts={refreshWorkspace}
+            onUserUpdated={setUser}
+          />
+        ) : (
+          <AddToHomeScreenGuide />
+        )}
+      </AppShell>
+
+      <NewTaskModal
+        open={newTaskOpen}
+        hosts={hosts}
+        projects={projects}
+        defaultHostId={selectedHostId}
+        onClose={() => setNewTaskOpen(false)}
+        onProjectCreated={(p) => setProjects((prev) => [p, ...prev])}
+        onTaskCreated={(t) => {
+          setTasks((prev) => [t, ...prev]);
+          setSelectedTaskId(t.id);
+          setActiveTab('workbench');
+        }}
+      />
+
+      <ApprovalSheet
+        approval={activeApproval}
+        onClose={() => setActiveApproval(null)}
+        onDecide={handleDecideApproval}
+      />
+
+      {searchOpen && (
+        <div
+          role="dialog"
+          aria-label="全局任务搜索"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 85,
+            background: 'rgba(0,0,0,0.55)',
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'center',
+            paddingTop: 72,
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSearchOpen(false);
+          }}
+        >
+          <div className="cc-card" style={{ width: '100%', maxWidth: 520, display: 'grid', gap: 10 }}>
+            <input
+              autoFocus
+              className="cc-input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="搜索任务标题、分支名或描述…"
+            />
+            <div style={{ maxHeight: 320, overflowY: 'auto', display: 'grid', gap: 4 }}>
+              {searchResults.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  className="cc-nav-item"
+                  onClick={() => {
+                    setSelectedTaskId(t.id);
+                    setActiveTab('workbench');
+                    setSearchOpen(false);
+                  }}
+                >
+                  <span style={{ flex: 1 }}>{t.title}</span>
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                    {t.branchName || t.status}
+                  </span>
+                </button>
+              ))}
+              {searchResults.length === 0 && (
+                <div style={{ padding: 12, color: 'var(--dim)', fontSize: 12 }}>无匹配任务</div>
+              )}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <Button type="button" size="sm" onClick={() => setSearchOpen(false)}>
+                关闭 (Esc)
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
-    </AppShell>
+    </>
   );
 }

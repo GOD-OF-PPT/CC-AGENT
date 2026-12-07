@@ -1,5 +1,6 @@
+import crypto from 'node:crypto';
 import { HARNESS_KINDS, PERMISSION_LEVELS, WORKTREE_MODES } from '@cc-agent/protocol';
-import { asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -37,6 +38,13 @@ const patchTaskSettingsSchema = z.object({
   model: z.string().max(120).optional(),
   effort: z.string().max(40).optional(),
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
+});
+
+const addCommentSchema = z.object({
+  filePath: z.string().min(1).max(512),
+  lineNumber: z.number().int().min(1),
+  side: z.enum(['old', 'new']).default('new'),
+  body: z.string().min(1).max(4000),
 });
 
 const createTaskSchema = z.object({
@@ -325,6 +333,147 @@ export function createTaskRoutes(
       userAgent: c.req.header('user-agent'),
     });
     return c.json({ ok: true, id, ...parsed.data });
+  });
+
+  // Inline diff comments & bundle-send to active agent (FR-REV-02)
+  router.get('/:id/comments', async (c) => {
+    const id = c.req.param('id');
+    const rows = await db
+      .select()
+      .from(diffComments)
+      .where(eq(diffComments.taskId, id))
+      .orderBy(asc(diffComments.createdAt));
+    return c.json({ items: rows });
+  });
+
+  router.post('/:id/comments', async (c) => {
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+
+    const parsed = addCommentSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid diff comment payload' }, 400);
+
+    const cid = `cmt_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    await db.insert(diffComments).values({
+      id: cid,
+      taskId: id,
+      filePath: parsed.data.filePath,
+      lineNumber: parsed.data.lineNumber,
+      side: parsed.data.side,
+      body: parsed.data.body,
+      sentToAgent: false,
+    });
+
+    const [created] = await db.select().from(diffComments).where(eq(diffComments.id, cid)).limit(1);
+    return c.json(created, 201);
+  });
+
+  router.delete('/:id/comments/:commentId', async (c) => {
+    const commentId = c.req.param('commentId');
+    await db.delete(diffComments).where(eq(diffComments.id, commentId));
+    return c.json({ ok: true });
+  });
+
+  router.post('/:id/comments/send', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+
+    const pending = await db
+      .select()
+      .from(diffComments)
+      .where(and(eq(diffComments.taskId, id), eq(diffComments.sentToAgent, false)))
+      .orderBy(asc(diffComments.createdAt));
+
+    if (pending.length === 0) {
+      return c.json({ error: 'No pending inline diff comments to send' }, 400);
+    }
+
+    const lines = [
+      '请根据以下 Diff 行内审查意见逐条修改代码，并在完成后重新运行测试验证：',
+      '',
+      ...pending.map((cm, idx) => `${idx + 1}. \`${cm.filePath}:${cm.lineNumber}\` (${cm.side}): ${cm.body}`),
+    ];
+    const prompt = lines.join('\n');
+
+    await sessionService.sendMessage(
+      task,
+      prompt,
+      undefined,
+      auth.user.username,
+      getClientIp(c),
+      c.req.header('user-agent'),
+    );
+
+    await db
+      .update(diffComments)
+      .set({ sentToAgent: true })
+      .where(and(eq(diffComments.taskId, id), eq(diffComments.sentToAgent, false)));
+
+    await recordAudit(db, {
+      actor: auth.user.username,
+      action: 'task.comments.sent',
+      targetType: 'task',
+      targetId: id,
+      detail: { sentCount: pending.length },
+      ip: getClientIp(c),
+      userAgent: c.req.header('user-agent'),
+    });
+
+    return c.json({ ok: true, sentCount: pending.length, prompt });
+  });
+
+  // Markdown session export (FR-SES-05)
+  router.get('/:id/export.md', async (c) => {
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+
+    const [events, switches] = await Promise.all([
+      db.select().from(hostEvents).where(eq(hostEvents.taskId, id)).orderBy(asc(hostEvents.createdAt)),
+      db.select().from(executorSwitches).where(eq(executorSwitches.taskId, id)).orderBy(asc(executorSwitches.createdAt)),
+    ]);
+
+    const md: string[] = [
+      `# ${task.title} (${task.id})`,
+      '',
+      `- **Status**: ${task.status}`,
+      `- **Harness**: ${task.harness} (${task.model} / ${task.effort})`,
+      `- **Branch**: \`${task.branchName ?? '—'}\` → \`${task.baseBranch}\``,
+      `- **Permission**: \`${task.permissionLevel}\``,
+      '',
+      '## Conversation & Event Log',
+      '',
+    ];
+
+    for (const ev of events) {
+      const p = (ev.payloadJson ?? {}) as Record<string, unknown>;
+      const ts = ev.createdAt instanceof Date ? ev.createdAt.toISOString() : String(ev.createdAt);
+      if (ev.eventType === 'message') {
+        const role = p.role === 'user' ? 'User' : 'Assistant';
+        md.push(`### ${role} (${ts})`, '', String(p.text ?? ''), '');
+      } else if (ev.eventType === 'tool_call' || ev.eventType === 'approval_request') {
+        md.push(`- **[${ev.eventType}]** (${ts}): \`${JSON.stringify(p).slice(0, 300)}\``);
+      }
+    }
+
+    if (switches.length > 0) {
+      md.push('', '## Executor Switches', '');
+      for (const sw of switches) {
+        md.push(`- ${sw.fromHarness} → ${sw.toHarness}: ${sw.reason}`);
+      }
+    }
+
+    return new Response(md.join('\n'), {
+      status: 200,
+      headers: {
+        'content-type': 'text/markdown; charset=utf-8',
+        'content-disposition': `attachment; filename="${task.id}.md"`,
+      },
+    });
   });
 
   return router;

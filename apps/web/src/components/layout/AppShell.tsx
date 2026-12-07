@@ -1,25 +1,33 @@
 import type { ReactNode } from 'react';
-import type { AuthUser, HostItem } from '../../lib/api';
+import type { AuthUser, HostItem, ProjectItem, TaskItem } from '../../lib/api';
 import {
   LogoutIcon,
   PhoneIcon,
   ServerIcon,
   SettingsIcon,
+  ShieldIcon,
   TerminalIcon,
 } from '../ui/icons';
-import { Badge, Button, StatusDot, ThemeToggle } from '../ui/primitives';
+import { Badge, Button, HarnessBadge, StatusDot, ThemeToggle } from '../ui/primitives';
 
-export type NavTab = 'terminal' | 'settings' | 'pwa';
+export type NavTab = 'inbox' | 'workbench' | 'diff' | 'quotas' | 'terminal' | 'settings' | 'pwa';
 
 interface AppShellProps {
   user: AuthUser;
   theme: 'dark' | 'light';
   wsConnected: boolean;
   hosts: HostItem[];
+  projects: ProjectItem[];
+  tasks: TaskItem[];
+  pendingApprovalCount: number;
   selectedHostId: string | null;
+  selectedTaskId: string | null;
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   onSelectHost: (hostId: string) => void;
+  onSelectTask: (taskId: string) => void;
+  onOpenNewTask: () => void;
+  onOpenSearch: () => void;
   onToggleTheme: () => void;
   onLogout: () => void;
   children: ReactNode;
@@ -30,10 +38,17 @@ export function AppShell({
   theme,
   wsConnected,
   hosts,
+  projects,
+  tasks,
+  pendingApprovalCount,
   selectedHostId,
+  selectedTaskId,
   activeTab,
   onSelectTab,
   onSelectHost,
+  onSelectTask,
+  onOpenNewTask,
+  onOpenSearch,
   onToggleTheme,
   onLogout,
   children,
@@ -49,7 +64,7 @@ export function AppShell({
           <strong style={{ color: 'var(--ink)', fontSize: 13.5 }}>CC-AGENT</strong>
           <Badge tone={wsConnected ? 'green' : 'amber'}>
             <StatusDot status={wsConnected ? 'online' : 'amber'} />
-            {wsConnected ? '实时通道在线' : '重连中'}
+            {wsConnected ? '在线' : '重连中'}
           </Badge>
           <Badge tone="default">
             主机 {onlineCount}/{activeHosts.length}
@@ -57,6 +72,12 @@ export function AppShell({
         </div>
 
         <div className="cc-appbar-right">
+          <Button type="button" variant="ghost" size="sm" onClick={onOpenSearch}>
+            搜索 <span className="mono" style={{ opacity: 0.7 }}>⌘K</span>
+          </Button>
+          <Button type="button" variant="primary" size="sm" onClick={onOpenNewTask}>
+            + 新建任务
+          </Button>
           <span style={{ color: 'var(--dim)', fontSize: 12 }}>{user.displayName}</span>
           <ThemeToggle theme={theme} onToggle={onToggleTheme} />
           <Button type="button" variant="ghost" size="sm" onClick={onLogout}>
@@ -68,8 +89,32 @@ export function AppShell({
       <div className="cc-body">
         <aside className="cc-sidebar">
           <div>
-            <div className="cc-nav-section-title">导航</div>
+            <div className="cc-nav-section-title">工作区</div>
             <div style={{ display: 'grid', gap: 3 }}>
+              <button
+                type="button"
+                className={`cc-nav-item ${activeTab === 'inbox' ? 'active' : ''}`}
+                onClick={() => onSelectTab('inbox')}
+              >
+                <ShieldIcon size={15} />
+                <span style={{ flex: 1 }}>收件箱</span>
+                {pendingApprovalCount > 0 && <Badge tone="amber">{pendingApprovalCount}</Badge>}
+              </button>
+              <button
+                type="button"
+                className={`cc-nav-item ${activeTab === 'workbench' ? 'active' : ''}`}
+                onClick={() => onSelectTab('workbench')}
+              >
+                <ServerIcon size={15} />
+                <span>主工作台</span>
+              </button>
+              <button
+                type="button"
+                className={`cc-nav-item ${activeTab === 'quotas' ? 'active' : ''}`}
+                onClick={() => onSelectTab('quotas')}
+              >
+                <span>额度与切换</span>
+              </button>
               <button
                 type="button"
                 className={`cc-nav-item ${activeTab === 'terminal' ? 'active' : ''}`}
@@ -97,38 +142,66 @@ export function AppShell({
             </div>
           </div>
 
+          <div>
+            <div className="cc-nav-section-title">宿主机</div>
+            <div style={{ display: 'grid', gap: 3 }}>
+              {activeHosts.map((h) => (
+                <button
+                  key={h.id}
+                  type="button"
+                  className={`cc-nav-item ${selectedHostId === h.id ? 'active' : ''}`}
+                  onClick={() => onSelectHost(h.id)}
+                >
+                  <StatusDot status={h.online ? 'online' : 'offline'} />
+                  <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {h.name}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div style={{ flex: 1 }}>
-            <div className="cc-nav-section-title">已配对主机</div>
-            {activeHosts.length === 0 ? (
-              <div style={{ padding: '6px 8px', fontSize: 12, color: 'var(--dim)' }}>
-                暂无主机，请在「设置」生成配对码。
+            <div className="cc-nav-section-title" style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span>项目与任务 ({tasks.length})</span>
+            </div>
+            {projects.length === 0 && tasks.length === 0 ? (
+              <div style={{ padding: '4px 8px', fontSize: 12, color: 'var(--dim)' }}>
+                点击右上角「+ 新建任务」登记项目并启动工作流。
               </div>
             ) : (
-              <div style={{ display: 'grid', gap: 4 }}>
-                {activeHosts.map((h) => (
+              <div style={{ display: 'grid', gap: 6 }}>
+                {tasks.slice(0, 12).map((t) => (
                   <button
-                    key={h.id}
+                    key={t.id}
                     type="button"
-                    className={`cc-nav-item ${selectedHostId === h.id ? 'active' : ''}`}
-                    onClick={() => onSelectHost(h.id)}
+                    className={`cc-nav-item ${selectedTaskId === t.id && activeTab === 'workbench' ? 'active' : ''}`}
+                    onClick={() => {
+                      onSelectTask(t.id);
+                      onSelectTab('workbench');
+                    }}
+                    style={{ alignItems: 'flex-start', flexDirection: 'column', gap: 3 }}
                   >
-                    <StatusDot status={h.online ? 'online' : 'offline'} />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div
-                        style={{
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          color: 'var(--ink)',
-                          fontSize: 12.5,
-                        }}
-                      >
-                        {h.name}
-                      </div>
-                      <div style={{ fontSize: 11, color: 'var(--dim)' }}>
-                        {h.os}/{h.arch} · {h.clis?.filter((c) => c.installed).length ?? 0} CLIs
-                      </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, width: '100%' }}>
+                      <HarnessBadge kind={t.harness} />
+                      <span style={{ fontSize: 12, color: 'var(--ink)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+                        {t.title}
+                      </span>
+                      <StatusDot
+                        status={
+                          t.status === 'waiting_approval'
+                            ? 'amber'
+                            : t.status === 'running'
+                              ? 'online'
+                              : t.status === 'failed'
+                                ? 'red'
+                                : 'offline'
+                        }
+                      />
                     </div>
+                    <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                      {t.branchName || t.status}
+                    </span>
                   </button>
                 ))}
               </div>
@@ -139,30 +212,43 @@ export function AppShell({
         <main className="cc-main">{children}</main>
       </div>
 
-      <nav className="cc-mobile-tabbar" aria-label="主导航">
+      {/* iOS Mobile 5-Tab Bar aligned with design/CC-AGENT.html */}
+      <nav className="cc-mobile-tabbar" aria-label="底部导航">
         <button
           type="button"
-          className={`cc-mobile-tab ${activeTab === 'terminal' ? 'active' : ''}`}
-          onClick={() => onSelectTab('terminal')}
+          className={`cc-mobile-tab ${activeTab === 'inbox' ? 'active' : ''}`}
+          onClick={() => onSelectTab('inbox')}
         >
-          <TerminalIcon size={18} />
-          <span>终端</span>
+          <ShieldIcon size={18} />
+          <span>收件箱{pendingApprovalCount > 0 ? `(${pendingApprovalCount})` : ''}</span>
         </button>
         <button
           type="button"
-          className={`cc-mobile-tab ${activeTab === 'settings' ? 'active' : ''}`}
-          onClick={() => onSelectTab('settings')}
+          className={`cc-mobile-tab ${activeTab === 'workbench' ? 'active' : ''}`}
+          onClick={() => onSelectTab('workbench')}
         >
           <ServerIcon size={18} />
-          <span>主机/设置</span>
+          <span>任务</span>
+        </button>
+        <button type="button" className="cc-mobile-tab" onClick={onOpenNewTask}>
+          <span style={{ fontSize: 18, fontWeight: 700, color: 'var(--blue)' }}>+</span>
+          <span>新建</span>
         </button>
         <button
           type="button"
-          className={`cc-mobile-tab ${activeTab === 'pwa' ? 'active' : ''}`}
-          onClick={() => onSelectTab('pwa')}
+          className={`cc-mobile-tab ${activeTab === 'quotas' ? 'active' : ''}`}
+          onClick={() => onSelectTab('quotas')}
         >
-          <PhoneIcon size={18} />
-          <span>主屏幕</span>
+          <TerminalIcon size={18} />
+          <span>额度</span>
+        </button>
+        <button
+          type="button"
+          className={`cc-mobile-tab ${activeTab === 'settings' || activeTab === 'pwa' ? 'active' : ''}`}
+          onClick={() => onSelectTab('settings')}
+        >
+          <SettingsIcon size={18} />
+          <span>我的</span>
         </button>
       </nav>
     </div>

@@ -23,9 +23,9 @@
 | `S04` | M0 | 跨平台 ConPTY/Unix PTY、`xterm.js`、PWA 壳与部署文档 | ✅ 已完成 | `c0fa114` | ConPTY+creack/pty、xterm.js、PWA 壳与部署文档 |
 | `S05` | M1 | 项目登记、Git Worktree、文件只读与离线排队 | ✅ 已完成 | `c3a904a` | 12 张 M1 表 + gitops worktree/diff/合并 + 离线队列 |
 | `S06` | M1 | 统一 Adapter 运行时 + Codex 适配器 | ✅ 已完成 | `d4acd95` | 晋升 rpc 复用器 + Adapter 管理器 + Codex app-server + Cloud 会话编排 |
-| `S07` | M1 | 四档权限引擎、审批挂起与 iOS Web Push | ✅ 已完成 | 待写入 | 四档策略+高危分类+挂起审批(绝不超时放行)+VAPID Web Push+审批弹层 |
-| `S08` | M1 | 桌面三栏工作台、Diff 行内评论与 iOS 收件箱 UI | 🚧 进行中 | — | — |
-| `S09` | M1 | Claude Code 适配器（`stream-json` + `stdio` 审批） | ⏳ 待开始 | — | 可与 `S10` 并行 |
+| `S07` | M1 | 四档权限引擎、审批挂起与 iOS Web Push | ✅ 已完成 | `8a8003d` | 四档策略+高危分类+挂起审批(绝不超时放行)+VAPID Web Push+审批弹层 |
+| `S08` | M1 | 桌面三栏工作台、Diff 行内评论与 iOS 收件箱 UI | ✅ 已完成 | 待写入 | 三栏工作台+统一/分栏 Diff+行内评论打包发回+iOS 左右滑收件箱+全文搜索+MD 导出 |
+| `S09` | M1 | Claude Code 适配器（`stream-json` + `stdio` 审批） | 🚧 进行中 | — | 可与 `S10` 并行 |
 | `S10` | M1 | 共享 Go ACP 内核 + Factory Droid 与 Antigravity 适配器 | ⏳ 待开始 | — | 可与 `S09` 并行 |
 | `S11` | M1 | 额度监控、三家 `opus-5.5` 等价组与一键切换 | ⏳ 待开始 | — | — |
 | `S12` | M1 | 四平台本地外部会话只读扫描导入 | ⏳ 待开始 | — | — |
