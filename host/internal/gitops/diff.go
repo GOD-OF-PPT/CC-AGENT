@@ -1,0 +1,305 @@
+package gitops
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"cc-agent/host/internal/protocol"
+)
+
+type DiffResult struct {
+	Files          []protocol.GitDiffFile `json:"files"`
+	TotalAdditions int64                  `json:"totalAdditions"`
+	TotalDeletions int64                  `json:"totalDeletions"`
+}
+
+type FileEntry struct {
+	Path  string `json:"path"`
+	IsDir bool   `json:"isDir"`
+	Size  int64  `json:"size"`
+}
+
+// ComputeDiff returns structured diffs for tracked changes (vs baseBranch or HEAD)
+// plus untracked files inside worktreePath (FR-REV-01).
+func ComputeDiff(worktreePath, baseBranch string) (*DiffResult, error) {
+	absWT, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return nil, err
+	}
+
+	diffTarget := "HEAD"
+	if strings.TrimSpace(baseBranch) != "" {
+		if mb, err := runGit(absWT, "merge-base", baseBranch, "HEAD"); err == nil && mb != "" {
+			diffTarget = mb
+		}
+	}
+
+	rawDiff, _ := runGit(absWT, "diff", "--no-color", "--unified=3", diffTarget)
+	files := parseUnifiedDiff(rawDiff)
+	seen := make(map[string]bool, len(files))
+	for _, f := range files {
+		seen[f.Path] = true
+	}
+
+	// Include untracked non-ignored files (excluding .agents/task/)
+	untrackedRaw, _ := runGit(absWT, "ls-files", "--others", "--exclude-standard")
+	for _, rel := range strings.Split(untrackedRaw, "\n") {
+		rel = strings.TrimSpace(rel)
+		if rel == "" || seen[rel] || strings.HasPrefix(rel, ".agents/task/") {
+			continue
+		}
+		full := filepath.Join(absWT, filepath.FromSlash(rel))
+		st, err := os.Stat(full)
+		if err != nil || st.IsDir() || st.Size() > 512*1024 {
+			continue
+		}
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		contentLines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+		if len(contentLines) > 0 && contentLines[len(contentLines)-1] == "" {
+			contentLines = contentLines[:len(contentLines)-1]
+		}
+		diffLines := make([]protocol.GitDiffLine, 0, len(contentLines))
+		for i, text := range contentLines {
+			diffLines = append(diffLines, protocol.GitDiffLine{
+				OldLine: 0,
+				NewLine: int64(i + 1),
+				Kind:    "add",
+				Text:    text,
+			})
+		}
+		files = append(files, protocol.GitDiffFile{
+			Path:      filepath.ToSlash(rel),
+			Status:    "added",
+			Additions: int64(len(diffLines)),
+			Deletions: 0,
+			Lines:     diffLines,
+		})
+	}
+
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+
+	var totalAdd, totalDel int64
+	for _, f := range files {
+		totalAdd += f.Additions
+		totalDel += f.Deletions
+	}
+	return &DiffResult{
+		Files:          files,
+		TotalAdditions: totalAdd,
+		TotalDeletions: totalDel,
+	}, nil
+}
+
+func parseUnifiedDiff(raw string) []protocol.GitDiffFile {
+	if strings.TrimSpace(raw) == "" {
+		return []protocol.GitDiffFile{}
+	}
+	var files []protocol.GitDiffFile
+	var current *protocol.GitDiffFile
+	var oldLine, newLine int64
+
+	flush := func() {
+		if current != nil {
+			if current.Lines == nil {
+				current.Lines = []protocol.GitDiffLine{}
+			}
+			files = append(files, *current)
+			current = nil
+		}
+	}
+
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(line, "diff --git ") {
+			flush()
+			parts := strings.Fields(line)
+			filePath := "unknown"
+			if len(parts) >= 4 {
+				filePath = strings.TrimPrefix(parts[3], "b/")
+			}
+			current = &protocol.GitDiffFile{
+				Path:   filePath,
+				Status: "modified",
+				Lines:  []protocol.GitDiffLine{},
+			}
+			continue
+		}
+		if current == nil {
+			continue
+		}
+		if strings.HasPrefix(line, "new file mode") {
+			current.Status = "added"
+			continue
+		}
+		if strings.HasPrefix(line, "deleted file mode") {
+			current.Status = "deleted"
+			continue
+		}
+		if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "index ") {
+			continue
+		}
+		if strings.HasPrefix(line, "@@ ") {
+			oldLine, newLine = parseHunkHeader(line)
+			current.Lines = append(current.Lines, protocol.GitDiffLine{
+				OldLine: 0,
+				NewLine: 0,
+				Kind:    "hunk",
+				Text:    line,
+			})
+			continue
+		}
+		if strings.HasPrefix(line, "+") {
+			current.Additions++
+			current.Lines = append(current.Lines, protocol.GitDiffLine{
+				OldLine: 0,
+				NewLine: newLine,
+				Kind:    "add",
+				Text:    line[1:],
+			})
+			newLine++
+		} else if strings.HasPrefix(line, "-") {
+			current.Deletions++
+			current.Lines = append(current.Lines, protocol.GitDiffLine{
+				OldLine: oldLine,
+				NewLine: 0,
+				Kind:    "del",
+				Text:    line[1:],
+			})
+			oldLine++
+		} else if strings.HasPrefix(line, " ") {
+			current.Lines = append(current.Lines, protocol.GitDiffLine{
+				OldLine: oldLine,
+				NewLine: newLine,
+				Kind:    "ctx",
+				Text:    line[1:],
+			})
+			oldLine++
+			newLine++
+		}
+	}
+	flush()
+	return files
+}
+
+func parseHunkHeader(header string) (int64, int64) {
+	// Format: @@ -12,4 +15,7 @@
+	var oldStart, newStart int64 = 1, 1
+	fields := strings.Fields(header)
+	for _, f := range fields {
+		if strings.HasPrefix(f, "-") && len(f) > 1 {
+			num := strings.SplitN(f[1:], ",", 2)[0]
+			if v, err := strconv.ParseInt(num, 10, 64); err == nil {
+				oldStart = v
+			}
+		} else if strings.HasPrefix(f, "+") && len(f) > 1 {
+			num := strings.SplitN(f[1:], ",", 2)[0]
+			if v, err := strconv.ParseInt(num, 10, 64); err == nil {
+				newStart = v
+			}
+		}
+	}
+	return oldStart, newStart
+}
+
+// ListFiles returns read-only workspace files (skipping .git & node_modules).
+func ListFiles(worktreePath, subPath string) ([]FileEntry, error) {
+	absWT, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return nil, err
+	}
+	root := absWT
+	if strings.TrimSpace(subPath) != "" {
+		cand := filepath.Clean(filepath.Join(absWT, filepath.FromSlash(subPath)))
+		if !isWithinRoot(absWT, cand) {
+			return nil, errors.New("path escapes worktree root")
+		}
+		root = cand
+	}
+
+	out := make([]FileEntry, 0, 64)
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if p == root {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() && (name == ".git" || name == "node_modules" || name == "dist" || name == ".next") {
+			return filepath.SkipDir
+		}
+		rel, rerr := filepath.Rel(absWT, p)
+		if rerr != nil {
+			return nil
+		}
+		var sz int64
+		if !d.IsDir() {
+			if info, ierr := d.Info(); ierr == nil {
+				sz = info.Size()
+			}
+		}
+		out = append(out, FileEntry{
+			Path:  filepath.ToSlash(rel),
+			IsDir: d.IsDir(),
+			Size:  sz,
+		})
+		if len(out) >= 500 {
+			return fs.SkipAll
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, fs.SkipAll) {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ReadFile reads a text file safely confined inside worktreePath (max 512KB).
+func ReadFile(worktreePath, relPath string) (map[string]any, error) {
+	absWT, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return nil, err
+	}
+	target := filepath.Clean(filepath.Join(absWT, filepath.FromSlash(relPath)))
+	if !isWithinRoot(absWT, target) {
+		return nil, errors.New("path escapes worktree root")
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		return nil, err
+	}
+	if st.IsDir() {
+		return nil, errors.New("target is a directory")
+	}
+	const maxBytes = 512 * 1024
+	truncated := st.Size() > maxBytes
+	f, err := os.Open(target)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	buf := make([]byte, min(int(st.Size()), maxBytes))
+	n, _ := f.Read(buf)
+	return map[string]any{
+		"path":      filepath.ToSlash(relPath),
+		"content":   string(buf[:n]),
+		"size":      st.Size(),
+		"truncated": truncated,
+	}, nil
+}
+
+func isWithinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}

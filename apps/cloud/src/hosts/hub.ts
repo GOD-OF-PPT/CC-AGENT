@@ -5,6 +5,7 @@ import {
   createWSFrame,
   type AckFrame,
   type CloudWelcomePayload,
+  type GitResponsePayload,
   type HostHeartbeatPayload,
   type HostHelloPayload,
   type HostStatusEvent,
@@ -30,6 +31,14 @@ export interface ClientConnection {
 
 export type ClientFrameHandler = (client: ClientConnection, frame: WSFrame) => Promise<void> | void;
 export type HostFrameHandler = (hostId: string, frame: WSFrame) => Promise<void> | void;
+export type HostEventListener = (hostId: string, env: SequencedEventEnvelope) => Promise<void> | void;
+export type HostOnlineListener = (hostId: string) => Promise<void> | void;
+
+interface PendingRpc {
+  resolve: (frame: WSFrame) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
@@ -57,8 +66,11 @@ export class HostHub {
   private readonly clientWss = new WebSocketServer({ noServer: true });
   private readonly hostSockets = new Map<string, WebSocket>();
   private readonly clients = new Map<string, ClientConnection>();
+  private readonly pendingRpcs = new Map<string, PendingRpc>();
+  private readonly hostEventListeners: HostEventListener[] = [];
+  private readonly hostOnlineListeners: HostOnlineListener[] = [];
+  private readonly hostFrameHandlers: HostFrameHandler[] = [];
   private onClientFrame: ClientFrameHandler | null = null;
-  private onHostFrame: HostFrameHandler | null = null;
 
   constructor(db: AppDb) {
     this.db = db;
@@ -69,7 +81,15 @@ export class HostHub {
   }
 
   setHostFrameHandler(handler: HostFrameHandler): void {
-    this.onHostFrame = handler;
+    this.hostFrameHandlers.push(handler);
+  }
+
+  onHostEvent(listener: HostEventListener): void {
+    this.hostEventListeners.push(listener);
+  }
+
+  onHostOnline(listener: HostOnlineListener): void {
+    this.hostOnlineListeners.push(listener);
   }
 
   attach(server: http.Server): void {
@@ -92,6 +112,45 @@ export class HostHub {
     return true;
   }
 
+  /**
+   * Sends a correlated RPC frame to an online Host and awaits a matching response
+   * frame bearing the same `id` (e.g. `git.response` or `session.response`).
+   */
+  requestHost<T = unknown>(hostId: string, frame: WSFrame, timeoutMs = 25_000): Promise<T> {
+    const id = frame.id || `rpc_${crypto.randomUUID().replace(/-/g, '')}`;
+    const outgoing: WSFrame = { ...frame, id };
+
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(id);
+        reject(new Error(`Host RPC ${frame.type} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingRpcs.set(id, {
+        resolve: (respFrame) => {
+          clearTimeout(timer);
+          const payload = (respFrame.payload ?? {}) as Partial<GitResponsePayload>;
+          if (payload.ok === false) {
+            reject(new Error(payload.error || `Host RPC ${frame.type} failed`));
+            return;
+          }
+          resolve((payload.data !== undefined ? payload.data : respFrame.payload) as T);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+        timer,
+      });
+
+      if (!this.sendToHost(hostId, outgoing)) {
+        clearTimeout(timer);
+        this.pendingRpcs.delete(id);
+        reject(new Error(`Host ${hostId} is offline`));
+      }
+    });
+  }
+
   sendToClient(clientId: string, frame: WSFrame): boolean {
     const client = this.clients.get(clientId);
     if (!client || client.ws.readyState !== WebSocket.OPEN) {
@@ -110,10 +169,6 @@ export class HostHub {
     }
   }
 
-  /**
-   * Immediately closes a host's live WSS socket with 4001 (token_revoked) so
-   * cc-host stops reconnecting (FR-SEC-05).
-   */
   async disconnectHost(hostId: string, reason = 'token_revoked'): Promise<void> {
     const ws = this.hostSockets.get(hostId);
     this.hostSockets.delete(hostId);
@@ -138,9 +193,6 @@ export class HostHub {
     );
   }
 
-  /**
-   * Simulates a transient network disconnect (1012) so host will reconnect & replay.
-   */
   dropHostConnectionForReconnect(hostId: string): boolean {
     const ws = this.hostSockets.get(hostId);
     if (!ws) return false;
@@ -149,6 +201,11 @@ export class HostHub {
   }
 
   async closeAll(): Promise<void> {
+    for (const pending of this.pendingRpcs.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error('server shutting down'));
+    }
+    this.pendingRpcs.clear();
     for (const ws of this.hostSockets.values()) {
       try {
         ws.close(1001, 'server_shutdown');
@@ -288,6 +345,16 @@ export class HostHub {
       return;
     }
 
+    // Correlated RPC responses
+    if ((frame.type === 'git.response' || frame.type === 'session.response') && frame.id) {
+      const pending = this.pendingRpcs.get(frame.id);
+      if (pending) {
+        this.pendingRpcs.delete(frame.id);
+        pending.resolve(frame);
+      }
+      return;
+    }
+
     switch (frame.type) {
       case 'host.hello': {
         const payload = (frame.payload ?? {}) as Partial<HostHelloPayload>;
@@ -332,6 +399,11 @@ export class HostHub {
             clis: Array.isArray(payload.clis) ? payload.clis : undefined,
           }),
         );
+
+        // Notify listeners (e.g., offline queue auto-dispatch)
+        for (const listener of this.hostOnlineListeners) {
+          void Promise.resolve(listener(hostId)).catch(() => {});
+        }
         return;
       }
 
@@ -371,7 +443,6 @@ export class HostHub {
           return;
         }
 
-        // Idempotent insert keyed on (host_id, seq) prevents duplicates on replay
         await this.db
           .insert(hostEvents)
           .values({
@@ -396,13 +467,26 @@ export class HostHub {
           ws.send(JSON.stringify(createWSFrame<AckFrame>('cloud.ack', { ackSeq: nextAck }, { ackSeq: nextAck })));
         }
 
+        const fullEnv: SequencedEventEnvelope = {
+          seq,
+          hostId,
+          sessionId: env.sessionId,
+          taskId: env.taskId,
+          eventType: env.eventType ?? 'status',
+          ts: env.ts ?? frame.ts,
+          payload: env.payload,
+        };
+        for (const listener of this.hostEventListeners) {
+          await Promise.resolve(listener(hostId, fullEnv)).catch(() => {});
+        }
+
         this.broadcastToClients(frame);
         return;
       }
 
       default: {
-        if (this.onHostFrame) {
-          await this.onHostFrame(hostId, frame);
+        for (const handler of this.hostFrameHandlers) {
+          await handler(hostId, frame);
         }
       }
     }

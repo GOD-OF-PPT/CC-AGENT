@@ -19,6 +19,7 @@ export interface DbHandle {
 }
 
 const SCHEMA_STATEMENTS: readonly string[] = [
+  // M0 Tables
   `CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
@@ -95,6 +96,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   );`,
   `CREATE UNIQUE INDEX IF NOT EXISTS uq_host_events_host_seq ON host_events(host_id, seq);`,
   `CREATE INDEX IF NOT EXISTS idx_host_events_session_id ON host_events(session_id);`,
+  `CREATE INDEX IF NOT EXISTS idx_host_events_task_id ON host_events(task_id);`,
   `CREATE TABLE IF NOT EXISTS audit_logs (
     id TEXT PRIMARY KEY,
     actor TEXT NOT NULL,
@@ -108,6 +110,166 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   );`,
   `CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);`,
   `CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);`,
+
+  // M1 Tables
+  `CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    repo_path TEXT NOT NULL,
+    default_branch TEXT NOT NULL DEFAULT 'main',
+    safe_commands_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_projects_host_id ON projects(host_id);`,
+  `CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'queued',
+    mode TEXT NOT NULL DEFAULT 'worktree',
+    branch_name TEXT,
+    worktree_path TEXT,
+    base_branch TEXT NOT NULL DEFAULT 'main',
+    harness TEXT NOT NULL DEFAULT 'codex',
+    model TEXT NOT NULL DEFAULT 'gpt-6.2-sol',
+    effort TEXT NOT NULL DEFAULT 'xhigh',
+    permission_level TEXT NOT NULL DEFAULT 'auto_in_worktree',
+    queue_order INTEGER NOT NULL DEFAULT 0,
+    queued_offline BOOLEAN NOT NULL DEFAULT FALSE,
+    archived_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id);`,
+  `CREATE INDEX IF NOT EXISTS idx_tasks_host_id ON tasks(host_id);`,
+  `CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);`,
+  `CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    harness TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT '',
+    permission_level TEXT NOT NULL DEFAULT 'auto_in_worktree',
+    external_thread_id TEXT,
+    status TEXT NOT NULL DEFAULT 'starting',
+    parent_session_id TEXT,
+    handoff_summary TEXT,
+    token_usage_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ended_at TIMESTAMPTZ
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_task_id ON sessions(task_id);`,
+  `CREATE TABLE IF NOT EXISTS diff_comments (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    file_path TEXT NOT NULL,
+    line_number INTEGER NOT NULL,
+    side TEXT NOT NULL DEFAULT 'new',
+    body TEXT NOT NULL,
+    sent_to_agent BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_diff_comments_task_id ON diff_comments(task_id);`,
+  `CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    file_path TEXT,
+    mime_type TEXT,
+    content_text TEXT,
+    meta_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_artifacts_task_id ON artifacts(task_id);`,
+  `CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    harness TEXT NOT NULL,
+    rpc_request_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    command_text TEXT,
+    file_path TEXT,
+    raw_input_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'pending',
+    decision_note TEXT,
+    requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    resolved_at TIMESTAMPTZ
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_approvals_task_id ON approvals(task_id);`,
+  `CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);`,
+  `CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    user_agent TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_push_subs_user_id ON push_subscriptions(user_id);`,
+  `CREATE TABLE IF NOT EXISTS model_catalogs (
+    id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    harness TEXT NOT NULL,
+    models_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_model_catalogs_host_harness ON model_catalogs(host_id, harness);`,
+  `CREATE TABLE IF NOT EXISTS model_groups (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    members_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE TABLE IF NOT EXISTS quota_states (
+    id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    harness TEXT NOT NULL,
+    model_key TEXT NOT NULL,
+    used_percent DOUBLE PRECISION,
+    status TEXT NOT NULL DEFAULT 'unknown',
+    reset_at TIMESTAMPTZ,
+    source TEXT NOT NULL DEFAULT 'passive',
+    detail_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_quota_states_host_harness_model ON quota_states(host_id, harness, model_key);`,
+  `CREATE TABLE IF NOT EXISTS executor_switches (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    from_session_id TEXT,
+    to_session_id TEXT,
+    from_harness TEXT NOT NULL,
+    to_harness TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    handoff_markdown TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_executor_switches_task_id ON executor_switches(task_id);`,
+  `CREATE TABLE IF NOT EXISTS external_sessions (
+    id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    harness TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    cwd TEXT,
+    updated_at_ext TIMESTAMPTZ NOT NULL,
+    active_writing BOOLEAN NOT NULL DEFAULT FALSE,
+    summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_external_sessions_host_harness_ext ON external_sessions(host_id, harness, external_id);`,
 ];
 
 export async function createDb(databaseUrl = process.env.DATABASE_URL): Promise<DbHandle> {

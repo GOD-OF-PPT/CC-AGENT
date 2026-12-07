@@ -21,8 +21,8 @@
 | `S02` | M0 | Passkey/TOTP 单用户强认证、审计日志、设计系统基座 | ✅ 已完成 | `fd4327f` | Passkey+TOTP+恢复码+CSRF+只读审计+双主题 |
 | `S03` | M0 | Go Host 服务化、配对码、令牌吊销与 WSS 保活重放 | ✅ 已完成 | `7b204b3` | 晋升 redact/guard/power + WSS 重放 + 设置页 |
 | `S04` | M0 | 跨平台 ConPTY/Unix PTY、`xterm.js`、PWA 壳与部署文档 | ✅ 已完成 | `c0fa114` | ConPTY+creack/pty、xterm.js、PWA 壳与部署文档 |
-| `S05` | M1 | 项目登记、Git Worktree、文件只读与离线排队 | 🚧 进行中 | — | — |
-| `S06` | M1 | 统一 Adapter 运行时 + Codex 适配器 | ⏳ 待开始 | — | — |
+| `S05` | M1 | 项目登记、Git Worktree、文件只读与离线排队 | ✅ 已完成 | 待写入 | 12 张 M1 表 + gitops worktree/diff/合并 + 离线队列 |
+| `S06` | M1 | 统一 Adapter 运行时 + Codex 适配器 | 🚧 进行中 | — | — |
 | `S07` | M1 | 四档权限引擎、审批挂起与 iOS Web Push | ⏳ 待开始 | — | — |
 | `S08` | M1 | 桌面三栏工作台、Diff 行内评论与 iOS 收件箱 UI | ⏳ 待开始 | — | — |
 | `S09` | M1 | Claude Code 适配器（`stream-json` + `stdio` 审批） | ⏳ 待开始 | — | 可与 `S10` 并行 |

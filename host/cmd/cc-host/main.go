@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"cc-agent/host/internal/config"
+	"cc-agent/host/internal/gitops"
 	"cc-agent/host/internal/guard"
 	"cc-agent/host/internal/power"
 	"cc-agent/host/internal/protocol"
@@ -263,6 +264,13 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 				if err := json.Unmarshal(frame.Payload, &cmd); err == nil {
 					_ = ptyMgr.Close(cmd.PtyID)
 				}
+			case protocol.WSFrameTypeGitWorktreeCreate,
+				protocol.WSFrameTypeGitWorktreeDiff,
+				protocol.WSFrameTypeGitWorktreeFiles,
+				protocol.WSFrameTypeGitWorktreeReadFile,
+				protocol.WSFrameTypeGitWorktreeFinish,
+				protocol.WSFrameTypeGitWriteHandoff:
+				handleGitCommand(client, frame)
 			}
 		},
 	})
@@ -308,6 +316,83 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 		return nil
 	}
 	return err
+}
+
+func handleGitCommand(client *transport.Client, frame protocol.WSFrame) {
+	sendResp := func(ok bool, data any, err error) {
+		resp := protocol.GitResponsePayload{Ok: ok}
+		if err != nil {
+			resp.Error = err.Error()
+		}
+		if data != nil {
+			if raw, merr := json.Marshal(data); merr == nil {
+				resp.Data = raw
+			}
+		}
+		rawPayload, _ := json.Marshal(resp)
+		_ = client.SendFrame(protocol.WSFrame{
+			Type:    protocol.WSFrameTypeGitResponse,
+			ID:      frame.ID,
+			TS:      time.Now().UTC().Format(time.RFC3339Nano),
+			Payload: rawPayload,
+		})
+	}
+
+	switch frame.Type {
+	case protocol.WSFrameTypeGitWorktreeCreate:
+		var cmd protocol.WorktreeCreateCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.CreateWorktree(cmd.RepoPath, cmd.TaskID, cmd.BaseBranch, string(cmd.Mode))
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitWorktreeDiff:
+		var cmd protocol.WorktreeDiffCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.ComputeDiff(cmd.WorktreePath, cmd.BaseBranch)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitWorktreeFiles:
+		var cmd protocol.WorktreeFilesCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.ListFiles(cmd.WorktreePath, cmd.SubPath)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitWorktreeReadFile:
+		var cmd protocol.WorktreeReadFileCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.ReadFile(cmd.WorktreePath, cmd.RelPath)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitWorktreeFinish:
+		var cmd protocol.WorktreeFinishCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.FinishWorktree(cmd.RepoPath, cmd.WorktreePath, cmd.BranchName, cmd.BaseBranch, cmd.Action, cmd.CommitMessage)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitWriteHandoff:
+		var cmd protocol.WriteHandoffCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		filePath, err := gitops.WriteHandoff(cmd.WorktreePath, cmd.Content)
+		sendResp(err == nil, map[string]string{"path": filePath}, err)
+	}
 }
 
 func cmdService(args []string) error {

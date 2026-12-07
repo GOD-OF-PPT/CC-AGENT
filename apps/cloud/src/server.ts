@@ -5,6 +5,7 @@ import { createApp } from './app.js';
 import { createDb, type DbHandle } from './db/index.js';
 import { HostHub } from './hosts/hub.js';
 import { PtyRelay } from './pty/relay.js';
+import { TaskService } from './tasks/service.js';
 
 export interface CloudServerOptions {
   port?: number;
@@ -49,10 +50,12 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const hub = new HostHub(dbHandle.db);
   const ptyRelay = new PtyRelay(dbHandle.db, hub);
   ptyRelay.attach();
+  const taskService = new TaskService(dbHandle.db, hub);
 
   const app = createApp({
     dbHandle,
     hub,
+    taskService,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),

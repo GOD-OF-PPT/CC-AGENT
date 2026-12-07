@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "CC-AGENT Cross-Language Protocol",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "enums": {
     "HarnessKind": [
       "codex",
@@ -21,6 +21,34 @@
       "warning",
       "exhausted",
       "unknown"
+    ],
+    "TaskStatus": [
+      "queued",
+      "plan_review",
+      "running",
+      "waiting_approval",
+      "review",
+      "completed",
+      "failed",
+      "cancelled"
+    ],
+    "WorktreeMode": [
+      "worktree",
+      "main_dir"
+    ],
+    "SessionStatus": [
+      "starting",
+      "running",
+      "waiting_approval",
+      "idle",
+      "interrupted",
+      "completed",
+      "failed"
+    ],
+    "ApprovalDecisionKind": [
+      "allow_once",
+      "deny",
+      "deny_with_note"
     ],
     "UnifiedEventType": [
       "message",
@@ -45,8 +73,28 @@
       "pty.resize",
       "pty.close",
       "pty.output",
+      "git.worktree.create",
+      "git.worktree.diff",
+      "git.worktree.files",
+      "git.worktree.read_file",
+      "git.worktree.finish",
+      "git.write_handoff",
+      "git.response",
+      "session.start",
+      "session.send",
+      "session.interrupt",
+      "session.approve",
+      "session.set_model",
+      "session.set_permission",
+      "session.response",
+      "quota.poll",
+      "quota.report",
+      "external.scan",
+      "external.report",
       "client.subscribe",
       "host.status",
+      "task.updated",
+      "approval.updated",
       "error"
     ]
   },
@@ -188,6 +236,155 @@
         { "name": "lastSeenAt", "type": "string", "required": false },
         { "name": "metrics", "type": "HostMetrics", "required": false },
         { "name": "clis", "type": "CLIProbeInfo[]", "required": false }
+      ]
+    },
+    "WorktreeCreateCommand": {
+      "description": "Create an isolated git worktree (or bind main_dir) for a task.",
+      "fields": [
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "repoPath", "type": "string", "required": true },
+        { "name": "baseBranch", "type": "string", "required": false },
+        { "name": "mode", "type": "WorktreeMode", "required": true }
+      ]
+    },
+    "WorktreeDiffCommand": {
+      "description": "Compute structured diff inside a task worktree against baseBranch.",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "baseBranch", "type": "string", "required": false }
+      ]
+    },
+    "WorktreeFilesCommand": {
+      "description": "List read-only files in a worktree.",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "subPath", "type": "string", "required": false }
+      ]
+    },
+    "WorktreeReadFileCommand": {
+      "description": "Read a single text file inside a worktree.",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "relPath", "type": "string", "required": true }
+      ]
+    },
+    "WorktreeFinishCommand": {
+      "description": "Commit, merge to baseBranch, or discard and clean up a task worktree.",
+      "fields": [
+        { "name": "repoPath", "type": "string", "required": true },
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "branchName", "type": "string", "required": true },
+        { "name": "baseBranch", "type": "string", "required": true },
+        { "name": "action", "type": "string", "required": true },
+        { "name": "commitMessage", "type": "string", "required": false }
+      ]
+    },
+    "WriteHandoffCommand": {
+      "description": "Write .agents/task/handoff.md into a worktree before cross-executor switch.",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "content", "type": "string", "required": true }
+      ]
+    },
+    "GitDiffLine": {
+      "description": "A single unified diff line.",
+      "fields": [
+        { "name": "oldLine", "type": "integer", "required": true },
+        { "name": "newLine", "type": "integer", "required": true },
+        { "name": "kind", "type": "string", "required": true },
+        { "name": "text", "type": "string", "required": true }
+      ]
+    },
+    "GitDiffFile": {
+      "description": "Structured diff summary and lines for a single changed file.",
+      "fields": [
+        { "name": "path", "type": "string", "required": true },
+        { "name": "status", "type": "string", "required": true },
+        { "name": "additions", "type": "integer", "required": true },
+        { "name": "deletions", "type": "integer", "required": true },
+        { "name": "lines", "type": "GitDiffLine[]", "required": true }
+      ]
+    },
+    "GitResponsePayload": {
+      "description": "Correlated RPC response for git.* commands.",
+      "fields": [
+        { "name": "ok", "type": "boolean", "required": true },
+        { "name": "error", "type": "string", "required": false },
+        { "name": "data", "type": "json", "required": false }
+      ]
+    },
+    "AttachmentPayload": {
+      "description": "Inline base64 attachment staged by Host into .agents/task/attachments/.",
+      "fields": [
+        { "name": "name", "type": "string", "required": true },
+        { "name": "mimeType", "type": "string", "required": true },
+        { "name": "dataBase64", "type": "string", "required": true }
+      ]
+    },
+    "SessionStartCommand": {
+      "description": "Start or resume an AI CLI harness session inside a worktree.",
+      "fields": [
+        { "name": "sessionId", "type": "string", "required": true },
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "harness", "type": "HarnessKind", "required": true },
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "model", "type": "string", "required": false },
+        { "name": "effort", "type": "string", "required": false },
+        { "name": "permissionLevel", "type": "PermissionLevel", "required": true },
+        { "name": "safeCommands", "type": "string[]", "required": false },
+        { "name": "resumeThreadId", "type": "string", "required": false },
+        { "name": "initialPrompt", "type": "string", "required": false },
+        { "name": "attachments", "type": "AttachmentPayload[]", "required": false }
+      ]
+    },
+    "SessionSendCommand": {
+      "description": "Send a user turn to an active session.",
+      "fields": [
+        { "name": "sessionId", "type": "string", "required": true },
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "prompt", "type": "string", "required": true },
+        { "name": "attachments", "type": "AttachmentPayload[]", "required": false }
+      ]
+    },
+    "SessionInterruptCommand": {
+      "description": "Interrupt a running agent turn.",
+      "fields": [
+        { "name": "sessionId", "type": "string", "required": true },
+        { "name": "taskId", "type": "string", "required": true }
+      ]
+    },
+    "ApprovalDecisionCommand": {
+      "description": "User approval decision dispatched from Cloud to Host.",
+      "fields": [
+        { "name": "approvalId", "type": "string", "required": true },
+        { "name": "sessionId", "type": "string", "required": true },
+        { "name": "rpcRequestId", "type": "string", "required": true },
+        { "name": "decision", "type": "ApprovalDecisionKind", "required": true },
+        { "name": "note", "type": "string", "required": false }
+      ]
+    },
+    "QuotaSnapshotItem": {
+      "description": "Quota telemetry item reported by Host for a harness/model.",
+      "fields": [
+        { "name": "harness", "type": "HarnessKind", "required": true },
+        { "name": "modelKey", "type": "string", "required": true },
+        { "name": "usedPercent", "type": "number", "required": false },
+        { "name": "status", "type": "QuotaStatus", "required": true },
+        { "name": "resetAt", "type": "string", "required": false },
+        { "name": "source", "type": "string", "required": true },
+        { "name": "detail", "type": "json", "required": false }
+      ]
+    },
+    "ExternalSessionSummary": {
+      "description": "Sanitized read-only metadata for a local CLI conversation discovered by Host.",
+      "fields": [
+        { "name": "harness", "type": "HarnessKind", "required": true },
+        { "name": "externalId", "type": "string", "required": true },
+        { "name": "title", "type": "string", "required": true },
+        { "name": "cwd", "type": "string", "required": false },
+        { "name": "updatedAt", "type": "string", "required": true },
+        { "name": "activeWriting", "type": "boolean", "required": true },
+        { "name": "snippet", "type": "string", "required": false }
       ]
     }
   }

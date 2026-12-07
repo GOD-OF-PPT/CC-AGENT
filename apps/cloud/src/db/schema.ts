@@ -1,6 +1,7 @@
 import {
   bigint,
   boolean,
+  doublePrecision,
   index,
   integer,
   jsonb,
@@ -9,6 +10,8 @@ import {
   timestamp,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
+
+// ================= M0 Tables =================
 
 export const users = pgTable('users', {
   id: text('id').primaryKey(),
@@ -44,7 +47,7 @@ export const credentials = pgTable(
 export const authSessions = pgTable(
   'auth_sessions',
   {
-    id: text('id').primaryKey(), // sha256(sessionToken)
+    id: text('id').primaryKey(),
     userId: text('user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
@@ -60,7 +63,7 @@ export const authSessions = pgTable(
 export const webauthnChallenges = pgTable('webauthn_challenges', {
   id: text('id').primaryKey(),
   challenge: text('challenge').notNull(),
-  purpose: text('purpose').notNull(), // 'bootstrap' | 'register' | 'login'
+  purpose: text('purpose').notNull(),
   userId: text('user_id'),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -109,6 +112,7 @@ export const hostEvents = pgTable(
   (table) => [
     uniqueIndex('uq_host_events_host_seq').on(table.hostId, table.seq),
     index('idx_host_events_session_id').on(table.sessionId),
+    index('idx_host_events_task_id').on(table.taskId),
   ],
 );
 
@@ -131,6 +135,251 @@ export const auditLogs = pgTable(
   ],
 );
 
+// ================= M1 Tables =================
+
+export const projects = pgTable(
+  'projects',
+  {
+    id: text('id').primaryKey(),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    repoPath: text('repo_path').notNull(),
+    defaultBranch: text('default_branch').notNull().default('main'),
+    safeCommandsJson: jsonb('safe_commands_json').$type<string[]>().notNull().default([]),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_projects_host_id').on(table.hostId)],
+);
+
+export const tasks = pgTable(
+  'tasks',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    title: text('title').notNull(),
+    description: text('description').notNull().default(''),
+    status: text('status').notNull().default('queued'),
+    mode: text('mode').notNull().default('worktree'), // 'worktree' | 'main_dir'
+    branchName: text('branch_name'),
+    worktreePath: text('worktree_path'),
+    baseBranch: text('base_branch').notNull().default('main'),
+    harness: text('harness').notNull().default('codex'),
+    model: text('model').notNull().default('gpt-6.2-sol'),
+    effort: text('effort').notNull().default('xhigh'),
+    permissionLevel: text('permission_level').notNull().default('auto_in_worktree'),
+    queueOrder: integer('queue_order').notNull().default(0),
+    queuedOffline: boolean('queued_offline').notNull().default(false),
+    archivedAt: timestamp('archived_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_tasks_project_id').on(table.projectId),
+    index('idx_tasks_host_id').on(table.hostId),
+    index('idx_tasks_status').on(table.status),
+  ],
+);
+
+export const sessions = pgTable(
+  'sessions',
+  {
+    id: text('id').primaryKey(),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    harness: text('harness').notNull(),
+    model: text('model').notNull().default(''),
+    effort: text('effort').notNull().default(''),
+    permissionLevel: text('permission_level').notNull().default('auto_in_worktree'),
+    externalThreadId: text('external_thread_id'),
+    status: text('status').notNull().default('starting'),
+    parentSessionId: text('parent_session_id'),
+    handoffSummary: text('handoff_summary'),
+    tokenUsageJson: jsonb('token_usage_json').$type<Record<string, unknown>>().notNull().default({}),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+    endedAt: timestamp('ended_at', { withTimezone: true }),
+  },
+  (table) => [index('idx_sessions_task_id').on(table.taskId)],
+);
+
+export const diffComments = pgTable(
+  'diff_comments',
+  {
+    id: text('id').primaryKey(),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    filePath: text('file_path').notNull(),
+    lineNumber: integer('line_number').notNull(),
+    side: text('side').notNull().default('new'),
+    body: text('body').notNull(),
+    sentToAgent: boolean('sent_to_agent').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_diff_comments_task_id').on(table.taskId)],
+);
+
+export const artifacts = pgTable(
+  'artifacts',
+  {
+    id: text('id').primaryKey(),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    sessionId: text('session_id'),
+    kind: text('kind').notNull(), // 'diff' | 'file' | 'image' | 'log' | 'handoff'
+    title: text('title').notNull(),
+    filePath: text('file_path'),
+    mimeType: text('mime_type'),
+    contentText: text('content_text'),
+    metaJson: jsonb('meta_json').$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_artifacts_task_id').on(table.taskId)],
+);
+
+export const approvals = pgTable(
+  'approvals',
+  {
+    id: text('id').primaryKey(),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    sessionId: text('session_id').notNull(),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    harness: text('harness').notNull(),
+    rpcRequestId: text('rpc_request_id').notNull(),
+    category: text('category').notNull(),
+    title: text('title').notNull(),
+    commandText: text('command_text'),
+    filePath: text('file_path'),
+    rawInputJson: jsonb('raw_input_json').$type<unknown>().notNull().default({}),
+    status: text('status').notNull().default('pending'), // 'pending' | 'allowed' | 'denied'
+    decisionNote: text('decision_note'),
+    requestedAt: timestamp('requested_at', { withTimezone: true }).notNull().defaultNow(),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('idx_approvals_task_id').on(table.taskId),
+    index('idx_approvals_status').on(table.status),
+  ],
+);
+
+export const pushSubscriptions = pgTable(
+  'push_subscriptions',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    endpoint: text('endpoint').notNull().unique(),
+    p256dh: text('p256dh').notNull(),
+    auth: text('auth').notNull(),
+    userAgent: text('user_agent'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_push_subs_user_id').on(table.userId)],
+);
+
+export const modelCatalogs = pgTable(
+  'model_catalogs',
+  {
+    id: text('id').primaryKey(),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    harness: text('harness').notNull(),
+    modelsJson: jsonb('models_json').$type<unknown[]>().notNull().default([]),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('uq_model_catalogs_host_harness').on(table.hostId, table.harness)],
+);
+
+export const modelGroups = pgTable('model_groups', {
+  id: text('id').primaryKey(),
+  slug: text('slug').notNull().unique(),
+  name: text('name').notNull(),
+  kind: text('kind').notNull(), // 'equivalence' | 'fallback_chain'
+  membersJson: jsonb('members_json').$type<unknown[]>().notNull().default([]),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const quotaStates = pgTable(
+  'quota_states',
+  {
+    id: text('id').primaryKey(),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    harness: text('harness').notNull(),
+    modelKey: text('model_key').notNull(),
+    usedPercent: doublePrecision('used_percent'),
+    status: text('status').notNull().default('unknown'),
+    resetAt: timestamp('reset_at', { withTimezone: true }),
+    source: text('source').notNull().default('passive'),
+    detailJson: jsonb('detail_json').$type<Record<string, unknown>>().notNull().default({}),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_quota_states_host_harness_model').on(table.hostId, table.harness, table.modelKey),
+  ],
+);
+
+export const executorSwitches = pgTable(
+  'executor_switches',
+  {
+    id: text('id').primaryKey(),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    fromSessionId: text('from_session_id'),
+    toSessionId: text('to_session_id'),
+    fromHarness: text('from_harness').notNull(),
+    toHarness: text('to_harness').notNull(),
+    reason: text('reason').notNull(),
+    handoffMarkdown: text('handoff_markdown').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_executor_switches_task_id').on(table.taskId)],
+);
+
+export const externalSessions = pgTable(
+  'external_sessions',
+  {
+    id: text('id').primaryKey(),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    harness: text('harness').notNull(),
+    externalId: text('external_id').notNull(),
+    title: text('title').notNull(),
+    cwd: text('cwd'),
+    updatedAtExt: timestamp('updated_at_ext', { withTimezone: true }).notNull(),
+    activeWriting: boolean('active_writing').notNull().default(false),
+    summaryJson: jsonb('summary_json').$type<Record<string, unknown>>().notNull().default({}),
+    syncedAt: timestamp('synced_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_external_sessions_host_harness_ext').on(
+      table.hostId,
+      table.harness,
+      table.externalId,
+    ),
+  ],
+);
+
 export const schema = {
   users,
   credentials,
@@ -140,6 +389,18 @@ export const schema = {
   hosts,
   hostEvents,
   auditLogs,
+  projects,
+  tasks,
+  sessions,
+  diffComments,
+  artifacts,
+  approvals,
+  pushSubscriptions,
+  modelCatalogs,
+  modelGroups,
+  quotaStates,
+  executorSwitches,
+  externalSessions,
 };
 
 export type Schema = typeof schema;
@@ -147,4 +408,8 @@ export type UserRow = typeof users.$inferSelect;
 export type CredentialRow = typeof credentials.$inferSelect;
 export type HostRow = typeof hosts.$inferSelect;
 export type AuditLogRow = typeof auditLogs.$inferSelect;
+export type ProjectRow = typeof projects.$inferSelect;
+export type TaskRow = typeof tasks.$inferSelect;
+export type SessionRow = typeof sessions.$inferSelect;
+export type ApprovalRow = typeof approvals.$inferSelect;
 export { integer };

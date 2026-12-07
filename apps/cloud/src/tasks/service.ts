@@ -1,0 +1,301 @@
+import crypto from 'node:crypto';
+import {
+  createWSFrame,
+  type HarnessKind,
+  type PermissionLevel,
+  type WorktreeCreateCommand,
+  type WorktreeDiffCommand,
+  type WorktreeFilesCommand,
+  type WorktreeFinishCommand,
+  type WorktreeMode,
+  type WorktreeReadFileCommand,
+} from '@cc-agent/protocol';
+import { and, asc, eq } from 'drizzle-orm';
+import { recordAudit } from '../audit/service.js';
+import type { AppDb } from '../db/index.js';
+import { projects, tasks, type ProjectRow, type TaskRow } from '../db/schema.js';
+import type { HostHub } from '../hosts/hub.js';
+
+export type TaskDispatchedHook = (task: TaskRow, project: ProjectRow) => Promise<void> | void;
+
+export interface CreateTaskInput {
+  projectId: string;
+  title: string;
+  description?: string;
+  mode?: WorktreeMode;
+  baseBranch?: string;
+  harness?: HarnessKind;
+  model?: string;
+  effort?: string;
+  permissionLevel?: PermissionLevel;
+  autoStart?: boolean;
+  actor: string;
+  ip?: string;
+  userAgent?: string;
+}
+
+export class TaskService {
+  private readonly db: AppDb;
+  private readonly hub: HostHub;
+  private onTaskDispatched: TaskDispatchedHook | null = null;
+  private readonly drainingHosts = new Set<string>();
+
+  constructor(db: AppDb, hub: HostHub) {
+    this.db = db;
+    this.hub = hub;
+    this.hub.onHostOnline((hostId) => this.drainOfflineQueue(hostId));
+  }
+
+  setOnTaskDispatched(hook: TaskDispatchedHook): void {
+    this.onTaskDispatched = hook;
+  }
+
+  async createTask(input: CreateTaskInput): Promise<TaskRow> {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, input.projectId))
+      .limit(1);
+    if (!project) {
+      throw new Error('Project not found');
+    }
+
+    const mode: WorktreeMode = input.mode ?? 'worktree';
+    const baseBranch = input.baseBranch?.trim() || project.defaultBranch || 'main';
+    const taskId = `t-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+
+    // Compute queue order
+    const existingQueued = await this.db
+      .select({ id: tasks.id, queueOrder: tasks.queueOrder })
+      .from(tasks)
+      .where(and(eq(tasks.hostId, project.hostId), eq(tasks.status, 'queued')));
+    const nextOrder = existingQueued.reduce((m, r) => Math.max(m, r.queueOrder), 0) + 1;
+
+    const hostOnline = this.hub.isHostOnline(project.hostId);
+
+    await this.db.insert(tasks).values({
+      id: taskId,
+      projectId: project.id,
+      hostId: project.hostId,
+      title: input.title,
+      description: input.description ?? '',
+      status: 'queued',
+      mode,
+      baseBranch,
+      harness: input.harness ?? 'codex',
+      model: input.model ?? 'gpt-6.2-sol',
+      effort: input.effort ?? 'xhigh',
+      permissionLevel: input.permissionLevel ?? 'auto_in_worktree',
+      queueOrder: nextOrder,
+      queuedOffline: !hostOnline,
+    });
+
+    await recordAudit(this.db, {
+      actor: input.actor,
+      action: hostOnline ? 'task.created' : 'task.queued_offline',
+      targetType: 'task',
+      targetId: taskId,
+      detail: {
+        projectId: project.id,
+        hostId: project.hostId,
+        harness: input.harness ?? 'codex',
+        mode,
+        queuedOffline: !hostOnline,
+      },
+      ip: input.ip,
+      userAgent: input.userAgent,
+    });
+
+    const [created] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!hostOnline) {
+      this.hub.broadcastToClients(createWSFrame('task.updated', { taskId, status: 'queued', queuedOffline: true }));
+      return created;
+    }
+
+    return this.dispatchTask(created, project, input.autoStart !== false);
+  }
+
+  async dispatchTask(task: TaskRow, project: ProjectRow, autoStartSession = true): Promise<TaskRow> {
+    const wtRes = await this.hub.requestHost<{
+      worktreePath: string;
+      branchName: string;
+      baseBranch: string;
+      mode: string;
+    }>(
+      task.hostId,
+      createWSFrame<WorktreeCreateCommand>('git.worktree.create', {
+        taskId: task.id,
+        repoPath: project.repoPath,
+        baseBranch: task.baseBranch,
+        mode: (task.mode as WorktreeMode) || 'worktree',
+      }),
+    );
+
+    const now = new Date();
+    const nextStatus = autoStartSession && this.onTaskDispatched ? 'running' : 'review';
+    await this.db
+      .update(tasks)
+      .set({
+        worktreePath: wtRes.worktreePath,
+        branchName: wtRes.branchName,
+        baseBranch: wtRes.baseBranch,
+        status: nextStatus,
+        queuedOffline: false,
+        updatedAt: now,
+      })
+      .where(eq(tasks.id, task.id));
+
+    const [updated] = await this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId: updated.id,
+        status: updated.status,
+        branchName: updated.branchName,
+        worktreePath: updated.worktreePath,
+      }),
+    );
+
+    if (autoStartSession && this.onTaskDispatched) {
+      await Promise.resolve(this.onTaskDispatched(updated, project)).catch(() => {});
+    }
+
+    return updated;
+  }
+
+  /**
+   * Automatically drains offline-queued tasks in queue_order once target host reconnects (FR-OFF-02).
+   */
+  async drainOfflineQueue(hostId: string): Promise<void> {
+    if (this.drainingHosts.has(hostId)) return;
+    this.drainingHosts.add(hostId);
+    try {
+      const queued = await this.db
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.hostId, hostId), eq(tasks.status, 'queued'), eq(tasks.queuedOffline, true)))
+        .orderBy(asc(tasks.queueOrder), asc(tasks.createdAt));
+
+      for (const t of queued) {
+        if (!this.hub.isHostOnline(hostId)) break;
+        const [proj] = await this.db.select().from(projects).where(eq(projects.id, t.projectId)).limit(1);
+        if (!proj) continue;
+        try {
+          await this.dispatchTask(t, proj, true);
+        } catch (err) {
+          await this.db
+            .update(tasks)
+            .set({ status: 'failed', updatedAt: new Date() })
+            .where(eq(tasks.id, t.id));
+          await recordAudit(this.db, {
+            actor: 'system',
+            action: 'task.dispatch.failed',
+            targetType: 'task',
+            targetId: t.id,
+            detail: { error: (err as Error).message },
+          });
+        }
+      }
+    } finally {
+      this.drainingHosts.delete(hostId);
+    }
+  }
+
+  async reorderQueue(taskIds: string[]): Promise<void> {
+    for (let i = 0; i < taskIds.length; i++) {
+      await this.db
+        .update(tasks)
+        .set({ queueOrder: i + 1, updatedAt: new Date() })
+        .where(eq(tasks.id, taskIds[i]));
+    }
+  }
+
+  async getDiff(task: TaskRow) {
+    if (!task.worktreePath) {
+      return { files: [], totalAdditions: 0, totalDeletions: 0 };
+    }
+    return this.hub.requestHost<{
+      files: unknown[];
+      totalAdditions: number;
+      totalDeletions: number;
+    }>(
+      task.hostId,
+      createWSFrame<WorktreeDiffCommand>('git.worktree.diff', {
+        worktreePath: task.worktreePath,
+        baseBranch: task.baseBranch,
+      }),
+    );
+  }
+
+  async listFiles(task: TaskRow, subPath?: string) {
+    if (!task.worktreePath) return [];
+    return this.hub.requestHost<unknown[]>(
+      task.hostId,
+      createWSFrame<WorktreeFilesCommand>('git.worktree.files', {
+        worktreePath: task.worktreePath,
+        subPath,
+      }),
+    );
+  }
+
+  async readFile(task: TaskRow, relPath: string) {
+    if (!task.worktreePath) {
+      throw new Error('Task worktree is not initialized yet');
+    }
+    return this.hub.requestHost<{ path: string; content: string; size: number; truncated: boolean }>(
+      task.hostId,
+      createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+        worktreePath: task.worktreePath,
+        relPath,
+      }),
+    );
+  }
+
+  async finishTask(
+    task: TaskRow,
+    action: 'commit' | 'merge' | 'discard',
+    commitMessage: string | undefined,
+    actor: string,
+    ip?: string,
+    userAgent?: string,
+  ) {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, task.projectId))
+      .limit(1);
+    if (!project || !task.worktreePath || !task.branchName) {
+      throw new Error('Task worktree is not initialized');
+    }
+
+    const res = await this.hub.requestHost<Record<string, unknown>>(
+      task.hostId,
+      createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
+        repoPath: project.repoPath,
+        worktreePath: task.worktreePath,
+        branchName: task.branchName,
+        baseBranch: task.baseBranch,
+        action,
+        commitMessage,
+      }),
+    );
+
+    const nextStatus = action === 'discard' ? 'cancelled' : action === 'merge' ? 'completed' : task.status;
+    await this.db
+      .update(tasks)
+      .set({ status: nextStatus, updatedAt: new Date() })
+      .where(eq(tasks.id, task.id));
+
+    await recordAudit(this.db, {
+      actor,
+      action: `task.finish.${action}`,
+      targetType: 'task',
+      targetId: task.id,
+      detail: res,
+      ip,
+      userAgent,
+    });
+
+    this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: task.id, status: nextStatus }));
+    return { ok: true, status: nextStatus, result: res };
+  }
+}
