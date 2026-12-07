@@ -31,6 +31,7 @@ type Session struct {
 	params       adapters.StartParams
 	cb           adapters.SessionCallbacks
 	mu           sync.Mutex
+	turnMu       sync.Mutex
 	acpSessionID string
 	model        string
 	effort       string
@@ -296,15 +297,12 @@ func (s *Session) handleUpdate(msg rpc.RawMessage) {
 	}
 }
 
-func (s *Session) Send(ctx context.Context, prompt string, files []adapters.StagedFile) error {
-	if s.cb.OnTurnStarted != nil {
-		s.cb.OnTurnStarted()
+func (s *Session) Send(_ context.Context, prompt string, files []adapters.StagedFile) error {
+	select {
+	case <-s.proc.Done():
+		return fmt.Errorf("%s acp process already exited", s.cfg.Harness)
+	default:
 	}
-	defer func() {
-		if s.cb.OnTurnFinished != nil {
-			s.cb.OnTurnFinished()
-		}
-	}()
 
 	blocks := make([]map[string]any, 0, len(files)+1)
 	for _, f := range files {
@@ -322,44 +320,59 @@ func (s *Session) Send(ctx context.Context, prompt string, files []adapters.Stag
 	}
 	blocks = append(blocks, map[string]any{"type": "text", "text": prompt})
 
-	callCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
+	go func() {
+		s.turnMu.Lock()
+		defer s.turnMu.Unlock()
 
-	_, err := s.proc.Call(callCtx, "session/prompt", map[string]any{
-		"sessionId": s.acpSessionID,
-		"prompt":    blocks,
-	})
-	if err != nil {
-		errLow := strings.ToLower(err.Error())
-		if strings.Contains(errLow, "rate_limit") || strings.Contains(errLow, "quota") || strings.Contains(errLow, "429") {
-			if s.cb.OnQuotaUpdate != nil {
-				s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
-					Harness:     s.cfg.Harness,
-					ModelKey:    s.model,
-					UsedPercent: 100,
-					Status:      protocol.QuotaStatusExhausted,
-					Source:      "passive_event",
-				})
+		if s.cb.OnTurnStarted != nil {
+			s.cb.OnTurnStarted()
+		}
+		defer func() {
+			if s.cb.OnTurnFinished != nil {
+				s.cb.OnTurnFinished()
 			}
-			if s.cb.Emit != nil {
-				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, map[string]any{
+		}()
+
+		callCtx, cancel := context.WithTimeout(s.ctx, 10*time.Minute)
+		defer cancel()
+
+		_, err := s.proc.Call(callCtx, "session/prompt", map[string]any{
+			"sessionId": s.acpSessionID,
+			"prompt":    blocks,
+		})
+		if err != nil {
+			errLow := strings.ToLower(err.Error())
+			if strings.Contains(errLow, "rate_limit") || strings.Contains(errLow, "quota") || strings.Contains(errLow, "429") {
+				if s.cb.OnQuotaUpdate != nil {
+					s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
+						Harness:     s.cfg.Harness,
+						ModelKey:    s.model,
+						UsedPercent: 100,
+						Status:      protocol.QuotaStatusExhausted,
+						Source:      "passive_event",
+					})
+				}
+				if s.cb.Emit != nil {
+					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, map[string]any{
+						"message": redact.String(err.Error()),
+					})
+				}
+			} else if s.cb.Emit != nil {
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
 					"message": redact.String(err.Error()),
 				})
 			}
-		} else if s.cb.Emit != nil {
-			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
-				"message": redact.String(err.Error()),
+			return
+		}
+
+		if s.cb.Emit != nil {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+				"status": "idle",
+				"turn":   "completed",
 			})
 		}
-		return err
-	}
+	}()
 
-	if s.cb.Emit != nil {
-		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
-			"status": "idle",
-			"turn":   "completed",
-		})
-	}
 	return nil
 }
 

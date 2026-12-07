@@ -132,7 +132,8 @@ export class TaskService {
     );
 
     const now = new Date();
-    const nextStatus = autoStartSession && this.onTaskDispatched ? 'running' : 'review';
+    const shouldStart = autoStartSession && Boolean(this.onTaskDispatched) && task.description.trim() !== '';
+    const nextStatus = shouldStart ? 'running' : 'review';
     await this.db
       .update(tasks)
       .set({

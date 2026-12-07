@@ -1,0 +1,490 @@
+#!/usr/bin/env node
+/**
+ * Deterministic Mock CLI simulator speaking the exact verified wire protocols for all 4 harnesses:
+ * - codex: `codex app-server` JSON-RPC 2.0
+ * - claude: `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio`
+ * - droid: `droid exec --output-format acp` (ACP JSON-RPC 2.0) + `stream-jsonrpc` model listing
+ * - agy: `agy acp --stdio` (ACP JSON-RPC 2.0)
+ *
+ * Usage: node mock-clis.mjs <codex|claude|droid|agy> [cli-args...]
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+
+const mode = process.argv[2];
+const cliArgs = process.argv.slice(3);
+
+function send(obj) {
+  process.stdout.write(`${JSON.stringify(obj)}\n`);
+}
+
+function getFlag(flag) {
+  const idx = cliArgs.indexOf(flag);
+  if (idx >= 0 && idx + 1 < cliArgs.length) {
+    return cliArgs[idx + 1];
+  }
+  return '';
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+if (mode === 'codex') {
+  runCodex();
+} else if (mode === 'claude') {
+  runClaude();
+} else if (mode === 'droid' && cliArgs.includes('stream-jsonrpc')) {
+  runDroidFactoryRpc();
+} else if (mode === 'droid' || mode === 'agy') {
+  runAcp(mode);
+} else {
+  process.stderr.write(`Unknown mock CLI mode: ${mode}\n`);
+  process.exit(1);
+}
+
+function runCodex() {
+  let threadId = `thr_codex_${crypto.randomBytes(4).toString('hex')}`;
+  let pendingApproval = null;
+
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+
+    // Response to server-initiated approval RPC
+    if (msg.id !== undefined && !msg.method && pendingApproval && String(msg.id) === String(pendingApproval.id)) {
+      const handler = pendingApproval.resolve;
+      pendingApproval = null;
+      handler(msg.result ?? {});
+      return;
+    }
+
+    switch (msg.method) {
+      case 'initialize':
+        send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'mock-codex', version: '0.1.0' } } });
+        break;
+      case 'initialized':
+        break;
+      case 'model/list':
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            data: [
+              {
+                id: 'gpt-6.2-sol',
+                displayName: 'GPT-6.2 Sol',
+                supportedReasoningEfforts: [{ effort: 'high' }, { effort: 'xhigh' }],
+              },
+            ],
+          },
+        });
+        break;
+      case 'account/rateLimits/read':
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            rateLimits: {
+              primary: {
+                usedPercent: 42,
+                resetsAt: Math.floor(Date.now() / 1000) + 3600,
+              },
+            },
+          },
+        });
+        break;
+      case 'thread/start':
+        threadId = `thr_codex_${crypto.randomBytes(4).toString('hex')}`;
+        send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId } } });
+        break;
+      case 'thread/resume':
+        threadId = msg.params?.threadId || threadId;
+        send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId } } });
+        break;
+      case 'turn/interrupt':
+        send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
+        break;
+      case 'turn/start': {
+        const inputs = Array.isArray(msg.params?.input) ? msg.params.input : [];
+        const text = inputs
+          .filter((i) => i.type === 'text')
+          .map((i) => i.text)
+          .join('\n');
+        const turnId = `turn_${crypto.randomBytes(3).toString('hex')}`;
+        send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: turnId } } });
+
+        const finishTurn = (summaryText) => {
+          send({
+            jsonrpc: '2.0',
+            method: 'item/reasoning/delta',
+            params: { delta: 'Reviewing worktree changes...' },
+          });
+          send({
+            jsonrpc: '2.0',
+            method: 'item/agentMessage/delta',
+            params: { delta: summaryText },
+          });
+          send({
+            jsonrpc: '2.0',
+            method: 'thread/tokenUsage/updated',
+            params: { inputTokens: 600, outputTokens: 250, totalTokens: 850 },
+          });
+          send({
+            jsonrpc: '2.0',
+            method: 'turn/completed',
+            params: { turnId },
+          });
+        };
+
+        if (text.includes('[NEED_APPROVAL]')) {
+          const reqId = `apr_codex_${crypto.randomBytes(3).toString('hex')}`;
+          pendingApproval = {
+            id: reqId,
+            resolve: (res) => {
+              const decision = res?.decision ?? 'decline';
+              if (decision === 'accept') {
+                fs.writeFileSync(
+                  path.join(process.cwd(), 'codex_approved.txt'),
+                  `codex approved push at ${new Date().toISOString()}\n`,
+                );
+              }
+              finishTurn(`Codex approval outcome: ${decision}`);
+            },
+          };
+          send({
+            jsonrpc: '2.0',
+            id: reqId,
+            method: 'item/commandExecution/requestApproval',
+            params: {
+              command: 'git push origin main',
+              parsedCmd: 'git push origin main',
+              reason: 'Push branch to remote',
+            },
+          });
+        } else if (text.includes('Diff 行内审查意见')) {
+          fs.writeFileSync(
+            path.join(process.cwd(), 'codex_output.txt'),
+            `codex fixed inline review comments:\n${text}\n`,
+          );
+          finishTurn('Codex applied inline review comments cleanly.');
+        } else {
+          fs.writeFileSync(
+            path.join(process.cwd(), 'codex_output.txt'),
+            `codex initial work\nprompt=${text}\n`,
+          );
+          finishTurn(`Codex completed work in ${path.basename(process.cwd())}.`);
+        }
+        break;
+      }
+    }
+  });
+}
+
+function runClaude() {
+  const resumeId = getFlag('--resume');
+  const sessionId = resumeId || `cls_mock_${crypto.randomBytes(4).toString('hex')}`;
+  let pendingCtrl = null;
+
+  send({ type: 'system', subtype: 'init', session_id: sessionId });
+
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'control_response' && pendingCtrl) {
+      const resp = msg.response;
+      if (resp?.request_id === pendingCtrl.id) {
+        const handler = pendingCtrl.resolve;
+        pendingCtrl = null;
+        handler(resp.response ?? {});
+      }
+      return;
+    }
+
+    if (msg.type === 'control_request' && msg.request?.subtype === 'interrupt') {
+      send({
+        type: 'result',
+        session_id: sessionId,
+        is_error: false,
+        result: 'interrupted',
+      });
+      return;
+    }
+
+    if (msg.type === 'user') {
+      const blocks = Array.isArray(msg.message?.content) ? msg.message.content : [];
+      const text = blocks.map((b) => b.text || '').join('\n');
+
+      if (text.includes('[SIMULATE_RATE_LIMIT]')) {
+        fs.writeFileSync(
+          path.join(process.cwd(), 'claude_partial.txt'),
+          `partial implementation before rate limit\n`,
+        );
+        send({
+          type: 'assistant',
+          session_id: sessionId,
+          message: {
+            content: [{ type: 'text', text: 'Started auth migration before hitting rate limit.' }],
+          },
+        });
+        send({
+          type: 'result',
+          session_id: sessionId,
+          is_error: true,
+          result: 'rate_limit_error: Claude Opus 5.5 quota exceeded (429)',
+        });
+        return;
+      }
+
+      if (text.includes('[NEED_APPROVAL]')) {
+        const reqId = `cl_req_${crypto.randomBytes(3).toString('hex')}`;
+        const origInput = { command: 'git push origin main', description: 'Push feature branch' };
+        pendingCtrl = {
+          id: reqId,
+          resolve: (res) => {
+            const behavior = res?.behavior ?? 'deny';
+            const preserved = res?.updatedInput?.command === origInput.command;
+            if (behavior === 'allow') {
+              fs.writeFileSync(
+                path.join(process.cwd(), 'claude_approved.txt'),
+                `claude approved updatedInputPreserved=${preserved}\n`,
+              );
+            }
+            send({
+              type: 'assistant',
+              session_id: sessionId,
+              message: {
+                content: [
+                  {
+                    type: 'text',
+                    text: `Claude approval outcome: ${behavior} updatedInputPreserved=${preserved}`,
+                  },
+                ],
+              },
+            });
+            send({
+              type: 'result',
+              session_id: sessionId,
+              is_error: false,
+              usage: { input_tokens: 420, output_tokens: 180 },
+            });
+          },
+        };
+        send({
+          type: 'control_request',
+          session_id: sessionId,
+          request_id: reqId,
+          request: {
+            subtype: 'can_use_tool',
+            tool_name: 'Bash',
+            input: origInput,
+          },
+        });
+        return;
+      }
+
+      fs.writeFileSync(path.join(process.cwd(), 'claude_output.txt'), `claude work\nprompt=${text}\n`);
+      send({
+        type: 'assistant',
+        session_id: sessionId,
+        message: {
+          content: [
+            { type: 'thinking', thinking: 'Checking task requirements' },
+            { type: 'text', text: `Claude completed: ${text.slice(0, 80)}` },
+          ],
+        },
+      });
+      send({
+        type: 'result',
+        session_id: sessionId,
+        is_error: false,
+        usage: { input_tokens: 510, output_tokens: 210 },
+      });
+    }
+  });
+}
+
+function runDroidFactoryRpc() {
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (msg.method === 'droid.initialize_session') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
+    } else if (msg.method === 'droid.list_models') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          models: [
+            {
+              id: 'claude-opus-5-5',
+              modelId: 'claude-opus-5-5',
+              modelProvider: 'anthropic',
+              displayName: 'Claude Opus 5.5',
+              supportedReasoningEfforts: ['medium', 'high'],
+              defaultReasoningEffort: 'high',
+              isCustom: false,
+            },
+            {
+              id: 'custom:my-private-endpoint',
+              modelId: 'custom:my-private-endpoint',
+              displayName: 'Should Be Filtered',
+              isCustom: true,
+            },
+          ],
+        },
+      });
+    }
+  });
+}
+
+function runAcp(harness) {
+  let sessionId = `${harness}_acp_${crypto.randomBytes(4).toString('hex')}`;
+  let selectedModel = getFlag('-m') || '';
+  let pendingPerm = null;
+
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+
+    // Response to server-initiated session/request_permission
+    if (msg.id !== undefined && !msg.method && pendingPerm && String(msg.id) === String(pendingPerm.id)) {
+      const handler = pendingPerm.resolve;
+      pendingPerm = null;
+      handler(msg.result ?? {});
+      return;
+    }
+
+    switch (msg.method) {
+      case 'initialize':
+        send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+        break;
+      case 'session/new':
+        if (msg.params?.model) {
+          selectedModel = msg.params.model;
+        }
+        sessionId = `${harness}_acp_${crypto.randomBytes(4).toString('hex')}`;
+        send({ jsonrpc: '2.0', id: msg.id, result: { sessionId } });
+        break;
+      case 'session/load':
+        sessionId = msg.params?.sessionId || sessionId;
+        send({ jsonrpc: '2.0', id: msg.id, result: { sessionId } });
+        break;
+      case 'session/cancel':
+        break;
+      case 'session/prompt': {
+        const blocks = Array.isArray(msg.params?.prompt) ? msg.params.prompt : [];
+        const text = blocks
+          .filter((b) => b.type === 'text')
+          .map((b) => b.text)
+          .join('\n');
+        const promptReqId = msg.id;
+
+        const finishPrompt = (replyText) => {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: 'agent_thought_chunk',
+                content: { type: 'text', text: `${harness} inspecting worktree` },
+              },
+            },
+          });
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: replyText },
+              },
+            },
+          });
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: 'usage_update',
+                usage: { inputTokens: 320, outputTokens: 160 },
+              },
+            },
+          });
+          send({ jsonrpc: '2.0', id: promptReqId, result: { stopReason: 'end_turn' } });
+        };
+
+        if (text.includes('[NEED_APPROVAL]')) {
+          const permId = `acp_perm_${crypto.randomBytes(3).toString('hex')}`;
+          pendingPerm = {
+            id: permId,
+            resolve: (res) => {
+              const chosen = res?.outcome?.optionId ?? res?.outcome?.outcome ?? 'cancelled';
+              if (chosen === 'allow_once') {
+                fs.writeFileSync(
+                  path.join(process.cwd(), `${harness}_approved.txt`),
+                  `${harness} approved model=${selectedModel}\n`,
+                );
+              }
+              finishPrompt(`${harness} approval outcome: ${chosen} model=${selectedModel}`);
+            },
+          };
+          send({
+            jsonrpc: '2.0',
+            id: permId,
+            method: 'session/request_permission',
+            params: {
+              toolCall: {
+                title: 'git push origin main',
+                kind: 'execute',
+                rawInput: { command: 'git push origin main' },
+              },
+              options: [
+                { optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' },
+                { optionId: 'reject_once', kind: 'reject_once', name: 'Reject once' },
+              ],
+            },
+          });
+          return;
+        }
+
+        const handoffPath = path.join(process.cwd(), '.agents', 'task', 'handoff.md');
+        const handoffFound = fs.existsSync(handoffPath);
+        fs.writeFileSync(
+          path.join(process.cwd(), `${harness}_output.txt`),
+          `${harness} model=${selectedModel} handoffFound=${handoffFound}\n`,
+        );
+        finishPrompt(`${harness} completed (model=${selectedModel}, handoffFound=${handoffFound})`);
+        break;
+      }
+    }
+  });
+}
