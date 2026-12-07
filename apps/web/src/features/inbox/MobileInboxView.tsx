@@ -25,24 +25,28 @@ export function MobileInboxView({
 }: MobileInboxViewProps) {
   const [group, setGroup] = useState<InboxGroup>('approvals');
   const [swipeDx, setSwipeDx] = useState<Record<string, number>>({});
-  const touchStartRef = useRef<{ id: string; x: number } | null>(null);
+  const touchStartRef = useRef<{ id: string; x: number; lastDx: number } | null>(null);
 
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
   const planTasks = tasks.filter((t) => t.status === 'plan_review');
   const diffTasks = tasks.filter((t) => t.status === 'review');
 
   function handleTouchStart(id: string, clientX: number) {
-    touchStartRef.current = { id, x: clientX };
+    touchStartRef.current = { id, x: clientX, lastDx: 0 };
   }
 
   function handleTouchMove(id: string, clientX: number) {
     if (!touchStartRef.current || touchStartRef.current.id !== id) return;
     const dx = Math.max(-110, Math.min(110, clientX - touchStartRef.current.x));
+    touchStartRef.current.lastDx = dx;
     setSwipeDx((prev) => ({ ...prev, [id]: dx }));
   }
 
   function handleTouchEnd(id: string) {
-    const dx = swipeDx[id] ?? 0;
+    const dx =
+      touchStartRef.current && touchStartRef.current.id === id
+        ? touchStartRef.current.lastDx
+        : (swipeDx[id] ?? 0);
     touchStartRef.current = null;
     setSwipeDx((prev) => ({ ...prev, [id]: 0 }));
     if (dx > 48) {
