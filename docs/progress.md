@@ -8,8 +8,8 @@
 |---|---|---|---|---|
 | **M0** | `S01`–`S04`（端到端骨架） | [M0-plan.md](plans/M0-plan.md) | ✅ 已完成 | ✅ 本机 PGlite + 云端 `ci-basic` `#47839513378` 全绿（Ubuntu PG16 59s / Windows ConPTY 46s） |
 | **M1** | `S05`–`S12`（单 Agent 深度控制） | [M1-plan.md](plans/M1-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (7/7) + Go 9 包 + 云端 `ci-basic` `#47846173584` 全绿（Ubuntu PG16 1m1s / Windows Host 43s） |
-| **M2** | `S13`–`S15`（GitHub 与接管） | [M2-plan.md](plans/M2-plan.md) | 🚧 进行中 | 待执行 |
-| **M3** | `S16`–`S19`（确定性协作、生图与自动化） | 待编写 | ⏳ 待开始 | 待执行 |
+| **M2** | `S13`–`S15`（GitHub 与接管） | [M2-plan.md](plans/M2-plan.md) | ✅ 已完成 | ✅ 本机 PGlite (9/9) + Go 10 包 + 云端 `ci-basic` `#47849559117` 全绿（Ubuntu PG16 1m7s / Windows Host 42s） |
+| **M3** | `S16`–`S19`（确定性协作、生图与自动化） | [M3-plan.md](plans/M3-plan.md) | 🚧 进行中 | 待执行 |
 | **M4** | `S20`–`S22`（看板、经理 MCP 与监督者） | 待编写 | ⏳ 待开始 | 待执行 |
 | **全量收官** | `ci-full.yml` 详尽深度测试 + 验收包 | — | ⏳ 待开始 | 待执行 |
 
@@ -31,7 +31,7 @@
 | `S12` | M1 | 四平台本地外部会话只读扫描导入 + M1 E2E 闭环 | ✅ 已完成 | `f40bdc3` / `c412611` | 四平台扫描脱敏隔离 + 4-Harness Mock E2E + 云端 PG16 & Windows 全绿 |
 | `S13` | M2 | 外部历史会话一键接管 | ✅ 已完成 | `49bc050` | 协议 v0.3.0 + CheckActiveLock 冲突保护 + 原生 resume/session/load 接管 |
 | `S14` | M2 | GitHub 仓库浏览、托管 Clone 与一键建 PR | ✅ 已完成 | `53d7a1f` | Host gh CLI + 托管目录克隆 + 自动草拟/推送建 PR + 前端弹窗 |
-| `S15` | M2 | GitHub Issue 转任务与 PR Review 评论修复闭环 | ✅ 已完成 | `S15` | Issue 列表转任务 + PR Review 评论勾选修复任务 + 远端分支 worktree 检出 |
+| `S15` | M2 | GitHub Issue 转任务与 PR Review 评论修复闭环 | ✅ 已完成 | `293c745` / `6a786a3` | Issue 列表转任务 + PR Review 评论勾选修复 + M2 E2E 云端 PG16 & Windows 全绿 |
 | `S16` | M3 | 三层上下文、`AGENTS.md` 同步、交叉审查与手动交接 | ⏳ 待开始 | — | — |
 | `S17` | M3 | 工作流循环引擎、自动切换、安全切回与共享额度保护 | ⏳ 待开始 | — | — |
 | `S18` | M3 | Codex 内置生图能力工具与多模态设计稿链路 | ⏳ 待开始 | — | 可与 `S19` 并行 |
