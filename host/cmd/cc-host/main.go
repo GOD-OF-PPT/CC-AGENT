@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"cc-agent/host/internal/adapters"
+	"cc-agent/host/internal/adapters/claude"
 	"cc-agent/host/internal/adapters/codex"
 	"cc-agent/host/internal/config"
 	"cc-agent/host/internal/gitops"
@@ -224,6 +225,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 	)
 	adapterMgr.SetPolicyEvaluator(policy.Evaluate)
 	adapterMgr.Register(codex.New())
+	adapterMgr.Register(claude.New())
 	defer adapterMgr.CloseAll()
 
 	ptyMgr = hostpty.NewManager(cfg.HostID, inhibitor, func(ev protocol.PtyOutputEvent) {
