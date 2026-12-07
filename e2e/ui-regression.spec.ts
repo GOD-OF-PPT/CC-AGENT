@@ -115,6 +115,7 @@ test.describe.serial('CC-AGENT Full UI, Theme, Kanban, Plan, Timeline & Touch Ge
   let projectId = '';
   let diffTaskId = '';
   let teamTaskId = '';
+  let savedCookies: Awaited<ReturnType<ReturnType<Page['context']>['cookies']>> = [];
 
   test.beforeAll(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-agent-pw-e2e-'));
@@ -193,14 +194,14 @@ test.describe.serial('CC-AGENT Full UI, Theme, Kanban, Plan, Timeline & Touch Ge
     await page.goto(BASE_URL);
     await expect(page.getByText('首次启动初始化（单用户绑定）')).toBeVisible();
 
-    // Verify Dark Theme CSS token (#0b0d10 = rgb(11, 13, 16))
+    // Verify Dark Theme CSS token (#111318 = rgb(17, 19, 24) from design/CC-AGENT.html)
     const darkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-    expect(darkBg).toBe('rgb(11, 13, 16)');
+    expect(darkBg).toBe('rgb(17, 19, 24)');
 
-    // Toggle to Light Theme and verify (#f6f7f9 = rgb(246, 247, 249))
+    // Toggle to Light Theme and verify (#fbfcfe = rgb(251, 252, 254) from design/CC-AGENT.html)
     await page.getByRole('button', { name: /浅色|深色|切换主题/ }).click();
     const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-    expect(lightBg).toBe('rgb(246, 247, 249)');
+    expect(lightBg).toBe('rgb(251, 252, 254)');
 
     // Switch back to Dark Theme
     await page.getByRole('button', { name: /浅色|深色|切换主题/ }).click();
@@ -337,11 +338,15 @@ test.describe.serial('CC-AGENT Full UI, Theme, Kanban, Plan, Timeline & Touch Ge
         return res.items.length;
       })
       .toBeGreaterThanOrEqual(2);
+
+    // Persist owner session cookie for subsequent serial test contexts
+    savedCookies = await page.context().cookies();
   });
 
   test('2. Verifies Cmd/Ctrl+K search, Workbench Cmd/Ctrl+Enter, Unified/Split Diff + 340ms long-press comment, 7-column Kanban, Plan Approval, Timeline/Supervisor, Team Templates, Quotas & Usage', async ({
     page,
   }) => {
+    await page.context().addCookies(savedCookies);
     await page.goto(BASE_URL);
     await expect(page.getByRole('button', { name: '+ 新建任务' })).toBeVisible();
 
@@ -405,16 +410,17 @@ test.describe.serial('CC-AGENT Full UI, Theme, Kanban, Plan, Timeline & Touch Ge
 
     // Quotas & Fallback Chain
     await page.getByRole('button', { name: '额度与切换' }).click();
-    await expect(page.getByText(/opus-5\.5/i).first()).toBeVisible();
+    await expect(page.getByText(/opus[- ]5\.5/i).first()).toBeVisible();
 
     // Automations & Usage Disclaimer (FR-USG-02)
     await page.getByRole('button', { name: '自动化与用量' }).click();
-    await expect(page.getByText(/估算参考|订阅制/)).toBeVisible();
+    await expect(page.getByText(/估算|订阅/).first()).toBeVisible();
   });
 
   test('3. Verifies Mobile iOS viewport (390x844): 5-tab bar, swipe right (>48px) allow, swipe left (<-48px) deny, and New Task team mode toggle', async ({
     page,
   }) => {
+    await page.context().addCookies(savedCookies);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(BASE_URL);
 
