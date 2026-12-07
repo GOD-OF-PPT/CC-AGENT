@@ -30,8 +30,8 @@
 | `S11` | M1 | 额度监控、三家 `opus-5.5` 等价组与一键切换 | ✅ 已完成 | `96d3c80` | 三家 opus-5.5 等价组 + 默认备选链拖拽 + 一键切换写 handoff.md |
 | `S12` | M1 | 四平台本地外部会话只读扫描导入 + M1 E2E 闭环 | ✅ 已完成 | `f40bdc3` / `c412611` | 四平台扫描脱敏隔离 + 4-Harness Mock E2E + 云端 PG16 & Windows 全绿 |
 | `S13` | M2 | 外部历史会话一键接管 | ✅ 已完成 | `49bc050` | 协议 v0.3.0 + CheckActiveLock 冲突保护 + 原生 resume/session/load 接管 |
-| `S14` | M2 | GitHub 仓库浏览、托管 Clone 与一键建 PR | ✅ 已完成 | `S14` | Host gh CLI + 托管目录克隆 + 自动草拟/推送建 PR + 前端弹窗 |
-| `S15` | M2 | GitHub Issue 转任务与 PR Review 评论修复闭环 | ⏳ 待开始 | — | — |
+| `S14` | M2 | GitHub 仓库浏览、托管 Clone 与一键建 PR | ✅ 已完成 | `53d7a1f` | Host gh CLI + 托管目录克隆 + 自动草拟/推送建 PR + 前端弹窗 |
+| `S15` | M2 | GitHub Issue 转任务与 PR Review 评论修复闭环 | ✅ 已完成 | `S15` | Issue 列表转任务 + PR Review 评论勾选修复任务 + 远端分支 worktree 检出 |
 | `S16` | M3 | 三层上下文、`AGENTS.md` 同步、交叉审查与手动交接 | ⏳ 待开始 | — | — |
 | `S17` | M3 | 工作流循环引擎、自动切换、安全切回与共享额度保护 | ⏳ 待开始 | — | — |
 | `S18` | M3 | Codex 内置生图能力工具与多模态设计稿链路 | ⏳ 待开始 | — | 可与 `S19` 并行 |

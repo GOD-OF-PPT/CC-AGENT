@@ -4,6 +4,9 @@ import {
   githubApi,
   projectsApi,
   tasksApi,
+  type GithubIssueItem,
+  type GithubPRCommentItem,
+  type GithubPRItem,
   type GithubRepoItem,
   type HostItem,
   type ProjectItem,
@@ -46,6 +49,13 @@ export function NewTaskModal({
   const [showGithubClone, setShowGithubClone] = useState(false);
   const [ghRepos, setGhRepos] = useState<GithubRepoItem[]>([]);
   const [ghLoading, setGhLoading] = useState(false);
+  const [sourceMode, setSourceMode] = useState<'manual' | 'issue' | 'pr'>('manual');
+  const [issues, setIssues] = useState<GithubIssueItem[]>([]);
+  const [prs, setPrs] = useState<GithubPRItem[]>([]);
+  const [selectedPr, setSelectedPr] = useState<GithubPRItem | null>(null);
+  const [prComments, setPrComments] = useState<GithubPRCommentItem[]>([]);
+  const [selectedCommentIds, setSelectedCommentIds] = useState<string[]>([]);
+  const [sourceLoading, setSourceLoading] = useState(false);
   const [projName, setProjName] = useState('');
   const [projPath, setProjPath] = useState('');
 
@@ -120,6 +130,103 @@ export function NewTaskModal({
       setShowGithubClone(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'GitHub 克隆失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSwitchSourceMode(next: 'manual' | 'issue' | 'pr') {
+    setSourceMode(next);
+    const pid = projectId || hostProjects[0]?.id;
+    if (!pid || next === 'manual') return;
+    setSourceLoading(true);
+    setError(null);
+    try {
+      if (next === 'issue') {
+        const res = await githubApi.listIssues(pid);
+        setIssues(res.items);
+      } else if (next === 'pr') {
+        const res = await githubApi.listPrs(pid);
+        setPrs(res.items);
+        setSelectedPr(null);
+        setPrComments([]);
+        setSelectedCommentIds([]);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '读取 GitHub 数据失败');
+    } finally {
+      setSourceLoading(false);
+    }
+  }
+
+  async function handleCreateFromIssue(issue: GithubIssueItem) {
+    const pid = projectId || hostProjects[0]?.id;
+    if (!pid) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await githubApi.createTaskFromIssue(pid, issue.number, {
+        title: issue.title,
+        body: issue.body,
+        url: issue.url,
+        comments: issue.comments,
+        harness,
+        model,
+        effort,
+        permissionLevel,
+      });
+      onTaskCreated(created);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Issue 转任务失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSelectPr(pr: GithubPRItem) {
+    const pid = projectId || hostProjects[0]?.id;
+    if (!pid) return;
+    setSelectedPr(pr);
+    setSourceLoading(true);
+    setError(null);
+    try {
+      const res = await githubApi.listPrComments(pid, pr.number);
+      setPrComments(res.comments);
+      setSelectedCommentIds(res.comments.map((c) => c.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '读取 PR 评论失败');
+    } finally {
+      setSourceLoading(false);
+    }
+  }
+
+  async function handleCreatePrFixTask() {
+    const pid = projectId || hostProjects[0]?.id;
+    if (!pid || !selectedPr) return;
+    const picked = prComments.filter((c) => selectedCommentIds.includes(c.id));
+    if (picked.length === 0) {
+      setError('请至少勾选一条 PR Review 评论');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await githubApi.createPrFixTask(pid, selectedPr.number, {
+        prTitle: selectedPr.title,
+        prUrl: selectedPr.url,
+        headRefName: selectedPr.headRefName,
+        baseRefName: selectedPr.baseRefName,
+        comments: picked,
+        harness,
+        model,
+        effort,
+        permissionLevel,
+      });
+      onTaskCreated(created);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '创建 PR 评论修复任务失败');
     } finally {
       setBusy(false);
     }
@@ -327,6 +434,171 @@ export function NewTaskModal({
             </div>
           )}
 
+          <div className="cc-segment" style={{ justifySelf: 'start' }}>
+            <button
+              type="button"
+              className={sourceMode === 'manual' ? 'active' : ''}
+              onClick={() => void handleSwitchSourceMode('manual')}
+            >
+              手动创建
+            </button>
+            <button
+              type="button"
+              className={sourceMode === 'issue' ? 'active' : ''}
+              onClick={() => void handleSwitchSourceMode('issue')}
+            >
+              GitHub Issue
+            </button>
+            <button
+              type="button"
+              className={sourceMode === 'pr' ? 'active' : ''}
+              onClick={() => void handleSwitchSourceMode('pr')}
+            >
+              PR Review 修复
+            </button>
+          </div>
+
+          {sourceMode === 'issue' ? (
+            <div style={{ display: 'grid', gap: 6, maxHeight: 260, overflowY: 'auto' }}>
+              {sourceLoading ? (
+                <div style={{ fontSize: 12, color: 'var(--dim)' }}>正在加载项目 GitHub Issues…</div>
+              ) : issues.length === 0 ? (
+                <div style={{ fontSize: 12, color: 'var(--dim)' }}>未找到开放中的 Issue</div>
+              ) : (
+                issues.map((iss) => (
+                  <div
+                    key={iss.number}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: 'var(--well)',
+                      border: '1px solid var(--hair)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, color: 'var(--ink)', fontWeight: 500 }}>
+                        #{iss.number} {iss.title}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--dim)', marginTop: 2 }}>
+                        {iss.author || 'author'} · {iss.comments.length} 条评论
+                      </div>
+                    </div>
+                    <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => void handleCreateFromIssue(iss)}>
+                      一键建任务
+                    </Button>
+                  </div>
+                ))
+              )}
+            </div>
+          ) : sourceMode === 'pr' ? (
+            <div style={{ display: 'grid', gap: 8 }}>
+              {sourceLoading ? (
+                <div style={{ fontSize: 12, color: 'var(--dim)' }}>正在加载 PR 与 Review 评论…</div>
+              ) : !selectedPr ? (
+                <div style={{ display: 'grid', gap: 6, maxHeight: 220, overflowY: 'auto' }}>
+                  {prs.length === 0 ? (
+                    <div style={{ fontSize: 12, color: 'var(--dim)' }}>未找到开放中的 Pull Request</div>
+                  ) : (
+                    prs.map((pr) => (
+                      <button
+                        key={pr.number}
+                        type="button"
+                        className="cc-nav-item"
+                        onClick={() => void handleSelectPr(pr)}
+                        style={{ justifyContent: 'space-between', background: 'var(--well)', border: '1px solid var(--hair)' }}
+                      >
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          #{pr.number} {pr.title}
+                        </span>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                          {pr.headRefName}
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              ) : (
+                <div style={{ display: 'grid', gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>
+                      PR #{selectedPr.number} ({selectedPr.headRefName})
+                    </strong>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          setSelectedCommentIds(
+                            selectedCommentIds.length === prComments.length ? [] : prComments.map((c) => c.id),
+                          )
+                        }
+                      >
+                        {selectedCommentIds.length === prComments.length ? '取消全选' : '全选'}
+                      </Button>
+                      <Button type="button" size="sm" variant="ghost" onClick={() => setSelectedPr(null)}>
+                        切换 PR
+                      </Button>
+                    </div>
+                  </div>
+                  <div style={{ maxHeight: 180, overflowY: 'auto', display: 'grid', gap: 5 }}>
+                    {prComments.map((cm) => {
+                      const checked = selectedCommentIds.includes(cm.id);
+                      return (
+                        <label
+                          key={cm.id}
+                          style={{
+                            display: 'flex',
+                            gap: 8,
+                            alignItems: 'flex-start',
+                            padding: '6px 8px',
+                            borderRadius: 6,
+                            background: 'var(--well)',
+                            border: '1px solid var(--hair)',
+                            fontSize: 12,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) =>
+                              setSelectedCommentIds((prev) =>
+                                e.target.checked ? [...prev, cm.id] : prev.filter((x) => x !== cm.id),
+                              )
+                            }
+                          />
+                          <div>
+                            <div className="mono" style={{ fontSize: 11, color: 'var(--blue)' }}>
+                              {cm.path ? `${cm.path}:${cm.line || 1}` : cm.kind} · {cm.author || 'reviewer'}
+                            </div>
+                            <div style={{ color: 'var(--text)', marginTop: 2 }}>{cm.body}</div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                    {prComments.length === 0 && (
+                      <div style={{ fontSize: 12, color: 'var(--dim)' }}>该 PR 暂无 Review 评论</div>
+                    )}
+                  </div>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    block
+                    disabled={busy || selectedCommentIds.length === 0}
+                    onClick={() => void handleCreatePrFixTask()}
+                  >
+                    创建 PR 评论修复任务 ({selectedCommentIds.length} 条)
+                  </Button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
           <label className="cc-field">
             <span className="cc-label">任务标题</span>
             <input
@@ -405,6 +677,8 @@ export function NewTaskModal({
           <Button type="submit" variant="primary" block disabled={busy}>
             {busy ? '正在创建…' : selectedHost?.online ? '创建并开始执行' : '加入离线任务队列'}
           </Button>
+            </>
+          )}
         </form>
       </div>
     </div>

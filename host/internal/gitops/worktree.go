@@ -149,10 +149,14 @@ func CreateWorktree(repoPath, taskID, baseBranch, mode string) (*WorktreeResult,
 		}, nil
 	}
 
-	// Create worktree + branch from baseBranch (or reuse branch if already created)
+	// Create worktree + branch from baseBranch (or origin/baseBranch for remote PR branches)
 	if _, err := runGit(absRepo, "worktree", "add", "-b", branchName, wtPath, baseBranch); err != nil {
-		if _, err2 := runGit(absRepo, "worktree", "add", wtPath, branchName); err2 != nil {
-			return nil, err
+		// Try fetching remote PR branch if local ref is missing
+		_, _ = runGit(absRepo, "fetch", "origin", baseBranch)
+		if _, errRemote := runGit(absRepo, "worktree", "add", "-b", branchName, wtPath, "origin/"+baseBranch); errRemote != nil {
+			if _, err2 := runGit(absRepo, "worktree", "add", wtPath, branchName); err2 != nil {
+				return nil, err
+			}
 		}
 	}
 

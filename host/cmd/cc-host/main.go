@@ -362,7 +362,10 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 				}()
 			case protocol.WSFrameTypeGhReposList,
 				protocol.WSFrameTypeGhRepoClone,
-				protocol.WSFrameTypeGhPrCreate:
+				protocol.WSFrameTypeGhPrCreate,
+				protocol.WSFrameTypeGhIssuesList,
+				protocol.WSFrameTypeGhPrsList,
+				protocol.WSFrameTypeGhPrComments:
 				handleGithubCommand(cmdCtx, client, cfg, frame)
 			}
 		},
@@ -593,6 +596,33 @@ func handleGithubCommand(ctx context.Context, client *transport.Client, cfg *con
 			return
 		}
 		res, err := github.CreatePR(ctx, cmd)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGhIssuesList:
+		var cmd protocol.GhIssuesListCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		items, err := github.ListIssues(ctx, cmd)
+		sendResp(err == nil, map[string]any{"items": items}, err)
+
+	case protocol.WSFrameTypeGhPrsList:
+		var cmd protocol.GhPrsListCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		items, err := github.ListPRs(ctx, cmd)
+		sendResp(err == nil, map[string]any{"items": items}, err)
+
+	case protocol.WSFrameTypeGhPrComments:
+		var cmd protocol.GhPrCommentsCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := github.ListPRComments(ctx, cmd)
 		sendResp(err == nil, res, err)
 	}
 }

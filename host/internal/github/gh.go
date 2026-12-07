@@ -287,3 +287,357 @@ func CreatePR(ctx context.Context, cmd protocol.GhPrCreateCommand) (*CreatePRRes
 		BaseBranch: baseBranch,
 	}, nil
 }
+
+type IssueComment struct {
+	Author string `json:"author"`
+	Body   string `json:"body"`
+}
+
+type IssueItem struct {
+	Number    int            `json:"number"`
+	Title     string         `json:"title"`
+	Body      string         `json:"body"`
+	URL       string         `json:"url"`
+	State     string         `json:"state"`
+	Author    string         `json:"author"`
+	Labels    []string       `json:"labels"`
+	Comments  []IssueComment `json:"comments"`
+	UpdatedAt string         `json:"updatedAt"`
+}
+
+type PRItem struct {
+	Number      int    `json:"number"`
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	URL         string `json:"url"`
+	HeadRefName string `json:"headRefName"`
+	BaseRefName string `json:"baseRefName"`
+	Author      string `json:"author"`
+	UpdatedAt   string `json:"updatedAt"`
+}
+
+type PRCommentItem struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"` // "review_inline" | "review" | "comment"
+	Author    string `json:"author"`
+	Path      string `json:"path,omitempty"`
+	Line      int    `json:"line,omitempty"`
+	Body      string `json:"body"`
+	CreatedAt string `json:"createdAt,omitempty"`
+}
+
+type PRCommentsResult struct {
+	Number      int             `json:"number"`
+	Title       string          `json:"title"`
+	URL         string          `json:"url"`
+	HeadRefName string          `json:"headRefName"`
+	BaseRefName string          `json:"baseRefName"`
+	Comments    []PRCommentItem `json:"comments"`
+}
+
+// ListIssues lists GitHub issues for a project repository (FR-GH-04).
+func ListIssues(ctx context.Context, cmd protocol.GhIssuesListCommand) ([]IssueItem, error) {
+	ghBin, err := resolveGh()
+	if err != nil {
+		return nil, err
+	}
+	state := strings.TrimSpace(cmd.State)
+	if state == "" {
+		state = "open"
+	}
+	limit := cmd.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	args := []string{
+		"issue", "list",
+		"--state", state,
+		"--limit", strconv.FormatInt(limit, 10),
+		"--json", "number,title,body,url,state,author,labels,comments,updatedAt",
+	}
+	if strings.TrimSpace(cmd.GithubRepo) != "" {
+		args = append(args, "--repo", strings.TrimSpace(cmd.GithubRepo))
+	}
+	dir := cmd.RepoPath
+	if st, serr := os.Stat(dir); serr != nil || !st.IsDir() {
+		dir = ""
+	}
+	out, err := runCmd(ctx, dir, ghBin, args...)
+	if err != nil {
+		return nil, err
+	}
+	if out == "" {
+		return []IssueItem{}, nil
+	}
+
+	var raw []struct {
+		Number    int    `json:"number"`
+		Title     string `json:"title"`
+		Body      string `json:"body"`
+		URL       string `json:"url"`
+		State     string `json:"state"`
+		UpdatedAt string `json:"updatedAt"`
+		Author    *struct {
+			Login string `json:"login"`
+		} `json:"author"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+		Comments []struct {
+			Body   string `json:"body"`
+			Author *struct {
+				Login string `json:"login"`
+			} `json:"author"`
+		} `json:"comments"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return nil, fmt.Errorf("parse gh issue list: %w", err)
+	}
+	items := make([]IssueItem, 0, len(raw))
+	for _, r := range raw {
+		author := ""
+		if r.Author != nil {
+			author = r.Author.Login
+		}
+		labels := make([]string, 0, len(r.Labels))
+		for _, l := range r.Labels {
+			if l.Name != "" {
+				labels = append(labels, l.Name)
+			}
+		}
+		cmts := make([]IssueComment, 0, len(r.Comments))
+		for _, c := range r.Comments {
+			ca := ""
+			if c.Author != nil {
+				ca = c.Author.Login
+			}
+			cmts = append(cmts, IssueComment{Author: ca, Body: c.Body})
+		}
+		items = append(items, IssueItem{
+			Number:    r.Number,
+			Title:     r.Title,
+			Body:      r.Body,
+			URL:       r.URL,
+			State:     r.State,
+			Author:    author,
+			Labels:    labels,
+			Comments:  cmts,
+			UpdatedAt: r.UpdatedAt,
+		})
+	}
+	return items, nil
+}
+
+// ListPRs lists GitHub pull requests for a project repository (FR-GH-05).
+func ListPRs(ctx context.Context, cmd protocol.GhPrsListCommand) ([]PRItem, error) {
+	ghBin, err := resolveGh()
+	if err != nil {
+		return nil, err
+	}
+	state := strings.TrimSpace(cmd.State)
+	if state == "" {
+		state = "open"
+	}
+	limit := cmd.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	args := []string{
+		"pr", "list",
+		"--state", state,
+		"--limit", strconv.FormatInt(limit, 10),
+		"--json", "number,title,body,url,headRefName,baseRefName,author,updatedAt",
+	}
+	if strings.TrimSpace(cmd.GithubRepo) != "" {
+		args = append(args, "--repo", strings.TrimSpace(cmd.GithubRepo))
+	}
+	dir := cmd.RepoPath
+	if st, serr := os.Stat(dir); serr != nil || !st.IsDir() {
+		dir = ""
+	}
+	out, err := runCmd(ctx, dir, ghBin, args...)
+	if err != nil {
+		return nil, err
+	}
+	if out == "" {
+		return []PRItem{}, nil
+	}
+
+	var raw []struct {
+		Number      int    `json:"number"`
+		Title       string `json:"title"`
+		Body        string `json:"body"`
+		URL         string `json:"url"`
+		HeadRefName string `json:"headRefName"`
+		BaseRefName string `json:"baseRefName"`
+		UpdatedAt   string `json:"updatedAt"`
+		Author      *struct {
+			Login string `json:"login"`
+		} `json:"author"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return nil, fmt.Errorf("parse gh pr list: %w", err)
+	}
+	items := make([]PRItem, 0, len(raw))
+	for _, r := range raw {
+		author := ""
+		if r.Author != nil {
+			author = r.Author.Login
+		}
+		items = append(items, PRItem{
+			Number:      r.Number,
+			Title:       r.Title,
+			Body:        r.Body,
+			URL:         r.URL,
+			HeadRefName: r.HeadRefName,
+			BaseRefName: r.BaseRefName,
+			Author:      author,
+			UpdatedAt:   r.UpdatedAt,
+		})
+	}
+	return items, nil
+}
+
+// ListPRComments retrieves PR discussion, review summaries, and inline code review comments (FR-GH-05).
+func ListPRComments(ctx context.Context, cmd protocol.GhPrCommentsCommand) (*PRCommentsResult, error) {
+	ghBin, err := resolveGh()
+	if err != nil {
+		return nil, err
+	}
+	numStr := strconv.FormatInt(cmd.PrNumber, 10)
+	args := []string{
+		"pr", "view", numStr,
+		"--json", "number,title,url,headRefName,baseRefName,comments,reviews",
+	}
+	if strings.TrimSpace(cmd.GithubRepo) != "" {
+		args = append(args, "--repo", strings.TrimSpace(cmd.GithubRepo))
+	}
+	dir := cmd.RepoPath
+	if st, serr := os.Stat(dir); serr != nil || !st.IsDir() {
+		dir = ""
+	}
+	out, err := runCmd(ctx, dir, ghBin, args...)
+	if err != nil {
+		return nil, err
+	}
+
+	var view struct {
+		Number      int    `json:"number"`
+		Title       string `json:"title"`
+		URL         string `json:"url"`
+		HeadRefName string `json:"headRefName"`
+		BaseRefName string `json:"baseRefName"`
+		Comments    []struct {
+			ID        string `json:"id"`
+			Body      string `json:"body"`
+			CreatedAt string `json:"createdAt"`
+			Author    *struct {
+				Login string `json:"login"`
+			} `json:"author"`
+		} `json:"comments"`
+		Reviews []struct {
+			ID          string `json:"id"`
+			Body        string `json:"body"`
+			SubmittedAt string `json:"submittedAt"`
+			Author      *struct {
+				Login string `json:"login"`
+			} `json:"author"`
+		} `json:"reviews"`
+	}
+	if err := json.Unmarshal([]byte(out), &view); err != nil {
+		return nil, fmt.Errorf("parse gh pr view: %w", err)
+	}
+
+	comments := make([]PRCommentItem, 0, len(view.Comments)+len(view.Reviews))
+	for i, r := range view.Reviews {
+		if strings.TrimSpace(r.Body) == "" {
+			continue
+		}
+		author := ""
+		if r.Author != nil {
+			author = r.Author.Login
+		}
+		id := r.ID
+		if id == "" {
+			id = fmt.Sprintf("rev_%d", i+1)
+		}
+		comments = append(comments, PRCommentItem{
+			ID:        id,
+			Kind:      "review",
+			Author:    author,
+			Body:      r.Body,
+			CreatedAt: r.SubmittedAt,
+		})
+	}
+	for i, c := range view.Comments {
+		if strings.TrimSpace(c.Body) == "" {
+			continue
+		}
+		author := ""
+		if c.Author != nil {
+			author = c.Author.Login
+		}
+		id := c.ID
+		if id == "" {
+			id = fmt.Sprintf("cmt_%d", i+1)
+		}
+		comments = append(comments, PRCommentItem{
+			ID:        id,
+			Kind:      "comment",
+			Author:    author,
+			Body:      c.Body,
+			CreatedAt: c.CreatedAt,
+		})
+	}
+
+	// Best-effort fetch inline pull request review comments via gh api
+	if strings.TrimSpace(cmd.GithubRepo) != "" {
+		apiPath := fmt.Sprintf("repos/%s/pulls/%d/comments", strings.TrimSpace(cmd.GithubRepo), cmd.PrNumber)
+		if apiOut, aerr := runCmd(ctx, dir, ghBin, "api", apiPath); aerr == nil && apiOut != "" {
+			var inline []struct {
+				ID        any    `json:"id"`
+				Path      string `json:"path"`
+				Line      int    `json:"line"`
+				OrigLine  int    `json:"original_line"`
+				Body      string `json:"body"`
+				CreatedAt string `json:"created_at"`
+				User      *struct {
+					Login string `json:"login"`
+				} `json:"user"`
+			}
+			if json.Unmarshal([]byte(apiOut), &inline) == nil {
+				for _, ic := range inline {
+					if strings.TrimSpace(ic.Body) == "" {
+						continue
+					}
+					line := ic.Line
+					if line == 0 {
+						line = ic.OrigLine
+					}
+					author := ""
+					if ic.User != nil {
+						author = ic.User.Login
+					}
+					comments = append(comments, PRCommentItem{
+						ID:        fmt.Sprintf("inline_%v", ic.ID),
+						Kind:      "review_inline",
+						Author:    author,
+						Path:      ic.Path,
+						Line:      line,
+						Body:      ic.Body,
+						CreatedAt: ic.CreatedAt,
+					})
+				}
+			}
+		}
+	}
+
+	return &PRCommentsResult{
+		Number:      view.Number,
+		Title:       view.Title,
+		URL:         view.URL,
+		HeadRefName: view.HeadRefName,
+		BaseRefName: view.BaseRefName,
+		Comments:    comments,
+	}, nil
+}

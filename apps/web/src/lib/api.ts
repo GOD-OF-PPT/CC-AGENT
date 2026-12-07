@@ -601,6 +601,39 @@ export interface GithubRepoItem {
   updatedAt: string;
 }
 
+export interface GithubIssueItem {
+  number: number;
+  title: string;
+  body: string;
+  url: string;
+  state: string;
+  author: string;
+  labels: string[];
+  comments: Array<{ author: string; body: string }>;
+  updatedAt: string;
+}
+
+export interface GithubPRItem {
+  number: number;
+  title: string;
+  body: string;
+  url: string;
+  headRefName: string;
+  baseRefName: string;
+  author: string;
+  updatedAt: string;
+}
+
+export interface GithubPRCommentItem {
+  id: string;
+  kind: string;
+  author: string;
+  path?: string;
+  line?: number;
+  body: string;
+  createdAt?: string;
+}
+
 export const githubApi = {
   listRepos(hostId: string, limit = 30) {
     return apiFetch<{ items: GithubRepoItem[] }>(
@@ -612,5 +645,60 @@ export const githubApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+  listIssues(projectId: string) {
+    return apiFetch<{ items: GithubIssueItem[] }>(`/api/github/projects/${encodeURIComponent(projectId)}/issues`);
+  },
+  createTaskFromIssue(
+    projectId: string,
+    issueNumber: number,
+    payload: {
+      title?: string;
+      body?: string;
+      url?: string;
+      comments?: Array<{ author?: string; body: string }>;
+      harness?: HarnessKind;
+      model?: string;
+      effort?: string;
+      permissionLevel?: PermissionLevel;
+    },
+  ) {
+    return apiFetch<TaskItem>(
+      `/api/github/projects/${encodeURIComponent(projectId)}/issues/${issueNumber}/task`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+  listPrs(projectId: string) {
+    return apiFetch<{ items: GithubPRItem[] }>(`/api/github/projects/${encodeURIComponent(projectId)}/prs`);
+  },
+  listPrComments(projectId: string, prNumber: number) {
+    return apiFetch<{
+      number: number;
+      title: string;
+      url: string;
+      headRefName: string;
+      baseRefName: string;
+      comments: GithubPRCommentItem[];
+    }>(`/api/github/projects/${encodeURIComponent(projectId)}/prs/${prNumber}/comments`);
+  },
+  createPrFixTask(
+    projectId: string,
+    prNumber: number,
+    payload: {
+      prTitle?: string;
+      prUrl?: string;
+      headRefName: string;
+      baseRefName?: string;
+      comments: Array<{ id?: string; author?: string; path?: string; line?: number; body: string }>;
+      harness?: HarnessKind;
+      model?: string;
+      effort?: string;
+      permissionLevel?: PermissionLevel;
+    },
+  ) {
+    return apiFetch<TaskItem>(
+      `/api/github/projects/${encodeURIComponent(projectId)}/prs/${prNumber}/fix-task`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
   },
 };

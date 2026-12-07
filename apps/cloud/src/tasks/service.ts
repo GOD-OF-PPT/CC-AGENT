@@ -29,6 +29,8 @@ export interface CreateTaskInput {
   effort?: string;
   permissionLevel?: PermissionLevel;
   autoStart?: boolean;
+  source?: string;
+  sourceRefJson?: Record<string, unknown>;
   actor: string;
   ip?: string;
   userAgent?: string;
@@ -88,6 +90,8 @@ export class TaskService {
       permissionLevel: input.permissionLevel ?? 'auto_in_worktree',
       queueOrder: nextOrder,
       queuedOffline: !hostOnline,
+      source: input.source ?? 'manual',
+      sourceRefJson: input.sourceRefJson ?? {},
     });
 
     await recordAudit(this.db, {
