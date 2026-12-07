@@ -5,6 +5,7 @@ import { createApp } from './app.js';
 import { ApprovalService } from './approvals/routes.js';
 import { createDb, type DbHandle } from './db/index.js';
 import { ExternalSessionService } from './external/routes.js';
+import { GithubService } from './github/routes.js';
 import { HostHub } from './hosts/hub.js';
 import { PtyRelay } from './pty/relay.js';
 import { PushService } from './push/service.js';
@@ -63,6 +64,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const taskService = new TaskService(dbHandle.db, hub);
   const sessionService = new SessionService(dbHandle.db, hub);
   externalService.setSessionService(sessionService);
+  const githubService = new GithubService(dbHandle.db, hub, taskService);
   taskService.setOnTaskDispatched(async (task, project) => {
     if (task.description && task.description.trim() !== '') {
       await sessionService.startSessionForTask(task, project);
@@ -78,6 +80,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     pushService,
     quotaService,
     externalService,
+    githubService,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),

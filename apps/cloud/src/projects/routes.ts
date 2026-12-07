@@ -12,12 +12,14 @@ const createProjectSchema = z.object({
   hostId: z.string().min(1),
   name: z.string().min(1).max(120),
   repoPath: z.string().min(1).max(512),
+  githubRepo: z.string().max(200).optional(),
   defaultBranch: z.string().min(1).max(120).default('main'),
   safeCommands: z.array(z.string().min(1).max(200)).default([]),
 });
 
 const patchProjectSchema = z.object({
   name: z.string().min(1).max(120).optional(),
+  githubRepo: z.string().max(200).nullable().optional(),
   defaultBranch: z.string().min(1).max(120).optional(),
   safeCommands: z.array(z.string().min(1).max(200)).optional(),
 });
@@ -37,6 +39,7 @@ export function createProjectRoutes(db: AppDb): Hono<AuthEnv> {
         hostId: p.hostId,
         name: p.name,
         repoPath: p.repoPath,
+        githubRepo: p.githubRepo,
         defaultBranch: p.defaultBranch,
         safeCommands: p.safeCommandsJson,
         createdAt: p.createdAt instanceof Date ? p.createdAt.toISOString() : String(p.createdAt),
@@ -62,6 +65,7 @@ export function createProjectRoutes(db: AppDb): Hono<AuthEnv> {
       hostId: parsed.data.hostId,
       name: parsed.data.name,
       repoPath: parsed.data.repoPath,
+      githubRepo: parsed.data.githubRepo ?? null,
       defaultBranch: parsed.data.defaultBranch,
       safeCommandsJson: parsed.data.safeCommands,
     });
@@ -82,6 +86,7 @@ export function createProjectRoutes(db: AppDb): Hono<AuthEnv> {
         hostId: parsed.data.hostId,
         name: parsed.data.name,
         repoPath: parsed.data.repoPath,
+        githubRepo: parsed.data.githubRepo ?? null,
         defaultBranch: parsed.data.defaultBranch,
         safeCommands: parsed.data.safeCommands,
       },
@@ -104,6 +109,7 @@ export function createProjectRoutes(db: AppDb): Hono<AuthEnv> {
 
     const updates: Record<string, unknown> = {};
     if (parsed.data.name !== undefined) updates.name = parsed.data.name;
+    if (parsed.data.githubRepo !== undefined) updates.githubRepo = parsed.data.githubRepo;
     if (parsed.data.defaultBranch !== undefined) updates.defaultBranch = parsed.data.defaultBranch;
     if (parsed.data.safeCommands !== undefined) updates.safeCommandsJson = parsed.data.safeCommands;
 

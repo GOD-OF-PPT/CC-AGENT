@@ -17,6 +17,7 @@ import {
   tasks,
   type TaskRow,
 } from '../db/schema.js';
+import type { GithubService } from '../github/routes.js';
 import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from './service.js';
 
@@ -76,6 +77,12 @@ const finishSchema = z.object({
   commitMessage: z.string().max(500).optional(),
 });
 
+const createPrSchema = z.object({
+  title: z.string().min(1).max(300),
+  body: z.string().max(50_000).default(''),
+  commitMessage: z.string().max(500).optional(),
+});
+
 function formatTask(t: TaskRow) {
   return {
     id: t.id,
@@ -94,6 +101,10 @@ function formatTask(t: TaskRow) {
     permissionLevel: t.permissionLevel,
     queueOrder: t.queueOrder,
     queuedOffline: t.queuedOffline,
+    source: t.source,
+    sourceRef: t.sourceRefJson,
+    prUrl: t.prUrl,
+    prNumber: t.prNumber,
     archivedAt: t.archivedAt instanceof Date ? t.archivedAt.toISOString() : t.archivedAt,
     createdAt: t.createdAt instanceof Date ? t.createdAt.toISOString() : String(t.createdAt),
     updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : String(t.updatedAt),
@@ -104,6 +115,7 @@ export function createTaskRoutes(
   db: AppDb,
   taskService: TaskService,
   sessionService?: SessionService,
+  githubService?: GithubService,
 ): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
 
@@ -502,6 +514,43 @@ export function createTaskRoutes(
         userAgent: c.req.header('user-agent'),
       });
       return c.json({ ok: true, ...res });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 502);
+    }
+  });
+
+  // Auto-draft and create GitHub Pull Request (FR-GH-03)
+  router.post('/:id/pr/draft', async (c) => {
+    if (!githubService) return c.json({ error: 'GitHub service not configured' }, 500);
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const draft = await githubService.draftPrForTask(task);
+      return c.json(draft);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 502);
+    }
+  });
+
+  router.post('/:id/pr', async (c) => {
+    if (!githubService) return c.json({ error: 'GitHub service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = createPrSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid PR payload' }, 400);
+
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+
+    try {
+      const res = await githubService.createPrForTask(task, {
+        ...parsed.data,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res, 201);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 502);
     }

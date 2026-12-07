@@ -13,6 +13,7 @@ import {
 import { createAuthRoutes } from './auth/routes.js';
 import type { DbHandle } from './db/index.js';
 import { createExternalSessionRoutes, type ExternalSessionService } from './external/routes.js';
+import { createGithubRoutes, type GithubService } from './github/routes.js';
 import type { HostHub } from './hosts/hub.js';
 import { createHostRoutes, createPublicHostPairRoute } from './hosts/routes.js';
 import { createProjectRoutes } from './projects/routes.js';
@@ -31,6 +32,7 @@ export interface CloudAppOptions {
   pushService: PushService;
   quotaService: QuotaService;
   externalService: ExternalSessionService;
+  githubService: GithubService;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
@@ -87,7 +89,11 @@ export function createApp(options: CloudAppOptions): Hono {
   protectedApi.route('/audit-logs', createAuditRoutes(options.dbHandle.db));
   protectedApi.route('/hosts', createHostRoutes(options.dbHandle.db, options.hub, options.publicOrigin));
   protectedApi.route('/projects', createProjectRoutes(options.dbHandle.db));
-  protectedApi.route('/tasks', createTaskRoutes(options.dbHandle.db, options.taskService, options.sessionService));
+  protectedApi.route(
+    '/tasks',
+    createTaskRoutes(options.dbHandle.db, options.taskService, options.sessionService, options.githubService),
+  );
+  protectedApi.route('/github', createGithubRoutes(options.githubService));
   protectedApi.route('/approvals', createApprovalRoutes(options.dbHandle.db, options.approvalService));
   protectedApi.route('/push', createPushRoutes(options.dbHandle.db, options.pushService));
   protectedApi.route('/quotas', createQuotaRoutes(options.dbHandle.db, options.hub, options.quotaService));

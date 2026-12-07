@@ -1,6 +1,14 @@
 import type { HarnessKind, PermissionLevel, WorktreeMode } from '@cc-agent/protocol';
 import { useState, type FormEvent } from 'react';
-import { projectsApi, tasksApi, type HostItem, type ProjectItem, type TaskItem } from '../../lib/api';
+import {
+  githubApi,
+  projectsApi,
+  tasksApi,
+  type GithubRepoItem,
+  type HostItem,
+  type ProjectItem,
+  type TaskItem,
+} from '../../lib/api';
 import { Banner, Button } from '../../components/ui/primitives';
 
 interface NewTaskModalProps {
@@ -35,6 +43,9 @@ export function NewTaskModal({
   const hostProjects = projects.filter((p) => !hostId || p.hostId === hostId);
   const [projectId, setProjectId] = useState(hostProjects[0]?.id || '');
   const [showNewProj, setShowNewProj] = useState(false);
+  const [showGithubClone, setShowGithubClone] = useState(false);
+  const [ghRepos, setGhRepos] = useState<GithubRepoItem[]>([]);
+  const [ghLoading, setGhLoading] = useState(false);
   const [projName, setProjName] = useState('');
   const [projPath, setProjPath] = useState('');
 
@@ -75,6 +86,43 @@ export function NewTaskModal({
     rec.onend = () => setListening(false);
     rec.onerror = () => setListening(false);
     rec.start();
+  }
+
+  async function handleLoadGithubRepos() {
+    if (!hostId) return;
+    setShowGithubClone((v) => !v);
+    if (!showGithubClone && ghRepos.length === 0) {
+      setGhLoading(true);
+      setError(null);
+      try {
+        const res = await githubApi.listRepos(hostId);
+        setGhRepos(res.items);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '无法加载 GitHub 仓库列表（请确认主机已登录 gh CLI）');
+      } finally {
+        setGhLoading(false);
+      }
+    }
+  }
+
+  async function handleCloneGithubRepo(repo: GithubRepoItem) {
+    if (!hostId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await githubApi.cloneRepo({
+        hostId,
+        nameWithOwner: repo.nameWithOwner,
+        repoName: repo.name,
+      });
+      onProjectCreated(created);
+      setProjectId(created.id);
+      setShowGithubClone(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'GitHub 克隆失败');
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleQuickRegisterProject() {
@@ -193,7 +241,14 @@ export function NewTaskModal({
                   onClick={() => setShowNewProj((v) => !v)}
                   style={{ background: 'none', border: 0, color: 'var(--blue)', cursor: 'pointer', fontSize: 11 }}
                 >
-                  + 登记本地仓库
+                  + 本地仓库
+                </button>{' '}
+                <button
+                  type="button"
+                  onClick={() => void handleLoadGithubRepos()}
+                  style={{ background: 'none', border: 0, color: 'var(--purple)', cursor: 'pointer', fontSize: 11 }}
+                >
+                  + GitHub 克隆
                 </button>
               </span>
               <select className="cc-input" value={projectId || hostProjects[0]?.id || ''} onChange={(e) => setProjectId(e.target.value)}>
@@ -209,6 +264,54 @@ export function NewTaskModal({
               </select>
             </div>
           </div>
+
+          {showGithubClone && (
+            <div style={{ padding: 10, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)', display: 'grid', gap: 6 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <strong style={{ fontSize: 12, color: 'var(--ink)' }}>从 GitHub 克隆到主机托管目录</strong>
+                <span className="mono" style={{ fontSize: 10.5, color: 'var(--dim)' }}>
+                  {selectedHost?.cloneRoot || '默认目录'}
+                </span>
+              </div>
+              {ghLoading ? (
+                <div style={{ fontSize: 12, color: 'var(--dim)' }}>正在通过主机 gh CLI 读取仓库列表…</div>
+              ) : ghRepos.length === 0 ? (
+                <div style={{ fontSize: 12, color: 'var(--dim)' }}>暂无可列出的仓库</div>
+              ) : (
+                <div style={{ maxHeight: 160, overflowY: 'auto', display: 'grid', gap: 4 }}>
+                  {ghRepos.map((r) => (
+                    <div
+                      key={r.nameWithOwner}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                        background: 'var(--bg)',
+                        border: '1px solid var(--hair)',
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div className="mono" style={{ fontSize: 12, color: 'var(--ink)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {r.nameWithOwner}
+                        </div>
+                        {r.description && (
+                          <div style={{ fontSize: 11, color: 'var(--dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {r.description}
+                          </div>
+                        )}
+                      </div>
+                      <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => void handleCloneGithubRepo(r)}>
+                        克隆
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {showNewProj && (
             <div style={{ padding: 10, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)', display: 'grid', gap: 8 }}>

@@ -23,6 +23,7 @@ import (
 	"cc-agent/host/internal/adapters/codex"
 	"cc-agent/host/internal/adapters/droid"
 	"cc-agent/host/internal/config"
+	"cc-agent/host/internal/github"
 	"cc-agent/host/internal/gitops"
 	"cc-agent/host/internal/guard"
 	"cc-agent/host/internal/policy"
@@ -359,6 +360,10 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 						Payload: raw,
 					})
 				}()
+			case protocol.WSFrameTypeGhReposList,
+				protocol.WSFrameTypeGhRepoClone,
+				protocol.WSFrameTypeGhPrCreate:
+				handleGithubCommand(cmdCtx, client, cfg, frame)
 			}
 		},
 	})
@@ -542,6 +547,53 @@ func handleSessionCommand(client *transport.Client, mgr *adapters.Manager, frame
 		}
 		err := mgr.ResolveApproval(cmd)
 		sendResp(err == nil, map[string]any{"resolved": true}, err)
+	}
+}
+
+func handleGithubCommand(ctx context.Context, client *transport.Client, cfg *config.HostConfig, frame protocol.WSFrame) {
+	sendResp := func(ok bool, data any, err error) {
+		resp := protocol.GitResponsePayload{Ok: ok}
+		if err != nil {
+			resp.Error = err.Error()
+		}
+		if data != nil {
+			if raw, merr := json.Marshal(data); merr == nil {
+				resp.Data = raw
+			}
+		}
+		rawPayload, _ := json.Marshal(resp)
+		_ = client.SendFrame(protocol.WSFrame{
+			Type:    protocol.WSFrameTypeGhResponse,
+			ID:      frame.ID,
+			TS:      time.Now().UTC().Format(time.RFC3339Nano),
+			Payload: rawPayload,
+		})
+	}
+
+	switch frame.Type {
+	case protocol.WSFrameTypeGhReposList:
+		var cmd protocol.GhReposListCommand
+		_ = json.Unmarshal(frame.Payload, &cmd)
+		items, err := github.ListRepos(ctx, cmd.Limit)
+		sendResp(err == nil, map[string]any{"items": items}, err)
+
+	case protocol.WSFrameTypeGhRepoClone:
+		var cmd protocol.GhRepoCloneCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := github.CloneRepo(ctx, cmd, cfg.DefaultCloneRoot)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGhPrCreate:
+		var cmd protocol.GhPrCreateCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := github.CreatePR(ctx, cmd)
+		sendResp(err == nil, res, err)
 	}
 }
 

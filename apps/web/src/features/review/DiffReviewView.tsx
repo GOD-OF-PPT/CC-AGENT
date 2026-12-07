@@ -21,6 +21,9 @@ export function DiffReviewView({ task, comments, onRefresh, onBack }: DiffReview
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [prDraftOpen, setPrDraftOpen] = useState(false);
+  const [prTitle, setPrTitle] = useState('');
+  const [prBody, setPrBody] = useState('');
   const longPressTimerRef = useRef<number | null>(null);
 
   async function loadDiff() {
@@ -75,6 +78,41 @@ export function DiffReviewView({ task, comments, onRefresh, onBack }: DiffReview
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : '发送评论失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleOpenPrDraft() {
+    setBusy(true);
+    setError(null);
+    try {
+      const draft = await tasksApi.draftPr(task.id);
+      setPrTitle(draft.title);
+      setPrBody(draft.body);
+      setPrDraftOpen(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '生成 PR 草稿失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreatePr() {
+    if (!prTitle.trim()) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await tasksApi.createPr(task.id, {
+        title: prTitle.trim(),
+        body: prBody,
+      });
+      setPrDraftOpen(false);
+      setNotice(`已推送分支并创建 PR #${res.number}：${res.url}`);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '推送并创建 PR 失败');
     } finally {
       setBusy(false);
     }
@@ -330,11 +368,78 @@ export function DiffReviewView({ task, comments, onRefresh, onBack }: DiffReview
           >
             打包评论发回 agent ({unsentCount})
           </Button>
-          <Button type="button" variant="primary" size="sm" disabled={busy} onClick={() => handleFinish('merge')}>
+          <Button type="button" size="sm" disabled={busy} onClick={() => handleFinish('merge')}>
             合并到 {task.baseBranch}
           </Button>
+          {task.prUrl ? (
+            <a
+              href={task.prUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="cc-btn cc-btn-primary cc-btn-sm"
+              style={{ textDecoration: 'none' }}
+            >
+              PR #{task.prNumber || ''} ↗
+            </a>
+          ) : (
+            <Button type="button" variant="primary" size="sm" disabled={busy} onClick={() => void handleOpenPrDraft()}>
+              推送并创建 PR
+            </Button>
+          )}
         </div>
       </div>
+
+      {prDraftOpen && (
+        <div
+          role="dialog"
+          aria-label="创建 GitHub Pull Request"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 85,
+            background: 'rgba(0,0,0,0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+        >
+          <div className="cc-card" style={{ width: '100%', maxWidth: 560, display: 'grid', gap: 10 }}>
+            <div className="cc-card-header" style={{ marginBottom: 0 }}>
+              <div>
+                <h3 className="cc-card-title">推送分支并创建 Pull Request</h3>
+                <p className="cc-card-subtitle mono">
+                  {task.branchName || 'HEAD'} → {task.baseBranch}
+                </p>
+              </div>
+              <Button type="button" variant="ghost" size="sm" onClick={() => setPrDraftOpen(false)}>
+                关闭
+              </Button>
+            </div>
+            <label className="cc-field">
+              <span className="cc-label">PR 标题</span>
+              <input className="cc-input" value={prTitle} onChange={(e) => setPrTitle(e.target.value)} />
+            </label>
+            <label className="cc-field">
+              <span className="cc-label">PR 描述（已依据任务目标与实际 Diff 自动草拟，可编辑）</span>
+              <textarea
+                className="cc-input mono"
+                style={{ height: 180, padding: 10, resize: 'vertical' }}
+                value={prBody}
+                onChange={(e) => setPrBody(e.target.value)}
+              />
+            </label>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <Button type="button" size="sm" onClick={() => setPrDraftOpen(false)}>
+                取消
+              </Button>
+              <Button type="button" variant="primary" size="sm" disabled={busy || !prTitle.trim()} onClick={() => void handleCreatePr()}>
+                {busy ? '正在推送并创建…' : '确认创建 PR'}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -297,6 +297,7 @@ export interface ProjectItem {
   hostId: string;
   name: string;
   repoPath: string;
+  githubRepo?: string | null;
   defaultBranch: string;
   safeCommands: string[];
   createdAt: string;
@@ -319,6 +320,10 @@ export interface TaskItem {
   permissionLevel: PermissionLevel;
   queueOrder: number;
   queuedOffline: boolean;
+  source?: string;
+  sourceRef?: Record<string, unknown>;
+  prUrl?: string | null;
+  prNumber?: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -476,6 +481,18 @@ export const tasksApi = {
       },
     );
   },
+  draftPr(id: string) {
+    return apiFetch<{ title: string; body: string }>(`/api/tasks/${encodeURIComponent(id)}/pr/draft`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+  createPr(id: string, payload: { title: string; body: string; commitMessage?: string }) {
+    return apiFetch<{ ok: true; number: number; url: string; title: string; branchName: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/pr`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
 };
 
 export const approvalsApi = {
@@ -570,5 +587,30 @@ export const externalApi = {
       `/api/external-sessions/${encodeURIComponent(id)}/takeover`,
       { method: 'POST', body: JSON.stringify(opts) },
     );
+  },
+};
+
+export interface GithubRepoItem {
+  name: string;
+  nameWithOwner: string;
+  description: string;
+  url: string;
+  sshUrl: string;
+  defaultBranch: string;
+  isPrivate: boolean;
+  updatedAt: string;
+}
+
+export const githubApi = {
+  listRepos(hostId: string, limit = 30) {
+    return apiFetch<{ items: GithubRepoItem[] }>(
+      `/api/github/repos?hostId=${encodeURIComponent(hostId)}&limit=${limit}`,
+    );
+  },
+  cloneRepo(payload: { hostId: string; nameWithOwner: string; cloneUrl?: string; repoName?: string; cloneRoot?: string }) {
+    return apiFetch<ProjectItem>('/api/github/clone', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 };
