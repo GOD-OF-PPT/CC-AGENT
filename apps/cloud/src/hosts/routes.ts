@@ -28,6 +28,7 @@ const redeemPairSchema = z.object({
 const patchHostSchema = z.object({
   name: z.string().min(1).max(120).optional(),
   cloneRoot: z.string().min(1).max(260).optional(),
+  maxConcurrentTasks: z.number().int().min(1).max(100).nullable().optional(),
 });
 
 function generatePairingCode(): string {
@@ -194,6 +195,7 @@ export function createHostRoutes(db: AppDb, hub: HostHub, publicOrigin?: string)
         metrics: h.metricsJson,
         clis: h.clisJson,
         cloneRoot: h.cloneRoot,
+        maxConcurrentTasks: h.maxConcurrentTasks ?? null,
         revokedAt: h.revokedAt instanceof Date ? h.revokedAt.toISOString() : h.revokedAt,
         createdAt: h.createdAt instanceof Date ? h.createdAt.toISOString() : String(h.createdAt),
       })),
@@ -216,6 +218,7 @@ export function createHostRoutes(db: AppDb, hub: HostHub, publicOrigin?: string)
     const updates: Record<string, unknown> = {};
     if (parsed.data.name !== undefined) updates.name = parsed.data.name;
     if (parsed.data.cloneRoot !== undefined) updates.cloneRoot = parsed.data.cloneRoot;
+    if (parsed.data.maxConcurrentTasks !== undefined) updates.maxConcurrentTasks = parsed.data.maxConcurrentTasks;
 
     if (Object.keys(updates).length > 0) {
       await db.update(hosts).set(updates).where(eq(hosts.id, hostId));

@@ -10,11 +10,12 @@ import {
   type WorktreeMode,
   type WorktreeReadFileCommand,
 } from '@cc-agent/protocol';
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, eq, inArray } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
-import { projects, tasks, type ProjectRow, type TaskRow } from '../db/schema.js';
+import { hosts, projects, tasks, type ProjectRow, type TaskRow } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import type { TeamService } from '../teams/routes.js';
 
 export type TaskDispatchedHook = (task: TaskRow, project: ProjectRow) => Promise<void> | void;
 
@@ -32,6 +33,9 @@ export interface CreateTaskInput {
   autoSwitchEnabled?: boolean;
   safeReturnEnabled?: boolean;
   imageBudgetLimit?: number | null;
+  parentTaskId?: string | null;
+  role?: string | null;
+  teamTemplateId?: string | null;
   source?: string;
   sourceRefJson?: Record<string, unknown>;
   actor: string;
@@ -39,20 +43,56 @@ export interface CreateTaskInput {
   userAgent?: string;
 }
 
+const ACTIVE_CONCURRENCY_STATUSES = ['running', 'waiting_approval', 'plan_review'] as const;
+
 export class TaskService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
+  private teamService: TeamService | null = null;
   private onTaskDispatched: TaskDispatchedHook | null = null;
   private readonly drainingHosts = new Set<string>();
 
   constructor(db: AppDb, hub: HostHub) {
     this.db = db;
     this.hub = hub;
-    this.hub.onHostOnline((hostId) => this.drainOfflineQueue(hostId));
+    this.hub.onHostOnline((hostId) => this.drainConcurrencyQueue(hostId));
+  }
+
+  setTeamService(teamService: TeamService): void {
+    this.teamService = teamService;
   }
 
   setOnTaskDispatched(hook: TaskDispatchedHook): void {
     this.onTaskDispatched = hook;
+  }
+
+  async hasConcurrencyCapacity(hostId: string, projectId: string): Promise<boolean> {
+    const [[host], [project]] = await Promise.all([
+      this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1),
+      this.db.select().from(projects).where(eq(projects.id, projectId)).limit(1),
+    ]);
+
+    if (host?.maxConcurrentTasks != null && host.maxConcurrentTasks > 0) {
+      const activeOnHost = await this.db
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(and(eq(tasks.hostId, hostId), inArray(tasks.status, [...ACTIVE_CONCURRENCY_STATUSES])));
+      if (activeOnHost.length >= host.maxConcurrentTasks) {
+        return false;
+      }
+    }
+
+    if (project?.maxConcurrentTasks != null && project.maxConcurrentTasks > 0) {
+      const activeOnProject = await this.db
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(and(eq(tasks.projectId, projectId), inArray(tasks.status, [...ACTIVE_CONCURRENCY_STATUSES])));
+      if (activeOnProject.length >= project.maxConcurrentTasks) {
+        return false;
+      }
+    }
+
+    return true;
   }
 
   async createTask(input: CreateTaskInput): Promise<TaskRow> {
@@ -78,6 +118,25 @@ export class TaskService {
 
     const hostOnline = this.hub.isHostOnline(project.hostId);
 
+    // Resolve role-based executor when teamTemplateId is supplied without explicit harness override (FR-ROLE-03)
+    let resolvedHarness: HarnessKind = input.harness ?? 'codex';
+    let resolvedModel = input.model ?? 'gpt-6.2-sol';
+    let resolvedEffort = input.effort ?? 'xhigh';
+    let resolvedPermission: PermissionLevel = input.permissionLevel ?? 'auto_in_worktree';
+    const effectiveRole = input.role ?? (input.teamTemplateId ? 'orchestrator' : null);
+
+    if (input.teamTemplateId && !input.harness && this.teamService && effectiveRole) {
+      const resolved = await this.teamService.resolveRoleExecutor(
+        project.hostId,
+        input.teamTemplateId,
+        effectiveRole,
+      );
+      resolvedHarness = resolved.harness;
+      resolvedModel = input.model ?? resolved.model;
+      resolvedEffort = input.effort ?? resolved.effort;
+      resolvedPermission = input.permissionLevel ?? resolved.permissionLevel;
+    }
+
     await this.db.insert(tasks).values({
       id: taskId,
       projectId: project.id,
@@ -87,15 +146,18 @@ export class TaskService {
       status: 'queued',
       mode,
       baseBranch,
-      harness: input.harness ?? 'codex',
-      model: input.model ?? 'gpt-6.2-sol',
-      effort: input.effort ?? 'xhigh',
-      permissionLevel: input.permissionLevel ?? 'auto_in_worktree',
+      harness: resolvedHarness,
+      model: resolvedModel,
+      effort: resolvedEffort,
+      permissionLevel: resolvedPermission,
       queueOrder: nextOrder,
       queuedOffline: !hostOnline,
       autoSwitchEnabled: Boolean(input.autoSwitchEnabled),
       safeReturnEnabled: Boolean(input.safeReturnEnabled),
       imageBudgetLimit: input.imageBudgetLimit ?? null,
+      parentTaskId: input.parentTaskId ?? null,
+      role: effectiveRole,
+      teamTemplateId: input.teamTemplateId ?? null,
       source: input.source ?? 'manual',
       sourceRefJson: input.sourceRefJson ?? {},
     });
@@ -108,8 +170,11 @@ export class TaskService {
       detail: {
         projectId: project.id,
         hostId: project.hostId,
-        harness: input.harness ?? 'codex',
+        harness: resolvedHarness,
         mode,
+        role: effectiveRole,
+        teamTemplateId: input.teamTemplateId ?? null,
+        parentTaskId: input.parentTaskId ?? null,
         queuedOffline: !hostOnline,
       },
       ip: input.ip,
@@ -119,6 +184,15 @@ export class TaskService {
     const [created] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
     if (!hostOnline) {
       this.hub.broadcastToClients(createWSFrame('task.updated', { taskId, status: 'queued', queuedOffline: true }));
+      return created;
+    }
+
+    // Optional concurrency slot guard (FR-ORC-07, default null = unlimited per D34)
+    const hasSlot = await this.hasConcurrencyCapacity(project.hostId, project.id);
+    if (!hasSlot) {
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', { taskId, status: 'queued', queuedOffline: false, reason: 'concurrency_limit' }),
+      );
       return created;
     }
 
@@ -174,22 +248,26 @@ export class TaskService {
   }
 
   /**
-   * Automatically drains offline-queued tasks in queue_order once target host reconnects (FR-OFF-02).
+   * Automatically drains offline-queued & concurrency-slot-queued tasks in FIFO queueOrder
+   * whenever the host reconnects or an active slot frees up (FR-OFF-02, FR-ORC-07).
    */
-  async drainOfflineQueue(hostId: string): Promise<void> {
+  async drainConcurrencyQueue(hostId: string): Promise<void> {
     if (this.drainingHosts.has(hostId)) return;
+    if (!this.hub.isHostOnline(hostId)) return;
     this.drainingHosts.add(hostId);
     try {
       const queued = await this.db
         .select()
         .from(tasks)
-        .where(and(eq(tasks.hostId, hostId), eq(tasks.status, 'queued'), eq(tasks.queuedOffline, true)))
+        .where(and(eq(tasks.hostId, hostId), eq(tasks.status, 'queued')))
         .orderBy(asc(tasks.queueOrder), asc(tasks.createdAt));
 
       for (const t of queued) {
         if (!this.hub.isHostOnline(hostId)) break;
         const [proj] = await this.db.select().from(projects).where(eq(projects.id, t.projectId)).limit(1);
         if (!proj) continue;
+        const hasSlot = await this.hasConcurrencyCapacity(hostId, proj.id);
+        if (!hasSlot) continue;
         try {
           await this.dispatchTask(t, proj, true);
         } catch (err) {
@@ -209,6 +287,16 @@ export class TaskService {
     } finally {
       this.drainingHosts.delete(hostId);
     }
+  }
+
+  async drainOfflineQueue(hostId: string): Promise<void> {
+    return this.drainConcurrencyQueue(hostId);
+  }
+
+  async getTaskDiff(taskId: string) {
+    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!task) throw new Error('Task not found');
+    return this.getDiff(task);
   }
 
   async reorderQueue(taskIds: string[]): Promise<void> {
@@ -307,6 +395,9 @@ export class TaskService {
     });
 
     this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: task.id, status: nextStatus }));
+    if (nextStatus === 'completed' || nextStatus === 'cancelled') {
+      void this.drainConcurrencyQueue(task.hostId).catch(() => {});
+    }
     return { ok: true, status: nextStatus, result: res };
   }
 }

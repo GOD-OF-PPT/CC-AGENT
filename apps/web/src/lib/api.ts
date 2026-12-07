@@ -267,7 +267,7 @@ export const hostsApi = {
     });
   },
 
-  update(id: string, patch: { name?: string; cloneRoot?: string }) {
+  update(id: string, patch: { name?: string; cloneRoot?: string; maxConcurrentTasks?: number | null }) {
     return apiFetch<{ ok: true }>(`/api/hosts/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
@@ -300,7 +300,31 @@ export interface ProjectItem {
   githubRepo?: string | null;
   defaultBranch: string;
   safeCommands: string[];
+  maxConcurrentTasks?: number | null;
   createdAt: string;
+}
+
+export type StandardRole = 'orchestrator' | 'designer' | 'implementer' | 'reviewer' | 'supervisor';
+
+export interface RoleBindingItem {
+  role: StandardRole;
+  label: string;
+  harness: HarnessKind;
+  model: string;
+  effort: string;
+  permissionLevel: PermissionLevel;
+  fallbacks: Array<{ harness: HarnessKind; model: string; effort?: string }>;
+}
+
+export interface TeamTemplateItem {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  roles: RoleBindingItem[];
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface TaskItem {
@@ -324,6 +348,9 @@ export interface TaskItem {
   sourceRef?: Record<string, unknown>;
   prUrl?: string | null;
   prNumber?: number | null;
+  parentTaskId?: string | null;
+  role?: StandardRole | null;
+  teamTemplateId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -432,12 +459,14 @@ export const projectsApi = {
 };
 
 export const tasksApi = {
-  list(params?: { q?: string; hostId?: string; projectId?: string; status?: string }) {
+  list(params?: { q?: string; hostId?: string; projectId?: string; status?: string; role?: string; parentTaskId?: string }) {
     const sp = new URLSearchParams();
     if (params?.q) sp.set('q', params.q);
     if (params?.hostId) sp.set('hostId', params.hostId);
     if (params?.projectId) sp.set('projectId', params.projectId);
     if (params?.status) sp.set('status', params.status);
+    if (params?.role) sp.set('role', params.role);
+    if (params?.parentTaskId) sp.set('parentTaskId', params.parentTaskId);
     const qs = sp.toString() ? `?${sp.toString()}` : '';
     return apiFetch<{ items: TaskItem[] }>(`/api/tasks${qs}`);
   },
@@ -450,6 +479,9 @@ export const tasksApi = {
     model?: string;
     effort?: string;
     permissionLevel?: PermissionLevel;
+    teamTemplateId?: string | null;
+    role?: StandardRole | null;
+    parentTaskId?: string | null;
   }) {
     return apiFetch<TaskItem>('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
   },
@@ -916,5 +948,26 @@ export const automationsApi = {
 export const usageApi = {
   summary(days = 30) {
     return apiFetch<UsageSummaryResponse>(`/api/usage/summary?days=${days}`);
+  },
+};
+
+export const teamsApi = {
+  list() {
+    return apiFetch<{ items: TeamTemplateItem[] }>('/api/team-templates');
+  },
+  create(payload: { slug: string; name: string; description?: string; roles: RoleBindingItem[] }) {
+    return apiFetch<TeamTemplateItem>('/api/team-templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  update(id: string, payload: { name?: string; description?: string; roles?: RoleBindingItem[] }) {
+    return apiFetch<TeamTemplateItem>(`/api/team-templates/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  delete(id: string) {
+    return apiFetch<{ ok: true }>(`/api/team-templates/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
 };

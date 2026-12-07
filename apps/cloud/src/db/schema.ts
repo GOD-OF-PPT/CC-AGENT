@@ -91,6 +91,7 @@ export const hosts = pgTable('hosts', {
   metricsJson: jsonb('metrics_json').$type<Record<string, unknown>>().notNull().default({}),
   clisJson: jsonb('clis_json').$type<unknown[]>().notNull().default([]),
   cloneRoot: text('clone_root'),
+  maxConcurrentTasks: integer('max_concurrent_tasks'),
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
@@ -149,6 +150,7 @@ export const projects = pgTable(
     githubRepo: text('github_repo'),
     defaultBranch: text('default_branch').notNull().default('main'),
     safeCommandsJson: jsonb('safe_commands_json').$type<string[]>().notNull().default([]),
+    maxConcurrentTasks: integer('max_concurrent_tasks'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index('idx_projects_host_id').on(table.hostId)],
@@ -186,6 +188,9 @@ export const tasks = pgTable(
     originalHarness: text('original_harness'),
     originalModel: text('original_model'),
     imageBudgetLimit: integer('image_budget_limit'),
+    parentTaskId: text('parent_task_id'),
+    role: text('role'),
+    teamTemplateId: text('team_template_id'),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -208,6 +213,7 @@ export const sessions = pgTable(
       .notNull()
       .references(() => hosts.id, { onDelete: 'cascade' }),
     harness: text('harness').notNull(),
+    role: text('role'),
     model: text('model').notNull().default(''),
     effort: text('effort').notNull().default(''),
     permissionLevel: text('permission_level').notNull().default('auto_in_worktree'),
@@ -434,6 +440,7 @@ export const stepRuns = pgTable(
     stepName: text('step_name').notNull(),
     sessionId: text('session_id'),
     harness: text('harness').notNull(),
+    role: text('role'),
     model: text('model').notNull().default(''),
     status: text('status').notNull().default('running'),
     iteration: integer('iteration').notNull().default(1),
@@ -488,6 +495,54 @@ export const automationRuns = pgTable(
   (table) => [index('idx_automation_runs_automation_id').on(table.automationId)],
 );
 
+// ================= M4 Tables =================
+
+export const teamTemplates = pgTable('team_templates', {
+  id: text('id').primaryKey(),
+  slug: text('slug').notNull().unique(),
+  name: text('name').notNull(),
+  description: text('description').notNull().default(''),
+  rolesJson: jsonb('roles_json').$type<unknown[]>().notNull().default([]),
+  isDefault: boolean('is_default').notNull().default(false),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const taskPlans = pgTable(
+  'task_plans',
+  {
+    id: text('id').primaryKey(),
+    taskId: text('task_id')
+      .notNull()
+      .unique()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    status: text('status').notNull().default('pending_review'), // 'pending_review' | 'approved' | 'rejected'
+    stepsJson: jsonb('steps_json').$type<unknown[]>().notNull().default([]),
+    feedbackNote: text('feedback_note'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_task_plans_task_id').on(table.taskId)],
+);
+
+export const supervisorNotes = pgTable(
+  'supervisor_notes',
+  {
+    id: text('id').primaryKey(),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    sessionId: text('session_id'),
+    action: text('action').notNull(), // 'post_note' | 'request_changes' | 'pause_task' | 'escalate' | 'approve_milestone'
+    summary: text('summary').notNull(),
+    targetRole: text('target_role'),
+    requiresConfirmation: boolean('requires_confirmation').notNull().default(false),
+    confirmed: boolean('confirmed').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_supervisor_notes_task_id').on(table.taskId)],
+);
+
 export const schema = {
   users,
   credentials,
@@ -514,6 +569,9 @@ export const schema = {
   stepRuns,
   automations,
   automationRuns,
+  teamTemplates,
+  taskPlans,
+  supervisorNotes,
 };
 
 export type Schema = typeof schema;
@@ -525,4 +583,7 @@ export type ProjectRow = typeof projects.$inferSelect;
 export type TaskRow = typeof tasks.$inferSelect;
 export type SessionRow = typeof sessions.$inferSelect;
 export type ApprovalRow = typeof approvals.$inferSelect;
+export type TeamTemplateRow = typeof teamTemplates.$inferSelect;
+export type TaskPlanRow = typeof taskPlans.$inferSelect;
+export type SupervisorNoteRow = typeof supervisorNotes.$inferSelect;
 export { integer };

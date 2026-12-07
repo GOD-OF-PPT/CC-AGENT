@@ -354,6 +354,45 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     triggered_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
   `CREATE INDEX IF NOT EXISTS idx_automation_runs_automation_id ON automation_runs(automation_id);`,
+  // M4 Schema Migrations & Tables
+  `ALTER TABLE hosts ADD COLUMN IF NOT EXISTS max_concurrent_tasks INTEGER;`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS max_concurrent_tasks INTEGER;`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS parent_task_id TEXT;`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS role TEXT;`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS team_template_id TEXT;`,
+  `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS role TEXT;`,
+  `CREATE TABLE IF NOT EXISTS team_templates (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    roles_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    is_default BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE TABLE IF NOT EXISTS task_plans (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'pending_review',
+    steps_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    feedback_note TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_task_plans_task_id ON task_plans(task_id);`,
+  `CREATE TABLE IF NOT EXISTS supervisor_notes (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT,
+    action TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    target_role TEXT,
+    requires_confirmation BOOLEAN NOT NULL DEFAULT FALSE,
+    confirmed BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_supervisor_notes_task_id ON supervisor_notes(task_id);`,
 ];
 
 export async function createDb(databaseUrl = process.env.DATABASE_URL): Promise<DbHandle> {

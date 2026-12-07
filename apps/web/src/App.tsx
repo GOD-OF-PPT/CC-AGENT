@@ -5,6 +5,7 @@ import { Button } from './components/ui/primitives';
 import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
 import { AutomationsUsagePage } from './features/automations/AutomationsUsagePage';
 import { LoginPage } from './features/auth/LoginPage';
+import { KanbanBoardPage } from './features/board/KanbanBoardPage';
 import { MobileInboxView } from './features/inbox/MobileInboxView';
 import { AddToHomeScreenGuide } from './features/pwa/AddToHomeScreenGuide';
 import { QuotaPage } from './features/quotas/QuotaPage';
@@ -304,6 +305,17 @@ export function App() {
               setSelectedTaskId(tid);
               setActiveTab('workbench');
             }}
+          />
+        ) : activeTab === 'board' ? (
+          <KanbanBoardPage
+            hosts={hosts}
+            projects={projects}
+            tasks={tasks}
+            onOpenTask={(tid) => {
+              setSelectedTaskId(tid);
+              setActiveTab('workbench');
+            }}
+            onOpenNewTask={() => setNewTaskOpen(true)}
           />
         ) : activeTab === 'workbench' ? (
           <WorkbenchPage

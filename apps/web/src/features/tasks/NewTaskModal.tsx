@@ -1,9 +1,10 @@
 import type { HarnessKind, PermissionLevel, WorktreeMode } from '@cc-agent/protocol';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   githubApi,
   projectsApi,
   tasksApi,
+  teamsApi,
   type GithubIssueItem,
   type GithubPRCommentItem,
   type GithubPRItem,
@@ -11,6 +12,7 @@ import {
   type HostItem,
   type ProjectItem,
   type TaskItem,
+  type TeamTemplateItem,
 } from '../../lib/api';
 import { Banner, Button } from '../../components/ui/primitives';
 
@@ -61,6 +63,9 @@ export function NewTaskModal({
 
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+  const [dispatchMode, setDispatchMode] = useState<'single' | 'team'>('single');
+  const [teamTemplates, setTeamTemplates] = useState<TeamTemplateItem[]>([]);
+  const [teamTemplateId, setTeamTemplateId] = useState<string>('tpl_default_coding_team');
   const [harness, setHarness] = useState<HarnessKind>('codex');
   const [model, setModel] = useState(MODEL_DEFAULTS.codex.model);
   const [effort, setEffort] = useState(MODEL_DEFAULTS.codex.effort);
@@ -69,6 +74,19 @@ export function NewTaskModal({
   const [listening, setListening] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    teamsApi
+      .list()
+      .then((res) => {
+        setTeamTemplates(res.items);
+        if (res.items[0] && !res.items.some((t) => t.id === teamTemplateId)) {
+          setTeamTemplateId(res.items[0].id);
+        }
+      })
+      .catch(() => {});
+  }, [open, teamTemplateId]);
 
   if (!open) return null;
 
@@ -264,16 +282,28 @@ export function NewTaskModal({
     setBusy(true);
     setError(null);
     try {
-      const created = await tasksApi.create({
-        projectId: pid,
-        title: title.trim() || description.trim().slice(0, 48) || '新编码任务',
-        description: description.trim(),
-        mode,
-        harness,
-        model,
-        effort,
-        permissionLevel,
-      });
+      const created = await tasksApi.create(
+        dispatchMode === 'team'
+          ? {
+              projectId: pid,
+              title: title.trim() || description.trim().slice(0, 48) || '团队协同编码任务',
+              description: description.trim(),
+              mode,
+              permissionLevel,
+              teamTemplateId,
+              role: 'orchestrator',
+            }
+          : {
+              projectId: pid,
+              title: title.trim() || description.trim().slice(0, 48) || '新编码任务',
+              description: description.trim(),
+              mode,
+              harness,
+              model,
+              effort,
+              permissionLevel,
+            },
+      );
       onTaskCreated(created);
       setTitle('');
       setDescription('');
@@ -610,30 +640,80 @@ export function NewTaskModal({
             />
           </label>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
-            <label className="cc-field">
-              <span className="cc-label">执行器</span>
-              <select className="cc-input" value={harness} onChange={(e) => handleHarnessChange(e.target.value as HarnessKind)}>
-                <option value="codex">Codex</option>
-                <option value="claude">Claude Code</option>
-                <option value="droid">Factory Droid</option>
-                <option value="antigravity">Antigravity</option>
-              </select>
-            </label>
-            <label className="cc-field">
-              <span className="cc-label">模型</span>
-              <input className="cc-input mono" value={model} onChange={(e) => setModel(e.target.value)} />
-            </label>
-            <label className="cc-field">
-              <span className="cc-label">推理强度</span>
-              <select className="cc-input" value={effort} onChange={(e) => setEffort(e.target.value)}>
-                <option value="xhigh">xhigh</option>
-                <option value="high">high</option>
-                <option value="medium">medium</option>
-                <option value="low">low</option>
-              </select>
-            </label>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <Button
+              type="button"
+              size="sm"
+              variant={dispatchMode === 'single' ? 'primary' : 'ghost'}
+              onClick={() => setDispatchMode('single')}
+            >
+              单个执行器
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={dispatchMode === 'team' ? 'primary' : 'ghost'}
+              onClick={() => setDispatchMode('team')}
+            >
+              团队模板 (5 角色编排)
+            </Button>
           </div>
+
+          {dispatchMode === 'team' ? (
+            <div style={{ display: 'grid', gap: 8, padding: 10, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)' }}>
+              <label className="cc-field">
+                <span className="cc-label">选择团队模板</span>
+                <select className="cc-input" value={teamTemplateId} onChange={(e) => setTeamTemplateId(e.target.value)}>
+                  {teamTemplates.map((tpl) => (
+                    <option key={tpl.id} value={tpl.id}>
+                      {tpl.name} ({tpl.roles.length} 角色)
+                    </option>
+                  ))}
+                  {teamTemplates.length === 0 && <option value="tpl_default_coding_team">默认编码团队</option>}
+                </select>
+              </label>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: 11.5, color: 'var(--dim)' }}>
+                {(teamTemplates.find((t) => t.id === teamTemplateId)?.roles ?? []).map((r) => (
+                  <span
+                    key={r.role}
+                    style={{
+                      padding: '2px 7px',
+                      borderRadius: 6,
+                      background: 'var(--surface)',
+                      border: '1px solid var(--hair)',
+                    }}
+                  >
+                    {r.label}: <span className="mono">{r.harness}/{r.model}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+              <label className="cc-field">
+                <span className="cc-label">执行器</span>
+                <select className="cc-input" value={harness} onChange={(e) => handleHarnessChange(e.target.value as HarnessKind)}>
+                  <option value="codex">Codex</option>
+                  <option value="claude">Claude Code</option>
+                  <option value="droid">Factory Droid</option>
+                  <option value="antigravity">Antigravity</option>
+                </select>
+              </label>
+              <label className="cc-field">
+                <span className="cc-label">模型</span>
+                <input className="cc-input mono" value={model} onChange={(e) => setModel(e.target.value)} />
+              </label>
+              <label className="cc-field">
+                <span className="cc-label">推理强度</span>
+                <select className="cc-input" value={effort} onChange={(e) => setEffort(e.target.value)}>
+                  <option value="xhigh">xhigh</option>
+                  <option value="high">high</option>
+                  <option value="medium">medium</option>
+                  <option value="low">low</option>
+                </select>
+              </label>
+            </div>
+          )}
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <label className="cc-field">

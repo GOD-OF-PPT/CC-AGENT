@@ -10,7 +10,7 @@ import {
 } from '../ui/icons';
 import { Badge, Button, HarnessBadge, StatusDot, ThemeToggle } from '../ui/primitives';
 
-export type NavTab = 'inbox' | 'workbench' | 'diff' | 'workflows' | 'automations' | 'quotas' | 'terminal' | 'settings' | 'pwa';
+export type NavTab = 'inbox' | 'board' | 'workbench' | 'diff' | 'workflows' | 'automations' | 'quotas' | 'terminal' | 'settings' | 'pwa';
 
 interface AppShellProps {
   user: AuthUser;
@@ -105,6 +105,13 @@ export function AppShell({
                 <ShieldIcon size={15} />
                 <span style={{ flex: 1 }}>收件箱</span>
                 {pendingApprovalCount > 0 && <Badge tone="amber">{pendingApprovalCount}</Badge>}
+              </button>
+              <button
+                type="button"
+                className={`cc-nav-item ${activeTab === 'board' ? 'active' : ''}`}
+                onClick={() => onSelectTab('board')}
+              >
+                <span>任务看板 (7列)</span>
               </button>
               <button
                 type="button"

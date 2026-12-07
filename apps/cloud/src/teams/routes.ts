@@ -1,0 +1,407 @@
+import crypto from 'node:crypto';
+import { HARNESS_KINDS, PERMISSION_LEVELS, type HarnessKind, type PermissionLevel } from '@cc-agent/protocol';
+import { desc, eq } from 'drizzle-orm';
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { recordAudit } from '../audit/service.js';
+import type { AuthEnv } from '../auth/middleware.js';
+import { getClientIp } from '../auth/session.js';
+import type { AppDb } from '../db/index.js';
+import { quotaStates, teamTemplates, type TeamTemplateRow } from '../db/schema.js';
+
+export const STANDARD_ROLES = [
+  'orchestrator',
+  'designer',
+  'implementer',
+  'reviewer',
+  'supervisor',
+] as const;
+
+export type StandardRole = (typeof STANDARD_ROLES)[number];
+
+export interface RoleFallbackTarget {
+  harness: HarnessKind;
+  model: string;
+  effort?: string;
+}
+
+export interface RoleBinding {
+  role: StandardRole;
+  label: string;
+  harness: HarnessKind;
+  model: string;
+  effort: string;
+  permissionLevel: PermissionLevel;
+  fallbacks: RoleFallbackTarget[];
+}
+
+export interface ResolvedRoleExecutor {
+  role: StandardRole;
+  harness: HarnessKind;
+  model: string;
+  effort: string;
+  permissionLevel: PermissionLevel;
+  usedFallback: boolean;
+  via: string;
+}
+
+export const DEFAULT_CODING_TEAM_ID = 'tpl_default_coding_team';
+
+export const DEFAULT_CODING_TEAM_ROLES: RoleBinding[] = [
+  {
+    role: 'orchestrator',
+    label: '编排者',
+    harness: 'claude',
+    model: 'claude-opus-4-6',
+    effort: 'high',
+    permissionLevel: 'auto_in_worktree',
+    fallbacks: [
+      { harness: 'droid', model: 'claude-opus-5-5', effort: 'high' },
+      { harness: 'codex', model: 'gpt-5.4', effort: 'high' },
+    ],
+  },
+  {
+    role: 'designer',
+    label: '设计者',
+    harness: 'codex',
+    model: 'gpt-5.4',
+    effort: 'medium',
+    permissionLevel: 'auto_in_worktree',
+    fallbacks: [{ harness: 'antigravity', model: 'gemini4-carbon', effort: 'high' }],
+  },
+  {
+    role: 'implementer',
+    label: '实施者',
+    harness: 'antigravity',
+    model: 'gemini4-carbon',
+    effort: 'high',
+    permissionLevel: 'auto_in_worktree',
+    fallbacks: [
+      { harness: 'codex', model: 'gpt-5.4', effort: 'high' },
+      { harness: 'droid', model: 'claude-opus-5-5', effort: 'high' },
+    ],
+  },
+  {
+    role: 'reviewer',
+    label: '审查者',
+    harness: 'claude',
+    model: 'claude-opus-4-6',
+    effort: 'high',
+    permissionLevel: 'read_only',
+    fallbacks: [
+      { harness: 'droid', model: 'claude-opus-5-5', effort: 'high' },
+      { harness: 'codex', model: 'gpt-5.4', effort: 'high' },
+    ],
+  },
+  {
+    role: 'supervisor',
+    label: '监督者',
+    harness: 'claude',
+    model: 'claude-opus-4-6',
+    effort: 'medium',
+    permissionLevel: 'read_only',
+    fallbacks: [
+      { harness: 'droid', model: 'claude-opus-5-5', effort: 'medium' },
+      { harness: 'codex', model: 'gpt-5.4', effort: 'medium' },
+    ],
+  },
+];
+
+export type FallbackResolverFn = (
+  hostId: string,
+  currentHarness: string,
+  currentModel: string,
+) => Promise<{ harness: HarnessKind; model: string; effort: string; via: string } | null>;
+
+const roleFallbackSchema = z.object({
+  harness: z.enum(HARNESS_KINDS),
+  model: z.string().min(1).max(120),
+  effort: z.string().max(40).optional(),
+});
+
+const roleBindingSchema = z.object({
+  role: z.enum(STANDARD_ROLES),
+  label: z.string().min(1).max(40),
+  harness: z.enum(HARNESS_KINDS),
+  model: z.string().min(1).max(120),
+  effort: z.string().max(40).default('high'),
+  permissionLevel: z.enum(PERMISSION_LEVELS).default('auto_in_worktree'),
+  fallbacks: z.array(roleFallbackSchema).default([]),
+});
+
+const createTeamTemplateSchema = z.object({
+  slug: z
+    .string()
+    .min(2)
+    .max(80)
+    .regex(/^[a-z0-9-]+$/),
+  name: z.string().min(1).max(120),
+  description: z.string().max(1000).default(''),
+  roles: z.array(roleBindingSchema).min(1).max(10),
+});
+
+const updateTeamTemplateSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  description: z.string().max(1000).optional(),
+  roles: z.array(roleBindingSchema).min(1).max(10).optional(),
+});
+
+export function formatTeamTemplate(row: TeamTemplateRow) {
+  return {
+    id: row.id,
+    slug: row.slug,
+    name: row.name,
+    description: row.description,
+    roles: (row.rolesJson ?? []) as RoleBinding[],
+    isDefault: row.isDefault,
+    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+    updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : String(row.updatedAt),
+  };
+}
+
+export class TeamService {
+  private readonly db: AppDb;
+  private fallbackResolver: FallbackResolverFn | null = null;
+
+  constructor(db: AppDb) {
+    this.db = db;
+  }
+
+  setFallbackResolver(fn: FallbackResolverFn): void {
+    this.fallbackResolver = fn;
+  }
+
+  async seedDefaults(): Promise<void> {
+    await this.db
+      .insert(teamTemplates)
+      .values({
+        id: DEFAULT_CODING_TEAM_ID,
+        slug: 'default-coding-team',
+        name: '默认编码团队',
+        description:
+          '5 标准角色协同团队：编排者(Claude Opus)、设计者(Codex GPT Image)、实施者(Antigravity gemini4-carbon)、审查者(Claude 独立会话)、监督者(Claude 独立只读会话)。',
+        rolesJson: DEFAULT_CODING_TEAM_ROLES,
+        isDefault: true,
+      })
+      .onConflictDoNothing({ target: teamTemplates.slug });
+  }
+
+  async listTemplates(): Promise<TeamTemplateRow[]> {
+    return this.db.select().from(teamTemplates).orderBy(desc(teamTemplates.isDefault), desc(teamTemplates.createdAt));
+  }
+
+  async getTemplate(templateId?: string | null): Promise<TeamTemplateRow | null> {
+    if (templateId) {
+      const [found] = await this.db
+        .select()
+        .from(teamTemplates)
+        .where(eq(teamTemplates.id, templateId))
+        .limit(1);
+      if (found) return found;
+      const [bySlug] = await this.db
+        .select()
+        .from(teamTemplates)
+        .where(eq(teamTemplates.slug, templateId))
+        .limit(1);
+      if (bySlug) return bySlug;
+    }
+
+    const [def] = await this.db
+      .select()
+      .from(teamTemplates)
+      .where(eq(teamTemplates.id, DEFAULT_CODING_TEAM_ID))
+      .limit(1);
+    return def ?? null;
+  }
+
+  /**
+   * Resolves concrete executor (harness/model/effort/permissionLevel) for a standard role
+   * against the team template and live host quota state (FR-ROLE-03).
+   */
+  async resolveRoleExecutor(
+    hostId: string,
+    teamTemplateId: string | null | undefined,
+    roleInput: string,
+  ): Promise<ResolvedRoleExecutor> {
+    const role = (STANDARD_ROLES.includes(roleInput as StandardRole)
+      ? roleInput
+      : 'implementer') as StandardRole;
+
+    const tpl = await this.getTemplate(teamTemplateId);
+    const bindings = (tpl?.rolesJson ?? DEFAULT_CODING_TEAM_ROLES) as RoleBinding[];
+    const binding =
+      bindings.find((r) => r.role === role) ??
+      DEFAULT_CODING_TEAM_ROLES.find((r) => r.role === role) ??
+      DEFAULT_CODING_TEAM_ROLES[2];
+
+    const quotas = await this.db
+      .select()
+      .from(quotaStates)
+      .where(eq(quotaStates.hostId, hostId));
+    const isExhausted = (harness: string) =>
+      quotas.some((q) => q.harness === harness && q.status === 'exhausted');
+
+    // Enforce independent read_only permission on supervisor & reviewer by default (FR-ROLE-05)
+    const defaultPerm: PermissionLevel =
+      binding.permissionLevel ?? (role === 'supervisor' || role === 'reviewer' ? 'read_only' : 'auto_in_worktree');
+
+    if (!isExhausted(binding.harness)) {
+      return {
+        role,
+        harness: binding.harness,
+        model: binding.model,
+        effort: binding.effort || 'high',
+        permissionLevel: defaultPerm,
+        usedFallback: false,
+        via: `role:${role}:primary`,
+      };
+    }
+
+    for (const fb of binding.fallbacks ?? []) {
+      if (!isExhausted(fb.harness)) {
+        return {
+          role,
+          harness: fb.harness,
+          model: fb.model,
+          effort: fb.effort || binding.effort || 'high',
+          permissionLevel: defaultPerm,
+          usedFallback: true,
+          via: `role:${role}:fallback`,
+        };
+      }
+    }
+
+    if (this.fallbackResolver) {
+      const globalFb = await this.fallbackResolver(hostId, binding.harness, binding.model);
+      if (globalFb) {
+        return {
+          role,
+          harness: globalFb.harness,
+          model: globalFb.model,
+          effort: globalFb.effort || binding.effort || 'high',
+          permissionLevel: defaultPerm,
+          usedFallback: true,
+          via: globalFb.via,
+        };
+      }
+    }
+
+    // All candidates exhausted — return primary so caller can report or queue transparently
+    return {
+      role,
+      harness: binding.harness,
+      model: binding.model,
+      effort: binding.effort || 'high',
+      permissionLevel: defaultPerm,
+      usedFallback: false,
+      via: `role:${role}:primary_exhausted`,
+    };
+  }
+}
+
+export function createTeamRoutes(db: AppDb, teamService: TeamService): Hono<AuthEnv> {
+  const router = new Hono<AuthEnv>();
+
+  router.get('/', async (c) => {
+    const rows = await teamService.listTemplates();
+    return c.json({ items: rows.map(formatTeamTemplate) });
+  });
+
+  router.post('/', async (c) => {
+    const auth = c.get('auth');
+    const parsed = createTeamTemplateSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid team template payload', details: parsed.error.flatten() }, 400);
+    }
+
+    const id = `tpl_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = new Date();
+    try {
+      await db.insert(teamTemplates).values({
+        id,
+        slug: parsed.data.slug,
+        name: parsed.data.name,
+        description: parsed.data.description,
+        rolesJson: parsed.data.roles,
+        isDefault: false,
+        createdAt: now,
+        updatedAt: now,
+      });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 409);
+    }
+
+    await recordAudit(db, {
+      actor: auth.user.username,
+      action: 'team_template.created',
+      targetType: 'team_template',
+      targetId: id,
+      detail: { slug: parsed.data.slug, name: parsed.data.name },
+      ip: getClientIp(c),
+      userAgent: c.req.header('user-agent'),
+    });
+
+    const [row] = await db.select().from(teamTemplates).where(eq(teamTemplates.id, id)).limit(1);
+    return c.json(formatTeamTemplate(row), 201);
+  });
+
+  router.put('/:id', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = updateTeamTemplateSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid team template update', details: parsed.error.flatten() }, 400);
+    }
+
+    const [existing] = await db.select().from(teamTemplates).where(eq(teamTemplates.id, id)).limit(1);
+    if (!existing) {
+      return c.json({ error: 'Team template not found' }, 404);
+    }
+
+    const updates: Record<string, unknown> = { updatedAt: new Date() };
+    if (parsed.data.name !== undefined) updates.name = parsed.data.name;
+    if (parsed.data.description !== undefined) updates.description = parsed.data.description;
+    if (parsed.data.roles !== undefined) updates.rolesJson = parsed.data.roles;
+
+    await db.update(teamTemplates).set(updates).where(eq(teamTemplates.id, id));
+    await recordAudit(db, {
+      actor: auth.user.username,
+      action: 'team_template.updated',
+      targetType: 'team_template',
+      targetId: id,
+      detail: { name: parsed.data.name, rolesCount: parsed.data.roles?.length },
+      ip: getClientIp(c),
+      userAgent: c.req.header('user-agent'),
+    });
+
+    const [updated] = await db.select().from(teamTemplates).where(eq(teamTemplates.id, id)).limit(1);
+    return c.json(formatTeamTemplate(updated));
+  });
+
+  router.delete('/:id', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [existing] = await db.select().from(teamTemplates).where(eq(teamTemplates.id, id)).limit(1);
+    if (!existing) {
+      return c.json({ error: 'Team template not found' }, 404);
+    }
+    if (existing.isDefault) {
+      return c.json({ error: 'Default team template cannot be deleted' }, 400);
+    }
+
+    await db.delete(teamTemplates).where(eq(teamTemplates.id, id));
+    await recordAudit(db, {
+      actor: auth.user.username,
+      action: 'team_template.deleted',
+      targetType: 'team_template',
+      targetId: id,
+      detail: { slug: existing.slug },
+      ip: getClientIp(c),
+      userAgent: c.req.header('user-agent'),
+    });
+
+    return c.json({ ok: true });
+  });
+
+  return router;
+}

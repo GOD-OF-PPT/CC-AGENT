@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "CC-AGENT Cross-Language Protocol",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "enums": {
     "HarnessKind": [
       "codex",
@@ -103,6 +103,8 @@
       "gh.prs.list",
       "gh.pr.comments",
       "gh.response",
+      "mcp.call",
+      "mcp.response",
       "client.subscribe",
       "host.status",
       "task.updated",
@@ -482,6 +484,23 @@
         { "name": "repoPath", "type": "string", "required": true },
         { "name": "githubRepo", "type": "string", "required": false },
         { "name": "prNumber", "type": "integer", "required": true }
+      ]
+    },
+    "McpToolCallCommand": {
+      "description": "MCP orchestration tool invocation forwarded from Host stdio bridge to Cloud.",
+      "fields": [
+        { "name": "tool", "type": "string", "required": true },
+        { "name": "arguments", "type": "json", "required": false },
+        { "name": "taskId", "type": "string", "required": false },
+        { "name": "sessionId", "type": "string", "required": false }
+      ]
+    },
+    "McpToolResultPayload": {
+      "description": "MCP orchestration tool result returned from Cloud to Host stdio bridge.",
+      "fields": [
+        { "name": "ok", "type": "boolean", "required": true },
+        { "name": "result", "type": "json", "required": false },
+        { "name": "error", "type": "string", "required": false }
       ]
     }
   }

@@ -9,6 +9,8 @@ import {
   type HostHeartbeatPayload,
   type HostHelloPayload,
   type HostStatusEvent,
+  type McpToolCallCommand,
+  type McpToolResultPayload,
   type SequencedEventEnvelope,
   type WSFrame,
 } from '@cc-agent/protocol';
@@ -33,6 +35,10 @@ export type ClientFrameHandler = (client: ClientConnection, frame: WSFrame) => P
 export type HostFrameHandler = (hostId: string, frame: WSFrame) => Promise<void> | void;
 export type HostEventListener = (hostId: string, env: SequencedEventEnvelope) => Promise<void> | void;
 export type HostOnlineListener = (hostId: string) => Promise<void> | void;
+export type McpCallHandler = (
+  hostId: string,
+  cmd: McpToolCallCommand,
+) => Promise<McpToolResultPayload>;
 
 interface PendingRpc {
   resolve: (frame: WSFrame) => void;
@@ -71,6 +77,7 @@ export class HostHub {
   private readonly hostOnlineListeners: HostOnlineListener[] = [];
   private readonly hostFrameHandlers: HostFrameHandler[] = [];
   private onClientFrame: ClientFrameHandler | null = null;
+  private onMcpCall: McpCallHandler | null = null;
 
   constructor(db: AppDb) {
     this.db = db;
@@ -82,6 +89,10 @@ export class HostHub {
 
   setHostFrameHandler(handler: HostFrameHandler): void {
     this.hostFrameHandlers.push(handler);
+  }
+
+  setMcpCallHandler(handler: McpCallHandler): void {
+    this.onMcpCall = handler;
   }
 
   onHostEvent(listener: HostEventListener): void {
@@ -487,6 +498,31 @@ export class HostHub {
         }
 
         this.broadcastToClients(frame);
+        return;
+      }
+
+      case 'mcp.call': {
+        const cmd = (frame.payload ?? {}) as Partial<McpToolCallCommand>;
+        let resPayload: McpToolResultPayload;
+        if (!this.onMcpCall) {
+          resPayload = { ok: false, error: 'MCP orchestration server is not mounted' };
+        } else if (!cmd.tool) {
+          resPayload = { ok: false, error: 'Missing tool name' };
+        } else {
+          try {
+            resPayload = await this.onMcpCall(hostId, {
+              tool: cmd.tool,
+              arguments: cmd.arguments,
+              taskId: cmd.taskId,
+              sessionId: cmd.sessionId,
+            });
+          } catch (err) {
+            resPayload = { ok: false, error: (err as Error).message };
+          }
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(createWSFrame<McpToolResultPayload>('mcp.response', resPayload, { id: frame.id })));
+        }
         return;
       }
 

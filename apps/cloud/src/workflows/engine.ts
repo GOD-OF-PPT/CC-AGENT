@@ -24,6 +24,7 @@ import type { PushService } from '../push/service.js';
 import type { ModelGroupMember } from '../quotas/routes.js';
 import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from '../tasks/service.js';
+import type { TeamService } from '../teams/routes.js';
 
 export interface WorkflowStepDef {
   name: string;
@@ -181,6 +182,7 @@ export class WorkflowEngine {
   private readonly sessionService: SessionService;
   private readonly contextService: ContextService;
   private readonly push: PushService;
+  private teamService: TeamService | null = null;
   private readonly activeStepsBySession = new Map<string, ActiveStepTracker>();
   private readonly switchingTasks = new Set<string>();
 
@@ -199,6 +201,10 @@ export class WorkflowEngine {
     this.contextService = contextService;
     this.push = push;
     this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
+  }
+
+  setTeamService(teamService: TeamService): void {
+    this.teamService = teamService;
   }
 
   async seedBuiltins(): Promise<void> {
@@ -385,11 +391,22 @@ export class WorkflowEngine {
     const resolvedPrompt = await this.contextService.resolvePromptVariables(step.promptTemplate, task);
     const stepRunId = `sr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
-    // Apply shared quota protection if applicable (FR-QUO-07)
+    // Resolve step executor from Team Template when task has teamTemplateId & step defines role (FR-ROLE-04)
+    let chosenHarness: HarnessKind = step.harness;
     let chosenModel = step.model;
     let chosenEffort = step.effort;
+    let chosenPerm: PermissionLevel = step.permissionLevel;
+    if (step.role && task.teamTemplateId && this.teamService) {
+      const resolved = await this.teamService.resolveRoleExecutor(task.hostId, task.teamTemplateId, step.role);
+      chosenHarness = resolved.harness;
+      chosenModel = resolved.model;
+      chosenEffort = resolved.effort;
+      chosenPerm = step.permissionLevel ?? resolved.permissionLevel;
+    }
+
+    // Apply shared quota protection if applicable (FR-QUO-07)
     if (step.role) {
-      const sq = await evaluateSharedQuotaProtection(this.db, task.hostId, step.harness, step.role);
+      const sq = await evaluateSharedQuotaProtection(this.db, task.hostId, chosenHarness, step.role);
       if (sq.active) {
         if (sq.downgradeModel) chosenModel = sq.downgradeModel;
         if (sq.downgradeEffort) chosenEffort = sq.downgradeEffort;
@@ -403,7 +420,8 @@ export class WorkflowEngine {
       stepIndex,
       stepName: step.name,
       sessionId,
-      harness: step.harness,
+      harness: chosenHarness,
+      role: step.role ?? null,
       model: chosenModel,
       status: 'running',
       iteration,
@@ -428,10 +446,11 @@ export class WorkflowEngine {
     try {
       await this.sessionService.startSessionForTask(task, proj, {
         sessionId,
-        harness: step.harness,
+        harness: chosenHarness,
+        role: step.role ?? null,
         model: chosenModel,
         effort: chosenEffort,
-        permissionLevel: step.permissionLevel,
+        permissionLevel: chosenPerm,
         initialPrompt: resolvedPrompt,
       });
     } catch (err) {

@@ -1,7 +1,16 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useState } from 'react';
-import { workflowsApi, type ProjectItem, type WorkflowItem, type WorkflowRunItem } from '../../lib/api';
+import {
+  teamsApi,
+  workflowsApi,
+  type ProjectItem,
+  type RoleBindingItem,
+  type TeamTemplateItem,
+  type WorkflowItem,
+  type WorkflowRunItem,
+} from '../../lib/api';
 import { Badge, Banner, Button, Card, HarnessBadge } from '../../components/ui/primitives';
+import { ROLE_META } from '../board/KanbanBoardPage';
 
 interface WorkflowPageProps {
   projects: ProjectItem[];
@@ -11,6 +20,9 @@ interface WorkflowPageProps {
 export function WorkflowPage({ projects, onOpenTask }: WorkflowPageProps) {
   const [items, setItems] = useState<WorkflowItem[]>([]);
   const [runs, setRuns] = useState<WorkflowRunItem[]>([]);
+  const [teamTemplates, setTeamTemplates] = useState<TeamTemplateItem[]>([]);
+  const [selectedTeamId, setSelectedTeamId] = useState<string>('');
+  const [editingRoles, setEditingRoles] = useState<RoleBindingItem[] | null>(null);
   const [selectedWfId, setSelectedWfId] = useState<string>('');
   const [projectId, setProjectId] = useState(projects[0]?.id || '');
   const [title, setTitle] = useState('');
@@ -23,11 +35,20 @@ export function WorkflowPage({ projects, onOpenTask }: WorkflowPageProps) {
 
   async function refresh() {
     try {
-      const [wfRes, runRes] = await Promise.all([workflowsApi.list(), workflowsApi.listRuns()]);
+      const [wfRes, runRes, teamRes] = await Promise.all([
+        workflowsApi.list(),
+        workflowsApi.listRuns(),
+        teamsApi.list(),
+      ]);
       setItems(wfRes.items);
       setRuns(runRes.items);
+      setTeamTemplates(teamRes.items);
       if (!selectedWfId && wfRes.items[0]) {
         setSelectedWfId(wfRes.items[0].id);
+      }
+      if (!selectedTeamId && teamRes.items[0]) {
+        setSelectedTeamId(teamRes.items[0].id);
+        setEditingRoles(teamRes.items[0].roles);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载工作流失败');
@@ -43,6 +64,36 @@ export function WorkflowPage({ projects, onOpenTask }: WorkflowPageProps) {
   }, [projects, projectId]);
 
   const activeWf = items.find((w) => w.id === selectedWfId) ?? items[0] ?? null;
+  const activeTeam = teamTemplates.find((t) => t.id === selectedTeamId) ?? teamTemplates[0] ?? null;
+  const rolesDraft = editingRoles ?? activeTeam?.roles ?? [];
+
+  function handleSelectTeam(tpl: TeamTemplateItem) {
+    setSelectedTeamId(tpl.id);
+    setEditingRoles(tpl.roles.map((r) => ({ ...r, fallbacks: [...(r.fallbacks ?? [])] })));
+  }
+
+  function updateRoleField(idx: number, patch: Partial<RoleBindingItem>) {
+    setEditingRoles((prev) => {
+      const base = prev ?? activeTeam?.roles ?? [];
+      return base.map((r, i) => (i === idx ? { ...r, ...patch } : r));
+    });
+  }
+
+  async function handleSaveTeamTemplate() {
+    if (!activeTeam) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await teamsApi.update(activeTeam.id, { roles: rolesDraft });
+      setNotice(`已更新团队模板「${activeTeam.name}」的 5 角色执行器绑定`);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存团队模板失败');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleRunWorkflow() {
     if (!activeWf) return;
@@ -89,6 +140,89 @@ export function WorkflowPage({ projects, onOpenTask }: WorkflowPageProps) {
 
       {error && <Banner tone="error">{error}</Banner>}
       {notice && <Banner tone="green">{notice}</Banner>}
+
+      {activeTeam && (
+        <Card
+          title="5 角色团队模板 (FR-ROLE-01~05)"
+          subtitle="统一映射编排者 / 设计者 / 实施者 / 审查者 / 监督者到订阅 CLI 执行器，限流时按备选链自动切换；审查者与监督者默认独立只读会话"
+          action={
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              {teamTemplates.map((tpl) => (
+                <Button
+                  key={tpl.id}
+                  type="button"
+                  size="sm"
+                  variant={tpl.id === activeTeam.id ? 'primary' : 'ghost'}
+                  onClick={() => handleSelectTeam(tpl)}
+                >
+                  {tpl.name}
+                </Button>
+              ))}
+              <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => void handleSaveTeamTemplate()}>
+                保存角色绑定
+              </Button>
+            </div>
+          }
+        >
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+            {rolesDraft.map((rb, idx) => {
+              const meta = ROLE_META[rb.role];
+              return (
+                <div
+                  key={rb.role}
+                  style={{
+                    padding: 10,
+                    borderRadius: 10,
+                    background: 'var(--well)',
+                    border: '1px solid var(--hair)',
+                    display: 'grid',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span className="cc-role-avatar" style={{ background: meta.bg, color: meta.fg }}>
+                        {meta.short}
+                      </span>
+                      <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{rb.label || meta.label}</strong>
+                    </div>
+                    <Badge tone={rb.permissionLevel === 'read_only' ? 'green' : 'blue'}>
+                      {rb.permissionLevel === 'read_only' ? '只读独立会话' : rb.permissionLevel}
+                    </Badge>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                    <select
+                      className="cc-input"
+                      style={{ height: 30, fontSize: 12 }}
+                      value={rb.harness}
+                      onChange={(e) => updateRoleField(idx, { harness: e.target.value as HarnessKind })}
+                    >
+                      <option value="claude">Claude Code</option>
+                      <option value="codex">Codex</option>
+                      <option value="droid">Factory Droid</option>
+                      <option value="antigravity">Antigravity</option>
+                    </select>
+                    <input
+                      className="cc-input mono"
+                      style={{ height: 30, fontSize: 11.5 }}
+                      value={rb.model}
+                      onChange={(e) => updateRoleField(idx, { model: e.target.value })}
+                    />
+                  </div>
+
+                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>
+                    备选链：
+                    {rb.fallbacks && rb.fallbacks.length > 0
+                      ? rb.fallbacks.map((f) => `${f.harness}/${f.model}`).join(' → ')
+                      : '使用全局等效/兜底链'}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      )}
 
       {activeWf && (
         <Card

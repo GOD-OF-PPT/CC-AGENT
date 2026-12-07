@@ -15,6 +15,7 @@ import { PushService } from './push/service.js';
 import { QuotaService } from './quotas/routes.js';
 import { SessionService } from './sessions/service.js';
 import { TaskService } from './tasks/service.js';
+import { TeamService } from './teams/routes.js';
 import { WorkflowEngine } from './workflows/engine.js';
 
 export interface CloudServerOptions {
@@ -65,13 +66,23 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const quotaService = new QuotaService(dbHandle.db, hub, pushService);
   await quotaService.seedDefaults();
   const externalService = new ExternalSessionService(dbHandle.db, hub);
+  const teamService = new TeamService(dbHandle.db);
+  await teamService.seedDefaults();
   const taskService = new TaskService(dbHandle.db, hub);
+  taskService.setTeamService(teamService);
   const sessionService = new SessionService(dbHandle.db, hub);
+  sessionService.onTaskTurnSettled(({ hostId }) => {
+    void taskService.drainConcurrencyQueue(hostId).catch(() => {});
+  });
   externalService.setSessionService(sessionService);
   const githubService = new GithubService(dbHandle.db, hub, taskService);
   const contextService = new ContextService(dbHandle.db, hub, taskService, sessionService);
   const imageService = new ImageCapabilityService(dbHandle.db, hub, sessionService, contextService);
   const workflowEngine = new WorkflowEngine(dbHandle.db, hub, taskService, sessionService, contextService, pushService);
+  workflowEngine.setTeamService(teamService);
+  teamService.setFallbackResolver((hostId, harness, model) =>
+    workflowEngine.selectFallbackTarget(hostId, harness, model),
+  );
   await workflowEngine.seedBuiltins();
   const automationScheduler = new AutomationScheduler(dbHandle.db, hub, taskService, workflowEngine);
   automationScheduler.start();
@@ -95,6 +106,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     imageService,
     workflowEngine,
     automationScheduler,
+    teamService,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),

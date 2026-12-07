@@ -27,14 +27,27 @@ import {
 import type { HostHub } from '../hosts/hub.js';
 import type { TaskService } from '../tasks/service.js';
 
+export type TaskTurnSettledListener = (info: {
+  hostId: string;
+  taskId: string;
+  sessionId?: string;
+  sessionRole?: string | null;
+  status: 'idle' | 'failed';
+}) => Promise<void> | void;
+
 export class SessionService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
+  private readonly turnSettledListeners: TaskTurnSettledListener[] = [];
 
   constructor(db: AppDb, hub: HostHub) {
     this.db = db;
     this.hub = hub;
     this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
+  }
+
+  onTaskTurnSettled(listener: TaskTurnSettledListener): void {
+    this.turnSettledListeners.push(listener);
   }
 
   async startSessionForTask(
@@ -43,6 +56,7 @@ export class SessionService {
     opts: {
       sessionId?: string;
       harness?: HarnessKind;
+      role?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -51,6 +65,7 @@ export class SessionService {
       resumeThreadId?: string;
       parentSessionId?: string;
       handoffSummary?: string;
+      preserveTaskStatus?: boolean;
     } = {},
   ): Promise<SessionRow> {
     if (!task.worktreePath) {
@@ -59,6 +74,7 @@ export class SessionService {
 
     const sessionId = opts.sessionId ?? `ses_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const harness = (opts.harness ?? task.harness) as HarnessKind;
+    const role = opts.role !== undefined ? opts.role : (task.role ?? null);
     const model = opts.model ?? task.model;
     const effort = opts.effort ?? task.effort;
     const permissionLevel = (opts.permissionLevel ?? task.permissionLevel) as PermissionLevel;
@@ -68,6 +84,7 @@ export class SessionService {
       taskId: task.id,
       hostId: task.hostId,
       harness,
+      role,
       model,
       effort,
       permissionLevel,
@@ -113,17 +130,19 @@ export class SessionService {
         })
         .where(eq(sessions.id, sessionId));
 
-      await this.db
-        .update(tasks)
-        .set({
-          harness,
-          model,
-          effort,
-          permissionLevel,
-          status: prompt ? 'running' : 'review',
-          updatedAt: new Date(),
-        })
-        .where(eq(tasks.id, task.id));
+      if (!opts.preserveTaskStatus && role !== 'supervisor') {
+        await this.db
+          .update(tasks)
+          .set({
+            harness,
+            model,
+            effort,
+            permissionLevel,
+            status: prompt ? 'running' : 'review',
+            updatedAt: new Date(),
+          })
+          .where(eq(tasks.id, task.id));
+      }
     } catch (err) {
       await this.db
         .update(sessions)
@@ -444,7 +463,7 @@ export class SessionService {
     );
   }
 
-  private async handleHostEvent(_hostId: string, env: SequencedEventEnvelope): Promise<void> {
+  private async handleHostEvent(hostId: string, env: SequencedEventEnvelope): Promise<void> {
     if (!env.sessionId && !env.taskId) return;
     const payload = (env.payload ?? {}) as Record<string, unknown>;
 
@@ -452,21 +471,61 @@ export class SessionService {
       const extThread = typeof payload.externalThreadId === 'string' ? payload.externalThreadId : undefined;
       const statusStr = typeof payload.status === 'string' ? payload.status : undefined;
 
+      let sessionRole: string | null = null;
+      if (env.sessionId) {
+        const [sesRow] = await this.db
+          .select({ role: sessions.role })
+          .from(sessions)
+          .where(eq(sessions.id, env.sessionId))
+          .limit(1);
+        sessionRole = sesRow?.role ?? null;
+      }
+
       if (env.sessionId && (extThread || statusStr)) {
         const upd: Record<string, unknown> = {};
         if (extThread) upd.externalThreadId = extThread;
         if (statusStr === 'idle') upd.status = 'idle';
+        if (statusStr === 'failed') upd.status = 'failed';
         if (Object.keys(upd).length > 0) {
           await this.db.update(sessions).set(upd).where(eq(sessions.id, env.sessionId));
         }
       }
 
-      if (env.taskId && statusStr === 'idle') {
-        await this.db
-          .update(tasks)
-          .set({ status: 'review', updatedAt: new Date() })
-          .where(eq(tasks.id, env.taskId));
-        this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: env.taskId, status: 'review' }));
+      if (env.taskId && (statusStr === 'idle' || statusStr === 'failed')) {
+        // Never overwrite task status when an independent read-only supervisor session finishes,
+        // or if the task has already transitioned to plan_review / completed / cancelled.
+        if (sessionRole !== 'supervisor') {
+          const [currentTask] = await this.db
+            .select({ status: tasks.status })
+            .from(tasks)
+            .where(eq(tasks.id, env.taskId))
+            .limit(1);
+          const nextStatus = statusStr === 'failed' ? 'failed' : 'review';
+          if (
+            currentTask &&
+            currentTask.status !== 'plan_review' &&
+            currentTask.status !== 'completed' &&
+            currentTask.status !== 'cancelled'
+          ) {
+            await this.db
+              .update(tasks)
+              .set({ status: nextStatus, updatedAt: new Date() })
+              .where(eq(tasks.id, env.taskId));
+            this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: env.taskId, status: nextStatus }));
+          }
+        }
+
+        for (const listener of this.turnSettledListeners) {
+          void Promise.resolve(
+            listener({
+              hostId,
+              taskId: env.taskId,
+              sessionId: env.sessionId,
+              sessionRole,
+              status: statusStr === 'failed' ? 'failed' : 'idle',
+            }),
+          ).catch(() => {});
+        }
       }
     }
 

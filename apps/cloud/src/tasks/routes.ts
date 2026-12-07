@@ -44,6 +44,9 @@ const patchTaskSettingsSchema = z.object({
   autoSwitchEnabled: z.boolean().optional(),
   safeReturnEnabled: z.boolean().optional(),
   imageBudgetLimit: z.number().int().min(1).nullable().optional(),
+  parentTaskId: z.string().max(80).nullable().optional(),
+  role: z.enum(['orchestrator', 'designer', 'implementer', 'reviewer', 'supervisor']).nullable().optional(),
+  teamTemplateId: z.string().max(80).nullable().optional(),
 });
 
 const addCommentSchema = z.object({
@@ -74,6 +77,9 @@ const createTaskSchema = z.object({
   autoSwitchEnabled: z.boolean().optional(),
   safeReturnEnabled: z.boolean().optional(),
   imageBudgetLimit: z.number().int().min(1).nullable().optional(),
+  parentTaskId: z.string().max(80).nullable().optional(),
+  role: z.enum(['orchestrator', 'designer', 'implementer', 'reviewer', 'supervisor']).nullable().optional(),
+  teamTemplateId: z.string().max(80).nullable().optional(),
 });
 
 const reorderSchema = z.object({
@@ -160,6 +166,9 @@ function formatTask(t: TaskRow) {
     originalHarness: t.originalHarness,
     originalModel: t.originalModel,
     imageBudgetLimit: t.imageBudgetLimit,
+    parentTaskId: t.parentTaskId ?? null,
+    role: t.role ?? null,
+    teamTemplateId: t.teamTemplateId ?? null,
     archivedAt: t.archivedAt instanceof Date ? t.archivedAt.toISOString() : t.archivedAt,
     createdAt: t.createdAt instanceof Date ? t.createdAt.toISOString() : String(t.createdAt),
     updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : String(t.updatedAt),
@@ -182,6 +191,8 @@ export function createTaskRoutes(
     const hostId = c.req.query('hostId')?.trim();
     const harness = c.req.query('harness')?.trim();
     const status = c.req.query('status')?.trim();
+    const role = c.req.query('role')?.trim();
+    const parentTaskId = c.req.query('parentTaskId')?.trim();
 
     const rows = await db.select().from(tasks).orderBy(desc(tasks.updatedAt));
     const filtered = rows.filter((t) => {
@@ -189,6 +200,8 @@ export function createTaskRoutes(
       if (hostId && t.hostId !== hostId) return false;
       if (harness && t.harness !== harness) return false;
       if (status && t.status !== status) return false;
+      if (role && t.role !== role) return false;
+      if (parentTaskId && t.parentTaskId !== parentTaskId) return false;
       if (q) {
         const hay = `${t.id} ${t.title} ${t.description} ${t.branchName ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -281,6 +294,8 @@ export function createTaskRoutes(
       ip: getClientIp(c),
       userAgent: c.req.header('user-agent'),
     });
+
+    void taskService.drainConcurrencyQueue(task.hostId).catch(() => {});
 
     return c.json({ ok: true, id, status: 'cancelled' });
   });

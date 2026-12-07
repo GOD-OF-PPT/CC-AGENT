@@ -25,6 +25,7 @@ import { createQuotaRoutes, type QuotaService } from './quotas/routes.js';
 import type { SessionService } from './sessions/service.js';
 import { createTaskRoutes } from './tasks/routes.js';
 import type { TaskService } from './tasks/service.js';
+import { createTeamRoutes, type TeamService } from './teams/routes.js';
 import { createUsageRoutes } from './usage/routes.js';
 import type { WorkflowEngine } from './workflows/engine.js';
 import { createWorkflowRoutes } from './workflows/routes.js';
@@ -43,6 +44,7 @@ export interface CloudAppOptions {
   imageService: ImageCapabilityService;
   workflowEngine: WorkflowEngine;
   automationScheduler: AutomationScheduler;
+  teamService: TeamService;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
@@ -112,6 +114,7 @@ export function createApp(options: CloudAppOptions): Hono {
   );
   protectedApi.route('/github', createGithubRoutes(options.githubService));
   protectedApi.route('/workflows', createWorkflowRoutes(options.dbHandle.db, options.workflowEngine));
+  protectedApi.route('/team-templates', createTeamRoutes(options.dbHandle.db, options.teamService));
   protectedApi.route('/automations', createAutomationRoutes(options.dbHandle.db, options.automationScheduler));
   protectedApi.route('/usage', createUsageRoutes(options.dbHandle.db));
   protectedApi.route('/approvals', createApprovalRoutes(options.dbHandle.db, options.approvalService));
