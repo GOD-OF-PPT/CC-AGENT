@@ -12,6 +12,7 @@ import {
 } from './auth/middleware.js';
 import { createAuthRoutes } from './auth/routes.js';
 import type { DbHandle } from './db/index.js';
+import { createExternalSessionRoutes, type ExternalSessionService } from './external/routes.js';
 import type { HostHub } from './hosts/hub.js';
 import { createHostRoutes, createPublicHostPairRoute } from './hosts/routes.js';
 import { createProjectRoutes } from './projects/routes.js';
@@ -29,6 +30,7 @@ export interface CloudAppOptions {
   approvalService: ApprovalService;
   pushService: PushService;
   quotaService: QuotaService;
+  externalService: ExternalSessionService;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
@@ -89,6 +91,7 @@ export function createApp(options: CloudAppOptions): Hono {
   protectedApi.route('/approvals', createApprovalRoutes(options.dbHandle.db, options.approvalService));
   protectedApi.route('/push', createPushRoutes(options.dbHandle.db, options.pushService));
   protectedApi.route('/quotas', createQuotaRoutes(options.dbHandle.db, options.hub, options.quotaService));
+  protectedApi.route('/external-sessions', createExternalSessionRoutes(options.dbHandle.db, options.externalService));
   app.route('/api', protectedApi);
 
   // Serve built PWA static assets if WEB_DIST_DIR exists (production VPS / single container)

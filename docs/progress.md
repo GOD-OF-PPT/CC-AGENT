@@ -27,8 +27,8 @@
 | `S08` | M1 | 桌面三栏工作台、Diff 行内评论与 iOS 收件箱 UI | ✅ 已完成 | `268efd6` | 三栏工作台+统一/分栏 Diff+行内评论打包发回+iOS 左右滑收件箱+全文搜索+MD 导出 |
 | `S09` | M1 | Claude Code 适配器（`stream-json` + `stdio` 审批） | ✅ 已完成 | `9b5d55e` | `stream-json` + `control_request`/`updatedInput` + `--resume` |
 | `S10` | M1 | 共享 Go ACP 内核 + Factory Droid 与 Antigravity 适配器 | ✅ 已完成 | `6fbabd3` | D36 纯 Go ACP 内核 + Droid + Antigravity(D38 归一化) |
-| `S11` | M1 | 额度监控、三家 `opus-5.5` 等价组与一键切换 | ✅ 已完成 | 待写入 | 三家 opus-5.5 等价组 + 默认备选链拖拽 + 一键切换写 handoff.md |
-| `S12` | M1 | 四平台本地外部会话只读扫描导入 | 🚧 进行中 | — | — |
+| `S11` | M1 | 额度监控、三家 `opus-5.5` 等价组与一键切换 | ✅ 已完成 | `96d3c80` | 三家 opus-5.5 等价组 + 默认备选链拖拽 + 一键切换写 handoff.md |
+| `S12` | M1 | 四平台本地外部会话只读扫描导入 | ✅ 已完成 | 待写入 | 四平台只读增量扫描 + 敏感脱敏 + 活跃写入隔离 |
 | `S13` | M2 | 外部历史会话一键接管 | ⏳ 待开始 | — | 可与 `S14` 并行 |
 | `S14` | M2 | GitHub 仓库浏览、托管 Clone 与一键建 PR | ⏳ 待开始 | — | 可与 `S13` 并行 |
 | `S15` | M2 | GitHub Issue 转任务与 PR Review 评论修复闭环 | ⏳ 待开始 | — | — |

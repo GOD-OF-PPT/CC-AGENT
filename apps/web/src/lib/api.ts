@@ -540,3 +540,28 @@ export const quotasApi = {
     });
   },
 };
+
+export interface ExternalSessionItem {
+  id: string;
+  hostId: string;
+  harness: HarnessKind;
+  externalId: string;
+  title: string;
+  cwd: string | null;
+  updatedAt: string;
+  activeWriting: boolean;
+  syncedAt: string;
+}
+
+export const externalApi = {
+  list(q?: string) {
+    const qs = q ? `?q=${encodeURIComponent(q)}` : '';
+    return apiFetch<{ items: ExternalSessionItem[] }>(`/api/external-sessions${qs}`);
+  },
+  sync() {
+    return apiFetch<{ ok: true; syncedHosts: number; totalDiscovered: number }>(
+      '/api/external-sessions/sync',
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+  },
+};

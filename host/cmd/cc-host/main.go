@@ -29,6 +29,7 @@ import (
 	"cc-agent/host/internal/power"
 	"cc-agent/host/internal/protocol"
 	hostpty "cc-agent/host/internal/pty"
+	"cc-agent/host/internal/scanner"
 	"cc-agent/host/internal/service"
 	"cc-agent/host/internal/sysinfo"
 	"cc-agent/host/internal/transport"
@@ -316,6 +317,17 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 					raw, _ := json.Marshal(map[string]any{"items": items})
 					_ = client.SendFrame(protocol.WSFrame{
 						Type:    protocol.WSFrameTypeQuotaReport,
+						TS:      time.Now().UTC().Format(time.RFC3339Nano),
+						Payload: raw,
+					})
+				}()
+			case protocol.WSFrameTypeExternalScan:
+				go func() {
+					items := scanner.ScanAll()
+					raw, _ := json.Marshal(map[string]any{"items": items})
+					_ = client.SendFrame(protocol.WSFrame{
+						Type:    protocol.WSFrameTypeExternalReport,
+						ID:      frame.ID,
 						TS:      time.Now().UTC().Format(time.RFC3339Nano),
 						Payload: raw,
 					})

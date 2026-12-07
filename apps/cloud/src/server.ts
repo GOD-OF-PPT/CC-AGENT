@@ -4,6 +4,7 @@ import { getRequestListener } from '@hono/node-server';
 import { createApp } from './app.js';
 import { ApprovalService } from './approvals/routes.js';
 import { createDb, type DbHandle } from './db/index.js';
+import { ExternalSessionService } from './external/routes.js';
 import { HostHub } from './hosts/hub.js';
 import { PtyRelay } from './pty/relay.js';
 import { PushService } from './push/service.js';
@@ -58,6 +59,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const approvalService = new ApprovalService(dbHandle.db, hub, pushService);
   const quotaService = new QuotaService(dbHandle.db, hub, pushService);
   await quotaService.seedDefaults();
+  const externalService = new ExternalSessionService(dbHandle.db, hub);
   const taskService = new TaskService(dbHandle.db, hub);
   const sessionService = new SessionService(dbHandle.db, hub);
   taskService.setOnTaskDispatched(async (task, project) => {
@@ -74,6 +76,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     approvalService,
     pushService,
     quotaService,
+    externalService,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),

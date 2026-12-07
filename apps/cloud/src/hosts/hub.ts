@@ -346,13 +346,18 @@ export class HostHub {
     }
 
     // Correlated RPC responses
-    if ((frame.type === 'git.response' || frame.type === 'session.response') && frame.id) {
+    if (
+      (frame.type === 'git.response' ||
+        frame.type === 'session.response' ||
+        frame.type === 'external.report') &&
+      frame.id
+    ) {
       const pending = this.pendingRpcs.get(frame.id);
       if (pending) {
         this.pendingRpcs.delete(frame.id);
         pending.resolve(frame);
+        return;
       }
-      return;
     }
 
     switch (frame.type) {

@@ -15,10 +15,12 @@ import { WorkbenchPage } from './features/workbench/WorkbenchPage';
 import {
   approvalsApi,
   authApi,
+  externalApi,
   hostsApi,
   projectsApi,
   tasksApi,
   type AuthUser,
+  type ExternalSessionItem,
   type HostItem,
   type ProjectItem,
   type TaskDetailResponse,
@@ -38,6 +40,7 @@ export function App() {
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
+  const [externalSessions, setExternalSessions] = useState<ExternalSessionItem[]>([]);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
@@ -77,16 +80,18 @@ export function App() {
 
   const refreshWorkspace = useCallback(async () => {
     try {
-      const [hRes, pRes, tRes, aRes] = await Promise.all([
+      const [hRes, pRes, tRes, aRes, extRes] = await Promise.all([
         hostsApi.list(),
         projectsApi.list(),
         tasksApi.list(),
         approvalsApi.list(),
+        externalApi.list(),
       ]);
       setHosts(hRes.items);
       setProjects(pRes.items);
       setTasks(tRes.items);
       setApprovals(aRes.items);
+      setExternalSessions(extRes.items);
       setSelectedHostId((prev) => {
         if (prev && hRes.items.some((h) => h.id === prev && !h.revokedAt)) return prev;
         return hRes.items.find((h) => h.online && !h.revokedAt)?.id ?? hRes.items[0]?.id ?? null;
@@ -245,6 +250,7 @@ export function App() {
         hosts={hosts}
         projects={projects}
         tasks={tasks}
+        externalSessions={externalSessions}
         pendingApprovalCount={pendingApprovalCount}
         selectedHostId={selectedHostId}
         selectedTaskId={selectedTaskId}
@@ -252,6 +258,12 @@ export function App() {
         onSelectTab={setActiveTab}
         onSelectHost={setSelectedHostId}
         onSelectTask={setSelectedTaskId}
+        onSyncExternal={() => {
+          externalApi
+            .sync()
+            .then(() => refreshWorkspace())
+            .catch(() => {});
+        }}
         onOpenNewTask={() => setNewTaskOpen(true)}
         onOpenSearch={() => setSearchOpen(true)}
         onToggleTheme={toggleTheme}

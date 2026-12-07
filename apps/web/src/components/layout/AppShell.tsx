@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import type { AuthUser, HostItem, ProjectItem, TaskItem } from '../../lib/api';
+import type { AuthUser, ExternalSessionItem, HostItem, ProjectItem, TaskItem } from '../../lib/api';
 import {
   LogoutIcon,
   PhoneIcon,
@@ -19,6 +19,7 @@ interface AppShellProps {
   hosts: HostItem[];
   projects: ProjectItem[];
   tasks: TaskItem[];
+  externalSessions?: ExternalSessionItem[];
   pendingApprovalCount: number;
   selectedHostId: string | null;
   selectedTaskId: string | null;
@@ -26,6 +27,7 @@ interface AppShellProps {
   onSelectTab: (tab: NavTab) => void;
   onSelectHost: (hostId: string) => void;
   onSelectTask: (taskId: string) => void;
+  onSyncExternal?: () => void;
   onOpenNewTask: () => void;
   onOpenSearch: () => void;
   onToggleTheme: () => void;
@@ -40,6 +42,7 @@ export function AppShell({
   hosts,
   projects,
   tasks,
+  externalSessions = [],
   pendingApprovalCount,
   selectedHostId,
   selectedTaskId,
@@ -47,6 +50,7 @@ export function AppShell({
   onSelectTab,
   onSelectHost,
   onSelectTask,
+  onSyncExternal,
   onOpenNewTask,
   onOpenSearch,
   onToggleTheme,
@@ -207,6 +211,49 @@ export function AppShell({
               </div>
             )}
           </div>
+
+          <details style={{ borderTop: '1px solid var(--hair)', paddingTop: 10 }}>
+            <summary className="cc-nav-section-title" style={{ cursor: 'pointer', display: 'flex', justifyContent: 'space-between' }}>
+              <span>外部会话只读 ({externalSessions.length})</span>
+              {onSyncExternal && (
+                <span
+                  role="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onSyncExternal();
+                  }}
+                  style={{ color: 'var(--blue)', fontSize: 10.5 }}
+                >
+                  同步
+                </span>
+              )}
+            </summary>
+            <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
+              {externalSessions.slice(0, 8).map((ext) => (
+                <div
+                  key={ext.id}
+                  style={{
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    background: 'var(--well)',
+                    border: '1px solid var(--hair)',
+                    fontSize: 11.5,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <HarnessBadge kind={ext.harness} />
+                    {ext.activeWriting && <Badge tone="amber">活跃写入中</Badge>}
+                  </div>
+                  <div style={{ color: 'var(--text)', marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {ext.title}
+                  </div>
+                </div>
+              ))}
+              {externalSessions.length === 0 && (
+                <div style={{ fontSize: 11.5, color: 'var(--quiet)', padding: '2px 6px' }}>点击「同步」扫描四平台本地会话</div>
+              )}
+            </div>
+          </details>
         </aside>
 
         <main className="cc-main">{children}</main>
