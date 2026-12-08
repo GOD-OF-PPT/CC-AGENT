@@ -14,7 +14,7 @@ import { artifacts, hostEvents, projects, sessions, tasks, type SessionRow, type
 import { redactSecrets } from '../external/transcript.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { SessionService } from '../sessions/service.js';
-import { sliceUtf8Bytes } from '../sessions/wireProjection.js';
+import { sliceUtf8Bytes, sortAndFilterTaskEvents } from '../sessions/wireProjection.js';
 import type { TaskService } from '../tasks/service.js';
 
 export interface SyncFileDiff {
@@ -758,7 +758,8 @@ export class ContextService {
       this.taskService.getDiff(task).catch(() => ({ files: [], totalAdditions: 0, totalDeletions: 0 })),
     ]);
 
-    const completedWork = events
+    const orderedEvents = sortAndFilterTaskEvents(events, task.harness);
+    const completedWork = orderedEvents
       .filter((e) => e.eventType === 'message' && (e.payloadJson as Record<string, unknown>)?.role !== 'user')
       .slice(-5)
       .map((e) => String((e.payloadJson as Record<string, unknown>)?.text ?? '').slice(0, 200))

@@ -1125,16 +1125,17 @@ export function WorkbenchPage({
   }, [extPreview?.messages]);
 
   const taskTimelineBlocks = useMemo(() => {
-    if (!matchedDetail || !activeTask || selection.kind !== 'task') return [];
+    if (!activeTask || selection.kind !== 'task') return [];
+    const liveEvents = matchedDetail?.events ?? [];
     return buildTimelineBlocks({
       importedHistory,
-      liveEvents: matchedDetail.events,
-      approvals: matchedDetail.approvals,
-      switches: matchedDetail.switches,
+      liveEvents,
+      approvals: matchedDetail?.approvals ?? [],
+      switches: matchedDetail?.switches ?? [],
       checkpoints,
       harness: activeTask.harness,
       model: activeTask.model,
-      showHistoryDivider: importedHistory.length > 0 && matchedDetail.events.length > 0,
+      showHistoryDivider: importedHistory.length > 0 && liveEvents.length > 0,
     });
   }, [matchedDetail, activeTask, selection.kind, importedHistory, checkpoints]);
 
@@ -1478,7 +1479,7 @@ export function WorkbenchPage({
               checkpoints={checkpoints}
               harness={activeTask.harness}
               isRunning={activeTask.status === 'running'}
-              loading={!matchedDetail}
+              loading={!matchedDetail && importedHistory.length === 0}
               loadingText="正在加载会话详情…"
               ws={ws}
               emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}

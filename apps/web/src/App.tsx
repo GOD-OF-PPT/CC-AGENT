@@ -143,7 +143,16 @@ export function App() {
   const selectedTaskId = selection.kind === 'task' ? selection.id : null;
   const selectedTaskIdRef = useRef<string | null>(null);
   selectedTaskIdRef.current = selectedTaskId;
-  const detailReqSeqRef = useRef(0);
+  const taskDetailRef = useRef<TaskDetailResponse | null>(null);
+  taskDetailRef.current = taskDetail;
+  const inFlightDetailRef = useRef<{ id: string; promise: Promise<void>; pending: boolean } | null>(null);
+  const trailingDetailTimerRef = useRef<number | null>(null);
+  const workspaceRefreshTimerRef = useRef<number | null>(null);
+
+  const updateSelection = useCallback((next: WorkbenchSelection) => {
+    selectedTaskIdRef.current = next.kind === 'task' ? next.id : null;
+    setSelection(next);
+  }, []);
 
   const unifiedSessions = useMemo(
     () =>
@@ -235,10 +244,10 @@ export function App() {
         if (tRes.items.length > 0) {
           hasAutoSelectedRef.current = true;
           const active = tRes.items.find((t) => t.lifecycleState !== 'settled') ?? tRes.items[0];
-          setSelection({ kind: 'task', id: active.id });
+          updateSelection({ kind: 'task', id: active.id });
         } else if (extRes.items.length > 0) {
           hasAutoSelectedRef.current = true;
-          setSelection({ kind: 'external', id: extRes.items[0].id });
+          updateSelection({ kind: 'external', id: extRes.items[0].id });
         } else if (pRes.items.length > 0) {
           setSelection((prev) =>
             prev.kind === 'new' && !prev.projectId
@@ -250,22 +259,70 @@ export function App() {
     } catch {
       // ignore transient HTTP failure — never tear down healthy WS!
     }
+  }, [updateSelection]);
+
+  const scheduleWorkspaceRefresh = useCallback((delayMs = 400) => {
+    if (workspaceRefreshTimerRef.current !== null) return;
+    workspaceRefreshTimerRef.current = window.setTimeout(() => {
+      workspaceRefreshTimerRef.current = null;
+      void refreshWorkspaceRef.current();
+    }, delayMs);
   }, []);
 
   const refreshTaskDetail = useCallback(async (id: string | null) => {
-    const seq = ++detailReqSeqRef.current;
+    if (trailingDetailTimerRef.current !== null) {
+      window.clearTimeout(trailingDetailTimerRef.current);
+      trailingDetailTimerRef.current = null;
+    }
     if (!id) {
+      inFlightDetailRef.current = null;
       setTaskDetail(null);
       return;
     }
-    try {
-      const d = await tasksApi.detail(id);
-      if (seq === detailReqSeqRef.current && selectedTaskIdRef.current === id) {
-        setTaskDetail(d);
-      }
-    } catch {
-      // ignore
+    if (inFlightDetailRef.current?.id === id) {
+      inFlightDetailRef.current.pending = true;
+      return inFlightDetailRef.current.promise;
     }
+
+    const entry: { id: string; promise: Promise<void>; pending: boolean } = {
+      id,
+      pending: false,
+      promise: Promise.resolve(),
+    };
+    entry.promise = (async () => {
+      try {
+        const d = await tasksApi.detail(id);
+        if (selectedTaskIdRef.current === id) {
+          setTaskDetail(d);
+        }
+      } catch {
+        // ignore transient HTTP error
+      } finally {
+        if (inFlightDetailRef.current === entry) {
+          inFlightDetailRef.current = null;
+        }
+        if (entry.pending && selectedTaskIdRef.current === id) {
+          trailingDetailTimerRef.current = window.setTimeout(() => {
+            trailingDetailTimerRef.current = null;
+            if (selectedTaskIdRef.current === id) {
+              void refreshTaskDetailRef.current(id);
+            }
+          }, 220);
+        }
+      }
+    })();
+    inFlightDetailRef.current = entry;
+    return entry.promise;
+  }, []);
+
+  const scheduleDetailRefresh = useCallback((id: string, delayMs = 600) => {
+    if (trailingDetailTimerRef.current !== null) return;
+    trailingDetailTimerRef.current = window.setTimeout(() => {
+      trailingDetailTimerRef.current = null;
+      if (selectedTaskIdRef.current === id) {
+        void refreshTaskDetailRef.current(id);
+      }
+    }, delayMs);
   }, []);
 
   const refreshWorkspaceRef = useRef(refreshWorkspace);
@@ -364,9 +421,68 @@ export function App() {
           .then((qRes) => setQuotas(qRes.items))
           .catch(() => {});
       }
-      if (frame.type === 'task.updated' || frame.type === 'approval.updated' || frame.type === 'host.event') {
-        void refreshWorkspaceRef.current();
+      if (frame.type === 'task.updated' || frame.type === 'approval.updated') {
+        scheduleWorkspaceRefresh(350);
         if (selectedTaskIdRef.current) void refreshTaskDetailRef.current(selectedTaskIdRef.current);
+      }
+      if (frame.type === 'host.event' && frame.payload) {
+        const ev = frame.payload as {
+          seq?: number;
+          sessionId?: string | null;
+          taskId?: string | null;
+          eventType?: string;
+          ts?: string;
+          payload?: Record<string, unknown>;
+        };
+        const isLifecycleEvent =
+          ev.eventType === 'status' ||
+          ev.eventType === 'error' ||
+          ev.eventType === 'approval_request';
+        if (isLifecycleEvent) {
+          scheduleWorkspaceRefresh(350);
+        }
+        if (ev.taskId && ev.taskId === selectedTaskIdRef.current) {
+          const curDetail = taskDetailRef.current;
+          if (curDetail && curDetail.task.id === ev.taskId && typeof ev.seq === 'number' && ev.eventType) {
+            const seqVal = ev.seq;
+            const eventType = ev.eventType;
+            const payloadObj = ev.payload ?? {};
+            const createdAt = ev.ts ?? new Date().toISOString();
+            const sessionId = ev.sessionId ?? null;
+            setTaskDetail((prev) => {
+              if (!prev || prev.task.id !== ev.taskId) return prev;
+              if (prev.events.some((x) => x.seq === seqVal)) return prev;
+              const nextEv = {
+                id: `ws_${seqVal}`,
+                seq: seqVal,
+                sessionId,
+                eventType,
+                payload: payloadObj,
+                createdAt,
+              };
+              const nextEvents = [...prev.events, nextEv];
+              // Keep contiguous trailing positive host seqs in monotonic seq order
+              if (seqVal > 0) {
+                let tailStart = nextEvents.length - 1;
+                while (tailStart > 0 && nextEvents[tailStart - 1].seq > 0) {
+                  tailStart--;
+                }
+                if (nextEvents.length - tailStart > 1) {
+                  const tail = nextEvents.slice(tailStart).sort((a, b) => a.seq - b.seq);
+                  nextEvents.splice(tailStart, tail.length, ...tail);
+                }
+              }
+              return { ...prev, events: nextEvents };
+            });
+            if (isLifecycleEvent) {
+              void refreshTaskDetailRef.current(ev.taskId);
+            } else {
+              scheduleDetailRefresh(ev.taskId, 1200);
+            }
+          } else {
+            void refreshTaskDetailRef.current(ev.taskId);
+          }
+        }
       }
     });
     ws.connect();
@@ -375,8 +491,16 @@ export function App() {
       unsubFrame();
       ws.disconnect();
       if (wsRef.current === ws) wsRef.current = null;
+      if (trailingDetailTimerRef.current !== null) {
+        window.clearTimeout(trailingDetailTimerRef.current);
+        trailingDetailTimerRef.current = null;
+      }
+      if (workspaceRefreshTimerRef.current !== null) {
+        window.clearTimeout(workspaceRefreshTimerRef.current);
+        workspaceRefreshTimerRef.current = null;
+      }
     };
-  }, [userId]);
+  }, [userId, scheduleWorkspaceRefresh, scheduleDetailRefresh]);
 
   useEffect(() => {
     if (user && selectedTaskId) {
@@ -413,10 +537,10 @@ export function App() {
   const handleSelectSession = useCallback(
     (next: WorkbenchSelection) => {
       hasAutoSelectedRef.current = true;
-      setSelection(next);
+      updateSelection(next);
       markThreadVisited(next);
     },
-    [markThreadVisited],
+    [markThreadVisited, updateSelection],
   );
 
   // Deep-link support from Web Push notifications (/?task=...&approval=...)
@@ -573,7 +697,7 @@ export function App() {
       const res = await externalApi.takeover(ext.id, { force, ...(opts ?? {}) });
       setTakeoverConflict(null);
       hasAutoSelectedRef.current = true;
-      setSelection({ kind: 'task', id: res.taskId });
+      updateSelection({ kind: 'task', id: res.taskId });
       await refreshWorkspace();
       await refreshTaskDetail(res.taskId);
     } catch (err) {
@@ -660,7 +784,7 @@ export function App() {
         onSelectSession={handleSelectSession}
         onFocusProject={(projectId) => {
           if (selection.kind === 'new') {
-            setSelection({ kind: 'new', projectId });
+            updateSelection({ kind: 'new', projectId });
           }
         }}
         onTogglePin={handleTogglePin}

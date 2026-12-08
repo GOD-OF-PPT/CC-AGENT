@@ -27,7 +27,11 @@ import {
   formatPromptWithChips,
   type SessionService,
 } from '../sessions/service.js';
-import { buildLazyEventDetail, projectEventPayloadForWire } from '../sessions/wireProjection.js';
+import {
+  buildLazyEventDetail,
+  projectEventPayloadForWire,
+  sortAndFilterTaskEvents,
+} from '../sessions/wireProjection.js';
 import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engine.js';
 import type { TaskService } from './service.js';
 
@@ -346,10 +350,12 @@ export function createTaskRoutes(
         sessionService ? sessionService.listCheckpoints(id) : Promise.resolve([]),
       ]);
 
+    const orderedEvents = sortAndFilterTaskEvents(events, task.harness);
+
     return c.json({
       task: formatTask(task),
       sessions: taskSessions,
-      events: events.map((e) => ({
+      events: orderedEvents.map((e) => ({
         id: e.id,
         seq: Number(e.seq),
         sessionId: e.sessionId,
@@ -990,7 +996,7 @@ export function createTaskRoutes(
       '',
     ];
 
-    for (const ev of events) {
+    for (const ev of sortAndFilterTaskEvents(events, task.harness)) {
       const p = (ev.payloadJson ?? {}) as Record<string, unknown>;
       const ts = ev.createdAt instanceof Date ? ev.createdAt.toISOString() : String(ev.createdAt);
       if (ev.eventType === 'message') {

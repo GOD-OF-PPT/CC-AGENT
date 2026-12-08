@@ -386,4 +386,97 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
     expect(retryUserMsgs).toHaveLength(1);
     expect(detailAfterFail.data.events.some((ev) => ev.eventType === 'error')).toBe(true);
   });
+
+  it('filters pre-ready ACP replay noise and sorts jittered streaming deltas by monotonic seq within each turn', async () => {
+    const { sortAndFilterTaskEvents } = await import('../src/sessions/wireProjection.js');
+
+    const rawEvents = [
+      // Turn 1 user message (negative synthetic seq)
+      {
+        id: 'u1',
+        seq: -1796733462540000,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payloadJson: { role: 'user', text: '交互式问答和我确认' },
+        createdAt: new Date('2026-12-08T12:37:42.540Z'),
+      },
+      // Legacy cc-host v0.3.1 ACP session/load pre-ready replay noise (seq 2, 3 < ready seq 10)
+      {
+        id: 'r1',
+        seq: 2,
+        sessionId: 'ses_1',
+        eventType: 'tool_result',
+        payloadJson: { toolName: 'tool', summary: 'old replay 1' },
+        createdAt: new Date('2026-12-08T12:37:53.215Z'),
+      },
+      {
+        id: 'r2',
+        seq: 3,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payloadJson: { role: 'assistant', text: 'old replay message' },
+        createdAt: new Date('2026-12-08T12:37:53.220Z'),
+      },
+      // Session ready marker at seq 10
+      {
+        id: 'ready1',
+        seq: 10,
+        sessionId: 'ses_1',
+        eventType: 'status',
+        payloadJson: { status: 'ready', harness: 'droid' },
+        createdAt: new Date('2026-12-08T12:37:53.345Z'),
+      },
+      // Streaming deltas with microsecond out-of-order DB insert timestamps (seq 13 inserted before 11 & 12)
+      {
+        id: 'd3',
+        seq: 13,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payloadJson: { role: 'assistant', delta: true, text: '一起改。' },
+        createdAt: new Date('2026-12-08T12:38:52.403Z'),
+      },
+      {
+        id: 'd1',
+        seq: 11,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payloadJson: { role: 'assistant', delta: true, text: '等 M0 ' },
+        createdAt: new Date('2026-12-08T12:38:52.405Z'),
+      },
+      {
+        id: 'd2',
+        seq: 12,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payloadJson: { role: 'assistant', delta: true, text: '验证完' },
+        createdAt: new Date('2026-12-08T12:38:52.404Z'),
+      },
+      // Turn 2 user message (more negative seq, later createdAt)
+      {
+        id: 'u2',
+        seq: -1796733562540000,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payloadJson: { role: 'user', text: '第二轮追问' },
+        createdAt: new Date('2026-12-08T12:39:10.000Z'),
+      },
+      // Turn 2 streaming reply
+      {
+        id: 'd4',
+        seq: 14,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payloadJson: { role: 'assistant', delta: true, text: '收到' },
+        createdAt: new Date('2026-12-08T12:39:12.000Z'),
+      },
+    ];
+
+    const ordered = sortAndFilterTaskEvents(rawEvents, 'droid');
+    expect(ordered.map((e) => e.id)).toEqual(['u1', 'ready1', 'd1', 'd2', 'd3', 'u2', 'd4']);
+    const turn1Text = ordered
+      .filter((e) => e.id.startsWith('d') && e.id !== 'd4')
+      .map((e) => (e.payloadJson as { text: string }).text)
+      .join('');
+    expect(turn1Text).toBe('等 M0 验证完一起改。');
+  });
 });

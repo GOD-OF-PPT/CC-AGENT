@@ -262,3 +262,97 @@ export function buildLazyEventDetail(row: {
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
   };
 }
+
+/**
+ * Cleans legacy ACP `session/load` pre-`ready` replay noise and guarantees exact
+ * chronological turn boundaries (synthetic negative seqs) plus strict monotonic
+ * `seq ASC` ordering within each contiguous host-event streaming run.
+ */
+export function sortAndFilterTaskEvents<
+  T extends {
+    seq: number | bigint;
+    sessionId?: string | null;
+    eventType: string;
+    payloadJson: unknown;
+    createdAt: Date | string;
+  },
+>(rows: readonly T[], taskHarness?: string): T[] {
+  if (rows.length === 0) return [];
+
+  // 1. Identify earliest `status: "ready"` seq per ACP (droid / antigravity) session
+  const readySeqBySession = new Map<string, number>();
+  for (const row of rows) {
+    const seqNum = Number(row.seq);
+    if (seqNum <= 0 || !row.sessionId || row.eventType !== 'status') continue;
+    const p =
+      row.payloadJson && typeof row.payloadJson === 'object'
+        ? (row.payloadJson as Record<string, unknown>)
+        : null;
+    if (!p || p.status !== 'ready') continue;
+    const h = typeof p.harness === 'string' ? p.harness.toLowerCase() : (taskHarness ?? '').toLowerCase();
+    if (h !== 'droid' && h !== 'antigravity') continue;
+    const prev = readySeqBySession.get(row.sessionId);
+    if (prev === undefined || seqNum < prev) {
+      readySeqBySession.set(row.sessionId, seqNum);
+    }
+  }
+
+  const filtered =
+    readySeqBySession.size === 0
+      ? [...rows]
+      : rows.filter((row) => {
+          const seqNum = Number(row.seq);
+          if (seqNum <= 0 || !row.sessionId) return true;
+          const readySeq = readySeqBySession.get(row.sessionId);
+          if (readySeq !== undefined && seqNum < readySeq) {
+            return false;
+          }
+          return true;
+        });
+
+  const tsMs = (v: Date | string): number => {
+    if (v instanceof Date) return v.getTime();
+    const parsed = Date.parse(v);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+
+  // 2. Sort globally by createdAt ASC (tie-break by seq ASC) to position synthetic turn boundaries (< 0)
+  filtered.sort((a, b) => {
+    const dt = tsMs(a.createdAt) - tsMs(b.createdAt);
+    if (dt !== 0) return dt;
+    return Number(a.seq) - Number(b.seq);
+  });
+
+  // 3. Within each contiguous run of positive host seqs between synthetic (< 0) turn boundaries,
+  //    preserve session appearance order and sort strictly by monotonic `seq ASC` so microsecond
+  //    async DB insert jitter never scrambles streaming token chunks.
+  const out: T[] = [];
+  let i = 0;
+  while (i < filtered.length) {
+    if (Number(filtered[i].seq) <= 0) {
+      out.push(filtered[i]);
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < filtered.length && Number(filtered[j].seq) > 0) {
+      j++;
+    }
+    const run = filtered.slice(i, j);
+    const sessionOrder = new Map<string, number>();
+    for (const item of run) {
+      const sk = item.sessionId ?? '';
+      if (!sessionOrder.has(sk)) sessionOrder.set(sk, sessionOrder.size);
+    }
+    run.sort((a, b) => {
+      const sa = sessionOrder.get(a.sessionId ?? '') ?? 0;
+      const sb = sessionOrder.get(b.sessionId ?? '') ?? 0;
+      if (sa !== sb) return sa - sb;
+      return Number(a.seq) - Number(b.seq);
+    });
+    out.push(...run);
+    i = j;
+  }
+
+  return out;
+}
