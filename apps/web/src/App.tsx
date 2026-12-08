@@ -12,7 +12,7 @@ import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalS
 import { AutomationsUsagePage } from './features/automations/AutomationsUsagePage';
 import { LoginPage } from './features/auth/LoginPage';
 import { KanbanBoardPage } from './features/board/KanbanBoardPage';
-import { JumpPaletteModal } from './features/modals/JumpPaletteModal';
+import { JumpPaletteModal, type JumpPaletteMode } from './features/modals/JumpPaletteModal';
 import { SettingsModal, type SettingsModalTab } from './features/modals/SettingsModal';
 import { PlanApprovalPage } from './features/plans/PlanApprovalPage';
 import { DiffReviewView } from './features/review/DiffReviewView';
@@ -23,7 +23,8 @@ import {
   type UnifiedSessionItem,
   type WorkbenchSelection,
 } from './features/workbench/sessionGrouping';
-import { WorkbenchPage } from './features/workbench/WorkbenchPage';
+import { WorkbenchPage, type WorkspaceCommandRequest } from './features/workbench/WorkbenchPage';
+import { useWorkspaceFocusCycle } from './lib/useWorkspaceFocusCycle';
 import { WorkflowPage } from './features/workflows/WorkflowPage';
 import {
   ApiError,
@@ -120,11 +121,16 @@ export function App() {
   );
 
   // Modals & Toasts
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [newTaskDefaultProjectId, setNewTaskDefaultProjectId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsModalTab>('hosts');
   const [jumpOpen, setJumpOpen] = useState(false);
+  const [jumpMode, setJumpMode] = useState<JumpPaletteMode>('all');
+  const [workspaceCommandReq, setWorkspaceCommandReq] = useState<WorkspaceCommandRequest | null>(
+    null,
+  );
   const [secondaryView, setSecondaryView] = useState<SecondaryModalView>(null);
   const [syncing, setSyncing] = useState(false);
   const [undoToast, setUndoToast] = useState<UndoToastState | null>(null);
@@ -242,14 +248,22 @@ export function App() {
     }
   }, [theme]);
 
-  // Global shortcuts: Cmd+J / Cmd+K (Jump Palette), Cmd+, (Settings), Cmd+Z (5s Undo), Esc
+  // F6 / Shift+F6 four-region workspace focus ring (sidebar -> timeline -> composer -> inspector)
+  useWorkspaceFocusCycle(Boolean(user));
+
+  // Global shortcuts: Cmd+J/K (Jump Palette), Cmd+P (Workspace Files), Cmd+, (Settings), Cmd+Z (5s Undo), Esc
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
       if (mod && (key === 'j' || key === 'k')) {
         e.preventDefault();
+        setJumpMode('all');
         setJumpOpen((v) => !v);
+      } else if (mod && !e.shiftKey && !e.altKey && key === 'p') {
+        e.preventDefault();
+        setJumpMode('files');
+        setJumpOpen(true);
       } else if (mod && e.key === ',') {
         e.preventDefault();
         setSettingsOpen((v) => !v);
@@ -848,6 +862,20 @@ export function App() {
     setPendingDroppedFiles(null);
   }, []);
 
+  const handleConsumeWorkspaceCommand = useCallback(() => {
+    setWorkspaceCommandReq(null);
+  }, []);
+
+  const activePaletteProjectId = useMemo(() => {
+    if (selection.kind === 'task') {
+      return tasks.find((t) => t.id === selection.id)?.projectId ?? projects[0]?.id ?? null;
+    }
+    if (selection.kind === 'new') {
+      return selection.projectId ?? projects[0]?.id ?? null;
+    }
+    return projects[0]?.id ?? null;
+  }, [selection, tasks, projects]);
+
   async function handleRestartThread(item: UnifiedSessionItem) {
     if (item.kind !== 'task') return;
     handleSelectSession({ kind: 'task', id: item.id });
@@ -960,6 +988,8 @@ export function App() {
         selectedHostId={selectedHostId}
         selection={selection}
         syncing={syncing}
+        sidebarCollapsed={sidebarCollapsed}
+        onToggleSidebarCollapsed={() => setSidebarCollapsed((v) => !v)}
         onSelectHost={setSelectedHostId}
         onSelectSession={handleSelectSession}
         onFocusProject={(projectId) => {
@@ -978,7 +1008,10 @@ export function App() {
         onProjectCreated={(p) => setProjects((prev) => [p, ...prev])}
         onOpenNewTask={() => openNewTaskModal(null)}
         onOpenSettings={openSettingsModal}
-        onOpenJumpPalette={() => setJumpOpen(true)}
+        onOpenJumpPalette={() => {
+          setJumpMode('all');
+          setJumpOpen(true);
+        }}
         onOpenSecondaryView={(v) => setSecondaryView(v)}
         onProbeWs={() => {
           const ok = wsRef.current?.probeNow();
@@ -1007,6 +1040,8 @@ export function App() {
           customTitlesByKey={customTitlesByKey}
           droppedFilesRequest={pendingDroppedFiles}
           onConsumeDroppedFiles={handleConsumeDroppedFiles}
+          workspaceCommandRequest={workspaceCommandReq}
+          onConsumeWorkspaceCommand={handleConsumeWorkspaceCommand}
           onRenameSession={handleRenameSession}
           worktreeProgressByTask={worktreeProgressByTask}
           onClearWorktreeProgress={(tid) =>
@@ -1039,15 +1074,42 @@ export function App() {
         />
       </AppShell>
 
-      {/* Freeze-Order Jump Palette (⌘J / ⌘K) */}
+      {/* Freeze-Order All-in-One Jump Palette (⌘J / ⌘K / ⌘P) */}
       <JumpPaletteModal
         open={jumpOpen}
+        initialMode={jumpMode}
         unifiedSessions={unifiedSessions}
+        activeTaskId={selectedTaskId}
+        activeProjectId={activePaletteProjectId}
         onClose={() => setJumpOpen(false)}
         onSelectSession={handleSelectSession}
+        onOpenWorkspaceFile={(path, line) => {
+          setWorkspaceCommandReq({ kind: 'open_file', path, line, seq: Date.now() });
+        }}
+        onStartSessionWithPrompt={(initialPrompt) => {
+          handleSelectSession({ kind: 'new', projectId: activePaletteProjectId });
+          setWorkspaceCommandReq({
+            kind: 'seed_new_prompt',
+            prompt: initialPrompt,
+            seq: Date.now(),
+          });
+        }}
         onOpenNewTask={() => openNewTaskModal(null)}
         onOpenSettings={() => openSettingsModal('hosts')}
         onOpenSecondaryView={(v) => setSecondaryView(v)}
+        onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+        onToggleInspector={() =>
+          setWorkspaceCommandReq({ kind: 'toggle_inspector', seq: Date.now() })
+        }
+        onOpenTerminal={() => setWorkspaceCommandReq({ kind: 'open_terminal', seq: Date.now() })}
+        onSetTimelineMode={(mode) =>
+          setWorkspaceCommandReq({ kind: 'timeline_mode', mode, seq: Date.now() })
+        }
+        onRefreshModelsAndQuotas={() => {
+          void handleRefreshModels(selectedHostId);
+          void quotasApi.refresh().then(() => refreshWorkspace()).catch(() => {});
+          showToast('已触发宿主机模型与额度实时刷新');
+        }}
         onToggleTheme={toggleTheme}
       />
 

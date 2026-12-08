@@ -1,6 +1,6 @@
 import type { ApprovalDecisionKind, HarnessKind } from '@cc-agent/protocol';
-import { useState } from 'react';
-import { ShieldIcon } from '../../components/ui/icons';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronRightIcon, ShieldIcon } from '../../components/ui/icons';
 import { Badge, Button, HarnessBadge } from '../../components/ui/primitives';
 import { QuestionCard } from '../workbench/timeline/StructuredCards';
 import { extractQuestionsFromApproval } from '../workbench/timeline/structuredTools';
@@ -25,14 +25,95 @@ export interface ApprovalItem {
 interface ApprovalCardProps {
   approval: ApprovalItem;
   onDecide: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  /** Enable Y / N / E / Cmd+Enter keyboard acceleration (enabled inside ApprovalSheet) */
+  enableKeyboardShortcuts?: boolean;
+  onDismiss?: () => void;
 }
 
-export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
+export function ApprovalCard({
+  approval,
+  onDecide,
+  enableKeyboardShortcuts = false,
+  onDismiss,
+}: ApprovalCardProps) {
   const [showNote, setShowNote] = useState(false);
+  const [showRawJson, setShowRawJson] = useState(false);
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const noteInputRef = useRef<HTMLInputElement | null>(null);
 
   const questions = extractQuestionsFromApproval(approval.rawInputJson);
+
+  const formattedRawJson = useMemo(() => {
+    if (approval.rawInputJson === undefined || approval.rawInputJson === null) return null;
+    try {
+      return typeof approval.rawInputJson === 'string'
+        ? approval.rawInputJson
+        : JSON.stringify(approval.rawInputJson, null, 2);
+    } catch {
+      return String(approval.rawInputJson);
+    }
+  }, [approval.rawInputJson]);
+
+  async function act(decision: ApprovalDecisionKind) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onDecide(approval.id, decision, decision === 'deny_with_note' ? note.trim() : undefined);
+      setShowNote(false);
+      setNote('');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Keyboard accelerated security decision flow inside ApprovalSheet (Y / ⌘⏎ allow, N deny, E explain)
+  useEffect(() => {
+    if (!enableKeyboardShortcuts || approval.status !== 'pending' || (questions && questions.length > 0)) {
+      return;
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (busy) return;
+      const target = e.target instanceof Element ? e.target : null;
+      const inTextInput = Boolean(target?.closest('input, textarea, [contenteditable="true"]'));
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (showNote) {
+          setShowNote(false);
+        } else {
+          onDismiss?.();
+        }
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        if (showNote && note.trim()) {
+          void act('deny_with_note');
+        } else if (!showNote) {
+          void act('allow_once');
+        }
+        return;
+      }
+
+      if (inTextInput || e.metaKey || e.ctrlKey || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'y') {
+        e.preventDefault();
+        void act('allow_once');
+      } else if (key === 'n') {
+        e.preventDefault();
+        void act('deny');
+      } else if (key === 'e') {
+        e.preventDefault();
+        setShowNote(true);
+        window.setTimeout(() => noteInputRef.current?.focus(), 0);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [enableKeyboardShortcuts, approval.status, approval.id, questions, busy, showNote, note, onDismiss]);
 
   if (questions && questions.length > 0) {
     return (
@@ -50,34 +131,17 @@ export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
     );
   }
 
-  async function act(decision: ApprovalDecisionKind) {
-    setBusy(true);
-    try {
-      await onDecide(approval.id, decision, decision === 'deny_with_note' ? note.trim() : undefined);
-      setShowNote(false);
-      setNote('');
-    } finally {
-      setBusy(false);
-    }
-  }
-
   return (
     <article
-      style={{
-        padding: 14,
-        borderRadius: 10,
-        border: '1px solid var(--amberline)',
-        background: 'var(--amberwash)',
-        display: 'grid',
-        gap: 10,
-      }}
+      className={`v3-approval-card v3-security-surface status-${approval.status}`}
+      data-security-surface="true"
     >
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span style={{ color: 'var(--amber)', display: 'inline-flex' }}>
-            <ShieldIcon size={16} />
+      <div className="v3-approval-head">
+        <div className="v3-approval-title-group">
+          <span className="v3-approval-shield">
+            <ShieldIcon size={15} />
           </span>
-          <strong style={{ color: 'var(--ink)' }}>{approval.title}</strong>
+          <strong className="v3-approval-title">{approval.title}</strong>
           <HarnessBadge kind={approval.harness} />
         </div>
         <Badge tone={approval.status === 'pending' ? 'amber' : approval.status === 'allowed' ? 'green' : 'red'}>
@@ -86,41 +150,88 @@ export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
       </div>
 
       {(approval.commandText || approval.filePath) && (
-        <pre
-          className="cc-code-block"
-          style={{ margin: 0, whiteSpace: 'pre-wrap', overflowX: 'auto' }}
-        >
+        <pre className="cc-code-block v3-approval-code">
           {approval.commandText || approval.filePath}
         </pre>
       )}
 
+      {formattedRawJson && (
+        <div className="v3-approval-raw-wrap">
+          <button
+            type="button"
+            className="v3-approval-raw-toggle"
+            aria-expanded={showRawJson}
+            onClick={() => setShowRawJson((v) => !v)}
+          >
+            <ChevronRightIcon size={11} className={`v3-chev-svg ${showRawJson ? 'open' : ''}`} />
+            <span>{showRawJson ? '收起原始参数 (JSON)' : '查看完整原始参数 (JSON)'}</span>
+          </button>
+          {showRawJson && (
+            <pre className="v3-approval-raw-pre mono">{formattedRawJson}</pre>
+          )}
+        </div>
+      )}
+
       {approval.status === 'pending' ? (
-        <div style={{ display: 'grid', gap: 8 }}>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <Button type="button" variant="primary" size="sm" disabled={busy} onClick={() => act('allow_once')}>
+        <div className="v3-approval-actions-wrap">
+          <div className="v3-approval-actions">
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={busy}
+              onClick={() => void act('allow_once')}
+            >
               允许本次
+              {enableKeyboardShortcuts && <span className="v3-kbd">Y</span>}
             </Button>
-            <Button type="button" variant="danger" size="sm" disabled={busy} onClick={() => act('deny')}>
+            <Button
+              type="button"
+              variant="danger"
+              size="sm"
+              disabled={busy}
+              onClick={() => void act('deny')}
+            >
               拒绝
+              {enableKeyboardShortcuts && <span className="v3-kbd">N</span>}
             </Button>
-            <Button type="button" size="sm" disabled={busy} onClick={() => setShowNote((v) => !v)}>
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy}
+              onClick={() => {
+                setShowNote((v) => {
+                  const next = !v;
+                  if (next) window.setTimeout(() => noteInputRef.current?.focus(), 0);
+                  return next;
+                });
+              }}
+            >
               附说明拒绝
+              {enableKeyboardShortcuts && <span className="v3-kbd">E</span>}
             </Button>
           </div>
           {showNote && (
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div className="v3-approval-note-row">
               <input
+                ref={noteInputRef}
                 className="cc-input"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder="输入拒绝原因，将作为指令反馈给 Agent…"
+                placeholder="输入拒绝原因，将作为指令反馈给 Agent（⌘⏎ 发送）…"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && note.trim() && !e.shiftKey) {
+                    e.preventDefault();
+                    void act('deny_with_note');
+                  }
+                }}
               />
               <Button
                 type="button"
                 variant="danger"
                 size="sm"
                 disabled={busy || !note.trim()}
-                onClick={() => act('deny_with_note')}
+                onClick={() => void act('deny_with_note')}
               >
                 发送拒绝
               </Button>
@@ -129,7 +240,7 @@ export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
         </div>
       ) : (
         approval.decisionNote && (
-          <div style={{ fontSize: 12, color: 'var(--dim)' }}>备注：{approval.decisionNote}</div>
+          <div className="v3-approval-note-display">备注：{approval.decisionNote}</div>
         )
       )}
     </article>
@@ -150,41 +261,24 @@ export function ApprovalSheet({
     <div
       role="dialog"
       aria-label="审批弹层"
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 80,
-        background: 'rgba(0,0,0,0.55)',
-        display: 'flex',
-        alignItems: 'flex-end',
-        justifyContent: 'center',
-        padding: 16,
-      }}
+      className="v3-approval-sheet-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div
-        className="cc-card"
-        style={{
-          width: '100%',
-          maxWidth: 460,
-          borderRadius: 16,
-          padding: 18,
-          display: 'grid',
-          gap: 12,
-        }}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <strong style={{ color: 'var(--ink)', fontSize: 15 }}>
+      <div className="v3-approval-sheet-panel v3-security-surface" data-security-surface="true">
+        <div className="v3-approval-sheet-head">
+          <strong style={{ color: 'var(--ink)', fontSize: 14.5 }}>
             {approval.category === 'user_question' ? '回答 Agent 提问' : '确认高危操作'}
           </strong>
           <Button type="button" variant="ghost" size="sm" onClick={onClose}>
-            关闭
+            关闭 <span className="v3-kbd">Esc</span>
           </Button>
         </div>
         <ApprovalCard
           approval={approval}
+          enableKeyboardShortcuts
+          onDismiss={onClose}
           onDecide={async (id, d, n) => {
             await onDecide(id, d, n);
             onClose();

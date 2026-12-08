@@ -160,6 +160,13 @@ export interface TakeoverSubmitOptions {
   attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
 }
 
+export type WorkspaceCommandRequest =
+  | { kind: 'open_file'; path: string; line?: number; seq: number }
+  | { kind: 'toggle_inspector'; seq: number }
+  | { kind: 'open_terminal'; seq: number }
+  | { kind: 'timeline_mode'; mode: 'showAll' | 'zen'; seq: number }
+  | { kind: 'seed_new_prompt'; prompt: string; seq: number };
+
 interface WorkbenchPageProps {
   selection: WorkbenchSelection;
   detail: TaskDetailResponse | null;
@@ -173,6 +180,8 @@ interface WorkbenchPageProps {
   customTitlesByKey?: Record<string, string>;
   droppedFilesRequest?: { files: File[]; seq: number } | null;
   onConsumeDroppedFiles?: () => void;
+  workspaceCommandRequest?: WorkspaceCommandRequest | null;
+  onConsumeWorkspaceCommand?: () => void;
   onRenameSession?: (
     item: { kind: 'task' | 'external'; id: string; key: string; title: string },
     nextTitle: string,
@@ -211,6 +220,8 @@ export function WorkbenchPage({
   customTitlesByKey = {},
   droppedFilesRequest = null,
   onConsumeDroppedFiles,
+  workspaceCommandRequest = null,
+  onConsumeWorkspaceCommand,
   onRenameSession,
   worktreeProgressByTask = {},
   onClearWorktreeProgress,
@@ -371,6 +382,40 @@ export function WorkbenchPage({
     composerApiRef.current?.focus();
     onConsumeDroppedFiles?.();
   }, [droppedFilesRequest, attachmentsOwnerKey, threadDraftKey, onConsumeDroppedFiles]);
+
+  // Consume global JumpPalette workbench commands (⌘P file:line jump, dock/terminal/zen/seed prompt)
+  useEffect(() => {
+    if (!workspaceCommandRequest) return;
+    if (workspaceCommandRequest.kind === 'seed_new_prompt') {
+      if (!threadDraftKey.startsWith('new:') || draftOwnerKey !== threadDraftKey) return;
+      setPrompt(workspaceCommandRequest.prompt);
+      composerApiRef.current?.focus();
+      onConsumeWorkspaceCommand?.();
+      return;
+    }
+    if (workspaceCommandRequest.kind === 'open_file') {
+      setInspectorOpen(true);
+      setInspectorTab('files');
+      setRequestedPreview(
+        workspaceCommandRequest.line
+          ? { path: workspaceCommandRequest.path, line: workspaceCommandRequest.line }
+          : { path: workspaceCommandRequest.path },
+      );
+    } else if (workspaceCommandRequest.kind === 'toggle_inspector') {
+      setInspectorOpen((v) => !v);
+    } else if (workspaceCommandRequest.kind === 'open_terminal') {
+      setInspectorOpen(true);
+      setInspectorTab('terminal');
+    } else if (workspaceCommandRequest.kind === 'timeline_mode') {
+      setTimelineMode(workspaceCommandRequest.mode);
+      try {
+        localStorage.setItem(TIMELINE_VIS_STORAGE_KEY, workspaceCommandRequest.mode);
+      } catch {
+        // ignore
+      }
+    }
+    onConsumeWorkspaceCommand?.();
+  }, [workspaceCommandRequest, threadDraftKey, draftOwnerKey, onConsumeWorkspaceCommand]);
 
   // Close session header overflow menu on outside click or Escape
   useEffect(() => {

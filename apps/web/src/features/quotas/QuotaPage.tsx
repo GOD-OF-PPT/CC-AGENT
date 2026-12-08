@@ -46,7 +46,7 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
     }
   }
 
-  const equivGroup = groups.find((g) => g.slug === 'opus-5.5');
+  const equivGroups = groups.filter((g) => g.slug !== 'default-fallback');
   const fallbackGroup = groups.find((g) => g.slug === 'default-fallback');
 
   async function reorderFallback(fromIdx: number, toIdx: number) {
@@ -71,7 +71,7 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
         <div>
           <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>执行器额度与切换策略</h1>
           <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
-            Codex 主动每 5 分钟精准采集 + 四平台被动限流事件感知，支持三家 Opus 5.5 互通与拖拽重排备选链
+            主动窗口额度采集 + 多平台被动限流感知，支持跨引擎等价模型组无损互通与拖拽重排备选链
           </p>
         </div>
         <Button type="button" variant="primary" size="sm" disabled={busy} onClick={handleRefresh}>
@@ -187,12 +187,16 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
         </div>
 
         <div style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
-          {equivGroup && (
-            <Card title={equivGroup.name} subtitle="任意一家 Opus 5.5 限流时可一键无损同档切换">
+          {equivGroups.map((group) => (
+            <Card
+              key={group.slug}
+              title={group.name}
+              subtitle="同档模型限流时可一键无损跨平台切换"
+            >
               <div style={{ display: 'grid', gap: 8 }}>
-                {equivGroup.members.map((m, i) => (
+                {group.members.map((m, i) => (
                   <div
-                    key={`${m.harness}-${m.model}`}
+                    key={`${group.slug}-${m.harness}-${m.model}-${i}`}
                     style={{
                       display: 'flex',
                       alignItems: 'center',
@@ -213,7 +217,7 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                 ))}
               </div>
             </Card>
-          )}
+          ))}
 
           {fallbackGroup && (
             <Card title={fallbackGroup.name} subtitle="支持拖拽排序或点击上/下移调整切换优先级">

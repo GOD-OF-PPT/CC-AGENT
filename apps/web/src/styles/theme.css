@@ -7692,3 +7692,183 @@ pre,
   align-items: center;
   gap: 5px;
 }
+
+/* ==========================================================================
+   Phase 4: F6 Focus Ring, Cmd+P Jump Palette Modes & SecuritySurface Approvals
+   ========================================================================== */
+.v3-area-focus-ring {
+  outline: 2px solid var(--blue) !important;
+  outline-offset: -2px;
+  transition: outline-color 240ms ease;
+}
+
+.v3-jump-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--hair);
+  background: var(--well);
+}
+
+.v3-jump-mode-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.v3-jump-mode-chip:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.v3-jump-mode-chip.active {
+  border-color: var(--line-strong);
+  background: var(--bg);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.v3-jump-mode-hint {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--quiet);
+  white-space: nowrap;
+}
+
+.v3-approval-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(0, 0, 0, 0.56);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 16px;
+}
+
+.v3-approval-sheet-panel {
+  width: 100%;
+  max-width: 520px;
+  border-radius: 14px;
+  padding: 16px;
+  display: grid;
+  gap: 12px;
+}
+
+.v3-approval-sheet-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.v3-approval-card {
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+}
+
+.v3-approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.v3-approval-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.v3-approval-shield {
+  color: var(--amber);
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.v3-approval-title {
+  color: var(--ink);
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v3-approval-code {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
+.v3-approval-raw-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.v3-approval-raw-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  border: 0;
+  padding: 2px 4px;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.v3-approval-raw-toggle:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.v3-approval-raw-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--hair);
+  background: var(--well);
+  color: var(--text);
+  font-size: 11px;
+  max-height: 200px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.v3-approval-actions-wrap {
+  display: grid;
+  gap: 8px;
+}
+
+.v3-approval-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.v3-approval-note-row {
+  display: flex;
+  gap: 8px;
+}
+
+.v3-approval-note-display {
+  font-size: 12px;
+  color: var(--dim);
+}

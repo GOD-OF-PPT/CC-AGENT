@@ -1,79 +1,243 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CommandIcon,
+  FileCodeIcon,
+  PlusIcon,
+  SearchIcon,
+} from '../../components/ui/icons';
+import { projectsApi, tasksApi, type FileSearchMatch } from '../../lib/api';
+import {
   formatShortTime,
   rankThreadsForJumpPalette,
   type UnifiedSessionItem,
   type WorkbenchSelection,
 } from '../workbench/sessionGrouping';
 
+export type JumpPaletteMode = 'all' | 'files' | 'commands';
+
 export interface JumpPaletteModalProps {
   open: boolean;
+  initialMode?: JumpPaletteMode;
   unifiedSessions: UnifiedSessionItem[];
+  activeTaskId?: string | null;
+  activeProjectId?: string | null;
   onClose: () => void;
   onSelectSession: (next: WorkbenchSelection) => void;
+  onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+  onStartSessionWithPrompt?: (initialPrompt: string) => void;
   onOpenNewTask: () => void;
   onOpenSettings: () => void;
   onOpenSecondaryView: (view: 'board' | 'automations' | 'workflows') => void;
+  onToggleSidebar?: () => void;
+  onToggleInspector?: () => void;
+  onOpenTerminal?: () => void;
+  onSetTimelineMode?: (mode: 'showAll' | 'zen') => void;
+  onRefreshModelsAndQuotas?: () => void;
   onToggleTheme: () => void;
+}
+
+export function parsePaletteFileQuery(raw: string): { pathQuery: string; line?: number } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { pathQuery: '' };
+  const m = trimmed.match(/^(.+?):(\d+)$/);
+  if (m) {
+    const lineNum = Number(m[2]);
+    if (Number.isFinite(lineNum) && lineNum > 0) {
+      return { pathQuery: m[1]!.trim(), line: lineNum };
+    }
+  }
+  return { pathQuery: trimmed };
 }
 
 type JumpEntry =
   | { kind: 'thread'; key: string; item: UnifiedSessionItem }
-  | { kind: 'action'; key: string; label: string; hint: string; run: () => void };
+  | { kind: 'file'; key: string; path: string; line?: number }
+  | { kind: 'action'; key: string; label: string; hint: string; run: () => void }
+  | { kind: 'create'; key: string; prompt: string; run: () => void };
+
+const MODE_ORDER: JumpPaletteMode[] = ['all', 'files', 'commands'];
 
 export function JumpPaletteModal({
   open,
+  initialMode = 'all',
   unifiedSessions,
+  activeTaskId = null,
+  activeProjectId = null,
   onClose,
   onSelectSession,
+  onOpenWorkspaceFile,
+  onStartSessionWithPrompt,
   onOpenNewTask,
   onOpenSettings,
   onOpenSecondaryView,
+  onToggleSidebar,
+  onToggleInspector,
+  onOpenTerminal,
+  onSetTimelineMode,
+  onRefreshModelsAndQuotas,
   onToggleTheme,
 }: JumpPaletteModalProps) {
+  const [mode, setMode] = useState<JumpPaletteMode>(initialMode);
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
   // Freeze thread ordering when the palette opens so rows never shift under the cursor
   const [frozenThreads, setFrozenThreads] = useState<UnifiedSessionItem[]>([]);
+  const [fileHits, setFileHits] = useState<FileSearchMatch[]>([]);
+  const [filesLoading, setFilesLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (open) {
+      setMode(initialMode);
       setFrozenThreads(rankThreadsForJumpPalette(unifiedSessions));
       setQuery('');
+      setFileHits([]);
       setSelectedIdx(0);
       window.setTimeout(() => inputRef.current?.focus(), 10);
     }
-  }, [open]);
+  }, [open, initialMode]);
+
+  const parsedFileQuery = useMemo(() => parsePaletteFileQuery(query), [query]);
+
+  // Debounced workspace file search for `files` (⌘P) mode or path-like queries in `all` mode
+  useEffect(() => {
+    if (!open || !onOpenWorkspaceFile) return;
+    const canSearchRepo = Boolean(activeTaskId || activeProjectId);
+    if (!canSearchRepo) {
+      setFileHits([]);
+      return;
+    }
+    const pq = parsedFileQuery.pathQuery;
+    const shouldSearch =
+      mode === 'files' ||
+      (mode === 'all' && (pq.length >= 2 || pq.includes('/') || pq.includes('.') || parsedFileQuery.line !== undefined));
+
+    if (!shouldSearch) {
+      setFileHits([]);
+      setFilesLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setFilesLoading(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = activeTaskId
+          ? await tasksApi.searchFiles(activeTaskId, pq, mode === 'files' ? 24 : 8)
+          : await projectsApi.searchFiles(activeProjectId!, pq, mode === 'files' ? 24 : 8);
+        if (!cancelled) {
+          setFileHits(Array.isArray(res.items) ? res.items.filter((m) => !m.isDir) : []);
+        }
+      } catch {
+        if (!cancelled) setFileHits([]);
+      } finally {
+        if (!cancelled) setFilesLoading(false);
+      }
+    }, 160);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, mode, parsedFileQuery.pathQuery, parsedFileQuery.line, activeTaskId, activeProjectId, onOpenWorkspaceFile]);
 
   const entries = useMemo<JumpEntry[]>(() => {
-    const q = query.trim().toLowerCase();
-    const matchedThreads: JumpEntry[] = frozenThreads
-      .filter((t) => {
-        if (!q) return true;
-        return `${t.title} ${t.projectLabel} ${t.subtitle} ${t.harness}`.toLowerCase().includes(q);
-      })
-      .slice(0, q ? 18 : 8)
-      .map((item) => ({ kind: 'thread', key: item.key, item }));
+    const qRaw = query.trim();
+    const q = qRaw.toLowerCase();
+
+    const matchedThreads: JumpEntry[] =
+      mode === 'all'
+        ? frozenThreads
+            .filter((t) => {
+              if (!q) return true;
+              return `${t.title} ${t.projectLabel} ${t.subtitle} ${t.harness}`.toLowerCase().includes(q);
+            })
+            .slice(0, q ? 12 : 7)
+            .map((item) => ({ kind: 'thread', key: item.key, item }))
+        : [];
+
+    const matchedFiles: JumpEntry[] =
+      mode === 'files' || mode === 'all'
+        ? fileHits.slice(0, mode === 'files' ? 24 : 6).map((hit) => ({
+            kind: 'file',
+            key: `file:${hit.path}`,
+            path: hit.path,
+            line: parsedFileQuery.line,
+          }))
+        : [];
 
     const allActions: JumpEntry[] = [
       { kind: 'action', key: 'act:new', label: '+ 新建会话 / Worktree', hint: '新建任务', run: onOpenNewTask },
+      ...(onToggleSidebar
+        ? [{ kind: 'action' as const, key: 'act:sidebar', label: '展开 / 收起左侧会话栏', hint: '⌘B', run: onToggleSidebar }]
+        : []),
+      ...(onToggleInspector
+        ? [{ kind: 'action' as const, key: 'act:inspector', label: '展开 / 收起右侧检查器面板', hint: '⌘\\', run: onToggleInspector }]
+        : []),
+      ...(onOpenTerminal
+        ? [{ kind: 'action' as const, key: 'act:terminal', label: '打开当前工作区终端', hint: 'PTY', run: onOpenTerminal }]
+        : []),
+      ...(onSetTimelineMode
+        ? [
+            { kind: 'action' as const, key: 'act:vis-zen', label: '对话流切换至 Zen 专注模式', hint: '降噪', run: () => onSetTimelineMode('zen') },
+            { kind: 'action' as const, key: 'act:vis-all', label: '对话流切换至 全部消息', hint: '降噪', run: () => onSetTimelineMode('showAll') },
+          ]
+        : []),
+      ...(onRefreshModelsAndQuotas
+        ? [{ kind: 'action' as const, key: 'act:refresh-mq', label: '刷新宿主机实时模型与配额', hint: '同步', run: onRefreshModelsAndQuotas }]
+        : []),
       { kind: 'action', key: 'act:board', label: '打开 7 列任务看板', hint: '二级视图', run: () => onOpenSecondaryView('board') },
       { kind: 'action', key: 'act:auto', label: '打开定时自动化与用量', hint: '二级视图', run: () => onOpenSecondaryView('automations') },
       { kind: 'action', key: 'act:wf', label: '打开多步骤工作流', hint: '二级视图', run: () => onOpenSecondaryView('workflows') },
       { kind: 'action', key: 'act:settings', label: '打开设置与宿主机弹窗', hint: '⌘,', run: onOpenSettings },
       { kind: 'action', key: 'act:theme', label: '切换深色 / 浅色单色主题', hint: '外观', run: onToggleTheme },
     ];
-    const actions = allActions.filter(
-      (a) => a.kind === 'action' && (!q || `${a.label} ${a.hint}`.toLowerCase().includes(q)),
-    );
 
-    return [...matchedThreads, ...actions];
-  }, [frozenThreads, query, onOpenNewTask, onOpenSecondaryView, onOpenSettings, onToggleTheme]);
+    const matchedActions: JumpEntry[] =
+      mode === 'commands' || mode === 'all'
+        ? allActions.filter(
+            (a) => a.kind === 'action' && (!q || `${a.label} ${a.hint}`.toLowerCase().includes(q)),
+          )
+        : [];
+
+    const combined: JumpEntry[] =
+      mode === 'files'
+        ? [...matchedFiles]
+        : mode === 'commands'
+          ? [...matchedActions]
+          : [...matchedThreads, ...matchedFiles, ...matchedActions];
+
+    if (qRaw && onStartSessionWithPrompt && (mode !== 'files' || combined.length === 0)) {
+      combined.push({
+        kind: 'create',
+        key: `create:${qRaw}`,
+        prompt: qRaw,
+        run: () => onStartSessionWithPrompt(qRaw),
+      });
+    }
+
+    return combined;
+  }, [
+    mode,
+    query,
+    frozenThreads,
+    fileHits,
+    parsedFileQuery.line,
+    onOpenNewTask,
+    onToggleSidebar,
+    onToggleInspector,
+    onOpenTerminal,
+    onSetTimelineMode,
+    onRefreshModelsAndQuotas,
+    onOpenSecondaryView,
+    onOpenSettings,
+    onToggleTheme,
+    onStartSessionWithPrompt,
+  ]);
 
   useEffect(() => {
     setSelectedIdx(0);
-  }, [query]);
+  }, [query, mode]);
 
   function executeEntry(entry: JumpEntry | undefined) {
     if (!entry) return;
@@ -84,6 +248,9 @@ export function JumpPaletteModal({
           : { kind: 'external', id: entry.item.id },
       );
       onClose();
+    } else if (entry.kind === 'file') {
+      onClose();
+      onOpenWorkspaceFile?.(entry.path, entry.line);
     } else {
       onClose();
       entry.run();
@@ -96,6 +263,17 @@ export function JumpPaletteModal({
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        setMode((cur) => {
+          const idx = MODE_ORDER.indexOf(cur);
+          const nextIdx = e.shiftKey
+            ? (idx - 1 + MODE_ORDER.length) % MODE_ORDER.length
+            : (idx + 1) % MODE_ORDER.length;
+          return MODE_ORDER[nextIdx]!;
+        });
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key >= '1' && e.key <= '6') {
@@ -127,7 +305,7 @@ export function JumpPaletteModal({
   return (
     <div
       role="dialog"
-      aria-label="跳转面板"
+      aria-label="跳转与命令面板"
       className="v3-modal-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -135,19 +313,66 @@ export function JumpPaletteModal({
     >
       <div className="v3-modal-card">
         <div className="v3-jump-input-wrap">
-          <span style={{ color: 'var(--quiet)' }}>⌕</span>
+          <span style={{ color: 'var(--quiet)', display: 'inline-flex' }}>
+            <SearchIcon size={14} />
+          </span>
           <input
             ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索会话、项目、分支或命令…（按 待审批 → 运行中 → 活跃 冻结排序）"
+            placeholder={
+              mode === 'files'
+                ? '模糊搜索工作区文件，支持 path:行号 直跳（如 App.tsx:120）…'
+                : mode === 'commands'
+                  ? '搜索工作台命令与视图操作…'
+                  : '搜索会话、工作区文件（支持 path:行号）或命令…'
+            }
           />
           <span className="v3-kbd">ESC</span>
         </div>
 
+        <div className="v3-jump-mode-bar" role="tablist" aria-label="面板筛选模式">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'all'}
+            className={`v3-jump-mode-chip ${mode === 'all' ? 'active' : ''}`}
+            onClick={() => setMode('all')}
+          >
+            全部
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'files'}
+            className={`v3-jump-mode-chip ${mode === 'files' ? 'active' : ''}`}
+            onClick={() => setMode('files')}
+          >
+            文件 <span className="v3-kbd">⌘P</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'commands'}
+            className={`v3-jump-mode-chip ${mode === 'commands' ? 'active' : ''}`}
+            onClick={() => setMode('commands')}
+          >
+            命令
+          </button>
+          <span className="v3-jump-mode-hint">按 Tab 切换分类 · ↑↓ 选择 · ⏎ 直达</span>
+        </div>
+
         <div className="v3-jump-list">
-          {entries.length === 0 ? (
-            <div style={{ padding: 14, color: 'var(--quiet)', fontSize: 12 }}>无匹配会话或动作</div>
+          {mode === 'files' && filesLoading && entries.length === 0 ? (
+            <div style={{ padding: 14, color: 'var(--quiet)', fontSize: 12 }}>
+              正在模糊检索工作区文件…
+            </div>
+          ) : entries.length === 0 ? (
+            <div style={{ padding: 14, color: 'var(--quiet)', fontSize: 12 }}>
+              {mode === 'files' && !activeTaskId && !activeProjectId
+                ? '请先选择或登记一个项目以搜索工作区文件'
+                : '无匹配结果'}
+            </div>
           ) : (
             entries.map((entry, idx) => {
               const isActive = idx === selectedIdx;
@@ -161,7 +386,17 @@ export function JumpPaletteModal({
                     onMouseEnter={() => setSelectedIdx(idx)}
                     onClick={() => executeEntry(entry)}
                   >
-                    <span className={`cc-htag ${t.harness === 'claude' ? 'cl' : t.harness === 'droid' ? 'dr' : t.harness === 'antigravity' ? 'an' : 'co'}`}>
+                    <span
+                      className={`cc-htag ${
+                        t.harness === 'claude'
+                          ? 'cl'
+                          : t.harness === 'droid'
+                            ? 'dr'
+                            : t.harness === 'antigravity'
+                              ? 'an'
+                              : 'co'
+                      }`}
+                    >
                       {t.harness === 'antigravity' ? 'AGY' : t.harness.toUpperCase()}
                     </span>
                     <span
@@ -185,6 +420,60 @@ export function JumpPaletteModal({
                   </button>
                 );
               }
+              if (entry.kind === 'file') {
+                return (
+                  <button
+                    key={entry.key}
+                    type="button"
+                    className={`v3-jump-row ${isActive ? 'selected' : ''}`}
+                    onMouseEnter={() => setSelectedIdx(idx)}
+                    onClick={() => executeEntry(entry)}
+                  >
+                    <span style={{ color: 'var(--dim)', display: 'inline-flex' }}>
+                      <FileCodeIcon size={13} />
+                    </span>
+                    <span
+                      className="mono"
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        fontSize: 12,
+                      }}
+                    >
+                      {entry.path}
+                    </span>
+                    {entry.line && (
+                      <span className="v3-kbd" style={{ color: 'var(--blue)' }}>
+                        L{entry.line}
+                      </span>
+                    )}
+                    <span className="v3-kbd">文件</span>
+                  </button>
+                );
+              }
+              if (entry.kind === 'create') {
+                return (
+                  <button
+                    key={entry.key}
+                    type="button"
+                    className={`v3-jump-row ${isActive ? 'selected' : ''}`}
+                    onMouseEnter={() => setSelectedIdx(idx)}
+                    onClick={() => executeEntry(entry)}
+                  >
+                    <span style={{ color: 'var(--blue)', display: 'inline-flex' }}>
+                      <PlusIcon size={13} />
+                    </span>
+                    <span style={{ flex: 1 }}>
+                      以「{entry.prompt.slice(0, 42)}
+                      {entry.prompt.length > 42 ? '…' : ''}」新建会话
+                    </span>
+                    <span className="v3-kbd">⏎</span>
+                  </button>
+                );
+              }
               return (
                 <button
                   key={entry.key}
@@ -193,7 +482,9 @@ export function JumpPaletteModal({
                   onMouseEnter={() => setSelectedIdx(idx)}
                   onClick={() => executeEntry(entry)}
                 >
-                  <span style={{ color: 'var(--quiet)', fontSize: 11 }}>⌘</span>
+                  <span style={{ color: 'var(--quiet)', display: 'inline-flex' }}>
+                    <CommandIcon size={12} />
+                  </span>
                   <span style={{ flex: 1 }}>{entry.label}</span>
                   <span className="v3-kbd">{entry.hint}</span>
                 </button>
