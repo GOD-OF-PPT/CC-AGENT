@@ -206,7 +206,7 @@ func peekJSONLTitleAndCwd(filePath, fallbackTitle string) (string, string) {
 	br := bufio.NewReaderSize(f, 64*1024)
 	title := ""
 	cwd := ""
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 25; i++ {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 {
 			var obj map[string]any
@@ -224,6 +224,16 @@ func peekJSONLTitleAndCwd(filePath, fallbackTitle string) (string, string) {
 						}
 					}
 				}
+				if title == "" {
+					if msg, ok := obj["message"].(map[string]any); ok {
+						role, _ := msg["role"].(string)
+						if role == "" || role == "user" {
+							if extracted := extractMessageText(msg["content"]); extracted != "" {
+								title = extracted
+							}
+						}
+					}
+				}
 			}
 		}
 		if err != nil || (title != "" && cwd != "") {
@@ -234,6 +244,35 @@ func peekJSONLTitleAndCwd(filePath, fallbackTitle string) (string, string) {
 		title = fallbackTitle
 	}
 	return title, cwd
+}
+
+func extractMessageText(content any) string {
+	switch v := content.(type) {
+	case string:
+		return cleanTitleLine(v)
+	case []any:
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				typ, _ := m["type"].(string)
+				if typ == "" || typ == "text" || typ == "input_text" {
+					if text, ok := m["text"].(string); ok {
+						if cleaned := cleanTitleLine(text); cleaned != "" {
+							return cleaned
+						}
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func cleanTitleLine(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
+	if s == "" || strings.HasPrefix(s, "<") {
+		return ""
+	}
+	return s
 }
 
 func shortID(id string) string {

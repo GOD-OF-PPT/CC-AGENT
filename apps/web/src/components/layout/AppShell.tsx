@@ -10,7 +10,22 @@ import {
 } from '../ui/icons';
 import { Badge, Button, HarnessBadge, StatusDot, ThemeToggle } from '../ui/primitives';
 
-export type NavTab = 'inbox' | 'board' | 'workbench' | 'plan' | 'timeline' | 'diff' | 'workflows' | 'automations' | 'quotas' | 'terminal' | 'settings' | 'pwa';
+export type NavTab =
+  | 'inbox'
+  | 'board'
+  | 'workbench'
+  | 'host'
+  | 'project'
+  | 'external'
+  | 'plan'
+  | 'timeline'
+  | 'diff'
+  | 'workflows'
+  | 'automations'
+  | 'quotas'
+  | 'terminal'
+  | 'settings'
+  | 'pwa';
 
 interface AppShellProps {
   user: AuthUser;
@@ -22,11 +37,16 @@ interface AppShellProps {
   externalSessions?: ExternalSessionItem[];
   pendingApprovalCount: number;
   selectedHostId: string | null;
+  selectedProjectId?: string | null;
+  selectedExternalId?: string | null;
   selectedTaskId: string | null;
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   onSelectHost: (hostId: string) => void;
+  onSelectProject?: (projectId: string) => void;
+  onSelectExternal?: (externalId: string) => void;
   onSelectTask: (taskId: string) => void;
+  onDiscoverProjects?: () => void;
   onSyncExternal?: () => void;
   onTakeoverExternal?: (ext: ExternalSessionItem) => void;
   onOpenNewTask: () => void;
@@ -46,11 +66,16 @@ export function AppShell({
   externalSessions = [],
   pendingApprovalCount,
   selectedHostId,
+  selectedProjectId,
+  selectedExternalId,
   selectedTaskId,
   activeTab,
   onSelectTab,
   onSelectHost,
+  onSelectProject,
+  onSelectExternal,
   onSelectTask,
+  onDiscoverProjects,
   onSyncExternal,
   onTakeoverExternal,
   onOpenNewTask,
@@ -172,32 +197,97 @@ export function AppShell({
           <div>
             <div className="cc-nav-section-title">宿主机</div>
             <div style={{ display: 'grid', gap: 3 }}>
-              {activeHosts.map((h) => (
-                <button
-                  key={h.id}
-                  type="button"
-                  className={`cc-nav-item ${selectedHostId === h.id ? 'active' : ''}`}
-                  onClick={() => onSelectHost(h.id)}
-                >
-                  <StatusDot status={h.online ? 'online' : 'offline'} />
-                  <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {h.name}
-                  </span>
-                </button>
-              ))}
+              {activeHosts.map((h) => {
+                const hostProjCount = projects.filter((p) => p.hostId === h.id).length;
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    className={`cc-nav-item ${selectedHostId === h.id && activeTab === 'host' ? 'active' : ''}`}
+                    onClick={() => onSelectHost(h.id)}
+                    title={`点击浏览 ${h.name} 的本地项目与历史会话`}
+                  >
+                    <StatusDot status={h.online ? 'online' : 'offline'} />
+                    <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {h.name}
+                    </span>
+                    {hostProjCount > 0 && (
+                      <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                        {hostProjCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          <div style={{ flex: 1 }}>
-            <div className="cc-nav-section-title" style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span>项目与任务 ({tasks.length})</span>
+          <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="cc-nav-section-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span>项目与任务 ({projects.length}/{tasks.length})</span>
+              {onDiscoverProjects && (
+                <button
+                  type="button"
+                  onClick={onDiscoverProjects}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'var(--blue)',
+                    fontSize: 10.5,
+                    cursor: 'pointer',
+                    padding: 0,
+                  }}
+                >
+                  扫描
+                </button>
+              )}
             </div>
             {projects.length === 0 && tasks.length === 0 ? (
               <div style={{ padding: '4px 8px', fontSize: 12, color: 'var(--dim)' }}>
-                点击右上角「+ 新建任务」登记项目并启动工作流。
+                点击上方宿主机或「扫描」发现本地项目，或点「+ 新建任务」手动登记。
               </div>
             ) : (
-              <div style={{ display: 'grid', gap: 6 }}>
+              <div style={{ display: 'grid', gap: 6, overflowY: 'auto', maxHeight: 280, paddingRight: 2 }}>
+                {projects.slice(0, 20).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`cc-nav-item ${selectedProjectId === p.id && activeTab === 'project' ? 'active' : ''}`}
+                    onClick={() => onSelectProject?.(p.id)}
+                    title={p.repoPath}
+                    style={{ alignItems: 'flex-start', flexDirection: 'column', gap: 2 }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, width: '100%' }}>
+                      <span style={{ fontSize: 12 }}>📁</span>
+                      <span
+                        style={{
+                          fontSize: 12,
+                          color: 'var(--ink)',
+                          fontWeight: 500,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          flex: 1,
+                        }}
+                      >
+                        {p.name}
+                      </span>
+                    </div>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 10.5,
+                        color: 'var(--quiet)',
+                        width: '100%',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {p.repoPath}
+                    </span>
+                  </button>
+                ))}
                 {tasks.slice(0, 12).map((t) => (
                   <button
                     key={t.id}
@@ -235,7 +325,7 @@ export function AppShell({
             )}
           </div>
 
-          <details style={{ borderTop: '1px solid var(--hair)', paddingTop: 10 }}>
+          <details open style={{ borderTop: '1px solid var(--hair)', paddingTop: 10 }}>
             <summary className="cc-nav-section-title" style={{ cursor: 'pointer', display: 'flex', justifyContent: 'space-between' }}>
               <span>外部会话只读 ({externalSessions.length})</span>
               {onSyncExternal && (
@@ -251,64 +341,106 @@ export function AppShell({
                 </span>
               )}
             </summary>
-            <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
-              {externalSessions.slice(0, 8).map((ext) => (
-                <div
-                  key={ext.id}
-                  style={{
-                    padding: '6px 8px',
-                    borderRadius: 6,
-                    background: 'var(--well)',
-                    border: '1px solid var(--hair)',
-                    fontSize: 11.5,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                    <HarnessBadge kind={ext.harness} />
-                    {ext.activeWriting && <Badge tone="amber">活跃写入中</Badge>}
-                    <span style={{ flex: 1 }} />
-                    {ext.takenOverTaskId ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSelectTask(ext.takenOverTaskId!);
-                          onSelectTab('workbench');
-                        }}
-                        style={{
-                          background: 'transparent',
-                          border: 'none',
-                          color: 'var(--green)',
-                          fontSize: 10.5,
-                          cursor: 'pointer',
-                          padding: 0,
-                        }}
-                      >
-                        已接管 →
-                      </button>
-                    ) : (
-                      onTakeoverExternal && (
+            <div style={{ display: 'grid', gap: 4, marginTop: 6, maxHeight: 260, overflowY: 'auto', paddingRight: 2 }}>
+              {externalSessions.slice(0, 30).map((ext) => {
+                const isSelected = activeTab === 'external' && selectedExternalId === ext.id;
+                return (
+                  <div
+                    key={ext.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onSelectExternal?.(ext.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelectExternal?.(ext.id);
+                      }
+                    }}
+                    style={{
+                      padding: '6px 8px',
+                      borderRadius: 6,
+                      background: isSelected ? 'var(--bluewash)' : 'var(--well)',
+                      border: `1px solid ${isSelected ? 'var(--blueborder)' : 'var(--hair)'}`,
+                      fontSize: 11.5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <HarnessBadge kind={ext.harness} />
+                      {ext.activeWriting && <Badge tone="amber">活跃</Badge>}
+                      <span style={{ flex: 1 }} />
+                      {ext.takenOverTaskId ? (
                         <button
                           type="button"
-                          onClick={() => onTakeoverExternal(ext)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectTask(ext.takenOverTaskId!);
+                            onSelectTab('workbench');
+                          }}
                           style={{
                             background: 'transparent',
                             border: 'none',
-                            color: 'var(--blue)',
+                            color: 'var(--green)',
                             fontSize: 10.5,
                             cursor: 'pointer',
                             padding: 0,
                           }}
                         >
-                          一键接管
+                          已接管 →
                         </button>
-                      )
+                      ) : (
+                        onTakeoverExternal && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onTakeoverExternal(ext);
+                            }}
+                            style={{
+                              background: 'transparent',
+                              border: 'none',
+                              color: 'var(--blue)',
+                              fontSize: 10.5,
+                              cursor: 'pointer',
+                              padding: 0,
+                            }}
+                          >
+                            一键接管
+                          </button>
+                        )
+                      )}
+                    </div>
+                    <div
+                      title={ext.title}
+                      style={{
+                        color: 'var(--ink)',
+                        marginTop: 3,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {ext.title}
+                    </div>
+                    {ext.cwd && (
+                      <div
+                        className="mono"
+                        title={ext.cwd}
+                        style={{
+                          color: 'var(--quiet)',
+                          fontSize: 10,
+                          marginTop: 1,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {ext.cwd}
+                      </div>
                     )}
                   </div>
-                  <div style={{ color: 'var(--text)', marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {ext.title}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
               {externalSessions.length === 0 && (
                 <div style={{ fontSize: 11.5, color: 'var(--quiet)', padding: '2px 6px' }}>点击「同步」扫描四平台本地会话</div>
               )}

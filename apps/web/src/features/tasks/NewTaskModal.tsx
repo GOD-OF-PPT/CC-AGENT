@@ -21,6 +21,7 @@ interface NewTaskModalProps {
   hosts: HostItem[];
   projects: ProjectItem[];
   defaultHostId: string | null;
+  defaultProjectId?: string | null;
   onClose: () => void;
   onProjectCreated: (p: ProjectItem) => void;
   onTaskCreated: (t: TaskItem) => void;
@@ -39,6 +40,7 @@ export function NewTaskModal({
   hosts,
   projects,
   defaultHostId,
+  defaultProjectId,
   onClose,
   onProjectCreated,
   onTaskCreated,
@@ -74,6 +76,22 @@ export function NewTaskModal({
   const [listening, setListening] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    if (defaultProjectId) {
+      const targetProj = projects.find((p) => p.id === defaultProjectId);
+      if (targetProj) {
+        setHostId(targetProj.hostId);
+        setProjectId(targetProj.id);
+        return;
+      }
+    }
+    const nextHost = defaultHostId || activeHosts[0]?.id || '';
+    if (nextHost) setHostId(nextHost);
+    const firstProj = projects.find((p) => !nextHost || p.hostId === nextHost);
+    setProjectId(firstProj?.id || '');
+  }, [open, defaultHostId, defaultProjectId, projects]);
 
   useEffect(() => {
     if (!open) return;

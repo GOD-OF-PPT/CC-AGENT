@@ -422,10 +422,45 @@ export interface TaskDetailResponse {
   }>;
 }
 
+export interface ProjectFileEntry {
+  path: string;
+  isDir: boolean;
+  size: number;
+}
+
 export const projectsApi = {
   list(hostId?: string) {
     const qs = hostId ? `?hostId=${encodeURIComponent(hostId)}` : '';
     return apiFetch<{ items: ProjectItem[] }>(`/api/projects${qs}`);
+  },
+  discover(hostId?: string) {
+    return apiFetch<{
+      ok: true;
+      syncedHosts: number;
+      totalDiscovered: number;
+      projectsDiscovered: number;
+    }>('/api/projects/discover', {
+      method: 'POST',
+      body: JSON.stringify(hostId ? { hostId } : {}),
+    });
+  },
+  files(id: string, subPath?: string) {
+    const qs = subPath ? `?subPath=${encodeURIComponent(subPath)}` : '';
+    return apiFetch<{
+      projectId: string;
+      repoPath: string;
+      subPath: string;
+      items: ProjectFileEntry[];
+    }>(`/api/projects/${encodeURIComponent(id)}/files${qs}`);
+  },
+  readFile(id: string, filePath: string) {
+    return apiFetch<{
+      projectId: string;
+      path: string;
+      content: string;
+      size: number;
+      truncated: boolean;
+    }>(`/api/projects/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`);
   },
   create(payload: { hostId: string; name: string; repoPath: string; defaultBranch?: string; safeCommands?: string[] }) {
     return apiFetch<ProjectItem>('/api/projects', {
@@ -720,6 +755,12 @@ export const quotasApi = {
   },
 };
 
+export interface ExternalPreviewMessage {
+  role: 'user' | 'assistant' | 'tool' | 'system';
+  text: string;
+  timestamp?: string;
+}
+
 export interface ExternalSessionItem {
   id: string;
   hostId: string;
@@ -730,7 +771,15 @@ export interface ExternalSessionItem {
   updatedAt: string;
   activeWriting: boolean;
   takenOverTaskId?: string | null;
+  snippet?: string | null;
   syncedAt: string;
+}
+
+export interface ExternalSessionPreviewResponse {
+  item: ExternalSessionItem;
+  projectId: string | null;
+  online: boolean;
+  messages: ExternalPreviewMessage[];
 }
 
 export const externalApi = {
@@ -738,10 +787,20 @@ export const externalApi = {
     const qs = q ? `?q=${encodeURIComponent(q)}` : '';
     return apiFetch<{ items: ExternalSessionItem[] }>(`/api/external-sessions${qs}`);
   },
-  sync() {
-    return apiFetch<{ ok: true; syncedHosts: number; totalDiscovered: number }>(
-      '/api/external-sessions/sync',
-      { method: 'POST', body: JSON.stringify({}) },
+  sync(hostId?: string) {
+    return apiFetch<{
+      ok: true;
+      syncedHosts: number;
+      totalDiscovered: number;
+      projectsDiscovered?: number;
+    }>('/api/external-sessions/sync', {
+      method: 'POST',
+      body: JSON.stringify(hostId ? { hostId } : {}),
+    });
+  },
+  preview(id: string) {
+    return apiFetch<ExternalSessionPreviewResponse>(
+      `/api/external-sessions/${encodeURIComponent(id)}/preview`,
     );
   },
   takeover(id: string, opts: { force?: boolean; projectId?: string; initialPrompt?: string } = {}) {

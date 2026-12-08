@@ -224,6 +224,39 @@ func ListFiles(worktreePath, subPath string) ([]FileEntry, error) {
 	}
 
 	out := make([]FileEntry, 0, 64)
+	seen := make(map[string]bool, 64)
+
+	// Add immediate children first so top-level folders/files are never truncated by the 500-entry cap.
+	if topEntries, rerr := os.ReadDir(root); rerr == nil {
+		for _, d := range topEntries {
+			name := d.Name()
+			if d.IsDir() && (name == ".git" || name == "node_modules" || name == "dist" || name == ".next") {
+				continue
+			}
+			full := filepath.Join(root, name)
+			rel, relErr := filepath.Rel(absWT, full)
+			if relErr != nil {
+				continue
+			}
+			slashRel := filepath.ToSlash(rel)
+			seen[slashRel] = true
+			var sz int64
+			if !d.IsDir() {
+				if info, ierr := d.Info(); ierr == nil {
+					sz = info.Size()
+				}
+			}
+			out = append(out, FileEntry{
+				Path:  slashRel,
+				IsDir: d.IsDir(),
+				Size:  sz,
+			})
+			if len(out) >= 500 {
+				return out, nil
+			}
+		}
+	}
+
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
@@ -239,6 +272,11 @@ func ListFiles(worktreePath, subPath string) ([]FileEntry, error) {
 		if rerr != nil {
 			return nil
 		}
+		slashRel := filepath.ToSlash(rel)
+		if seen[slashRel] {
+			return nil
+		}
+		seen[slashRel] = true
 		var sz int64
 		if !d.IsDir() {
 			if info, ierr := d.Info(); ierr == nil {
@@ -246,7 +284,7 @@ func ListFiles(worktreePath, subPath string) ([]FileEntry, error) {
 			}
 		}
 		out = append(out, FileEntry{
-			Path:  filepath.ToSlash(rel),
+			Path:  slashRel,
 			IsDir: d.IsDir(),
 			Size:  sz,
 		})

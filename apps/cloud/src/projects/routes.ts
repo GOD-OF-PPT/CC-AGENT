@@ -1,4 +1,9 @@
 import crypto from 'node:crypto';
+import {
+  createWSFrame,
+  type WorktreeFilesCommand,
+  type WorktreeReadFileCommand,
+} from '@cc-agent/protocol';
 import { desc, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -8,6 +13,8 @@ import { getClientIp } from '../auth/session.js';
 import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
 import { hosts, projects } from '../db/schema.js';
+import type { ExternalSessionService } from '../external/routes.js';
+import type { HostHub } from '../hosts/hub.js';
 
 const createProjectSchema = z.object({
   hostId: z.string().min(1),
@@ -27,7 +34,12 @@ const patchProjectSchema = z.object({
   maxConcurrentTasks: z.number().int().min(1).max(100).nullable().optional(),
 });
 
-export function createProjectRoutes(db: AppDb, contextService?: ContextService): Hono<AuthEnv> {
+export function createProjectRoutes(
+  db: AppDb,
+  contextService?: ContextService,
+  hub?: HostHub,
+  externalService?: ExternalSessionService,
+): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
 
   router.get('/', async (c) => {
@@ -49,6 +61,16 @@ export function createProjectRoutes(db: AppDb, contextService?: ContextService):
         createdAt: p.createdAt instanceof Date ? p.createdAt.toISOString() : String(p.createdAt),
       })),
     });
+  });
+
+  router.post('/discover', async (c) => {
+    if (!externalService) {
+      return c.json({ error: 'Discovery service not configured' }, 500);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { hostId?: string };
+    const hostId = body.hostId?.trim() || undefined;
+    const res = await externalService.syncAllOnlineHosts(hostId);
+    return c.json({ ok: true, ...res });
   });
 
   router.post('/', async (c) => {
@@ -156,6 +178,74 @@ export function createProjectRoutes(db: AppDb, contextService?: ContextService):
       userAgent: c.req.header('user-agent'),
     });
     return c.json({ ok: true });
+  });
+
+  // Read-only live project workspace directory listing (works against existing cc-host)
+  router.get('/:id/files', async (c) => {
+    const id = c.req.param('id');
+    const subPath = c.req.query('subPath')?.trim() || undefined;
+    const [project] = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
+    if (!project) {
+      return c.json({ error: 'Project not found' }, 404);
+    }
+    if (!hub || !hub.isHostOnline(project.hostId)) {
+      return c.json({ error: '宿主机当前离线，无法读取实时目录' }, 409);
+    }
+    try {
+      const files = await hub.requestHost<Array<{ path: string; isDir: boolean; size: number }>>(
+        project.hostId,
+        createWSFrame<WorktreeFilesCommand>('git.worktree.files', {
+          worktreePath: project.repoPath,
+          subPath,
+        }),
+        15_000,
+      );
+      return c.json({
+        projectId: project.id,
+        repoPath: project.repoPath,
+        subPath: subPath ?? '',
+        items: Array.isArray(files) ? files : [],
+      });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  // Read-only live project file content preview (max 512KB per host gitops.ReadFile)
+  router.get('/:id/file-content', async (c) => {
+    const id = c.req.param('id');
+    const filePath = c.req.query('path')?.trim();
+    if (!filePath) {
+      return c.json({ error: 'Missing path query parameter' }, 400);
+    }
+    const [project] = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
+    if (!project) {
+      return c.json({ error: 'Project not found' }, 404);
+    }
+    if (!hub || !hub.isHostOnline(project.hostId)) {
+      return c.json({ error: '宿主机当前离线，无法预览文件内容' }, 409);
+    }
+    try {
+      const res = await hub.requestHost<{
+        path: string;
+        content: string;
+        size: number;
+        truncated: boolean;
+      }>(
+        project.hostId,
+        createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+          worktreePath: project.repoPath,
+          relPath: filePath,
+        }),
+        15_000,
+      );
+      return c.json({
+        projectId: project.id,
+        ...res,
+      });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
   });
 
   // AGENTS.md -> CLAUDE.md rule synchronization with preview diff (FR-CTX-03)

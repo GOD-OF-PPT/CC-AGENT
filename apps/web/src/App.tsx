@@ -8,6 +8,11 @@ import { LoginPage } from './features/auth/LoginPage';
 import { KanbanBoardPage } from './features/board/KanbanBoardPage';
 import { MobileInboxView } from './features/inbox/MobileInboxView';
 import { PlanApprovalPage } from './features/plans/PlanApprovalPage';
+import {
+  ExternalSessionPreviewView,
+  HostExplorerView,
+  ProjectDetailView,
+} from './features/projects/HostAndProjectExplorer';
 import { AddToHomeScreenGuide } from './features/pwa/AddToHomeScreenGuide';
 import { QuotaPage } from './features/quotas/QuotaPage';
 import { DiffReviewView } from './features/review/DiffReviewView';
@@ -48,10 +53,13 @@ export function App() {
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [externalSessions, setExternalSessions] = useState<ExternalSessionItem[]>([]);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [selectedExternalId, setSelectedExternalId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
   const [activeApproval, setActiveApproval] = useState<ApprovalItem | null>(null);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
+  const [newTaskDefaultProjectId, setNewTaskDefaultProjectId] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<TaskItem[]>([]);
@@ -265,6 +273,17 @@ export function App() {
   }
 
   const pendingApprovalCount = approvals.filter((a) => a.status === 'pending').length;
+  const activeHostObj = hosts.find((h) => h.id === selectedHostId) ?? hosts.find((h) => !h.revokedAt) ?? null;
+  const activeProjectObj = projects.find((p) => p.id === selectedProjectId) ?? null;
+  const activeProjectHost = activeProjectObj
+    ? hosts.find((h) => h.id === activeProjectObj.hostId) ?? null
+    : activeHostObj;
+  const activeExternalObj = externalSessions.find((e) => e.id === selectedExternalId) ?? null;
+
+  function openNewTaskForProject(projectId?: string | null) {
+    setNewTaskDefaultProjectId(projectId ?? null);
+    setNewTaskOpen(true);
+  }
 
   return (
     <>
@@ -278,11 +297,34 @@ export function App() {
         externalSessions={externalSessions}
         pendingApprovalCount={pendingApprovalCount}
         selectedHostId={selectedHostId}
+        selectedProjectId={selectedProjectId}
+        selectedExternalId={selectedExternalId}
         selectedTaskId={selectedTaskId}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
-        onSelectHost={setSelectedHostId}
+        onSelectHost={(hid) => {
+          setSelectedHostId(hid);
+          setActiveTab('host');
+        }}
+        onSelectProject={(pid) => {
+          const p = projects.find((x) => x.id === pid);
+          if (p) setSelectedHostId(p.hostId);
+          setSelectedProjectId(pid);
+          setActiveTab('project');
+        }}
+        onSelectExternal={(eid) => {
+          const ext = externalSessions.find((x) => x.id === eid);
+          if (ext) setSelectedHostId(ext.hostId);
+          setSelectedExternalId(eid);
+          setActiveTab('external');
+        }}
         onSelectTask={setSelectedTaskId}
+        onDiscoverProjects={() => {
+          projectsApi
+            .discover()
+            .then(() => refreshWorkspace())
+            .catch(() => {});
+        }}
         onSyncExternal={() => {
           externalApi
             .sync()
@@ -292,7 +334,7 @@ export function App() {
         onTakeoverExternal={(ext) => {
           void handleTakeoverExternal(ext, false);
         }}
-        onOpenNewTask={() => setNewTaskOpen(true)}
+        onOpenNewTask={() => openNewTaskForProject(null)}
         onOpenSearch={() => setSearchOpen(true)}
         onToggleTheme={toggleTheme}
         onLogout={handleLogout}
@@ -344,6 +386,72 @@ export function App() {
             onOpenSubtask={(subId) => {
               setSelectedTaskId(subId);
               setActiveTab('workbench');
+            }}
+          />
+        ) : activeTab === 'host' ? (
+          <HostExplorerView
+            host={activeHostObj}
+            projects={projects}
+            tasks={tasks}
+            externalSessions={externalSessions}
+            onRefreshWorkspace={refreshWorkspace}
+            onOpenProject={(pid) => {
+              const p = projects.find((x) => x.id === pid);
+              if (p) setSelectedHostId(p.hostId);
+              setSelectedProjectId(pid);
+              setActiveTab('project');
+            }}
+            onOpenExternal={(eid) => {
+              setSelectedExternalId(eid);
+              setActiveTab('external');
+            }}
+            onOpenTask={(tid) => {
+              setSelectedTaskId(tid);
+              setActiveTab('workbench');
+            }}
+            onTakeoverExternal={(ext) => {
+              void handleTakeoverExternal(ext, false);
+            }}
+            onOpenTerminal={() => setActiveTab('terminal')}
+            onOpenNewTask={(pid) => openNewTaskForProject(pid)}
+          />
+        ) : activeTab === 'project' ? (
+          <ProjectDetailView
+            project={activeProjectObj}
+            host={activeProjectHost}
+            tasks={tasks}
+            externalSessions={externalSessions}
+            onBackToHost={() => setActiveTab('host')}
+            onOpenTask={(tid) => {
+              setSelectedTaskId(tid);
+              setActiveTab('workbench');
+            }}
+            onOpenExternal={(eid) => {
+              setSelectedExternalId(eid);
+              setActiveTab('external');
+            }}
+            onTakeoverExternal={(ext) => {
+              void handleTakeoverExternal(ext, false);
+            }}
+            onOpenNewTask={(pid) => openNewTaskForProject(pid)}
+          />
+        ) : activeTab === 'external' ? (
+          <ExternalSessionPreviewView
+            externalId={selectedExternalId}
+            fallbackItem={activeExternalObj}
+            onBack={() => setActiveTab(selectedProjectId ? 'project' : 'host')}
+            onOpenProject={(pid) => {
+              const p = projects.find((x) => x.id === pid);
+              if (p) setSelectedHostId(p.hostId);
+              setSelectedProjectId(pid);
+              setActiveTab('project');
+            }}
+            onOpenTask={(tid) => {
+              setSelectedTaskId(tid);
+              setActiveTab('workbench');
+            }}
+            onTakeoverExternal={(ext) => {
+              void handleTakeoverExternal(ext, false);
             }}
           />
         ) : activeTab === 'workbench' ? (
@@ -407,7 +515,11 @@ export function App() {
         hosts={hosts}
         projects={projects}
         defaultHostId={selectedHostId}
-        onClose={() => setNewTaskOpen(false)}
+        defaultProjectId={newTaskDefaultProjectId}
+        onClose={() => {
+          setNewTaskOpen(false);
+          setNewTaskDefaultProjectId(null);
+        }}
         onProjectCreated={(p) => setProjects((prev) => [p, ...prev])}
         onTaskCreated={(t) => {
           setTasks((prev) => [t, ...prev]);
