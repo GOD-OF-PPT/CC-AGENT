@@ -2,6 +2,8 @@ import type {
   ApprovalDecisionKind,
   CanonicalToolEventPayload,
   HarnessKind,
+  ToolQuestionItem,
+  ToolTodoItem,
   WorktreeMode,
 } from '@cc-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
@@ -26,6 +28,13 @@ import { ApprovalCard } from '../approvals/ApprovalSheet';
 import { AssistantMessageActions, UserMessageActions } from './timeline/MessageActions';
 import { MessageRail, type MessageRailItem } from './timeline/MessageRail';
 import { SelectionToolbar } from './timeline/SelectionToolbar';
+import {
+  ProposedPlanCard,
+  QuestionCard,
+  TodoCard,
+  TurnRollupCard,
+} from './timeline/StructuredCards';
+import { extractStructuredTool } from './timeline/structuredTools';
 import { TextPreviewModal, type TextPreviewTarget } from './timeline/TextPreviewModal';
 import { TimelineFindBar } from './timeline/TimelineFindBar';
 import { parseFileLineRef, sortEventsChronologically } from './timeline/timelineModel';
@@ -116,6 +125,27 @@ export type TimelineBlock =
       id: string;
       checkpoint: ThreadCheckpointItem;
       timestamp?: string;
+    }
+  | {
+      type: 'todo';
+      id: string;
+      callId?: string;
+      todos: ToolTodoItem[];
+      timestamp?: string;
+    }
+  | {
+      type: 'question';
+      id: string;
+      callId?: string;
+      questions: ToolQuestionItem[];
+      timestamp?: string;
+    }
+  | {
+      type: 'plan';
+      id: string;
+      callId?: string;
+      planMarkdown: string;
+      timestamp?: string;
     };
 
 function formatTimeHHMM(ts?: string): string | null {
@@ -151,7 +181,10 @@ function summarizeGroupCategories(counts: Record<string, number>): string {
 }
 
 type RawTimelineEntry =
-  | Extract<TimelineBlock, { type: 'message' | 'error' | 'divider' | 'approval' | 'switch' | 'turn_rollup' }>
+  | Extract<
+      TimelineBlock,
+      { type: 'message' | 'error' | 'divider' | 'approval' | 'switch' | 'turn_rollup' | 'todo' | 'question' | 'plan' }
+    >
   | { type: 'tool_raw'; item: TimelineToolEntry; timestamp?: string };
 
 function entryTimestampMs(entry: RawTimelineEntry): number | null {
@@ -241,6 +274,37 @@ export function buildTimelineBlocks(params: {
           });
           return;
         }
+        const structuredExt = extractStructuredTool(undefined, m.toolMeta);
+        if (structuredExt.kind === 'todo' && structuredExt.todos) {
+          raw.push({
+            type: 'todo',
+            id: `${prefix}-todo-${idx}`,
+            callId: m.toolMeta?.callId,
+            todos: structuredExt.todos,
+            timestamp: m.timestamp,
+          });
+          return;
+        }
+        if (structuredExt.kind === 'question' && structuredExt.questions) {
+          raw.push({
+            type: 'question',
+            id: `${prefix}-q-${idx}`,
+            callId: m.toolMeta?.callId,
+            questions: structuredExt.questions,
+            timestamp: m.timestamp,
+          });
+          return;
+        }
+        if (structuredExt.kind === 'plan' && structuredExt.planMarkdown) {
+          raw.push({
+            type: 'plan',
+            id: `${prefix}-plan-${idx}`,
+            callId: m.toolMeta?.callId,
+            planMarkdown: structuredExt.planMarkdown,
+            timestamp: m.timestamp,
+          });
+          return;
+        }
         raw.push({
           type: 'tool_raw',
           item: {
@@ -285,6 +349,7 @@ export function buildTimelineBlocks(params: {
   if (params.liveEvents && params.liveEvents.length > 0) {
     const orderedEvents = sortEventsChronologically(params.liveEvents);
     const toolIndexByCallId = new Map<string, number>();
+    const structuredIndexByCallId = new Map<string, number>();
 
     for (const ev of orderedEvents) {
       const p = (ev.payload ?? {}) as Record<string, unknown>;
@@ -338,21 +403,92 @@ export function buildTimelineBlocks(params: {
       } else if (ev.eventType === 'tool_call' || ev.eventType === 'tool_result') {
         const norm = normalizeLiveToolEvent(ev.eventType, p);
         if (!norm) continue;
-        const seqCandidate = norm.detailEventSeq ?? (ev.seq > 0 ? ev.seq : undefined);
-        if (norm.callId && toolIndexByCallId.has(norm.callId)) {
-          const idx = toolIndexByCallId.get(norm.callId)!;
+        const structured = extractStructuredTool(p, norm);
+        const enrichedNorm: CanonicalToolEventPayload = {
+          ...norm,
+          ...(structured.additions !== undefined ? { additions: structured.additions } : {}),
+          ...(structured.deletions !== undefined ? { deletions: structured.deletions } : {}),
+        };
+
+        // Dedicated structured interactive cards (`todo`, `question`, `plan`), deduped by callId
+        if (structured.kind === 'todo' && structured.todos) {
+          const nextEntry: RawTimelineEntry = {
+            type: 'todo',
+            id: `todo-${ev.id}`,
+            callId: norm.callId,
+            todos: structured.todos,
+            timestamp: ev.createdAt,
+          };
+          if (norm.callId && structuredIndexByCallId.has(norm.callId)) {
+            const idx = structuredIndexByCallId.get(norm.callId)!;
+            raw[idx] = nextEntry;
+          } else {
+            const nextIdx = raw.length;
+            raw.push(nextEntry);
+            if (norm.callId) structuredIndexByCallId.set(norm.callId, nextIdx);
+          }
+          continue;
+        }
+        if (structured.kind === 'question' && structured.questions) {
+          const nextEntry: RawTimelineEntry = {
+            type: 'question',
+            id: `q-${ev.id}`,
+            callId: norm.callId,
+            questions: structured.questions,
+            timestamp: ev.createdAt,
+          };
+          if (norm.callId && structuredIndexByCallId.has(norm.callId)) {
+            const idx = structuredIndexByCallId.get(norm.callId)!;
+            raw[idx] = nextEntry;
+          } else {
+            const nextIdx = raw.length;
+            raw.push(nextEntry);
+            if (norm.callId) structuredIndexByCallId.set(norm.callId, nextIdx);
+          }
+          continue;
+        }
+        if (structured.kind === 'plan' && structured.planMarkdown) {
+          const nextEntry: RawTimelineEntry = {
+            type: 'plan',
+            id: `plan-${ev.id}`,
+            callId: norm.callId,
+            planMarkdown: structured.planMarkdown,
+            timestamp: ev.createdAt,
+          };
+          if (norm.callId && structuredIndexByCallId.has(norm.callId)) {
+            const idx = structuredIndexByCallId.get(norm.callId)!;
+            raw[idx] = nextEntry;
+          } else {
+            const nextIdx = raw.length;
+            raw.push(nextEntry);
+            if (norm.callId) structuredIndexByCallId.set(norm.callId, nextIdx);
+          }
+          continue;
+        }
+
+        // If an earlier event with the same callId already created a structured card, skip noisy raw result
+        if (norm.callId && structuredIndexByCallId.has(norm.callId)) {
+          continue;
+        }
+
+        const seqCandidate = enrichedNorm.detailEventSeq ?? (ev.seq > 0 ? ev.seq : undefined);
+        if (enrichedNorm.callId && toolIndexByCallId.has(enrichedNorm.callId)) {
+          const idx = toolIndexByCallId.get(enrichedNorm.callId)!;
           const existing = raw[idx];
           if (existing?.type === 'tool_raw' && existing.item.toolMeta) {
             const mergedMeta: CanonicalToolEventPayload = {
               ...existing.item.toolMeta,
-              ...norm,
-              command: norm.command || existing.item.toolMeta.command,
-              filePath: norm.filePath || existing.item.toolMeta.filePath,
-              outputPreview: norm.outputPreview || existing.item.toolMeta.outputPreview,
-              isError: Boolean(norm.isError || existing.item.toolMeta.isError),
-              outputOmitted: Boolean(norm.outputOmitted || existing.item.toolMeta.outputOmitted),
-              outputByteSize: norm.outputByteSize ?? existing.item.toolMeta.outputByteSize,
-              detailEventSeq: norm.detailEventSeq ?? existing.item.toolMeta.detailEventSeq ?? seqCandidate,
+              ...enrichedNorm,
+              command: enrichedNorm.command || existing.item.toolMeta.command,
+              filePath: enrichedNorm.filePath || existing.item.toolMeta.filePath,
+              outputPreview: enrichedNorm.outputPreview || existing.item.toolMeta.outputPreview,
+              isError: Boolean(enrichedNorm.isError || existing.item.toolMeta.isError),
+              outputOmitted: Boolean(enrichedNorm.outputOmitted || existing.item.toolMeta.outputOmitted),
+              outputByteSize: enrichedNorm.outputByteSize ?? existing.item.toolMeta.outputByteSize,
+              detailEventSeq:
+                enrichedNorm.detailEventSeq ?? existing.item.toolMeta.detailEventSeq ?? seqCandidate,
+              additions: enrichedNorm.additions ?? existing.item.toolMeta.additions,
+              deletions: enrichedNorm.deletions ?? existing.item.toolMeta.deletions,
             };
             existing.item.toolMeta = mergedMeta;
             existing.item.text = mergedMeta.summary;
@@ -367,18 +503,20 @@ export function buildTimelineBlocks(params: {
           item: {
             id: ev.id,
             kind: 'tool',
-            text: norm.summary,
+            text: enrichedNorm.summary,
             timestamp: ev.createdAt,
             toolMeta: {
-              ...norm,
-              ...(seqCandidate !== undefined && !norm.detailEventSeq ? { detailEventSeq: seqCandidate } : {}),
+              ...enrichedNorm,
+              ...(seqCandidate !== undefined && !enrichedNorm.detailEventSeq
+                ? { detailEventSeq: seqCandidate }
+                : {}),
             },
             eventSeq: seqCandidate,
-            isError: Boolean(norm.isError),
+            isError: Boolean(enrichedNorm.isError),
           },
         });
-        if (norm.callId) {
-          toolIndexByCallId.set(norm.callId, nextIdx);
+        if (enrichedNorm.callId) {
+          toolIndexByCallId.set(enrichedNorm.callId, nextIdx);
         }
       } else if (ev.eventType === 'status' && p.kind === 'context_boundary') {
         const label =
@@ -457,7 +595,26 @@ export function buildTimelineBlocks(params: {
     }
   }
 
-  return coalesceBlocks(raw);
+  // Between any two user messages, keep only the latest `todo` block so updated TodoWrite calls stay compact
+  const dedupedReversed: RawTimelineEntry[] = [];
+  let seenTodoInTurn = false;
+  for (let i = raw.length - 1; i >= 0; i--) {
+    const entry = raw[i]!;
+    if (entry.type === 'message' && entry.role === 'user') {
+      seenTodoInTurn = false;
+      dedupedReversed.push(entry);
+    } else if (entry.type === 'todo') {
+      if (!seenTodoInTurn) {
+        seenTodoInTurn = true;
+        dedupedReversed.push(entry);
+      }
+    } else {
+      dedupedReversed.push(entry);
+    }
+  }
+  const dedupedRaw = dedupedReversed.reverse();
+
+  return coalesceBlocks(dedupedRaw);
 }
 
 /**
@@ -472,7 +629,15 @@ export function filterTimelineBlocks(
 
   const out: TimelineBlock[] = [];
   for (const b of blocks) {
-    if (b.type === 'message' || b.type === 'error' || b.type === 'divider' || b.type === 'turn_rollup') {
+    if (
+      b.type === 'message' ||
+      b.type === 'error' ||
+      b.type === 'divider' ||
+      b.type === 'turn_rollup' ||
+      b.type === 'todo' ||
+      b.type === 'question' ||
+      b.type === 'plan'
+    ) {
       out.push(b);
       continue;
     }
@@ -629,6 +794,12 @@ function ToolStepRow({
         <span className="v3-tool-summary mono" title={summary}>
           {summary}
         </span>
+        {((meta?.additions ?? 0) > 0 || (meta?.deletions ?? 0) > 0) && (
+          <span className="v3-diff-stat mono">
+            {(meta?.additions ?? 0) > 0 && <span className="add">+{meta!.additions}</span>}
+            {(meta?.deletions ?? 0) > 0 && <span className="del">−{meta!.deletions}</span>}
+          </span>
+        )}
         {meta?.outputOmitted && meta.outputByteSize && !lazyDetail && (
           <span className="v3-tool-size mono">{formatByteSize(meta.outputByteSize)}</span>
         )}
@@ -697,6 +868,15 @@ function SemanticToolGroup({
   const [open, setOpen] = useState(block.hasError);
   const isOpen = forceExpand || open;
   const summaryMeta = summarizeGroupCategories(block.categoryCounts);
+  const groupDiffStats = useMemo(() => {
+    let add = 0;
+    let del = 0;
+    for (const item of block.items) {
+      if (item.toolMeta?.additions) add += item.toolMeta.additions;
+      if (item.toolMeta?.deletions) del += item.toolMeta.deletions;
+    }
+    return { add, del };
+  }, [block.items]);
 
   return (
     <div className={`v3-tool-group ${block.hasError ? 'has-error' : ''}`}>
@@ -712,6 +892,12 @@ function SemanticToolGroup({
         </span>
         {summaryMeta && <span className="v3-tool-group-breakdown mono">{summaryMeta}</span>}
         <span className="v3-tool-group-right">
+          {(groupDiffStats.add > 0 || groupDiffStats.del > 0) && (
+            <span className="v3-diff-stat mono">
+              {groupDiffStats.add > 0 && <span className="add">+{groupDiffStats.add}</span>}
+              {groupDiffStats.del > 0 && <span className="del">−{groupDiffStats.del}</span>}
+            </span>
+          )}
           {block.hasError && (
             <span className="v3-tool-err-tag">{block.errorCount} 项失败</span>
           )}
@@ -851,6 +1037,7 @@ export interface ConversationTimelineProps {
     restoreDraft: { text: string; chips?: ComposerChipItem[] },
   ) => Promise<void>;
   onForkFromEvent?: (eventId: string) => Promise<void>;
+  onSendDirect?: (text: string) => Promise<void>;
   onJumpToBlock?: (blockId: string) => void;
   scrollRef?: RefObject<HTMLDivElement | null>;
   feedEndRef?: RefObject<HTMLDivElement | null>;
@@ -878,6 +1065,7 @@ export function ConversationTimeline({
   onReplyMessage,
   onRewindAndEdit,
   onForkFromEvent,
+  onSendDirect,
   onJumpToBlock,
   scrollRef: externalScrollRef,
   feedEndRef,
@@ -959,6 +1147,16 @@ export function ConversationTimeline({
     return null;
   }, [visibleBlocks]);
 
+  const interactiveQuestionBlockId = useMemo(() => {
+    if (!taskId) return null;
+    for (let i = visibleBlocks.length - 1; i >= 0; i--) {
+      const b = visibleBlocks[i]!;
+      if (b.type === 'message' && b.role === 'user') return null;
+      if (b.type === 'question') return b.id;
+    }
+    return null;
+  }, [visibleBlocks, taskId]);
+
   const scrollBlockToTop = useCallback(
     (blockId: string) => {
       const root = scrollRef.current;
@@ -1036,22 +1234,50 @@ export function ConversationTimeline({
               }
 
               if (block.type === 'turn_rollup') {
-                const cp = block.checkpoint;
-                const fileCount = cp.authoredFiles.length;
                 return (
-                  <div key={block.id} data-block-id={block.id} className="v3-turn-rollup-placeholder">
-                    <span className="mono">
-                      本轮修改 {fileCount} 个文件 (+{cp.additions} −{cp.deletions})
-                    </span>
-                    {onOpenTurnDiff && (
-                      <button
-                        type="button"
-                        className="cc-mini-btn"
-                        onClick={() => onOpenTurnDiff(cp.turnSeq)}
-                      >
-                        查看本轮 Diff
-                      </button>
-                    )}
+                  <div key={block.id} data-block-id={block.id}>
+                    <TurnRollupCard
+                      checkpoint={block.checkpoint}
+                      onOpenTurnDiff={onOpenTurnDiff}
+                    />
+                  </div>
+                );
+              }
+
+              if (block.type === 'todo') {
+                return (
+                  <div key={block.id} data-block-id={block.id}>
+                    <TodoCard todos={block.todos} />
+                  </div>
+                );
+              }
+
+              if (block.type === 'plan') {
+                return (
+                  <div key={block.id} data-block-id={block.id}>
+                    <ProposedPlanCard
+                      blockId={block.id}
+                      planMarkdown={block.planMarkdown}
+                      isTaskMode={isTaskMode}
+                      forceExpand={findOpen}
+                      onOpenFilePath={onOpenFilePath}
+                      onZoomImage={onZoomImage}
+                      onSendDirect={onSendDirect}
+                      onQuoteText={onQuoteText}
+                    />
+                  </div>
+                );
+              }
+
+              if (block.type === 'question') {
+                return (
+                  <div key={block.id} data-block-id={block.id}>
+                    <QuestionCard
+                      questions={block.questions}
+                      interactive={block.id === interactiveQuestionBlockId}
+                      forceExpand={findOpen}
+                      onSendDirect={onSendDirect}
+                    />
                   </div>
                 );
               }

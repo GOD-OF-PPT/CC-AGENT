@@ -2,6 +2,7 @@ import {
   type ApprovalDecisionKind,
   type HarnessKind,
   type PermissionLevel,
+  type ToolTodoItem,
   type WorktreeMode,
 } from '@cc-agent/protocol';
 import {
@@ -171,6 +172,7 @@ export function WorkbenchPage({
   const [queueItems, setQueueItems] = useState<ThreadQueueItem[]>([]);
   const [checkpoints, setCheckpoints] = useState<ThreadCheckpointItem[]>([]);
   const [rewindRequestSeq, setRewindRequestSeq] = useState(0);
+  const [requestedTurnSeq, setRequestedTurnSeq] = useState<{ turnSeq: number; seq: number } | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
   const [timelineMode, setTimelineMode] = useState<TimelineViewMode>(loadStoredTimelineMode);
@@ -648,6 +650,17 @@ export function WorkbenchPage({
             res.mode === 'native' ? '⚡ 已发送原生 Steer 纠偏指令' : '⚡ 已通过中断续聊下发 Steer 纠偏指令',
           );
         }
+        const sentReviewIds = chips
+          .filter((c) => c.kind === 'review_comment' && c.id.startsWith('review::'))
+          .map((c) => c.id.slice('review::'.length))
+          .filter(Boolean);
+        if (sentReviewIds.length > 0) {
+          await Promise.all(
+            sentReviewIds.map((cid) =>
+              tasksApi.resolveComment(activeTask.id, cid, true).catch(() => {}),
+            ),
+          );
+        }
         setPrompt('');
         clearThreadFullDraft(threadDraftKey);
         setChips([]);
@@ -845,6 +858,61 @@ export function WorkbenchPage({
     }
   }
 
+  const handleSendDirect = useCallback(
+    async (text: string) => {
+      if (!activeTask || !text.trim()) return;
+      setBusy(true);
+      setError(null);
+      try {
+        const dispatchMode = activeTask.status === 'running' ? 'steer' : 'auto';
+        await tasksApi.sendMessage(activeTask.id, text.trim(), undefined, { dispatchMode });
+        showTransientNotice(
+          dispatchMode === 'steer' ? '已作为 Steer 指令发送回答/指令' : '已发送指令',
+        );
+        await onRefreshDetail();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '发送指令失败');
+      } finally {
+        setBusy(false);
+      }
+    },
+    [activeTask, onRefreshDetail, showTransientNotice],
+  );
+
+  const handleAttachReviewComments = useCallback(
+    (comments: TaskDetailResponse['comments']) => {
+      if (comments.length === 0) return;
+      setChips((prev) => {
+        const existingIds = new Set(prev.map((c) => c.id));
+        const added: ComposerChipItem[] = [];
+        for (const c of comments) {
+          const id = `review::${c.id}`;
+          if (existingIds.has(id)) continue;
+          existingIds.add(id);
+          const base = c.filePath.split('/').pop() || c.filePath;
+          const rangeLabel =
+            c.endLine && c.endLine > c.lineNumber
+              ? `L${c.lineNumber}–L${c.endLine}`
+              : `L${c.lineNumber}`;
+          const rangeVal =
+            c.endLine && c.endLine > c.lineNumber
+              ? `${c.filePath}:${c.lineNumber}-${c.endLine}`
+              : `${c.filePath}:${c.lineNumber}`;
+          added.push({
+            id,
+            kind: 'review_comment',
+            label: `${base} ${rangeLabel}`,
+            value: `${rangeVal}\n${c.body}`,
+          });
+        }
+        return [...prev, ...added].slice(0, 12);
+      });
+      showTransientNotice(`已将 ${comments.length} 条未发送批注挂入输入框`);
+      composerApiRef.current?.focus();
+    },
+    [showTransientNotice],
+  );
+
   async function handleResetContext(action: 'compact' | 'clear') {
     if (!activeTask) return;
     setBusy(true);
@@ -960,6 +1028,14 @@ export function WorkbenchPage({
     () => (detail?.approvals ?? []).filter((a) => a.status === 'pending'),
     [detail?.approvals],
   );
+
+  const latestTodoItems = useMemo<ToolTodoItem[]>(() => {
+    for (let i = taskTimelineBlocks.length - 1; i >= 0; i--) {
+      const b = taskTimelineBlocks[i];
+      if (b?.type === 'todo') return b.todos;
+    }
+    return [];
+  }, [taskTimelineBlocks]);
 
   const externalTimelineBlocks = useMemo(() => {
     if (!selectedExternal || selection.kind !== 'external') return [];
@@ -1288,15 +1364,17 @@ export function WorkbenchPage({
               onDecideApproval={onDecideApproval}
               onOpenFilePath={handleOpenFileFromChat}
               onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}
-              onOpenTurnDiff={() => {
+              onOpenTurnDiff={(turnSeq) => {
                 setInspectorOpen(true);
                 setInspectorTab('diff');
+                setRequestedTurnSeq((prev) => ({ turnSeq, seq: (prev?.seq ?? 0) + 1 }));
               }}
               onZoomImage={handleZoomImage}
               onQuoteText={handleQuoteText}
               onReplyMessage={handleReplyMessage}
               onRewindAndEdit={handleRewindAndEdit}
               onForkFromEvent={(eventId) => handleForkFromEvent(eventId)}
+              onSendDirect={handleSendDirect}
               onJumpToBlock={handleJumpToBlock}
               scrollRef={timelineScrollRef}
               feedEndRef={feedEndRef}
@@ -1622,6 +1700,7 @@ export function WorkbenchPage({
           onResetContext={handleResetContext}
           onForkSession={() => handleForkFromEvent()}
           pendingApprovals={pendingApprovals}
+          activeTodos={latestTodoItems}
           onDecideApproval={onDecideApproval}
           onJumpToBlock={handleJumpToBlock}
           workspaceFiles={workspaceFiles}
@@ -1657,8 +1736,10 @@ export function WorkbenchPage({
           target={inspectorTarget}
           checkpoints={checkpoints}
           rewindDrawerRequestSeq={rewindRequestSeq}
+          requestedTurnSeq={requestedTurnSeq}
           requestedPreview={requestedPreview}
           onClearRequestedPreview={() => setRequestedPreview(null)}
+          onAttachReviewComments={handleAttachReviewComments}
           onFilesLoaded={handleFilesLoaded}
           onZoomImage={handleZoomImage}
           hosts={hosts}

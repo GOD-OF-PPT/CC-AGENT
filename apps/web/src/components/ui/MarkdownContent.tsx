@@ -1,5 +1,7 @@
 import { Fragment, useState, type ReactNode } from 'react';
 import { parseFileLineRef, type ParsedFileLineRef } from '../../features/workbench/timeline/timelineModel';
+import { CodeHighlight } from './CodeHighlight';
+import { MermaidBlock } from './MermaidBlock';
 
 export { parseFileLineRef };
 
@@ -293,7 +295,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
             );
           })
         ) : (
-          <code>{displayed.join('\n')}</code>
+          <CodeHighlight code={displayed.join('\n')} lang={lang} />
         )}
         {collapsed && (
           <div className="cc-md-collapsed-hint">… 已折叠其余 {codeLines.length - displayed.length} 行 …</div>
@@ -366,7 +368,11 @@ export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownC
         i++;
       }
       if (i < lines.length) i++;
-      blocks.push(<CodeBlock key={`cb-${blockIdx++}`} lang={lang} code={codeLines.join('\n')} />);
+      if (lang.toLowerCase() === 'mermaid') {
+        blocks.push(<MermaidBlock key={`mmd-${blockIdx++}`} code={codeLines.join('\n')} />);
+      } else {
+        blocks.push(<CodeBlock key={`cb-${blockIdx++}`} lang={lang} code={codeLines.join('\n')} />);
+      }
       continue;
     }
 

@@ -61,8 +61,10 @@ export interface RightInspectorDockProps {
   target: InspectorTarget;
   checkpoints?: ThreadCheckpointItem[];
   rewindDrawerRequestSeq?: number;
+  requestedTurnSeq?: { turnSeq: number; seq: number } | null;
   requestedPreview?: { path: string; line?: number } | null;
   onClearRequestedPreview?: () => void;
+  onAttachReviewComments?: (comments: TaskDetailResponse['comments']) => void;
   onFilesLoaded?: (paths: string[]) => void;
   onZoomImage?: (src: string, alt?: string) => void;
   hosts: HostItem[];
@@ -99,8 +101,10 @@ export function RightInspectorDock({
   target,
   checkpoints: propCheckpoints,
   rewindDrawerRequestSeq = 0,
+  requestedTurnSeq = null,
   requestedPreview,
   onClearRequestedPreview,
+  onAttachReviewComments,
   onFilesLoaded,
   onZoomImage,
   hosts,
@@ -200,6 +204,13 @@ export function RightInspectorDock({
       setRewindOpen(true);
     }
   }, [rewindDrawerRequestSeq]);
+
+  // Switch to specific turn checkpoint diff when requested from TurnRollupCard
+  useEffect(() => {
+    if (!requestedTurnSeq || requestedTurnSeq.seq <= 0) return;
+    setDiffScope('turn');
+    setSelectedTurnSeq(requestedTurnSeq.turnSeq);
+  }, [requestedTurnSeq?.seq, requestedTurnSeq?.turnSeq]);
 
   // Keep selectedTurnSeq aligned to latest non-zero checkpoint
   useEffect(() => {
@@ -975,28 +986,49 @@ export function RightInspectorDock({
               {/* Delivery & Review Action Strip */}
               <div className="v3-diff-delivery-bar">
                 {unsentComments > 0 && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="primary"
-                    disabled={diffActionBusy}
-                    onClick={async () => {
-                      setDiffActionBusy(true);
-                      setDiffError(null);
-                      setDiffNotice(null);
-                      try {
-                        const res = await tasksApi.sendComments(activeTask.id);
-                        setDiffNotice(`已打包 ${res.sentCount} 条行级/多行批注发回 ${activeTask.harness} 修订`);
-                        await onRefreshDetail();
-                      } catch (err) {
-                        setDiffError(err instanceof Error ? err.message : '发送批注失败');
-                      } finally {
-                        setDiffActionBusy(false);
-                      }
-                    }}
-                  >
-                    {diffActionBusy ? '发送中…' : `打包 ${unsentComments} 条批注发回 Agent`}
-                  </Button>
+                  <>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      disabled={diffActionBusy}
+                      onClick={async () => {
+                        setDiffActionBusy(true);
+                        setDiffError(null);
+                        setDiffNotice(null);
+                        try {
+                          const res = await tasksApi.sendComments(activeTask.id);
+                          setDiffNotice(`已打包 ${res.sentCount} 条行级/多行批注发回 ${activeTask.harness} 修订`);
+                          await onRefreshDetail();
+                        } catch (err) {
+                          setDiffError(err instanceof Error ? err.message : '发送批注失败');
+                        } finally {
+                          setDiffActionBusy(false);
+                        }
+                      }}
+                    >
+                      {diffActionBusy ? '发送中…' : `打包 ${unsentComments} 条批注发回 Agent`}
+                    </Button>
+                    {onAttachReviewComments && activeDetail && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        disabled={diffActionBusy}
+                        title="将未发送的批注作为 Chip 挂入底部输入框，可补充说明后一并发送"
+                        onClick={() => {
+                          const pending = activeDetail.comments.filter(
+                            (c) => !c.sentToAgent && !c.resolvedAt,
+                          );
+                          if (pending.length > 0) {
+                            onAttachReviewComments(pending);
+                          }
+                        }}
+                      >
+                        挂入输入框
+                      </Button>
+                    )}
+                  </>
                 )}
                 <Button
                   type="button"

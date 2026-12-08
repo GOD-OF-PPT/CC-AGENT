@@ -3,6 +3,7 @@ import {
   type ApprovalDecisionKind,
   type HarnessKind,
   type PermissionLevel,
+  type ToolTodoItem,
   type WorktreeMode,
 } from '@cc-agent/protocol';
 import {
@@ -341,6 +342,7 @@ export interface ComposerProps {
   onResetContext?: (action: 'compact' | 'clear') => Promise<void>;
   onForkSession?: () => Promise<void>;
   pendingApprovals?: TaskDetailResponse['approvals'];
+  activeTodos?: ToolTodoItem[];
   onDecideApproval?: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onJumpToBlock?: (blockId: string) => void;
   workspaceFiles: string[];
@@ -404,6 +406,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onResetContext,
     onForkSession,
     pendingApprovals = [],
+    activeTodos = [],
     onDecideApproval,
     onJumpToBlock,
     workspaceFiles,
@@ -434,6 +437,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     loadThreadStash(threadKey),
   );
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+  const [planStripExpanded, setPlanStripExpanded] = useState(false);
   const [textPreview, setTextPreview] = useState<TextPreviewTarget | null>(null);
 
   // Prompt history recall state
@@ -1310,6 +1314,48 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           ))}
         </div>
       )}
+
+      {/* Current Plan / Todo Progress Strip above Composer (Stage 6) */}
+      {composerMode === 'task' &&
+        activeTodos.length > 0 &&
+        (isRunning || activeTodos.some((t) => t.status !== 'completed')) && (
+          <div className="v3-composer-plan-strip" role="region" aria-label="当前执行计划进度">
+            <button
+              type="button"
+              className="v3-composer-plan-head"
+              aria-expanded={planStripExpanded}
+              onClick={() => setPlanStripExpanded((v) => !v)}
+            >
+              <span className="v3-tool-chev">{planStripExpanded ? '▾' : '▸'}</span>
+              <span className="v3-composer-plan-label">
+                ☑ 计划 {activeTodos.filter((t) => t.status === 'completed').length}/{activeTodos.length}
+              </span>
+              {(() => {
+                const active =
+                  activeTodos.find((t) => t.status === 'in_progress') ??
+                  activeTodos.find((t) => t.status !== 'completed');
+                if (!active) return null;
+                return (
+                  <span className="v3-composer-plan-cur">
+                    · {active.activeForm || active.content}
+                  </span>
+                );
+              })()}
+            </button>
+            {planStripExpanded && (
+              <ul className="v3-todo-list v3-composer-plan-list">
+                {activeTodos.map((item, idx) => (
+                  <li key={idx} className={`v3-todo-row status-${item.status}`}>
+                    <span className="v3-todo-glyph mono" aria-hidden="true">
+                      {item.status === 'completed' ? '✓' : item.status === 'in_progress' ? '◐' : '○'}
+                    </span>
+                    <span className="v3-todo-text">{item.content}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
 
       {/* Pending Approval Quick-Action Strip above Composer (Stage 3) */}
       {composerMode === 'task' && pendingApprovals.length > 0 && (

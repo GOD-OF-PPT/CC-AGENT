@@ -241,4 +241,87 @@ describe('ConversationTimeline semantic tool grouping & 4-tier Zen filtering', (
     const zen = filterTimelineBlocks(blocks, 'zen');
     expect(zen.map((b) => b.id)).toEqual(['u1', 'a1', 'cp-cp1', 'ctx-ctx1', 'u2', 'ap-ap_pending']);
   });
+
+  it('emits dedicated todo, plan & question blocks and keeps only latest todo per user turn', () => {
+    const blocks = buildTimelineBlocks({
+      harness: 'claude',
+      model: 'opus',
+      liveEvents: [
+        {
+          id: 'u1',
+          seq: -1,
+          sessionId: 's1',
+          eventType: 'message',
+          payload: { role: 'user', text: '规划并实现' },
+          createdAt: '2026-12-08T07:00:00Z',
+        },
+        {
+          id: 'td1',
+          seq: 1,
+          sessionId: 's1',
+          eventType: 'tool_call',
+          payload: {
+            toolName: 'TodoWrite',
+            category: 'plan',
+            summary: 'TodoWrite (2)',
+            callId: 'c-td-1',
+            todos: [
+              { content: '步骤一', status: 'in_progress' },
+              { content: '步骤二', status: 'pending' },
+            ],
+          },
+          createdAt: '2026-12-08T07:00:01Z',
+        },
+        {
+          id: 'td2',
+          seq: 2,
+          sessionId: 's1',
+          eventType: 'tool_call',
+          payload: {
+            toolName: 'TodoWrite',
+            category: 'plan',
+            summary: 'TodoWrite (2)',
+            callId: 'c-td-2',
+            todos: [
+              { content: '步骤一', status: 'completed' },
+              { content: '步骤二', status: 'in_progress' },
+            ],
+          },
+          createdAt: '2026-12-08T07:00:02Z',
+        },
+        {
+          id: 'pl1',
+          seq: 3,
+          sessionId: 's1',
+          eventType: 'tool_call',
+          payload: {
+            toolName: 'ExitPlanMode',
+            category: 'plan',
+            summary: 'ExitPlanMode',
+            callId: 'c-plan-1',
+            planMarkdown: '# 计划\n1. A',
+          },
+          createdAt: '2026-12-08T07:00:03Z',
+        },
+        {
+          id: 'q1',
+          seq: 4,
+          sessionId: 's1',
+          eventType: 'tool_call',
+          payload: {
+            toolName: 'AskUserQuestion',
+            category: 'question',
+            summary: 'AskUserQuestion',
+            callId: 'c-q-1',
+            questions: [{ question: '继续？', options: [{ label: '是' }, { label: '否' }] }],
+          },
+          createdAt: '2026-12-08T07:00:04Z',
+        },
+      ],
+    });
+
+    expect(blocks.map((b) => b.type)).toEqual(['message', 'todo', 'plan', 'question']);
+    const todoBlock = blocks.find((b) => b.type === 'todo');
+    expect(todoBlock?.type === 'todo' && todoBlock.todos[0]?.status).toBe('completed');
+  });
 });

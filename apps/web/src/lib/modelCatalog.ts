@@ -25,6 +25,8 @@ export const TOOL_CATEGORY_META: Record<string, { label: string; icon: string }>
   read: { label: '读取', icon: '📄' },
   edit: { label: '修改', icon: '✏️' },
   search: { label: '搜索', icon: '🔎' },
+  plan: { label: '计划', icon: '☑' },
+  question: { label: '提问', icon: '?' },
   mcp: { label: 'MCP', icon: '🔌' },
   other: { label: '工具', icon: '⚙' },
 };
@@ -188,6 +190,16 @@ export function normalizeLiveToolEvent(
             : undefined,
       detailEventSeq:
         typeof rawPayload.detailEventSeq === 'number' ? rawPayload.detailEventSeq : undefined,
+      todos: Array.isArray(rawPayload.todos)
+        ? (rawPayload.todos as CanonicalToolEventPayload['todos'])
+        : undefined,
+      questions: Array.isArray(rawPayload.questions)
+        ? (rawPayload.questions as CanonicalToolEventPayload['questions'])
+        : undefined,
+      planMarkdown:
+        typeof rawPayload.planMarkdown === 'string' ? rawPayload.planMarkdown : undefined,
+      additions: typeof rawPayload.additions === 'number' ? rawPayload.additions : undefined,
+      deletions: typeof rawPayload.deletions === 'number' ? rawPayload.deletions : undefined,
     };
   }
 
