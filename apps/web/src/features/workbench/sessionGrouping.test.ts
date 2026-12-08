@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { ExternalSessionItem, ProjectItem, TaskItem } from '../../lib/api';
-import { buildUnifiedSessions, matchExternalToProject, rankThreadsForJumpPalette } from './sessionGrouping';
+import {
+  buildUnifiedSessions,
+  matchExternalToProject,
+  nestChildSessions,
+  partitionLifecycleBuckets,
+  rankThreadsForJumpPalette,
+} from './sessionGrouping';
 
 const PROJECTS: ProjectItem[] = [
   {
@@ -150,5 +156,143 @@ describe('sessionGrouping unified Thread model & Jump Palette ranking', () => {
     const matched = matchExternalToProject(ext, nestedProjects);
     expect(matched.project?.id).toBe('prj_child');
     expect(matched.project?.name).toBe('jx3-brain');
+  });
+
+  it('partitions attention-first lifecycle buckets with needs_you on top and respects pinOrder', () => {
+    const base: TaskItem = {
+      id: 't-base',
+      projectId: 'prj_1',
+      hostId: 'h_1',
+      title: 'Base',
+      description: '',
+      status: 'completed',
+      mode: 'worktree',
+      branchName: 'main',
+      worktreePath: 'E:\\githome\\CC-AGENT',
+      baseBranch: 'main',
+      harness: 'codex',
+      model: 'gpt',
+      effort: 'high',
+      permissionLevel: 'auto_in_worktree',
+      queueOrder: 0,
+      queuedOffline: false,
+      lifecycleState: 'active',
+      lastVisitedAt: '2026-12-08T03:00:00Z',
+      createdAt: '2026-12-08T01:00:00Z',
+      updatedAt: '2026-12-08T02:00:00Z',
+    };
+    const nowMs = Date.parse('2026-12-08T10:00:00Z');
+    const unified = buildUnifiedSessions(
+      [
+        { ...base, id: 't-idle', title: 'Idle' },
+        { ...base, id: 't-run', title: 'Running', status: 'running' },
+        { ...base, id: 't-pin-2', title: 'Pin 2', pinnedAt: '2026-12-08T01:00:00Z', pinOrder: 2, updatedAt: '2026-12-08T09:00:00Z' },
+        { ...base, id: 't-pin-1', title: 'Pin 1', pinnedAt: '2026-12-08T01:00:00Z', pinOrder: 1, updatedAt: '2026-12-08T01:00:00Z' },
+        { ...base, id: 't-approve', title: 'Approve', status: 'waiting_approval' },
+        { ...base, id: 't-snoozed', title: 'Snoozed' },
+        { ...base, id: 't-settled', title: 'Settled', lifecycleState: 'settled' },
+      ],
+      [],
+      PROJECTS,
+      {
+        snoozedUntilByKey: {
+          'task:t-snoozed': nowMs + 3_600_000,
+        },
+      },
+    );
+
+    const buckets = partitionLifecycleBuckets(unified, nowMs);
+    expect(buckets.map((b) => b.key)).toEqual([
+      'needs_you',
+      'pinned',
+      'active',
+      'working',
+      'snoozed',
+      'settled',
+    ]);
+    expect(buckets[0]!.rows.map((r) => r.id)).toEqual(['t-approve']);
+    expect(buckets[1]!.rows.map((r) => r.id)).toEqual(['t-pin-1', 't-pin-2']);
+    expect(buckets[3]!.rows.map((r) => r.id)).toEqual(['t-run']);
+    expect(buckets[4]!.rows.map((r) => r.id)).toEqual(['t-snoozed']);
+  });
+
+  it('auto-wakes snoozed threads on waiting_approval or failed status', () => {
+    const base: TaskItem = {
+      id: 't-base',
+      projectId: 'prj_1',
+      hostId: 'h_1',
+      title: 'Base',
+      description: '',
+      status: 'waiting_approval',
+      mode: 'worktree',
+      branchName: 'main',
+      worktreePath: 'E:\\githome\\CC-AGENT',
+      baseBranch: 'main',
+      harness: 'claude',
+      model: 'opus',
+      effort: 'high',
+      permissionLevel: 'auto_in_worktree',
+      queueOrder: 0,
+      queuedOffline: false,
+      lifecycleState: 'active',
+      createdAt: '2026-12-08T01:00:00Z',
+      updatedAt: '2026-12-08T02:00:00Z',
+    };
+    const nowMs = Date.parse('2026-12-08T10:00:00Z');
+    const unified = buildUnifiedSessions(
+      [
+        { ...base, id: 't-woke-approve', status: 'waiting_approval' },
+        { ...base, id: 't-woke-fail', status: 'failed' },
+      ],
+      [],
+      PROJECTS,
+      {
+        snoozedUntilByKey: {
+          'task:t-woke-approve': 0,
+          'task:t-woke-fail': nowMs + 3_600_000,
+        },
+      },
+    );
+    const buckets = partitionLifecycleBuckets(unified, nowMs);
+    expect(buckets.find((b) => b.key === 'snoozed')).toBeUndefined();
+    expect(buckets.find((b) => b.key === 'needs_you')?.rows.map((r) => r.id)).toEqual(['t-woke-approve']);
+    expect(buckets.find((b) => b.key === 'active')?.rows.map((r) => r.id)).toEqual(['t-woke-fail']);
+  });
+
+  it('nests child subagent tasks under parentTaskId and keeps orphan children visible at top level', () => {
+    const base: TaskItem = {
+      id: 't-base',
+      projectId: 'prj_1',
+      hostId: 'h_1',
+      title: 'Base',
+      description: '',
+      status: 'completed',
+      mode: 'worktree',
+      branchName: 'main',
+      worktreePath: 'E:\\githome\\CC-AGENT',
+      baseBranch: 'main',
+      harness: 'codex',
+      model: 'gpt',
+      effort: 'high',
+      permissionLevel: 'auto_in_worktree',
+      queueOrder: 0,
+      queuedOffline: false,
+      lifecycleState: 'active',
+      createdAt: '2026-12-08T01:00:00Z',
+      updatedAt: '2026-12-08T02:00:00Z',
+    };
+    const unified = buildUnifiedSessions(
+      [
+        { ...base, id: 't-parent', title: 'Parent' },
+        { ...base, id: 't-child-1', title: 'Child 1', parentTaskId: 't-parent', role: 'implementer' },
+        { ...base, id: 't-orphan-child', title: 'Orphan', parentTaskId: 't-missing-parent', role: 'reviewer' },
+      ],
+      [],
+      PROJECTS,
+    );
+    const nested = nestChildSessions(unified);
+    expect(nested.map((n) => n.root.id)).toEqual(['t-parent', 't-orphan-child']);
+    expect(nested[0]!.children.map((c) => c.id)).toEqual(['t-child-1']);
+    expect(nested[1]!.children).toHaveLength(0);
   });
 });

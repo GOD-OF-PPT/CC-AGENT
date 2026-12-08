@@ -66,12 +66,14 @@ function loadJsonArray(key: string): string[] {
   }
 }
 
-function loadVisitedMap(): Record<string, number> {
+function loadJsonRecord<T>(key: string): Record<string, T> {
   try {
-    const raw = localStorage.getItem('cc_visited_v3');
+    const raw = localStorage.getItem(key);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, number>) : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, T>)
+      : {};
   } catch {
     return {};
   }
@@ -101,10 +103,21 @@ export function App() {
   const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
   const [activeApproval, setActiveApproval] = useState<ApprovalItem | null>(null);
 
-  // Local fallbacks for not-yet-resumed external threads (pin/settle/visited)
+  // Local fallbacks for not-yet-resumed external threads (pin/settle/visited/snooze/custom title)
   const [localPinnedKeys, setLocalPinnedKeys] = useState<string[]>(() => loadJsonArray('cc_pinned_sessions'));
   const [localSettledKeys, setLocalSettledKeys] = useState<string[]>(() => loadJsonArray('cc_settled_ext_v3'));
-  const [visitedAtByKey, setVisitedAtByKey] = useState<Record<string, number>>(() => loadVisitedMap());
+  const [visitedAtByKey, setVisitedAtByKey] = useState<Record<string, number>>(() =>
+    loadJsonRecord<number>('cc_visited_v3'),
+  );
+  const [snoozedUntilByKey, setSnoozedUntilByKey] = useState<Record<string, number>>(() =>
+    loadJsonRecord<number>('cc_snoozed_v3'),
+  );
+  const [customTitlesByKey, setCustomTitlesByKey] = useState<Record<string, string>>(() =>
+    loadJsonRecord<string>('cc_custom_titles_v3'),
+  );
+  const [pendingDroppedFiles, setPendingDroppedFiles] = useState<{ files: File[]; seq: number } | null>(
+    null,
+  );
 
   // Modals & Toasts
   const [newTaskOpen, setNewTaskOpen] = useState(false);
@@ -160,9 +173,53 @@ export function App() {
         pinnedKeys: localPinnedKeys,
         settledKeys: localSettledKeys,
         visitedAtByKey,
+        snoozedUntilByKey,
+        customTitlesByKey,
       }),
-    [tasks, externalSessions, projects, localPinnedKeys, localSettledKeys, visitedAtByKey],
+    [
+      tasks,
+      externalSessions,
+      projects,
+      localPinnedKeys,
+      localSettledKeys,
+      visitedAtByKey,
+      snoozedUntilByKey,
+      customTitlesByKey,
+    ],
   );
+
+  // Dynamic browser tab title with attention/running badge (T3 Code ThreadActivityAnnouncer pattern)
+  useEffect(() => {
+    if (!user) {
+      document.title = 'CC-AGENT';
+      return;
+    }
+    const pendingCount = approvals.filter((a) => a.status === 'pending').length;
+    const needsYouSessions = unifiedSessions.filter(
+      (s) => s.status === 'waiting_approval' || s.status === 'plan_review',
+    ).length;
+    const attentionCount = Math.max(pendingCount, needsYouSessions);
+    const runningCount = unifiedSessions.filter(
+      (s) => s.status === 'running' || Boolean(s.activeWriting),
+    ).length;
+    const currentKey =
+      selection.kind === 'task'
+        ? `task:${selection.id}`
+        : selection.kind === 'external'
+          ? `ext:${selection.id}`
+          : null;
+    const activeTitle =
+      (currentKey ? unifiedSessions.find((s) => s.key === currentKey)?.title : null) || '工作台';
+    const shortTitle = activeTitle.length > 36 ? `${activeTitle.slice(0, 36)}…` : activeTitle;
+
+    if (attentionCount > 0) {
+      document.title = `[? 待处理 ${attentionCount}] ${shortTitle} — CC-AGENT`;
+    } else if (runningCount > 0) {
+      document.title = `[● 运行中] ${shortTitle} — CC-AGENT`;
+    } else {
+      document.title = `${shortTitle} — CC-AGENT`;
+    }
+  }, [user, approvals, unifiedSessions, selection]);
 
   const showToast = useCallback((message: string, undo?: () => void) => {
     if (undoTimerRef.current !== null) {
@@ -668,6 +725,129 @@ export function App() {
     }
   }
 
+  const handleRenameSession = useCallback(
+    (
+      item: Pick<UnifiedSessionItem, 'kind' | 'id' | 'key' | 'title'>,
+      nextTitle: string,
+    ) => {
+      const clean = nextTitle.trim().slice(0, 160);
+      if (!clean || clean === item.title) return;
+      const prevTitle = item.title;
+      if (item.kind === 'task') {
+        const apply = (val: string) => {
+          setTasks((prev) => prev.map((t) => (t.id === item.id ? { ...t, title: val } : t)));
+          setTaskDetail((prev) =>
+            prev && prev.task.id === item.id ? { ...prev, task: { ...prev.task, title: val } } : prev,
+          );
+          void tasksApi.updateSettings(item.id, { title: val }).catch(() => {
+            showToast('重命名同步失败，请检查网络连接');
+          });
+        };
+        apply(clean);
+        showToast(`已重命名为「${clean}」`, () => apply(prevTitle));
+      } else {
+        const prevOverride = customTitlesByKey[item.key];
+        const applyLocal = (val: string | undefined) => {
+          setCustomTitlesByKey((prev) => {
+            const next = { ...prev };
+            if (val) next[item.key] = val;
+            else delete next[item.key];
+            try {
+              localStorage.setItem('cc_custom_titles_v3', JSON.stringify(next));
+            } catch {
+              // ignore
+            }
+            return next;
+          });
+        };
+        applyLocal(clean);
+        showToast(`已重命名为「${clean}」`, () => applyLocal(prevOverride));
+      }
+    },
+    [customTitlesByKey, showToast],
+  );
+
+  const handleSnoozeSession = useCallback(
+    (item: UnifiedSessionItem, untilMs: number | null) => {
+      const prevVal = snoozedUntilByKey[item.key];
+      const apply = (val: number | undefined) => {
+        setSnoozedUntilByKey((prev) => {
+          const next = { ...prev };
+          if (val === undefined) delete next[item.key];
+          else next[item.key] = val;
+          try {
+            localStorage.setItem('cc_snoozed_v3', JSON.stringify(next));
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+      };
+      apply(untilMs === null ? undefined : untilMs);
+      const msg =
+        untilMs === null
+          ? `已取消延后「${item.title}」`
+          : untilMs === 0
+            ? `已无限期延后「${item.title}」（遇审批或异常自动唤醒）`
+            : `已延后「${item.title}」（遇审批或异常自动唤醒）`;
+      showToast(msg, () => apply(prevVal));
+    },
+    [snoozedUntilByKey, showToast],
+  );
+
+  const handleBatchSettleCompleted = useCallback(
+    (items: UnifiedSessionItem[]) => {
+      if (items.length === 0) return;
+      const taskIds = items.filter((i) => i.kind === 'task').map((i) => i.id);
+      const extKeys = items.filter((i) => i.kind === 'external').map((i) => i.key);
+      const apply = (state: 'active' | 'settled') => {
+        if (taskIds.length > 0) {
+          const idSet = new Set(taskIds);
+          setTasks((prev) =>
+            prev.map((t) => (idSet.has(t.id) ? { ...t, lifecycleState: state } : t)),
+          );
+          void Promise.allSettled(
+            taskIds.map((id) => tasksApi.updateLifecycle(id, { lifecycleState: state })),
+          );
+        }
+        if (extKeys.length > 0) {
+          const keySet = new Set(extKeys);
+          setLocalSettledKeys((prev) => {
+            const next =
+              state === 'settled'
+                ? [...extKeys, ...prev.filter((k) => !keySet.has(k))]
+                : prev.filter((k) => !keySet.has(k));
+            try {
+              localStorage.setItem('cc_settled_ext_v3', JSON.stringify(next));
+            } catch {
+              // ignore
+            }
+            return next;
+          });
+        }
+      };
+      apply('settled');
+      showToast(`已清理 ${items.length} 个已完成会话到已结案`, () => apply('active'));
+    },
+    [showToast],
+  );
+
+  const handleDropFilesOnSession = useCallback(
+    (item: UnifiedSessionItem, files: File[]) => {
+      if (files.length === 0) return;
+      handleSelectSession(
+        item.kind === 'task' ? { kind: 'task', id: item.id } : { kind: 'external', id: item.id },
+      );
+      setPendingDroppedFiles({ files, seq: Date.now() });
+      showToast(`已将 ${files.length} 个文件挂载到「${item.title}」输入框`);
+    },
+    [handleSelectSession, showToast],
+  );
+
+  const handleConsumeDroppedFiles = useCallback(() => {
+    setPendingDroppedFiles(null);
+  }, []);
+
   async function handleRestartThread(item: UnifiedSessionItem) {
     if (item.kind !== 'task') return;
     handleSelectSession({ kind: 'task', id: item.id });
@@ -789,6 +969,10 @@ export function App() {
         }}
         onTogglePin={handleTogglePin}
         onToggleSettle={handleToggleSettle}
+        onRenameSession={handleRenameSession}
+        onSnoozeSession={handleSnoozeSession}
+        onBatchSettleCompleted={handleBatchSettleCompleted}
+        onDropFilesOnSession={handleDropFilesOnSession}
         onRestartThread={(item) => void handleRestartThread(item)}
         onDiscoverProjects={() => void handleDiscoverWorkspace()}
         onProjectCreated={(p) => setProjects((prev) => [p, ...prev])}
@@ -796,6 +980,10 @@ export function App() {
         onOpenSettings={openSettingsModal}
         onOpenJumpPalette={() => setJumpOpen(true)}
         onOpenSecondaryView={(v) => setSecondaryView(v)}
+        onProbeWs={() => {
+          const ok = wsRef.current?.probeNow();
+          showToast(ok ? '已发起 WS 即刻探活…' : '当前未连接，正在尝试重连');
+        }}
         onProbeOrReconnect={() => wsRef.current?.forceReconnect()}
         onJumpToPendingApproval={() => {
           const first = pendingApprovals[0];
@@ -815,6 +1003,11 @@ export function App() {
           externalSessions={externalSessions}
           modelCatalogs={modelCatalogs}
           modelsRefreshing={modelsRefreshing}
+          quotas={quotas}
+          customTitlesByKey={customTitlesByKey}
+          droppedFilesRequest={pendingDroppedFiles}
+          onConsumeDroppedFiles={handleConsumeDroppedFiles}
+          onRenameSession={handleRenameSession}
           worktreeProgressByTask={worktreeProgressByTask}
           onClearWorktreeProgress={(tid) =>
             setWorktreeProgressByTask((prev) => {

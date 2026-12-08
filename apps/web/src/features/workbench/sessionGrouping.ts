@@ -25,6 +25,9 @@ export interface UnifiedSessionItem {
   originKind: 'managed' | 'external_resumed' | 'external_local';
   activeWriting?: boolean;
   isWorktree?: boolean;
+  parentTaskId?: string | null;
+  role?: string | null;
+  snoozedUntil?: number | null;
   task?: TaskItem;
   external?: ExternalSessionItem;
 }
@@ -33,6 +36,8 @@ export interface LocalThreadMeta {
   pinnedKeys?: readonly string[];
   settledKeys?: readonly string[];
   visitedAtByKey?: Readonly<Record<string, number>>;
+  snoozedUntilByKey?: Readonly<Record<string, number>>;
+  customTitlesByKey?: Readonly<Record<string, string>>;
 }
 
 export function normalizeComparePath(raw: string | null | undefined): string {
@@ -104,6 +109,8 @@ export function buildUnifiedSessions(
   const pinnedLocalSet = new Set(localMeta?.pinnedKeys ?? []);
   const settledLocalSet = new Set(localMeta?.settledKeys ?? []);
   const visitedMap = localMeta?.visitedAtByKey ?? {};
+  const snoozedMap = localMeta?.snoozedUntilByKey ?? {};
+  const customTitleMap = localMeta?.customTitlesByKey ?? {};
   const out: UnifiedSessionItem[] = [];
 
   for (const t of tasks) {
@@ -127,6 +134,12 @@ export function buildUnifiedSessions(
       t.lifecycleState !== 'settled' &&
       updatedMs > 0 &&
       (visitedMs === 0 ? t.status === 'waiting_approval' || t.status === 'plan_review' || t.status === 'review' || t.status === 'failed' : updatedMs > visitedMs + 1000);
+    const autoWake =
+      t.status === 'waiting_approval' || t.status === 'plan_review' || t.status === 'failed';
+    const rawSnooze = snoozedMap[key];
+    const snoozedUntil =
+      !autoWake && typeof rawSnooze === 'number' ? rawSnooze : null;
+    const customTitle = customTitleMap[key]?.trim();
 
     out.push({
       key,
@@ -136,7 +149,7 @@ export function buildUnifiedSessions(
       projectId: t.projectId,
       projectLabel: proj?.name ?? '未归类项目',
       harness: t.harness,
-      title: t.title.replace(/^\[接管\]\s*/, ''),
+      title: customTitle || t.title.replace(/^\[接管\]\s*/, ''),
       subtitle: t.branchName || t.status,
       updatedAt: updatedIso,
       status: t.status,
@@ -149,6 +162,9 @@ export function buildUnifiedSessions(
           ? 'external_resumed'
           : 'managed',
       isWorktree: t.mode === 'worktree',
+      parentTaskId: t.parentTaskId ?? null,
+      role: t.role ?? null,
+      snoozedUntil,
       task: t,
     });
   }
@@ -167,6 +183,9 @@ export function buildUnifiedSessions(
     const updatedMs = parseMs(ext.updatedAt);
     const localVisitedMs = visitedMap[key] ?? 0;
     const unread = localVisitedMs > 0 && updatedMs > localVisitedMs + 1000;
+    const rawSnooze = snoozedMap[key];
+    const snoozedUntil = typeof rawSnooze === 'number' ? rawSnooze : null;
+    const customTitle = customTitleMap[key]?.trim();
 
     out.push({
       key,
@@ -176,7 +195,7 @@ export function buildUnifiedSessions(
       projectId: project?.id ?? null,
       projectLabel: fallbackLabel,
       harness: ext.harness,
-      title: ext.title,
+      title: customTitle || ext.title,
       subtitle: isWorktree ? 'worktree · 本地续聊' : '本地续聊',
       updatedAt: ext.updatedAt,
       status: 'external',
@@ -187,6 +206,9 @@ export function buildUnifiedSessions(
       originKind: 'external_local',
       activeWriting: ext.activeWriting,
       isWorktree,
+      parentTaskId: null,
+      role: null,
+      snoozedUntil,
       external: ext,
     });
   }
@@ -223,6 +245,126 @@ export function rankThreadsForJumpPalette(items: readonly UnifiedSessionItem[]):
     if (ra !== rb) return ra - rb;
     return parseMs(b.updatedAt) - parseMs(a.updatedAt);
   });
+}
+
+export type LifecycleBucketKey =
+  | 'needs_you'
+  | 'pinned'
+  | 'active'
+  | 'working'
+  | 'snoozed'
+  | 'settled';
+
+export interface LifecycleBucket {
+  key: LifecycleBucketKey;
+  label: string;
+  rows: UnifiedSessionItem[];
+}
+
+export interface NestedSessionNode {
+  root: UnifiedSessionItem;
+  children: UnifiedSessionItem[];
+}
+
+/**
+ * Attention-first lifecycle partitioning modeled after T3 Code & Orca:
+ * 1. `needs_you`: waiting_approval / plan_review (ALWAYS surfaced at top, auto-waking even if snoozed/pinned)
+ * 2. `pinned`: pinned active threads sorted by `pinOrder ASC`, then `updatedAt DESC`
+ * 3. `active`: active idle/completed/failed threads (`failed` & `unread` surfaced first)
+ * 4. `working`: collapsible background running/activeWriting threads
+ * 5. `snoozed`: intentionally deferred threads (auto-woken when `waiting_approval | plan_review | failed`)
+ * 6. `settled`: collapsed completed/archived threads
+ */
+export function partitionLifecycleBuckets(
+  items: readonly UnifiedSessionItem[],
+  nowMs = Date.now(),
+): LifecycleBucket[] {
+  const needsYou: UnifiedSessionItem[] = [];
+  const pinned: UnifiedSessionItem[] = [];
+  const active: UnifiedSessionItem[] = [];
+  const working: UnifiedSessionItem[] = [];
+  const snoozed: UnifiedSessionItem[] = [];
+  const settled: UnifiedSessionItem[] = [];
+
+  for (const item of items) {
+    if (item.lifecycleState === 'settled') {
+      settled.push(item);
+      continue;
+    }
+    if (item.status === 'waiting_approval' || item.status === 'plan_review') {
+      needsYou.push(item);
+      continue;
+    }
+    if (item.pinned) {
+      pinned.push(item);
+      continue;
+    }
+    const isSnoozed =
+      item.status !== 'failed' &&
+      item.snoozedUntil != null &&
+      (item.snoozedUntil === 0 || item.snoozedUntil > nowMs);
+    if (isSnoozed) {
+      snoozed.push(item);
+      continue;
+    }
+    if (item.status === 'running' || item.activeWriting) {
+      working.push(item);
+      continue;
+    }
+    active.push(item);
+  }
+
+  pinned.sort((a, b) => {
+    const pa = a.pinOrder ?? Number.MAX_SAFE_INTEGER;
+    const pb = b.pinOrder ?? Number.MAX_SAFE_INTEGER;
+    if (pa !== pb) return pa - pb;
+    return parseMs(b.updatedAt) - parseMs(a.updatedAt);
+  });
+
+  active.sort((a, b) => {
+    const aPri = a.status === 'failed' ? 0 : a.unread ? 1 : 2;
+    const bPri = b.status === 'failed' ? 0 : b.unread ? 1 : 2;
+    if (aPri !== bPri) return aPri - bPri;
+    return parseMs(b.updatedAt) - parseMs(a.updatedAt);
+  });
+
+  const sections: LifecycleBucket[] = [
+    { key: 'needs_you', label: '待你处理', rows: needsYou },
+    { key: 'pinned', label: '置顶', rows: pinned },
+    { key: 'active', label: '活跃', rows: active },
+    { key: 'working', label: '后台运行', rows: working },
+    { key: 'snoozed', label: '已延后', rows: snoozed },
+    { key: 'settled', label: '已结案', rows: settled },
+  ];
+  return sections.filter((s) => s.rows.length > 0);
+}
+
+/**
+ * Nests child subagent tasks under their `parentTaskId` root within a row list.
+ * Orphan children (whose parent is in another bucket, e.g. settled) stay top-level so they are never hidden.
+ */
+export function nestChildSessions(rows: readonly UnifiedSessionItem[]): NestedSessionNode[] {
+  const nodeByTaskId = new Map<string, NestedSessionNode>();
+  const ordered: NestedSessionNode[] = [];
+
+  for (const item of rows) {
+    const node: NestedSessionNode = { root: item, children: [] };
+    if (item.kind === 'task') {
+      nodeByTaskId.set(item.id, node);
+    }
+    ordered.push(node);
+  }
+
+  const topLevel: NestedSessionNode[] = [];
+  for (const node of ordered) {
+    const pid = node.root.parentTaskId;
+    if (pid && pid !== node.root.id && nodeByTaskId.has(pid)) {
+      nodeByTaskId.get(pid)!.children.push(node.root);
+    } else {
+      topLevel.push(node);
+    }
+  }
+  return topLevel;
 }
 
 export function formatShortTime(iso: string | null | undefined): string {

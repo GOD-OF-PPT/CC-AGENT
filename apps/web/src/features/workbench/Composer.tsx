@@ -81,6 +81,7 @@ export interface ThreadStashPayload {
 export interface ComposerHandle {
   focus: () => void;
   ingestPaste: (dataTransfer: DataTransfer | null) => void;
+  ingestFiles: (files: File[]) => void;
   openModelPicker: () => void;
 }
 
@@ -965,6 +966,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       },
       ingestPaste(dataTransfer: DataTransfer | null) {
         processClipboardData(dataTransfer, true);
+      },
+      ingestFiles(files: File[]) {
+        if (files.length > 0) {
+          void addFilesToComposer(files);
+          textareaRef.current?.focus();
+        }
       },
       openModelPicker() {
         openModelPickerInternal();

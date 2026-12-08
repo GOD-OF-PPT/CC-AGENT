@@ -714,6 +714,7 @@ export const tasksApi = {
   updateSettings(
     id: string,
     patch: {
+      title?: string;
       harness?: HarnessKind;
       model?: string;
       effort?: string;

@@ -1,5 +1,18 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  AlertCircleIcon,
+  CheckIcon,
+  ChevronRightIcon,
+  ClockIcon,
+  EditPenIcon,
+  LayersIcon,
+  PinIcon,
+  PlusIcon,
+  RefreshIcon,
+  ReplyIcon,
+  SearchIcon,
+} from '../../components/ui/icons';
 import { Button } from '../../components/ui/primitives';
 import {
   projectsApi,
@@ -9,6 +22,9 @@ import {
 } from '../../lib/api';
 import {
   formatShortTime,
+  nestChildSessions,
+  partitionLifecycleBuckets,
+  type NestedSessionNode,
   type UnifiedSessionItem,
   type WorkbenchSelection,
 } from './sessionGrouping';
@@ -23,8 +39,13 @@ const HARNESS_SHORT: Record<HarnessKind, { label: string; cls: string }> = {
 
 export interface ThreadSidebarProps {
   collapsed: boolean;
+  width?: number;
+  onWidthChange?: (nextWidth: number) => void;
+  onCollapse?: () => void;
   hosts: HostItem[];
   currentHost: HostItem | null;
+  hostFilterId?: string | null;
+  onChangeHostFilter?: (hostId: string | null) => void;
   projects: ProjectItem[];
   unifiedSessions: UnifiedSessionItem[];
   worktreeProgressByTask?: Record<string, WorktreeSetupProgressItem>;
@@ -34,15 +55,32 @@ export interface ThreadSidebarProps {
   onFocusProject?: (projectId: string) => void;
   onTogglePin: (item: UnifiedSessionItem) => void;
   onToggleSettle: (item: UnifiedSessionItem) => void;
+  onRenameSession?: (item: UnifiedSessionItem, nextTitle: string) => void;
+  onSnoozeSession?: (item: UnifiedSessionItem, untilMs: number | null) => void;
+  onBatchSettleCompleted?: (items: UnifiedSessionItem[]) => void;
+  onDropFilesOnSession?: (item: UnifiedSessionItem, files: File[]) => void;
   onRestartThread?: (item: UnifiedSessionItem) => void;
   onDiscoverProjects?: () => void;
   onProjectCreated?: (project: ProjectItem) => void;
   onCloseMobileDrawer?: () => void;
 }
 
+function nextMorning9AmMs(): number {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  d.setHours(9, 0, 0, 0);
+  return d.getTime();
+}
+
 export function ThreadSidebar({
   collapsed,
+  width,
+  onWidthChange,
+  onCollapse,
+  hosts,
   currentHost,
+  hostFilterId = null,
+  onChangeHostFilter,
   projects,
   unifiedSessions,
   worktreeProgressByTask = {},
@@ -52,6 +90,10 @@ export function ThreadSidebar({
   onFocusProject,
   onTogglePin,
   onToggleSettle,
+  onRenameSession,
+  onSnoozeSession,
+  onBatchSettleCompleted,
+  onDropFilesOnSession,
   onRestartThread,
   onDiscoverProjects,
   onProjectCreated,
@@ -61,51 +103,57 @@ export function ThreadSidebar({
   const [query, setQuery] = useState('');
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({
     settled: true,
+    snoozed: true,
   });
+  const [expandedChildren, setExpandedChildren] = useState<Record<string, boolean>>({});
+  const [renamingKey, setRenamingKey] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [snoozeMenuKey, setSnoozeMenuKey] = useState<string | null>(null);
+  const [dragOverKey, setDragOverKey] = useState<string | null>(null);
   const [showAddProj, setShowAddProj] = useState(false);
   const [newProjName, setNewProjName] = useState('');
   const [newProjPath, setNewProjPath] = useState('');
   const [addProjBusy, setAddProjBusy] = useState(false);
   const [pressureOpen, setPressureOpen] = useState(false);
   const [pressureDismissedUntil, setPressureDismissedUntil] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!snoozeMenuKey) return;
+    const onDown = () => setSnoozeMenuKey(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSnoozeMenuKey(null);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [snoozeMenuKey]);
+
+  const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return unifiedSessions;
     return unifiedSessions.filter((item) => {
+      if (hostFilterId && item.hostId !== hostFilterId) return false;
+      if (!q) return true;
       const hay = `${item.title} ${item.projectLabel} ${item.subtitle} ${item.harness} ${item.external?.cwd ?? ''}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [unifiedSessions, query]);
+  }, [unifiedSessions, hostFilterId, query]);
 
-  const lifecycleGroups = useMemo(() => {
-    const pinned = filtered.filter((i) => i.pinned && i.lifecycleState !== 'settled');
-    const working = filtered.filter(
-      (i) =>
-        !i.pinned &&
-        i.lifecycleState !== 'settled' &&
-        (i.status === 'running' ||
-          i.status === 'waiting_approval' ||
-          i.status === 'plan_review' ||
-          i.activeWriting),
-    );
-    const active = filtered.filter(
-      (i) =>
-        !i.pinned &&
-        i.lifecycleState !== 'settled' &&
-        i.status !== 'running' &&
-        i.status !== 'waiting_approval' &&
-        i.status !== 'plan_review' &&
-        !i.activeWriting,
-    );
-    const settled = filtered.filter((i) => i.lifecycleState === 'settled');
-    return [
-      { key: 'pinned', label: 'Pinned · 置顶', rows: pinned },
-      { key: 'active', label: 'Active · 活跃', rows: active },
-      { key: 'working', label: 'Working · 运行与待处理', rows: working },
-      { key: 'settled', label: 'Settled · 已结案', rows: settled },
-    ].filter((g) => g.rows.length > 0);
-  }, [filtered]);
+  const lifecycleGroups = useMemo(
+    () => partitionLifecycleBuckets(filtered, nowMs),
+    [filtered, nowMs],
+  );
 
   const projectGroups = useMemo(() => {
     const map = new Map<
@@ -115,9 +163,7 @@ export function ThreadSidebar({
     const q = query.trim().toLowerCase();
 
     for (const p of projects) {
-      if (q && !p.name.toLowerCase().includes(q) && !p.repoPath.toLowerCase().includes(q)) {
-        // Still allow project to show if it has matching threads below
-      }
+      if (hostFilterId && p.hostId !== hostFilterId) continue;
       map.set(p.id, {
         groupId: p.id,
         projectId: p.id,
@@ -171,7 +217,7 @@ export function ThreadSidebar({
       return a.name.localeCompare(b.name);
     });
     return list;
-  }, [projects, filtered, query]);
+  }, [projects, filtered, hostFilterId, query]);
 
   // Host resource pressure check (>= 88% RAM or < 10 GiB free disk)
   const hostPressure = useMemo(() => {
@@ -212,6 +258,51 @@ export function ThreadSidebar({
   function handleSelect(item: UnifiedSessionItem) {
     onSelectSession(item.kind === 'task' ? { kind: 'task', id: item.id } : { kind: 'external', id: item.id });
     onCloseMobileDrawer?.();
+  }
+
+  function startRename(item: UnifiedSessionItem) {
+    if (!onRenameSession) return;
+    setRenamingKey(item.key);
+    setRenameDraft(item.title);
+    window.setTimeout(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }, 0);
+  }
+
+  function commitRename(item: UnifiedSessionItem) {
+    const trimmed = renameDraft.trim();
+    setRenamingKey(null);
+    if (trimmed && trimmed !== item.title) {
+      onRenameSession?.(item, trimmed);
+    }
+  }
+
+  function startSidebarResize(e: React.MouseEvent) {
+    if (!onWidthChange) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = width ?? 268;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: MouseEvent) => {
+      const next = startW + (ev.clientX - startX);
+      if (next < 150) {
+        onCollapse?.();
+        cleanup();
+        return;
+      }
+      onWidthChange(Math.max(220, Math.min(420, Math.round(next))));
+    };
+    const cleanup = () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', cleanup);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', cleanup);
   }
 
   async function handleQuickAddProject(e: FormEvent) {
@@ -255,38 +346,93 @@ export function ThreadSidebar({
     return <span className="cc-dot offline" title="空闲" />;
   }
 
-  function renderRow(item: UnifiedSessionItem) {
+  function renderSingleRow(item: UnifiedSessionItem, isChild = false) {
     const selected = isSelected(item);
     const hTag = HARNESS_SHORT[item.harness] ?? HARNESS_SHORT.codex;
     const isSettled = item.lifecycleState === 'settled';
+    const isSnoozed = item.snoozedUntil != null && (item.snoozedUntil === 0 || item.snoozedUntil > nowMs);
     const wtProg = item.kind === 'task' ? worktreeProgressByTask[item.id] : undefined;
     const showWtProgress = Boolean(wtProg && wtProg.phase !== 'ready');
     const showRestart =
       item.kind === 'task' && (item.status === 'failed' || item.status === 'cancelled');
+    const isRenaming = renamingKey === item.key;
+    const isDragTarget = dragOverKey === item.key;
 
     return (
       <div
         key={item.key}
         role="button"
         tabIndex={0}
-        className={`v3-thread-row ${selected ? 'selected' : ''} ${item.unread ? 'unread' : ''} ${isSettled ? 'receded' : ''}`}
-        onClick={() => handleSelect(item)}
+        className={`v3-thread-row ${selected ? 'selected' : ''} ${item.unread ? 'unread' : ''} ${isSettled ? 'receded' : ''} ${isChild ? 'is-child' : ''} ${isDragTarget ? 'drag-file-target' : ''}`}
+        onClick={() => {
+          if (!isRenaming) handleSelect(item);
+        }}
+        onDoubleClick={(e) => {
+          if (!onRenameSession) return;
+          e.stopPropagation();
+          startRename(item);
+        }}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
+          if (isRenaming) return;
+          if (e.key === 'F2' && onRenameSession) {
+            e.preventDefault();
+            startRename(item);
+          } else if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             handleSelect(item);
           }
         }}
-        title={item.title}
+        onDragOver={(e) => {
+          if (!onDropFilesOnSession || !e.dataTransfer.types.includes('Files')) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (dragOverKey !== item.key) setDragOverKey(item.key);
+        }}
+        onDragLeave={() => {
+          if (dragOverKey === item.key) setDragOverKey(null);
+        }}
+        onDrop={(e) => {
+          if (!onDropFilesOnSession) return;
+          const files = Array.from(e.dataTransfer.files ?? []);
+          setDragOverKey(null);
+          if (files.length === 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onDropFilesOnSession(item, files);
+          onCloseMobileDrawer?.();
+        }}
+        title={isDragTarget ? `松手将文件附加到「${item.title}」` : item.title}
       >
         <div className="v3-thread-glyph">{renderGlyph(item)}</div>
         <div className="v3-thread-body">
           <div className="v3-thread-top">
-            <span className="v3-thread-title">{item.title}</span>
+            {isRenaming ? (
+              <input
+                ref={renameInputRef}
+                className="v3-thread-rename-input"
+                value={renameDraft}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                onBlur={() => commitRename(item)}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitRename(item);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setRenamingKey(null);
+                  }
+                }}
+              />
+            ) : (
+              <span className="v3-thread-title">{item.title}</span>
+            )}
             <span className="v3-thread-time">{formatShortTime(item.updatedAt)}</span>
           </div>
           <div className="v3-thread-sub">
             <span className={`cc-htag ${hTag.cls}`}>{hTag.label}</span>
+            {item.role && <span className="v3-origin-tag">{item.role}</span>}
             <span className="v3-thread-project">
               {item.projectLabel}
               {item.task?.branchName ? ` · ${item.task.branchName}` : ''}
@@ -310,7 +456,7 @@ export function ThreadSidebar({
           {showWtProgress && wtProg && (
             <div className="v3-wt-progress">
               <div className="v3-wt-progress-text">
-                {wtProg.requiresApproval ? '⚠ 需确认 Setup 脚本' : wtProg.message}
+                {wtProg.requiresApproval ? '需确认 Setup 脚本' : wtProg.message}
               </div>
               <div className="v3-wt-progress-track">
                 <div
@@ -321,40 +467,148 @@ export function ThreadSidebar({
             </div>
           )}
         </div>
-        <div className="v3-thread-actions">
-          <button
-            type="button"
-            className="v3-thread-action-btn"
-            title={item.pinned ? '取消置顶' : '置顶会话'}
-            onClick={(e) => {
-              e.stopPropagation();
-              onTogglePin(item);
-            }}
-          >
-            {item.pinned ? '★' : '☆'}
-          </button>
-          <button
-            type="button"
-            className="v3-thread-action-btn"
-            title={isSettled ? '恢复到 Active' : '结案 Settle (5s 可 ⌘Z 撤销)'}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleSettle(item);
-            }}
-          >
-            {isSettled ? '↩' : '✓'}
-          </button>
-        </div>
+        {!isRenaming && (
+          <div className={`v3-thread-actions ${snoozeMenuKey === item.key ? 'open' : ''}`}>
+            {onRenameSession && (
+              <button
+                type="button"
+                className="v3-thread-action-btn"
+                title="重命名 (双击或 F2)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  startRename(item);
+                }}
+              >
+                <EditPenIcon size={11} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="v3-thread-action-btn"
+              title={item.pinned ? '取消置顶' : '置顶会话'}
+              onClick={(e) => {
+                e.stopPropagation();
+                onTogglePin(item);
+              }}
+            >
+              <PinIcon size={11} filled={item.pinned} />
+            </button>
+            {onSnoozeSession && !isSettled && (
+              <div
+                className="v3-snooze-wrap"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className={`v3-thread-action-btn ${isSnoozed ? 'active' : ''}`}
+                  title={isSnoozed ? '管理延后提醒' : '延后提醒 Snooze（遇审批/报错自动唤醒）'}
+                  onClick={() => setSnoozeMenuKey((cur) => (cur === item.key ? null : item.key))}
+                >
+                  <ClockIcon size={11} />
+                </button>
+                {snoozeMenuKey === item.key && (
+                  <div className="v3-snooze-menu" role="menu">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSnoozeSession(item, Date.now() + 60 * 60 * 1000);
+                        setSnoozeMenuKey(null);
+                      }}
+                    >
+                      延后 1 小时
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSnoozeSession(item, nextMorning9AmMs());
+                        setSnoozeMenuKey(null);
+                      }}
+                    >
+                      明天 09:00
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSnoozeSession(item, 0);
+                        setSnoozeMenuKey(null);
+                      }}
+                    >
+                      无限期延后
+                    </button>
+                    {isSnoozed && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSnoozeSession(item, null);
+                          setSnoozeMenuKey(null);
+                        }}
+                      >
+                        取消延后
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+            <button
+              type="button"
+              className="v3-thread-action-btn"
+              title={isSettled ? '恢复到活跃' : '结案 Settle (5s 可 ⌘Z 撤销)'}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleSettle(item);
+              }}
+            >
+              {isSettled ? <ReplyIcon size={11} /> : <CheckIcon size={11} />}
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  function renderNestedNode(node: NestedSessionNode) {
+    const childOpen = Boolean(expandedChildren[node.root.key]);
+    return (
+      <div key={node.root.key} className="v3-thread-node">
+        {renderSingleRow(node.root, false)}
+        {node.children.length > 0 && (
+          <div className="v3-thread-children-wrap">
+            <button
+              type="button"
+              className="v3-thread-children-toggle"
+              aria-expanded={childOpen}
+              onClick={() =>
+                setExpandedChildren((prev) => ({ ...prev, [node.root.key]: !prev[node.root.key] }))
+              }
+            >
+              <ChevronRightIcon size={11} className={`v3-chev-svg ${childOpen ? 'open' : ''}`} />
+              <LayersIcon size={11} />
+              <span>{node.children.length} 个协同子任务</span>
+            </button>
+            {childOpen && (
+              <div className="v3-thread-children-list">
+                {node.children.map((child) => renderSingleRow(child, true))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   }
 
   return (
-    <aside className={`v3-sidebar ${collapsed ? 'collapsed' : ''}`} aria-label="会话列表">
+    <aside
+      data-workspace-area="sidebar"
+      className={`v3-sidebar ${collapsed ? 'collapsed' : ''}`}
+      style={!collapsed && width ? { width } : undefined}
+      aria-label="会话列表"
+    >
       <div className="v3-sidebar-controls">
         <div style={{ display: 'flex', gap: 5 }}>
           <div className="v3-search-box" style={{ flex: 1 }}>
-            <span style={{ color: 'var(--quiet)', fontSize: 12 }}>⌕</span>
+            <SearchIcon size={12} style={{ color: 'var(--quiet)', flexShrink: 0 }} />
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -368,9 +622,33 @@ export function ThreadSidebar({
             title="登记宿主机本地项目目录"
             onClick={() => setShowAddProj((v) => !v)}
           >
-            +
+            <PlusIcon size={13} />
           </button>
         </div>
+
+        {activeHosts.length > 1 && onChangeHostFilter && (
+          <div className="v3-sidebar-host-filter" role="group" aria-label="按宿主机筛选">
+            <button
+              type="button"
+              className={`v3-host-filter-chip ${!hostFilterId ? 'active' : ''}`}
+              onClick={() => onChangeHostFilter(null)}
+            >
+              全部主机
+            </button>
+            {activeHosts.map((h) => (
+              <button
+                key={h.id}
+                type="button"
+                className={`v3-host-filter-chip ${hostFilterId === h.id ? 'active' : ''}`}
+                title={`${h.name} (${h.online ? '在线' : '离线'})`}
+                onClick={() => onChangeHostFilter(hostFilterId === h.id ? null : h.id)}
+              >
+                <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
+                <span>{h.name}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
         {showAddProj && (
           <form onSubmit={handleQuickAddProject} className="cc-rail-add-form">
@@ -427,7 +705,8 @@ export function ThreadSidebar({
               onClick={onDiscoverProjects}
               title="同步宿主机项目与本地 CLI 历史"
             >
-              {syncing ? '同步中…' : '↻ 同步'}
+              <RefreshIcon size={11} />
+              <span>{syncing ? '同步中…' : '同步'}</span>
             </button>
           )}
         </div>
@@ -437,38 +716,58 @@ export function ThreadSidebar({
         {mode === 'lifecycle' ? (
           lifecycleGroups.length === 0 ? (
             <div style={{ padding: '16px 8px', color: 'var(--quiet)', fontSize: 12 }}>
-              暂无匹配会话。点击右上角「+ 新建会话」或点击「↻ 同步」扫描宿主机。
+              暂无匹配会话。点击右上角「+ 新建会话」或点击「同步」扫描宿主机。
             </div>
           ) : (
             lifecycleGroups.map((sec) => {
               const isClosed = Boolean(collapsedSections[sec.key]);
+              const nested = nestChildSessions(sec.rows);
+              const completedInActive =
+                sec.key === 'active'
+                  ? sec.rows.filter((r) => r.status === 'completed' || r.status === 'review')
+                  : [];
+
               return (
-                <div key={sec.key} className="v3-rail-section">
-                  <button
-                    type="button"
-                    className="v3-rail-section-head"
-                    onClick={() => toggleSection(sec.key)}
-                  >
-                    <span>{isClosed ? '▸' : '▾'}</span>
-                    <span>{sec.label}</span>
-                    <span className="v3-rail-section-count">{sec.rows.length}</span>
-                  </button>
-                  {!isClosed && sec.rows.slice(0, 60).map(renderRow)}
+                <div key={sec.key} className={`v3-rail-section sec-${sec.key}`}>
+                  <div className="v3-rail-section-bar">
+                    <button
+                      type="button"
+                      className="v3-rail-section-head"
+                      style={{ flex: 1 }}
+                      onClick={() => toggleSection(sec.key)}
+                    >
+                      <ChevronRightIcon size={11} className={`v3-chev-svg ${!isClosed ? 'open' : ''}`} />
+                      <span>{sec.label}</span>
+                      <span className="v3-rail-section-count">{sec.rows.length}</span>
+                    </button>
+                    {completedInActive.length > 0 && onBatchSettleCompleted && (
+                      <button
+                        type="button"
+                        className="v3-rail-batch-btn"
+                        title={`将 ${completedInActive.length} 条已完成会话一键结案（5s 可 ⌘Z 撤销）`}
+                        onClick={() => onBatchSettleCompleted(completedInActive)}
+                      >
+                        清理已完成
+                      </button>
+                    )}
+                  </div>
+                  {!isClosed && nested.slice(0, 60).map(renderNestedNode)}
                 </div>
               );
             })
           )
         ) : projectGroups.length === 0 ? (
           <div style={{ padding: '16px 8px', color: 'var(--quiet)', fontSize: 12 }}>
-            暂无项目。点击上方「+」登记目录或点击「↻ 同步」。
+            暂无项目。点击上方「+」登记目录或点击「同步」。
           </div>
         ) : (
           projectGroups.map((grp) => {
             const key = `p:${grp.groupId}`;
             const isClosed = Boolean(collapsedSections[key]);
+            const nested = nestChildSessions(grp.rows);
             return (
               <div key={key} className="v3-rail-section">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                <div className="v3-rail-section-bar">
                   <button
                     type="button"
                     className="v3-rail-section-head"
@@ -479,7 +778,7 @@ export function ThreadSidebar({
                     }}
                     title={grp.repoPath || grp.name}
                   >
-                    <span>{isClosed ? '▸' : '▾'}</span>
+                    <ChevronRightIcon size={11} className={`v3-chev-svg ${!isClosed ? 'open' : ''}`} />
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {grp.name}
                     </span>
@@ -494,7 +793,7 @@ export function ThreadSidebar({
                       onCloseMobileDrawer?.();
                     }}
                   >
-                    +
+                    <PlusIcon size={12} />
                   </button>
                 </div>
                 {!isClosed &&
@@ -510,7 +809,7 @@ export function ThreadSidebar({
                       发起此项目的首个会话
                     </button>
                   ) : (
-                    grp.rows.slice(0, 40).map(renderRow)
+                    nested.slice(0, 40).map(renderNestedNode)
                   ))}
               </div>
             );
@@ -524,9 +823,23 @@ export function ThreadSidebar({
           className="v3-pressure-pill"
           onClick={() => setPressureOpen(true)}
         >
-          <span>⚠ {hostPressure.summary}</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <AlertCircleIcon size={13} />
+            <span>{hostPressure.summary}</span>
+          </span>
           <span style={{ textDecoration: 'underline', fontSize: 11 }}>详情</span>
         </button>
+      )}
+
+      {!collapsed && onWidthChange && (
+        <div
+          className="v3-sidebar-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖拽调整左侧会话轨宽度"
+          title="拖拽调整宽度（向左拖过阈值可收起，快捷键 ⌘B）"
+          onMouseDown={startSidebarResize}
+        />
       )}
 
       {pressureOpen && hostPressure && (

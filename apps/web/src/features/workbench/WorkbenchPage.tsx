@@ -12,6 +12,18 @@ import {
   useRef,
   useState,
 } from 'react';
+import {
+  EditPenIcon,
+  FileTextIcon,
+  FolderIcon,
+  GitForkIcon,
+  LayersIcon,
+  MoreHorizontalIcon,
+  PanelRightIcon,
+  RefreshIcon,
+  RewindIcon,
+  TerminalIcon,
+} from '../../components/ui/icons';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import {
   externalApi,
@@ -23,6 +35,7 @@ import {
   type ExternalSessionPreviewResponse,
   type HostItem,
   type ProjectItem,
+  type QuotaStateItem,
   type StoredHarnessCatalogItem,
   type TaskDetailResponse,
   type TaskItem,
@@ -141,6 +154,14 @@ interface WorkbenchPageProps {
   externalSessions: ExternalSessionItem[];
   modelCatalogs?: StoredHarnessCatalogItem[];
   modelsRefreshing?: boolean;
+  quotas?: QuotaStateItem[];
+  customTitlesByKey?: Record<string, string>;
+  droppedFilesRequest?: { files: File[]; seq: number } | null;
+  onConsumeDroppedFiles?: () => void;
+  onRenameSession?: (
+    item: { kind: 'task' | 'external'; id: string; key: string; title: string },
+    nextTitle: string,
+  ) => void;
   worktreeProgressByTask?: Record<string, WorktreeSetupProgressItem>;
   onClearWorktreeProgress?: (taskId: string) => void;
   selectedHostId: string | null;
@@ -171,6 +192,11 @@ export function WorkbenchPage({
   externalSessions,
   modelCatalogs = [],
   modelsRefreshing = false,
+  quotas: _quotas = [],
+  customTitlesByKey = {},
+  droppedFilesRequest = null,
+  onConsumeDroppedFiles,
+  onRenameSession,
   worktreeProgressByTask = {},
   onClearWorktreeProgress,
   selectedHostId,
@@ -205,8 +231,9 @@ export function WorkbenchPage({
   const [timelineMode, setTimelineMode] = useState<TimelineViewMode>(loadStoredTimelineMode);
   const [requestedPreview, setRequestedPreview] = useState<{ path: string; line?: number } | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
-  const [switchOpen, setSwitchOpen] = useState(false);
-  const [switchTarget, setSwitchTarget] = useState<HarnessKind>('droid');
+  const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
+  const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
+  const [headerTitleDraft, setHeaderTitleDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -216,6 +243,7 @@ export function WorkbenchPage({
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const composerApiRef = useRef<ComposerHandle | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const headerMoreRef = useRef<HTMLDivElement | null>(null);
 
   const showTransientNotice = useCallback((msg: string | null) => {
     if (noticeTimerRef.current !== null) {
@@ -289,6 +317,8 @@ export function WorkbenchPage({
     }
     setAttachments([]);
     setAttachmentsOwnerKey(null);
+    setHeaderMoreOpen(false);
+    setEditingHeaderTitle(false);
 
     let cancelled = false;
     void loadThreadAttachments(threadDraftKey).then((atts) => {
@@ -311,6 +341,34 @@ export function WorkbenchPage({
     if (attachmentsOwnerKey !== threadDraftKey) return;
     saveThreadAttachmentsDebounced(threadDraftKey, attachments);
   }, [attachmentsOwnerKey, threadDraftKey, attachments]);
+
+  // Consume files dropped onto a sidebar thread row once that thread's attachments have loaded
+  useEffect(() => {
+    if (!droppedFilesRequest || droppedFilesRequest.files.length === 0) return;
+    if (attachmentsOwnerKey !== threadDraftKey) return;
+    composerApiRef.current?.ingestFiles(droppedFilesRequest.files);
+    composerApiRef.current?.focus();
+    onConsumeDroppedFiles?.();
+  }, [droppedFilesRequest, attachmentsOwnerKey, threadDraftKey, onConsumeDroppedFiles]);
+
+  // Close session header overflow menu on outside click or Escape
+  useEffect(() => {
+    if (!headerMoreOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (headerMoreRef.current && !headerMoreRef.current.contains(e.target as Node)) {
+        setHeaderMoreOpen(false);
+      }
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setHeaderMoreOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [headerMoreOpen]);
 
   const selectedExternal = useMemo(
     () =>
@@ -367,9 +425,16 @@ export function WorkbenchPage({
     return () => window.removeEventListener('keydown', onKey);
   }, [lightbox]);
 
-  // Global focus-on-type, Cmd/Ctrl+Shift+M model picker & paste-anywhere forwarding to Composer
+  // Global focus-on-type, Cmd/Ctrl+\ right dock toggle, Cmd/Ctrl+Shift+M model picker & paste-anywhere forwarding
   useEffect(() => {
     const onGlobalKeyDown = (e: globalThis.KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === '\\') {
+        if (!document.querySelector('[role="dialog"]')) {
+          e.preventDefault();
+          setInspectorOpen((v) => !v);
+        }
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
         if (!document.querySelector('[role="dialog"]')) {
           e.preventDefault();
@@ -1229,12 +1294,60 @@ export function WorkbenchPage({
   }, [composerMode, taskTimelineBlocks, externalTimelineBlocks, handleSendDirect, showTransientNotice]);
 
   const handleRequestModelSwitch = useCallback(() => {
-    if (composerMode === 'task' && activeTask) {
-      setSwitchOpen(true);
-    } else {
-      showTransientNotice('请在下方输入框左侧选择其他可用模型');
+    composerApiRef.current?.openModelPicker();
+  }, []);
+
+  const toggleInspectorTab = useCallback(
+    (tab: InspectorTab) => {
+      if (inspectorOpen && inspectorTab === tab) {
+        setInspectorOpen(false);
+      } else {
+        setInspectorOpen(true);
+        setInspectorTab(tab);
+      }
+    },
+    [inspectorOpen, inspectorTab],
+  );
+
+  const handleExportMarkdown = useCallback(() => {
+    const blocks = composerMode === 'task' ? taskTimelineBlocks : externalTimelineBlocks;
+    const title =
+      composerMode === 'task' && activeTask
+        ? activeTask.title
+        : composerMode === 'external' && selectedExternal
+          ? (customTitlesByKey[`ext:${selectedExternal.id}`] ?? selectedExternal.title)
+          : 'session';
+    const lines: string[] = [`# ${title}`, ''];
+    for (const b of blocks) {
+      if (b.type === 'message') {
+        lines.push(`## ${b.role === 'user' ? 'User' : 'Assistant'}`);
+        lines.push('');
+        lines.push(b.text);
+        lines.push('');
+      } else if (b.type === 'error') {
+        lines.push(`> **Error**: ${b.text}`);
+        lines.push('');
+      }
     }
-  }, [composerMode, activeTask, showTransientNotice]);
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${title.replace(/[\\/:*?"<>|]+/g, '_').slice(0, 60) || 'session'}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showTransientNotice('已导出当前会话为 Markdown 文件');
+  }, [
+    composerMode,
+    taskTimelineBlocks,
+    externalTimelineBlocks,
+    activeTask,
+    selectedExternal,
+    customTitlesByKey,
+    showTransientNotice,
+  ]);
 
   const handleRunCommandInTerminal = useCallback(
     (command: string) => {
@@ -1317,6 +1430,37 @@ export function WorkbenchPage({
     );
   }
 
+  function renderDockSegTrigger() {
+    return (
+      <div className="v3-segmented v3-session-dock-seg" role="group" aria-label="右侧工作区面板">
+        <button
+          type="button"
+          className={inspectorOpen && inspectorTab === 'files' ? 'active' : ''}
+          title="工作区文件预览（再次点击收起，⌘\\ 切换）"
+          onClick={() => toggleInspectorTab('files')}
+        >
+          文件
+        </button>
+        <button
+          type="button"
+          className={inspectorOpen && inspectorTab === 'diff' ? 'active' : ''}
+          title="Git Diff 变更与检查点（再次点击收起，⌘\\ 切换）"
+          onClick={() => toggleInspectorTab('diff')}
+        >
+          Diff
+        </button>
+        <button
+          type="button"
+          className={inspectorOpen && inspectorTab === 'terminal' ? 'active' : ''}
+          title="宿主机实时终端（再次点击收起，⌘\\ 切换）"
+          onClick={() => toggleInspectorTab('terminal')}
+        >
+          终端
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className={`cc-ide-workspace ${inspectorOpen ? '' : 'dock-collapsed'}`}>
       {/* CENTER COLUMN: Unified Session Header + Rich Markdown Feed + Full Bottom Composer */}
@@ -1326,9 +1470,84 @@ export function WorkbenchPage({
             <header className="cc-session-bar">
               <div className="cc-session-bar-left">
                 <HarnessBadge kind={activeTask.harness} />
-                <h1 className="cc-session-title" title={activeTask.title}>
-                  {activeTask.title}
-                </h1>
+                {editingHeaderTitle ? (
+                  <input
+                    className="v3-session-title-input"
+                    value={headerTitleDraft}
+                    autoFocus
+                    maxLength={160}
+                    onChange={(e) => setHeaderTitleDraft(e.target.value)}
+                    onBlur={() => {
+                      const next = headerTitleDraft.trim();
+                      setEditingHeaderTitle(false);
+                      if (next && next !== activeTask.title) {
+                        onRenameSession?.(
+                          {
+                            kind: 'task',
+                            id: activeTask.id,
+                            key: `task:${activeTask.id}`,
+                            title: activeTask.title,
+                          },
+                          next,
+                        );
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        (e.currentTarget as HTMLInputElement).blur();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setEditingHeaderTitle(false);
+                      }
+                    }}
+                  />
+                ) : (
+                  <div className="v3-session-title-wrap">
+                    <h1
+                      className="cc-session-title"
+                      title={`${activeTask.title}（双击重命名）`}
+                      onDoubleClick={() => {
+                        if (!onRenameSession) return;
+                        setHeaderTitleDraft(activeTask.title);
+                        setEditingHeaderTitle(true);
+                      }}
+                    >
+                      {activeTask.title}
+                    </h1>
+                    {onRenameSession && (
+                      <button
+                        type="button"
+                        className="v3-title-edit-btn"
+                        title="重命名会话"
+                        aria-label="重命名会话"
+                        onClick={() => {
+                          setHeaderTitleDraft(activeTask.title);
+                          setEditingHeaderTitle(true);
+                        }}
+                      >
+                        <EditPenIcon size={12} />
+                      </button>
+                    )}
+                  </div>
+                )}
+                {(activeTask.worktreePath || activeTaskProject?.repoPath) && (
+                  <button
+                    type="button"
+                    className="cc-path-pill mono"
+                    title={activeTask.worktreePath || activeTaskProject?.repoPath || '工作区目录'}
+                    onClick={() => {
+                      setInspectorOpen(true);
+                      setInspectorTab('files');
+                    }}
+                  >
+                    <FolderIcon size={12} />
+                    <span>
+                      {activeTaskProject?.name || '工作区'}
+                      {activeTask.branchName ? ` · ${activeTask.branchName}` : ''}
+                    </span>
+                  </button>
+                )}
                 {(() => {
                   const forkedFrom = (
                     activeTask.sourceRef as { forkedFrom?: { taskId?: string; title?: string } } | undefined
@@ -1341,13 +1560,14 @@ export function WorkbenchPage({
                       title={`点击跳转到源会话：${forkedFrom.title || forkedFrom.taskId}`}
                       onClick={() => onSelectSession({ kind: 'task', id: forkedFrom.taskId! })}
                     >
-                      ⑂ 分叉自 {(forkedFrom.title || forkedFrom.taskId).slice(0, 24)}
+                      <GitForkIcon size={11} />
+                      <span>分叉自 {(forkedFrom.title || forkedFrom.taskId).slice(0, 22)}</span>
                     </button>
                   );
                 })()}
                 <Badge
                   tone={
-                    activeTask.status === 'waiting_approval'
+                    activeTask.status === 'waiting_approval' || activeTask.status === 'plan_review'
                       ? 'amber'
                       : activeTask.status === 'running'
                         ? 'blue'
@@ -1363,69 +1583,121 @@ export function WorkbenchPage({
               </div>
               <div className="cc-session-bar-right">
                 {renderTimelineFilterBar()}
-                {(activeTask.worktreePath || activeTaskProject?.repoPath) && (
+                {onOpenPlanApproval && activeTask.status === 'plan_review' && (
+                  <Button type="button" size="sm" variant="primary" onClick={onOpenPlanApproval}>
+                    确认经理计划
+                  </Button>
+                )}
+                {renderDockSegTrigger()}
+                <div className="v3-session-more-wrap" ref={headerMoreRef}>
                   <button
                     type="button"
-                    className="cc-path-pill mono"
-                    title="点击在右侧文件预览中打开此目录"
-                    onClick={() => {
-                      setInspectorOpen(true);
-                      setInspectorTab('files');
-                    }}
+                    className={`v3-session-more-btn ${headerMoreOpen ? 'active' : ''}`}
+                    title="更多会话操作"
+                    aria-label="更多会话操作"
+                    aria-expanded={headerMoreOpen}
+                    onClick={() => setHeaderMoreOpen((v) => !v)}
                   >
-                    📁 {activeTaskProject?.name || activeTask.worktreePath}
+                    <MoreHorizontalIcon size={15} />
                   </button>
-                )}
-                {onOpenPlanApproval && (activeTask.status === 'plan_review' || activeTask.teamTemplateId) && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={activeTask.status === 'plan_review' ? 'primary' : 'default'}
-                    onClick={onOpenPlanApproval}
-                  >
-                    {activeTask.status === 'plan_review' ? '确认经理计划' : '计划'}
-                  </Button>
-                )}
-                {onOpenTimeline && (
-                  <Button type="button" size="sm" variant="ghost" onClick={onOpenTimeline}>
-                    监督
-                  </Button>
-                )}
-                <Button type="button" size="sm" variant="ghost" onClick={() => setSwitchOpen((v) => !v)}>
-                  切引擎
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    setInspectorOpen(true);
-                    setInspectorTab('diff');
-                    setRewindRequestSeq((n) => n + 1);
-                  }}
-                  title="查看隐藏 Ref 回合检查点或原子回退 (Rewind)"
-                >
-                  ⏪ Rewind{checkpoints.length > 0 ? ` (${checkpoints.length})` : ''}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    setInspectorOpen(true);
-                    setInspectorTab('diff');
-                  }}
-                >
-                  Diff
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setInspectorOpen((v) => !v)}
-                >
-                  {inspectorOpen ? '收起右栏' : '面板'}
-                </Button>
+                  {headerMoreOpen && (
+                    <div className="v3-session-more-menu" role="menu">
+                      <button
+                        type="button"
+                        className="v3-session-more-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          composerApiRef.current?.openModelPicker();
+                        }}
+                      >
+                        <LayersIcon size={13} />
+                        <span>切换执行器 / 模型</span>
+                        <span className="v3-kbd">⌘⇧M</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="v3-session-more-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          setInspectorOpen(true);
+                          setInspectorTab('diff');
+                          setRewindRequestSeq((n) => n + 1);
+                        }}
+                      >
+                        <RewindIcon size={13} />
+                        <span>检查点与回退 Rewind{checkpoints.length > 0 ? ` (${checkpoints.length})` : ''}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="v3-session-more-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          onOpenDiffReview();
+                        }}
+                      >
+                        <FileTextIcon size={13} />
+                        <span>完整 Diff 审查与 PR</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="v3-session-more-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          handleExportMarkdown();
+                        }}
+                      >
+                        <FileTextIcon size={13} />
+                        <span>导出会话 Markdown</span>
+                      </button>
+                      {onOpenPlanApproval && activeTask.teamTemplateId && (
+                        <button
+                          type="button"
+                          className="v3-session-more-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setHeaderMoreOpen(false);
+                            onOpenPlanApproval();
+                          }}
+                        >
+                          <LayersIcon size={13} />
+                          <span>经理执行计划</span>
+                        </button>
+                      )}
+                      {onOpenTimeline && (
+                        <button
+                          type="button"
+                          className="v3-session-more-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setHeaderMoreOpen(false);
+                            onOpenTimeline();
+                          }}
+                        >
+                          <TerminalIcon size={13} />
+                          <span>任务时间线与监督者</span>
+                        </button>
+                      )}
+                      <div className="v3-session-more-sep" />
+                      <button
+                        type="button"
+                        className="v3-session-more-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          setInspectorOpen((v) => !v);
+                        }}
+                      >
+                        <PanelRightIcon size={13} />
+                        <span>{inspectorOpen ? '收起右侧面板' : '展开右侧面板'}</span>
+                        <span className="v3-kbd">⌘\</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </header>
 
@@ -1433,8 +1705,8 @@ export function WorkbenchPage({
               <div className={`v3-net-banner ${wsSnapshot.phase === 'probing' ? 'probing' : 'offline'}`}>
                 <span>
                   {wsSnapshot.phase === 'probing'
-                    ? '⚡ 切回前台探活中（notifyForeground ≤8s），不中断当前输入'
-                    : '✕ 与云端连接暂时中断：当前输入草稿已落盘保护，恢复后自动同步'}
+                    ? '切回前台探活中（notifyForeground ≤8s），不中断当前输入'
+                    : '与云端连接暂时中断：当前输入草稿已落盘保护，恢复后自动同步'}
                 </span>
                 {onForceReconnectWs && (
                   <Button type="button" size="sm" variant="ghost" onClick={onForceReconnectWs}>
@@ -1447,7 +1719,7 @@ export function WorkbenchPage({
             {activeTask && worktreeProgressByTask[activeTask.id]?.requiresApproval && (
               <div className="v3-setup-gate-banner v3-security-surface" data-security-surface="true">
                 <span>
-                  ⚠ {worktreeProgressByTask[activeTask.id].message}
+                  {worktreeProgressByTask[activeTask.id].message}
                   {worktreeProgressByTask[activeTask.id].setupHash && (
                     <span className="mono" style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--quiet)' }}>
                       SHA-256 {worktreeProgressByTask[activeTask.id].setupHash!.slice(0, 12)}…
@@ -1499,152 +1771,203 @@ export function WorkbenchPage({
               </div>
             )}
 
-            {switchOpen && (
-              <div className="cc-switch-strip">
-                <strong style={{ color: 'var(--ink)', fontSize: 12 }}>同 worktree 一键切换执行器：</strong>
-                <select
-                  className="cc-input"
-                  style={{ width: 175, height: 28, fontSize: 12 }}
-                  value={switchTarget}
-                  onChange={(e) => setSwitchTarget(e.target.value as HarnessKind)}
-                >
-                  <option value="codex">Codex (gpt-6.2-sol)</option>
-                  <option value="claude">Claude Code (opus)</option>
-                  <option value="droid">Factory Droid (opus-5.5)</option>
-                  <option value="antigravity">Antigravity (gemini4-carbon)</option>
-                </select>
-                <Button
-                  type="button"
-                  variant="primary"
-                  size="sm"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    setError(null);
-                    try {
-                      await tasksApi.switchExecutor(activeTask.id, {
-                        targetHarness: switchTarget,
-                        reason: '用户一键切换',
-                      });
-                      setSwitchOpen(false);
-                      await onRefreshDetail();
-                    } catch (err) {
-                      setError(err instanceof Error ? err.message : '切换失败');
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  生成 handoff.md 并切换
-                </Button>
-                <Button type="button" size="sm" variant="ghost" onClick={() => setSwitchOpen(false)}>
-                  取消
-                </Button>
-              </div>
-            )}
-
             {/* Task Conversation Timeline (Semantic Tool Groups + Lazy Detail + 4-Tier Zen) */}
-            <ConversationTimeline
-              blocks={taskTimelineBlocks}
-              viewMode={timelineMode}
-              threadKey={threadDraftKey}
-              taskId={activeTask.id}
-              taskMode={activeTask.mode}
-              checkpoints={checkpoints}
-              harness={activeTask.harness}
-              isRunning={activeTask.status === 'running'}
-              loading={!matchedDetail && importedHistory.length === 0}
-              loadingText="正在加载会话详情…"
-              ws={ws}
-              emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}
-              onDecideApproval={onDecideApproval}
-              onOpenFilePath={handleOpenFileFromChat}
-              onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}
-              onOpenTurnDiff={(turnSeq) => {
-                setInspectorOpen(true);
-                setInspectorTab('diff');
-                setRequestedTurnSeq((prev) => ({ turnSeq, seq: (prev?.seq ?? 0) + 1 }));
-              }}
-              onZoomImage={handleZoomImage}
-              onQuoteText={handleQuoteText}
-              onReplyMessage={handleReplyMessage}
-              onRewindAndEdit={handleRewindAndEdit}
-              onForkFromEvent={(eventId) => handleForkFromEvent(eventId)}
-              onSendDirect={handleSendDirect}
-              onRetryLastTurn={handleRetryLastTurn}
-              onRequestModelSwitch={handleRequestModelSwitch}
-              onRunCommandInTerminal={handleRunCommandInTerminal}
-              onJumpToBlock={handleJumpToBlock}
-              scrollRef={timelineScrollRef}
-              feedEndRef={feedEndRef}
-            />
+            <div className="v3-timeline-area" data-workspace-area="timeline">
+              <ConversationTimeline
+                blocks={taskTimelineBlocks}
+                viewMode={timelineMode}
+                threadKey={threadDraftKey}
+                taskId={activeTask.id}
+                taskMode={activeTask.mode}
+                checkpoints={checkpoints}
+                harness={activeTask.harness}
+                isRunning={activeTask.status === 'running'}
+                loading={!matchedDetail && importedHistory.length === 0}
+                loadingText="正在加载会话详情…"
+                ws={ws}
+                emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}
+                onDecideApproval={onDecideApproval}
+                onOpenFilePath={handleOpenFileFromChat}
+                onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}
+                onOpenTurnDiff={(turnSeq) => {
+                  setInspectorOpen(true);
+                  setInspectorTab('diff');
+                  setRequestedTurnSeq((prev) => ({ turnSeq, seq: (prev?.seq ?? 0) + 1 }));
+                }}
+                onZoomImage={handleZoomImage}
+                onQuoteText={handleQuoteText}
+                onReplyMessage={handleReplyMessage}
+                onRewindAndEdit={handleRewindAndEdit}
+                onForkFromEvent={(eventId) => handleForkFromEvent(eventId)}
+                onSendDirect={handleSendDirect}
+                onRetryLastTurn={handleRetryLastTurn}
+                onRequestModelSwitch={handleRequestModelSwitch}
+                onRunCommandInTerminal={handleRunCommandInTerminal}
+                onJumpToBlock={handleJumpToBlock}
+                scrollRef={timelineScrollRef}
+                feedEndRef={feedEndRef}
+              />
+            </div>
           </>
         ) : composerMode === 'external' && selectedExternal ? (
           <>
-            <header className="cc-session-bar">
-              <div className="cc-session-bar-left">
-                <HarnessBadge kind={(extPreview?.item ?? selectedExternal).harness} />
-                <h1 className="cc-session-title" title={(extPreview?.item ?? selectedExternal).title}>
-                  {(extPreview?.item ?? selectedExternal).title}
-                </h1>
-                <Badge tone="default">本地原生续聊</Badge>
-                {(extPreview?.item ?? selectedExternal).activeWriting && (
-                  <Badge tone="amber">活跃写入中</Badge>
-                )}
-                {extPreview?.contextMeta &&
-                  (extPreview.contextMeta.hasAgentsMd ||
-                    extPreview.contextMeta.hasClaudeMd ||
-                    extPreview.contextMeta.shell ||
-                    extPreview.contextMeta.detectedModel) && (
-                    <span
-                      className="cc-ctx-pill mono"
-                      title="已自动隐藏底层系统引导提示词，仅在顶栏保留轻量环境标签"
+            {(() => {
+              const extItem = extPreview?.item ?? selectedExternal;
+              const displayTitle = customTitlesByKey[`ext:${selectedExternal.id}`] ?? extItem.title;
+              return (
+                <header className="cc-session-bar">
+                  <div className="cc-session-bar-left">
+                    <HarnessBadge kind={extItem.harness} />
+                    {editingHeaderTitle ? (
+                      <input
+                        className="v3-session-title-input"
+                        value={headerTitleDraft}
+                        autoFocus
+                        maxLength={160}
+                        onChange={(e) => setHeaderTitleDraft(e.target.value)}
+                        onBlur={() => {
+                          const next = headerTitleDraft.trim();
+                          setEditingHeaderTitle(false);
+                          if (next && next !== displayTitle) {
+                            onRenameSession?.(
+                              {
+                                kind: 'external',
+                                id: selectedExternal.id,
+                                key: `ext:${selectedExternal.id}`,
+                                title: displayTitle,
+                              },
+                              next,
+                            );
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            (e.currentTarget as HTMLInputElement).blur();
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setEditingHeaderTitle(false);
+                          }
+                        }}
+                      />
+                    ) : (
+                      <div className="v3-session-title-wrap">
+                        <h1
+                          className="cc-session-title"
+                          title={`${displayTitle}（双击重命名）`}
+                          onDoubleClick={() => {
+                            if (!onRenameSession) return;
+                            setHeaderTitleDraft(displayTitle);
+                            setEditingHeaderTitle(true);
+                          }}
+                        >
+                          {displayTitle}
+                        </h1>
+                        {onRenameSession && (
+                          <button
+                            type="button"
+                            className="v3-title-edit-btn"
+                            title="重命名会话"
+                            aria-label="重命名会话"
+                            onClick={() => {
+                              setHeaderTitleDraft(displayTitle);
+                              setEditingHeaderTitle(true);
+                            }}
+                          >
+                            <EditPenIcon size={12} />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {(extItem.cwd || activeExternalProject?.repoPath) && (
+                      <button
+                        type="button"
+                        className="cc-path-pill mono"
+                        title={extItem.cwd || activeExternalProject?.repoPath}
+                        onClick={() => {
+                          setInspectorOpen(true);
+                          setInspectorTab('files');
+                        }}
+                      >
+                        <FolderIcon size={12} />
+                        <span>{activeExternalProject?.name || extItem.cwd}</span>
+                      </button>
+                    )}
+                    <Badge tone="default">本地续聊</Badge>
+                    {extItem.activeWriting && <Badge tone="amber">活跃写入中</Badge>}
+                  </div>
+                  <div className="cc-session-bar-right">
+                    {renderTimelineFilterBar()}
+                    {renderDockSegTrigger()}
+                    <button
+                      type="button"
+                      className="v3-session-more-btn"
+                      title="重新解析宿主机本地会话记录"
+                      aria-label="刷新外部会话"
+                      disabled={extLoading}
+                      onClick={() => void loadExternalPreview(selectedExternal.id)}
                     >
-                      {[
-                        extPreview.contextMeta.hasAgentsMd ? 'AGENTS.md' : null,
-                        extPreview.contextMeta.hasClaudeMd ? 'CLAUDE.md' : null,
-                        extPreview.contextMeta.shell || null,
-                        extPreview.contextMeta.detectedModel || null,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </span>
-                  )}
-              </div>
-              <div className="cc-session-bar-right">
-                {renderTimelineFilterBar()}
-                {((extPreview?.item ?? selectedExternal).cwd || activeExternalProject?.repoPath) && (
-                  <button
-                    type="button"
-                    className="cc-path-pill mono"
-                    title={(extPreview?.item ?? selectedExternal).cwd || activeExternalProject?.repoPath}
-                    onClick={() => {
-                      setInspectorOpen(true);
-                      setInspectorTab('files');
-                    }}
-                  >
-                    📁 {activeExternalProject?.name || (extPreview?.item ?? selectedExternal).cwd}
-                  </button>
-                )}
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  disabled={extLoading}
-                  onClick={() => void loadExternalPreview(selectedExternal.id)}
-                >
-                  {extLoading ? '读取中…' : '刷新'}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setInspectorOpen((v) => !v)}
-                >
-                  {inspectorOpen ? '收起右栏' : '面板'}
-                </Button>
-              </div>
-            </header>
+                      <RefreshIcon size={13} className={extLoading ? 'v3-spin-icon' : ''} />
+                    </button>
+                    <div className="v3-session-more-wrap" ref={headerMoreRef}>
+                      <button
+                        type="button"
+                        className={`v3-session-more-btn ${headerMoreOpen ? 'active' : ''}`}
+                        title="更多会话操作"
+                        aria-label="更多会话操作"
+                        aria-expanded={headerMoreOpen}
+                        onClick={() => setHeaderMoreOpen((v) => !v)}
+                      >
+                        <MoreHorizontalIcon size={15} />
+                      </button>
+                      {headerMoreOpen && (
+                        <div className="v3-session-more-menu" role="menu">
+                          <button
+                            type="button"
+                            className="v3-session-more-item"
+                            role="menuitem"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              composerApiRef.current?.openModelPicker();
+                            }}
+                          >
+                            <LayersIcon size={13} />
+                            <span>切换模型 / 推理强度</span>
+                            <span className="v3-kbd">⌘⇧M</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="v3-session-more-item"
+                            role="menuitem"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              handleExportMarkdown();
+                            }}
+                          >
+                            <FileTextIcon size={13} />
+                            <span>导出会话 Markdown</span>
+                          </button>
+                          <div className="v3-session-more-sep" />
+                          <button
+                            type="button"
+                            className="v3-session-more-item"
+                            role="menuitem"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              setInspectorOpen((v) => !v);
+                            }}
+                          >
+                            <PanelRightIcon size={13} />
+                            <span>{inspectorOpen ? '收起右侧面板' : '展开右侧面板'}</span>
+                            <span className="v3-kbd">⌘\</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </header>
+              );
+            })()}
 
             {(error || extError) && (
               <div style={{ padding: '8px 16px 0' }}>
@@ -1652,26 +1975,28 @@ export function WorkbenchPage({
               </div>
             )}
 
-            <ConversationTimeline
-              blocks={externalTimelineBlocks}
-              viewMode={timelineMode}
-              threadKey={threadDraftKey}
-              harness={selectedExternal.harness}
-              loading={extLoading}
-              loadingText="正在从宿主机实时解析历史对话记录…"
-              emptyText="暂未解析到可读历史消息（可能因本地会话尚无对话或宿主机离线）。你可以直接在下方输入框发送新指令，通过原生 Resume 原地续聊。"
-              onOpenFilePath={handleOpenFileFromChat}
-              onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}
-              onZoomImage={handleZoomImage}
-              onQuoteText={handleQuoteText}
-              onReplyMessage={handleReplyMessage}
-              onSendDirect={handleSendDirect}
-              onRetryLastTurn={handleRetryLastTurn}
-              onRequestModelSwitch={handleRequestModelSwitch}
-              onRunCommandInTerminal={handleRunCommandInTerminal}
-              onJumpToBlock={handleJumpToBlock}
-              scrollRef={timelineScrollRef}
-            />
+            <div className="v3-timeline-area" data-workspace-area="timeline">
+              <ConversationTimeline
+                blocks={externalTimelineBlocks}
+                viewMode={timelineMode}
+                threadKey={threadDraftKey}
+                harness={selectedExternal.harness}
+                loading={extLoading}
+                loadingText="正在从宿主机实时解析历史对话记录…"
+                emptyText="暂未解析到可读历史消息（可能因本地会话尚无对话或宿主机离线）。你可以直接在下方输入框发送新指令，通过原生 Resume 原地续聊。"
+                onOpenFilePath={handleOpenFileFromChat}
+                onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}
+                onZoomImage={handleZoomImage}
+                onQuoteText={handleQuoteText}
+                onReplyMessage={handleReplyMessage}
+                onSendDirect={handleSendDirect}
+                onRetryLastTurn={handleRetryLastTurn}
+                onRequestModelSwitch={handleRequestModelSwitch}
+                onRunCommandInTerminal={handleRunCommandInTerminal}
+                onJumpToBlock={handleJumpToBlock}
+                scrollRef={timelineScrollRef}
+              />
+            </div>
           </>
         ) : (
           <>
@@ -1695,7 +2020,7 @@ export function WorkbenchPage({
                   ) : (
                     projects.map((p) => (
                       <option key={p.id} value={p.id}>
-                        📁 {p.name}
+                        {p.name}
                       </option>
                     ))
                   )}
@@ -1719,14 +2044,7 @@ export function WorkbenchPage({
                 <Button type="button" size="sm" variant="ghost" onClick={() => onOpenNewTask(draftProject?.id ?? null)}>
                   团队编排 / GitHub 导入
                 </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setInspectorOpen((v) => !v)}
-                >
-                  {inspectorOpen ? '收起右栏' : '展开右栏'}
-                </Button>
+                {renderDockSegTrigger()}
               </div>
             </header>
 
@@ -1734,8 +2052,8 @@ export function WorkbenchPage({
               <div className={`v3-net-banner ${wsSnapshot.phase === 'probing' ? 'probing' : 'offline'}`}>
                 <span>
                   {wsSnapshot.phase === 'probing'
-                    ? '⚡ 切回前台探活中（notifyForeground ≤8s），不中断当前输入'
-                    : '✕ 与云端连接暂时中断：当前输入草稿已落盘保护，恢复后自动同步'}
+                    ? '切回前台探活中（notifyForeground ≤8s），不中断当前输入'
+                    : '与云端连接暂时中断：当前输入草稿已落盘保护，恢复后自动同步'}
                 </span>
                 {onForceReconnectWs && (
                   <Button type="button" size="sm" variant="ghost" onClick={onForceReconnectWs}>
@@ -1745,57 +2063,13 @@ export function WorkbenchPage({
               </div>
             )}
 
-            {activeTask && worktreeProgressByTask[activeTask.id]?.requiresApproval && (
-              <div className="v3-setup-gate-banner v3-security-surface" data-security-surface="true">
-                <span>
-                  ⚠ {worktreeProgressByTask[activeTask.id].message}
-                  {worktreeProgressByTask[activeTask.id].setupHash && (
-                    <span className="mono" style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--quiet)' }}>
-                      SHA-256 {worktreeProgressByTask[activeTask.id].setupHash!.slice(0, 12)}…
-                    </span>
-                  )}
-                </span>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  {worktreeProgressByTask[activeTask.id].setupHash && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="primary"
-                      onClick={async () => {
-                        try {
-                          await projectsApi.approveWorktreeSetup(
-                            activeTask.projectId,
-                            worktreeProgressByTask[activeTask.id].setupHash!,
-                          );
-                          onClearWorktreeProgress?.(activeTask.id);
-                          showTransientNotice('已批准该仓库 Worktree Setup 脚本 SHA-256 哈希');
-                        } catch (err) {
-                          setError(err instanceof Error ? err.message : '批准 Setup 脚本失败');
-                        }
-                      }}
-                    >
-                      批准脚本哈希
-                    </Button>
-                  )}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => onClearWorktreeProgress?.(activeTask.id)}
-                  >
-                    忽略
-                  </Button>
-                </div>
-              </div>
-            )}
-
             {error && (
               <div style={{ padding: '8px 16px 0' }}>
                 <Banner tone="error">{error}</Banner>
               </div>
             )}
 
-            <div className="cc-feed cc-ide-feed cc-new-hero">
+            <div className="cc-feed cc-ide-feed cc-new-hero" data-workspace-area="timeline">
               <div className="cc-new-hero-card">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <StatusDot status={activeHost?.online ? 'online' : 'offline'} />
@@ -1826,6 +2100,7 @@ export function WorkbenchPage({
         )}
 
         {/* UNIFIED M3 HIGH-PRODUCTIVITY COMPOSER (Queue/Steer, @/$/Skills, Chips, Stash & Handoff) */}
+        <div className="v3-composer-area" data-workspace-area="composer">
         <Composer
           ref={composerApiRef}
           composerMode={composerMode}
@@ -1936,12 +2211,13 @@ export function WorkbenchPage({
             }
           }}
           onOpenSwitchStrip={() => {
-            if (activeTask) setSwitchOpen(true);
+            composerApiRef.current?.openModelPicker();
           }}
           onZoomImage={handleZoomImage}
           onError={setError}
           onNotice={showTransientNotice}
         />
+        </div>
       </section>
 
       {/* RIGHT COLUMN: Contextual Multi-Tab Inspector Dock */}

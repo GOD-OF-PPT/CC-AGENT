@@ -68,6 +68,7 @@ const patchQueueItemSchema = z.object({
 });
 
 const patchTaskSettingsSchema = z.object({
+  title: z.string().trim().min(1).max(160).optional(),
   harness: z.enum(HARNESS_KINDS).optional(),
   model: z.string().max(120).optional(),
   effort: z.string().max(40).optional(),
@@ -701,6 +702,7 @@ export function createTaskRoutes(
     if (!task) return c.json({ error: 'Task not found' }, 404);
 
     const updates: Record<string, unknown> = { updatedAt: new Date() };
+    if (parsed.data.title) updates.title = parsed.data.title;
     if (parsed.data.harness) updates.harness = parsed.data.harness;
     if (parsed.data.model) updates.model = parsed.data.model;
     if (parsed.data.effort) updates.effort = parsed.data.effort;
