@@ -460,6 +460,8 @@ export const projectsApi = {
       content: string;
       size: number;
       truncated: boolean;
+      isBase64?: boolean;
+      mimeType?: string;
     }>(`/api/projects/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`);
   },
   create(payload: { hostId: string; name: string; repoPath: string; defaultBranch?: string; safeCommands?: string[] }) {
@@ -546,9 +548,28 @@ export const tasksApi = {
     );
   },
   readFile(id: string, filePath: string) {
-    return apiFetch<{ path: string; content: string; size: number; truncated: boolean }>(
-      `/api/tasks/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`,
-    );
+    return apiFetch<{
+      path: string;
+      content: string;
+      size: number;
+      truncated: boolean;
+      isBase64?: boolean;
+      mimeType?: string;
+    }>(`/api/tasks/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`);
+  },
+  updateSettings(
+    id: string,
+    patch: {
+      harness?: HarnessKind;
+      model?: string;
+      effort?: string;
+      permissionLevel?: PermissionLevel;
+    },
+  ) {
+    return apiFetch<{ ok: true; id: string }>(`/api/tasks/${encodeURIComponent(id)}/settings`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
   },
   finish(id: string, action: 'commit' | 'merge' | 'discard', commitMessage?: string) {
     return apiFetch<{ ok: true; status: string }>(`/api/tasks/${encodeURIComponent(id)}/finish`, {
@@ -755,10 +776,16 @@ export const quotasApi = {
   },
 };
 
+export interface ExternalPreviewImage {
+  mimeType: string;
+  dataUrl: string;
+}
+
 export interface ExternalPreviewMessage {
   role: 'user' | 'assistant' | 'tool' | 'system';
   text: string;
   timestamp?: string;
+  images?: ExternalPreviewImage[];
 }
 
 export interface ExternalSessionItem {
@@ -820,9 +847,22 @@ export const externalApi = {
       content: string;
       size: number;
       truncated: boolean;
+      isBase64?: boolean;
+      mimeType?: string;
     }>(`/api/external-sessions/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`);
   },
-  takeover(id: string, opts: { force?: boolean; projectId?: string; initialPrompt?: string } = {}) {
+  takeover(
+    id: string,
+    opts: {
+      force?: boolean;
+      projectId?: string;
+      initialPrompt?: string;
+      model?: string;
+      effort?: string;
+      permissionLevel?: PermissionLevel;
+      attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
+    } = {},
+  ) {
     return apiFetch<{ ok: true; taskId: string; sessionId: string; harness: HarnessKind; externalThreadId: string }>(
       `/api/external-sessions/${encodeURIComponent(id)}/takeover`,
       { method: 'POST', body: JSON.stringify(opts) },

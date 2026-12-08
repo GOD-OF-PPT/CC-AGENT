@@ -31,6 +31,8 @@ interface WorkspaceInspectorDockProps {
   target: InspectorTarget;
   requestedPreviewPath?: string | null;
   onClearRequestedPreview?: () => void;
+  onFilesLoaded?: (paths: string[]) => void;
+  onZoomImage?: (src: string, alt?: string) => void;
   hosts: HostItem[];
   selectedHostId: string | null;
   tasks: TaskItem[];
@@ -58,6 +60,8 @@ export function WorkspaceInspectorDock({
   target,
   requestedPreviewPath,
   onClearRequestedPreview,
+  onFilesLoaded,
+  onZoomImage,
   hosts,
   selectedHostId,
   tasks,
@@ -83,6 +87,8 @@ export function WorkspaceInspectorDock({
     content: string;
     size: number;
     truncated: boolean;
+    isBase64?: boolean;
+    mimeType?: string;
   } | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -175,6 +181,8 @@ export function WorkspaceInspectorDock({
               content: res.content,
               size: res.size,
               truncated: res.truncated,
+              isBase64: res.isBase64,
+              mimeType: res.mimeType,
             });
           }
         } else if (target.kind === 'external') {
@@ -184,6 +192,8 @@ export function WorkspaceInspectorDock({
             content: res.content,
             size: res.size,
             truncated: res.truncated,
+            isBase64: res.isBase64,
+            mimeType: res.mimeType,
           });
         } else if (target.project) {
           const res = await projectsApi.readFile(target.project.id, relPath);
@@ -192,6 +202,8 @@ export function WorkspaceInspectorDock({
             content: res.content,
             size: res.size,
             truncated: res.truncated,
+            isBase64: res.isBase64,
+            mimeType: res.mimeType,
           });
         }
       } catch (err) {
@@ -219,6 +231,15 @@ export function WorkspaceInspectorDock({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetKey]);
+
+  // Notify parent workbench of loaded file paths for `@` file mention autocomplete
+  useEffect(() => {
+    if (!onFilesLoaded) return;
+    const paths = entries
+      .filter((e) => !e.isDir && e.path !== '.git' && !e.path.startsWith('.git/'))
+      .map((e) => e.path);
+    onFilesLoaded(paths);
+  }, [entries, onFilesLoaded]);
 
   // Reload directory when switching into 'files' tab if empty
   useEffect(() => {
@@ -322,6 +343,17 @@ export function WorkspaceInspectorDock({
   }
 
   const isMarkdownFile = Boolean(selectedFile && /\.md$/i.test(selectedFile));
+  const isSvgFile = Boolean(selectedFile && /\.svg$/i.test(selectedFile));
+  const isBinaryImageFile = Boolean(
+    fileContent?.isBase64 &&
+      (fileContent.mimeType?.startsWith('image/') ||
+        /\.(?:png|jpg|jpeg|gif|webp|bmp|ico)$/i.test(selectedFile ?? '')),
+  );
+  const previewImageDataUrl = isBinaryImageFile && fileContent
+    ? `data:${fileContent.mimeType || 'image/png'};base64,${fileContent.content}`
+    : isSvgFile && fileContent && !fileContent.isBase64
+      ? `data:image/svg+xml;utf8,${encodeURIComponent(fileContent.content)}`
+      : null;
 
   return (
     <aside className="cc-dock" aria-label="右侧详情与文件预览面板">
@@ -475,7 +507,11 @@ export function WorkspaceInspectorDock({
                         >
                           <span className="cc-tree-name mono">
                             <span style={{ color: entry.isDir ? 'var(--amber)' : 'var(--dim)' }}>
-                              {entry.isDir ? '📁' : '📄'}
+                              {entry.isDir
+                                ? '📁'
+                                : /\.(?:png|jpg|jpeg|gif|webp|svg|bmp|ico)$/i.test(entry.path)
+                                  ? '🖼'
+                                  : '📄'}
                             </span>{' '}
                             {name}
                           </span>
@@ -500,7 +536,7 @@ export function WorkspaceInspectorDock({
                           {formatBytes(fileContent.size)}
                         </span>
                       )}
-                      {isMarkdownFile && (
+                      {(isMarkdownFile || isSvgFile) && (
                         <button
                           type="button"
                           className="cc-mini-btn"
@@ -509,7 +545,7 @@ export function WorkspaceInspectorDock({
                           {renderMd ? '源码' : '渲染'}
                         </button>
                       )}
-                      {fileContent && (
+                      {fileContent && !isBinaryImageFile && (
                         <button
                           type="button"
                           className="cc-mini-btn"
@@ -535,12 +571,34 @@ export function WorkspaceInspectorDock({
                       <>
                         {fileContent.truncated && (
                           <div style={{ padding: '6px 10px' }}>
-                            <Badge tone="amber">大文件已截断，仅展示前 512KB</Badge>
+                            <Badge tone="amber">大文件已截断，仅展示前 1MB</Badge>
                           </div>
                         )}
-                        {isMarkdownFile && renderMd ? (
+                        {previewImageDataUrl && (isBinaryImageFile || renderMd) ? (
+                          <div className="cc-img-preview-stage">
+                            <button
+                              type="button"
+                              className="cc-img-preview-btn"
+                              onClick={() => onZoomImage?.(previewImageDataUrl, selectedFile ?? undefined)}
+                              title="点击全屏放大查看"
+                            >
+                              <img
+                                src={previewImageDataUrl}
+                                alt={selectedFile ?? 'image'}
+                                className="cc-img-preview-el"
+                              />
+                            </button>
+                            <div className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                              {fileContent.mimeType || (isSvgFile ? 'image/svg+xml' : 'image')} · {formatBytes(fileContent.size)}（点击放大）
+                            </div>
+                          </div>
+                        ) : isMarkdownFile && renderMd ? (
                           <div style={{ padding: '12px 14px' }}>
-                            <MarkdownContent text={fileContent.content} onOpenFilePath={(p) => void loadFile(p)} />
+                            <MarkdownContent
+                              text={fileContent.content}
+                              onOpenFilePath={(p) => void loadFile(p)}
+                              onZoomImage={onZoomImage}
+                            />
                           </div>
                         ) : (
                           <pre className="cc-file-code mono">

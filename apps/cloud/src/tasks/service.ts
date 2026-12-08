@@ -354,7 +354,14 @@ export class TaskService {
     if (!task.worktreePath) {
       throw new Error('Task worktree is not initialized yet');
     }
-    return this.hub.requestHost<{ path: string; content: string; size: number; truncated: boolean }>(
+    return this.hub.requestHost<{
+      path: string;
+      content: string;
+      size: number;
+      truncated: boolean;
+      isBase64?: boolean;
+      mimeType?: string;
+    }>(
       task.hostId,
       createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
         worktreePath: task.worktreePath,

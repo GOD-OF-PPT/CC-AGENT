@@ -231,6 +231,8 @@ export function createProjectRoutes(
         content: string;
         size: number;
         truncated: boolean;
+        isBase64?: boolean;
+        mimeType?: string;
       }>(
         project.hostId,
         createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {

@@ -3,10 +3,11 @@ import { Fragment, useState, type ReactNode } from 'react';
 interface MarkdownContentProps {
   text: string;
   onOpenFilePath?: (filePath: string) => void;
+  onZoomImage?: (src: string, alt?: string) => void;
 }
 
 const FILE_EXT_RE =
-  /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|go|py|ps1|sh|bash|zsh|yml|yaml|toml|css|scss|html|sql|rs|java|kt|swift|c|cpp|h|hpp|env|lock|txt|log|xml|vue|svelte|dockerfile)$/i;
+  /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|go|py|ps1|sh|bash|zsh|yml|yaml|toml|css|scss|html|sql|rs|java|kt|swift|c|cpp|h|hpp|env|lock|txt|log|xml|vue|svelte|png|jpg|jpeg|gif|webp|svg|dockerfile)$/i;
 
 const KNOWN_FILENAMES = new Set([
   'readme',
@@ -26,7 +27,6 @@ function extractClickableFilePath(codeText: string): string | null {
   const trimmed = codeText.trim();
   if (!trimmed || trimmed.length > 180 || /\s/.test(trimmed)) return null;
   if (/^https?:\/\//i.test(trimmed)) return null;
-  // Strip optional :line or :line:col suffix or leading ./
   const noLine = trimmed.replace(/:\d+(?::\d+)?$/, '');
   const cleaned = noLine.replace(/^\.[\\/]/, '').replace(/\\/g, '/');
   if (!cleaned || cleaned.startsWith('/') || /^[a-zA-Z]:/.test(cleaned) || cleaned.startsWith('-')) {
@@ -43,10 +43,12 @@ function renderInline(
   line: string,
   keyPrefix: string,
   onOpenFilePath?: (filePath: string) => void,
+  onZoomImage?: (src: string, alt?: string) => void,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
-  // Tokenize inline code (`...`), bold (**...**), and http(s) URLs
-  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*|https?:\/\/[^\s)<>]+)/g;
+  // Tokenize Markdown images (![alt](src)), inline code (`...`), bold (**...**), markdown links ([t](url)), bare URLs
+  const tokenRe =
+    /(!\[[^\]]*\]\([^)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s)<>]+)/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -56,28 +58,78 @@ function renderInline(
       nodes.push(<Fragment key={`${keyPrefix}-t-${idx++}`}>{line.slice(lastIdx, match.index)}</Fragment>);
     }
     const tok = match[0];
-    if (tok.startsWith('`') && tok.endsWith('`')) {
+
+    if (tok.startsWith('![')) {
+      const im = tok.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+      if (im) {
+        const alt = im[1] || '图片';
+        const src = im[2].trim();
+        if (src.startsWith('data:image/') || src.startsWith('https://') || src.startsWith('http://') || src.startsWith('/api/')) {
+          nodes.push(
+            <button
+              key={`${keyPrefix}-img-${idx++}`}
+              type="button"
+              className="cc-md-img-btn"
+              onClick={() => onZoomImage?.(src, alt)}
+              title={`点击放大查看：${alt}`}
+            >
+              <img src={src} alt={alt} className="cc-md-img" />
+            </button>,
+          );
+        } else {
+          const clean = src.replace(/^\.[\\/]/, '').replace(/\\/g, '/');
+          nodes.push(
+            <button
+              key={`${keyPrefix}-imgchip-${idx++}`}
+              type="button"
+              className="cc-md-file-chip mono"
+              onClick={() => onOpenFilePath?.(clean)}
+              title={`点击在右侧预览图片：${clean}`}
+            >
+              <span aria-hidden="true">🖼</span>
+              <span>{alt || clean}</span>
+            </button>,
+          );
+        }
+      }
+    } else if (tok.startsWith('`') && tok.endsWith('`')) {
       const inner = tok.slice(1, -1);
-      const fileCandidate = onOpenFilePath ? extractClickableFilePath(inner) : null;
-      if (fileCandidate && onOpenFilePath) {
+      const upper = inner.trim().toUpperCase();
+      if (upper === 'PASS' || upper === 'PASSED' || upper === 'OK') {
         nodes.push(
-          <button
-            key={`${keyPrefix}-f-${idx++}`}
-            type="button"
-            className="cc-md-file-chip mono"
-            title={`点击在右侧文件预览中打开 ${fileCandidate}`}
-            onClick={() => onOpenFilePath(fileCandidate)}
-          >
-            <span aria-hidden="true">📄</span>
-            <span>{inner}</span>
-          </button>,
+          <span key={`${keyPrefix}-sp-${idx++}`} className="cc-md-status pass mono">
+            {inner}
+          </span>,
+        );
+      } else if (upper === 'REJECT' || upper === 'REJECTED' || upper === 'FAIL' || upper === 'FAILED') {
+        nodes.push(
+          <span key={`${keyPrefix}-sf-${idx++}`} className="cc-md-status fail mono">
+            {inner}
+          </span>,
         );
       } else {
-        nodes.push(
-          <code key={`${keyPrefix}-c-${idx++}`} className="cc-md-inline-code">
-            {inner}
-          </code>,
-        );
+        const fileCandidate = onOpenFilePath ? extractClickableFilePath(inner) : null;
+        if (fileCandidate && onOpenFilePath) {
+          const isImgFile = /\.(?:png|jpg|jpeg|gif|webp|svg)$/i.test(fileCandidate);
+          nodes.push(
+            <button
+              key={`${keyPrefix}-f-${idx++}`}
+              type="button"
+              className="cc-md-file-chip mono"
+              title={`点击在右侧文件预览中打开 ${fileCandidate}`}
+              onClick={() => onOpenFilePath(fileCandidate)}
+            >
+              <span aria-hidden="true">{isImgFile ? '🖼' : '📄'}</span>
+              <span>{inner}</span>
+            </button>,
+          );
+        } else {
+          nodes.push(
+            <code key={`${keyPrefix}-c-${idx++}`} className="cc-md-inline-code">
+              {inner}
+            </code>,
+          );
+        }
       }
     } else if (tok.startsWith('**') && tok.endsWith('**')) {
       nodes.push(
@@ -85,6 +137,21 @@ function renderInline(
           {tok.slice(2, -2)}
         </strong>,
       );
+    } else if (tok.startsWith('[')) {
+      const lm = tok.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
+      if (lm) {
+        nodes.push(
+          <a
+            key={`${keyPrefix}-la-${idx++}`}
+            href={lm[2]}
+            target="_blank"
+            rel="noreferrer"
+            className="cc-md-link"
+          >
+            {lm[1]}
+          </a>,
+        );
+      }
     } else if (/^https?:\/\//.test(tok)) {
       nodes.push(
         <a
@@ -92,7 +159,7 @@ function renderInline(
           href={tok}
           target="_blank"
           rel="noreferrer"
-          style={{ color: 'var(--blue)', textDecoration: 'underline', wordBreak: 'break-all' }}
+          className="cc-md-link mono"
         >
           {tok}
         </a>,
@@ -109,30 +176,88 @@ function renderInline(
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const codeLines = code.split('\n');
+  const isLong = codeLines.length > 28;
+  const [collapsed, setCollapsed] = useState(isLong);
+  const isDiff = lang.toLowerCase() === 'diff' || lang.toLowerCase() === 'patch';
+  const displayed = collapsed ? codeLines.slice(0, 16) : codeLines;
+
   return (
     <div className="cc-md-codewrap">
       <div className="cc-md-codebar">
-        <span className="mono">{lang || 'code'}</span>
-        <button
-          type="button"
-          className="cc-md-copy"
-          onClick={() => {
-            void navigator.clipboard?.writeText(code);
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 1400);
-          }}
-        >
-          {copied ? '已复制' : '复制'}
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span className="mono">{lang || 'code'}</span>
+          <span className="mono" style={{ opacity: 0.65 }}>{codeLines.length} 行</span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {isLong && (
+            <button
+              type="button"
+              className="cc-md-copy"
+              onClick={() => setCollapsed((v) => !v)}
+            >
+              {collapsed ? `展开全部 (${codeLines.length} 行)` : '折叠代码'}
+            </button>
+          )}
+          <button
+            type="button"
+            className="cc-md-copy"
+            onClick={() => {
+              void navigator.clipboard?.writeText(code);
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1400);
+            }}
+          >
+            {copied ? '已复制' : '复制'}
+          </button>
+        </div>
       </div>
       <pre className="cc-md-pre mono">
-        <code>{code}</code>
+        {isDiff ? (
+          displayed.map((ln, i) => {
+            const cls = ln.startsWith('+') && !ln.startsWith('+++')
+              ? 'cc-md-diff-add'
+              : ln.startsWith('-') && !ln.startsWith('---')
+                ? 'cc-md-diff-del'
+                : ln.startsWith('@@')
+                  ? 'cc-md-diff-hunk'
+                  : '';
+            return (
+              <div key={i} className={cls}>
+                {ln || ' '}
+              </div>
+            );
+          })
+        ) : (
+          <code>{displayed.join('\n')}</code>
+        )}
+        {collapsed && (
+          <div className="cc-md-collapsed-hint">… 已折叠其余 {codeLines.length - displayed.length} 行 …</div>
+        )}
       </pre>
     </div>
   );
 }
 
-export function MarkdownContent({ text, onOpenFilePath }: MarkdownContentProps) {
+interface ParsedListItem {
+  indent: number;
+  ordered: boolean;
+  marker: string;
+  text: string;
+}
+
+function parseTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map((c) => c.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
+  return /^\|?[\s:|-]+\|?$/.test(trimmed);
+}
+
+export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownContentProps) {
   if (!text) return null;
 
   const lines = text.replace(/\r\n/g, '\n').split('\n');
@@ -143,7 +268,7 @@ export function MarkdownContent({ text, onOpenFilePath }: MarkdownContentProps) 
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
+    // Fenced code block (even if indented inside a list)
     const fence = line.match(/^\s*```([a-zA-Z0-9_+-]*)\s*$/);
     if (fence) {
       const lang = fence[1] || '';
@@ -171,12 +296,49 @@ export function MarkdownContent({ text, onOpenFilePath }: MarkdownContentProps) 
       continue;
     }
 
+    // Markdown Table (header | separator | rows)
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const headers = parseTableRow(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        rows.push(parseTableRow(lines[i]));
+        i++;
+      }
+      const keyBase = `tbl-${blockIdx++}`;
+      blocks.push(
+        <div key={keyBase} className="cc-md-table-wrap">
+          <table className="cc-md-table">
+            <thead>
+              <tr>
+                {headers.map((h, hi) => (
+                  <th key={hi}>{renderInline(h, `${keyBase}-h-${hi}`, onOpenFilePath, onZoomImage)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, ri) => (
+                <tr key={ri}>
+                  {headers.map((_, ci) => (
+                    <td key={ci}>
+                      {renderInline(row[ci] ?? '', `${keyBase}-r-${ri}-${ci}`, onOpenFilePath, onZoomImage)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
     // Heading
     const heading = line.match(/^(#{1,4})\s+(.+)$/);
     if (heading) {
       const level = heading[1].length;
-      const content = renderInline(heading[2], `h-${blockIdx}`, onOpenFilePath);
-      const size = level === 1 ? 16 : level === 2 ? 14.5 : level === 3 ? 13.5 : 13;
+      const content = renderInline(heading[2], `h-${blockIdx}`, onOpenFilePath, onZoomImage);
+      const size = level === 1 ? 15.5 : level === 2 ? 14.5 : level === 3 ? 13.5 : 13;
       blocks.push(
         <div
           key={`h-${blockIdx++}`}
@@ -196,53 +358,105 @@ export function MarkdownContent({ text, onOpenFilePath }: MarkdownContentProps) 
       continue;
     }
 
-    // Blockquote
+    // Blockquote / Admonition Callout
     if (/^\s*>\s?/.test(line)) {
       const quoteLines: string[] = [];
       while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
         quoteLines.push(lines[i].replace(/^\s*>\s?/, ''));
         i++;
       }
+      const firstLine = quoteLines[0] ?? '';
+      const alertMatch = firstLine.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
+      const keyBase = `bq-${blockIdx++}`;
+      if (alertMatch) {
+        const kind = alertMatch[1].toUpperCase();
+        const tone = kind === 'WARNING' || kind === 'CAUTION' ? 'amber' : 'blue';
+        const bodyLines = [alertMatch[2], ...quoteLines.slice(1)].filter((l) => l.trim().length > 0);
+        blocks.push(
+          <div key={keyBase} className={`cc-md-callout ${tone}`}>
+            <div className="cc-md-callout-title">{kind}</div>
+            {bodyLines.map((ql, qi) => (
+              <div key={qi}>{renderInline(ql, `${keyBase}-${qi}`, onOpenFilePath, onZoomImage)}</div>
+            ))}
+          </div>,
+        );
+      } else {
+        blocks.push(
+          <blockquote key={keyBase} className="cc-md-quote">
+            {quoteLines.map((ql, qi) => (
+              <div key={qi}>{renderInline(ql, `${keyBase}-${qi}`, onOpenFilePath, onZoomImage)}</div>
+            ))}
+          </blockquote>,
+        );
+      }
+      continue;
+    }
+
+    // Callout paragraph starting with 生效提示： / 注意： / 警告： / 提示：
+    if (/^(?:生效提示|注意|警告|重要提示)[：:]/.test(line.trim())) {
+      const calloutLines: string[] = [];
+      while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i])) {
+        calloutLines.push(lines[i].trim());
+        i++;
+      }
+      const keyBase = `co-${blockIdx++}`;
       blocks.push(
-        <blockquote key={`bq-${blockIdx++}`} className="cc-md-quote">
-          {quoteLines.map((ql, qi) => (
-            <div key={qi}>{renderInline(ql, `bq-${blockIdx}-${qi}`, onOpenFilePath)}</div>
+        <div key={keyBase} className="cc-md-callout amber">
+          {calloutLines.map((cl, ci) => (
+            <div key={ci}>{renderInline(cl, `${keyBase}-${ci}`, onOpenFilePath, onZoomImage)}</div>
           ))}
-        </blockquote>,
+        </div>,
       );
       continue;
     }
 
-    // Unordered list
-    if (/^\s*[-*•]\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*[-*•]\s+/, ''));
-        i++;
+    // Nested Multi-Level Lists (supports mixed bullets, sub-bullets, and numbered items with indentation)
+    const listMatch = line.match(/^(\s*)(?:([-*•◦▪])|(\d+\.))\s+(.+)$/);
+    if (listMatch) {
+      const listItems: ParsedListItem[] = [];
+      while (i < lines.length) {
+        const lm = lines[i].match(/^(\s*)(?:([-*•◦▪])|(\d+\.))\s+(.+)$/);
+        if (lm) {
+          const spaces = lm[1].replace(/\t/g, '  ').length;
+          const level = Math.min(3, Math.floor(spaces / 2));
+          listItems.push({
+            indent: level,
+            ordered: Boolean(lm[3]),
+            marker: lm[3] || (level === 0 ? '•' : level === 1 ? '▪' : '◦'),
+            text: lm[4],
+          });
+          i++;
+        } else if (
+          listItems.length > 0 &&
+          /^\s{2,}\S/.test(lines[i]) &&
+          !/^\s*```/.test(lines[i]) &&
+          !lines[i].includes('|')
+        ) {
+          // Indented continuation line belonging to previous list item
+          listItems[listItems.length - 1].text += ` ${lines[i].trim()}`;
+          i++;
+        } else {
+          break;
+        }
       }
+      const keyBase = `lst-${blockIdx++}`;
       blocks.push(
-        <ul key={`ul-${blockIdx++}`} className="cc-md-list">
-          {items.map((item, li) => (
-            <li key={li}>{renderInline(item, `ul-${blockIdx}-${li}`, onOpenFilePath)}</li>
+        <div key={keyBase} className="cc-md-nested-list">
+          {listItems.map((it, li) => (
+            <div
+              key={li}
+              className="cc-md-nested-row"
+              style={{ paddingLeft: it.indent * 18 }}
+            >
+              <span className={`cc-md-marker ${it.ordered ? 'ordered mono' : ''}`}>
+                {it.marker}
+              </span>
+              <span className="cc-md-nested-body">
+                {renderInline(it.text, `${keyBase}-${li}`, onOpenFilePath, onZoomImage)}
+              </span>
+            </div>
           ))}
-        </ul>,
-      );
-      continue;
-    }
-
-    // Ordered list
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*\d+\.\s+/, ''));
-        i++;
-      }
-      blocks.push(
-        <ol key={`ol-${blockIdx++}`} className="cc-md-list">
-          {items.map((item, li) => (
-            <li key={li}>{renderInline(item, `ol-${blockIdx}-${li}`, onOpenFilePath)}</li>
-          ))}
-        </ol>,
+        </div>,
       );
       continue;
     }
@@ -254,20 +468,22 @@ export function MarkdownContent({ text, onOpenFilePath }: MarkdownContentProps) 
       lines[i].trim() &&
       !/^\s*```/.test(lines[i]) &&
       !/^(#{1,4})\s+/.test(lines[i]) &&
-      !/^\s*[-*•]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !/^\s*(?:[-*•◦▪]|\d+\.)\s+/.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&
-      !/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(lines[i])
+      !/^(?:生效提示|注意|警告|重要提示)[：:]/.test(lines[i].trim()) &&
+      !/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(lines[i]) &&
+      !(lines[i].includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
     ) {
       paraLines.push(lines[i]);
       i++;
     }
+    const keyBase = `p-${blockIdx++}`;
     blocks.push(
-      <p key={`p-${blockIdx++}`} className="cc-md-p">
+      <p key={keyBase} className="cc-md-p">
         {paraLines.map((pl, pi) => (
           <Fragment key={pi}>
             {pi > 0 && <br />}
-            {renderInline(pl, `p-${blockIdx}-${pi}`, onOpenFilePath)}
+            {renderInline(pl, `${keyBase}-${pi}`, onOpenFilePath, onZoomImage)}
           </Fragment>
         ))}
       </p>,

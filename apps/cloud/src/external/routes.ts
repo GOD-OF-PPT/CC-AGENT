@@ -2,9 +2,12 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import {
   createWSFrame,
+  PERMISSION_LEVELS,
+  type AttachmentPayload,
   type ExternalCheckLockCommand,
   type ExternalSessionSummary,
   type HarnessKind,
+  type PermissionLevel,
   type WorktreeFilesCommand,
   type WorktreeReadFileCommand,
   type WSFrame,
@@ -20,10 +23,16 @@ import { externalSessions, hosts, projects, tasks } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { SessionService } from '../sessions/service.js';
 
+export interface ExternalPreviewImage {
+  mimeType: string;
+  dataUrl: string;
+}
+
 export interface ExternalPreviewMessage {
   role: 'user' | 'assistant' | 'tool' | 'system';
   text: string;
   timestamp?: string;
+  images?: ExternalPreviewImage[];
 }
 
 interface HostFileEntry {
@@ -211,16 +220,21 @@ function cleanTitleCandidate(raw: string): string {
   return redacted.length > 100 ? `${redacted.slice(0, 100)}…` : redacted;
 }
 
-function extractContentParts(content: unknown): { text: string; toolOnly: boolean } {
+function extractContentParts(content: unknown): {
+  text: string;
+  toolOnly: boolean;
+  images: ExternalPreviewImage[];
+} {
   if (typeof content === 'string') {
-    return { text: content.trim(), toolOnly: false };
+    return { text: content.trim(), toolOnly: false, images: [] };
   }
   if (!Array.isArray(content)) {
-    return { text: '', toolOnly: false };
+    return { text: '', toolOnly: false, images: [] };
   }
 
   const textParts: string[] = [];
   const toolParts: string[] = [];
+  const images: ExternalPreviewImage[] = [];
 
   for (const item of content) {
     if (typeof item === 'string') {
@@ -239,6 +253,26 @@ function extractContentParts(content: unknown): { text: string; toolOnly: boolea
             ? block.content
             : '';
       if (t.trim()) textParts.push(t.trim());
+    } else if (type === 'image' && block.source && typeof block.source === 'object') {
+      // Claude Code base64 image block
+      const src = block.source as Record<string, unknown>;
+      const mediaType = typeof src.media_type === 'string' ? src.media_type : 'image/png';
+      const data = typeof src.data === 'string' ? src.data : '';
+      if (data && data.length <= 5_500_000) {
+        images.push({ mimeType: mediaType, dataUrl: `data:${mediaType};base64,${data}` });
+      }
+    } else if (type === 'input_image' || type === 'image_url') {
+      // Codex rollout / OpenAI input_image block
+      const rawUrl =
+        typeof block.image_url === 'string'
+          ? block.image_url
+          : block.image_url && typeof block.image_url === 'object' && typeof (block.image_url as Record<string, unknown>).url === 'string'
+            ? String((block.image_url as Record<string, unknown>).url)
+            : '';
+      if (rawUrl && (rawUrl.startsWith('data:image/') || rawUrl.startsWith('https://')) && rawUrl.length <= 5_500_000) {
+        const mimeMatch = rawUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);/);
+        images.push({ mimeType: mimeMatch?.[1] ?? 'image/png', dataUrl: rawUrl });
+      }
     } else if (type === 'tool_use') {
       const name = typeof block.name === 'string' ? block.name : 'tool';
       toolParts.push(`[工具调用] ${name}`);
@@ -258,19 +292,19 @@ function extractContentParts(content: unknown): { text: string; toolOnly: boolea
             : '';
       const compact = rawRes.replace(/\s+/g, ' ').trim();
       if (compact) {
-        toolParts.push(`[工具结果] ${compact.length > 220 ? `${compact.slice(0, 220)}…` : compact}`);
+        toolParts.push(`[工具结果] ${compact.length > 260 ? `${compact.slice(0, 260)}…` : compact}`);
       }
     }
   }
 
   if (textParts.length > 0) {
     const combined = toolParts.length > 0 ? `${textParts.join('\n')}\n${toolParts.join('\n')}` : textParts.join('\n');
-    return { text: combined.trim(), toolOnly: false };
+    return { text: combined.trim(), toolOnly: false, images };
   }
   if (toolParts.length > 0) {
-    return { text: toolParts.join('\n').trim(), toolOnly: true };
+    return { text: toolParts.join('\n').trim(), toolOnly: true, images };
   }
-  return { text: '', toolOnly: false };
+  return { text: '', toolOnly: false, images };
 }
 
 export function parseExternalTranscript(harness: string, rawText: string): ParsedTranscript {
@@ -278,17 +312,31 @@ export function parseExternalTranscript(harness: string, rawText: string): Parse
   let inferredTitle: string | undefined;
   let inferredCwd: string | undefined;
 
-  const pushMsg = (role: ExternalPreviewMessage['role'], rawContent: string, timestamp?: string) => {
+  const pushMsg = (
+    role: ExternalPreviewMessage['role'],
+    rawContent: string,
+    timestamp?: string,
+    images?: ExternalPreviewImage[],
+  ) => {
     const trimmed = rawContent.trim();
-    if (!trimmed) return;
-    const redacted = redactSecrets(trimmed);
-    const bounded = redacted.length > 4000 ? `${redacted.slice(0, 4000)}\n…(已截断)` : redacted;
+    const hasImages = Array.isArray(images) && images.length > 0;
+    if (!trimmed && !hasImages) return;
+    const redacted = trimmed ? redactSecrets(trimmed) : '';
+    const bounded = redacted.length > 32_000 ? `${redacted.slice(0, 32_000)}\n…(已截断)` : redacted;
     const prev = messages[messages.length - 1];
     if (prev && prev.role === role && prev.text === bounded) {
+      if (hasImages && (!prev.images || prev.images.length === 0)) {
+        prev.images = images;
+      }
       return;
     }
-    messages.push({ role, text: bounded, timestamp });
-    if (role === 'user' && !inferredTitle) {
+    messages.push({
+      role,
+      text: bounded,
+      timestamp,
+      ...(hasImages ? { images } : {}),
+    });
+    if (role === 'user' && !inferredTitle && trimmed) {
       const cand = cleanTitleCandidate(trimmed);
       if (cand) inferredTitle = cand;
     }
@@ -333,17 +381,17 @@ export function parseExternalTranscript(harness: string, rawText: string): Parse
       const pType = typeof payload.type === 'string' ? payload.type : '';
       if (pType === 'message') {
         const rawRole = typeof payload.role === 'string' ? payload.role : '';
-        const { text, toolOnly } = extractContentParts(payload.content);
-        if (!text) return;
+        const { text, toolOnly, images } = extractContentParts(payload.content);
+        if (!text && images.length === 0) return;
         if (rawRole === 'user') {
           const cleaned = stripWrapperTags(text);
-          if (!cleaned || /^# AGENTS\.md instructions/i.test(cleaned)) {
+          if ((!cleaned || /^# AGENTS\.md instructions/i.test(cleaned)) && images.length === 0) {
             pushMsg('system', text, ts);
           } else {
-            pushMsg(toolOnly ? 'tool' : 'user', text, ts);
+            pushMsg(toolOnly ? 'tool' : 'user', text, ts, images);
           }
         } else if (rawRole === 'assistant') {
-          pushMsg(toolOnly ? 'tool' : 'assistant', text, ts);
+          pushMsg(toolOnly ? 'tool' : 'assistant', text, ts, images);
         } else if (rawRole === 'developer' || rawRole === 'system') {
           pushMsg('system', text, ts);
         }
@@ -378,16 +426,16 @@ export function parseExternalTranscript(harness: string, rawText: string): Parse
           : type === 'user' || type === 'assistant'
             ? type
             : '';
-      const { text, toolOnly } = extractContentParts(msg.content);
-      if (!text) return;
+      const { text, toolOnly, images } = extractContentParts(msg.content);
+      if (!text && images.length === 0) return;
       if (roleStr === 'user') {
         if (obj.isMeta === true) {
           pushMsg('system', text, ts);
         } else {
-          pushMsg(toolOnly ? 'tool' : 'user', text, ts);
+          pushMsg(toolOnly ? 'tool' : 'user', text, ts, images);
         }
       } else if (roleStr === 'assistant') {
-        pushMsg(toolOnly ? 'tool' : 'assistant', text, ts);
+        pushMsg(toolOnly ? 'tool' : 'assistant', text, ts, images);
       } else if (roleStr === 'system') {
         pushMsg('system', text, ts);
       }
@@ -398,9 +446,9 @@ export function parseExternalTranscript(harness: string, rawText: string): Parse
     const roleStr = typeof obj.role === 'string' ? obj.role : type;
     if (roleStr === 'user' || roleStr === 'assistant' || roleStr === 'system' || roleStr === 'tool') {
       const contentSource = obj.content ?? obj.text ?? obj.prompt ?? obj.message;
-      const { text, toolOnly } = extractContentParts(contentSource);
-      if (text) {
-        pushMsg(toolOnly ? 'tool' : (roleStr as ExternalPreviewMessage['role']), text, ts);
+      const { text, toolOnly, images } = extractContentParts(contentSource);
+      if (text || images.length > 0) {
+        pushMsg(toolOnly ? 'tool' : (roleStr as ExternalPreviewMessage['role']), text, ts, images);
       }
     }
   };
@@ -481,7 +529,19 @@ function encodeClaudeProjectDirCandidates(cwd: string): string[] {
 const takeoverSchema = z.object({
   force: z.boolean().optional(),
   projectId: z.string().min(1).optional(),
-  initialPrompt: z.string().max(10_000).optional(),
+  initialPrompt: z.string().max(200_000).optional(),
+  model: z.string().max(120).optional(),
+  effort: z.string().max(40).optional(),
+  permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
+  attachments: z
+    .array(
+      z.object({
+        name: z.string().min(1).max(200),
+        mimeType: z.string().min(1).max(120),
+        dataBase64: z.string().min(1),
+      }),
+    )
+    .optional(),
 });
 
 export class TakeoverConflictError extends Error {
@@ -781,10 +841,11 @@ export class ExternalSessionService {
         const nextTitle =
           needsTitle && parsed.inferredTitle ? parsed.inferredTitle : ext.title;
         const nextCwd = needsCwd && parsed.inferredCwd ? parsed.inferredCwd : ext.cwd;
-        const cachedMessages = parsed.messages.slice(-20).map((m) => ({
+        const cachedMessages = parsed.messages.slice(-25).map((m) => ({
           role: m.role,
-          text: m.text.length > 600 ? `${m.text.slice(0, 600)}…` : m.text,
+          text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
           timestamp: m.timestamp,
+          ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
         }));
         const firstUser = parsed.messages.find((m) => m.role === 'user');
         const nextSnippet =
@@ -974,10 +1035,11 @@ export class ExternalSessionService {
             ? parsed.inferredTitle
             : currentTitle;
         const nextCwd = !currentCwd && parsed.inferredCwd ? parsed.inferredCwd : currentCwd;
-        const cachedMessages = messages.slice(-20).map((m) => ({
+        const cachedMessages = messages.slice(-25).map((m) => ({
           role: m.role,
-          text: m.text.length > 600 ? `${m.text.slice(0, 600)}…` : m.text,
+          text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
           timestamp: m.timestamp,
+          ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
         }));
         const firstUser = messages.find((m) => m.role === 'user');
         const nextSnippet =
@@ -1114,6 +1176,8 @@ export class ExternalSessionService {
     content: string;
     size: number;
     truncated: boolean;
+    isBase64?: boolean;
+    mimeType?: string;
   } | null> {
     const [ext] = await this.db
       .select()
@@ -1134,6 +1198,8 @@ export class ExternalSessionService {
           content: string;
           size: number;
           truncated: boolean;
+          isBase64?: boolean;
+          mimeType?: string;
         }>(
           ext.hostId,
           createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
@@ -1164,6 +1230,10 @@ export class ExternalSessionService {
       force?: boolean;
       projectId?: string;
       initialPrompt?: string;
+      model?: string;
+      effort?: string;
+      permissionLevel?: PermissionLevel;
+      attachments?: AttachmentPayload[];
       actor: string;
       ip?: string;
       userAgent?: string;
@@ -1252,6 +1322,22 @@ export class ExternalSessionService {
       pty: { model: '', effort: '' },
     };
     const defaults = defaultModels[harness] ?? defaultModels.codex;
+    const chosenModel = opts.model?.trim() || defaults.model;
+    const chosenEffort = opts.effort?.trim() || defaults.effort;
+    const chosenPermission: PermissionLevel = opts.permissionLevel ?? 'auto_in_worktree';
+
+    // Preserve prior conversation history snapshot on the resumed task so chat history never disappears on takeover
+    let importedMessages: ExternalPreviewMessage[] = Array.isArray(
+      (ext.summaryJson as Record<string, unknown>)?.lastMessages,
+    )
+      ? ((ext.summaryJson as Record<string, unknown>).lastMessages as ExternalPreviewMessage[])
+      : [];
+    if (importedMessages.length === 0 && hostRow) {
+      const readRes = await this.readExternalTranscript(ext, hostRow).catch(() => null);
+      if (readRes?.parsed.messages.length) {
+        importedMessages = readRes.parsed.messages.slice(-30);
+      }
+    }
 
     const taskId = `t-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
     const prompt =
@@ -1270,14 +1356,15 @@ export class ExternalSessionService {
       worktreePath: targetCwd,
       baseBranch: project.defaultBranch || 'main',
       harness,
-      model: defaults.model,
-      effort: defaults.effort,
-      permissionLevel: 'auto_in_worktree',
+      model: chosenModel,
+      effort: chosenEffort,
+      permissionLevel: chosenPermission,
       source: 'external_takeover',
       sourceRefJson: {
         externalSessionId: ext.id,
         externalId: ext.externalId,
         forced: Boolean(opts.force),
+        importedMessages: importedMessages.slice(-30),
       },
     });
 
@@ -1285,10 +1372,12 @@ export class ExternalSessionService {
 
     const sessionRow = await this.sessionService.startSessionForTask(taskRow, project, {
       harness,
-      model: defaults.model,
-      effort: defaults.effort,
+      model: chosenModel,
+      effort: chosenEffort,
+      permissionLevel: chosenPermission,
       resumeThreadId: ext.externalId,
       initialPrompt: prompt,
+      attachments: opts.attachments,
     });
 
     await this.db

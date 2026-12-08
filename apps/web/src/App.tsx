@@ -1,4 +1,4 @@
-import type { ApprovalDecisionKind, HostStatusEvent } from '@cc-agent/protocol';
+import type { ApprovalDecisionKind, HostStatusEvent, PermissionLevel } from '@cc-agent/protocol';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppShell, type NavTab } from './components/layout/AppShell';
 import { Button } from './components/ui/primitives';
@@ -63,7 +63,13 @@ export function App() {
   const [takeoverConflict, setTakeoverConflict] = useState<{
     ext: ExternalSessionItem;
     reason: string;
-    initialPrompt?: string;
+    opts?: {
+      initialPrompt?: string;
+      model?: string;
+      effort?: string;
+      permissionLevel?: PermissionLevel;
+      attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
+    };
   } | null>(null);
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [activeTab, setActiveTab] = useState<NavTab>(() =>
@@ -259,11 +265,17 @@ export function App() {
   async function handleTakeoverExternal(
     ext: ExternalSessionItem,
     force = false,
-    initialPrompt?: string,
+    opts?: {
+      initialPrompt?: string;
+      model?: string;
+      effort?: string;
+      permissionLevel?: PermissionLevel;
+      attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
+    },
   ) {
     setTakeoverBusy(true);
     try {
-      const res = await externalApi.takeover(ext.id, { force, initialPrompt });
+      const res = await externalApi.takeover(ext.id, { force, ...(opts ?? {}) });
       setTakeoverConflict(null);
       hasAutoSelectedRef.current = true;
       setSelection({ kind: 'task', id: res.taskId });
@@ -272,7 +284,7 @@ export function App() {
       await refreshTaskDetail(res.taskId);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        setTakeoverConflict({ ext, reason: err.message, initialPrompt });
+        setTakeoverConflict({ ext, reason: err.message, opts });
       } else {
         throw err;
       }
@@ -475,9 +487,7 @@ export function App() {
             onRefreshWorkspace={refreshWorkspace}
             onRefreshDetail={() => refreshTaskDetail(selectedTaskId)}
             onDecideApproval={handleDecideApproval}
-            onTakeoverExternal={(ext, initialPrompt) =>
-              handleTakeoverExternal(ext, false, initialPrompt)
-            }
+            onTakeoverExternal={(ext, opts) => handleTakeoverExternal(ext, false, opts)}
             onTaskCreated={(t) => {
               setTasks((prev) => [t, ...prev]);
               selectTask(t.id);
@@ -594,7 +604,7 @@ export function App() {
                   void handleTakeoverExternal(
                     takeoverConflict.ext,
                     true,
-                    takeoverConflict.initialPrompt,
+                    takeoverConflict.opts,
                   )
                 }
               >

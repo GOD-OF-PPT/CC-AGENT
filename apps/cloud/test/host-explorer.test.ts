@@ -43,6 +43,14 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
           role: 'user',
           content: [
             { type: 'text', text: '<ide_opened_file>src/index.ts</ide_opened_file>\n修复 Windows 宿主机项目预览问题，不要泄露 sk-1234567890abcdef123456' },
+            {
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: 'image/png',
+                data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+              },
+            },
           ],
         },
       }),
@@ -67,6 +75,8 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
     expect(claudeParsed.messages).toHaveLength(2);
     expect(claudeParsed.messages[0].role).toBe('user');
     expect(claudeParsed.messages[0].text).toContain('[REDACTED_KEY]');
+    expect(claudeParsed.messages[0].images).toHaveLength(1);
+    expect(claudeParsed.messages[0].images?.[0].dataUrl).toMatch(/^data:image\/png;base64,/);
     expect(claudeParsed.messages[1].role).toBe('assistant');
     expect(claudeParsed.messages[1].text).toContain('[REDACTED_GH_TOKEN]');
     expect(claudeParsed.messages[1].text).toContain('[工具调用] Read');

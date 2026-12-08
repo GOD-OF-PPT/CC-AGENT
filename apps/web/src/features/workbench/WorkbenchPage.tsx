@@ -4,12 +4,23 @@ import type {
   PermissionLevel,
   WorktreeMode,
 } from '@cc-agent/protocol';
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from 'react';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import {
   externalApi,
   tasksApi,
+  type ExternalPreviewMessage,
   type ExternalSessionItem,
   type ExternalSessionPreviewResponse,
   type HostItem,
@@ -34,11 +45,90 @@ const MODEL_DEFAULTS: Record<HarnessKind, { model: string; effort: string }> = {
   pty: { model: '', effort: '' },
 };
 
+const MODEL_PRESETS: Record<HarnessKind, string[]> = {
+  codex: ['gpt-6.2-sol', 'o3', 'o4-mini', 'gpt-5-codex'],
+  claude: ['opus', 'sonnet', 'claude-opus-4-6', 'claude-sonnet-4-6'],
+  droid: ['claude-opus-5-5', 'gpt-6.2-sol', 'gemini-2.5-pro'],
+  antigravity: ['gemini4-carbon', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+  pty: [''],
+};
+
+const SLASH_COMMANDS: ReadonlyArray<{
+  cmd: string;
+  label: string;
+  desc: string;
+  action: 'prompt' | 'diff' | 'handoff' | 'clear';
+  template?: string;
+}> = [
+  {
+    cmd: '/review',
+    label: '/review',
+    desc: '审查当前仓库改动并输出问题清单',
+    action: 'prompt',
+    template: '请审查当前工作区的全部改动，按 P0/P1/P2 严重级别列出潜在缺陷、边界情况与修改建议：',
+  },
+  {
+    cmd: '/test',
+    label: '/test',
+    desc: '运行测试套件并修复失败用例',
+    action: 'prompt',
+    template: '请运行当前项目的完整测试与类型检查，定位并修复所有失败项，最后汇报测试结果：',
+  },
+  {
+    cmd: '/plan',
+    label: '/plan',
+    desc: '先输出结构化技术方案再执行',
+    action: 'prompt',
+    template: '请先调研相关代码并给出分步实施计划（含修改文件清单与验收步骤），确认后再动手修改：',
+  },
+  {
+    cmd: '/diff',
+    label: '/diff',
+    desc: '打开右侧/全屏 Code Review Diff',
+    action: 'diff',
+  },
+  {
+    cmd: '/handoff',
+    label: '/handoff',
+    desc: '切换执行器并写入 handoff.md',
+    action: 'handoff',
+  },
+  {
+    cmd: '/clear',
+    label: '/clear',
+    desc: '清空当前输入框与待发附件',
+    action: 'clear',
+  },
+];
+
 const QUICK_PROMPTS = [
   '梳理当前项目的整体目录架构、核心入口与构建脚本',
   '检查当前仓库的未提交改动与潜在问题，给出改进建议',
   '运行当前项目的测试套件，分析并修复存在的错误',
 ];
+
+interface ComposerAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  dataBase64: string;
+  previewUrl?: string;
+}
+
+interface SavedEventAttachment {
+  name?: string;
+  mimeType?: string;
+  dataUrl?: string;
+}
+
+export interface TakeoverSubmitOptions {
+  initialPrompt?: string;
+  model?: string;
+  effort?: string;
+  permissionLevel?: PermissionLevel;
+  attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
+}
 
 interface WorkbenchPageProps {
   selection: WorkbenchSelection;
@@ -55,12 +145,40 @@ interface WorkbenchPageProps {
   onRefreshWorkspace: () => Promise<void>;
   onRefreshDetail: () => Promise<void>;
   onDecideApproval: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
-  onTakeoverExternal: (ext: ExternalSessionItem, initialPrompt?: string) => Promise<void>;
+  onTakeoverExternal: (ext: ExternalSessionItem, opts?: TakeoverSubmitOptions) => Promise<void>;
   onTaskCreated: (task: TaskItem) => void;
   onOpenDiffReview: () => void;
   onOpenPlanApproval?: () => void;
   onOpenTimeline?: () => void;
   onOpenNewTask: (projectId?: string | null) => void;
+}
+
+function formatShortBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function fileToAttachment(file: File): Promise<ComposerAttachment> {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  const dataBase64 = btoa(bin);
+  const mimeType = file.type || 'application/octet-stream';
+  const isImg = mimeType.toLowerCase().startsWith('image/');
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    name: file.name || (isImg ? `pasted-${Date.now()}.png` : 'attachment'),
+    mimeType,
+    size: file.size,
+    dataBase64,
+    previewUrl: isImg ? `data:${mimeType};base64,${dataBase64}` : undefined,
+  };
 }
 
 export function WorkbenchPage({
@@ -86,24 +204,36 @@ export function WorkbenchPage({
   onOpenNewTask,
 }: WorkbenchPageProps) {
   const [prompt, setPrompt] = useState('');
-  const [attachments, setAttachments] = useState<Array<{ name: string; mimeType: string; dataBase64: string }>>([]);
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [compactLongText, setCompactLongText] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
   const [requestedPreviewPath, setRequestedPreviewPath] = useState<string | null>(null);
+  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [switchOpen, setSwitchOpen] = useState(false);
   const [switchTarget, setSwitchTarget] = useState<HarnessKind>('droid');
   const [busy, setBusy] = useState(false);
+  const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
+  const [popoverIdx, setPopoverIdx] = useState(0);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
 
-  // Inline new-session composer controls
+  // Inline new-session & external-resume composer controls
   const [draftProjectId, setDraftProjectId] = useState<string>('');
   const [draftHarness, setDraftHarness] = useState<HarnessKind>('codex');
   const [draftModel, setDraftModel] = useState(MODEL_DEFAULTS.codex.model);
   const [draftEffort, setDraftEffort] = useState(MODEL_DEFAULTS.codex.effort);
   const [draftMode, setDraftMode] = useState<WorktreeMode>('worktree');
   const [draftPerm, setDraftPerm] = useState<PermissionLevel>('auto_in_worktree');
+
+  const [resumeModel, setResumeModel] = useState(MODEL_DEFAULTS.codex.model);
+  const [resumeEffort, setResumeEffort] = useState(MODEL_DEFAULTS.codex.effort);
+  const [resumePerm, setResumePerm] = useState<PermissionLevel>('auto_in_worktree');
 
   // External session live preview state
   const [extPreview, setExtPreview] = useState<ExternalSessionPreviewResponse | null>(null);
@@ -129,6 +259,25 @@ export function WorkbenchPage({
     }
   }, [selection, projects, draftProjectId]);
 
+  // Sync external resume model defaults when switching external sessions
+  useEffect(() => {
+    if (selectedExternal) {
+      const def = MODEL_DEFAULTS[selectedExternal.harness] ?? MODEL_DEFAULTS.codex;
+      setResumeModel(def.model);
+      setResumeEffort(def.effort);
+    }
+  }, [selectedExternal?.id, selectedExternal?.harness]);
+
+  // Close Lightbox on Esc
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setLightbox(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightbox]);
+
   const loadExternalPreview = useCallback(async (extId: string) => {
     setExtLoading(true);
     setExtError(null);
@@ -152,6 +301,19 @@ export function WorkbenchPage({
     void loadExternalPreview(selection.id);
   }, [selection.kind, selection.kind === 'external' ? selection.id : null, loadExternalPreview]);
 
+  // Auto-resize composer textarea cleanly
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    if (compactLongText) {
+      el.style.height = '38px';
+      return;
+    }
+    el.style.height = 'auto';
+    const nextH = Math.min(200, Math.max(64, el.scrollHeight));
+    el.style.height = `${nextH}px`;
+  }, [prompt, compactLongText]);
+
   const activeTask = selection.kind === 'task' && detail?.task.id === selection.id ? detail.task : null;
   const activeTaskProject = activeTask
     ? projects.find((p) => p.id === activeTask.projectId) ?? null
@@ -166,8 +328,7 @@ export function WorkbenchPage({
     return matchExternalToProject(selectedExternal, projects).project;
   }, [selectedExternal, extPreview?.projectId, projects]);
 
-  const draftProject =
-    projects.find((p) => p.id === draftProjectId) ?? projects[0] ?? null;
+  const draftProject = projects.find((p) => p.id === draftProjectId) ?? projects[0] ?? null;
 
   const inspectorTarget: InspectorTarget = useMemo(() => {
     if (selection.kind === 'task' && detail && activeTask) {
@@ -181,27 +342,161 @@ export function WorkbenchPage({
       };
     }
     return { kind: 'project', project: draftProject };
-  }, [selection.kind, detail, activeTask, activeTaskProject, selectedExternal, extPreview?.item, activeExternalProject, draftProject]);
+  }, [
+    selection.kind,
+    detail,
+    activeTask,
+    activeTaskProject,
+    selectedExternal,
+    extPreview?.item,
+    activeExternalProject,
+    draftProject,
+  ]);
 
-  function handleOpenFileFromChat(filePath: string) {
+  const handleFilesLoaded = useCallback((paths: string[]) => {
+    setWorkspaceFiles(paths);
+  }, []);
+
+  const handleOpenFileFromChat = useCallback((filePath: string) => {
     setInspectorOpen(true);
     setInspectorTab('files');
     setRequestedPreviewPath(filePath);
+  }, []);
+
+  const handleZoomImage = useCallback((src: string, alt?: string) => {
+    setLightbox({ src, alt });
+  }, []);
+
+  // Slash & @-File Mention Autocomplete detection
+  const slashMatches = useMemo(() => {
+    if (!prompt.startsWith('/') || prompt.includes('\n') || prompt.includes(' ')) return [];
+    const q = prompt.toLowerCase();
+    return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
+  }, [prompt]);
+
+  const atMatch = useMemo(() => {
+    if (slashMatches.length > 0) return null;
+    const m = prompt.match(/(?:^|\s)@([^\s`]*)$/);
+    if (!m) return null;
+    const query = m[1].toLowerCase();
+    const hits = workspaceFiles
+      .filter((p) => !query || p.toLowerCase().includes(query))
+      .slice(0, 8);
+    return { rawToken: `@${m[1]}`, query: m[1], hits };
+  }, [prompt, slashMatches.length, workspaceFiles]);
+
+  useEffect(() => {
+    setPopoverIdx(0);
+  }, [slashMatches.length, atMatch?.query]);
+
+  function applySlashCommand(cmd: (typeof SLASH_COMMANDS)[number]) {
+    if (cmd.action === 'clear') {
+      setPrompt('');
+      setAttachments([]);
+      setCompactLongText(false);
+    } else if (cmd.action === 'diff') {
+      setPrompt('');
+      if (activeTask) {
+        onOpenDiffReview();
+      } else {
+        setInspectorOpen(true);
+        setInspectorTab('diff');
+      }
+    } else if (cmd.action === 'handoff') {
+      setPrompt('');
+      if (activeTask) setSwitchOpen(true);
+    } else if (cmd.template) {
+      setPrompt(cmd.template);
+      textareaRef.current?.focus();
+    }
+  }
+
+  function applyAtFile(filePath: string) {
+    if (!atMatch) return;
+    setPrompt((prev) => {
+      const idx = prev.lastIndexOf(atMatch.rawToken);
+      if (idx === -1) return prev;
+      return `${prev.slice(0, idx)}\`${filePath}\` `;
+    });
+    textareaRef.current?.focus();
+  }
+
+  async function addFilesToComposer(files: File[]) {
+    if (files.length === 0) return;
+    setError(null);
+    const added: ComposerAttachment[] = [];
+    for (const f of files.slice(0, 8)) {
+      if (f.size > 10 * 1024 * 1024) {
+        setError(`文件 ${f.name} 超过 10MB 限制`);
+        continue;
+      }
+      added.push(await fileToAttachment(f));
+    }
+    if (added.length > 0) {
+      setAttachments((prev) => [...prev, ...added].slice(0, 8));
+    }
   }
 
   async function handleAttachFile(e: ChangeEvent<HTMLInputElement>) {
     const files = Array.from(e.target.files ?? []);
-    for (const f of files) {
-      const buf = await f.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let bin = '';
-      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-      setAttachments((prev) => [
-        ...prev,
-        { name: f.name, mimeType: f.type || 'application/octet-stream', dataBase64: btoa(bin) },
-      ]);
-    }
+    await addFilesToComposer(files);
     e.target.value = '';
+  }
+
+  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imageFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) imageFiles.push(f);
+      }
+    }
+    if (imageFiles.length > 0) {
+      const plainText = e.clipboardData.getData('text/plain');
+      if (!plainText) {
+        e.preventDefault();
+      }
+      void addFilesToComposer(imageFiles);
+    }
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setDragOver(false);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length > 0) {
+      void addFilesToComposer(files);
+    }
+  }
+
+  function stripAttachmentsForApi() {
+    return attachments.length > 0
+      ? attachments.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 }))
+      : undefined;
+  }
+
+  async function handleLiveTaskSettingPatch(patch: {
+    model?: string;
+    effort?: string;
+    permissionLevel?: PermissionLevel;
+  }) {
+    if (!activeTask) return;
+    setError(null);
+    try {
+      await tasksApi.updateSettings(activeTask.id, patch);
+      const label = patch.model
+        ? `模型已切换为 ${patch.model}`
+        : patch.effort
+          ? `推理强度已切换为 ${patch.effort}`
+          : `权限档位已更新为 ${patch.permissionLevel}`;
+      setSettingsNotice(label);
+      window.setTimeout(() => setSettingsNotice(null), 2600);
+      await onRefreshDetail();
+      await onRefreshWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '更新会话配置失败');
+    }
   }
 
   async function handleSendTaskMessage() {
@@ -212,11 +507,12 @@ export function WorkbenchPage({
     try {
       await tasksApi.sendMessage(
         activeTask.id,
-        prompt.trim() || '请查看附件',
-        attachments.length ? attachments : undefined,
+        prompt.trim() || '请查看附件图片/文件',
+        stripAttachmentsForApi(),
       );
       setPrompt('');
       setAttachments([]);
+      setCompactLongText(false);
       await onRefreshDetail();
     } catch (err) {
       setError(err instanceof Error ? err.message : '发送指令失败');
@@ -230,8 +526,16 @@ export function WorkbenchPage({
     setBusy(true);
     setError(null);
     try {
-      await onTakeoverExternal(extPreview?.item ?? selectedExternal, prompt.trim() || undefined);
+      await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
+        initialPrompt: prompt.trim() || undefined,
+        model: resumeModel,
+        effort: resumeEffort,
+        permissionLevel: resumePerm,
+        attachments: stripAttachmentsForApi(),
+      });
       setPrompt('');
+      setAttachments([]);
+      setCompactLongText(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : '接管外部会话失败');
     } finally {
@@ -246,8 +550,8 @@ export function WorkbenchPage({
       return;
     }
     const text = prompt.trim();
-    if (!text) {
-      setError('请先输入指令内容。');
+    if (!text && attachments.length === 0) {
+      setError('请先输入指令或粘贴截图。');
       return;
     }
     setBusy(true);
@@ -255,15 +559,22 @@ export function WorkbenchPage({
     try {
       const created = await tasksApi.create({
         projectId: pid,
-        title: text.slice(0, 56),
-        description: text,
+        title: (text || attachments[0]?.name || '新编码任务').slice(0, 56),
+        description: text || '请查看附件图片/文件',
         mode: draftMode,
         harness: draftHarness,
         model: draftModel,
         effort: draftEffort,
         permissionLevel: draftPerm,
       });
+      if (attachments.length > 0) {
+        await tasksApi
+          .sendMessage(created.id, text || '请查看附件图片/文件', stripAttachmentsForApi())
+          .catch(() => {});
+      }
       setPrompt('');
+      setAttachments([]);
+      setCompactLongText(false);
       onTaskCreated(created);
       await onRefreshWorkspace();
     } catch (err) {
@@ -274,6 +585,46 @@ export function WorkbenchPage({
   }
 
   function handleComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    // Keyboard navigation inside slash / @-file popovers
+    if (slashMatches.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setPopoverIdx((i) => (i + 1) % slashMatches.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setPopoverIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        applySlashCommand(slashMatches[popoverIdx] ?? slashMatches[0]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setPrompt('');
+        return;
+      }
+    } else if (atMatch && atMatch.hits.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setPopoverIdx((i) => (i + 1) % atMatch.hits.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setPopoverIdx((i) => (i - 1 + atMatch.hits.length) % atMatch.hits.length);
+        return;
+      }
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+        e.preventDefault();
+        applyAtFile(atMatch.hits[popoverIdx] ?? atMatch.hits[0]);
+        return;
+      }
+    }
+
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       if (selection.kind === 'task' && activeTask) {
@@ -297,20 +648,35 @@ export function WorkbenchPage({
     }
   }
 
-  // Group contiguous task delta events into readable messages
+  // Group contiguous task delta events into readable messages (including persisted image attachments!)
   const taskMessages = useMemo(() => {
     if (!detail || selection.kind !== 'task') return [];
-    const out: Array<{ id: string; role: string; text: string; kind: string }> = [];
+    const out: Array<{
+      id: string;
+      role: string;
+      text: string;
+      kind: string;
+      attachments?: SavedEventAttachment[];
+    }> = [];
     for (const ev of detail.events) {
       const p = ev.payload ?? {};
       if (ev.eventType === 'message') {
         const role = p.role === 'user' ? 'user' : 'assistant';
         const text = String(p.text ?? '');
+        const evAtts = Array.isArray(p.attachments)
+          ? (p.attachments as SavedEventAttachment[])
+          : undefined;
         const last = out[out.length - 1];
-        if (role === 'assistant' && p.delta && last && last.role === 'assistant' && last.kind === 'message') {
+        if (
+          role === 'assistant' &&
+          p.delta &&
+          last &&
+          last.role === 'assistant' &&
+          last.kind === 'message'
+        ) {
           last.text += text;
         } else {
-          out.push({ id: ev.id, role, text, kind: 'message' });
+          out.push({ id: ev.id, role, text, kind: 'message', attachments: evAtts });
         }
       } else if (ev.eventType === 'reasoning') {
         const text = String(p.text ?? '');
@@ -327,22 +693,127 @@ export function WorkbenchPage({
     return out;
   }, [detail, selection.kind]);
 
+  // Imported local history preserved above resumed turns after external takeover
+  const importedHistory = useMemo<ExternalPreviewMessage[]>(() => {
+    if (!activeTask?.sourceRef) return [];
+    const raw = (activeTask.sourceRef as Record<string, unknown>).importedMessages;
+    return Array.isArray(raw) ? (raw as ExternalPreviewMessage[]) : [];
+  }, [activeTask?.sourceRef]);
+
   const activeHost =
-    hosts.find((h) => h.id === (activeTask?.hostId ?? selectedExternal?.hostId ?? draftProject?.hostId ?? selectedHostId)) ??
+    hosts.find(
+      (h) =>
+        h.id ===
+        (activeTask?.hostId ?? selectedExternal?.hostId ?? draftProject?.hostId ?? selectedHostId),
+    ) ??
     hosts.find((h) => !h.revokedAt) ??
     null;
 
+  // Derived active composer parameters across all 3 modes
+  const composerMode: 'task' | 'external' | 'new' =
+    selection.kind === 'task' && activeTask && detail
+      ? 'task'
+      : selection.kind === 'external' && selectedExternal
+        ? 'external'
+        : 'new';
+
+  const currentHarness: HarnessKind =
+    composerMode === 'task' && activeTask
+      ? activeTask.harness
+      : composerMode === 'external' && selectedExternal
+        ? selectedExternal.harness
+        : draftHarness;
+
+  const currentModel =
+    composerMode === 'task' && activeTask
+      ? activeTask.model
+      : composerMode === 'external'
+        ? resumeModel
+        : draftModel;
+
+  const currentEffort =
+    composerMode === 'task' && activeTask
+      ? activeTask.effort || 'high'
+      : composerMode === 'external'
+        ? resumeEffort
+        : draftEffort;
+
+  const currentPerm: PermissionLevel =
+    composerMode === 'task' && activeTask
+      ? activeTask.permissionLevel
+      : composerMode === 'external'
+        ? resumePerm
+        : draftPerm;
+
+  const modelChoices = useMemo(() => {
+    const base = MODEL_PRESETS[currentHarness] ?? MODEL_PRESETS.codex;
+    return currentModel && !base.includes(currentModel) ? [currentModel, ...base] : base;
+  }, [currentHarness, currentModel]);
+
+  const promptLineCount = useMemo(() => (prompt ? prompt.split('\n').length : 0), [prompt]);
+  const isLongPrompt = prompt.length >= 1200 || promptLineCount >= 25;
+
+  function renderExternalMsgCard(m: ExternalPreviewMessage, idx: number, harnessLabel: string) {
+    if (m.role === 'tool' || m.role === 'system') {
+      return (
+        <details key={`extm-${idx}-${m.role}`} className="cc-msg-tool">
+          <summary className="mono">{m.role === 'tool' ? '⚙ 工具调用' : 'ℹ 系统上下文'}</summary>
+          <pre className="mono">{m.text}</pre>
+        </details>
+      );
+    }
+    return (
+      <article key={`extm-${idx}-${m.role}`} className={`cc-msg ${m.role === 'user' ? 'user' : 'assistant'}`}>
+        <div className="cc-msg-role">
+          <span>{m.role === 'user' ? '用户' : harnessLabel.toUpperCase()}</span>
+          {m.timestamp && (
+            <span className="mono" style={{ opacity: 0.6 }}>
+              {new Date(m.timestamp).toLocaleTimeString('zh-CN', {
+                hour: '2-digit',
+                minute: '2-digit',
+                hour12: false,
+              })}
+            </span>
+          )}
+        </div>
+        {m.text && (
+          <MarkdownContent
+            text={m.text}
+            onOpenFilePath={handleOpenFileFromChat}
+            onZoomImage={handleZoomImage}
+          />
+        )}
+        {Array.isArray(m.images) && m.images.length > 0 && (
+          <div className="cc-msg-images">
+            {m.images.map((img, ii) => (
+              <button
+                key={ii}
+                type="button"
+                className="cc-msg-img-card"
+                onClick={() => handleZoomImage(img.dataUrl, `历史图片 #${ii + 1}`)}
+                title="点击放大查看图片"
+              >
+                <img src={img.dataUrl} alt={`历史图片 ${ii + 1}`} />
+              </button>
+            ))}
+          </div>
+        )}
+      </article>
+    );
+  }
+
   return (
     <div className={`cc-ide-workspace ${inspectorOpen ? '' : 'dock-collapsed'}`}>
-      {/* CENTER COLUMN: Unified Session Header + Markdown Feed + Active Bottom Composer */}
+      {/* CENTER COLUMN: Unified Session Header + Rich Markdown Feed + Full Bottom Composer */}
       <section className="cc-center-pane">
-        {selection.kind === 'task' && activeTask && detail ? (
+        {composerMode === 'task' && activeTask && detail ? (
           <>
-            {/* Compact Task Header Bar */}
             <header className="cc-session-bar">
               <div className="cc-session-bar-left">
                 <HarnessBadge kind={activeTask.harness} />
-                <h1 className="cc-session-title">{activeTask.title}</h1>
+                <h1 className="cc-session-title" title={activeTask.title}>
+                  {activeTask.title}
+                </h1>
                 <Badge
                   tone={
                     activeTask.status === 'waiting_approval'
@@ -410,6 +881,11 @@ export function WorkbenchPage({
                 <Banner tone="error">{error}</Banner>
               </div>
             )}
+            {settingsNotice && (
+              <div style={{ padding: '8px 16px 0' }}>
+                <Banner tone="green">{settingsNotice}</Banner>
+              </div>
+            )}
 
             {switchOpen && (
               <div className="cc-switch-strip">
@@ -455,9 +931,18 @@ export function WorkbenchPage({
               </div>
             )}
 
-            {/* Task Conversation Feed */}
+            {/* Task Conversation Feed (preserving imported external history above divider!) */}
             <div className="cc-feed cc-ide-feed">
-              {taskMessages.length === 0 ? (
+              {importedHistory.length > 0 && (
+                <>
+                  {importedHistory.map((im, idx) => renderExternalMsgCard(im, idx, activeTask.harness))}
+                  <div className="cc-history-divider">
+                    <span>以上为接管前本地历史记录 · 以下为接管后实时对话</span>
+                  </div>
+                </>
+              )}
+
+              {taskMessages.length === 0 && importedHistory.length === 0 ? (
                 <div className="cc-feed-empty">
                   任务已就绪（<span className="mono">{activeTask.branchName || activeTask.mode}</span>），在下方输入指令即可继续对话。
                 </div>
@@ -483,7 +968,35 @@ export function WorkbenchPage({
                         <span>{m.role === 'user' ? '你' : activeTask.harness.toUpperCase()}</span>
                         <span className="mono" style={{ opacity: 0.65 }}>{activeTask.model}</span>
                       </div>
-                      <MarkdownContent text={m.text} onOpenFilePath={handleOpenFileFromChat} />
+                      {m.text && (
+                        <MarkdownContent
+                          text={m.text}
+                          onOpenFilePath={handleOpenFileFromChat}
+                          onZoomImage={handleZoomImage}
+                        />
+                      )}
+                      {Array.isArray(m.attachments) && m.attachments.length > 0 && (
+                        <div className="cc-msg-images">
+                          {m.attachments.map((att, ai) =>
+                            att.dataUrl ? (
+                              <button
+                                key={ai}
+                                type="button"
+                                className="cc-msg-img-card"
+                                onClick={() => handleZoomImage(att.dataUrl!, att.name)}
+                                title={`点击放大查看：${att.name || '图片'}`}
+                              >
+                                <img src={att.dataUrl} alt={att.name || 'attachment'} />
+                                <span className="cc-msg-img-name mono">{att.name || 'image'}</span>
+                              </button>
+                            ) : (
+                              <Badge key={ai} tone="blue">
+                                📎 {att.name || 'file'}
+                              </Badge>
+                            ),
+                          )}
+                        </div>
+                      )}
                     </article>
                   ),
                 )
@@ -500,59 +1013,15 @@ export function WorkbenchPage({
               ))}
               <div ref={feedEndRef} />
             </div>
-
-            {/* Bottom Task Composer (first textarea in DOM) */}
-            <div className="cc-ide-composer">
-              {attachments.length > 0 && (
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
-                  {attachments.map((att, idx) => (
-                    <Badge key={idx} tone="blue">{att.name}</Badge>
-                  ))}
-                </div>
-              )}
-              <textarea
-                className="cc-composer-input"
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={handleComposerKeyDown}
-                placeholder={`向 ${activeTask.harness} 发送指令（Cmd/Ctrl + Enter 发送）…`}
-              />
-              <div className="cc-composer-bar">
-                <div className="cc-composer-left">
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    multiple
-                    style={{ display: 'none' }}
-                    onChange={handleAttachFile}
-                  />
-                  <button type="button" className="cc-mini-btn" onClick={() => fileInputRef.current?.click()}>
-                    + 附件
-                  </button>
-                  <span className="cc-composer-chip mono">{activeTask.model} · {activeTask.effort}</span>
-                  <span className="cc-composer-chip">{activeTask.permissionLevel}</span>
-                </div>
-                <div className="cc-composer-right">
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>⌘↵</span>
-                  {activeTask.status === 'running' && (
-                    <Button type="button" size="sm" variant="danger" disabled={busy} onClick={handleInterrupt}>
-                      中断
-                    </Button>
-                  )}
-                  <Button type="button" size="sm" variant="primary" disabled={busy} onClick={handleSendTaskMessage}>
-                    发送
-                  </Button>
-                </div>
-              </div>
-            </div>
           </>
-        ) : selection.kind === 'external' && selectedExternal ? (
+        ) : composerMode === 'external' && selectedExternal ? (
           <>
-            {/* Compact External Local CLI Session Header */}
             <header className="cc-session-bar">
               <div className="cc-session-bar-left">
                 <HarnessBadge kind={(extPreview?.item ?? selectedExternal).harness} />
-                <h1 className="cc-session-title">{(extPreview?.item ?? selectedExternal).title}</h1>
+                <h1 className="cc-session-title" title={(extPreview?.item ?? selectedExternal).title}>
+                  {(extPreview?.item ?? selectedExternal).title}
+                </h1>
                 <Badge tone="default">本地历史</Badge>
                 {(extPreview?.item ?? selectedExternal).activeWriting && (
                   <Badge tone="amber">活跃写入中</Badge>
@@ -607,7 +1076,6 @@ export function WorkbenchPage({
               </div>
             )}
 
-            {/* External Conversation Stream with Full Markdown & Clickable File Chips */}
             <div className="cc-feed cc-ide-feed">
               {extLoading && (!extPreview || extPreview.messages.length === 0) ? (
                 <div className="cc-feed-empty">正在从宿主机实时解析历史对话记录…</div>
@@ -617,66 +1085,13 @@ export function WorkbenchPage({
                 </div>
               ) : (
                 extPreview.messages.map((m, idx) =>
-                  m.role === 'tool' || m.role === 'system' ? (
-                    <details key={`${idx}-${m.role}`} className="cc-msg-tool">
-                      <summary className="mono">
-                        {m.role === 'tool' ? '⚙ 工具调用' : 'ℹ 系统上下文'}
-                      </summary>
-                      <pre className="mono">{m.text}</pre>
-                    </details>
-                  ) : (
-                    <article key={`${idx}-${m.role}`} className={`cc-msg ${m.role === 'user' ? 'user' : 'assistant'}`}>
-                      <div className="cc-msg-role">
-                        <span>{m.role === 'user' ? '用户' : selectedExternal.harness.toUpperCase()}</span>
-                        {m.timestamp && (
-                          <span className="mono" style={{ opacity: 0.6 }}>
-                            {new Date(m.timestamp).toLocaleTimeString('zh-CN', {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                              hour12: false,
-                            })}
-                          </span>
-                        )}
-                      </div>
-                      <MarkdownContent text={m.text} onOpenFilePath={handleOpenFileFromChat} />
-                    </article>
-                  ),
+                  renderExternalMsgCard(m, idx, selectedExternal.harness),
                 )
               )}
-            </div>
-
-            {/* Bottom Seamless Resume-on-Send Composer */}
-            <div className="cc-ide-composer">
-              <textarea
-                className="cc-composer-input"
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={handleComposerKeyDown}
-                placeholder={`继续向该 ${selectedExternal.harness} 历史会话发送指令——发送时将自动原生 Resume 接管到工作台（Cmd/Ctrl + Enter）…`}
-              />
-              <div className="cc-composer-bar">
-                <div className="cc-composer-left">
-                  <span className="cc-composer-chip">原生 Resume 接管</span>
-                  <span className="cc-composer-chip mono">{selectedExternal.externalId.slice(0, 12)}</span>
-                </div>
-                <div className="cc-composer-right">
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>⌘↵</span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="primary"
-                    disabled={busy}
-                    onClick={() => void handleResumeExternalWithPrompt()}
-                  >
-                    {busy ? '接管中…' : '接管并发送'}
-                  </Button>
-                </div>
-              </div>
             </div>
           </>
         ) : (
           <>
-            {/* INLINE NEW SESSION / PROJECT WORKSPACE MODE */}
             <header className="cc-session-bar">
               <div className="cc-session-bar-left">
                 <strong style={{ color: 'var(--ink)', fontSize: 13.5, whiteSpace: 'nowrap', flexShrink: 0 }}>
@@ -703,7 +1118,16 @@ export function WorkbenchPage({
                   )}
                 </select>
                 {draftProject && (
-                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 11.5,
+                      color: 'var(--dim)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
                     {draftProject.repoPath}
                   </span>
                 )}
@@ -739,7 +1163,7 @@ export function WorkbenchPage({
                 </div>
                 <p style={{ margin: 0, fontSize: 12.5, color: 'var(--dim)' }}>
                   {draftProject
-                    ? `右侧已同步挂载 ${draftProject.repoPath} 的实时目录树；在下方直接选择执行器并输入指令即可启动，或从左侧任意历史会话点击进入预览并无缝接管。`
+                    ? `右侧已同步挂载 ${draftProject.repoPath} 的实时目录树；下方支持切换执行器/模型/权限、粘贴长文案与 Ctrl+V 截图、/ 斜杠命令与 @ 检索文件。`
                     : '请点击顶部「同步」自动发现宿主机本地项目，或点击左侧「+」登记本地目录。'}
                 </p>
                 <div className="cc-quick-prompts">
@@ -756,93 +1180,329 @@ export function WorkbenchPage({
                 </div>
               </div>
             </div>
-
-            {/* Bottom Inline New-Session Composer */}
-            <div className="cc-ide-composer">
-              <textarea
-                className="cc-composer-input"
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={handleComposerKeyDown}
-                placeholder={
-                  draftProject
-                    ? `向 ${draftHarness} 下达针对 ${draftProject.name} 的指令（Cmd/Ctrl + Enter 创建并启动）…`
-                    : '输入指令（Cmd/Ctrl + Enter 创建并启动）…'
-                }
-              />
-              <div className="cc-composer-bar">
-                <div className="cc-composer-left">
-                  <select
-                    className="cc-inline-select"
-                    value={draftHarness}
-                    onChange={(e) => {
-                      const next = e.target.value as HarnessKind;
-                      setDraftHarness(next);
-                      setDraftModel(MODEL_DEFAULTS[next].model);
-                      setDraftEffort(MODEL_DEFAULTS[next].effort);
-                    }}
-                    aria-label="选择执行器"
-                  >
-                    <option value="codex">Codex</option>
-                    <option value="claude">Claude Code</option>
-                    <option value="droid">Factory Droid</option>
-                    <option value="antigravity">Antigravity</option>
-                  </select>
-                  <input
-                    className="cc-inline-select mono"
-                    style={{ width: 125 }}
-                    value={draftModel}
-                    onChange={(e) => setDraftModel(e.target.value)}
-                    aria-label="模型名称"
-                  />
-                  <select
-                    className="cc-inline-select"
-                    value={draftEffort}
-                    onChange={(e) => setDraftEffort(e.target.value)}
-                    aria-label="推理强度"
-                  >
-                    <option value="xhigh">xhigh</option>
-                    <option value="high">high</option>
-                    <option value="medium">medium</option>
-                    <option value="low">low</option>
-                  </select>
-                  <select
-                    className="cc-inline-select"
-                    value={draftMode}
-                    onChange={(e) => setDraftMode(e.target.value as WorktreeMode)}
-                    aria-label="目录模式"
-                  >
-                    <option value="worktree">隔离 Worktree</option>
-                    <option value="main_dir">主目录直写</option>
-                  </select>
-                  <select
-                    className="cc-inline-select"
-                    value={draftPerm}
-                    onChange={(e) => setDraftPerm(e.target.value as PermissionLevel)}
-                    aria-label="权限档位"
-                  >
-                    <option value="auto_in_worktree">worktree 内自动</option>
-                    <option value="approve_writes">写操作需审批</option>
-                    <option value="read_only">只读模式</option>
-                    <option value="full_auto">完全放开</option>
-                  </select>
-                </div>
-                <div className="cc-composer-right">
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>⌘↵</span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="primary"
-                    disabled={busy || !draftProject}
-                    onClick={() => void handleCreateInlineSession()}
-                  >
-                    {busy ? '创建中…' : '创建并发送'}
-                  </Button>
-                </div>
-              </div>
-            </div>
           </>
         )}
+
+        {/* UNIFIED FEATURE-COMPLETE BOTTOM COMPOSER (Always first textarea in DOM!) */}
+        <div
+          className={`cc-ide-composer ${dragOver ? 'drag-over' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={handleDrop}
+        >
+          {/* Floating Slash Command Popover */}
+          {slashMatches.length > 0 && (
+            <div className="cc-composer-popover" role="listbox" aria-label="斜杠命令">
+              <div className="cc-popover-head">斜杠命令 · Enter 确认</div>
+              {slashMatches.map((item, idx) => (
+                <button
+                  key={item.cmd}
+                  type="button"
+                  className={`cc-popover-row ${idx === popoverIdx ? 'active' : ''}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySlashCommand(item);
+                  }}
+                >
+                  <span className="mono" style={{ color: 'var(--blue)', fontWeight: 600 }}>
+                    {item.label}
+                  </span>
+                  <span style={{ color: 'var(--dim)', fontSize: 11.5 }}>{item.desc}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Floating @ File Mention Popover */}
+          {atMatch && atMatch.hits.length > 0 && (
+            <div className="cc-composer-popover" role="listbox" aria-label="检索工作区文件">
+              <div className="cc-popover-head">
+                工作区文件检索 ({atMatch.hits.length}) · Enter / Tab 插入引用
+              </div>
+              {atMatch.hits.map((filePath, idx) => (
+                <button
+                  key={filePath}
+                  type="button"
+                  className={`cc-popover-row ${idx === popoverIdx ? 'active' : ''}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applyAtFile(filePath);
+                  }}
+                >
+                  <span className="mono" style={{ color: 'var(--ink)' }}>
+                    📄 {filePath}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Attachment Thumbnail Preview Tray (Images + Files) */}
+          {attachments.length > 0 && (
+            <div className="cc-att-tray" aria-label="已附加文件与图片">
+              {attachments.map((att) => (
+                <div key={att.id} className="cc-att-chip">
+                  {att.previewUrl ? (
+                    <button
+                      type="button"
+                      className="cc-att-thumb-btn"
+                      onClick={() => handleZoomImage(att.previewUrl!, att.name)}
+                      title={`点击预览：${att.name}`}
+                    >
+                      <img src={att.previewUrl} alt={att.name} className="cc-att-thumb" />
+                    </button>
+                  ) : (
+                    <span style={{ fontSize: 14 }}>📎</span>
+                  )}
+                  <div className="cc-att-meta">
+                    <span className="mono cc-att-name" title={att.name}>
+                      {att.name}
+                    </span>
+                    <span className="mono cc-att-size">{formatShortBytes(att.size)}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="cc-att-remove"
+                    aria-label={`移除 ${att.name}`}
+                    onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Long-Text Paste Indicator Bar */}
+          {isLongPrompt && (
+            <div className="cc-longtext-bar">
+              <span className="mono">
+                📄 长文本草稿 · {promptLineCount} 行 · {prompt.length.toLocaleString()} 字符
+              </span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  onClick={() => setCompactLongText((v) => !v)}
+                >
+                  {compactLongText ? '展开编辑' : '折叠紧凑框'}
+                </button>
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  onClick={() => {
+                    setPrompt('');
+                    setCompactLongText(false);
+                  }}
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Textarea (ALWAYS first textarea in DOM for Playwright compatibility!) */}
+          <textarea
+            ref={textareaRef}
+            className={`cc-composer-input ${compactLongText ? 'compact' : ''}`}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            onPaste={handlePaste}
+            onKeyDown={handleComposerKeyDown}
+            placeholder={
+              composerMode === 'external'
+                ? `向 ${currentHarness} 历史会话发送指令（支持 / 斜杠命令、@ 检索文件、Ctrl+V 粘贴截图；发送自动 Resume 接管）…`
+                : `向 ${currentHarness} 发送指令（支持 / 斜杠命令、@ 检索文件、Ctrl+V 粘贴截图，Cmd/Ctrl+Enter 发送）…`
+            }
+          />
+
+          {/* Bottom Control Bar: Model/Effort Switcher + Permission Switcher + Tools + Send */}
+          <div className="cc-composer-bar">
+            <div className="cc-composer-left">
+              {composerMode === 'new' && (
+                <select
+                  className="cc-inline-select"
+                  value={draftHarness}
+                  onChange={(e) => {
+                    const next = e.target.value as HarnessKind;
+                    setDraftHarness(next);
+                    setDraftModel(MODEL_DEFAULTS[next].model);
+                    setDraftEffort(MODEL_DEFAULTS[next].effort);
+                  }}
+                  aria-label="选择执行器"
+                >
+                  <option value="codex">Codex</option>
+                  <option value="claude">Claude Code</option>
+                  <option value="droid">Factory Droid</option>
+                  <option value="antigravity">Antigravity</option>
+                </select>
+              )}
+
+              {/* Live Model Selector (Works in ALL 3 modes!) */}
+              <select
+                className="cc-inline-select mono"
+                value={currentModel}
+                aria-label="切换模型"
+                onChange={(e) => {
+                  const nextModel = e.target.value;
+                  if (composerMode === 'task') {
+                    void handleLiveTaskSettingPatch({ model: nextModel });
+                  } else if (composerMode === 'external') {
+                    setResumeModel(nextModel);
+                  } else {
+                    setDraftModel(nextModel);
+                  }
+                }}
+              >
+                {modelChoices.map((m) => (
+                  <option key={m} value={m}>
+                    ◎ {m}
+                  </option>
+                ))}
+              </select>
+
+              {/* Live Effort Selector (Works in ALL 3 modes!) */}
+              <select
+                className="cc-inline-select"
+                value={currentEffort}
+                aria-label="切换推理强度"
+                onChange={(e) => {
+                  const nextEffort = e.target.value;
+                  if (composerMode === 'task') {
+                    void handleLiveTaskSettingPatch({ effort: nextEffort });
+                  } else if (composerMode === 'external') {
+                    setResumeEffort(nextEffort);
+                  } else {
+                    setDraftEffort(nextEffort);
+                  }
+                }}
+              >
+                <option value="xhigh">推理 · 极高</option>
+                <option value="high">推理 · 高</option>
+                <option value="medium">推理 · 中</option>
+                <option value="low">推理 · 低</option>
+              </select>
+
+              {/* Live Permission Selector (Works in ALL 3 modes!) */}
+              <select
+                className="cc-inline-select"
+                value={currentPerm}
+                aria-label="切换权限档位"
+                onChange={(e) => {
+                  const nextPerm = e.target.value as PermissionLevel;
+                  if (composerMode === 'task') {
+                    void handleLiveTaskSettingPatch({ permissionLevel: nextPerm });
+                  } else if (composerMode === 'external') {
+                    setResumePerm(nextPerm);
+                  } else {
+                    setDraftPerm(nextPerm);
+                  }
+                }}
+              >
+                <option value="auto_in_worktree">● worktree 自动</option>
+                <option value="approve_writes">● 写操作需审批</option>
+                <option value="read_only">● 只读模式</option>
+                <option value="full_auto">● 完全放开</option>
+              </select>
+
+              {composerMode === 'new' && (
+                <select
+                  className="cc-inline-select"
+                  value={draftMode}
+                  onChange={(e) => setDraftMode(e.target.value as WorktreeMode)}
+                  aria-label="目录模式"
+                >
+                  <option value="worktree">隔离 Worktree</option>
+                  <option value="main_dir">主目录直写</option>
+                </select>
+              )}
+
+              {/* Tools: Image/File Upload, @ File Mention, / Slash Command */}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*,.txt,.md,.json,.ts,.tsx,.js,.py,.go,.log,.csv,.pdf"
+                multiple
+                style={{ display: 'none' }}
+                onChange={handleAttachFile}
+              />
+              <button
+                type="button"
+                className="cc-mini-btn"
+                title="上传截图或文件（也支持 Ctrl+V 粘贴或拖拽）"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                + 图片/附件
+              </button>
+              <button
+                type="button"
+                className="cc-mini-btn mono"
+                title="插入 @ 检索工作区文件"
+                onClick={() => {
+                  setPrompt((prev) => (prev && !prev.endsWith(' ') ? `${prev} @` : `${prev}@`));
+                  textareaRef.current?.focus();
+                }}
+              >
+                @ 文件
+              </button>
+              <button
+                type="button"
+                className="cc-mini-btn mono"
+                title="打开 / 斜杠命令"
+                onClick={() => {
+                  setPrompt('/');
+                  textareaRef.current?.focus();
+                }}
+              >
+                / 命令
+              </button>
+            </div>
+
+            <div className="cc-composer-right">
+              {prompt.length > 0 && !isLongPrompt && (
+                <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                  {prompt.length} 字
+                </span>
+              )}
+              <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                ⌘↵
+              </span>
+              {composerMode === 'task' && activeTask?.status === 'running' && (
+                <Button type="button" size="sm" variant="danger" disabled={busy} onClick={handleInterrupt}>
+                  中断
+                </Button>
+              )}
+              {composerMode === 'task' ? (
+                <Button type="button" size="sm" variant="primary" disabled={busy} onClick={handleSendTaskMessage}>
+                  {busy ? '发送中…' : '发送'}
+                </Button>
+              ) : composerMode === 'external' ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  disabled={busy}
+                  onClick={() => void handleResumeExternalWithPrompt()}
+                >
+                  {busy ? '接管中…' : '接管并发送'}
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  disabled={busy || !draftProject}
+                  onClick={() => void handleCreateInlineSession()}
+                >
+                  {busy ? '创建中…' : '创建并发送'}
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
       </section>
 
       {/* RIGHT COLUMN: Contextual Multi-Tab Inspector Dock */}
@@ -854,6 +1514,8 @@ export function WorkbenchPage({
           target={inspectorTarget}
           requestedPreviewPath={requestedPreviewPath}
           onClearRequestedPreview={() => setRequestedPreviewPath(null)}
+          onFilesLoaded={handleFilesLoaded}
+          onZoomImage={handleZoomImage}
           hosts={hosts}
           selectedHostId={selectedHostId}
           tasks={tasks}
@@ -866,6 +1528,28 @@ export function WorkbenchPage({
           onOpenTimeline={onOpenTimeline}
           onSelectTask={(tid) => onSelectSession({ kind: 'task', id: tid })}
         />
+      )}
+
+      {/* Full-Screen Image Lightbox Modal */}
+      {lightbox && (
+        <div
+          role="dialog"
+          aria-label="图片放大预览"
+          className="cc-lightbox-backdrop"
+          onClick={() => setLightbox(null)}
+        >
+          <div className="cc-lightbox-inner" onClick={(e) => e.stopPropagation()}>
+            <div className="cc-lightbox-bar">
+              <span className="mono" style={{ fontSize: 12, color: 'var(--ink)' }}>
+                {lightbox.alt || '图片预览'}
+              </span>
+              <Button type="button" size="sm" variant="ghost" onClick={() => setLightbox(null)}>
+                关闭 (Esc)
+              </Button>
+            </div>
+            <img src={lightbox.src} alt={lightbox.alt || 'preview'} className="cc-lightbox-img" />
+          </div>
+        </div>
       )}
     </div>
   );

@@ -27,7 +27,7 @@ import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engi
 import type { TaskService } from './service.js';
 
 const sendMessageSchema = z.object({
-  prompt: z.string().min(1).max(100_000),
+  prompt: z.string().min(1).max(200_000),
   attachments: z
     .array(
       z.object({
@@ -69,7 +69,7 @@ const switchExecutorSchema = z.object({
 const createTaskSchema = z.object({
   projectId: z.string().min(1),
   title: z.string().min(1).max(200),
-  description: z.string().max(20_000).optional(),
+  description: z.string().max(200_000).optional(),
   mode: z.enum(WORKTREE_MODES).optional(),
   baseBranch: z.string().max(120).optional(),
   harness: z.enum(HARNESS_KINDS).optional(),
@@ -428,6 +428,16 @@ export function createTaskRoutes(
     if (parsed.data.imageBudgetLimit !== undefined) updates.imageBudgetLimit = parsed.data.imageBudgetLimit;
 
     await db.update(tasks).set(updates).where(eq(tasks.id, id));
+    if (sessionService && (parsed.data.model || parsed.data.effort || parsed.data.permissionLevel)) {
+      const latest = await sessionService.getLatestSession(id);
+      if (latest) {
+        const sesUpd: Record<string, unknown> = {};
+        if (parsed.data.model) sesUpd.model = parsed.data.model;
+        if (parsed.data.effort) sesUpd.effort = parsed.data.effort;
+        if (parsed.data.permissionLevel) sesUpd.permissionLevel = parsed.data.permissionLevel;
+        await db.update(sessions).set(sesUpd).where(eq(sessions.id, latest.id));
+      }
+    }
     await recordAudit(db, {
       actor: auth.user.username,
       action: 'task.settings.updated',

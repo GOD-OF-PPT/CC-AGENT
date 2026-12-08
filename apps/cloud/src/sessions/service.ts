@@ -94,10 +94,16 @@ export class SessionService {
       handoffSummary: opts.handoffSummary ?? null,
     });
 
-    // Persist initial user prompt into host_events (negative/virtual seq? No — use a client event record or emit directly)
+    // Persist initial user prompt (including image/file attachment previews) into host_events
     const prompt = opts.initialPrompt ?? task.description;
-    if (prompt && prompt.trim() !== '') {
-      await this.recordUserMessageEvent(task.hostId, task.id, sessionId, prompt);
+    if ((prompt && prompt.trim() !== '') || (opts.attachments && opts.attachments.length > 0)) {
+      await this.recordUserMessageEvent(
+        task.hostId,
+        task.id,
+        sessionId,
+        prompt || '（附件消息）',
+        opts.attachments,
+      );
     }
 
     try {
@@ -181,7 +187,7 @@ export class SessionService {
       return { sessionId: created.id };
     }
 
-    await this.recordUserMessageEvent(task.hostId, task.id, latest.id, prompt);
+    await this.recordUserMessageEvent(task.hostId, task.id, latest.id, prompt, attachments);
 
     try {
       await this.hub.requestHost(
@@ -438,9 +444,34 @@ export class SessionService {
     taskId: string,
     sessionId: string,
     text: string,
+    attachments?: AttachmentPayload[],
   ): Promise<void> {
     // Use negative monotonic timestamp-based seq so user messages never collide with positive host seqs
     const virtualSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
+    const savedAttachments =
+      Array.isArray(attachments) && attachments.length > 0
+        ? attachments.slice(0, 8).map((att) => {
+            const isImg = att.mimeType.toLowerCase().startsWith('image/');
+            if (isImg && att.dataBase64 && att.dataBase64.length <= 5_500_000) {
+              return {
+                name: att.name,
+                mimeType: att.mimeType,
+                dataUrl: `data:${att.mimeType};base64,${att.dataBase64}`,
+              };
+            }
+            return {
+              name: att.name,
+              mimeType: att.mimeType,
+            };
+          })
+        : undefined;
+
+    const payload: Record<string, unknown> = {
+      role: 'user',
+      text,
+      ...(savedAttachments ? { attachments: savedAttachments } : {}),
+    };
+
     await this.db.insert(hostEvents).values({
       id: `uev_${crypto.randomUUID().replace(/-/g, '')}`,
       hostId,
@@ -448,7 +479,7 @@ export class SessionService {
       sessionId,
       taskId,
       eventType: 'message',
-      payloadJson: { role: 'user', text },
+      payloadJson: payload,
     });
     this.hub.broadcastToClients(
       createWSFrame('host.event', {
@@ -458,7 +489,7 @@ export class SessionService {
         taskId,
         eventType: 'message',
         ts: new Date().toISOString(),
-        payload: { role: 'user', text },
+        payload,
       }),
     );
   }

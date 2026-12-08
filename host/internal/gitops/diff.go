@@ -1,7 +1,10 @@
 package gitops
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -299,7 +302,27 @@ func ListFiles(worktreePath, subPath string) ([]FileEntry, error) {
 	return out, nil
 }
 
-// ReadFile reads a text file safely confined inside worktreePath (max 512KB).
+func imageMimeType(path string) (string, bool) {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png":
+		return "image/png", true
+	case ".jpg", ".jpeg":
+		return "image/jpeg", true
+	case ".gif":
+		return "image/gif", true
+	case ".webp":
+		return "image/webp", true
+	case ".bmp":
+		return "image/bmp", true
+	case ".ico":
+		return "image/x-icon", true
+	default:
+		return "", false
+	}
+}
+
+// ReadFile reads a text, JSONL (head+tail for >2MB transcripts), or binary image file
+// safely confined inside worktreePath.
 func ReadFile(worktreePath, relPath string) (map[string]any, error) {
 	absWT, err := filepath.Abs(worktreePath)
 	if err != nil {
@@ -316,16 +339,86 @@ func ReadFile(worktreePath, relPath string) (map[string]any, error) {
 	if st.IsDir() {
 		return nil, errors.New("target is a directory")
 	}
-	const maxBytes = 512 * 1024
-	truncated := st.Size() > maxBytes
+
+	// Binary image preview (up to 8MB, returned as base64)
+	if mime, ok := imageMimeType(target); ok {
+		const maxImgBytes = 8 * 1024 * 1024
+		if st.Size() > maxImgBytes {
+			return nil, errors.New("image exceeds 8MB preview limit")
+		}
+		raw, err := os.ReadFile(target)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"path":      filepath.ToSlash(relPath),
+			"content":   base64.StdEncoding.EncodeToString(raw),
+			"size":      st.Size(),
+			"truncated": false,
+			"isBase64":  true,
+			"mimeType":  mime,
+		}, nil
+	}
+
 	f, err := os.Open(target)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 
+	// Large JSONL transcript files: keep first 128KB (session_meta / opening prompt)
+	// + last 2MB (latest conversation turns & final report), aligned on newline boundaries.
+	if strings.HasSuffix(strings.ToLower(target), ".jsonl") {
+		const maxJsonlDirect = 2 * 1024 * 1024
+		if st.Size() <= maxJsonlDirect {
+			raw, err := io.ReadAll(f)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"path":      filepath.ToSlash(relPath),
+				"content":   string(raw),
+				"size":      st.Size(),
+				"truncated": false,
+			}, nil
+		}
+		const headBytes = 128 * 1024
+		const tailBytes = 2 * 1024 * 1024
+		headBuf := make([]byte, headBytes)
+		hn, _ := io.ReadFull(f, headBuf)
+		headChunk := headBuf[:hn]
+		if idx := bytes.LastIndexByte(headChunk, '\n'); idx > 0 {
+			headChunk = headChunk[:idx+1]
+		}
+		tailOffset := st.Size() - tailBytes
+		if tailOffset < int64(hn) {
+			tailOffset = int64(hn)
+		}
+		tailLen := int(st.Size() - tailOffset)
+		tailBuf := make([]byte, tailLen)
+		tn, _ := f.ReadAt(tailBuf, tailOffset)
+		tailChunk := tailBuf[:tn]
+		if idx := bytes.IndexByte(tailChunk, '\n'); idx >= 0 && idx+1 < len(tailChunk) {
+			tailChunk = tailChunk[idx+1:]
+		}
+		combined := make([]byte, 0, len(headChunk)+1+len(tailChunk))
+		combined = append(combined, headChunk...)
+		if len(combined) > 0 && combined[len(combined)-1] != '\n' {
+			combined = append(combined, '\n')
+		}
+		combined = append(combined, tailChunk...)
+		return map[string]any{
+			"path":      filepath.ToSlash(relPath),
+			"content":   string(combined),
+			"size":      st.Size(),
+			"truncated": true,
+		}, nil
+	}
+
+	const maxBytes = 1024 * 1024
+	truncated := st.Size() > maxBytes
 	buf := make([]byte, min(int(st.Size()), maxBytes))
-	n, _ := f.Read(buf)
+	n, _ := io.ReadFull(f, buf)
 	return map[string]any{
 		"path":      filepath.ToSlash(relPath),
 		"content":   string(buf[:n]),
