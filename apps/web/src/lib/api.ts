@@ -3,6 +3,7 @@ import type {
   CanonicalToolEventPayload,
   CLIProbeInfo,
   ComposerChipPayload,
+  GitBranchItem,
   GitDiffFile,
   HarnessKind,
   HarnessModelCatalog,
@@ -26,6 +27,7 @@ export type FileSearchMatch = WorktreeFileMatch;
 export type ThreadCheckpointItem = ThreadCheckpointPayload;
 export type WorktreeConfigInspectionItem = WorktreeConfigInspection;
 export type WorktreeSetupProgressItem = WorktreeSetupProgressEvent;
+export type GitBranchListItem = GitBranchItem;
 
 export interface UserPreferences {
   theme: 'dark' | 'light';
@@ -549,6 +551,11 @@ export const projectsApi = {
       `/api/projects/${encodeURIComponent(id)}/worktree-config`,
     );
   },
+  branches(id: string) {
+    return apiFetch<{ branches: GitBranchListItem[]; source: 'live' | 'fallback' }>(
+      `/api/projects/${encodeURIComponent(id)}/branches`,
+    );
+  },
   approveWorktreeSetup(id: string, setupHash: string) {
     return apiFetch<WorktreeConfigInspectionItem>(
       `/api/projects/${encodeURIComponent(id)}/worktree-config/approve`,
@@ -577,6 +584,7 @@ export const tasksApi = {
     title: string;
     description?: string;
     mode?: WorktreeMode;
+    baseBranch?: string;
     harness?: HarnessKind;
     model?: string;
     effort?: string;
@@ -796,6 +804,23 @@ export const tasksApi = {
       refName: string;
       conversationMode: 'native_rollback' | 'portable_handoff_reset';
     }>(`/api/threads/${encodeURIComponent(id)}/rewind`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  resetContext(id: string, action: 'compact' | 'clear') {
+    return apiFetch<{
+      ok: true;
+      action: 'compact' | 'clear';
+      sessionId?: string;
+      estimatedTokens?: number;
+    }>(`/api/tasks/${encodeURIComponent(id)}/context`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    });
+  },
+  fork(id: string, payload: { fromEventId?: string; title?: string } = {}) {
+    return apiFetch<TaskItem>(`/api/tasks/${encodeURIComponent(id)}/fork`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });

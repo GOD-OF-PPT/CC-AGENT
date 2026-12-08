@@ -2,6 +2,7 @@ import type {
   ApprovalDecisionKind,
   CanonicalToolEventPayload,
   HarnessKind,
+  WorktreeMode,
 } from '@cc-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
@@ -22,7 +23,10 @@ import {
 } from '../../lib/modelCatalog';
 import type { CloudWSClient } from '../../lib/ws';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
+import { AssistantMessageActions, UserMessageActions } from './timeline/MessageActions';
 import { MessageRail, type MessageRailItem } from './timeline/MessageRail';
+import { SelectionToolbar } from './timeline/SelectionToolbar';
+import { TextPreviewModal, type TextPreviewTarget } from './timeline/TextPreviewModal';
 import { TimelineFindBar } from './timeline/TimelineFindBar';
 import { parseFileLineRef, sortEventsChronologically } from './timeline/timelineModel';
 import { useTimelineFollow } from './timeline/useTimelineFollow';
@@ -776,11 +780,58 @@ function ResolvedApprovalReceipt({
   );
 }
 
+function CollapsibleUserBody({
+  blockId,
+  text,
+  forceExpand,
+  onOpenFilePath,
+  onZoomImage,
+}: {
+  blockId: string;
+  text: string;
+  forceExpand: boolean;
+  onOpenFilePath: (filePath: string, line?: number) => void;
+  onZoomImage: (src: string, alt?: string) => void;
+}) {
+  const lineCount = text.split('\n').length;
+  const shouldFold = text.length > 1200 || lineCount > 18;
+  const [expanded, setExpanded] = useState(false);
+  const isCollapsed = shouldFold && !expanded && !forceExpand;
+
+  return (
+    <div className="v3-user-body-wrap">
+      <div
+        data-msg-body={blockId}
+        className={isCollapsed ? 'v3-user-body-collapsed' : undefined}
+      >
+        <MarkdownContent
+          text={text}
+          onOpenFilePath={onOpenFilePath}
+          onZoomImage={onZoomImage}
+        />
+      </div>
+      {shouldFold && !forceExpand && (
+        <div className="v3-user-fold-bar">
+          <button
+            type="button"
+            className="cc-mini-btn"
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? '收起' : `展开全文 (${lineCount} 行)`}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export interface ConversationTimelineProps {
   blocks: TimelineBlock[];
   viewMode: TimelineViewMode;
   threadKey?: string;
   taskId?: string | null;
+  taskMode?: WorktreeMode;
+  checkpoints?: ThreadCheckpointItem[];
   harness: HarnessKind;
   isRunning?: boolean;
   ws?: CloudWSClient | null;
@@ -792,7 +843,14 @@ export interface ConversationTimelineProps {
   onSelectThread?: (taskId: string) => void;
   onOpenTurnDiff?: (turnSeq: number) => void;
   onZoomImage: (src: string, alt?: string) => void;
-  onQuoteText?: (snippet: string) => void;
+  onQuoteText?: (snippet: string, blockId?: string) => void;
+  onReplyMessage?: (blockId: string, text: string) => void;
+  onRewindAndEdit?: (
+    turnSeq: number,
+    restoreFiles: boolean,
+    restoreDraft: { text: string; chips?: ComposerChipItem[] },
+  ) => Promise<void>;
+  onForkFromEvent?: (eventId: string) => Promise<void>;
   onJumpToBlock?: (blockId: string) => void;
   scrollRef?: RefObject<HTMLDivElement | null>;
   feedEndRef?: RefObject<HTMLDivElement | null>;
@@ -803,6 +861,8 @@ export function ConversationTimeline({
   viewMode,
   threadKey = 'default',
   taskId,
+  taskMode,
+  checkpoints = [],
   harness,
   isRunning = false,
   ws,
@@ -815,13 +875,15 @@ export function ConversationTimeline({
   onOpenTurnDiff,
   onZoomImage,
   onQuoteText,
+  onReplyMessage,
+  onRewindAndEdit,
+  onForkFromEvent,
   onJumpToBlock,
   scrollRef: externalScrollRef,
   feedEndRef,
 }: ConversationTimelineProps) {
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [quoteSel, setQuoteSel] = useState<{ blockId: string; text: string } | null>(null);
   const [findOpen, setFindOpen] = useState(false);
+  const [previewTextAtt, setPreviewTextAtt] = useState<TextPreviewTarget | null>(null);
 
   const internalScrollRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = externalScrollRef ?? internalScrollRef;
@@ -889,23 +951,26 @@ export function ConversationTimeline({
     return { latestReasoningText: lastReasoning, lastUserMessageTs: lastUserTs };
   }, [blocks]);
 
-  function copyMessage(id: string, text: string) {
-    void navigator.clipboard?.writeText(text);
-    setCopiedId(id);
-    window.setTimeout(() => {
-      setCopiedId((cur) => (cur === id ? null : cur));
-    }, 1500);
-  }
-
-  function handleAssistantSelection(blockId: string) {
-    if (!onQuoteText) return;
-    const raw = window.getSelection()?.toString().trim() ?? '';
-    if (raw.length >= 6 && raw.length <= 1600) {
-      setQuoteSel({ blockId, text: raw });
-    } else if (quoteSel?.blockId === blockId) {
-      setQuoteSel(null);
+  const latestAssistantBlockId = useMemo(() => {
+    for (let i = visibleBlocks.length - 1; i >= 0; i--) {
+      const b = visibleBlocks[i];
+      if (b.type === 'message' && b.role === 'assistant') return b.id;
     }
-  }
+    return null;
+  }, [visibleBlocks]);
+
+  const scrollBlockToTop = useCallback(
+    (blockId: string) => {
+      const root = scrollRef.current;
+      if (!root) return;
+      const selector = `[data-block-id="${typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(blockId) : blockId}"]`;
+      const el = root.querySelector<HTMLElement>(selector);
+      el?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    },
+    [scrollRef],
+  );
+
+  const isTaskMode = Boolean(taskId);
 
   return (
     <div className="v3-timeline-host">
@@ -1105,8 +1170,10 @@ export function ConversationTimeline({
                     </div>
                   )}
                   {block.text && (
-                    <MarkdownContent
+                    <CollapsibleUserBody
+                      blockId={block.id}
                       text={block.text}
+                      forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
                     />
@@ -1140,6 +1207,23 @@ export function ConversationTimeline({
                             <img src={att.dataUrl} alt={att.name || 'attachment'} />
                             <span className="cc-msg-img-name mono">{att.name || 'image'}</span>
                           </button>
+                        ) : typeof att.textContent === 'string' ? (
+                          <button
+                            key={ai}
+                            type="button"
+                            className="v3-msg-chip clickable mono"
+                            title={`点击预览文本附件：${att.name || 'file'}`}
+                            onClick={() =>
+                              setPreviewTextAtt({
+                                name: att.name || 'attachment.txt',
+                                content: att.textContent!,
+                                truncated: att.textTruncated,
+                              })
+                            }
+                          >
+                            <span>📄</span>
+                            <span>{att.name || 'file'}</span>
+                          </button>
                         ) : (
                           <Badge key={ai} tone="blue">
                             📎 {att.name || 'file'}
@@ -1148,6 +1232,18 @@ export function ConversationTimeline({
                       )}
                     </div>
                   )}
+                  <UserMessageActions
+                    blockId={block.id}
+                    text={block.text}
+                    chips={block.chips}
+                    timestamp={block.timestamp}
+                    isTaskMode={isTaskMode}
+                    taskMode={taskMode}
+                    isRunning={isRunning}
+                    checkpoints={checkpoints}
+                    onReply={onReplyMessage}
+                    onRewindAndEdit={onRewindAndEdit}
+                  />
                 </article>
               );
             }
@@ -1157,44 +1253,20 @@ export function ConversationTimeline({
                 key={block.id}
                 data-block-id={block.id}
                 className="v3-msg-assistant"
-                onMouseUp={() => handleAssistantSelection(block.id)}
               >
                 <div className="v3-msg-assistant-head">
                   <HarnessBadge kind={block.harness ?? harness} />
                   {block.model && <span className="v3-msg-model mono">{block.model}</span>}
                   {timeStr && <span className="v3-msg-time mono">{timeStr}</span>}
-                  {onQuoteText && quoteSel?.blockId === block.id && (
-                    <button
-                      type="button"
-                      className="v3-quote-pill"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => {
-                        onQuoteText(quoteSel.text);
-                        setQuoteSel(null);
-                        window.getSelection()?.removeAllRanges();
-                      }}
-                      title="将选中的文本作为引用 Chip 插入底部输入框"
-                    >
-                      ❝ 引用选中内容
-                    </button>
-                  )}
-                  {block.text && (
-                    <button
-                      type="button"
-                      className="v3-msg-copy-btn"
-                      onClick={() => copyMessage(block.id, block.text)}
-                      title="复制本条回复"
-                    >
-                      {copiedId === block.id ? '已复制' : '复制'}
-                    </button>
-                  )}
                 </div>
                 {block.text && (
-                  <MarkdownContent
-                    text={block.text}
-                    onOpenFilePath={onOpenFilePath}
-                    onZoomImage={onZoomImage}
-                  />
+                  <div data-msg-body={block.id}>
+                    <MarkdownContent
+                      text={block.text}
+                      onOpenFilePath={onOpenFilePath}
+                      onZoomImage={onZoomImage}
+                    />
+                  </div>
                 )}
                 {Array.isArray(block.images) && block.images.length > 0 && (
                   <div className="cc-msg-images">
@@ -1211,6 +1283,15 @@ export function ConversationTimeline({
                     ))}
                   </div>
                 )}
+                <AssistantMessageActions
+                  blockId={block.id}
+                  text={block.text}
+                  isLatest={block.id === latestAssistantBlockId}
+                  isTaskMode={isTaskMode}
+                  onReply={onReplyMessage}
+                  onScrollToTop={() => scrollBlockToTop(block.id)}
+                  onForkFromEvent={onForkFromEvent}
+                />
               </article>
             );
           })
@@ -1230,6 +1311,18 @@ export function ConversationTimeline({
         items={railItems}
         scrollRef={scrollRef}
         onJumpToBlock={handleJumpInternal}
+      />
+
+      {onQuoteText && (
+        <SelectionToolbar
+          scrollRef={scrollRef}
+          onCite={(blockId, snippet) => onQuoteText(snippet, blockId)}
+        />
+      )}
+
+      <TextPreviewModal
+        target={previewTextAtt}
+        onClose={() => setPreviewTextAtt(null)}
       />
 
       {!isFollowing && visibleBlocks.length > 0 && (

@@ -1,0 +1,227 @@
+import type { WorktreeMode } from '@cc-agent/protocol';
+import { useState } from 'react';
+import type { ComposerChipItem, ThreadCheckpointItem } from '../../../lib/api';
+
+export function findPrecedingCheckpoint(
+  checkpoints: ReadonlyArray<ThreadCheckpointItem>,
+  messageTimestamp?: string,
+): ThreadCheckpointItem | null {
+  if (!messageTimestamp || checkpoints.length === 0) return null;
+  const msgMs = Date.parse(messageTimestamp);
+  if (!Number.isFinite(msgMs)) return null;
+
+  let best: ThreadCheckpointItem | null = null;
+  let bestMs = -Infinity;
+  for (const cp of checkpoints) {
+    const cpMs = Date.parse(cp.createdAt);
+    if (!Number.isFinite(cpMs)) continue;
+    if (cpMs < msgMs && (cpMs > bestMs || (cpMs === bestMs && (!best || cp.turnSeq > best.turnSeq)))) {
+      best = cp;
+      bestMs = cpMs;
+    }
+  }
+  return best;
+}
+
+export function UserMessageActions({
+  blockId,
+  text,
+  chips,
+  timestamp,
+  isTaskMode,
+  taskMode,
+  isRunning,
+  checkpoints,
+  onReply,
+  onRewindAndEdit,
+}: {
+  blockId: string;
+  text: string;
+  chips?: ComposerChipItem[];
+  timestamp?: string;
+  isTaskMode: boolean;
+  taskMode?: WorktreeMode;
+  isRunning: boolean;
+  checkpoints: ReadonlyArray<ThreadCheckpointItem>;
+  onReply?: (blockId: string, text: string) => void;
+  onRewindAndEdit?: (
+    turnSeq: number,
+    restoreFiles: boolean,
+    restoreDraft: { text: string; chips?: ComposerChipItem[] },
+  ) => Promise<void>;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const targetCp = isTaskMode ? findPrecedingCheckpoint(checkpoints, timestamp) : null;
+  const rewindDisabled = isRunning || !targetCp || busy;
+  const rewindTitle = isRunning
+    ? '任务运行中，请先中断后再回退'
+    : !targetCp
+      ? '首条消息或旧版 host 无前置检查点，可改用 Fork'
+      : `回退至检查点 #${targetCp.turnSeq}（${targetCp.label || '快照'}）并填回输入框重编`;
+
+  async function runRewind(restoreFiles: boolean) {
+    if (!targetCp || !onRewindAndEdit) return;
+    setBusy(true);
+    try {
+      await onRewindAndEdit(targetCp.turnSeq, restoreFiles, { text, chips });
+      setConfirmOpen(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className={`v3-msg-actions user ${confirmOpen ? 'open' : ''}`}>
+      {text && (
+        <button
+          type="button"
+          className="v3-msg-act-btn"
+          title="复制用户消息"
+          onClick={() => {
+            void navigator.clipboard?.writeText(text);
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 1400);
+          }}
+        >
+          {copied ? '已复制' : '复制'}
+        </button>
+      )}
+      {text && onReply && (
+        <button
+          type="button"
+          className="v3-msg-act-btn"
+          title="引用此条消息并回复"
+          onClick={() => onReply(blockId, text)}
+        >
+          回复
+        </button>
+      )}
+      {isTaskMode && onRewindAndEdit && (
+        <div className="v3-rewind-inline-wrap">
+          <button
+            type="button"
+            className="v3-msg-act-btn"
+            disabled={rewindDisabled}
+            title={rewindTitle}
+            onClick={() => setConfirmOpen((v) => !v)}
+          >
+            ⏪ 回退重编
+          </button>
+          {confirmOpen && targetCp && (
+            <div className="v3-rewind-confirm-pop" role="dialog" aria-label="确认从此消息回退重编">
+              <div className="v3-rewind-confirm-title">
+                回退至 #{targetCp.turnSeq}（{targetCp.label || '前置快照'}）并回填草稿？
+              </div>
+              <div className="v3-rewind-confirm-btns">
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  disabled={busy}
+                  onClick={() => void runRewind(false)}
+                >
+                  仅回退对话
+                </button>
+                <button
+                  type="button"
+                  className="cc-mini-btn v3-danger-mini"
+                  disabled={busy || taskMode !== 'worktree'}
+                  title={taskMode !== 'worktree' ? '主目录直写模式禁止回滚文件' : '同时恢复工作区文件至该检查点'}
+                  onClick={() => void runRewind(true)}
+                >
+                  对话 + 文件
+                </button>
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  disabled={busy}
+                  onClick={() => setConfirmOpen(false)}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function AssistantMessageActions({
+  blockId,
+  text,
+  isLatest,
+  isTaskMode,
+  onReply,
+  onScrollToTop,
+  onForkFromEvent,
+}: {
+  blockId: string;
+  text: string;
+  isLatest: boolean;
+  isTaskMode: boolean;
+  onReply?: (blockId: string, text: string) => void;
+  onScrollToTop: () => void;
+  onForkFromEvent?: (eventId: string) => Promise<void>;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [forking, setForking] = useState(false);
+
+  return (
+    <div className={`v3-msg-actions assistant ${isLatest ? 'always-visible' : ''}`}>
+      {text && (
+        <button
+          type="button"
+          className="v3-msg-act-btn"
+          title="复制本条回复"
+          onClick={() => {
+            void navigator.clipboard?.writeText(text);
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 1400);
+          }}
+        >
+          {copied ? '已复制' : '复制'}
+        </button>
+      )}
+      {text && onReply && (
+        <button
+          type="button"
+          className="v3-msg-act-btn"
+          title="引用回复此条内容"
+          onClick={() => onReply(blockId, text)}
+        >
+          回复
+        </button>
+      )}
+      <button
+        type="button"
+        className="v3-msg-act-btn"
+        title="将本条回复滚动至视口顶部"
+        onClick={onScrollToTop}
+      >
+        ↑ 滚到顶部
+      </button>
+      {isTaskMode && onForkFromEvent && (
+        <button
+          type="button"
+          className="v3-msg-act-btn"
+          disabled={forking}
+          title="从此条回复分叉出独立 Worktree 新会话"
+          onClick={async () => {
+            setForking(true);
+            try {
+              await onForkFromEvent(blockId);
+            } finally {
+              setForking(false);
+            }
+          }}
+        >
+          {forking ? '分叉中…' : '⑂ 从此分叉'}
+        </button>
+      )}
+    </div>
+  );
+}

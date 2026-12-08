@@ -7,6 +7,7 @@ import {
   saveThreadAttachmentsImmediate,
   saveThreadTextAndChips,
 } from '../composer/composerDraftStore';
+import { findPrecedingCheckpoint } from './MessageActions';
 import { parseFileLineRef, sortEventsChronologically } from './timelineModel';
 
 describe('Stage 2 P0 pure helpers: chronology, file:line parsing & draft isolation', () => {
@@ -76,5 +77,38 @@ describe('Stage 2 P0 pure helpers: chronology, file:line parsing & draft isolati
     expect(finalAtts).toHaveLength(1);
     expect(finalAtts[0]?.id).toBe('real1');
     clearThreadFullDraft(k);
+  });
+
+  it('finds strictly preceding checkpoint for user message rewind-and-edit', () => {
+    const cps = [
+      {
+        id: 'cp0',
+        taskId: 't1',
+        turnSeq: 0,
+        refName: 'refs/cc-agent/checkpoints/t1/0',
+        baseCommit: 'a',
+        authoredFiles: [],
+        additions: 0,
+        deletions: 0,
+        status: 'ready',
+        createdAt: '2026-12-08T10:00:05Z',
+      },
+      {
+        id: 'cp1',
+        taskId: 't1',
+        turnSeq: 1,
+        refName: 'refs/cc-agent/checkpoints/t1/1',
+        baseCommit: 'a',
+        authoredFiles: ['a.ts'],
+        additions: 5,
+        deletions: 1,
+        status: 'ready',
+        createdAt: '2026-12-08T10:01:00Z',
+      },
+    ];
+    // First message at 10:00:00 has no earlier checkpoint
+    expect(findPrecedingCheckpoint(cps, '2026-12-08T10:00:00Z')).toBeNull();
+    // Second message at 10:01:30 resolves turn 1 checkpoint
+    expect(findPrecedingCheckpoint(cps, '2026-12-08T10:01:30Z')?.turnSeq).toBe(1);
   });
 });

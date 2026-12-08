@@ -1097,29 +1097,60 @@ export function Composer({
         </div>
       )}
 
-      {/* Structured Context Chips Strip (`@file`, `@会话`, `❝ 引用`) */}
+      {/* Structured Context Chips Strip (`@file`, `@会话`, `❝ 引用`, `↩ 回复`, `/skill`) */}
       {chips.length > 0 && (
         <div className="v3-chip-strip" aria-label="已附加结构化上下文引用">
-          {chips.map((chip) => (
-            <span
-              key={chip.id}
-              className={`v3-ctx-chip kind-${chip.kind}`}
-              title={chip.value}
-            >
-              <span className="v3-ctx-chip-icon">
-                {chip.kind === 'file' ? '@' : chip.kind === 'thread' ? '◈' : '❝'}
-              </span>
-              <span className="v3-ctx-chip-label mono">{chip.label}</span>
-              <button
-                type="button"
-                className="v3-ctx-chip-remove"
-                aria-label={`移除引用 ${chip.label}`}
-                onClick={() => onChangeChips((prev) => prev.filter((c) => c.id !== chip.id))}
+          {chips.map((chip) => {
+            const jumpBlockId =
+              (chip.kind === 'quote' || chip.kind === 'reply') && chip.id.includes('::')
+                ? chip.id.split('::')[1]
+                : undefined;
+            const icon =
+              chip.kind === 'file'
+                ? '@'
+                : chip.kind === 'folder'
+                  ? '📁'
+                  : chip.kind === 'thread'
+                    ? '◈'
+                    : chip.kind === 'skill'
+                      ? '/'
+                      : chip.kind === 'review_comment'
+                        ? '✎'
+                        : chip.kind === 'reply'
+                          ? '↩'
+                          : '❝';
+            return (
+              <span
+                key={chip.id}
+                className={`v3-ctx-chip kind-${chip.kind}`}
+                title={jumpBlockId ? `${chip.value || chip.label}\n（点击跳回原消息）` : chip.value || chip.label}
               >
-                ×
-              </button>
-            </span>
-          ))}
+                {jumpBlockId && onJumpToBlock ? (
+                  <button
+                    type="button"
+                    className="v3-ctx-chip-jump"
+                    onClick={() => onJumpToBlock(jumpBlockId)}
+                  >
+                    <span className="v3-ctx-chip-icon">{icon}</span>
+                    <span className="v3-ctx-chip-label mono">{chip.label}</span>
+                  </button>
+                ) : (
+                  <>
+                    <span className="v3-ctx-chip-icon">{icon}</span>
+                    <span className="v3-ctx-chip-label mono">{chip.label}</span>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="v3-ctx-chip-remove"
+                  aria-label={`移除引用 ${chip.label}`}
+                  onClick={() => onChangeChips((prev) => prev.filter((c) => c.id !== chip.id))}
+                >
+                  ×
+                </button>
+              </span>
+            );
+          })}
         </div>
       )}
 

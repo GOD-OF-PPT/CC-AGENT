@@ -445,23 +445,95 @@ export function WorkbenchPage({
   }, []);
 
   const handleQuoteText = useCallback(
-    (snippet: string) => {
+    (snippet: string, blockId?: string) => {
       const trimmed = snippet.trim();
       if (!trimmed) return;
+      const rand = Math.random().toString(36).slice(2, 7);
+      const id = blockId ? `quote::${blockId}::${rand}` : `quote-${Date.now()}-${rand}`;
       setChips((prev) =>
         [
           ...prev,
           {
-            id: `quote-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            id,
             kind: 'quote' as const,
             label: trimmed.length > 36 ? `${trimmed.slice(0, 36)}…` : trimmed,
-            value: trimmed,
+            value: trimmed.slice(0, 3800),
           },
         ].slice(0, 12),
       );
       showTransientNotice('已将选中文本作为引用 Chip 插入输入框');
     },
     [showTransientNotice],
+  );
+
+  const handleReplyMessage = useCallback(
+    (blockId: string, text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      const rand = Math.random().toString(36).slice(2, 7);
+      const preview = trimmed.replace(/\s+/g, ' ').slice(0, 30);
+      setChips((prev) =>
+        [
+          ...prev,
+          {
+            id: `reply::${blockId}::${rand}`,
+            kind: 'reply' as const,
+            label: `回复: ${preview}${trimmed.length > 30 ? '…' : ''}`,
+            value: trimmed.slice(0, 1600),
+          },
+        ].slice(0, 12),
+      );
+      showTransientNotice('已添加消息回复引用（点击 Chip 可跳回原消息）');
+    },
+    [showTransientNotice],
+  );
+
+  const handleRewindAndEdit = useCallback(
+    async (
+      turnSeq: number,
+      restoreFiles: boolean,
+      restoreDraft: { text: string; chips?: ComposerChipItem[] },
+    ) => {
+      if (!activeTask) return;
+      setBusy(true);
+      setError(null);
+      try {
+        const res = await tasksApi.rewind(activeTask.id, { turnSeq, restoreFiles });
+        setPrompt(restoreDraft.text);
+        setChips(Array.isArray(restoreDraft.chips) ? restoreDraft.chips : []);
+        showTransientNotice(
+          restoreFiles
+            ? `已回退至检查点 #${res.turnSeq}（恢复 ${res.restoredFiles} 个文件），原指令已回填输入框`
+            : `已仅回退对话至检查点 #${res.turnSeq}，原指令已回填输入框`,
+        );
+        await onRefreshDetail();
+        await onRefreshWorkspace();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '回退重编失败');
+      } finally {
+        setBusy(false);
+      }
+    },
+    [activeTask, onRefreshDetail, onRefreshWorkspace, showTransientNotice],
+  );
+
+  const handleForkFromEvent = useCallback(
+    async (eventId?: string) => {
+      if (!activeTask) return;
+      setBusy(true);
+      setError(null);
+      try {
+        const forked = await tasksApi.fork(activeTask.id, eventId ? { fromEventId: eventId } : {});
+        showTransientNotice(`已从当前节点分叉出独立 Worktree 会话「${forked.title}」`);
+        onTaskCreated(forked);
+        await onRefreshWorkspace();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '分叉会话失败');
+      } finally {
+        setBusy(false);
+      }
+    },
+    [activeTask, onTaskCreated, onRefreshWorkspace, showTransientNotice],
   );
 
   function stripAttachmentsForApi() {
@@ -831,6 +903,22 @@ export function WorkbenchPage({
                 <h1 className="cc-session-title" title={activeTask.title}>
                   {activeTask.title}
                 </h1>
+                {(() => {
+                  const forkedFrom = (
+                    activeTask.sourceRef as { forkedFrom?: { taskId?: string; title?: string } } | undefined
+                  )?.forkedFrom;
+                  if (!forkedFrom?.taskId) return null;
+                  return (
+                    <button
+                      type="button"
+                      className="v3-fork-origin-pill"
+                      title={`点击跳转到源会话：${forkedFrom.title || forkedFrom.taskId}`}
+                      onClick={() => onSelectSession({ kind: 'task', id: forkedFrom.taskId! })}
+                    >
+                      ⑂ 分叉自 {(forkedFrom.title || forkedFrom.taskId).slice(0, 24)}
+                    </button>
+                  );
+                })()}
                 <Badge
                   tone={
                     activeTask.status === 'waiting_approval'
@@ -1035,6 +1123,8 @@ export function WorkbenchPage({
               viewMode={timelineMode}
               threadKey={threadDraftKey}
               taskId={activeTask.id}
+              taskMode={activeTask.mode}
+              checkpoints={checkpoints}
               harness={activeTask.harness}
               isRunning={activeTask.status === 'running'}
               ws={ws}
@@ -1048,6 +1138,9 @@ export function WorkbenchPage({
               }}
               onZoomImage={handleZoomImage}
               onQuoteText={handleQuoteText}
+              onReplyMessage={handleReplyMessage}
+              onRewindAndEdit={handleRewindAndEdit}
+              onForkFromEvent={(eventId) => handleForkFromEvent(eventId)}
               onJumpToBlock={handleJumpToBlock}
               scrollRef={timelineScrollRef}
               feedEndRef={feedEndRef}
@@ -1138,6 +1231,7 @@ export function WorkbenchPage({
               onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}
               onZoomImage={handleZoomImage}
               onQuoteText={handleQuoteText}
+              onReplyMessage={handleReplyMessage}
               onJumpToBlock={handleJumpToBlock}
               scrollRef={timelineScrollRef}
             />
