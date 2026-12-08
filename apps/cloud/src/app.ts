@@ -26,6 +26,7 @@ import { createProjectRoutes } from './projects/routes.js';
 import { createPushRoutes, type PushService } from './push/service.js';
 import { createQuotaRoutes, type QuotaService } from './quotas/routes.js';
 import type { SessionService } from './sessions/service.js';
+import { createSkillsRoutes, type SkillsCatalogService } from './skills/routes.js';
 import type { SupervisorEngine } from './supervisor/engine.js';
 import { createTaskRoutes } from './tasks/routes.js';
 import type { TaskService } from './tasks/service.js';
@@ -43,6 +44,7 @@ export interface CloudAppOptions {
   pushService: PushService;
   quotaService: QuotaService;
   modelService?: ModelCatalogService;
+  skillsService?: SkillsCatalogService;
   externalService: ExternalSessionService;
   githubService: GithubService;
   contextService: ContextService;
@@ -174,6 +176,9 @@ export function createApp(options: CloudAppOptions): Hono {
   protectedApi.route('/quotas', createQuotaRoutes(options.dbHandle.db, options.hub, options.quotaService));
   if (options.modelService) {
     protectedApi.route('/models', createModelRoutes(options.dbHandle.db, options.hub, options.modelService));
+  }
+  if (options.skillsService) {
+    protectedApi.route('/skills', createSkillsRoutes(options.dbHandle.db, options.hub, options.skillsService));
   }
   protectedApi.route('/external-sessions', createExternalSessionRoutes(options.dbHandle.db, options.externalService));
   app.route('/api', protectedApi);

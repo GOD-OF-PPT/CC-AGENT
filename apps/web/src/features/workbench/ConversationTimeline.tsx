@@ -8,6 +8,7 @@ import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { Badge, Banner, HarnessBadge } from '../../components/ui/primitives';
 import {
   tasksApi,
+  type ComposerChipItem,
   type ExternalPreviewMessage,
   type LazyEventDetailResponse,
   type TaskDetailResponse,
@@ -56,6 +57,8 @@ export type TimelineBlock =
       harness?: HarnessKind;
       model?: string;
       isDelegated?: boolean;
+      isSteer?: boolean;
+      chips?: ComposerChipItem[];
       images?: Array<{ mimeType: string; dataUrl: string }>;
       attachments?: SavedEventAttachment[];
     }
@@ -270,6 +273,8 @@ export function buildTimelineBlocks(params: {
             timestamp: ev.createdAt,
             harness: role === 'assistant' ? params.harness : undefined,
             model: role === 'assistant' ? params.model : undefined,
+            isSteer: role === 'user' ? Boolean(p.steer) : undefined,
+            chips: role === 'user' && Array.isArray(p.chips) ? (p.chips as ComposerChipItem[]) : undefined,
             attachments: evAtts,
           });
         }
@@ -627,6 +632,7 @@ export interface ConversationTimelineProps {
   onDecideApproval?: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onOpenFilePath: (filePath: string) => void;
   onZoomImage: (src: string, alt?: string) => void;
+  onQuoteText?: (snippet: string) => void;
   feedEndRef?: RefObject<HTMLDivElement | null>;
 }
 
@@ -645,9 +651,11 @@ export function ConversationTimeline({
   onDecideApproval,
   onOpenFilePath,
   onZoomImage,
+  onQuoteText,
   feedEndRef,
 }: ConversationTimelineProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [quoteSel, setQuoteSel] = useState<{ blockId: string; text: string } | null>(null);
 
   const visibleBlocks = useMemo(
     () => filterTimelineBlocks(blocks, viewMode),
@@ -671,6 +679,16 @@ export function ConversationTimeline({
     window.setTimeout(() => {
       setCopiedId((cur) => (cur === id ? null : cur));
     }, 1500);
+  }
+
+  function handleAssistantSelection(blockId: string) {
+    if (!onQuoteText) return;
+    const raw = window.getSelection()?.toString().trim() ?? '';
+    if (raw.length >= 6 && raw.length <= 1600) {
+      setQuoteSel({ blockId, text: raw });
+    } else if (quoteSel?.blockId === blockId) {
+      setQuoteSel(null);
+    }
   }
 
   return (
@@ -733,6 +751,7 @@ export function ConversationTimeline({
                   <div className="v3-msg-meta">
                     <span className="v3-msg-author">{block.isDelegated ? '主控委托' : '你'}</span>
                     {block.isDelegated && <span className="v3-origin-tag">Subagent</span>}
+                    {block.isSteer && <span className="v3-origin-tag v3-steer-tag">⚡ Steer 纠偏</span>}
                     {timeStr && <span className="v3-msg-time mono">{timeStr}</span>}
                   </div>
                   {block.text && (
@@ -784,11 +803,30 @@ export function ConversationTimeline({
             }
 
             return (
-              <article key={block.id} className="v3-msg-assistant">
+              <article
+                key={block.id}
+                className="v3-msg-assistant"
+                onMouseUp={() => handleAssistantSelection(block.id)}
+              >
                 <div className="v3-msg-assistant-head">
                   <HarnessBadge kind={block.harness ?? harness} />
                   {block.model && <span className="v3-msg-model mono">{block.model}</span>}
                   {timeStr && <span className="v3-msg-time mono">{timeStr}</span>}
+                  {onQuoteText && quoteSel?.blockId === block.id && (
+                    <button
+                      type="button"
+                      className="v3-quote-pill"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        onQuoteText(quoteSel.text);
+                        setQuoteSel(null);
+                        window.getSelection()?.removeAllRanges();
+                      }}
+                      title="将选中的文本作为引用 Chip 插入底部输入框"
+                    >
+                      ❝ 引用选中内容
+                    </button>
+                  )}
                   {block.text && (
                     <button
                       type="button"

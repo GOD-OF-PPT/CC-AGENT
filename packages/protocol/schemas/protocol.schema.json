@@ -76,6 +76,7 @@
       "git.worktree.create",
       "git.worktree.diff",
       "git.worktree.files",
+      "git.worktree.search_files",
       "git.worktree.read_file",
       "git.worktree.finish",
       "git.write_handoff",
@@ -86,6 +87,7 @@
       "git.response",
       "session.start",
       "session.send",
+      "session.steer",
       "session.interrupt",
       "session.approve",
       "session.set_model",
@@ -95,6 +97,8 @@
       "quota.report",
       "models.poll",
       "models.report",
+      "skills.poll",
+      "skills.report",
       "external.scan",
       "external.check_lock",
       "external.read",
@@ -114,6 +118,7 @@
       "command.output.unsubscribe",
       "host.status",
       "task.updated",
+      "thread.queue.updated",
       "approval.updated",
       "error"
     ]
@@ -626,6 +631,89 @@
         { "name": "ok", "type": "boolean", "required": true },
         { "name": "result", "type": "json", "required": false },
         { "name": "error", "type": "string", "required": false }
+      ]
+    },
+    "SessionSteerCommand": {
+      "description": "Steer an actively running turn in-place (or trigger interrupt-and-resume fallback).",
+      "fields": [
+        { "name": "sessionId", "type": "string", "required": true },
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "prompt", "type": "string", "required": true },
+        { "name": "attachments", "type": "AttachmentPayload[]", "required": false }
+      ]
+    },
+    "WorktreeSearchFilesCommand": {
+      "description": "Fast fuzzy file search inside a worktree or repository for @ mentions.",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "query", "type": "string", "required": false },
+        { "name": "limit", "type": "integer", "required": false }
+      ]
+    },
+    "WorktreeFileMatch": {
+      "description": "Single ranked file match returned by git.worktree.search_files.",
+      "fields": [
+        { "name": "path", "type": "string", "required": true },
+        { "name": "isDir", "type": "boolean", "required": false },
+        { "name": "score", "type": "integer", "required": false }
+      ]
+    },
+    "SkillCatalogEntry": {
+      "description": "Discovered local SKILL.md entry or built-in harness slash command.",
+      "fields": [
+        { "name": "trigger", "type": "string", "required": true },
+        { "name": "name", "type": "string", "required": true },
+        { "name": "description", "type": "string", "required": true },
+        { "name": "source", "type": "string", "required": true },
+        { "name": "harness", "type": "string", "required": false },
+        { "name": "filePath", "type": "string", "required": false }
+      ]
+    },
+    "SkillsPollCommand": {
+      "description": "Request Host to passively discover SKILL.md files and built-in slash commands.",
+      "fields": [
+        { "name": "repoPath", "type": "string", "required": false },
+        { "name": "harness", "type": "HarnessKind", "required": false },
+        { "name": "force", "type": "boolean", "required": false }
+      ]
+    },
+    "SkillsReportPayload": {
+      "description": "Discovered skills and slash commands reported by Host to Cloud.",
+      "fields": [
+        { "name": "hostId", "type": "string", "required": false },
+        { "name": "repoPath", "type": "string", "required": false },
+        { "name": "items", "type": "SkillCatalogEntry[]", "required": true }
+      ]
+    },
+    "ComposerChipPayload": {
+      "description": "Structured context chip attached to a composer message (@file, @thread, quote).",
+      "fields": [
+        { "name": "id", "type": "string", "required": true },
+        { "name": "kind", "type": "string", "required": true },
+        { "name": "label", "type": "string", "required": true },
+        { "name": "value", "type": "string", "required": false },
+        { "name": "snippet", "type": "string", "required": false }
+      ]
+    },
+    "ThreadQueueItemPayload": {
+      "description": "Persisted queued follow-up message awaiting turn completion or Steer promotion.",
+      "fields": [
+        { "name": "id", "type": "string", "required": true },
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "position", "type": "integer", "required": true },
+        { "name": "prompt", "type": "string", "required": true },
+        { "name": "status", "type": "string", "required": true },
+        { "name": "chips", "type": "ComposerChipPayload[]", "required": false },
+        { "name": "attachmentCount", "type": "integer", "required": false },
+        { "name": "createdAt", "type": "string", "required": true }
+      ]
+    },
+    "ThreadQueueUpdatedEvent": {
+      "description": "Broadcast to Web clients whenever a thread's queued follow-up tray changes.",
+      "fields": [
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "paused", "type": "boolean", "required": false },
+        { "name": "items", "type": "ThreadQueueItemPayload[]", "required": true }
       ]
     }
   }

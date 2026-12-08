@@ -173,6 +173,7 @@ const (
 	WSFrameTypeGitWorktreeCreate WSFrameType = "git.worktree.create"
 	WSFrameTypeGitWorktreeDiff WSFrameType = "git.worktree.diff"
 	WSFrameTypeGitWorktreeFiles WSFrameType = "git.worktree.files"
+	WSFrameTypeGitWorktreeSearchFiles WSFrameType = "git.worktree.search_files"
 	WSFrameTypeGitWorktreeReadFile WSFrameType = "git.worktree.read_file"
 	WSFrameTypeGitWorktreeFinish WSFrameType = "git.worktree.finish"
 	WSFrameTypeGitWriteHandoff WSFrameType = "git.write_handoff"
@@ -183,6 +184,7 @@ const (
 	WSFrameTypeGitResponse WSFrameType = "git.response"
 	WSFrameTypeSessionStart WSFrameType = "session.start"
 	WSFrameTypeSessionSend WSFrameType = "session.send"
+	WSFrameTypeSessionSteer WSFrameType = "session.steer"
 	WSFrameTypeSessionInterrupt WSFrameType = "session.interrupt"
 	WSFrameTypeSessionApprove WSFrameType = "session.approve"
 	WSFrameTypeSessionSetModel WSFrameType = "session.set_model"
@@ -192,6 +194,8 @@ const (
 	WSFrameTypeQuotaReport WSFrameType = "quota.report"
 	WSFrameTypeModelsPoll WSFrameType = "models.poll"
 	WSFrameTypeModelsReport WSFrameType = "models.report"
+	WSFrameTypeSkillsPoll WSFrameType = "skills.poll"
+	WSFrameTypeSkillsReport WSFrameType = "skills.report"
 	WSFrameTypeExternalScan WSFrameType = "external.scan"
 	WSFrameTypeExternalCheckLock WSFrameType = "external.check_lock"
 	WSFrameTypeExternalRead WSFrameType = "external.read"
@@ -211,6 +215,7 @@ const (
 	WSFrameTypeCommandOutputUnsubscribe WSFrameType = "command.output.unsubscribe"
 	WSFrameTypeHostStatus WSFrameType = "host.status"
 	WSFrameTypeTaskUpdated WSFrameType = "task.updated"
+	WSFrameTypeThreadQueueUpdated WSFrameType = "thread.queue.updated"
 	WSFrameTypeApprovalUpdated WSFrameType = "approval.updated"
 	WSFrameTypeError WSFrameType = "error"
 )
@@ -229,6 +234,7 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeGitWorktreeCreate,
 	WSFrameTypeGitWorktreeDiff,
 	WSFrameTypeGitWorktreeFiles,
+	WSFrameTypeGitWorktreeSearchFiles,
 	WSFrameTypeGitWorktreeReadFile,
 	WSFrameTypeGitWorktreeFinish,
 	WSFrameTypeGitWriteHandoff,
@@ -239,6 +245,7 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeGitResponse,
 	WSFrameTypeSessionStart,
 	WSFrameTypeSessionSend,
+	WSFrameTypeSessionSteer,
 	WSFrameTypeSessionInterrupt,
 	WSFrameTypeSessionApprove,
 	WSFrameTypeSessionSetModel,
@@ -248,6 +255,8 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeQuotaReport,
 	WSFrameTypeModelsPoll,
 	WSFrameTypeModelsReport,
+	WSFrameTypeSkillsPoll,
+	WSFrameTypeSkillsReport,
 	WSFrameTypeExternalScan,
 	WSFrameTypeExternalCheckLock,
 	WSFrameTypeExternalRead,
@@ -267,6 +276,7 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeCommandOutputUnsubscribe,
 	WSFrameTypeHostStatus,
 	WSFrameTypeTaskUpdated,
+	WSFrameTypeThreadQueueUpdated,
 	WSFrameTypeApprovalUpdated,
 	WSFrameTypeError,
 }
@@ -725,4 +735,78 @@ type McpToolResultPayload struct {
 	Ok bool `json:"ok"`
 	Result json.RawMessage `json:"result,omitempty"`
 	Error string `json:"error,omitempty"`
+}
+
+// SessionSteerCommand: Steer an actively running turn in-place (or trigger interrupt-and-resume fallback).
+type SessionSteerCommand struct {
+	SessionID string `json:"sessionId"`
+	TaskID string `json:"taskId"`
+	Prompt string `json:"prompt"`
+	Attachments []AttachmentPayload `json:"attachments,omitempty"`
+}
+
+// WorktreeSearchFilesCommand: Fast fuzzy file search inside a worktree or repository for @ mentions.
+type WorktreeSearchFilesCommand struct {
+	WorktreePath string `json:"worktreePath"`
+	Query string `json:"query,omitempty"`
+	Limit int64 `json:"limit,omitempty"`
+}
+
+// WorktreeFileMatch: Single ranked file match returned by git.worktree.search_files.
+type WorktreeFileMatch struct {
+	Path string `json:"path"`
+	IsDir bool `json:"isDir,omitempty"`
+	Score int64 `json:"score,omitempty"`
+}
+
+// SkillCatalogEntry: Discovered local SKILL.md entry or built-in harness slash command.
+type SkillCatalogEntry struct {
+	Trigger string `json:"trigger"`
+	Name string `json:"name"`
+	Description string `json:"description"`
+	Source string `json:"source"`
+	Harness string `json:"harness,omitempty"`
+	FilePath string `json:"filePath,omitempty"`
+}
+
+// SkillsPollCommand: Request Host to passively discover SKILL.md files and built-in slash commands.
+type SkillsPollCommand struct {
+	RepoPath string `json:"repoPath,omitempty"`
+	Harness HarnessKind `json:"harness,omitempty"`
+	Force bool `json:"force,omitempty"`
+}
+
+// SkillsReportPayload: Discovered skills and slash commands reported by Host to Cloud.
+type SkillsReportPayload struct {
+	HostID string `json:"hostId,omitempty"`
+	RepoPath string `json:"repoPath,omitempty"`
+	Items []SkillCatalogEntry `json:"items"`
+}
+
+// ComposerChipPayload: Structured context chip attached to a composer message (@file, @thread, quote).
+type ComposerChipPayload struct {
+	ID string `json:"id"`
+	Kind string `json:"kind"`
+	Label string `json:"label"`
+	Value string `json:"value,omitempty"`
+	Snippet string `json:"snippet,omitempty"`
+}
+
+// ThreadQueueItemPayload: Persisted queued follow-up message awaiting turn completion or Steer promotion.
+type ThreadQueueItemPayload struct {
+	ID string `json:"id"`
+	TaskID string `json:"taskId"`
+	Position int64 `json:"position"`
+	Prompt string `json:"prompt"`
+	Status string `json:"status"`
+	Chips []ComposerChipPayload `json:"chips,omitempty"`
+	AttachmentCount int64 `json:"attachmentCount,omitempty"`
+	CreatedAt string `json:"createdAt"`
+}
+
+// ThreadQueueUpdatedEvent: Broadcast to Web clients whenever a thread's queued follow-up tray changes.
+type ThreadQueueUpdatedEvent struct {
+	TaskID string `json:"taskId"`
+	Paused bool `json:"paused,omitempty"`
+	Items []ThreadQueueItemPayload `json:"items"`
 }

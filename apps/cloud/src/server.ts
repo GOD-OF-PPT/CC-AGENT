@@ -17,6 +17,7 @@ import { PushService } from './push/service.js';
 import { QuotaService } from './quotas/routes.js';
 import { CommandOutputHub } from './sessions/commandOutputHub.js';
 import { SessionService } from './sessions/service.js';
+import { SkillsCatalogService } from './skills/routes.js';
 import { SupervisorEngine } from './supervisor/engine.js';
 import { TaskService } from './tasks/service.js';
 import { TeamService } from './teams/routes.js';
@@ -71,6 +72,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const quotaService = new QuotaService(dbHandle.db, hub, pushService);
   await quotaService.seedDefaults();
   const modelService = new ModelCatalogService(dbHandle.db, hub);
+  const skillsService = new SkillsCatalogService(dbHandle.db, hub);
   const externalService = new ExternalSessionService(dbHandle.db, hub);
   const teamService = new TeamService(dbHandle.db);
   await teamService.seedDefaults();
@@ -128,6 +130,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     pushService,
     quotaService,
     modelService,
+    skillsService,
     externalService,
     githubService,
     contextService,

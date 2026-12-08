@@ -403,6 +403,30 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS origin_external_id TEXT;`,
   `CREATE INDEX IF NOT EXISTS idx_tasks_lifecycle_state ON tasks(lifecycle_state);`,
   `CREATE INDEX IF NOT EXISTS idx_tasks_origin_ext ON tasks(host_id, harness, origin_external_id);`,
+  // v3 M3 Delta Handoff Watermark, Persistent Thread Queue & Dynamic Skills Catalog
+  `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_seen_event_seq INTEGER;`,
+  `CREATE TABLE IF NOT EXISTS thread_queue_items (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    prompt TEXT NOT NULL,
+    attachments_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    chips_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status TEXT NOT NULL DEFAULT 'queued',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_thread_queue_task_pos ON thread_queue_items(task_id, status, position);`,
+  `CREATE TABLE IF NOT EXISTS host_skills_catalog (
+    id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    scope_key TEXT NOT NULL DEFAULT '__global__',
+    project_id TEXT,
+    harness TEXT NOT NULL DEFAULT 'all',
+    items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_host_skills_scope_harness ON host_skills_catalog(host_id, scope_key, harness);`,
 ];
 
 export async function createDb(databaseUrl = process.env.DATABASE_URL): Promise<DbHandle> {

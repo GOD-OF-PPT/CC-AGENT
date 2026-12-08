@@ -86,6 +86,12 @@ type SessionHandle interface {
 	Close() error
 }
 
+// SteerableHandle is an optional interface implemented by harnesses (e.g. Codex app-server)
+// that support injecting mid-turn steering input without tearing down the process.
+type SteerableHandle interface {
+	Steer(ctx context.Context, prompt string, files []StagedFile) error
+}
+
 type Adapter interface {
 	Kind() protocol.HarnessKind
 	StartSession(ctx context.Context, params StartParams, cb SessionCallbacks) (SessionHandle, error)

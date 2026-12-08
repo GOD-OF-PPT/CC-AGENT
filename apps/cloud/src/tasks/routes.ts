@@ -22,13 +22,26 @@ import type { ContextService } from '../context/service.js';
 import type { GithubService } from '../github/routes.js';
 import { mountPlanRoutes } from '../mcp/routes.js';
 import type { McpOrchestrationService } from '../mcp/server.js';
-import type { SessionService } from '../sessions/service.js';
+import { formatPromptWithChips, type SessionService } from '../sessions/service.js';
 import { buildLazyEventDetail, projectEventPayloadForWire } from '../sessions/wireProjection.js';
 import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engine.js';
 import type { TaskService } from './service.js';
 
+const composerChipSchema = z.object({
+  id: z.string().min(1).max(80),
+  kind: z.string().min(1).max(40),
+  label: z.string().min(1).max(300),
+  value: z.string().max(1000).optional(),
+  snippet: z.string().max(4000).optional(),
+});
+
 const sendMessageSchema = z.object({
   prompt: z.string().min(1).max(200_000),
+  dispatchMode: z.enum(['auto', 'queue', 'steer']).optional(),
+  chips: z.array(composerChipSchema).max(24).optional(),
+  targetHarness: z.enum(HARNESS_KINDS).optional(),
+  targetModel: z.string().max(120).optional(),
+  targetEffort: z.string().max(40).optional(),
   attachments: z
     .array(
       z.object({
@@ -38,6 +51,12 @@ const sendMessageSchema = z.object({
       }),
     )
     .optional(),
+});
+
+const patchQueueItemSchema = z.object({
+  prompt: z.string().min(1).max(200_000).optional(),
+  position: z.number().int().min(1).optional(),
+  chips: z.array(composerChipSchema).max(24).optional(),
 });
 
 const patchTaskSettingsSchema = z.object({
@@ -280,14 +299,16 @@ export function createTaskRoutes(
       return c.json({ error: 'Task not found' }, 404);
     }
 
-    const [taskSessions, events, taskApprovals, comments, taskArtifacts, switches] = await Promise.all([
-      db.select().from(sessions).where(eq(sessions.taskId, id)).orderBy(asc(sessions.startedAt)),
-      db.select().from(hostEvents).where(eq(hostEvents.taskId, id)).orderBy(asc(hostEvents.seq)),
-      db.select().from(approvals).where(eq(approvals.taskId, id)).orderBy(desc(approvals.requestedAt)),
-      db.select().from(diffComments).where(eq(diffComments.taskId, id)).orderBy(asc(diffComments.createdAt)),
-      db.select().from(artifacts).where(eq(artifacts.taskId, id)).orderBy(desc(artifacts.createdAt)),
-      db.select().from(executorSwitches).where(eq(executorSwitches.taskId, id)).orderBy(asc(executorSwitches.createdAt)),
-    ]);
+    const [taskSessions, events, taskApprovals, comments, taskArtifacts, switches, queueItems] =
+      await Promise.all([
+        db.select().from(sessions).where(eq(sessions.taskId, id)).orderBy(asc(sessions.startedAt)),
+        db.select().from(hostEvents).where(eq(hostEvents.taskId, id)).orderBy(asc(hostEvents.seq)),
+        db.select().from(approvals).where(eq(approvals.taskId, id)).orderBy(desc(approvals.requestedAt)),
+        db.select().from(diffComments).where(eq(diffComments.taskId, id)).orderBy(asc(diffComments.createdAt)),
+        db.select().from(artifacts).where(eq(artifacts.taskId, id)).orderBy(desc(artifacts.createdAt)),
+        db.select().from(executorSwitches).where(eq(executorSwitches.taskId, id)).orderBy(asc(executorSwitches.createdAt)),
+        sessionService ? sessionService.listQueue(id) : Promise.resolve([]),
+      ]);
 
     return c.json({
       task: formatTask(task),
@@ -304,6 +325,7 @@ export function createTaskRoutes(
       comments,
       artifacts: taskArtifacts,
       switches,
+      queueItems,
     });
   });
 
@@ -462,6 +484,21 @@ export function createTaskRoutes(
     }
   });
 
+  router.get('/:id/search-files', async (c) => {
+    if (!sessionService) return c.json({ items: [] });
+    const id = c.req.param('id');
+    const q = c.req.query('q')?.trim() ?? '';
+    const limit = Number(c.req.query('limit') ?? 20);
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const items = await sessionService.searchFiles(task, q, Number.isFinite(limit) ? limit : 20);
+      return c.json({ items });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 502);
+    }
+  });
+
   router.post('/:id/messages', async (c) => {
     if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
     const auth = c.get('auth');
@@ -473,10 +510,117 @@ export function createTaskRoutes(
     if (!task) return c.json({ error: 'Task not found' }, 404);
 
     try {
+      // Mid-thread cross-harness switch with 16k dynamic Portable Handoff + follow-up prompt
+      if (parsed.data.targetHarness && parsed.data.targetHarness !== task.harness) {
+        const switched = await sessionService.switchExecutor(task, taskService, {
+          targetHarness: parsed.data.targetHarness,
+          targetModel: parsed.data.targetModel,
+          targetEffort: parsed.data.targetEffort,
+          followUpPrompt: parsed.data.prompt,
+          attachments: parsed.data.attachments,
+          chips: parsed.data.chips,
+          reason: '会话中途切换执行器',
+          actor: auth.user.username,
+          ip: getClientIp(c),
+          userAgent: c.req.header('user-agent'),
+        });
+        return c.json({ ...switched, switched: true });
+      }
+
+      if (parsed.data.dispatchMode === 'queue') {
+        const queued = await sessionService.enqueueMessage(
+          task.id,
+          parsed.data.prompt,
+          parsed.data.attachments,
+          parsed.data.chips,
+        );
+        return c.json(queued, 202);
+      }
+
+      if (parsed.data.dispatchMode === 'steer') {
+        const steered = await sessionService.steerMessage(
+          task,
+          parsed.data.prompt,
+          parsed.data.attachments,
+          parsed.data.chips,
+          auth.user.username,
+          getClientIp(c),
+          c.req.header('user-agent'),
+        );
+        return c.json(steered);
+      }
+
+      const composedPrompt = formatPromptWithChips(parsed.data.prompt, parsed.data.chips);
       const res = await sessionService.sendMessage(
         task,
-        parsed.data.prompt,
+        composedPrompt,
         parsed.data.attachments,
+        auth.user.username,
+        getClientIp(c),
+        c.req.header('user-agent'),
+      );
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 502);
+    }
+  });
+
+  // Persistent follow-up queue management (M3 Section 3.3)
+  router.get('/:id/queue', async (c) => {
+    if (!sessionService) return c.json({ items: [] });
+    const id = c.req.param('id');
+    const items = await sessionService.listQueue(id);
+    return c.json({ items, paused: items.some((i) => i.status === 'paused') });
+  });
+
+  router.patch('/:id/queue/:itemId', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const id = c.req.param('id');
+    const itemId = c.req.param('itemId');
+    const parsed = patchQueueItemSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid queue item update' }, 400);
+    const res = await sessionService.updateQueueItem(id, itemId, parsed.data);
+    return c.json(res);
+  });
+
+  router.delete('/:id/queue/:itemId', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const id = c.req.param('id');
+    const itemId = c.req.param('itemId');
+    const res = await sessionService.deleteQueueItem(id, itemId);
+    return c.json(res);
+  });
+
+  router.post('/:id/queue/:itemId/promote', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const itemId = c.req.param('itemId');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await sessionService.promoteQueueItem(
+        task,
+        itemId,
+        auth.user.username,
+        getClientIp(c),
+        c.req.header('user-agent'),
+      );
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.post('/:id/queue/resume', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await sessionService.resumePausedQueue(
+        task,
         auth.user.username,
         getClientIp(c),
         c.req.header('user-agent'),

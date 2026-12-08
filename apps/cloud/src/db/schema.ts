@@ -227,6 +227,7 @@ export const sessions = pgTable(
     status: text('status').notNull().default('starting'),
     parentSessionId: text('parent_session_id'),
     handoffSummary: text('handoff_summary'),
+    lastSeenEventSeq: integer('last_seen_event_seq'),
     tokenUsageJson: jsonb('token_usage_json').$type<Record<string, unknown>>().notNull().default({}),
     startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
     endedAt: timestamp('ended_at', { withTimezone: true }),
@@ -549,6 +550,42 @@ export const supervisorNotes = pgTable(
   (table) => [index('idx_supervisor_notes_task_id').on(table.taskId)],
 );
 
+export const threadQueueItems = pgTable(
+  'thread_queue_items',
+  {
+    id: text('id').primaryKey(),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    position: integer('position').notNull(),
+    prompt: text('prompt').notNull(),
+    attachmentsJson: jsonb('attachments_json').$type<unknown[]>().notNull().default([]),
+    chipsJson: jsonb('chips_json').$type<unknown[]>().notNull().default([]),
+    status: text('status').notNull().default('queued'), // 'queued' | 'paused' | 'promoted' | 'dispatched' | 'cancelled'
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_thread_queue_task_pos').on(table.taskId, table.status, table.position)],
+);
+
+export const hostSkillsCatalog = pgTable(
+  'host_skills_catalog',
+  {
+    id: text('id').primaryKey(),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    scopeKey: text('scope_key').notNull().default('__global__'),
+    projectId: text('project_id'),
+    harness: text('harness').notNull().default('all'),
+    itemsJson: jsonb('items_json').$type<unknown[]>().notNull().default([]),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_host_skills_scope_harness').on(table.hostId, table.scopeKey, table.harness),
+  ],
+);
+
 export const schema = {
   users,
   credentials,
@@ -578,6 +615,8 @@ export const schema = {
   teamTemplates,
   taskPlans,
   supervisorNotes,
+  threadQueueItems,
+  hostSkillsCatalog,
 };
 
 export type Schema = typeof schema;
@@ -592,4 +631,6 @@ export type ApprovalRow = typeof approvals.$inferSelect;
 export type TeamTemplateRow = typeof teamTemplates.$inferSelect;
 export type TaskPlanRow = typeof taskPlans.$inferSelect;
 export type SupervisorNoteRow = typeof supervisorNotes.$inferSelect;
+export type ThreadQueueItemRow = typeof threadQueueItems.$inferSelect;
+export type HostSkillsCatalogRow = typeof hostSkillsCatalog.$inferSelect;
 export { integer };

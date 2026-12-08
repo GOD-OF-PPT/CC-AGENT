@@ -2,15 +2,24 @@ import type {
   ApprovalDecisionKind,
   CanonicalToolEventPayload,
   CLIProbeInfo,
+  ComposerChipPayload,
   GitDiffFile,
   HarnessKind,
   HarnessModelCatalog,
   HostMetrics,
   ModelCatalogEntry,
   PermissionLevel,
+  SkillCatalogEntry,
   TaskStatus,
+  ThreadQueueItemPayload,
+  WorktreeFileMatch,
   WorktreeMode,
 } from '@cc-agent/protocol';
+
+export type ComposerChipItem = ComposerChipPayload;
+export type ThreadQueueItem = ThreadQueueItemPayload;
+export type SkillCatalogItem = SkillCatalogEntry;
+export type FileSearchMatch = WorktreeFileMatch;
 
 export interface UserPreferences {
   theme: 'dark' | 'light';
@@ -444,6 +453,7 @@ export interface TaskDetailResponse {
     handoffMarkdown: string;
     createdAt: string;
   }>;
+  queueItems?: ThreadQueueItem[];
 }
 
 export interface ProjectFileEntry {
@@ -476,6 +486,14 @@ export const projectsApi = {
       subPath: string;
       items: ProjectFileEntry[];
     }>(`/api/projects/${encodeURIComponent(id)}/files${qs}`);
+  },
+  searchFiles(id: string, q: string, limit = 20) {
+    const sp = new URLSearchParams();
+    if (q) sp.set('q', q);
+    sp.set('limit', String(limit));
+    return apiFetch<{ items: FileSearchMatch[] }>(
+      `/api/projects/${encodeURIComponent(id)}/search-files?${sp.toString()}`,
+    );
   },
   readFile(id: string, filePath: string) {
     return apiFetch<{
@@ -549,11 +567,89 @@ export const tasksApi = {
   detail(id: string) {
     return apiFetch<TaskDetailResponse>(`/api/tasks/${encodeURIComponent(id)}`);
   },
-  sendMessage(id: string, prompt: string, attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>) {
-    return apiFetch<{ sessionId: string }>(`/api/tasks/${encodeURIComponent(id)}/messages`, {
+  sendMessage(
+    id: string,
+    prompt: string,
+    attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>,
+    options?: {
+      chips?: ComposerChipItem[];
+      dispatchMode?: 'auto' | 'queue' | 'steer';
+      targetHarness?: HarnessKind;
+      targetModel?: string;
+      targetEffort?: string;
+    },
+  ) {
+    return apiFetch<{
+      sessionId?: string;
+      item?: ThreadQueueItem;
+      items?: ThreadQueueItem[];
+      steered?: boolean;
+      mode?: string;
+      switched?: boolean;
+      handoffMode?: string;
+      estimatedTokens?: number;
+    }>(`/api/tasks/${encodeURIComponent(id)}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ prompt, attachments }),
+      body: JSON.stringify({
+        prompt,
+        attachments,
+        ...(options?.chips && options.chips.length > 0 ? { chips: options.chips } : {}),
+        ...(options?.dispatchMode ? { dispatchMode: options.dispatchMode } : {}),
+        ...(options?.targetHarness ? { targetHarness: options.targetHarness } : {}),
+        ...(options?.targetModel ? { targetModel: options.targetModel } : {}),
+        ...(options?.targetEffort ? { targetEffort: options.targetEffort } : {}),
+      }),
     });
+  },
+  listQueue(id: string) {
+    return apiFetch<{ items: ThreadQueueItem[]; paused: boolean }>(
+      `/api/threads/${encodeURIComponent(id)}/queue`,
+    );
+  },
+  updateQueueItem(
+    id: string,
+    itemId: string,
+    patch: { prompt?: string; chips?: ComposerChipItem[]; position?: number },
+  ) {
+    return apiFetch<{ items: ThreadQueueItem[] }>(
+      `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    );
+  },
+  deleteQueueItem(id: string, itemId: string) {
+    return apiFetch<{ items: ThreadQueueItem[] }>(
+      `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' },
+    );
+  },
+  promoteQueueItem(id: string, itemId: string) {
+    return apiFetch<{ sessionId: string; steered: boolean; mode: string; items: ThreadQueueItem[] }>(
+      `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}/promote`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
+  },
+  resumeQueue(id: string) {
+    return apiFetch<{ dispatched: boolean; items: ThreadQueueItem[] }>(
+      `/api/threads/${encodeURIComponent(id)}/queue/resume`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
+  },
+  searchFiles(id: string, q: string, limit = 20) {
+    const sp = new URLSearchParams();
+    if (q) sp.set('q', q);
+    sp.set('limit', String(limit));
+    return apiFetch<{ items: FileSearchMatch[] }>(
+      `/api/threads/${encodeURIComponent(id)}/search-files?${sp.toString()}`,
+    );
   },
   interrupt(id: string) {
     return apiFetch<{ ok: true }>(`/api/tasks/${encodeURIComponent(id)}/interrupt`, {
@@ -1265,6 +1361,27 @@ export interface TaskTimelineResponse {
     meta?: Record<string, unknown>;
   }>;
 }
+
+export const skillsApi = {
+  list(params?: { hostId?: string | null; projectId?: string | null; refresh?: boolean }) {
+    const sp = new URLSearchParams();
+    if (params?.hostId) sp.set('hostId', params.hostId);
+    if (params?.projectId) sp.set('projectId', params.projectId);
+    if (params?.refresh) sp.set('refresh', '1');
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    return apiFetch<{ items: SkillCatalogItem[] }>(`/api/skills${qs}`);
+  },
+  refresh(payload?: { hostId?: string | null; projectId?: string | null; harness?: HarnessKind }) {
+    return apiFetch<{ items: SkillCatalogItem[] }>('/api/skills/refresh', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(payload?.hostId ? { hostId: payload.hostId } : {}),
+        ...(payload?.projectId ? { projectId: payload.projectId } : {}),
+        ...(payload?.harness ? { harness: payload.harness } : {}),
+      }),
+    });
+  },
+};
 
 export const teamsApi = {
   list() {

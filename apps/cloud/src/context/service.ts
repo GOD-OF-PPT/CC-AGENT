@@ -10,9 +10,11 @@ import {
 import { asc, desc, eq } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
-import { artifacts, hostEvents, projects, sessions, tasks, type TaskRow } from '../db/schema.js';
+import { artifacts, hostEvents, projects, sessions, tasks, type SessionRow, type TaskRow } from '../db/schema.js';
+import { redactSecrets } from '../external/transcript.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { SessionService } from '../sessions/service.js';
+import { sliceUtf8Bytes } from '../sessions/wireProjection.js';
 import type { TaskService } from '../tasks/service.js';
 
 export interface SyncFileDiff {
@@ -72,6 +74,252 @@ export function buildStandardHandoffMarkdown(input: StandardHandoffInput): strin
   ]
     .filter((line, i, arr) => !(line === '' && arr[i - 1] === ''))
     .join('\n');
+}
+
+export interface DynamicHandoffEventInput {
+  id: string;
+  seq: number | bigint;
+  sessionId: string | null;
+  eventType: string;
+  payloadJson: unknown;
+  createdAt: Date | string;
+}
+
+export interface DynamicPortableHandoffInput {
+  task: TaskRow;
+  fromHarness: string;
+  toHarness: string;
+  targetModel?: string;
+  targetContextWindowTokens?: number;
+  events: DynamicHandoffEventInput[];
+  priorSessions: SessionRow[];
+  diffFiles?: Array<{ path?: string; additions?: number; deletions?: number }>;
+  reason?: string;
+  followUpPrompt?: string;
+}
+
+export interface DynamicPortableHandoffResult {
+  markdown: string;
+  mode: 'full_portable_handoff' | 'delta_since_target_last_seen';
+  estimatedTokens: number;
+  byteLength: number;
+  maxBudgetBytes: number;
+  resumeExternalThreadId?: string;
+  totalEventCount: number;
+  includedEventCount: number;
+}
+
+const HANDOFF_MAX_TOKENS = 16_000;
+const HANDOFF_MAX_BYTES = 64_000;
+const HANDOFF_COMMAND_TAIL_CHARS = 2_000;
+
+/**
+ * Dual-layer 16k-token dynamic-budget Portable Handoff synthesizer (M3 Section 3.4).
+ * - Hard budget: min(16_000 tokens, 64_000 bytes, targetContextWindow * 0.25).
+ * - Strictly excludes `reasoning`, binary/base64 attachments, and oversized read-file bodies.
+ * - Automatically detects `delta_since_target_last_seen` when returning to a harness that
+ *   previously drove this task so native `--resume` sessions only receive missing delta turns.
+ */
+export function buildDynamicPortableHandoff(
+  input: DynamicPortableHandoffInput,
+): DynamicPortableHandoffResult {
+  const ctxWindow = Math.max(8_000, input.targetContextWindowTokens ?? 128_000);
+  const maxTokens = Math.min(HANDOFF_MAX_TOKENS, Math.floor(ctxWindow * 0.25));
+  const maxBudgetBytes = Math.min(HANDOFF_MAX_BYTES, maxTokens * 4);
+
+  // Chronological sort (stable across negative user virtualSeq & positive host seq)
+  const sortedEvents = [...input.events].sort((a, b) => {
+    const ta = a.createdAt instanceof Date ? a.createdAt.getTime() : new Date(a.createdAt).getTime();
+    const tb = b.createdAt instanceof Date ? b.createdAt.getTime() : new Date(b.createdAt).getTime();
+    if (ta !== tb) return ta - tb;
+    return a.id.localeCompare(b.id);
+  });
+
+  // Check if targetHarness has previously seen an earlier prefix of this task's events
+  const matchingPrior = input.priorSessions
+    .filter(
+      (s) =>
+        s.harness === input.toHarness &&
+        typeof s.lastSeenEventSeq === 'number' &&
+        s.lastSeenEventSeq > 0,
+    )
+    .sort((a, b) => (b.lastSeenEventSeq ?? 0) - (a.lastSeenEventSeq ?? 0));
+
+  let mode: 'full_portable_handoff' | 'delta_since_target_last_seen' = 'full_portable_handoff';
+  let relevantEvents = sortedEvents;
+  let resumeExternalThreadId: string | undefined;
+
+  if (matchingPrior.length > 0) {
+    const latestMatch = matchingPrior[0];
+    const lastSeenCount = latestMatch.lastSeenEventSeq ?? 0;
+    if (lastSeenCount > 0 && lastSeenCount <= sortedEvents.length) {
+      mode = 'delta_since_target_last_seen';
+      relevantEvents = sortedEvents.slice(lastSeenCount);
+      if (latestMatch.externalThreadId) {
+        resumeExternalThreadId = latestMatch.externalThreadId;
+      }
+    }
+  }
+
+  // Coalesce contiguous assistant streaming deltas & skip reasoning / binary noise
+  const dialogueTurns: Array<{ who: string; text: string }> = [];
+  const errorLines: string[] = [];
+  let latestCmdSummary = '';
+  let latestCmdTail = '';
+
+  for (const ev of relevantEvents) {
+    if (ev.eventType === 'reasoning') continue; // Strictly strip chain-of-thought
+    const p = (ev.payloadJson && typeof ev.payloadJson === 'object' ? ev.payloadJson : {}) as Record<string, unknown>;
+
+    if (ev.eventType === 'message') {
+      const rawText = typeof p.text === 'string' ? p.text : '';
+      if (!rawText.trim()) continue;
+      // Strip any inline data:image base64 strings just in case
+      const cleanText = redactSecrets(rawText.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, '[image-attachment]'));
+      const who = p.role === 'user' ? 'User' : 'Assistant';
+      const prev = dialogueTurns[dialogueTurns.length - 1];
+      if (who === 'Assistant' && p.delta && prev && prev.who === 'Assistant') {
+        prev.text += cleanText;
+      } else {
+        dialogueTurns.push({ who, text: cleanText });
+      }
+    } else if (ev.eventType === 'error') {
+      const msg =
+        typeof p.message === 'string' && p.message.trim()
+          ? p.message.trim()
+          : typeof p.error === 'string' && p.error.trim()
+            ? p.error.trim()
+            : '';
+      if (msg) errorLines.push(redactSecrets(msg.slice(0, 600)));
+    } else if (ev.eventType === 'tool_result') {
+      const cat = String(p.category ?? 'other');
+      if (cat === 'read') continue; // Strictly exclude verbose read-file dumps
+      const summary = typeof p.summary === 'string' ? p.summary : typeof p.toolName === 'string' ? p.toolName : '';
+      const rawOut =
+        typeof p.outputPreview === 'string'
+          ? p.outputPreview
+          : typeof p.output === 'string'
+            ? p.output
+            : '';
+      if (p.isError && (summary || rawOut)) {
+        errorLines.push(redactSecrets(`[Tool Error] ${summary}: ${rawOut.slice(0, 400)}`));
+      }
+      if (cat === 'command' && rawOut.trim()) {
+        latestCmdSummary = redactSecrets(summary || 'command');
+        const cleaned = redactSecrets(rawOut.trim());
+        latestCmdTail =
+          cleaned.length > HANDOFF_COMMAND_TAIL_CHARS
+            ? `…(tail ${HANDOFF_COMMAND_TAIL_CHARS} chars)\n${cleaned.slice(-HANDOFF_COMMAND_TAIL_CHARS)}`
+            : cleaned;
+      }
+    }
+  }
+
+  // Priority 1: Header + Task Goal & Constraints
+  const headerLines = [
+    mode === 'delta_since_target_last_seen'
+      ? `# CC-AGENT 增量回切交接摘要 (${input.task.id} · delta_since_target_last_seen)`
+      : `# CC-AGENT 动态预算便携交接摘要 (${input.task.id})`,
+    '',
+    `- **交接方向**: ${input.fromHarness} → ${input.toHarness}${input.targetModel ? ` (${input.targetModel})` : ''}`,
+    `- **模式**: \`${mode}\`${resumeExternalThreadId ? ` · 原生续聊 \`${resumeExternalThreadId}\`` : ''}`,
+    `- **分支 / Worktree**: \`${input.task.branchName ?? input.task.baseBranch}\` (\`${input.task.worktreePath ?? ''}\`)`,
+    input.reason ? `- **原因**: ${input.reason}` : '',
+    '',
+    '## 任务目标与约束',
+    sliceUtf8Bytes(input.task.description?.trim() || input.task.title, Math.floor(maxBudgetBytes * 0.22)).text,
+    '- 严禁执行系统关机/重启命令；`.agents/task/` 已自动排除出 git 提交。',
+    '',
+  ].filter((l, i, arr) => !(l === '' && arr[i - 1] === ''));
+
+  // Priority 3: Changed Files & Error Diagnostics
+  const diffSectionLines: string[] = ['## 变更文件与错误诊断'];
+  const changed = Array.isArray(input.diffFiles) ? input.diffFiles : [];
+  if (changed.length > 0) {
+    for (const f of changed.slice(0, 40)) {
+      diffSectionLines.push(`- \`${f.path ?? 'unknown'}\` (+${f.additions ?? 0} / -${f.deletions ?? 0})`);
+    }
+  } else {
+    diffSectionLines.push('- （当前尚无未提交文件变更）');
+  }
+  if (errorLines.length > 0) {
+    diffSectionLines.push('', '### 近期报错');
+    for (const err of errorLines.slice(-6)) {
+      diffSectionLines.push(`- ${err}`);
+    }
+  }
+  diffSectionLines.push('');
+
+  // Priority 4: Latest Command Output Tail (<= 2,000 chars)
+  const cmdSectionLines: string[] = [];
+  if (latestCmdTail) {
+    cmdSectionLines.push('## 最近命令输出尾部', `> \`${latestCmdSummary}\``, '```text', latestCmdTail, '```', '');
+  }
+
+  // Footer instructions
+  const footerLines = [
+    '## 接手指令',
+    input.followUpPrompt?.trim()
+      ? input.followUpPrompt.trim()
+      : '请基于当前 worktree 状态与上述交接上下文继续推进任务，避免重复已完成改动。',
+    '',
+  ];
+
+  const baseBlock = [...headerLines, ...diffSectionLines, ...cmdSectionLines, ...footerLines].join('\n');
+  const baseBytes = Buffer.byteLength(baseBlock, 'utf8');
+  const remainingForDialogue = Math.max(0, maxBudgetBytes - baseBytes - 256);
+
+  // Priority 2: Pack recent dialogue turns newest-first within remaining budget, then restore chronological order
+  const packedTurns: string[] = [];
+  let usedDialogueBytes = 0;
+  for (let i = dialogueTurns.length - 1; i >= 0; i--) {
+    const turn = dialogueTurns[i];
+    const perTurnCap = Math.min(4_000, Math.max(600, Math.floor(remainingForDialogue * 0.45)));
+    const trimmedBody =
+      turn.text.length > perTurnCap ? `${turn.text.slice(0, perTurnCap)}…(已按预算裁剪)` : turn.text;
+    const entry = `- **${turn.who}**: ${trimmedBody}`;
+    const entryBytes = Buffer.byteLength(entry + '\n', 'utf8');
+    if (usedDialogueBytes + entryBytes > remainingForDialogue) {
+      break;
+    }
+    packedTurns.unshift(entry);
+    usedDialogueBytes += entryBytes;
+  }
+
+  const dialogueSection =
+    packedTurns.length > 0
+      ? [
+          mode === 'delta_since_target_last_seen' ? '## 增量对话轮次（自上次离开后）' : '## 近期关键对话轮次',
+          ...packedTurns,
+          '',
+        ]
+      : [
+          mode === 'delta_since_target_last_seen' ? '## 增量对话轮次（自上次离开后）' : '## 近期关键对话轮次',
+          '- （暂无新增对话轮次）',
+          '',
+        ];
+
+  const assembled = [
+    ...headerLines,
+    ...dialogueSection,
+    ...diffSectionLines,
+    ...cmdSectionLines,
+    ...footerLines,
+  ].join('\n');
+
+  const finalSlice = sliceUtf8Bytes(assembled, maxBudgetBytes);
+  const byteLength = Buffer.byteLength(finalSlice.text, 'utf8');
+
+  return {
+    markdown: finalSlice.text,
+    mode,
+    estimatedTokens: Math.ceil(byteLength / 4),
+    byteLength,
+    maxBudgetBytes,
+    resumeExternalThreadId,
+    totalEventCount: sortedEvents.length,
+    includedEventCount: relevantEvents.length,
+  };
 }
 
 interface PendingCrossReview {

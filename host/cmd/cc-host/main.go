@@ -45,6 +45,9 @@ var HostCapabilities = []string{
 	"head_tail_read",
 	"command.output.stream",
 	"harness.capabilities",
+	"git.search_files",
+	"skills.catalog",
+	"session.steer",
 }
 
 func main() {
@@ -305,6 +308,20 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 					TS:      time.Now().UTC().Format(time.RFC3339Nano),
 					Payload: raw,
 				})
+
+				// Also publish global local SKILL.md catalog on connect
+				skills := scanner.ScanSkills("", "")
+				if ctx.Err() == nil && len(skills) > 0 {
+					sRaw, _ := json.Marshal(protocol.SkillsReportPayload{
+						HostID: cfg.HostID,
+						Items:  skills,
+					})
+					_ = client.SendFrame(protocol.WSFrame{
+						Type:    protocol.WSFrameTypeSkillsReport,
+						TS:      time.Now().UTC().Format(time.RFC3339Nano),
+						Payload: sRaw,
+					})
+				}
 			}()
 		},
 		OnCommand: func(cmdCtx context.Context, frame protocol.WSFrame) {
@@ -352,6 +369,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 			case protocol.WSFrameTypeGitWorktreeCreate,
 				protocol.WSFrameTypeGitWorktreeDiff,
 				protocol.WSFrameTypeGitWorktreeFiles,
+				protocol.WSFrameTypeGitWorktreeSearchFiles,
 				protocol.WSFrameTypeGitWorktreeReadFile,
 				protocol.WSFrameTypeGitWorktreeFinish,
 				protocol.WSFrameTypeGitWriteHandoff,
@@ -362,11 +380,29 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 				handleGitCommand(client, frame)
 			case protocol.WSFrameTypeSessionStart,
 				protocol.WSFrameTypeSessionSend,
+				protocol.WSFrameTypeSessionSteer,
 				protocol.WSFrameTypeSessionInterrupt,
 				protocol.WSFrameTypeSessionApprove,
 				protocol.WSFrameTypeSessionSetModel,
 				protocol.WSFrameTypeSessionSetPermission:
 				handleSessionCommand(client, adapterMgr, frame)
+			case protocol.WSFrameTypeSkillsPoll:
+				go func() {
+					var cmd protocol.SkillsPollCommand
+					_ = json.Unmarshal(frame.Payload, &cmd)
+					items := scanner.ScanSkills(cmd.RepoPath, cmd.Harness)
+					raw, _ := json.Marshal(protocol.SkillsReportPayload{
+						HostID:   cfg.HostID,
+						RepoPath: cmd.RepoPath,
+						Items:    items,
+					})
+					_ = client.SendFrame(protocol.WSFrame{
+						Type:    protocol.WSFrameTypeSkillsReport,
+						ID:      frame.ID,
+						TS:      time.Now().UTC().Format(time.RFC3339Nano),
+						Payload: raw,
+					})
+				}()
 			case protocol.WSFrameTypeModelsPoll:
 				go func() {
 					var cmd protocol.ModelsPollCommand
@@ -573,6 +609,15 @@ func handleGitCommand(client *transport.Client, frame protocol.WSFrame) {
 		res, err := gitops.ListFiles(cmd.WorktreePath, cmd.SubPath)
 		sendResp(err == nil, res, err)
 
+	case protocol.WSFrameTypeGitWorktreeSearchFiles:
+		var cmd protocol.WorktreeSearchFilesCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.SearchFiles(cmd.WorktreePath, cmd.Query, int(cmd.Limit))
+		sendResp(err == nil, res, err)
+
 	case protocol.WSFrameTypeGitWorktreeReadFile:
 		var cmd protocol.WorktreeReadFileCommand
 		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
@@ -679,6 +724,15 @@ func handleSessionCommand(client *transport.Client, mgr *adapters.Manager, frame
 		}
 		err := mgr.Send(cmd)
 		sendResp(err == nil, map[string]any{"sent": true}, err)
+
+	case protocol.WSFrameTypeSessionSteer:
+		var cmd protocol.SessionSteerCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		err := mgr.Steer(cmd)
+		sendResp(err == nil, map[string]any{"steered": true}, err)
 
 	case protocol.WSFrameTypeSessionInterrupt:
 		var cmd protocol.SessionInterruptCommand

@@ -15,6 +15,7 @@ import type { AppDb } from '../db/index.js';
 import { hosts, projects } from '../db/schema.js';
 import type { ExternalSessionService } from '../external/routes.js';
 import type { HostHub } from '../hosts/hub.js';
+import { searchHostWorkspaceFiles } from '../skills/routes.js';
 
 const createProjectSchema = z.object({
   hostId: z.string().min(1),
@@ -206,6 +207,30 @@ export function createProjectRoutes(
         subPath: subPath ?? '',
         items: Array.isArray(files) ? files : [],
       });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  // Fast fuzzy file search for Composer @ mentions (supports v0.3.0+ native & v0.1.0 fallback)
+  router.get('/:id/search-files', async (c) => {
+    const id = c.req.param('id');
+    const q = c.req.query('q')?.trim() ?? '';
+    const limit = Number(c.req.query('limit') ?? 20);
+    const [project] = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
+    if (!project) return c.json({ error: 'Project not found' }, 404);
+    if (!hub || !hub.isHostOnline(project.hostId)) {
+      return c.json({ items: [] });
+    }
+    try {
+      const items = await searchHostWorkspaceFiles(
+        hub,
+        project.hostId,
+        project.repoPath,
+        q,
+        Number.isFinite(limit) ? limit : 20,
+      );
+      return c.json({ items });
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
     }

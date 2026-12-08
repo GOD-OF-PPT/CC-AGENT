@@ -27,7 +27,7 @@ export type ApprovalDecisionKind = (typeof APPROVAL_DECISION_KINDS)[number];
 export const UNIFIED_EVENT_TYPES = ["message","reasoning","tool_call","tool_result","approval_request","file_change","usage","rate_limit","error","status"] as const;
 export type UnifiedEventType = (typeof UNIFIED_EVENT_TYPES)[number];
 
-export const WS_FRAME_TYPES = ["host.hello","cloud.welcome","host.heartbeat","host.event","cloud.ack","pty.open","pty.input","pty.resize","pty.close","pty.output","git.worktree.create","git.worktree.diff","git.worktree.files","git.worktree.read_file","git.worktree.finish","git.write_handoff","git.artifact.read","git.artifact.write","git.agents_md.preview_sync","git.agents_md.apply_sync","git.response","session.start","session.send","session.interrupt","session.approve","session.set_model","session.set_permission","session.response","quota.poll","quota.report","models.poll","models.report","external.scan","external.check_lock","external.read","external.report","gh.repos.list","gh.repo.clone","gh.pr.create","gh.issues.list","gh.prs.list","gh.pr.comments","gh.response","mcp.call","mcp.response","client.subscribe","command.output.delta","command.output.subscribe","command.output.unsubscribe","host.status","task.updated","approval.updated","error"] as const;
+export const WS_FRAME_TYPES = ["host.hello","cloud.welcome","host.heartbeat","host.event","cloud.ack","pty.open","pty.input","pty.resize","pty.close","pty.output","git.worktree.create","git.worktree.diff","git.worktree.files","git.worktree.search_files","git.worktree.read_file","git.worktree.finish","git.write_handoff","git.artifact.read","git.artifact.write","git.agents_md.preview_sync","git.agents_md.apply_sync","git.response","session.start","session.send","session.steer","session.interrupt","session.approve","session.set_model","session.set_permission","session.response","quota.poll","quota.report","models.poll","models.report","skills.poll","skills.report","external.scan","external.check_lock","external.read","external.report","gh.repos.list","gh.repo.clone","gh.pr.create","gh.issues.list","gh.prs.list","gh.pr.comments","gh.response","mcp.call","mcp.response","client.subscribe","command.output.delta","command.output.subscribe","command.output.unsubscribe","host.status","task.updated","thread.queue.updated","approval.updated","error"] as const;
 export type WSFrameType = (typeof WS_FRAME_TYPES)[number];
 
 /** Explicit per-harness capabilities declared by cc-host so UI and orchestrator read capabilities instead of harness names. */
@@ -484,4 +484,78 @@ export interface McpToolResultPayload {
   ok: boolean;
   result?: unknown;
   error?: string;
+}
+
+/** Steer an actively running turn in-place (or trigger interrupt-and-resume fallback). */
+export interface SessionSteerCommand {
+  sessionId: string;
+  taskId: string;
+  prompt: string;
+  attachments?: AttachmentPayload[];
+}
+
+/** Fast fuzzy file search inside a worktree or repository for @ mentions. */
+export interface WorktreeSearchFilesCommand {
+  worktreePath: string;
+  query?: string;
+  limit?: number;
+}
+
+/** Single ranked file match returned by git.worktree.search_files. */
+export interface WorktreeFileMatch {
+  path: string;
+  isDir?: boolean;
+  score?: number;
+}
+
+/** Discovered local SKILL.md entry or built-in harness slash command. */
+export interface SkillCatalogEntry {
+  trigger: string;
+  name: string;
+  description: string;
+  source: string;
+  harness?: string;
+  filePath?: string;
+}
+
+/** Request Host to passively discover SKILL.md files and built-in slash commands. */
+export interface SkillsPollCommand {
+  repoPath?: string;
+  harness?: HarnessKind;
+  force?: boolean;
+}
+
+/** Discovered skills and slash commands reported by Host to Cloud. */
+export interface SkillsReportPayload {
+  hostId?: string;
+  repoPath?: string;
+  items: SkillCatalogEntry[];
+}
+
+/** Structured context chip attached to a composer message (@file, @thread, quote). */
+export interface ComposerChipPayload {
+  id: string;
+  kind: string;
+  label: string;
+  value?: string;
+  snippet?: string;
+}
+
+/** Persisted queued follow-up message awaiting turn completion or Steer promotion. */
+export interface ThreadQueueItemPayload {
+  id: string;
+  taskId: string;
+  position: number;
+  prompt: string;
+  status: string;
+  chips?: ComposerChipPayload[];
+  attachmentCount?: number;
+  createdAt: string;
+}
+
+/** Broadcast to Web clients whenever a thread's queued follow-up tray changes. */
+export interface ThreadQueueUpdatedEvent {
+  taskId: string;
+  paused?: boolean;
+  items: ThreadQueueItemPayload[];
 }

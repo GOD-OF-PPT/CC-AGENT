@@ -373,6 +373,7 @@ export class HostHub {
       (frame.type === 'git.response' ||
         frame.type === 'session.response' ||
         frame.type === 'models.report' ||
+        frame.type === 'skills.report' ||
         frame.type === 'external.report' ||
         frame.type === 'gh.response') &&
       frame.id

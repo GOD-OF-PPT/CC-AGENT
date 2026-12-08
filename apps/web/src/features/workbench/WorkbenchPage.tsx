@@ -1,5 +1,4 @@
 import {
-  PERMISSION_LEVELS,
   type ApprovalDecisionKind,
   type HarnessKind,
   type PermissionLevel,
@@ -11,15 +10,12 @@ import {
   useMemo,
   useRef,
   useState,
-  type ChangeEvent,
-  type ClipboardEvent,
-  type DragEvent,
-  type KeyboardEvent,
 } from 'react';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import {
   externalApi,
   tasksApi,
+  type ComposerChipItem,
   type ExternalPreviewMessage,
   type ExternalSessionItem,
   type ExternalSessionPreviewResponse,
@@ -28,11 +24,10 @@ import {
   type StoredHarnessCatalogItem,
   type TaskDetailResponse,
   type TaskItem,
+  type ThreadQueueItem,
 } from '../../lib/api';
 import {
-  EFFORT_LABELS,
   EMERGENCY_BASELINES,
-  formatModelOptionLabel,
   isLegacyBootstrapNoise,
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
@@ -43,6 +38,7 @@ import {
   type CloudWSClient,
   type WsPhaseSnapshot,
 } from '../../lib/ws';
+import { Composer, type ComposerAttachment } from './Composer';
 import {
   buildTimelineBlocks,
   ConversationTimeline,
@@ -55,13 +51,6 @@ import {
   type InspectorTab,
   type InspectorTarget,
 } from './WorkspaceInspectorDock';
-
-const PERM_LABELS: Record<PermissionLevel, string> = {
-  auto_in_worktree: '● worktree 自动',
-  approve_writes: '● 写操作需审批',
-  read_only: '● 只读模式',
-  full_auto: '● 完全放开',
-};
 
 const TIMELINE_VIS_STORAGE_KEY = 'cc_v3_timeline_vis';
 
@@ -77,67 +66,21 @@ function loadStoredTimelineMode(): TimelineViewMode {
   return 'showAll';
 }
 
-const SLASH_COMMANDS: ReadonlyArray<{
-  cmd: string;
-  label: string;
-  desc: string;
-  action: 'prompt' | 'diff' | 'handoff' | 'clear';
-  template?: string;
-}> = [
-  {
-    cmd: '/review',
-    label: '/review',
-    desc: '审查当前仓库改动并输出问题清单',
-    action: 'prompt',
-    template: '请审查当前工作区的全部改动，按 P0/P1/P2 严重级别列出潜在缺陷、边界情况与修改建议：',
-  },
-  {
-    cmd: '/test',
-    label: '/test',
-    desc: '运行测试套件并修复失败用例',
-    action: 'prompt',
-    template: '请运行当前项目的完整测试与类型检查，定位并修复所有失败项，最后汇报测试结果：',
-  },
-  {
-    cmd: '/plan',
-    label: '/plan',
-    desc: '先输出结构化技术方案再执行',
-    action: 'prompt',
-    template: '请先调研相关代码并给出分步实施计划（含修改文件清单与验收步骤），确认后再动手修改：',
-  },
-  {
-    cmd: '/diff',
-    label: '/diff',
-    desc: '打开右侧/全屏 Code Review Diff',
-    action: 'diff',
-  },
-  {
-    cmd: '/handoff',
-    label: '/handoff',
-    desc: '切换执行器并写入 handoff.md',
-    action: 'handoff',
-  },
-  {
-    cmd: '/clear',
-    label: '/clear',
-    desc: '清空当前输入框与待发附件',
-    action: 'clear',
-  },
-];
-
 const QUICK_PROMPTS = [
   '梳理当前项目的整体目录架构、核心入口与构建脚本',
   '检查当前仓库的未提交改动与潜在问题，给出改进建议',
   '运行当前项目的测试套件，分析并修复存在的错误',
 ];
 
-interface ComposerAttachment {
-  id: string;
-  name: string;
-  mimeType: string;
-  size: number;
-  dataBase64: string;
-  previewUrl?: string;
+function formatClientChipsPrefix(prompt: string, chips: ComposerChipItem[]): string {
+  if (chips.length === 0) return prompt;
+  const lines = chips.map((c) => {
+    const val = c.value ?? c.label;
+    if (c.kind === 'file') return `- 引用文件: \`${val}\``;
+    if (c.kind === 'thread') return `- 引用会话: ${c.label} (\`${val}\`)`;
+    return `> ${val.replace(/\r?\n/g, '\n> ')}`;
+  });
+  return `${lines.join('\n')}\n\n${prompt}`.trim();
 }
 
 export interface TakeoverSubmitOptions {
@@ -176,34 +119,6 @@ interface WorkbenchPageProps {
   onOpenNewTask: (projectId?: string | null) => void;
 }
 
-function formatShortBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-async function fileToAttachment(file: File): Promise<ComposerAttachment> {
-  const buf = await file.arrayBuffer();
-  const bytes = new Uint8Array(buf);
-  let bin = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  const dataBase64 = btoa(bin);
-  const mimeType = file.type || 'application/octet-stream';
-  const isImg = mimeType.toLowerCase().startsWith('image/');
-  return {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    name: file.name || (isImg ? `pasted-${Date.now()}.png` : 'attachment'),
-    mimeType,
-    size: file.size,
-    dataBase64,
-    previewUrl: isImg ? `data:${mimeType};base64,${dataBase64}` : undefined,
-  };
-}
-
 export function WorkbenchPage({
   selection,
   detail,
@@ -232,9 +147,9 @@ export function WorkbenchPage({
   onOpenNewTask,
 }: WorkbenchPageProps) {
   const [prompt, setPrompt] = useState('');
+  const [chips, setChips] = useState<ComposerChipItem[]>([]);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
-  const [compactLongText, setCompactLongText] = useState(false);
-  const [dragOver, setDragOver] = useState(false);
+  const [queueItems, setQueueItems] = useState<ThreadQueueItem[]>([]);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
   const [timelineMode, setTimelineMode] = useState<TimelineViewMode>(loadStoredTimelineMode);
@@ -246,11 +161,23 @@ export function WorkbenchPage({
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
-  const [popoverIdx, setPopoverIdx] = useState(0);
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  const showTransientNotice = useCallback((msg: string | null) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    setSettingsNotice(msg);
+    if (msg) {
+      noticeTimerRef.current = window.setTimeout(() => {
+        setSettingsNotice(null);
+        noticeTimerRef.current = null;
+      }, 2800);
+    }
+  }, []);
 
   // Inline new-session & external-resume composer controls
   const [draftProjectId, setDraftProjectId] = useState<string>('');
@@ -278,6 +205,7 @@ export function WorkbenchPage({
 
   useEffect(() => {
     setPrompt(loadThreadDraft(threadDraftKey));
+    setChips([]);
   }, [threadDraftKey]);
 
   useEffect(() => {
@@ -356,23 +284,35 @@ export function WorkbenchPage({
     void loadExternalPreview(selection.id);
   }, [selection.kind, selection.kind === 'external' ? selection.id : null, loadExternalPreview]);
 
-  // Auto-resize composer textarea cleanly
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    if (compactLongText) {
-      el.style.height = '38px';
-      return;
-    }
-    el.style.height = 'auto';
-    const nextH = Math.min(200, Math.max(64, el.scrollHeight));
-    el.style.height = `${nextH}px`;
-  }, [prompt, compactLongText]);
-
   const activeTask = selection.kind === 'task' && detail?.task.id === selection.id ? detail.task : null;
   const activeTaskProject = activeTask
     ? projects.find((p) => p.id === activeTask.projectId) ?? null
     : null;
+
+  // Sync queue tray from task snapshot and live WS `thread.queue.updated` frames
+  useEffect(() => {
+    if (!activeTask) {
+      setQueueItems([]);
+      return;
+    }
+    setQueueItems(Array.isArray(detail?.queueItems) ? detail.queueItems : []);
+  }, [activeTask?.id, detail?.queueItems]);
+
+  useEffect(() => {
+    if (!ws || !activeTask?.id) return;
+    return ws.onFrame((frame) => {
+      if (frame.type !== 'thread.queue.updated') return;
+      const p = (frame.payload ?? {}) as { taskId?: string; items?: ThreadQueueItem[] };
+      if (p.taskId === activeTask.id && Array.isArray(p.items)) {
+        setQueueItems(p.items);
+      }
+    });
+  }, [ws, activeTask?.id]);
+
+  const activeTaskPriorHarnesses = useMemo<HarnessKind[]>(() => {
+    if (!detail?.sessions) return [];
+    return Array.from(new Set(detail.sessions.map((s) => s.harness)));
+  }, [detail?.sessions]);
 
   const activeExternalProject = useMemo(() => {
     if (!selectedExternal) return null;
@@ -422,108 +362,25 @@ export function WorkbenchPage({
     setLightbox({ src, alt });
   }, []);
 
-  // Slash & @-File Mention Autocomplete detection
-  const slashMatches = useMemo(() => {
-    if (!prompt.startsWith('/') || prompt.includes('\n') || prompt.includes(' ')) return [];
-    const q = prompt.toLowerCase();
-    return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
-  }, [prompt]);
-
-  const atMatch = useMemo(() => {
-    if (slashMatches.length > 0) return null;
-    const m = prompt.match(/(?:^|\s)@([^\s`]*)$/);
-    if (!m) return null;
-    const query = m[1].toLowerCase();
-    const hits = workspaceFiles
-      .filter((p) => !query || p.toLowerCase().includes(query))
-      .slice(0, 8);
-    return { rawToken: `@${m[1]}`, query: m[1], hits };
-  }, [prompt, slashMatches.length, workspaceFiles]);
-
-  useEffect(() => {
-    setPopoverIdx(0);
-  }, [slashMatches.length, atMatch?.query]);
-
-  function applySlashCommand(cmd: (typeof SLASH_COMMANDS)[number]) {
-    if (cmd.action === 'clear') {
-      setPrompt('');
-      setAttachments([]);
-      setCompactLongText(false);
-    } else if (cmd.action === 'diff') {
-      setPrompt('');
-      if (activeTask) {
-        onOpenDiffReview();
-      } else {
-        setInspectorOpen(true);
-        setInspectorTab('diff');
-      }
-    } else if (cmd.action === 'handoff') {
-      setPrompt('');
-      if (activeTask) setSwitchOpen(true);
-    } else if (cmd.template) {
-      setPrompt(cmd.template);
-      textareaRef.current?.focus();
-    }
-  }
-
-  function applyAtFile(filePath: string) {
-    if (!atMatch) return;
-    setPrompt((prev) => {
-      const idx = prev.lastIndexOf(atMatch.rawToken);
-      if (idx === -1) return prev;
-      return `${prev.slice(0, idx)}\`${filePath}\` `;
-    });
-    textareaRef.current?.focus();
-  }
-
-  async function addFilesToComposer(files: File[]) {
-    if (files.length === 0) return;
-    setError(null);
-    const added: ComposerAttachment[] = [];
-    for (const f of files.slice(0, 8)) {
-      if (f.size > 10 * 1024 * 1024) {
-        setError(`文件 ${f.name} 超过 10MB 限制`);
-        continue;
-      }
-      added.push(await fileToAttachment(f));
-    }
-    if (added.length > 0) {
-      setAttachments((prev) => [...prev, ...added].slice(0, 8));
-    }
-  }
-
-  async function handleAttachFile(e: ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(e.target.files ?? []);
-    await addFilesToComposer(files);
-    e.target.value = '';
-  }
-
-  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
-    const items = Array.from(e.clipboardData?.items ?? []);
-    const imageFiles: File[] = [];
-    for (const item of items) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const f = item.getAsFile();
-        if (f) imageFiles.push(f);
-      }
-    }
-    if (imageFiles.length > 0) {
-      const plainText = e.clipboardData.getData('text/plain');
-      if (!plainText) {
-        e.preventDefault();
-      }
-      void addFilesToComposer(imageFiles);
-    }
-  }
-
-  function handleDrop(e: DragEvent<HTMLDivElement>) {
-    e.preventDefault();
-    setDragOver(false);
-    const files = Array.from(e.dataTransfer?.files ?? []);
-    if (files.length > 0) {
-      void addFilesToComposer(files);
-    }
-  }
+  const handleQuoteText = useCallback(
+    (snippet: string) => {
+      const trimmed = snippet.trim();
+      if (!trimmed) return;
+      setChips((prev) =>
+        [
+          ...prev,
+          {
+            id: `quote-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            kind: 'quote' as const,
+            label: trimmed.length > 36 ? `${trimmed.slice(0, 36)}…` : trimmed,
+            value: trimmed,
+          },
+        ].slice(0, 12),
+      );
+      showTransientNotice('已将选中文本作为引用 Chip 插入输入框');
+    },
+    [showTransientNotice],
+  );
 
   function stripAttachmentsForApi() {
     return attachments.length > 0
@@ -545,8 +402,7 @@ export function WorkbenchPage({
         : patch.effort
           ? `推理强度已切换为 ${patch.effort}`
           : `权限档位已更新为 ${patch.permissionLevel}`;
-      setSettingsNotice(label);
-      window.setTimeout(() => setSettingsNotice(null), 2600);
+      showTransientNotice(label);
       await onRefreshDetail();
       await onRefreshWorkspace();
     } catch (err) {
@@ -554,59 +410,91 @@ export function WorkbenchPage({
     }
   }
 
-  async function handleSendTaskMessage() {
-    if (!activeTask) return;
-    if (!prompt.trim() && attachments.length === 0) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await tasksApi.sendMessage(
-        activeTask.id,
-        prompt.trim() || '请查看附件图片/文件',
-        stripAttachmentsForApi(),
-      );
-      setPrompt('');
-      clearThreadDraft(threadDraftKey);
-      setAttachments([]);
-      setCompactLongText(false);
-      await onRefreshDetail();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '发送指令失败');
-    } finally {
-      setBusy(false);
+  async function handleComposerSubmit(opts: {
+    dispatchMode: 'auto' | 'queue' | 'steer';
+    targetHarness?: HarnessKind;
+    targetModel?: string;
+    targetEffort?: string;
+  }) {
+    if (composerMode === 'task' && activeTask) {
+      if (!prompt.trim() && attachments.length === 0 && chips.length === 0) return;
+      setBusy(true);
+      setError(null);
+      try {
+        const res = await tasksApi.sendMessage(
+          activeTask.id,
+          prompt.trim() || (chips.length > 0 ? '请结合以上引用上下文处理' : '请查看附件图片/文件'),
+          stripAttachmentsForApi(),
+          {
+            chips: chips.length > 0 ? chips : undefined,
+            dispatchMode: opts.dispatchMode,
+            targetHarness: opts.targetHarness,
+            targetModel: opts.targetModel,
+            targetEffort: opts.targetEffort,
+          },
+        );
+        if (Array.isArray(res.items)) {
+          setQueueItems(res.items);
+        }
+        if (res.switched) {
+          showTransientNotice(
+            res.handoffMode === 'delta_since_target_last_seen'
+              ? `已通过增量回切切换至 ${opts.targetHarness} 并下发指令`
+              : `已通过 16k Portable Handoff 切换至 ${opts.targetHarness} 并下发指令`,
+          );
+        } else if (opts.dispatchMode === 'queue') {
+          showTransientNotice('指令已加入排队队列，当前回合结束后将自动下发');
+        } else if (opts.dispatchMode === 'steer' || res.steered) {
+          showTransientNotice(
+            res.mode === 'native' ? '⚡ 已发送原生 Steer 纠偏指令' : '⚡ 已通过中断续聊下发 Steer 纠偏指令',
+          );
+        }
+        setPrompt('');
+        clearThreadDraft(threadDraftKey);
+        setChips([]);
+        setAttachments([]);
+        await onRefreshDetail();
+        if (res.switched) {
+          await onRefreshWorkspace();
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '发送指令失败');
+      } finally {
+        setBusy(false);
+      }
+      return;
     }
-  }
 
-  async function handleResumeExternalWithPrompt() {
-    if (!selectedExternal) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
-        initialPrompt: prompt.trim() || undefined,
-        model: resumeModel,
-        effort: resumeEffort,
-        permissionLevel: resumePerm,
-        attachments: stripAttachmentsForApi(),
-      });
-      setPrompt('');
-      clearThreadDraft(threadDraftKey);
-      setAttachments([]);
-      setCompactLongText(false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '原生续聊启动失败');
-    } finally {
-      setBusy(false);
+    if (composerMode === 'external' && selectedExternal) {
+      setBusy(true);
+      setError(null);
+      try {
+        const finalPrompt = formatClientChipsPrefix(prompt.trim(), chips);
+        await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
+          initialPrompt: finalPrompt || undefined,
+          model: resumeModel,
+          effort: resumeEffort,
+          permissionLevel: resumePerm,
+          attachments: stripAttachmentsForApi(),
+        });
+        setPrompt('');
+        clearThreadDraft(threadDraftKey);
+        setChips([]);
+        setAttachments([]);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '原生续聊启动失败');
+      } finally {
+        setBusy(false);
+      }
+      return;
     }
-  }
 
-  async function handleCreateInlineSession() {
     const pid = draftProject?.id;
     if (!pid) {
       setError('请先选择或登记一个本地项目目录。');
       return;
     }
-    const text = prompt.trim();
+    const text = formatClientChipsPrefix(prompt.trim(), chips);
     if (!text && attachments.length === 0) {
       setError('请先输入指令或粘贴截图。');
       return;
@@ -616,7 +504,7 @@ export function WorkbenchPage({
     try {
       const created = await tasksApi.create({
         projectId: pid,
-        title: (text || attachments[0]?.name || '新编码任务').slice(0, 56),
+        title: (prompt.trim() || attachments[0]?.name || '新编码任务').slice(0, 56),
         description: text || '请查看附件图片/文件',
         mode: draftMode,
         harness: draftHarness,
@@ -631,8 +519,8 @@ export function WorkbenchPage({
       }
       setPrompt('');
       clearThreadDraft(threadDraftKey);
+      setChips([]);
       setAttachments([]);
-      setCompactLongText(false);
       onTaskCreated(created);
       await onRefreshWorkspace();
     } catch (err) {
@@ -642,59 +530,72 @@ export function WorkbenchPage({
     }
   }
 
-  function handleComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    // Keyboard navigation inside slash / @-file popovers
-    if (slashMatches.length > 0) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setPopoverIdx((i) => (i + 1) % slashMatches.length);
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setPopoverIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length);
-        return;
-      }
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        applySlashCommand(slashMatches[popoverIdx] ?? slashMatches[0]);
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setPrompt('');
-        return;
-      }
-    } else if (atMatch && atMatch.hits.length > 0) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setPopoverIdx((i) => (i + 1) % atMatch.hits.length);
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setPopoverIdx((i) => (i - 1 + atMatch.hits.length) % atMatch.hits.length);
-        return;
-      }
-      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
-        e.preventDefault();
-        applyAtFile(atMatch.hits[popoverIdx] ?? atMatch.hits[0]);
-        return;
-      }
+  async function handleImmediateSwitchHarness(
+    targetHarness: HarnessKind,
+    targetModel: string,
+    targetEffort: string,
+  ) {
+    if (!activeTask) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await tasksApi.switchExecutor(activeTask.id, {
+        targetHarness,
+        targetModel: targetModel || undefined,
+        targetEffort: targetEffort || undefined,
+        reason: '输入框中途一键切换执行器',
+      });
+      showTransientNotice(`已通过 Portable Handoff 切换至 ${targetHarness}`);
+      await onRefreshDetail();
+      await onRefreshWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '切换执行器失败');
+    } finally {
+      setBusy(false);
     }
+  }
 
-    const isEnterSubmit =
-      e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing;
-    const isModEnterSubmit = (e.metaKey || e.ctrlKey) && e.key === 'Enter';
-    if (isEnterSubmit || isModEnterSubmit) {
-      e.preventDefault();
-      if (selection.kind === 'task' && activeTask) {
-        void handleSendTaskMessage();
-      } else if (selection.kind === 'external' && selectedExternal) {
-        void handleResumeExternalWithPrompt();
-      } else {
-        void handleCreateInlineSession();
-      }
+  async function handleDeleteQueueItem(itemId: string) {
+    if (!activeTask) return;
+    try {
+      const res = await tasksApi.deleteQueueItem(activeTask.id, itemId);
+      setQueueItems(res.items);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '移除排队项失败');
+    }
+  }
+
+  async function handlePromoteQueueItem(itemId: string) {
+    if (!activeTask) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await tasksApi.promoteQueueItem(activeTask.id, itemId);
+      setQueueItems(res.items);
+      showTransientNotice(
+        res.mode === 'native' ? '⚡ 已将排队项提升为原生 Steer 纠偏' : '⚡ 已通过中断续聊插队执行该指令',
+      );
+      await onRefreshDetail();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '插队执行失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResumeQueue() {
+    if (!activeTask) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await tasksApi.resumeQueue(activeTask.id);
+      setQueueItems(res.items);
+      showTransientNotice(res.dispatched ? '已恢复队列并派发下一条指令' : '队列已解除暂停');
+      await onRefreshDetail();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '恢复队列失败');
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -800,20 +701,6 @@ export function WorkbenchPage({
     [modelCatalogs, activeHost?.id, currentHarness, currentModel],
   );
 
-  const supportedEfforts = useMemo(() => {
-    const list = resolvedModelCatalog.effortsForModel(currentModel);
-    return currentEffort && !list.includes(currentEffort) ? [currentEffort, ...list] : list;
-  }, [resolvedModelCatalog, currentModel, currentEffort]);
-
-  // Capability-driven permission selector ("read capabilities, not harness names")
-  const supportedPermModes = useMemo<PermissionLevel[]>(() => {
-    const cli = activeHost?.clis?.find((c) => c.kind === currentHarness);
-    const caps = cli?.capabilities?.permissionModes;
-    const base: PermissionLevel[] =
-      Array.isArray(caps) && caps.length > 0 ? [...caps] : [...PERMISSION_LEVELS];
-    return base.includes(currentPerm) ? base : [currentPerm, ...base];
-  }, [activeHost, currentHarness, currentPerm]);
-
   // Keep draftModel aligned when live catalogs arrive for the first time
   useEffect(() => {
     if (composerMode === 'new' && resolvedModelCatalog.models.length > 0) {
@@ -823,9 +710,6 @@ export function WorkbenchPage({
       }
     }
   }, [composerMode, resolvedModelCatalog.defaultModel, resolvedModelCatalog.defaultEffort, resolvedModelCatalog.models.length]);
-
-  const promptLineCount = useMemo(() => (prompt ? prompt.split('\n').length : 0), [prompt]);
-  const isLongPrompt = prompt.length >= 1200 || promptLineCount >= 25;
 
   function renderTimelineFilterBar() {
     return (
@@ -1012,6 +896,7 @@ export function WorkbenchPage({
               onDecideApproval={onDecideApproval}
               onOpenFilePath={handleOpenFileFromChat}
               onZoomImage={handleZoomImage}
+              onQuoteText={handleQuoteText}
               feedEndRef={feedEndRef}
             />
           </>
@@ -1097,6 +982,7 @@ export function WorkbenchPage({
               emptyText="暂未解析到可读历史消息（可能因本地会话尚无对话或宿主机离线）。你可以直接在下方输入框发送新指令，通过原生 Resume 原地续聊。"
               onOpenFilePath={handleOpenFileFromChat}
               onZoomImage={handleZoomImage}
+              onQuoteText={handleQuoteText}
             />
           </>
         ) : (
@@ -1207,363 +1093,98 @@ export function WorkbenchPage({
           </>
         )}
 
-        {/* UNIFIED FEATURE-COMPLETE BOTTOM COMPOSER (Always first textarea in DOM!) */}
-        <div
-          className={`cc-ide-composer ${dragOver ? 'drag-over' : ''}`}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
+        {/* UNIFIED M3 HIGH-PRODUCTIVITY COMPOSER (Queue/Steer, @/Skills, Chips, Stash & Handoff) */}
+        <Composer
+          composerMode={composerMode}
+          threadKey={threadDraftKey}
+          activeTask={activeTask}
+          activeTaskPriorHarnesses={activeTaskPriorHarnesses}
+          activeHost={activeHost}
+          activeProjectId={
+            composerMode === 'task'
+              ? (activeTask?.projectId ?? null)
+              : composerMode === 'external'
+                ? (activeExternalProject?.id ?? null)
+                : (draftProject?.id ?? null)
+          }
+          modelCatalogs={modelCatalogs}
+          modelsRefreshing={modelsRefreshing}
+          onRefreshModels={onRefreshModels}
+          currentHarness={currentHarness}
+          currentModel={currentModel}
+          currentEffort={currentEffort}
+          currentPerm={currentPerm}
+          draftMode={draftMode}
+          onChangeDraftHarness={(next, defaultModel, defaultEffort) => {
+            setDraftHarness(next);
+            setDraftModel(defaultModel);
+            setDraftEffort(defaultEffort);
           }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={handleDrop}
-        >
-          {/* Floating Slash Command Popover */}
-          {slashMatches.length > 0 && (
-            <div className="cc-composer-popover" role="listbox" aria-label="斜杠命令">
-              <div className="cc-popover-head">斜杠命令 · Enter 确认</div>
-              {slashMatches.map((item, idx) => (
-                <button
-                  key={item.cmd}
-                  type="button"
-                  className={`cc-popover-row ${idx === popoverIdx ? 'active' : ''}`}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applySlashCommand(item);
-                  }}
-                >
-                  <span className="mono" style={{ color: 'var(--blue)', fontWeight: 600 }}>
-                    {item.label}
-                  </span>
-                  <span style={{ color: 'var(--dim)', fontSize: 11.5 }}>{item.desc}</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* Floating @ File Mention Popover */}
-          {atMatch && atMatch.hits.length > 0 && (
-            <div className="cc-composer-popover" role="listbox" aria-label="检索工作区文件">
-              <div className="cc-popover-head">
-                工作区文件检索 ({atMatch.hits.length}) · Enter / Tab 插入引用
-              </div>
-              {atMatch.hits.map((filePath, idx) => (
-                <button
-                  key={filePath}
-                  type="button"
-                  className={`cc-popover-row ${idx === popoverIdx ? 'active' : ''}`}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applyAtFile(filePath);
-                  }}
-                >
-                  <span className="mono" style={{ color: 'var(--ink)' }}>
-                    📄 {filePath}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* Attachment Thumbnail Preview Tray (Images + Files) */}
-          {attachments.length > 0 && (
-            <div className="cc-att-tray" aria-label="已附加文件与图片">
-              {attachments.map((att) => (
-                <div key={att.id} className="cc-att-chip">
-                  {att.previewUrl ? (
-                    <button
-                      type="button"
-                      className="cc-att-thumb-btn"
-                      onClick={() => handleZoomImage(att.previewUrl!, att.name)}
-                      title={`点击预览：${att.name}`}
-                    >
-                      <img src={att.previewUrl} alt={att.name} className="cc-att-thumb" />
-                    </button>
-                  ) : (
-                    <span style={{ fontSize: 14 }}>📎</span>
-                  )}
-                  <div className="cc-att-meta">
-                    <span className="mono cc-att-name" title={att.name}>
-                      {att.name}
-                    </span>
-                    <span className="mono cc-att-size">{formatShortBytes(att.size)}</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="cc-att-remove"
-                    aria-label={`移除 ${att.name}`}
-                    onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Long-Text Paste Indicator Bar */}
-          {isLongPrompt && (
-            <div className="cc-longtext-bar">
-              <span className="mono">
-                📄 长文本草稿 · {promptLineCount} 行 · {prompt.length.toLocaleString()} 字符
-              </span>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  onClick={() => setCompactLongText((v) => !v)}
-                >
-                  {compactLongText ? '展开编辑' : '折叠紧凑框'}
-                </button>
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  onClick={() => {
-                    setPrompt('');
-                    setCompactLongText(false);
-                  }}
-                >
-                  清空
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Textarea (ALWAYS first textarea in DOM for Playwright compatibility!) */}
-          <textarea
-            ref={textareaRef}
-            className={`cc-composer-input ${compactLongText ? 'compact' : ''}`}
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            onPaste={handlePaste}
-            onKeyDown={handleComposerKeyDown}
-            placeholder={
-              composerMode === 'external'
-                ? `向 ${currentHarness} 历史会话发送指令（支持 / 斜杠命令、@ 检索文件、Ctrl+V 粘贴截图；发送自动 Resume 接管）…`
-                : `向 ${currentHarness} 发送指令（支持 / 斜杠命令、@ 检索文件、Ctrl+V 粘贴截图，Cmd/Ctrl+Enter 发送）…`
+          onChangeModel={(nextModel, nextEffort) => {
+            if (composerMode === 'task') {
+              void handleLiveTaskSettingPatch({
+                model: nextModel,
+                ...(nextEffort ? { effort: nextEffort } : {}),
+              });
+            } else if (composerMode === 'external') {
+              setResumeModel(nextModel);
+              if (nextEffort) setResumeEffort(nextEffort);
+            } else {
+              setDraftModel(nextModel);
+              if (nextEffort) setDraftEffort(nextEffort);
             }
-          />
-
-          {/* Bottom Control Bar: Model/Effort Switcher + Permission Switcher + Tools + Send */}
-          <div className="cc-composer-bar">
-            <div className="cc-composer-left">
-              {composerMode === 'new' && (
-                <select
-                  className="cc-inline-select"
-                  value={draftHarness}
-                  onChange={(e) => {
-                    const next = e.target.value as HarnessKind;
-                    setDraftHarness(next);
-                    const nextCat = resolveHarnessModels(modelCatalogs, activeHost?.id, next);
-                    setDraftModel(nextCat.defaultModel);
-                    setDraftEffort(nextCat.defaultEffort);
-                  }}
-                  aria-label="选择执行器"
-                >
-                  <option value="codex">Codex</option>
-                  <option value="claude">Claude Code</option>
-                  <option value="droid">Factory Droid</option>
-                  <option value="antigravity">Antigravity</option>
-                </select>
-              )}
-
-              {/* Live Model Selector (Dynamically populated from Host ModelCatalog!) */}
-              <div className="cc-model-select-group">
-                <select
-                  className="cc-inline-select mono"
-                  value={currentModel}
-                  aria-label="切换模型"
-                  title={
-                    !resolvedModelCatalog.installed
-                      ? `当前宿主机未安装 ${currentHarness} CLI`
-                      : `来源：${resolvedModelCatalog.source}（共 ${resolvedModelCatalog.models.length} 个模型）`
-                  }
-                  disabled={!resolvedModelCatalog.installed && resolvedModelCatalog.models.length === 0}
-                  onChange={(e) => {
-                    const nextModel = e.target.value;
-                    const nextEfforts = resolvedModelCatalog.effortsForModel(nextModel);
-                    const nextEffort =
-                      nextEfforts.length > 0 && !nextEfforts.includes(currentEffort)
-                        ? resolvedModelCatalog.models.find((x) => x.id === nextModel)?.defaultEffort || nextEfforts[0]
-                        : undefined;
-                    if (composerMode === 'task') {
-                      void handleLiveTaskSettingPatch({
-                        model: nextModel,
-                        ...(nextEffort ? { effort: nextEffort } : {}),
-                      });
-                    } else if (composerMode === 'external') {
-                      setResumeModel(nextModel);
-                      if (nextEffort) setResumeEffort(nextEffort);
-                    } else {
-                      setDraftModel(nextModel);
-                      if (nextEffort) setDraftEffort(nextEffort);
-                    }
-                  }}
-                >
-                  {resolvedModelCatalog.models.length === 0 ? (
-                    <option value="">未安装 {currentHarness} CLI</option>
-                  ) : (
-                    resolvedModelCatalog.models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {formatModelOptionLabel(m)}
-                      </option>
-                    ))
-                  )}
-                </select>
-                {onRefreshModels && (
-                  <button
-                    type="button"
-                    className="cc-mini-btn cc-model-refresh-btn"
-                    disabled={modelsRefreshing}
-                    title={`从宿主机实时刷新 ${currentHarness} 模型目录`}
-                    aria-label="刷新实时模型列表"
-                    onClick={() => void onRefreshModels(activeHost?.id, currentHarness)}
-                  >
-                    {modelsRefreshing ? '…' : '↻'}
-                  </button>
-                )}
-              </div>
-
-              {/* Live Effort Selector (Dynamically constrained to model's supportedReasoningEfforts!) */}
-              <select
-                className="cc-inline-select"
-                value={currentEffort}
-                aria-label="切换推理强度"
-                onChange={(e) => {
-                  const nextEffort = e.target.value;
-                  if (composerMode === 'task') {
-                    void handleLiveTaskSettingPatch({ effort: nextEffort });
-                  } else if (composerMode === 'external') {
-                    setResumeEffort(nextEffort);
-                  } else {
-                    setDraftEffort(nextEffort);
-                  }
-                }}
-              >
-                {supportedEfforts.map((eff) => (
-                  <option key={eff} value={eff}>
-                    {EFFORT_LABELS[eff] ?? `推理 · ${eff}`}
-                  </option>
-                ))}
-              </select>
-
-              {/* Live Permission Selector (Capability-driven!) */}
-              <select
-                className="cc-inline-select"
-                value={currentPerm}
-                aria-label="切换权限档位"
-                onChange={(e) => {
-                  const nextPerm = e.target.value as PermissionLevel;
-                  if (composerMode === 'task') {
-                    void handleLiveTaskSettingPatch({ permissionLevel: nextPerm });
-                  } else if (composerMode === 'external') {
-                    setResumePerm(nextPerm);
-                  } else {
-                    setDraftPerm(nextPerm);
-                  }
-                }}
-              >
-                {supportedPermModes.map((perm) => (
-                  <option key={perm} value={perm}>
-                    {PERM_LABELS[perm] ?? perm}
-                  </option>
-                ))}
-              </select>
-
-              {composerMode === 'new' && (
-                <select
-                  className="cc-inline-select"
-                  value={draftMode}
-                  onChange={(e) => setDraftMode(e.target.value as WorktreeMode)}
-                  aria-label="目录模式"
-                >
-                  <option value="worktree">隔离 Worktree</option>
-                  <option value="main_dir">主目录直写</option>
-                </select>
-              )}
-
-              {/* Tools: Image/File Upload, @ File Mention, / Slash Command */}
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*,.txt,.md,.json,.ts,.tsx,.js,.py,.go,.log,.csv,.pdf"
-                multiple
-                style={{ display: 'none' }}
-                onChange={handleAttachFile}
-              />
-              <button
-                type="button"
-                className="cc-mini-btn"
-                title="上传截图或文件（也支持 Ctrl+V 粘贴或拖拽）"
-                onClick={() => fileInputRef.current?.click()}
-              >
-                + 图片/附件
-              </button>
-              <button
-                type="button"
-                className="cc-mini-btn mono"
-                title="插入 @ 检索工作区文件"
-                onClick={() => {
-                  setPrompt((prev) => (prev && !prev.endsWith(' ') ? `${prev} @` : `${prev}@`));
-                  textareaRef.current?.focus();
-                }}
-              >
-                @ 文件
-              </button>
-              <button
-                type="button"
-                className="cc-mini-btn mono"
-                title="打开 / 斜杠命令"
-                onClick={() => {
-                  setPrompt('/');
-                  textareaRef.current?.focus();
-                }}
-              >
-                / 命令
-              </button>
-            </div>
-
-            <div className="cc-composer-right">
-              {prompt.length > 0 && !isLongPrompt && (
-                <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
-                  {prompt.length} 字
-                </span>
-              )}
-              <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                ⏎ 发送 · ⇧⏎ 换行
-              </span>
-              {composerMode === 'task' && activeTask?.status === 'running' && (
-                <Button type="button" size="sm" variant="danger" disabled={busy} onClick={handleInterrupt}>
-                  中断
-                </Button>
-              )}
-              {composerMode === 'task' ? (
-                <Button type="button" size="sm" variant="primary" disabled={busy} onClick={handleSendTaskMessage}>
-                  {busy ? '发送中…' : '发送'}
-                </Button>
-              ) : composerMode === 'external' ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="primary"
-                  disabled={busy}
-                  onClick={() => void handleResumeExternalWithPrompt()}
-                >
-                  {busy ? '唤醒续聊中…' : '发送'}
-                </Button>
-              ) : (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="primary"
-                  disabled={busy || !draftProject}
-                  onClick={() => void handleCreateInlineSession()}
-                >
-                  {busy ? '创建中…' : '创建并发送'}
-                </Button>
-              )}
-            </div>
-          </div>
-        </div>
+          }}
+          onChangeEffort={(nextEffort) => {
+            if (composerMode === 'task') {
+              void handleLiveTaskSettingPatch({ effort: nextEffort });
+            } else if (composerMode === 'external') {
+              setResumeEffort(nextEffort);
+            } else {
+              setDraftEffort(nextEffort);
+            }
+          }}
+          onChangePerm={(nextPerm) => {
+            if (composerMode === 'task') {
+              void handleLiveTaskSettingPatch({ permissionLevel: nextPerm });
+            } else if (composerMode === 'external') {
+              setResumePerm(nextPerm);
+            } else {
+              setDraftPerm(nextPerm);
+            }
+          }}
+          onChangeDraftMode={setDraftMode}
+          prompt={prompt}
+          onChangePrompt={setPrompt}
+          chips={chips}
+          onChangeChips={setChips}
+          attachments={attachments}
+          onChangeAttachments={setAttachments}
+          queueItems={queueItems}
+          onDeleteQueueItem={handleDeleteQueueItem}
+          onPromoteQueueItem={handlePromoteQueueItem}
+          onResumeQueue={handleResumeQueue}
+          workspaceFiles={workspaceFiles}
+          recentTasks={tasks}
+          busy={busy}
+          canCreateNew={Boolean(draftProject)}
+          onSubmit={handleComposerSubmit}
+          onImmediateSwitchHarness={handleImmediateSwitchHarness}
+          onInterrupt={handleInterrupt}
+          onOpenDiff={() => {
+            if (activeTask) {
+              onOpenDiffReview();
+            } else {
+              setInspectorOpen(true);
+              setInspectorTab('diff');
+            }
+          }}
+          onOpenSwitchStrip={() => {
+            if (activeTask) setSwitchOpen(true);
+          }}
+          onZoomImage={handleZoomImage}
+          onError={setError}
+          onNotice={showTransientNotice}
+        />
       </section>
 
       {/* RIGHT COLUMN: Contextual Multi-Tab Inspector Dock */}

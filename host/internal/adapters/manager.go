@@ -213,6 +213,25 @@ func (m *Manager) Send(cmd protocol.SessionSendCommand) error {
 	return as.handle.Send(context.Background(), cmd.Prompt, staged)
 }
 
+func (m *Manager) Steer(cmd protocol.SessionSteerCommand) error {
+	m.mu.RLock()
+	as, ok := m.sessions[cmd.SessionID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("session %s is not active", cmd.SessionID)
+	}
+	steerable, ok := as.handle.(SteerableHandle)
+	if !ok {
+		_ = as.handle.Interrupt(context.Background())
+		return fmt.Errorf("harness %s does not support native steer", as.harness)
+	}
+	staged, err := stageAttachments(as.worktree, cmd.Attachments)
+	if err != nil {
+		return err
+	}
+	return steerable.Steer(context.Background(), cmd.Prompt, staged)
+}
+
 func (m *Manager) Interrupt(cmd protocol.SessionInterruptCommand) error {
 	m.mu.RLock()
 	as, ok := m.sessions[cmd.SessionID]

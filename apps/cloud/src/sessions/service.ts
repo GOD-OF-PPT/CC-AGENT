@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   createWSFrame,
   type AttachmentPayload,
+  type ComposerChipPayload,
   type HarnessKind,
   type PermissionLevel,
   type SequencedEventEnvelope,
@@ -10,24 +11,71 @@ import {
   type SessionSetModelCommand,
   type SessionSetPermissionCommand,
   type SessionStartCommand,
+  type SessionSteerCommand,
+  type ThreadQueueItemPayload,
+  type ThreadQueueUpdatedEvent,
+  type WorktreeFileMatch,
   type WriteHandoffCommand,
 } from '@cc-agent/protocol';
-import { asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
+import { buildDynamicPortableHandoff } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
 import {
   artifacts,
   executorSwitches,
   hostEvents,
+  hosts,
   projects,
   sessions,
   tasks,
+  threadQueueItems,
   type ProjectRow,
   type SessionRow,
   type TaskRow,
+  type ThreadQueueItemRow,
 } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import { searchHostWorkspaceFiles } from '../skills/routes.js';
 import type { TaskService } from '../tasks/service.js';
+
+export function formatPromptWithChips(prompt: string, chips?: ComposerChipPayload[]): string {
+  const cleanPrompt = prompt.trim();
+  if (!Array.isArray(chips) || chips.length === 0) return cleanPrompt;
+
+  const contextLines: string[] = [];
+  for (const ch of chips) {
+    if (!ch || !ch.label) continue;
+    if (ch.kind === 'file') {
+      const target = ch.value || ch.label.replace(/^@/, '');
+      contextLines.push(`- 引用文件: \`${target}\``);
+    } else if (ch.kind === 'thread') {
+      contextLines.push(`- 关联会话: ${ch.label}${ch.snippet ? ` — ${ch.snippet}` : ''}`);
+    } else if (ch.kind === 'quote' || ch.kind === 'cite') {
+      const body = (ch.snippet || ch.value || ch.label).trim();
+      contextLines.push(`> ${body.replace(/\r?\n/g, '\n> ')}`);
+    } else {
+      contextLines.push(`- 上下文: ${ch.label}`);
+    }
+  }
+  if (contextLines.length === 0) return cleanPrompt;
+  return `${contextLines.join('\n')}\n\n${cleanPrompt}`.trim();
+}
+
+function formatQueueRow(row: ThreadQueueItemRow): ThreadQueueItemPayload {
+  const chips = Array.isArray(row.chipsJson) ? (row.chipsJson as ComposerChipPayload[]) : undefined;
+  const atts = Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [];
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    position: row.position,
+    prompt: row.prompt,
+    status: row.status,
+    ...(chips && chips.length > 0 ? { chips } : {}),
+    attachmentCount: atts.length,
+    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+  };
+}
 
 export type TaskTurnSettledListener = (info: {
   hostId: string;
@@ -68,6 +116,8 @@ export class SessionService {
       parentSessionId?: string;
       handoffSummary?: string;
       preserveTaskStatus?: boolean;
+      steer?: boolean;
+      chips?: ComposerChipPayload[];
     } = {},
   ): Promise<SessionRow> {
     if (!task.worktreePath) {
@@ -105,6 +155,7 @@ export class SessionService {
         sessionId,
         prompt || '（附件消息）',
         opts.attachments,
+        { steer: opts.steer, chips: opts.chips },
       );
     }
 
@@ -254,6 +305,8 @@ export class SessionService {
       .update(tasks)
       .set({ status: 'review', updatedAt: new Date() })
       .where(eq(tasks.id, task.id));
+    await this.recordSessionWatermark(task.id, latest.id);
+    await this.pauseQueuedItems(task.id);
 
     await recordAudit(this.db, {
       actor,
@@ -262,6 +315,340 @@ export class SessionService {
       targetId: task.id,
       detail: { sessionId: latest.id },
     });
+  }
+
+  async searchFiles(task: TaskRow, query: string, limit = 20): Promise<WorktreeFileMatch[]> {
+    let root = task.worktreePath?.trim() || '';
+    if (!root) {
+      const [proj] = await this.db
+        .select()
+        .from(projects)
+        .where(eq(projects.id, task.projectId))
+        .limit(1);
+      root = proj?.repoPath?.trim() || '';
+    }
+    if (!root) return [];
+    return searchHostWorkspaceFiles(this.hub, task.hostId, root, query, limit);
+  }
+
+  private async recordSessionWatermark(taskId: string, sessionId: string): Promise<void> {
+    const evs = await this.db
+      .select({ id: hostEvents.id })
+      .from(hostEvents)
+      .where(eq(hostEvents.taskId, taskId));
+    await this.db
+      .update(sessions)
+      .set({ lastSeenEventSeq: evs.length })
+      .where(eq(sessions.id, sessionId));
+  }
+
+  private async broadcastQueueUpdate(taskId: string): Promise<ThreadQueueItemPayload[]> {
+    const items = await this.listQueue(taskId);
+    const paused = items.some((i) => i.status === 'paused');
+    this.hub.broadcastToClients(
+      createWSFrame<ThreadQueueUpdatedEvent>('thread.queue.updated', {
+        taskId,
+        paused,
+        items,
+      }),
+    );
+    return items;
+  }
+
+  async listQueue(taskId: string): Promise<ThreadQueueItemPayload[]> {
+    const rows = await this.db
+      .select()
+      .from(threadQueueItems)
+      .where(
+        and(
+          eq(threadQueueItems.taskId, taskId),
+          inArray(threadQueueItems.status, ['queued', 'paused']),
+        ),
+      )
+      .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
+    return rows.map(formatQueueRow);
+  }
+
+  async enqueueMessage(
+    taskId: string,
+    prompt: string,
+    attachments?: AttachmentPayload[],
+    chips?: ComposerChipPayload[],
+  ): Promise<{ queued: true; item: ThreadQueueItemPayload; items: ThreadQueueItemPayload[] }> {
+    const existing = await this.listQueue(taskId);
+    const maxPos = existing.reduce((acc, it) => Math.max(acc, it.position), 0);
+    const isPaused = existing.some((it) => it.status === 'paused');
+    const id = `tqi_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = new Date();
+
+    await this.db.insert(threadQueueItems).values({
+      id,
+      taskId,
+      position: maxPos + 1,
+      prompt: prompt.trim(),
+      attachmentsJson: attachments ?? [],
+      chipsJson: chips ?? [],
+      status: isPaused ? 'paused' : 'queued',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const items = await this.broadcastQueueUpdate(taskId);
+    const item = items.find((x) => x.id === id) ?? {
+      id,
+      taskId,
+      position: maxPos + 1,
+      prompt: prompt.trim(),
+      status: isPaused ? 'paused' : 'queued',
+      chips,
+      attachmentCount: attachments?.length ?? 0,
+      createdAt: now.toISOString(),
+    };
+    return { queued: true, item, items };
+  }
+
+  async updateQueueItem(
+    taskId: string,
+    itemId: string,
+    patch: { prompt?: string; position?: number; chips?: ComposerChipPayload[] },
+  ): Promise<{ item: ThreadQueueItemPayload | null; items: ThreadQueueItemPayload[] }> {
+    const updates: Partial<typeof threadQueueItems.$inferInsert> = { updatedAt: new Date() };
+    if (typeof patch.prompt === 'string' && patch.prompt.trim()) {
+      updates.prompt = patch.prompt.trim();
+    }
+    if (typeof patch.position === 'number' && Number.isFinite(patch.position)) {
+      updates.position = Math.max(1, Math.floor(patch.position));
+    }
+    if (Array.isArray(patch.chips)) {
+      updates.chipsJson = patch.chips;
+    }
+
+    await this.db
+      .update(threadQueueItems)
+      .set(updates)
+      .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)));
+
+    const items = await this.broadcastQueueUpdate(taskId);
+    return { item: items.find((x) => x.id === itemId) ?? null, items };
+  }
+
+  async deleteQueueItem(taskId: string, itemId: string): Promise<{ items: ThreadQueueItemPayload[] }> {
+    await this.db
+      .update(threadQueueItems)
+      .set({ status: 'cancelled', updatedAt: new Date() })
+      .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)));
+    const items = await this.broadcastQueueUpdate(taskId);
+    return { items };
+  }
+
+  async pauseQueuedItems(taskId: string): Promise<void> {
+    const queued = await this.db
+      .select({ id: threadQueueItems.id })
+      .from(threadQueueItems)
+      .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')));
+    if (queued.length === 0) return;
+
+    await this.db
+      .update(threadQueueItems)
+      .set({ status: 'paused', updatedAt: new Date() })
+      .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')));
+    await this.broadcastQueueUpdate(taskId);
+  }
+
+  async resumePausedQueue(
+    task: TaskRow,
+    actor: string,
+    ip?: string,
+    userAgent?: string,
+  ): Promise<{ dispatched: boolean; items: ThreadQueueItemPayload[] }> {
+    await this.db
+      .update(threadQueueItems)
+      .set({ status: 'queued', updatedAt: new Date() })
+      .where(and(eq(threadQueueItems.taskId, task.id), eq(threadQueueItems.status, 'paused')));
+    await this.broadcastQueueUpdate(task.id);
+
+    let dispatched = false;
+    if (task.status !== 'running' && task.status !== 'waiting_approval') {
+      dispatched = await this.drainNextQueuedItem(task.id, actor, ip, userAgent);
+    }
+    const items = await this.listQueue(task.id);
+    return { dispatched, items };
+  }
+
+  async drainNextQueuedItem(
+    taskId: string,
+    actor = 'queue-auto-drain',
+    ip?: string,
+    userAgent?: string,
+  ): Promise<boolean> {
+    const nextRows = await this.db
+      .select()
+      .from(threadQueueItems)
+      .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')))
+      .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt))
+      .limit(1);
+    const nextItem = nextRows[0];
+    if (!nextItem) return false;
+
+    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!task) return false;
+
+    await this.db
+      .update(threadQueueItems)
+      .set({ status: 'dispatched', updatedAt: new Date() })
+      .where(eq(threadQueueItems.id, nextItem.id));
+    await this.broadcastQueueUpdate(taskId);
+
+    const chips = Array.isArray(nextItem.chipsJson)
+      ? (nextItem.chipsJson as ComposerChipPayload[])
+      : undefined;
+    const attachments = Array.isArray(nextItem.attachmentsJson)
+      ? (nextItem.attachmentsJson as AttachmentPayload[])
+      : undefined;
+    const composedPrompt = formatPromptWithChips(nextItem.prompt, chips);
+
+    await this.sendMessage(task, composedPrompt, attachments, actor, ip, userAgent);
+    return true;
+  }
+
+  private async harnessSupportsActiveSteer(hostId: string, harness: string): Promise<boolean> {
+    if (!this.hub.hasHostCapability(hostId, 'session.steer')) return false;
+    const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    const clis = Array.isArray(hostRow?.clisJson) ? hostRow.clisJson : [];
+    const hit = clis.find((c) => (c as { kind?: string }).kind === harness) as
+      | { capabilities?: { activeSteer?: boolean } }
+      | undefined;
+    if (hit?.capabilities && typeof hit.capabilities.activeSteer === 'boolean') {
+      return hit.capabilities.activeSteer;
+    }
+    return harness === 'codex';
+  }
+
+  async steerMessage(
+    task: TaskRow,
+    prompt: string,
+    attachments: AttachmentPayload[] | undefined,
+    chips: ComposerChipPayload[] | undefined,
+    actor: string,
+    ip?: string,
+    userAgent?: string,
+  ): Promise<{ sessionId: string; steered: true; mode: 'native' | 'interrupt_and_resume' }> {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, task.projectId))
+      .limit(1);
+    if (!project) throw new Error('Project not found');
+
+    const composedPrompt = formatPromptWithChips(prompt, chips);
+    const latest = await this.getLatestSession(task.id);
+
+    if (
+      latest &&
+      (latest.status === 'running' || latest.status === 'starting' || latest.status === 'idle') &&
+      (await this.harnessSupportsActiveSteer(task.hostId, task.harness))
+    ) {
+      try {
+        await this.hub.requestHost(
+          task.hostId,
+          createWSFrame<SessionSteerCommand>('session.steer', {
+            sessionId: latest.id,
+            taskId: task.id,
+            prompt: composedPrompt,
+            attachments,
+          }),
+          20_000,
+        );
+        await this.recordUserMessageEvent(task.hostId, task.id, latest.id, composedPrompt, attachments, {
+          steer: true,
+          chips,
+        });
+        await this.db
+          .update(tasks)
+          .set({ status: 'running', updatedAt: new Date() })
+          .where(eq(tasks.id, task.id));
+        await recordAudit(this.db, {
+          actor,
+          action: 'session.steered',
+          targetType: 'task',
+          targetId: task.id,
+          detail: { sessionId: latest.id, mode: 'native' },
+          ip,
+          userAgent,
+        });
+        return { sessionId: latest.id, steered: true, mode: 'native' };
+      } catch {
+        // Fall through to standard interrupt_and_resume chain
+      }
+    }
+
+    // Standard interrupt_and_resume fallback chain (<= 5s interrupt settle)
+    if (latest && (latest.status === 'running' || latest.status === 'starting' || latest.status === 'waiting_approval')) {
+      await this.hub
+        .requestHost(
+          task.hostId,
+          createWSFrame<SessionInterruptCommand>('session.interrupt', {
+            sessionId: latest.id,
+            taskId: task.id,
+          }),
+          5_000,
+        )
+        .catch(() => {});
+      await this.db
+        .update(sessions)
+        .set({ status: 'interrupted', endedAt: new Date() })
+        .where(eq(sessions.id, latest.id));
+      await this.recordSessionWatermark(task.id, latest.id);
+    }
+
+    const resumed = await this.startSessionForTask(task, project, {
+      initialPrompt: composedPrompt,
+      attachments,
+      resumeThreadId: latest?.externalThreadId ?? undefined,
+      parentSessionId: latest?.id,
+      steer: true,
+      chips,
+    });
+
+    await recordAudit(this.db, {
+      actor,
+      action: 'session.steered',
+      targetType: 'task',
+      targetId: task.id,
+      detail: { sessionId: resumed.id, mode: 'interrupt_and_resume' },
+      ip,
+      userAgent,
+    });
+
+    return { sessionId: resumed.id, steered: true, mode: 'interrupt_and_resume' };
+  }
+
+  async promoteQueueItem(
+    task: TaskRow,
+    itemId: string,
+    actor: string,
+    ip?: string,
+    userAgent?: string,
+  ): Promise<{ sessionId: string; steered: true; mode: 'native' | 'interrupt_and_resume'; items: ThreadQueueItemPayload[] }> {
+    const [row] = await this.db
+      .select()
+      .from(threadQueueItems)
+      .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, task.id)))
+      .limit(1);
+    if (!row) throw new Error('Queue item not found');
+
+    await this.db
+      .update(threadQueueItems)
+      .set({ status: 'promoted', updatedAt: new Date() })
+      .where(eq(threadQueueItems.id, row.id));
+    const items = await this.broadcastQueueUpdate(task.id);
+
+    const chips = Array.isArray(row.chipsJson) ? (row.chipsJson as ComposerChipPayload[]) : undefined;
+    const attachments = Array.isArray(row.attachmentsJson)
+      ? (row.attachmentsJson as AttachmentPayload[])
+      : undefined;
+    const steered = await this.steerMessage(task, row.prompt, attachments, chips, actor, ip, userAgent);
+    return { ...steered, items };
   }
 
   async getLatestSession(taskId: string): Promise<SessionRow | null> {
@@ -348,11 +735,21 @@ export class SessionService {
       targetModel?: string;
       targetEffort?: string;
       reason?: string;
+      followUpPrompt?: string;
+      attachments?: AttachmentPayload[];
+      chips?: ComposerChipPayload[];
+      targetContextWindowTokens?: number;
       actor: string;
       ip?: string;
       userAgent?: string;
     },
-  ): Promise<{ sessionId: string; handoffPath: string; handoffMarkdown: string }> {
+  ): Promise<{
+    sessionId: string;
+    handoffPath: string;
+    handoffMarkdown: string;
+    handoffMode: 'full_portable_handoff' | 'delta_since_target_last_seen';
+    estimatedTokens: number;
+  }> {
     if (!task.worktreePath) {
       throw new Error('Task worktree is not initialized');
     }
@@ -365,57 +762,50 @@ export class SessionService {
 
     const prevSession = await this.getLatestSession(task.id);
     if (prevSession) {
+      await this.recordSessionWatermark(task.id, prevSession.id);
       await this.interruptTask(task, opts.actor);
     }
 
-    // Gather recent persisted conversation & live worktree diff summary
-    const [recentEvents, diffSummary] = await Promise.all([
+    // Gather persisted events, prior sessions (for delta_since_target_last_seen), & live worktree diff
+    const [recentEvents, priorSessions, diffSummary] = await Promise.all([
       this.db
         .select()
         .from(hostEvents)
         .where(eq(hostEvents.taskId, task.id))
         .orderBy(asc(hostEvents.createdAt)),
+      this.db
+        .select()
+        .from(sessions)
+        .where(eq(sessions.taskId, task.id))
+        .orderBy(asc(sessions.startedAt)),
       taskService.getDiff(task).catch(() => ({ files: [], totalAdditions: 0, totalDeletions: 0 })),
     ]);
 
-    const recentMsgLines: string[] = [];
-    for (const ev of recentEvents.slice(-20)) {
-      const p = (ev.payloadJson ?? {}) as Record<string, unknown>;
-      if (ev.eventType === 'message' && typeof p.text === 'string') {
-        const who = p.role === 'user' ? 'User' : task.harness;
-        recentMsgLines.push(`- **${who}**: ${p.text.slice(0, 400)}`);
-      }
-    }
-
-    const changedFiles = Array.isArray(diffSummary.files)
-      ? diffSummary.files.map((f) => {
-          const obj = f as { path?: string; additions?: number; deletions?: number };
-          return `- \`${obj.path ?? 'unknown'}\` (+${obj.additions ?? 0} / -${obj.deletions ?? 0})`;
-        })
-      : [];
-
     const reason = opts.reason?.trim() || 'Manual or quota-triggered cross-executor switch';
-    const handoffMarkdown = [
-      `# CC-AGENT Cross-Executor Handoff (${task.id})`,
-      '',
-      `- **Task**: ${task.title}`,
-      `- **From**: ${task.harness} (${task.model}) → **To**: ${opts.targetHarness} (${opts.targetModel || 'default'})`,
-      `- **Reason**: ${reason}`,
-      `- **Branch / Worktree**: \`${task.branchName ?? task.baseBranch}\` (\`${task.worktreePath}\`)`,
-      '',
-      '## Original Goal',
-      task.description || task.title,
-      '',
-      '## Current Worktree Diff Summary',
-      changedFiles.length > 0 ? changedFiles.join('\n') : '- (No uncommitted diffs yet)',
-      '',
-      '## Recent Context Summary',
-      recentMsgLines.length > 0 ? recentMsgLines.join('\n') : '- (First turn handoff)',
-      '',
-      '## Instructions for Incoming Agent',
-      'Inspect the current worktree state and continue completing the goal above without repeating already-finished changes.',
-      '',
-    ].join('\n');
+    const followUp = opts.followUpPrompt ? formatPromptWithChips(opts.followUpPrompt, opts.chips) : undefined;
+
+    const handoff = buildDynamicPortableHandoff({
+      task,
+      fromHarness: task.harness,
+      toHarness: opts.targetHarness,
+      targetModel: opts.targetModel,
+      targetContextWindowTokens: opts.targetContextWindowTokens,
+      events: recentEvents.map((e) => ({
+        id: e.id,
+        seq: Number(e.seq),
+        sessionId: e.sessionId,
+        eventType: e.eventType,
+        payloadJson: e.payloadJson,
+        createdAt: e.createdAt,
+      })),
+      priorSessions,
+      diffFiles: Array.isArray(diffSummary.files)
+        ? (diffSummary.files as Array<{ path?: string; additions?: number; deletions?: number }>)
+        : [],
+      reason,
+      followUpPrompt: followUp,
+    });
+    const handoffMarkdown = handoff.markdown;
 
     const writeRes = await this.hub.requestHost<{ path: string }>(
       task.hostId,
@@ -436,15 +826,25 @@ export class SessionService {
     const nextModel = opts.targetModel?.trim() || defaultModels[opts.targetHarness].model;
     const nextEffort = opts.targetEffort?.trim() || defaultModels[opts.targetHarness].effort;
 
-    const handoffPrompt = `你正在接手任务 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness}，沿用同一 worktree）。请先阅读 \`.agents/task/handoff.md\` 了解上下文与当前改动，并继续完成任务：${task.title}`;
+    const modeHint =
+      handoff.mode === 'delta_since_target_last_seen'
+        ? `增量回切（仅补发自上次离开后的 ${handoff.includedEventCount} 条增量事件，约 ${handoff.estimatedTokens} tokens）`
+        : `动态预算便携交接（约 ${handoff.estimatedTokens} / 16000 tokens）`;
+
+    const handoffPrompt = followUp
+      ? `你正在接手任务 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness} · ${modeHint}，沿用同一 worktree）。请先阅读 \`.agents/task/handoff.md\`，并直接执行用户的最新指令：\n\n${followUp}`
+      : `你正在接手任务 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness} · ${modeHint}，沿用同一 worktree）。请先阅读 \`.agents/task/handoff.md\` 了解上下文与当前改动，并继续完成任务：${task.title}`;
 
     const newSession = await this.startSessionForTask(task, project, {
       harness: opts.targetHarness,
       model: nextModel,
       effort: nextEffort,
       initialPrompt: handoffPrompt,
+      attachments: opts.attachments,
+      resumeThreadId: handoff.resumeExternalThreadId,
       parentSessionId: prevSession?.id,
       handoffSummary: handoffMarkdown,
+      chips: opts.chips,
     });
 
     const swId = `sw_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -464,10 +864,15 @@ export class SessionService {
       taskId: task.id,
       sessionId: newSession.id,
       kind: 'handoff',
-      title: `交接摘要 (${task.harness} → ${opts.targetHarness})`,
+      title: `交接摘要 (${task.harness} → ${opts.targetHarness} · ${handoff.mode === 'delta_since_target_last_seen' ? '增量回切' : '动态交接'})`,
       filePath: '.agents/task/handoff.md',
       mimeType: 'text/markdown',
       contentText: handoffMarkdown,
+      metaJson: {
+        mode: handoff.mode,
+        estimatedTokens: handoff.estimatedTokens,
+        byteLength: handoff.byteLength,
+      },
     });
 
     await recordAudit(this.db, {
@@ -481,6 +886,8 @@ export class SessionService {
         toModel: nextModel,
         reason,
         handoffPath: writeRes.path,
+        handoffMode: handoff.mode,
+        estimatedTokens: handoff.estimatedTokens,
       },
       ip: opts.ip,
       userAgent: opts.userAgent,
@@ -492,6 +899,7 @@ export class SessionService {
         harness: opts.targetHarness,
         model: nextModel,
         switchedFrom: task.harness,
+        handoffMode: handoff.mode,
       }),
     );
 
@@ -499,6 +907,8 @@ export class SessionService {
       sessionId: newSession.id,
       handoffPath: writeRes.path,
       handoffMarkdown,
+      handoffMode: handoff.mode,
+      estimatedTokens: handoff.estimatedTokens,
     };
   }
 
@@ -508,6 +918,7 @@ export class SessionService {
     sessionId: string,
     text: string,
     attachments?: AttachmentPayload[],
+    extra?: { steer?: boolean; chips?: ComposerChipPayload[] },
   ): Promise<void> {
     // Use negative monotonic timestamp-based seq so user messages never collide with positive host seqs
     const virtualSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
@@ -533,6 +944,8 @@ export class SessionService {
       role: 'user',
       text,
       ...(savedAttachments ? { attachments: savedAttachments } : {}),
+      ...(extra?.steer ? { steer: true } : {}),
+      ...(extra?.chips && extra.chips.length > 0 ? { chips: extra.chips } : {}),
     };
 
     await this.db.insert(hostEvents).values({
@@ -586,6 +999,9 @@ export class SessionService {
       }
 
       if (env.taskId && (statusStr === 'idle' || statusStr === 'failed')) {
+        if (env.sessionId) {
+          await this.recordSessionWatermark(env.taskId, env.sessionId).catch(() => {});
+        }
         // Never overwrite task status when an independent read-only supervisor session finishes,
         // or if the task has already transitioned to plan_review / completed / cancelled.
         if (sessionRole !== 'supervisor') {
@@ -606,6 +1022,13 @@ export class SessionService {
               .set({ status: nextStatus, updatedAt: new Date() })
               .where(eq(tasks.id, env.taskId));
             this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: env.taskId, status: nextStatus }));
+          }
+
+          // Auto-pause queued follow-ups on turn failure, or auto-drain head item on clean idle
+          if (statusStr === 'failed') {
+            await this.pauseQueuedItems(env.taskId).catch(() => {});
+          } else if (statusStr === 'idle') {
+            void this.drainNextQueuedItem(env.taskId).catch(() => {});
           }
         }
 

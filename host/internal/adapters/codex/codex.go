@@ -802,6 +802,39 @@ func (s *codexSession) Interrupt(ctx context.Context) error {
 	return err
 }
 
+func (s *codexSession) Steer(ctx context.Context, prompt string, files []adapters.StagedFile) error {
+	s.mu.Lock()
+	tid := s.threadID
+	turnID := s.turnID
+	s.mu.Unlock()
+
+	if tid != "" && turnID != "" {
+		inputs := make([]map[string]any, 0, len(files)+1)
+		text := prompt
+		for _, f := range files {
+			if strings.HasPrefix(f.MimeType, "image/") {
+				inputs = append(inputs, map[string]any{"type": "localImage", "path": f.Path})
+			} else {
+				text = fmt.Sprintf("%s\n\n[Attached file: %s]", text, f.Path)
+			}
+		}
+		inputs = append(inputs, map[string]any{"type": "text", "text": text})
+		callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if _, err := s.proc.Call(callCtx, "turn/steer", map[string]any{
+			"threadId":       tid,
+			"expectedTurnId": turnID,
+			"input":          inputs,
+		}); err == nil {
+			return nil
+		}
+	}
+
+	// Fallback cleanly to interrupt + next turn send if turn/steer is unavailable on this Codex version
+	_ = s.Interrupt(ctx)
+	return s.Send(ctx, prompt, files)
+}
+
 func (s *codexSession) SetModel(model, effort string) error {
 	s.mu.Lock()
 	if model != "" {
