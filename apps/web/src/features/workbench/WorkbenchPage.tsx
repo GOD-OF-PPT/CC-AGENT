@@ -35,13 +35,18 @@ import {
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
 import {
-  clearThreadDraft,
-  loadThreadDraft,
-  saveThreadDraft,
   type CloudWSClient,
   type WsPhaseSnapshot,
 } from '../../lib/ws';
 import { Composer, type ComposerAttachment } from './Composer';
+import {
+  clearThreadFullDraft,
+  loadThreadAttachments,
+  loadThreadTextAndChips,
+  saveThreadAttachmentsDebounced,
+  saveThreadAttachmentsImmediate,
+  saveThreadTextAndChips,
+} from './composer/composerDraftStore';
 import {
   buildTimelineBlocks,
   ConversationTimeline,
@@ -162,7 +167,7 @@ export function WorkbenchPage({
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
   const [timelineMode, setTimelineMode] = useState<TimelineViewMode>(loadStoredTimelineMode);
-  const [requestedPreviewPath, setRequestedPreviewPath] = useState<string | null>(null);
+  const [requestedPreview, setRequestedPreview] = useState<{ path: string; line?: number } | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [switchOpen, setSwitchOpen] = useState(false);
   const [switchTarget, setSwitchTarget] = useState<HarnessKind>('droid');
@@ -212,14 +217,48 @@ export function WorkbenchPage({
         ? `ext:${selection.id}`
         : `new:${selection.projectId ?? 'default'}`;
 
+  const prevDraftKeyRef = useRef<string | null>(null);
+  const liveDraftRef = useRef<{
+    prompt: string;
+    chips: ComposerChipItem[];
+    attachments: ComposerAttachment[];
+  }>({ prompt: '', chips: [], attachments: [] });
+  liveDraftRef.current = { prompt, chips, attachments };
+
+  // Per-thread isolated draft load/save (prompt + chips in localStorage, attachments in IndexedDB)
   useEffect(() => {
-    setPrompt(loadThreadDraft(threadDraftKey));
-    setChips([]);
+    const prevKey = prevDraftKeyRef.current;
+    if (prevKey && prevKey !== threadDraftKey) {
+      saveThreadTextAndChips(prevKey, liveDraftRef.current.prompt, liveDraftRef.current.chips);
+      saveThreadAttachmentsImmediate(prevKey, liveDraftRef.current.attachments);
+    }
+    prevDraftKeyRef.current = threadDraftKey;
+
+    const loaded = loadThreadTextAndChips(threadDraftKey);
+    setPrompt(loaded.prompt);
+    setChips(loaded.chips);
+    setAttachments([]);
+
+    let cancelled = false;
+    void loadThreadAttachments(threadDraftKey).then((atts) => {
+      if (!cancelled) {
+        setAttachments(atts);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [threadDraftKey]);
 
   useEffect(() => {
-    saveThreadDraft(threadDraftKey, prompt);
-  }, [threadDraftKey, prompt]);
+    if (prevDraftKeyRef.current !== threadDraftKey) return;
+    saveThreadTextAndChips(threadDraftKey, prompt, chips);
+  }, [threadDraftKey, prompt, chips]);
+
+  useEffect(() => {
+    if (prevDraftKeyRef.current !== threadDraftKey) return;
+    saveThreadAttachmentsDebounced(threadDraftKey, attachments);
+  }, [threadDraftKey, attachments]);
 
   const selectedExternal = useMemo(
     () =>
@@ -377,10 +416,10 @@ export function WorkbenchPage({
     setWorkspaceFiles(paths);
   }, []);
 
-  const handleOpenFileFromChat = useCallback((filePath: string) => {
+  const handleOpenFileFromChat = useCallback((filePath: string, line?: number) => {
     setInspectorOpen(true);
     setInspectorTab('files');
-    setRequestedPreviewPath(filePath);
+    setRequestedPreview(line ? { path: filePath, line } : { path: filePath });
   }, []);
 
   const handleZoomImage = useCallback((src: string, alt?: string) => {
@@ -475,7 +514,7 @@ export function WorkbenchPage({
           );
         }
         setPrompt('');
-        clearThreadDraft(threadDraftKey);
+        clearThreadFullDraft(threadDraftKey);
         setChips([]);
         setAttachments([]);
         await onRefreshDetail();
@@ -503,7 +542,7 @@ export function WorkbenchPage({
           attachments: stripAttachmentsForApi(),
         });
         setPrompt('');
-        clearThreadDraft(threadDraftKey);
+        clearThreadFullDraft(threadDraftKey);
         setChips([]);
         setAttachments([]);
       } catch (err) {
@@ -543,7 +582,7 @@ export function WorkbenchPage({
           .catch(() => {});
       }
       setPrompt('');
-      clearThreadDraft(threadDraftKey);
+      clearThreadFullDraft(threadDraftKey);
       setChips([]);
       setAttachments([]);
       onTaskCreated(created);
@@ -977,6 +1016,7 @@ export function WorkbenchPage({
               emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}
               onDecideApproval={onDecideApproval}
               onOpenFilePath={handleOpenFileFromChat}
+              onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}
               onZoomImage={handleZoomImage}
               onQuoteText={handleQuoteText}
               feedEndRef={feedEndRef}
@@ -1063,6 +1103,7 @@ export function WorkbenchPage({
               loadingText="正在从宿主机实时解析历史对话记录…"
               emptyText="暂未解析到可读历史消息（可能因本地会话尚无对话或宿主机离线）。你可以直接在下方输入框发送新指令，通过原生 Resume 原地续聊。"
               onOpenFilePath={handleOpenFileFromChat}
+              onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}
               onZoomImage={handleZoomImage}
               onQuoteText={handleQuoteText}
             />
@@ -1322,8 +1363,8 @@ export function WorkbenchPage({
           target={inspectorTarget}
           checkpoints={checkpoints}
           rewindDrawerRequestSeq={rewindRequestSeq}
-          requestedPreviewPath={requestedPreviewPath}
-          onClearRequestedPreview={() => setRequestedPreviewPath(null)}
+          requestedPreview={requestedPreview}
+          onClearRequestedPreview={() => setRequestedPreview(null)}
           onFilesLoaded={handleFilesLoaded}
           onZoomImage={handleZoomImage}
           hosts={hosts}

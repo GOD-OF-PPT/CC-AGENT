@@ -4421,3 +4421,55 @@ pre,
   gap: 8px;
   font-size: 12px;
 }
+
+/* Stage 2: User message chips & file preview line highlight */
+.v3-msg-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.v3-msg-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--raised);
+  color: var(--dim);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.v3-msg-chip.clickable {
+  cursor: pointer;
+  color: var(--ink);
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.v3-msg-chip.clickable:hover {
+  background: var(--hover);
+  border-color: var(--line-strong);
+}
+
+.v3-msg-chip.kind-skill {
+  border-color: var(--blueborder);
+  background: var(--bluewash);
+  color: var(--ink);
+}
+
+.v3-msg-chip-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.cc-file-line.v3-line-target {
+  background: var(--amberwash);
+  box-shadow: inset 2px 0 0 var(--amber);
+}

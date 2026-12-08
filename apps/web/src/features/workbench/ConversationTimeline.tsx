@@ -21,6 +21,7 @@ import {
 } from '../../lib/modelCatalog';
 import type { CloudWSClient } from '../../lib/ws';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
+import { parseFileLineRef, sortEventsChronologically } from './timeline/timelineModel';
 
 export type TimelineViewMode = 'showAll' | 'hideSuccessful' | 'hideAll' | 'zen';
 
@@ -35,6 +36,8 @@ export interface SavedEventAttachment {
   name?: string;
   mimeType?: string;
   dataUrl?: string;
+  textContent?: string;
+  textTruncated?: boolean;
 }
 
 export interface TimelineToolEntry {
@@ -245,9 +248,10 @@ export function buildTimelineBlocks(params: {
   }
 
   if (params.liveEvents && params.liveEvents.length > 0) {
+    const orderedEvents = sortEventsChronologically(params.liveEvents);
     const toolIndexByCallId = new Map<string, number>();
 
-    for (const ev of params.liveEvents) {
+    for (const ev of orderedEvents) {
       const p = (ev.payload ?? {}) as Record<string, unknown>;
       if (ev.eventType === 'message') {
         const role = p.role === 'user' ? 'user' : 'assistant';
@@ -426,7 +430,7 @@ function ToolStepRow({
   taskId?: string | null;
   ws?: CloudWSClient | null;
   isRunning?: boolean;
-  onOpenFilePath: (filePath: string) => void;
+  onOpenFilePath: (filePath: string, line?: number) => void;
   defaultOpen?: boolean;
 }) {
   const [expanded, setExpanded] = useState(defaultOpen || item.isError);
@@ -536,7 +540,10 @@ function ToolStepRow({
               <button
                 type="button"
                 className="cc-md-file-chip mono"
-                onClick={() => onOpenFilePath(meta.filePath!)}
+                onClick={() => {
+                  const ref = parseFileLineRef(meta.filePath!);
+                  onOpenFilePath(ref?.path ?? meta.filePath!, ref?.line);
+                }}
               >
                 {meta.filePath}
               </button>
@@ -574,7 +581,7 @@ function SemanticToolGroup({
   taskId?: string | null;
   ws?: CloudWSClient | null;
   isRunning?: boolean;
-  onOpenFilePath: (filePath: string) => void;
+  onOpenFilePath: (filePath: string, line?: number) => void;
 }) {
   const [open, setOpen] = useState(block.hasError);
   const summaryMeta = summarizeGroupCategories(block.categoryCounts);
@@ -630,7 +637,8 @@ export interface ConversationTimelineProps {
   loading?: boolean;
   loadingText?: string;
   onDecideApproval?: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
-  onOpenFilePath: (filePath: string) => void;
+  onOpenFilePath: (filePath: string, line?: number) => void;
+  onSelectThread?: (taskId: string) => void;
   onZoomImage: (src: string, alt?: string) => void;
   onQuoteText?: (snippet: string) => void;
   feedEndRef?: RefObject<HTMLDivElement | null>;
@@ -650,6 +658,7 @@ export function ConversationTimeline({
   loadingText = '正在加载历史对话记录…',
   onDecideApproval,
   onOpenFilePath,
+  onSelectThread,
   onZoomImage,
   onQuoteText,
   feedEndRef,
@@ -754,6 +763,74 @@ export function ConversationTimeline({
                     {block.isSteer && <span className="v3-origin-tag v3-steer-tag">⚡ Steer 纠偏</span>}
                     {timeStr && <span className="v3-msg-time mono">{timeStr}</span>}
                   </div>
+                  {Array.isArray(block.chips) && block.chips.length > 0 && (
+                    <div className="v3-msg-chips" aria-label="附加引用上下文">
+                      {block.chips.map((ch) => {
+                        const fullTip = ch.snippet || ch.value || ch.label;
+                        if (ch.kind === 'file') {
+                          const target = ch.value || ch.label.replace(/^@/, '');
+                          const ref = parseFileLineRef(target);
+                          return (
+                            <button
+                              key={ch.id}
+                              type="button"
+                              className="v3-msg-chip clickable mono"
+                              title={`打开文件：${target}`}
+                              onClick={() => onOpenFilePath(ref?.path ?? target, ref?.line)}
+                            >
+                              <span>@</span>
+                              <span>{ch.label}</span>
+                            </button>
+                          );
+                        }
+                        if (ch.kind === 'folder') {
+                          return (
+                            <span
+                              key={ch.id}
+                              className="v3-msg-chip mono"
+                              title={`目录：${ch.value || ch.label}`}
+                            >
+                              <span>📁</span>
+                              <span>{ch.label}</span>
+                            </span>
+                          );
+                        }
+                        if (ch.kind === 'thread') {
+                          const tid = ch.value || ch.label;
+                          return (
+                            <button
+                              key={ch.id}
+                              type="button"
+                              className="v3-msg-chip clickable"
+                              title={`跳转到会话：${fullTip}`}
+                              onClick={() => onSelectThread?.(tid)}
+                            >
+                              <span>◈</span>
+                              <span>{ch.label}</span>
+                            </button>
+                          );
+                        }
+                        const icon =
+                          ch.kind === 'skill'
+                            ? '/'
+                            : ch.kind === 'review_comment'
+                              ? '✎'
+                              : ch.kind === 'reply'
+                                ? '↩'
+                                : '❝';
+                        return (
+                          <span
+                            key={ch.id}
+                            className={`v3-msg-chip kind-${ch.kind}`}
+                            title={fullTip}
+                          >
+                            <span>{icon}</span>
+                            <span className="v3-msg-chip-lbl">{ch.label}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
                   {block.text && (
                     <MarkdownContent
                       text={block.text}

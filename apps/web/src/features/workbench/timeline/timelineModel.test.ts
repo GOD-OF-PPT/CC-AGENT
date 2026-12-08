@@ -1,0 +1,61 @@
+import { describe, expect, it } from 'vitest';
+import {
+  clearThreadFullDraft,
+  loadThreadAttachments,
+  loadThreadTextAndChips,
+  saveThreadAttachmentsImmediate,
+  saveThreadTextAndChips,
+} from '../composer/composerDraftStore';
+import { parseFileLineRef, sortEventsChronologically } from './timelineModel';
+
+describe('Stage 2 P0 pure helpers: chronology, file:line parsing & draft isolation', () => {
+  it('sorts mixed negative virtual user seqs and positive host seqs chronologically', () => {
+    const events = [
+      { id: 'u2', seq: -1700000002000, createdAt: '2026-12-08T10:02:00.000Z' },
+      { id: 'u1', seq: -1700000001000, createdAt: '2026-12-08T10:00:00.000Z' },
+      { id: 'a1', seq: 1, createdAt: '2026-12-08T10:01:00.000Z' },
+      { id: 'a2', seq: 2, createdAt: '2026-12-08T10:03:00.000Z' },
+    ];
+    const sorted = sortEventsChronologically(events);
+    expect(sorted.map((e) => e.id)).toEqual(['u1', 'a1', 'u2', 'a2']);
+  });
+
+  it('parses :line, :line:col, and #Lline file references while rejecting URLs and non-files', () => {
+    expect(parseFileLineRef('src/index.ts:42')).toEqual({ path: 'src/index.ts', line: 42 });
+    expect(parseFileLineRef('src/index.ts:42:7')).toEqual({ path: 'src/index.ts', line: 42 });
+    expect(parseFileLineRef('./apps/web/src/App.tsx#L120-L135')).toEqual({
+      path: 'apps/web/src/App.tsx',
+      line: 120,
+    });
+    expect(parseFileLineRef('README.md')).toEqual({ path: 'README.md' });
+    expect(parseFileLineRef('https://example.com/a.ts:10')).toBeNull();
+    expect(parseFileLineRef('--flag-not-a-file')).toBeNull();
+  });
+
+  it('isolates prompt, chips and attachments per threadKey without cross-thread leakage', async () => {
+    const k1 = 'task:test-a';
+    const k2 = 'task:test-b';
+    clearThreadFullDraft(k1);
+    clearThreadFullDraft(k2);
+
+    saveThreadTextAndChips(k1, 'Prompt A', [{ id: 'c1', kind: 'file', label: 'a.ts', value: 'src/a.ts' }]);
+    saveThreadAttachmentsImmediate(k1, [
+      { id: 'att1', name: 'shot.png', mimeType: 'image/png', size: 12, dataBase64: 'AAAA' },
+    ]);
+
+    expect(loadThreadTextAndChips(k1)).toEqual({
+      prompt: 'Prompt A',
+      chips: [{ id: 'c1', kind: 'file', label: 'a.ts', value: 'src/a.ts' }],
+    });
+    expect(loadThreadTextAndChips(k2)).toEqual({ prompt: '', chips: [] });
+
+    const atts1 = await loadThreadAttachments(k1);
+    const atts2 = await loadThreadAttachments(k2);
+    expect(atts1).toHaveLength(1);
+    expect(atts1[0]?.name).toBe('shot.png');
+    expect(atts2).toHaveLength(0);
+
+    clearThreadFullDraft(k1);
+    expect(await loadThreadAttachments(k1)).toHaveLength(0);
+  });
+});

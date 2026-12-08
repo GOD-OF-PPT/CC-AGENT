@@ -1,5 +1,5 @@
 import type { GitDiffFile, HarnessKind } from '@cc-agent/protocol';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import {
@@ -61,7 +61,7 @@ export interface RightInspectorDockProps {
   target: InspectorTarget;
   checkpoints?: ThreadCheckpointItem[];
   rewindDrawerRequestSeq?: number;
-  requestedPreviewPath?: string | null;
+  requestedPreview?: { path: string; line?: number } | null;
   onClearRequestedPreview?: () => void;
   onFilesLoaded?: (paths: string[]) => void;
   onZoomImage?: (src: string, alt?: string) => void;
@@ -99,7 +99,7 @@ export function RightInspectorDock({
   target,
   checkpoints: propCheckpoints,
   rewindDrawerRequestSeq = 0,
-  requestedPreviewPath,
+  requestedPreview,
   onClearRequestedPreview,
   onFilesLoaded,
   onZoomImage,
@@ -135,6 +135,9 @@ export function RightInspectorDock({
   const [fileError, setFileError] = useState<string | null>(null);
   const [renderMd, setRenderMd] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [pendingScrollLine, setPendingScrollLine] = useState<number | null>(null);
+  const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
+  const fileCodePreRef = useRef<HTMLPreElement | null>(null);
 
   // Code Review inline diff, multi-line annotation, Commit/PR & Rewind state
   const [diffScope, setDiffScope] = useState<'working' | 'turn'>('working');
@@ -358,13 +361,38 @@ export function RightInspectorDock({
     }
   }, [activeTab, entries.length, filesLoading, filesError, loadDirectory, subPath]);
 
-  // Open file requested by clicking a file chip inside chat Markdown
+  // Open file (and optional target line) requested by clicking a file chip inside chat Markdown
   useEffect(() => {
-    if (!requestedPreviewPath) return;
+    if (!requestedPreview?.path) return;
     onTabChange('files');
-    void loadFile(requestedPreviewPath);
+    if (requestedPreview.line && requestedPreview.line > 0) {
+      setRenderMd(false);
+      setPendingScrollLine(requestedPreview.line);
+    } else {
+      setPendingScrollLine(null);
+    }
+    void loadFile(requestedPreview.path);
     onClearRequestedPreview?.();
-  }, [requestedPreviewPath, loadFile, onTabChange, onClearRequestedPreview]);
+  }, [requestedPreview, loadFile, onTabChange, onClearRequestedPreview]);
+
+  // Scroll & highlight target line once file content finishes loading
+  useEffect(() => {
+    if (!pendingScrollLine || fileLoading || !fileContent || fileContent.isBase64) return;
+    const targetLn = pendingScrollLine;
+    setPendingScrollLine(null);
+    setHighlightedLine(targetLn);
+    const frame = window.requestAnimationFrame(() => {
+      const row = fileCodePreRef.current?.querySelector<HTMLElement>(`[data-line="${targetLn}"]`);
+      row?.scrollIntoView({ block: 'center' });
+    });
+    const clearTimer = window.setTimeout(() => {
+      setHighlightedLine((cur) => (cur === targetLn ? null : cur));
+    }, 2500);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(clearTimer);
+    };
+  }, [pendingScrollLine, fileLoading, fileContent]);
 
   // Load inline git diff when Diff tab is active on a Task
   useEffect(() => {
@@ -841,14 +869,24 @@ export function RightInspectorDock({
                           <div style={{ padding: '12px 14px' }}>
                             <MarkdownContent
                               text={fileContent.content}
-                              onOpenFilePath={(p) => void loadFile(p)}
+                              onOpenFilePath={(p, ln) => {
+                                if (ln && ln > 0) {
+                                  setRenderMd(false);
+                                  setPendingScrollLine(ln);
+                                }
+                                void loadFile(p);
+                              }}
                               onZoomImage={onZoomImage}
                             />
                           </div>
                         ) : (
-                          <pre className="cc-file-code mono">
+                          <pre ref={fileCodePreRef} className="cc-file-code mono">
                             {(fileContent.content || '（空文件）').split('\n').map((line, i) => (
-                              <div key={i} className="cc-file-line">
+                              <div
+                                key={i}
+                                data-line={i + 1}
+                                className={`cc-file-line ${highlightedLine === i + 1 ? 'v3-line-target' : ''}`}
+                              >
                                 <span className="cc-file-ln">{i + 1}</span>
                                 <span className="cc-file-txt">{line || ' '}</span>
                               </div>

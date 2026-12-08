@@ -1,45 +1,22 @@
 import { Fragment, useState, type ReactNode } from 'react';
+import { parseFileLineRef, type ParsedFileLineRef } from '../../features/workbench/timeline/timelineModel';
+
+export { parseFileLineRef };
 
 interface MarkdownContentProps {
   text: string;
-  onOpenFilePath?: (filePath: string) => void;
+  onOpenFilePath?: (filePath: string, line?: number) => void;
   onZoomImage?: (src: string, alt?: string) => void;
 }
 
-const FILE_EXT_RE =
-  /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|go|py|ps1|sh|bash|zsh|yml|yaml|toml|css|scss|html|sql|rs|java|kt|swift|c|cpp|h|hpp|env|lock|txt|log|xml|vue|svelte|png|jpg|jpeg|gif|webp|svg|dockerfile)$/i;
-
-const KNOWN_FILENAMES = new Set([
-  'readme',
-  'readme.md',
-  'agents.md',
-  'claude.md',
-  'dockerfile',
-  'makefile',
-  'package.json',
-  'go.mod',
-  'cargo.toml',
-  'pyproject.toml',
-  'tsconfig.json',
-]);
-
-function extractClickableFilePath(codeText: string): string | null {
-  const trimmed = codeText.trim();
-  if (!trimmed || trimmed.length > 180 || /\s/.test(trimmed)) return null;
-  if (/^https?:\/\//i.test(trimmed)) return null;
-  const noLine = trimmed.replace(/:\d+(?::\d+)?$/, '');
-  const cleaned = noLine.replace(/^\.[\\/]/, '').replace(/\\/g, '/');
-  if (!cleaned || cleaned.startsWith('/') || /^[a-zA-Z]:/.test(cleaned) || cleaned.startsWith('-')) {
-    return null;
-  }
-  const lower = cleaned.toLowerCase();
-  if (KNOWN_FILENAMES.has(lower) || FILE_EXT_RE.test(lower)) {
-    return cleaned;
-  }
-  return null;
+function extractClickableFileRef(codeText: string): ParsedFileLineRef | null {
+  return parseFileLineRef(codeText);
 }
 
-function compactLocalLinkLabel(label: string, rawTarget: string): { display: string; fullPath: string; openPath: string | null } {
+function compactLocalLinkLabel(
+  label: string,
+  rawTarget: string,
+): { display: string; fullPath: string; openPath: string | null; openLine?: number } {
   let cleanTarget = rawTarget.trim();
   if (cleanTarget.startsWith('file:///')) {
     cleanTarget = cleanTarget.slice('file:///'.length);
@@ -54,7 +31,23 @@ function compactLocalLinkLabel(label: string, rawTarget: string): { display: str
     // keep raw if malformed URI escape
   }
   const fullPath = cleanTarget;
-  const noAnchor = cleanTarget.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '');
+
+  let openLine: number | undefined;
+  let noAnchor = cleanTarget;
+  const hashMatch = noAnchor.match(/#L(\d+)(?:-L?\d+)?$/i);
+  if (hashMatch) {
+    const ln = Number(hashMatch[1]);
+    if (Number.isFinite(ln) && ln > 0) openLine = ln;
+    noAnchor = noAnchor.slice(0, hashMatch.index);
+  } else {
+    const colonMatch = noAnchor.match(/:(\d+)(?::\d+)?$/);
+    if (colonMatch) {
+      const ln = Number(colonMatch[1]);
+      if (Number.isFinite(ln) && ln > 0) openLine = ln;
+      noAnchor = noAnchor.slice(0, colonMatch.index);
+    }
+  }
+
   const normalizedSlashes = noAnchor.replace(/\\/g, '/').replace(/^\.\//, '');
   const isAbs = normalizedSlashes.startsWith('/') || /^[A-Za-z]:\//.test(normalizedSlashes);
   const openPath = !isAbs && normalizedSlashes ? normalizedSlashes : null;
@@ -67,13 +60,13 @@ function compactLocalLinkLabel(label: string, rawTarget: string): { display: str
       display = `…/${parts.slice(-3).join('/')}`;
     }
   }
-  return { display, fullPath, openPath };
+  return { display, fullPath, openPath, openLine };
 }
 
 function renderInline(
   line: string,
   keyPrefix: string,
-  onOpenFilePath?: (filePath: string) => void,
+  onOpenFilePath?: (filePath: string, line?: number) => void,
   onZoomImage?: (src: string, alt?: string) => void,
   depth = 0,
 ): ReactNode[] {
@@ -140,16 +133,16 @@ function renderInline(
           </span>,
         );
       } else {
-        const fileCandidate = onOpenFilePath ? extractClickableFilePath(inner) : null;
+        const fileCandidate = onOpenFilePath ? extractClickableFileRef(inner) : null;
         if (fileCandidate && onOpenFilePath) {
-          const isImgFile = /\.(?:png|jpg|jpeg|gif|webp|svg)$/i.test(fileCandidate);
+          const isImgFile = /\.(?:png|jpg|jpeg|gif|webp|svg)$/i.test(fileCandidate.path);
           nodes.push(
             <button
               key={`${keyPrefix}-f-${idx++}`}
               type="button"
               className="cc-md-file-chip mono"
-              title={`点击在右侧文件预览中打开 ${fileCandidate}`}
-              onClick={() => onOpenFilePath(fileCandidate)}
+              title={`点击在右侧文件预览中打开 ${fileCandidate.path}${fileCandidate.line ? ` 第 ${fileCandidate.line} 行` : ''}`}
+              onClick={() => onOpenFilePath(fileCandidate.path, fileCandidate.line)}
             >
               <span aria-hidden="true">{isImgFile ? '🖼' : '📄'}</span>
               <span>{inner}</span>
@@ -195,7 +188,7 @@ function renderInline(
             </a>,
           );
         } else {
-          const { display, fullPath, openPath } = compactLocalLinkLabel(linkLabel, linkTarget);
+          const { display, fullPath, openPath, openLine } = compactLocalLinkLabel(linkLabel, linkTarget);
           const isImgFile = /\.(?:png|jpg|jpeg|gif|webp|svg)$/i.test(fullPath);
           if (openPath && onOpenFilePath) {
             nodes.push(
@@ -203,8 +196,8 @@ function renderInline(
                 key={`${keyPrefix}-lf-${idx++}`}
                 type="button"
                 className="cc-md-file-chip mono"
-                title={`点击在右侧预览：${fullPath}`}
-                onClick={() => onOpenFilePath(openPath)}
+                title={`点击在右侧预览：${fullPath}${openLine ? ` (第 ${openLine} 行)` : ''}`}
+                onClick={() => onOpenFilePath(openPath, openLine)}
               >
                 <span aria-hidden="true">{isImgFile ? '🖼' : '📄'}</span>
                 <span>{display}</span>
