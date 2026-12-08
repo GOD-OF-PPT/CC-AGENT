@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"cc-agent/host/internal/guard"
 	"cc-agent/host/internal/power"
@@ -33,13 +36,16 @@ type activeSession struct {
 // Manager coordinates all coding CLI adapters, power sleep inhibition,
 // attachment staging, and suspended approval channels.
 type Manager struct {
-	mu        sync.RWMutex
-	adapters  map[protocol.HarnessKind]Adapter
-	sessions  map[string]*activeSession
-	inhibitor *power.Inhibitor
-	emit      EventEmitter
-	onQuota   func(item protocol.QuotaSnapshotItem)
-	policyFn  PolicyEvaluator
+	mu               sync.RWMutex
+	adapters         map[protocol.HarnessKind]Adapter
+	sessions         map[string]*activeSession
+	inhibitor        *power.Inhibitor
+	emit             EventEmitter
+	onQuota          func(item protocol.QuotaSnapshotItem)
+	policyFn         PolicyEvaluator
+	catalogMu        sync.RWMutex
+	cachedCatalogs   []protocol.HarnessModelCatalog
+	lastCatalogProbe time.Time
 }
 
 func NewManager(
@@ -208,6 +214,26 @@ func (m *Manager) Interrupt(cmd protocol.SessionInterruptCommand) error {
 	return as.handle.Interrupt(context.Background())
 }
 
+func (m *Manager) SetModel(cmd protocol.SessionSetModelCommand) error {
+	m.mu.RLock()
+	as, ok := m.sessions[cmd.SessionID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("session %s is not active", cmd.SessionID)
+	}
+	return as.handle.SetModel(cmd.Model, cmd.Effort)
+}
+
+func (m *Manager) SetPermission(cmd protocol.SessionSetPermissionCommand) error {
+	m.mu.RLock()
+	as, ok := m.sessions[cmd.SessionID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("session %s is not active", cmd.SessionID)
+	}
+	return as.handle.SetPermission(cmd.PermissionLevel)
+}
+
 func (m *Manager) ResolveApproval(cmd protocol.ApprovalDecisionCommand) error {
 	m.mu.RLock()
 	as, ok := m.sessions[cmd.SessionID]
@@ -268,6 +294,125 @@ func (m *Manager) PollAllQuotas(ctx context.Context, cwd string) []protocol.Quot
 		}
 	}
 	return out
+}
+
+// ListAllModels probes registered CLI adapters concurrently for live model catalogs,
+// caching full-host scans for 5 minutes unless force=true.
+func (m *Manager) ListAllModels(
+	ctx context.Context,
+	cwd string,
+	filterHarness protocol.HarnessKind,
+	force bool,
+) []protocol.HarnessModelCatalog {
+	if !force && filterHarness == "" {
+		m.catalogMu.RLock()
+		if len(m.cachedCatalogs) > 0 && time.Since(m.lastCatalogProbe) < 5*time.Minute {
+			cp := make([]protocol.HarnessModelCatalog, len(m.cachedCatalogs))
+			copy(cp, m.cachedCatalogs)
+			m.catalogMu.RUnlock()
+			return cp
+		}
+		m.catalogMu.RUnlock()
+	}
+
+	m.mu.RLock()
+	list := make([]Adapter, 0, len(m.adapters))
+	for kind, a := range m.adapters {
+		if filterHarness != "" && kind != filterHarness {
+			continue
+		}
+		list = append(list, a)
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(list, func(i, j int) bool {
+		return string(list[i].Kind()) < string(list[j].Kind())
+	})
+
+	results := make([]protocol.HarnessModelCatalog, len(list))
+	var wg sync.WaitGroup
+	for idx, adapter := range list {
+		wg.Add(1)
+		go func(i int, a Adapter) {
+			defer wg.Done()
+			nowISO := time.Now().UTC().Format(time.RFC3339)
+			pCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			defer cancel()
+
+			models, err := a.ListModels(pCtx, cwd)
+			if err != nil {
+				errStr := err.Error()
+				notInstalled := errors.Is(err, exec.ErrNotFound) ||
+					strings.Contains(strings.ToLower(errStr), "not found") ||
+					strings.Contains(strings.ToLower(errStr), "executable file not found")
+				src := "error"
+				if notInstalled {
+					src = "not_installed"
+					errStr = ""
+				}
+				results[i] = protocol.HarnessModelCatalog{
+					Harness:   a.Kind(),
+					Installed: !notInstalled,
+					Source:    src,
+					Models:    []protocol.ModelCatalogEntry{},
+					Error:     errStr,
+					ProbedAt:  nowISO,
+				}
+				return
+			}
+
+			entries := make([]protocol.ModelCatalogEntry, 0, len(models))
+			defaultModel := ""
+			defaultEffort := ""
+			for _, item := range models {
+				if strings.TrimSpace(item.ID) == "" || strings.HasPrefix(strings.ToLower(item.ID), "custom:") {
+					continue
+				}
+				if item.IsDefault && defaultModel == "" {
+					defaultModel = item.ID
+					defaultEffort = item.DefaultEffort
+				}
+				entries = append(entries, protocol.ModelCatalogEntry{
+					ID:                 item.ID,
+					DisplayName:        item.DisplayName,
+					Provider:           item.Provider,
+					Description:        item.Description,
+					Efforts:            item.Efforts,
+					DefaultEffort:      item.DefaultEffort,
+					SupportsImageInput: item.SupportsImageInput,
+					IsDefault:          item.IsDefault,
+				})
+			}
+			if defaultModel == "" && len(entries) > 0 {
+				defaultModel = entries[0].ID
+				defaultEffort = entries[0].DefaultEffort
+			}
+			src := "live_rpc"
+			if a.Kind() == protocol.HarnessKindClaude {
+				src = "local_config"
+			}
+			results[i] = protocol.HarnessModelCatalog{
+				Harness:       a.Kind(),
+				Installed:     true,
+				Authenticated: len(entries) > 0,
+				Source:        src,
+				DefaultModel:  defaultModel,
+				DefaultEffort: defaultEffort,
+				Models:        entries,
+				ProbedAt:      nowISO,
+			}
+		}(idx, adapter)
+	}
+	wg.Wait()
+
+	if filterHarness == "" {
+		m.catalogMu.Lock()
+		m.cachedCatalogs = make([]protocol.HarnessModelCatalog, len(results))
+		copy(m.cachedCatalogs, results)
+		m.lastCatalogProbe = time.Now()
+		m.catalogMu.Unlock()
+	}
+	return results
 }
 
 func stageAttachments(worktreePath string, items []protocol.AttachmentPayload) ([]StagedFile, error) {

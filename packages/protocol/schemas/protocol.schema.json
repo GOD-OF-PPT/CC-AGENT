@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "CC-AGENT Cross-Language Protocol",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "enums": {
     "HarnessKind": [
       "codex",
@@ -93,8 +93,11 @@
       "session.response",
       "quota.poll",
       "quota.report",
+      "models.poll",
+      "models.report",
       "external.scan",
       "external.check_lock",
+      "external.read",
       "external.report",
       "gh.repos.list",
       "gh.repo.clone",
@@ -157,7 +160,8 @@
         { "name": "version", "type": "string", "required": true },
         { "name": "defaultCloneRoot", "type": "string", "required": false },
         { "name": "lastSeq", "type": "integer", "required": true },
-        { "name": "clis", "type": "CLIProbeInfo[]", "required": true }
+        { "name": "clis", "type": "CLIProbeInfo[]", "required": true },
+        { "name": "capabilities", "type": "string[]", "required": false }
       ]
     },
     "CloudWelcomePayload": {
@@ -248,6 +252,8 @@
         { "name": "name", "type": "string", "required": true },
         { "name": "online", "type": "boolean", "required": true },
         { "name": "lastSeenAt", "type": "string", "required": false },
+        { "name": "version", "type": "string", "required": false },
+        { "name": "capabilities", "type": "string[]", "required": false },
         { "name": "metrics", "type": "HostMetrics", "required": false },
         { "name": "clis", "type": "CLIProbeInfo[]", "required": false }
       ]
@@ -391,6 +397,78 @@
         { "name": "taskId", "type": "string", "required": true }
       ]
     },
+    "SessionSetModelCommand": {
+      "description": "Update model and optional reasoning effort for an active session.",
+      "fields": [
+        { "name": "sessionId", "type": "string", "required": true },
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "model", "type": "string", "required": true },
+        { "name": "effort", "type": "string", "required": false }
+      ]
+    },
+    "SessionSetPermissionCommand": {
+      "description": "Update permission level for an active session.",
+      "fields": [
+        { "name": "sessionId", "type": "string", "required": true },
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "permissionLevel", "type": "PermissionLevel", "required": true }
+      ]
+    },
+    "CanonicalToolEventPayload": {
+      "description": "Normalized tool execution event emitted across all CLI adapters and transcript parsers.",
+      "fields": [
+        { "name": "toolName", "type": "string", "required": true },
+        { "name": "category", "type": "string", "required": true },
+        { "name": "summary", "type": "string", "required": true },
+        { "name": "callId", "type": "string", "required": false },
+        { "name": "command", "type": "string", "required": false },
+        { "name": "filePath", "type": "string", "required": false },
+        { "name": "outputPreview", "type": "string", "required": false },
+        { "name": "exitCode", "type": "integer", "required": false, "pointer": true },
+        { "name": "isError", "type": "boolean", "required": false }
+      ]
+    },
+    "ModelCatalogEntry": {
+      "description": "A single live model entry discovered from a Host CLI harness.",
+      "fields": [
+        { "name": "id", "type": "string", "required": true },
+        { "name": "displayName", "type": "string", "required": false },
+        { "name": "provider", "type": "string", "required": false },
+        { "name": "description", "type": "string", "required": false },
+        { "name": "efforts", "type": "string[]", "required": false },
+        { "name": "defaultEffort", "type": "string", "required": false },
+        { "name": "supportsImageInput", "type": "boolean", "required": false },
+        { "name": "isDefault", "type": "boolean", "required": false }
+      ]
+    },
+    "HarnessModelCatalog": {
+      "description": "Live model catalog snapshot reported by a Host for one CLI harness.",
+      "fields": [
+        { "name": "harness", "type": "HarnessKind", "required": true },
+        { "name": "installed", "type": "boolean", "required": true },
+        { "name": "authenticated", "type": "boolean", "required": false },
+        { "name": "source", "type": "string", "required": true },
+        { "name": "defaultModel", "type": "string", "required": false },
+        { "name": "defaultEffort", "type": "string", "required": false },
+        { "name": "models", "type": "ModelCatalogEntry[]", "required": true },
+        { "name": "error", "type": "string", "required": false },
+        { "name": "probedAt", "type": "string", "required": true }
+      ]
+    },
+    "ModelsPollCommand": {
+      "description": "Request Host to probe live model catalogs for one or all installed CLI harnesses.",
+      "fields": [
+        { "name": "harness", "type": "HarnessKind", "required": false },
+        { "name": "force", "type": "boolean", "required": false }
+      ]
+    },
+    "ModelsReportPayload": {
+      "description": "Live model catalogs reported by Host or broadcast by Cloud to Web clients.",
+      "fields": [
+        { "name": "hostId", "type": "string", "required": false },
+        { "name": "catalogs", "type": "HarnessModelCatalog[]", "required": true }
+      ]
+    },
     "ApprovalDecisionCommand": {
       "description": "User approval decision dispatched from Cloud to Host.",
       "fields": [
@@ -422,7 +500,17 @@
         { "name": "cwd", "type": "string", "required": false },
         { "name": "updatedAt", "type": "string", "required": true },
         { "name": "activeWriting", "type": "boolean", "required": true },
-        { "name": "snippet", "type": "string", "required": false }
+        { "name": "snippet", "type": "string", "required": false },
+        { "name": "filePath", "type": "string", "required": false }
+      ]
+    },
+    "ExternalReadCommand": {
+      "description": "Directly read a local external CLI session transcript on Host without guessing directory paths.",
+      "fields": [
+        { "name": "harness", "type": "HarnessKind", "required": true },
+        { "name": "externalId", "type": "string", "required": true },
+        { "name": "filePath", "type": "string", "required": false },
+        { "name": "maxBytes", "type": "integer", "required": false }
       ]
     },
     "ExternalCheckLockCommand": {

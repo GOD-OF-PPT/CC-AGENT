@@ -438,7 +438,25 @@ function runAcp(harness) {
           selectedModel = msg.params.model;
         }
         sessionId = `${harness}_acp_${crypto.randomBytes(4).toString('hex')}`;
-        send({ jsonrpc: '2.0', id: msg.id, result: { sessionId } });
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            sessionId,
+            ...(harness === 'agy'
+              ? {
+                  models: {
+                    currentModelId: selectedModel || 'gemini-4-carbon-high',
+                    availableModels: [
+                      { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
+                      { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+                      { modelId: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+                    ],
+                  },
+                }
+              : {}),
+          },
+        });
         break;
       case 'session/load':
         sessionId = msg.params?.sessionId || sessionId;

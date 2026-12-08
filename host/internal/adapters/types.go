@@ -7,11 +7,14 @@ import (
 )
 
 type ModelInfo struct {
-	ID            string   `json:"id"`
-	DisplayName   string   `json:"displayName,omitempty"`
-	Provider      string   `json:"provider,omitempty"`
-	Efforts       []string `json:"efforts,omitempty"`
-	DefaultEffort string   `json:"defaultEffort,omitempty"`
+	ID                 string   `json:"id"`
+	DisplayName        string   `json:"displayName,omitempty"`
+	Provider           string   `json:"provider,omitempty"`
+	Description        string   `json:"description,omitempty"`
+	Efforts            []string `json:"efforts,omitempty"`
+	DefaultEffort      string   `json:"defaultEffort,omitempty"`
+	SupportsImageInput bool     `json:"supportsImageInput,omitempty"`
+	IsDefault          bool     `json:"isDefault,omitempty"`
 }
 
 type StagedFile struct {

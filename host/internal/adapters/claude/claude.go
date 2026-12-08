@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -34,11 +37,138 @@ func mapPermissionMode(level protocol.PermissionLevel) string {
 	}
 }
 
+func isValidBuiltinClaudeModel(id string) bool {
+	s := strings.TrimSpace(id)
+	if s == "" || len(s) > 100 {
+		return false
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "custom:") || strings.Contains(low, "://") || strings.Contains(low, " ") {
+		return false
+	}
+	return true
+}
+
 func (a *Adapter) ListModels(_ context.Context, _ string) ([]adapters.ModelInfo, error) {
-	return []adapters.ModelInfo{
-		{ID: "opus", DisplayName: "Claude Opus 5.5", Provider: "anthropic", Efforts: []string{"low", "medium", "high", "max"}, DefaultEffort: "high"},
-		{ID: "sonnet", DisplayName: "Claude Sonnet", Provider: "anthropic", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "high"},
-	}, nil
+	if _, err := rpc.ResolveBinary("CC_BIN_CLAUDE", "claude"); err != nil {
+		return nil, err
+	}
+
+	home, _ := os.UserHomeDir()
+	configuredDefault := ""
+	seen := make(map[string]bool)
+	var discovered []string
+
+	addID := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if !isValidBuiltinClaudeModel(id) {
+			return
+		}
+		// Strip provider prefix like "anthropic/claude-sonnet-4.6" if present
+		if idx := strings.LastIndex(id, "/"); idx >= 0 && strings.HasPrefix(strings.ToLower(id), "anthropic/") {
+			id = strings.TrimSpace(id[idx+1:])
+		}
+		key := strings.ToLower(id)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		discovered = append(discovered, id)
+	}
+
+	// Read local Claude settings.json (model fields only — never read keys/tokens)
+	if home != "" {
+		if raw, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json")); err == nil {
+			var cfg struct {
+				Model string            `json:"model"`
+				Env   map[string]string `json:"env"`
+			}
+			if json.Unmarshal(raw, &cfg) == nil {
+				if isValidBuiltinClaudeModel(cfg.Model) {
+					configuredDefault = strings.TrimSpace(cfg.Model)
+					addID(configuredDefault)
+				}
+				for _, envKey := range []string{
+					"ANTHROPIC_MODEL",
+					"ANTHROPIC_DEFAULT_OPUS_MODEL",
+					"ANTHROPIC_DEFAULT_SONNET_MODEL",
+					"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+				} {
+					if v := strings.TrimSpace(cfg.Env[envKey]); isValidBuiltinClaudeModel(v) {
+						if envKey == "ANTHROPIC_MODEL" && configuredDefault == "" {
+							configuredDefault = v
+						}
+						addID(v)
+					}
+				}
+			}
+		}
+
+		if raw, err := os.ReadFile(filepath.Join(home, ".claude", "stats-cache.json")); err == nil {
+			var stats struct {
+				ModelUsage map[string]any `json:"modelUsage"`
+			}
+			if json.Unmarshal(raw, &stats) == nil {
+				keys := make([]string, 0, len(stats.ModelUsage))
+				for k := range stats.ModelUsage {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					addID(k)
+				}
+			}
+		}
+	}
+
+	// Always include canonical Claude Code CLI subscription aliases
+	aliases := []adapters.ModelInfo{
+		{ID: "opus", DisplayName: "Claude Opus (Default Alias)", Provider: "anthropic", Efforts: []string{"low", "medium", "high", "max"}, DefaultEffort: "high", SupportsImageInput: true},
+		{ID: "sonnet", DisplayName: "Claude Sonnet (Alias)", Provider: "anthropic", Efforts: []string{"low", "medium", "high", "max"}, DefaultEffort: "high", SupportsImageInput: true},
+		{ID: "haiku", DisplayName: "Claude Haiku (Alias)", Provider: "anthropic", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium", SupportsImageInput: true},
+	}
+
+	out := make([]adapters.ModelInfo, 0, len(aliases)+len(discovered))
+	outSeen := make(map[string]bool)
+	for _, m := range aliases {
+		key := strings.ToLower(m.ID)
+		outSeen[key] = true
+		if configuredDefault != "" && strings.EqualFold(m.ID, configuredDefault) {
+			m.IsDefault = true
+		}
+		out = append(out, m)
+	}
+	for _, id := range discovered {
+		key := strings.ToLower(id)
+		if outSeen[key] {
+			continue
+		}
+		outSeen[key] = true
+		efforts := []string{"low", "medium", "high", "max"}
+		if strings.Contains(key, "haiku") {
+			efforts = []string{"low", "medium", "high"}
+		}
+		out = append(out, adapters.ModelInfo{
+			ID:                 id,
+			DisplayName:        id,
+			Provider:           "anthropic",
+			Efforts:            efforts,
+			DefaultEffort:      "high",
+			SupportsImageInput: true,
+			IsDefault:          configuredDefault != "" && strings.EqualFold(id, configuredDefault),
+		})
+	}
+	hasDefault := false
+	for _, m := range out {
+		if m.IsDefault {
+			hasDefault = true
+			break
+		}
+	}
+	if !hasDefault && len(out) > 0 {
+		out[0].IsDefault = true
+	}
+	return out, nil
 }
 
 func (a *Adapter) PollQuota(_ context.Context, _ string) ([]protocol.QuotaSnapshotItem, error) {
@@ -47,15 +177,17 @@ func (a *Adapter) PollQuota(_ context.Context, _ string) ([]protocol.QuotaSnapsh
 }
 
 type claudeSession struct {
-	ctx       context.Context
-	proc      *rpc.Process
-	params    adapters.StartParams
-	cb        adapters.SessionCallbacks
-	mu        sync.Mutex
-	sessionID string
-	model     string
-	effort    string
-	permLevel protocol.PermissionLevel
+	ctx              context.Context
+	bin              string
+	proc             *rpc.Process
+	params           adapters.StartParams
+	cb               adapters.SessionCallbacks
+	mu               sync.Mutex
+	sessionID        string
+	model            string
+	effort           string
+	permLevel        protocol.PermissionLevel
+	reloadOnNextTurn bool
 }
 
 func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams, cb adapters.SessionCallbacks) (adapters.SessionHandle, error) {
@@ -90,6 +222,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 
 	s := &claudeSession{
 		ctx:       ctx,
+		bin:       bin,
 		proc:      proc,
 		params:    params,
 		cb:        cb,
@@ -166,6 +299,7 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 	case "assistant":
 		var parsed struct {
 			Content []struct {
+				ID       string          `json:"id"`
 				Type     string          `json:"type"`
 				Text     string          `json:"text"`
 				Thinking string          `json:"thinking"`
@@ -190,10 +324,8 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 						})
 					}
 				case "tool_use":
-					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, map[string]any{
-						"tool":  block.Name,
-						"input": json.RawMessage(block.Input),
-					})
+					norm := adapters.NormalizeClaudeToolUse(block.ID, block.Name, block.Input)
+					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, norm)
 				}
 			}
 		}
@@ -322,14 +454,53 @@ func (s *claudeSession) handleControlRequest(requestID string, rawReq json.RawMe
 	sendAllow()
 }
 
+func (s *claudeSession) respawnForModelLocked() error {
+	if s.sessionID == "" || s.bin == "" {
+		return nil
+	}
+	oldProc := s.proc
+	args := []string{
+		"-p",
+		"--verbose",
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--include-partial-messages",
+		"--permission-prompt-tool", "stdio",
+		"--permission-mode", mapPermissionMode(s.permLevel),
+		"--model", s.model,
+		"--resume", s.sessionID,
+	}
+	nextProc, err := rpc.Start(s.ctx, s.params.WorktreePath, s.bin, args...)
+	if err != nil {
+		return err
+	}
+	nextProc.SetLineHandler(s.handleLine)
+	s.proc = nextProc
+	s.reloadOnNextTurn = false
+	if oldProc != nil {
+		go func() { _ = oldProc.Close() }()
+	}
+	return nil
+}
+
 func (s *claudeSession) Send(_ context.Context, prompt string, files []adapters.StagedFile) error {
+	s.mu.Lock()
+	if s.reloadOnNextTurn && s.sessionID != "" {
+		if err := s.respawnForModelLocked(); err != nil {
+			s.mu.Unlock()
+			return fmt.Errorf("claude reload with model %s: %w", s.model, err)
+		}
+	}
+	proc := s.proc
+	s.mu.Unlock()
+
 	if s.cb.OnTurnStarted != nil {
 		s.cb.OnTurnStarted()
 	}
 	for _, f := range files {
 		prompt = fmt.Sprintf("%s\n\n[Attached file: %s]", prompt, f.Path)
 	}
-	return s.proc.SendRaw(map[string]any{
+	return proc.SendRaw(map[string]any{
 		"type": "user",
 		"message": map[string]any{
 			"role": "user",
@@ -341,8 +512,14 @@ func (s *claudeSession) Send(_ context.Context, prompt string, files []adapters.
 }
 
 func (s *claudeSession) Interrupt(_ context.Context) error {
+	s.mu.Lock()
+	proc := s.proc
+	s.mu.Unlock()
+	if proc == nil {
+		return nil
+	}
 	// Send control interrupt request and gracefully fall back if unsupported
-	_ = s.proc.SendRaw(map[string]any{
+	_ = proc.SendRaw(map[string]any{
 		"type":       "control_request",
 		"request_id": fmt.Sprintf("int_%d", time.Now().UnixNano()),
 		"request":    map[string]any{"subtype": "interrupt"},
@@ -353,7 +530,16 @@ func (s *claudeSession) Interrupt(_ context.Context) error {
 func (s *claudeSession) SetModel(model, effort string) error {
 	s.mu.Lock()
 	if model != "" {
-		s.model = model
+		norm := strings.TrimSpace(model)
+		if strings.EqualFold(norm, "opus-5.5") {
+			norm = "opus"
+		}
+		if norm != s.model {
+			s.model = norm
+			if s.sessionID != "" {
+				s.reloadOnNextTurn = true
+			}
+		}
 	}
 	if effort != "" {
 		s.effort = effort
@@ -375,4 +561,12 @@ func (s *claudeSession) ExternalThreadID() string {
 	return s.sessionID
 }
 
-func (s *claudeSession) Close() error { return s.proc.Close() }
+func (s *claudeSession) Close() error {
+	s.mu.Lock()
+	proc := s.proc
+	s.mu.Unlock()
+	if proc == nil {
+		return nil
+	}
+	return proc.Close()
+}

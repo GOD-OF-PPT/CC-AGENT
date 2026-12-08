@@ -247,6 +247,39 @@ export function SettingsPage({
                   <div style={{ fontSize: 11.5, color: 'var(--dim)' }} className="mono">
                     ID: {h.id} · v{h.version} · ack_seq={h.lastAckSeq} · clone={h.cloneRoot || '—'}
                   </div>
+                  {!h.revokedAt && h.version === '0.1.0' && (
+                    <div
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        background: 'var(--surface)',
+                        border: '1px solid var(--amberborder, var(--hair))',
+                        display: 'grid',
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <span style={{ fontSize: 11.5, color: 'var(--amber)' }}>
+                          宿主机 Agent 可升级至 v0.2.0（开启实时 RPC 模型列表、direct external.read 与热改参）
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            const origin = window.location.origin;
+                            const cmd = h.os.toLowerCase().includes('win')
+                              ? `Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe"; Start-Process "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" -ArgumentList "run" -WindowStyle Hidden`
+                              : `curl -fsSL "${origin}/downloads/cc-host-darwin-${h.arch === 'arm64' ? 'arm64' : 'amd64'}" -o /usr/local/bin/cc-host && chmod +x /usr/local/bin/cc-host`;
+                            navigator.clipboard?.writeText(cmd);
+                            setNotice('已复制一键升级命令到剪贴板');
+                          }}
+                        >
+                          <CopyIcon size={12} /> 复制一键升级命令
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                   {h.clis && h.clis.length > 0 && (
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       {h.clis

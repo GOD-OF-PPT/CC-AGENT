@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"cc-agent/host/internal/protocol"
 )
 
 func TestScanAllFourPlatformsAndActiveIsolation(t *testing.T) {
@@ -79,5 +81,50 @@ func TestScanAllFourPlatformsAndActiveIsolation(t *testing.T) {
 	codexLock := CheckActiveLock("codex", "codex-thr-1")
 	if !codexLock.Found || codexLock.ActiveWriting {
 		t.Fatalf("expected idle lock for old codex session, got %+v", codexLock)
+	}
+}
+
+func TestScanSkipsDroidSettingsSidecarAndReadsTranscriptDirectly(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("CC_SCAN_HOME", fakeHome)
+
+	droidDir := filepath.Join(fakeHome, ".factory", "sessions", "proj-a")
+	_ = os.MkdirAll(droidDir, 0o755)
+	jsonlPath := filepath.Join(droidDir, "abc-123.jsonl")
+	settingsPath := filepath.Join(droidDir, "abc-123.settings.json")
+	imgB64 := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+	_ = os.WriteFile(jsonlPath, []byte(`{"type":"session_start","title":"Real Droid Chat","cwd":"/repo/demo"}`+"\n"+`{"type":"message","message":{"role":"user","content":[{"type":"text","text":"hello sk-secretToken123456"},{"type":"image_url","image_url":"`+imgB64+`"}]}}`+"\n"), 0o644)
+	_ = os.WriteFile(settingsPath, []byte(`{"model":"claude-opus-5-5"}`), 0o644)
+
+	items := ScanAll()
+	if len(items) != 1 {
+		t.Fatalf("expected exactly 1 droid session (skipping .settings.json), got %d: %+v", len(items), items)
+	}
+	if items[0].ExternalId != "abc-123" || items[0].FilePath != jsonlPath {
+		t.Fatalf("unexpected droid summary: %+v", items[0])
+	}
+
+	res, err := ReadTranscript(protocol.ExternalReadCommand{
+		Harness:    protocol.HarnessKindDroid,
+		ExternalId: "abc-123",
+	})
+	if err != nil {
+		t.Fatalf("ReadTranscript failed: %v", err)
+	}
+	content, _ := res["content"].(string)
+	if strings.Contains(content, "sk-secretToken123456") {
+		t.Fatalf("secret was not redacted from transcript")
+	}
+	if !strings.Contains(content, imgB64) {
+		t.Fatalf("base64 data:image payload was corrupted by redaction")
+	}
+
+	// Verify path traversal outside allowed CLI session roots is rejected
+	if _, err := ReadTranscript(protocol.ExternalReadCommand{
+		Harness:    protocol.HarnessKindDroid,
+		ExternalId: "abc-123",
+		FilePath:   filepath.Join(fakeHome, "outside.txt"),
+	}); err == nil {
+		t.Fatalf("expected path outside allowed session roots to be rejected")
 	}
 }

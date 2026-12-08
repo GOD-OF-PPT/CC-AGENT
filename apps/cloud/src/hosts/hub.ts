@@ -71,6 +71,7 @@ export class HostHub {
   private readonly hostWss = new WebSocketServer({ noServer: true });
   private readonly clientWss = new WebSocketServer({ noServer: true });
   private readonly hostSockets = new Map<string, WebSocket>();
+  private readonly hostCapabilities = new Map<string, Set<string>>();
   private readonly clients = new Map<string, ClientConnection>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly hostEventListeners: HostEventListener[] = [];
@@ -112,6 +113,15 @@ export class HostHub {
   isHostOnline(hostId: string): boolean {
     const ws = this.hostSockets.get(hostId);
     return Boolean(ws && ws.readyState === WebSocket.OPEN);
+  }
+
+  getHostCapabilities(hostId: string): string[] {
+    const set = this.hostCapabilities.get(hostId);
+    return set ? Array.from(set) : [];
+  }
+
+  hasHostCapability(hostId: string, capability: string): boolean {
+    return this.hostCapabilities.get(hostId)?.has(capability) ?? false;
   }
 
   sendToHost(hostId: string, frame: WSFrame): boolean {
@@ -331,6 +341,7 @@ export class HostHub {
     ws.on('close', () => {
       if (this.hostSockets.get(hostId) === ws) {
         this.hostSockets.delete(hostId);
+        this.hostCapabilities.delete(hostId);
         const now = new Date();
         void this.db
           .update(hosts)
@@ -360,6 +371,7 @@ export class HostHub {
     if (
       (frame.type === 'git.response' ||
         frame.type === 'session.response' ||
+        frame.type === 'models.report' ||
         frame.type === 'external.report' ||
         frame.type === 'gh.response') &&
       frame.id
@@ -380,6 +392,11 @@ export class HostHub {
           ws.close(CLOSE_CODE_TOKEN_REVOKED, 'token_revoked');
           return;
         }
+
+        const caps = Array.isArray(payload.capabilities)
+          ? payload.capabilities.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        this.hostCapabilities.set(hostId, new Set(caps));
 
         const now = new Date();
         await this.db
@@ -413,6 +430,8 @@ export class HostHub {
             name: payload.name || existing.name,
             online: true,
             lastSeenAt: now.toISOString(),
+            version: payload.version || existing.version,
+            capabilities: caps,
             clis: Array.isArray(payload.clis) ? payload.clis : undefined,
           }),
         );

@@ -399,6 +399,17 @@ export function AppShell({
                 {currentHost ? currentHost.name : '未连接主机'}
               </span>
             )}
+            {currentHost?.online && currentHost.version === '0.1.0' && (
+              <button
+                type="button"
+                className="cc-sync-inline"
+                style={{ color: 'var(--amber)' }}
+                onClick={onOpenSettings}
+                title="宿主机 cc-host v0.1.0 可一键升级至 v0.2.0（查看设置）"
+              >
+                ↑v0.2
+              </button>
+            )}
             {onDiscoverProjects && (
               <button
                 type="button"

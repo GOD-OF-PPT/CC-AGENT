@@ -1,0 +1,693 @@
+import type { CanonicalToolEventPayload } from '@cc-agent/protocol';
+
+export const TRANSCRIPT_PARSER_VERSION = 2;
+
+export interface ExternalPreviewImage {
+  mimeType: string;
+  dataUrl: string;
+}
+
+export interface ExternalPreviewMessage {
+  role: 'user' | 'assistant' | 'tool' | 'system';
+  text: string;
+  timestamp?: string;
+  images?: ExternalPreviewImage[];
+  toolMeta?: CanonicalToolEventPayload;
+}
+
+export interface ExternalContextMeta {
+  hasAgentsMd?: boolean;
+  hasClaudeMd?: boolean;
+  shell?: string;
+  detectedModel?: string;
+  detectedEffort?: string;
+}
+
+export interface ParsedTranscript {
+  messages: ExternalPreviewMessage[];
+  inferredTitle?: string;
+  inferredCwd?: string;
+  contextMeta: ExternalContextMeta;
+}
+
+export function redactSecrets(input: string): string {
+  if (!input) return input;
+  return input
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, '[REDACTED_GH_TOKEN]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED_GH_TOKEN]')
+    .replace(/\bAIza[A-Za-z0-9_-]{25,}\b/g, '[REDACTED_GOOGLE_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{20,}\b/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(
+      /\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|password)\s*[:=]\s*["']?[A-Za-z0-9._+/=-]{16,}["']?/gi,
+      '$1=[REDACTED]',
+    );
+}
+
+const BOOTSTRAP_XML_TAGS = [
+  'app-context',
+  'multi_agent_role',
+  'multi_agent_mode',
+  'codex_apps_client_time_context',
+  'codex_apps_open_page_instructions',
+  'external_codex_apps_open_page',
+  'environment_context',
+  'codex_internal_context',
+  'collaboration_mode',
+  'permissions instructions',
+  'permission_profile',
+  'skills_instructions',
+  'INSTRUCTIONS',
+  'user_instructions',
+  'system-reminder',
+  'system-notification',
+  'coding_guidelines',
+  'local-command-caveat',
+  'local-command-stdout',
+  'command-name',
+  'command-message',
+  'command-args',
+  'ide_opened_file',
+  'ide_selection',
+  'oai-mem-citation',
+];
+
+const BOOTSTRAP_XML_BLOCK_RES = BOOTSTRAP_XML_TAGS.map((tag) => {
+  const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`<${escaped}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${escaped}>`, 'gi');
+});
+
+const UNCLOSED_BOOTSTRAP_TAG_RES = BOOTSTRAP_XML_TAGS.map((tag) => {
+  const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`<${escaped}(?:\\s[^>]*)?>[\\s\\S]*$`, 'i');
+});
+
+export function stripWrapperTags(raw: string): string {
+  let out = raw;
+  for (const re of BOOTSTRAP_XML_BLOCK_RES) {
+    out = out.replace(re, ' ');
+  }
+  return out
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanTitleCandidate(raw: string): string {
+  const cleaned = stripWrapperTags(raw);
+  if (!cleaned) return '';
+  if (
+    /^(?:Caveat:|# AGENTS\.md instructions|You are Codex,\s+an agent based on|\[工具调用\]|\[工具结果\])/i.test(
+      cleaned,
+    )
+  ) {
+    return '';
+  }
+  const redacted = redactSecrets(cleaned);
+  return redacted.length > 100 ? `${redacted.slice(0, 100)}…` : redacted;
+}
+
+/**
+ * Inspects a single text block from a user/assistant content array, extracts non-intrusive
+ * workspace context metadata (AGENTS.md, CLAUDE.md, shell, cwd), and strips all underlying
+ * LLM bootstrap prompt injection blocks BEFORE blocks are joined.
+ */
+export function sanitizeDialogueBlock(
+  rawBlock: string,
+  contextMeta: ExternalContextMeta,
+  onCwd?: (cwd: string) => void,
+): string {
+  const trimmed = rawBlock.trim();
+  if (!trimmed) return '';
+
+  // Extract lightweight header metadata before stripping tags
+  if (/#\s*AGENTS\.md instructions\b/i.test(trimmed) || /<INSTRUCTIONS>/i.test(trimmed)) {
+    contextMeta.hasAgentsMd = true;
+  }
+  if (/CLAUDE\.md/i.test(trimmed) && /<system-reminder>/i.test(trimmed)) {
+    contextMeta.hasClaudeMd = true;
+  }
+  const envMatch = trimmed.match(/<environment_context>[\s\S]*?<\/environment_context>/i);
+  if (envMatch) {
+    const shellMatch = envMatch[0].match(/<shell>\s*([^<\s]+)\s*<\/shell>/i);
+    if (shellMatch?.[1] && !contextMeta.shell) {
+      contextMeta.shell = shellMatch[1].trim();
+    }
+    const cwdMatch = envMatch[0].match(/<cwd>\s*([^<]+?)\s*<\/cwd>/i);
+    if (cwdMatch?.[1] && onCwd) {
+      onCwd(cwdMatch[1].trim());
+    }
+  }
+
+  // Drop whole-block base system prompt injections
+  if (/^You are Codex,\s+an agent based on\b/i.test(trimmed)) {
+    return '';
+  }
+  if (/^#\s*AGENTS\.md instructions\b/i.test(trimmed)) {
+    // Strip the AGENTS.md wrapper + instructions block completely
+    const afterInstructions = trimmed.replace(/^#\s*AGENTS\.md instructions[\s\S]*?(?:<\/INSTRUCTIONS>|$)/i, '').trim();
+    if (!afterInstructions) return '';
+    return sanitizeDialogueBlock(afterInstructions, contextMeta, onCwd);
+  }
+
+  let out = trimmed;
+  for (const re of BOOTSTRAP_XML_BLOCK_RES) {
+    out = out.replace(re, '');
+  }
+  // Handle truncated bootstrap blocks (e.g., from legacy 512KB head-truncated cache)
+  for (const re of UNCLOSED_BOOTSTRAP_TAG_RES) {
+    if (re.test(out)) {
+      const stripped = out.replace(re, '').trim();
+      out = stripped;
+    }
+  }
+
+  // Strip standalone Caveat boilerplate from Claude local commands
+  out = out.replace(/^Caveat:\s*The messages below were generated by the user while running local commands\.[^\n]*/i, '');
+  return out.trim();
+}
+
+export function isBootstrapNoiseMessage(msg: { role?: string; text?: string; images?: unknown[] }): boolean {
+  if (msg.images && msg.images.length > 0) return false;
+  if (msg.role === 'system') return true;
+  const text = (msg.text ?? '').trim();
+  if (!text) return true;
+  const dummyMeta: ExternalContextMeta = {};
+  return sanitizeDialogueBlock(text, dummyMeta) === '';
+}
+
+export function sanitizeCachedMessages(
+  messages: ExternalPreviewMessage[],
+): { messages: ExternalPreviewMessage[]; contextMeta: ExternalContextMeta } {
+  const contextMeta: ExternalContextMeta = {};
+  const cleaned: ExternalPreviewMessage[] = [];
+  for (const m of messages) {
+    if (!m) continue;
+    if (m.role === 'system') {
+      // Still extract metadata like AGENTS.md / shell from legacy cached system blocks
+      sanitizeDialogueBlock(m.text ?? '', contextMeta);
+      continue;
+    }
+    if (m.role === 'tool') {
+      cleaned.push(m);
+      continue;
+    }
+    const nextText = sanitizeDialogueBlock(m.text ?? '', contextMeta);
+    const hasImages = Array.isArray(m.images) && m.images.length > 0;
+    if (!nextText && !hasImages) continue;
+    cleaned.push({ ...m, text: nextText });
+  }
+  return { messages: cleaned, contextMeta };
+}
+
+function classifyToolCategory(name: string): CanonicalToolEventPayload['category'] {
+  const low = name.trim().toLowerCase();
+  if (/(bash|shell|command|exec|terminal|powershell|run_command)/.test(low)) return 'command';
+  if (/(read|view|cat|list|ls|get_file)/.test(low)) return 'read';
+  if (/(write|edit|patch|replace|create|delete|apply_patch)/.test(low)) return 'edit';
+  if (/(search|grep|find|glob|web)/.test(low)) return 'search';
+  if (low.startsWith('mcp_') || low.includes('mcp')) return 'mcp';
+  return 'other';
+}
+
+function buildToolMeta(
+  toolName: string,
+  rawArgs: unknown,
+  callId?: string,
+): CanonicalToolEventPayload {
+  let obj: Record<string, unknown> = {};
+  if (typeof rawArgs === 'string') {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // e.g. apply_patch raw text input
+    }
+  } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    obj = rawArgs as Record<string, unknown>;
+  }
+
+  const pickStr = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (Array.isArray(v) && v.length > 0) return v.map(String).join(' ').trim();
+    }
+    return undefined;
+  };
+
+  const command = pickStr('cmd', 'command', 'CommandLine', 'parsedCmd');
+  const filePath = pickStr('file_path', 'filePath', 'path', 'Path', 'target_file', 'TargetFile');
+  const query = pickStr('query', 'pattern', 'Query', 'q');
+  const category = command ? 'command' : classifyToolCategory(toolName);
+
+  let summary = toolName;
+  if (command) {
+    summary = command.length > 140 ? `${command.slice(0, 140)}…` : command;
+  } else if (filePath) {
+    summary = `${toolName} · ${filePath.length > 120 ? `${filePath.slice(0, 120)}…` : filePath}`;
+  } else if (query) {
+    summary = `${toolName} · ${query.length > 120 ? `${query.slice(0, 120)}…` : query}`;
+  } else if (typeof rawArgs === 'string' && rawArgs.includes('*** Update File:')) {
+    const m = rawArgs.match(/\*\*\* (?:Update|Add|Delete) File:\s*([^\r\n]+)/);
+    if (m?.[1]) {
+      summary = `${toolName} · ${m[1].trim()}`;
+    }
+  }
+
+  return {
+    toolName,
+    category,
+    summary: redactSecrets(summary),
+    ...(callId ? { callId } : {}),
+    ...(command ? { command: redactSecrets(command.slice(0, 400)) } : {}),
+    ...(filePath ? { filePath } : {}),
+  };
+}
+
+function extractOutputText(raw: unknown): string {
+  if (typeof raw === 'string') return raw;
+  if (Array.isArray(raw)) {
+    return raw
+      .map((sub) =>
+        sub && typeof sub === 'object' && typeof (sub as Record<string, unknown>).text === 'string'
+          ? String((sub as Record<string, unknown>).text)
+          : '',
+      )
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (raw && typeof raw === 'object') {
+    const o = raw as Record<string, unknown>;
+    if (typeof o.output === 'string') return o.output;
+    if (typeof o.stdout === 'string') return o.stdout;
+    if (typeof o.text === 'string') return o.text;
+  }
+  return '';
+}
+
+function extractContentParts(
+  content: unknown,
+  contextMeta: ExternalContextMeta,
+  onCwd?: (cwd: string) => void,
+): {
+  text: string;
+  images: ExternalPreviewImage[];
+  toolCalls: CanonicalToolEventPayload[];
+  toolResults: Array<{ callId?: string; outputPreview: string; isError?: boolean }>;
+} {
+  if (typeof content === 'string') {
+    const clean = sanitizeDialogueBlock(content, contextMeta, onCwd);
+    return { text: clean, images: [], toolCalls: [], toolResults: [] };
+  }
+  if (!Array.isArray(content)) {
+    return { text: '', images: [], toolCalls: [], toolResults: [] };
+  }
+
+  const textParts: string[] = [];
+  const images: ExternalPreviewImage[] = [];
+  const toolCalls: CanonicalToolEventPayload[] = [];
+  const toolResults: Array<{ callId?: string; outputPreview: string; isError?: boolean }> = [];
+
+  for (const item of content) {
+    if (typeof item === 'string') {
+      const clean = sanitizeDialogueBlock(item, contextMeta, onCwd);
+      if (clean) textParts.push(clean);
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const block = item as Record<string, unknown>;
+    const type = typeof block.type === 'string' ? block.type : '';
+
+    if (type === 'text' || type === 'input_text' || type === 'output_text') {
+      const rawText =
+        typeof block.text === 'string'
+          ? block.text
+          : typeof block.content === 'string'
+            ? block.content
+            : '';
+      const clean = sanitizeDialogueBlock(rawText, contextMeta, onCwd);
+      if (clean) textParts.push(clean);
+    } else if (type === 'image' && block.source && typeof block.source === 'object') {
+      const src = block.source as Record<string, unknown>;
+      const mediaType = typeof src.media_type === 'string' ? src.media_type : 'image/png';
+      const data = typeof src.data === 'string' ? src.data : '';
+      if (data && data.length <= 5_500_000) {
+        images.push({ mimeType: mediaType, dataUrl: `data:${mediaType};base64,${data}` });
+      }
+    } else if (type === 'input_image' || type === 'image_url') {
+      const rawUrl =
+        typeof block.image_url === 'string'
+          ? block.image_url
+          : block.image_url &&
+              typeof block.image_url === 'object' &&
+              typeof (block.image_url as Record<string, unknown>).url === 'string'
+            ? String((block.image_url as Record<string, unknown>).url)
+            : '';
+      if (rawUrl && (rawUrl.startsWith('data:image/') || rawUrl.startsWith('https://')) && rawUrl.length <= 5_500_000) {
+        const mimeMatch = rawUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);/);
+        images.push({ mimeType: mimeMatch?.[1] ?? 'image/png', dataUrl: rawUrl });
+      }
+    } else if (type === 'tool_use') {
+      const name = typeof block.name === 'string' ? block.name : 'tool';
+      const callId = typeof block.id === 'string' ? block.id : undefined;
+      toolCalls.push(buildToolMeta(name, block.input, callId));
+    } else if (type === 'tool_result') {
+      const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : undefined;
+      const compact = redactSecrets(extractOutputText(block.content).trim());
+      if (compact || block.is_error === true) {
+        toolResults.push({
+          callId,
+          outputPreview: compact.length > 600 ? `${compact.slice(0, 600)}…` : compact,
+          isError: block.is_error === true,
+        });
+      }
+    }
+  }
+
+  return {
+    text: textParts.join('\n\n').trim(),
+    images,
+    toolCalls,
+    toolResults,
+  };
+}
+
+export function parseExternalTranscript(harness: string, rawText: string): ParsedTranscript {
+  const messages: ExternalPreviewMessage[] = [];
+  const toolIndexByCallId = new Map<string, number>();
+  const contextMeta: ExternalContextMeta = {};
+  let inferredTitle: string | undefined;
+  let inferredCwd: string | undefined;
+
+  const setCwd = (cand: string) => {
+    if (!inferredCwd && cand.trim()) inferredCwd = cand.trim();
+  };
+
+  const pushDialogue = (
+    role: 'user' | 'assistant',
+    rawContent: string,
+    timestamp?: string,
+    images?: ExternalPreviewImage[],
+  ) => {
+    const trimmed = rawContent.trim();
+    const hasImages = Array.isArray(images) && images.length > 0;
+    if (!trimmed && !hasImages) return;
+    const redacted = trimmed ? redactSecrets(trimmed) : '';
+    const bounded = redacted.length > 32_000 ? `${redacted.slice(0, 32_000)}\n…(已截断)` : redacted;
+
+    // Deduplicate identical recent turn emitted by both response_item and event_msg
+    for (let i = messages.length - 1; i >= Math.max(0, messages.length - 4); i--) {
+      const prev = messages[i];
+      if (prev.role === role && prev.text === bounded) {
+        if (hasImages && (!prev.images || prev.images.length === 0)) {
+          prev.images = images;
+        }
+        return;
+      }
+    }
+
+    messages.push({
+      role,
+      text: bounded,
+      timestamp,
+      ...(hasImages ? { images } : {}),
+    });
+    if (role === 'user' && !inferredTitle && trimmed) {
+      const cand = cleanTitleCandidate(trimmed);
+      if (cand) inferredTitle = cand;
+    }
+  };
+
+  const pushToolCall = (meta: CanonicalToolEventPayload, timestamp?: string) => {
+    const idx = messages.length;
+    messages.push({
+      role: 'tool',
+      text: meta.summary,
+      timestamp,
+      toolMeta: meta,
+    });
+    if (meta.callId) {
+      toolIndexByCallId.set(meta.callId, idx);
+    }
+  };
+
+  const attachToolResult = (callId: string | undefined, outputPreview: string, isError?: boolean) => {
+    if (callId && toolIndexByCallId.has(callId)) {
+      const idx = toolIndexByCallId.get(callId)!;
+      const target = messages[idx];
+      if (target?.toolMeta) {
+        target.toolMeta = {
+          ...target.toolMeta,
+          outputPreview: outputPreview || target.toolMeta.outputPreview,
+          ...(isError ? { isError: true } : {}),
+        };
+      }
+      return;
+    }
+    // Only emit standalone tool result if it has no matching call and carries concise non-empty info
+    if (outputPreview) {
+      messages.push({
+        role: 'tool',
+        text: outputPreview.split('\n')[0]?.slice(0, 140) || '工具输出',
+        toolMeta: {
+          toolName: 'tool_result',
+          category: 'other',
+          summary: outputPreview.split('\n')[0]?.slice(0, 140) || '工具输出',
+          outputPreview,
+          ...(isError ? { isError: true } : {}),
+        },
+      });
+    }
+  };
+
+  const processRecord = (obj: Record<string, unknown>) => {
+    if (typeof obj.cwd === 'string') setCwd(obj.cwd);
+    const ts =
+      typeof obj.timestamp === 'string'
+        ? obj.timestamp
+        : typeof obj.createdAt === 'string'
+          ? obj.createdAt
+          : undefined;
+    const type = typeof obj.type === 'string' ? obj.type : '';
+
+    // Noise / internal telemetry frames
+    if (
+      type === 'file-history-snapshot' ||
+      type === 'progress' ||
+      type === 'queue-operation' ||
+      type === 'world_state' ||
+      type === 'token_usage_record' ||
+      type === 'compaction_state' ||
+      type === 'todo_state' ||
+      type === 'session_end'
+    ) {
+      return;
+    }
+
+    // Claude sidechain subagent logs & meta skill dumps -> drop from main dialogue
+    if (obj.isMeta === true || obj.isSidechain === true) {
+      return;
+    }
+
+    // Summary / session_start metadata lines (Claude / Droid)
+    if (type === 'summary' && typeof obj.summary === 'string' && !inferredTitle) {
+      const cand = cleanTitleCandidate(obj.summary);
+      if (cand) inferredTitle = cand;
+      return;
+    }
+    if (type === 'session_start') {
+      if (!inferredTitle && typeof obj.title === 'string') {
+        const cand = cleanTitleCandidate(obj.title);
+        if (cand) inferredTitle = cand;
+      }
+      return;
+    }
+
+    // Codex session_meta & turn_context metadata extraction
+    if (type === 'session_meta' && obj.payload && typeof obj.payload === 'object') {
+      const payload = obj.payload as Record<string, unknown>;
+      if (typeof payload.cwd === 'string') setCwd(payload.cwd);
+      if (typeof payload.model === 'string' && payload.model.trim()) {
+        contextMeta.detectedModel = payload.model.trim();
+      }
+      return;
+    }
+    if (type === 'turn_context' && obj.payload && typeof obj.payload === 'object') {
+      const payload = obj.payload as Record<string, unknown>;
+      if (typeof payload.cwd === 'string') setCwd(payload.cwd);
+      if (typeof payload.model === 'string' && payload.model.trim()) {
+        contextMeta.detectedModel = payload.model.trim();
+      }
+      const eff =
+        typeof payload.effort === 'string'
+          ? payload.effort
+          : typeof payload.reasoning_effort === 'string'
+            ? payload.reasoning_effort
+            : '';
+      if (eff.trim()) contextMeta.detectedEffort = eff.trim();
+      return;
+    }
+
+    // Codex rollout response_item
+    if (type === 'response_item' && obj.payload && typeof obj.payload === 'object') {
+      const payload = obj.payload as Record<string, unknown>;
+      const pType = typeof payload.type === 'string' ? payload.type : '';
+      if (pType === 'message') {
+        const rawRole = typeof payload.role === 'string' ? payload.role : '';
+        // Layer 3: developer / system prompt injections are NEVER user-visible chat turns
+        if (rawRole === 'developer' || rawRole === 'system') {
+          if (Array.isArray(payload.content)) {
+            extractContentParts(payload.content, contextMeta, setCwd);
+          }
+          return;
+        }
+        if (rawRole === 'user' || rawRole === 'assistant') {
+          const { text, images, toolCalls, toolResults } = extractContentParts(
+            payload.content,
+            contextMeta,
+            setCwd,
+          );
+          if (text || images.length > 0) {
+            pushDialogue(rawRole, text, ts, images);
+          }
+          for (const tc of toolCalls) pushToolCall(tc, ts);
+          for (const tr of toolResults) attachToolResult(tr.callId, tr.outputPreview, tr.isError);
+        }
+      } else if (pType === 'function_call' || pType === 'custom_tool_call') {
+        const name = typeof payload.name === 'string' ? payload.name : 'tool';
+        const callId = typeof payload.call_id === 'string' ? payload.call_id : undefined;
+        const rawArgs = payload.arguments ?? payload.input;
+        pushToolCall(buildToolMeta(name, rawArgs, callId), ts);
+      } else if (pType === 'function_call_output' || pType === 'custom_tool_call_output') {
+        const callId = typeof payload.call_id === 'string' ? payload.call_id : undefined;
+        const outStr = redactSecrets(extractOutputText(payload.output).trim());
+        const preview = outStr.length > 600 ? `${outStr.slice(0, 600)}…` : outStr;
+        const isErr = /"exit_code":\s*[1-9]|^Exit code:\s*[1-9]|^Error:/i.test(outStr);
+        attachToolResult(callId, preview, isErr);
+      }
+      return;
+    }
+
+    // Codex event_msg (pure dialogue turns)
+    if (type === 'event_msg' && obj.payload && typeof obj.payload === 'object') {
+      const payload = obj.payload as Record<string, unknown>;
+      const pType = typeof payload.type === 'string' ? payload.type : '';
+      if (pType === 'user_message' && typeof payload.message === 'string') {
+        const clean = sanitizeDialogueBlock(payload.message, contextMeta, setCwd);
+        if (clean) pushDialogue('user', clean, ts);
+      } else if (pType === 'agent_message' && typeof payload.message === 'string') {
+        const clean = sanitizeDialogueBlock(payload.message, contextMeta, setCwd);
+        if (clean) pushDialogue('assistant', clean, ts);
+      }
+      return;
+    }
+
+    // Claude Code v2.1+ and Factory Droid JSONL message lines
+    if (obj.message && typeof obj.message === 'object') {
+      const msg = obj.message as Record<string, unknown>;
+      // Droid hidden LLM-only prompt injection (Layer 3)
+      if (typeof msg.visibility === 'string' && msg.visibility.toLowerCase() === 'llm_only') {
+        extractContentParts(msg.content, contextMeta, setCwd);
+        return;
+      }
+      if (typeof msg.model === 'string' && msg.model.trim() && !contextMeta.detectedModel) {
+        contextMeta.detectedModel = msg.model.trim();
+      }
+      const roleStr =
+        typeof msg.role === 'string'
+          ? msg.role
+          : type === 'user' || type === 'assistant'
+            ? type
+            : '';
+      if (roleStr === 'system' || roleStr === 'developer') {
+        extractContentParts(msg.content, contextMeta, setCwd);
+        return;
+      }
+      if (roleStr === 'user' || roleStr === 'assistant') {
+        const { text, images, toolCalls, toolResults } = extractContentParts(
+          msg.content,
+          contextMeta,
+          setCwd,
+        );
+        if (text || images.length > 0) {
+          pushDialogue(roleStr, text, ts, images);
+        }
+        for (const tc of toolCalls) pushToolCall(tc, ts);
+        for (const tr of toolResults) attachToolResult(tr.callId, tr.outputPreview, tr.isError);
+      }
+      return;
+    }
+
+    // Generic JSON message fallback
+    const roleStr = typeof obj.role === 'string' ? obj.role : type;
+    if (roleStr === 'user' || roleStr === 'assistant') {
+      const contentSource = obj.content ?? obj.text ?? obj.prompt ?? obj.message;
+      const { text, images, toolCalls, toolResults } = extractContentParts(
+        contentSource,
+        contextMeta,
+        setCwd,
+      );
+      if (text || images.length > 0) {
+        pushDialogue(roleStr, text, ts, images);
+      }
+      for (const tc of toolCalls) pushToolCall(tc, ts);
+      for (const tr of toolResults) attachToolResult(tr.callId, tr.outputPreview, tr.isError);
+    }
+  };
+
+  const trimmedAll = rawText.trim();
+  if (!trimmedAll) {
+    return { messages: [], contextMeta };
+  }
+
+  // Handle single JSON object files (e.g. Droid .json)
+  if (trimmedAll.startsWith('{') && trimmedAll.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmedAll) as Record<string, unknown>;
+      if (typeof parsed.cwd === 'string') setCwd(parsed.cwd);
+      if (typeof parsed.title === 'string' && parsed.title.trim()) {
+        const cand = cleanTitleCandidate(parsed.title);
+        if (cand) inferredTitle = cand;
+      }
+      if (Array.isArray(parsed.messages)) {
+        for (const item of parsed.messages) {
+          if (item && typeof item === 'object') {
+            processRecord(item as Record<string, unknown>);
+          }
+        }
+        return {
+          messages: messages.slice(-80),
+          inferredTitle,
+          inferredCwd,
+          contextMeta,
+        };
+      }
+    } catch {
+      // Fall through to JSONL parsing
+    }
+  }
+
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const obj = JSON.parse(trimmed) as unknown;
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        processRecord(obj as Record<string, unknown>);
+      }
+    } catch {
+      // Ignore malformed/partial lines (e.g., if truncated)
+    }
+  }
+
+  void harness;
+  return {
+    messages: messages.slice(-80),
+    inferredTitle,
+    inferredCwd,
+    contextMeta,
+  };
+}

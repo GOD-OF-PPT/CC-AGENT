@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -49,19 +50,107 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	}
 	normalized := NormalizeModel(params.Model, params.Effort)
 	return acp.StartSession(ctx, acp.Config{
-		Harness:     protocol.HarnessKindAntigravity,
-		Binary:      bin,
-		Args:        []string{"acp", "--stdio"},
-		InitTimeout: 25 * time.Second,
-		Model:       normalized,
+		Harness:         protocol.HarnessKindAntigravity,
+		Binary:          bin,
+		Args:            []string{"acp", "--stdio"},
+		InitTimeout:     25 * time.Second,
+		Model:           normalized,
+		ModelNormalizer: NormalizeModel,
 	}, params, cb)
 }
 
-func (a *Adapter) ListModels(_ context.Context, _ string) ([]adapters.ModelInfo, error) {
-	return []adapters.ModelInfo{
-		{ID: "gemini-4-carbon-high", DisplayName: "Gemini 4 Carbon (High)", Provider: "google", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "high"},
-		{ID: "claude-opus-5-5-high", DisplayName: "Claude Opus 5.5 (High)", Provider: "anthropic", Efforts: []string{"medium", "high"}, DefaultEffort: "high"},
-	}, nil
+func inferAGYEffort(modelID string) ([]string, string) {
+	low := strings.ToLower(modelID)
+	for _, suffix := range []string{"-xhigh", "-high", "-medium", "-low"} {
+		if strings.HasSuffix(low, suffix) {
+			eff := strings.TrimPrefix(suffix, "-")
+			return []string{eff}, eff
+		}
+	}
+	return []string{"low", "medium", "high"}, "high"
+}
+
+func inferAGYProvider(modelID string) string {
+	low := strings.ToLower(modelID)
+	switch {
+	case strings.Contains(low, "claude"):
+		return "anthropic"
+	case strings.Contains(low, "gpt"):
+		return "openai"
+	default:
+		return "google"
+	}
+}
+
+func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelInfo, error) {
+	bin, err := rpc.ResolveBinary("CC_BIN_AGY", "agy")
+	if err != nil {
+		return nil, err
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	proc, err := rpc.Start(pCtx, cwd, bin, "acp", "--stdio")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = proc.Close() }()
+
+	if _, err := proc.Call(pCtx, "initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{},
+		"clientInfo":         map[string]any{"name": "cc-agent", "version": "0.2.0"},
+	}); err != nil {
+		return nil, err
+	}
+
+	resp, err := proc.Call(pCtx, "session/new", map[string]any{
+		"cwd":        cwd,
+		"mcpServers": []any{},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var parsed struct {
+		Models struct {
+			CurrentModelID  string `json:"currentModelId"`
+			AvailableModels []struct {
+				ModelID     string `json:"modelId"`
+				ID          string `json:"id"`
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"availableModels"`
+		} `json:"models"`
+	}
+	_ = json.Unmarshal(resp.Result, &parsed)
+
+	out := make([]adapters.ModelInfo, 0, len(parsed.Models.AvailableModels))
+	for _, m := range parsed.Models.AvailableModels {
+		id := strings.TrimSpace(m.ModelID)
+		if id == "" {
+			id = strings.TrimSpace(m.ID)
+		}
+		if id == "" || strings.HasPrefix(strings.ToLower(id), "custom:") {
+			continue
+		}
+		efforts, defEff := inferAGYEffort(id)
+		name := strings.TrimSpace(m.Name)
+		if name == "" {
+			name = id
+		}
+		out = append(out, adapters.ModelInfo{
+			ID:                 id,
+			DisplayName:        name,
+			Provider:           inferAGYProvider(id),
+			Description:        strings.TrimSpace(m.Description),
+			Efforts:            efforts,
+			DefaultEffort:      defEff,
+			SupportsImageInput: true,
+			IsDefault:          parsed.Models.CurrentModelID != "" && strings.EqualFold(id, parsed.Models.CurrentModelID),
+		})
+	}
+	return out, nil
 }
 
 func (a *Adapter) PollQuota(_ context.Context, _ string) ([]protocol.QuotaSnapshotItem, error) {

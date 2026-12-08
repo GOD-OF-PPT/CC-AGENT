@@ -72,14 +72,16 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
     expect(claudeParsed.inferredTitle).toContain('修复 Windows 宿主机项目预览问题');
     expect(claudeParsed.inferredTitle).not.toContain('sk-1234567890abcdef123456');
     expect(claudeParsed.inferredTitle).not.toContain('<ide_opened_file>');
-    expect(claudeParsed.messages).toHaveLength(2);
+    expect(claudeParsed.messages).toHaveLength(3);
     expect(claudeParsed.messages[0].role).toBe('user');
     expect(claudeParsed.messages[0].text).toContain('[REDACTED_KEY]');
     expect(claudeParsed.messages[0].images).toHaveLength(1);
     expect(claudeParsed.messages[0].images?.[0].dataUrl).toMatch(/^data:image\/png;base64,/);
     expect(claudeParsed.messages[1].role).toBe('assistant');
     expect(claudeParsed.messages[1].text).toContain('[REDACTED_GH_TOKEN]');
-    expect(claudeParsed.messages[1].text).toContain('[工具调用] Read');
+    expect(claudeParsed.messages[2].role).toBe('tool');
+    expect(claudeParsed.messages[2].toolMeta?.toolName).toBe('Read');
+    expect(claudeParsed.messages[2].toolMeta?.filePath).toBe('README.md');
 
     const codexJsonl = [
       JSON.stringify({

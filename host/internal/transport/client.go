@@ -30,6 +30,7 @@ type MetricsProvider func() (protocol.HostMetrics, []protocol.CLIProbeInfo)
 type Client struct {
 	cfg             *config.HostConfig
 	hostVersion     string
+	capabilities    []string
 	keepalive       KeepaliveConfig
 	heartbeatEvery  time.Duration
 	replay          *ReplayBuffer
@@ -45,6 +46,7 @@ type Client struct {
 type ClientOptions struct {
 	Config          *config.HostConfig
 	HostVersion     string
+	Capabilities    []string
 	Keepalive       *KeepaliveConfig
 	HeartbeatEvery  time.Duration
 	OnCommand       CommandHandler
@@ -68,6 +70,7 @@ func NewClient(opts ClientOptions) *Client {
 	return &Client{
 		cfg:             opts.Config,
 		hostVersion:     opts.HostVersion,
+		capabilities:    opts.Capabilities,
 		keepalive:       ka,
 		heartbeatEvery:  hb,
 		replay:          NewReplayBuffer(ka.MaxBuffered),
@@ -247,6 +250,7 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) error {
 		DefaultCloneRoot: c.cfg.DefaultCloneRoot,
 		LastSeq:          c.replay.LastSeq(),
 		CLIs:             clis,
+		Capabilities:     c.capabilities,
 	}
 	helloFrame, err := makeFrame(protocol.WSFrameTypeHostHello, hello, 0)
 	if err != nil {

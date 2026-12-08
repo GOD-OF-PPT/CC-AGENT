@@ -36,7 +36,14 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.1.0"
+const HostVersion = "0.2.0"
+
+var HostCapabilities = []string{
+	"models.catalog",
+	"external.read",
+	"session.live_settings",
+	"head_tail_read",
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -256,10 +263,32 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 	client = transport.NewClient(transport.ClientOptions{
 		Config:         cfg,
 		HostVersion:    HostVersion,
+		Capabilities:   HostCapabilities,
 		Keepalive:      &ka,
 		HeartbeatEvery: hbEvery,
 		MetricsProvider: func() (protocol.HostMetrics, []protocol.CLIProbeInfo) {
 			return sysinfo.CollectMetrics(cfg.DefaultCloneRoot, adapterMgr.ActiveCount(), ptyMgr.ActiveCount(), inhibitor.Active()), cachedCLIs
+		},
+		OnConnected: func() {
+			go func() {
+				pollDir := cfg.DefaultCloneRoot
+				if st, err := os.Stat(pollDir); err != nil || !st.IsDir() {
+					pollDir = ""
+				}
+				catalogs := adapterMgr.ListAllModels(ctx, pollDir, "", false)
+				if ctx.Err() != nil {
+					return
+				}
+				raw, _ := json.Marshal(protocol.ModelsReportPayload{
+					HostID:   cfg.HostID,
+					Catalogs: catalogs,
+				})
+				_ = client.SendFrame(protocol.WSFrame{
+					Type:    protocol.WSFrameTypeModelsReport,
+					TS:      time.Now().UTC().Format(time.RFC3339Nano),
+					Payload: raw,
+				})
+			}()
 		},
 		OnCommand: func(cmdCtx context.Context, frame protocol.WSFrame) {
 			_ = cmdCtx
@@ -317,8 +346,33 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 			case protocol.WSFrameTypeSessionStart,
 				protocol.WSFrameTypeSessionSend,
 				protocol.WSFrameTypeSessionInterrupt,
-				protocol.WSFrameTypeSessionApprove:
+				protocol.WSFrameTypeSessionApprove,
+				protocol.WSFrameTypeSessionSetModel,
+				protocol.WSFrameTypeSessionSetPermission:
 				handleSessionCommand(client, adapterMgr, frame)
+			case protocol.WSFrameTypeModelsPoll:
+				go func() {
+					var cmd protocol.ModelsPollCommand
+					_ = json.Unmarshal(frame.Payload, &cmd)
+					pollDir := cfg.DefaultCloneRoot
+					if st, err := os.Stat(pollDir); err != nil || !st.IsDir() {
+						pollDir = ""
+					}
+					catalogs := adapterMgr.ListAllModels(cmdCtx, pollDir, cmd.Harness, cmd.Force)
+					if cmdCtx.Err() != nil {
+						return
+					}
+					raw, _ := json.Marshal(protocol.ModelsReportPayload{
+						HostID:   cfg.HostID,
+						Catalogs: catalogs,
+					})
+					_ = client.SendFrame(protocol.WSFrame{
+						Type:    protocol.WSFrameTypeModelsReport,
+						ID:      frame.ID,
+						TS:      time.Now().UTC().Format(time.RFC3339Nano),
+						Payload: raw,
+					})
+				}()
 			case protocol.WSFrameTypeQuotaPoll:
 				go func() {
 					pollDir := cfg.DefaultCloneRoot
@@ -359,6 +413,39 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 					}
 					st := scanner.CheckActiveLock(cmd.Harness, cmd.ExternalId)
 					data, _ := json.Marshal(st)
+					raw, _ := json.Marshal(protocol.GitResponsePayload{Ok: true, Data: data})
+					_ = client.SendFrame(protocol.WSFrame{
+						Type:    protocol.WSFrameTypeExternalReport,
+						ID:      frame.ID,
+						TS:      time.Now().UTC().Format(time.RFC3339Nano),
+						Payload: raw,
+					})
+				}()
+			case protocol.WSFrameTypeExternalRead:
+				go func() {
+					var cmd protocol.ExternalReadCommand
+					if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+						raw, _ := json.Marshal(protocol.GitResponsePayload{Ok: false, Error: err.Error()})
+						_ = client.SendFrame(protocol.WSFrame{
+							Type:    protocol.WSFrameTypeExternalReport,
+							ID:      frame.ID,
+							TS:      time.Now().UTC().Format(time.RFC3339Nano),
+							Payload: raw,
+						})
+						return
+					}
+					res, err := scanner.ReadTranscript(cmd)
+					if err != nil {
+						raw, _ := json.Marshal(protocol.GitResponsePayload{Ok: false, Error: err.Error()})
+						_ = client.SendFrame(protocol.WSFrame{
+							Type:    protocol.WSFrameTypeExternalReport,
+							ID:      frame.ID,
+							TS:      time.Now().UTC().Format(time.RFC3339Nano),
+							Payload: raw,
+						})
+						return
+					}
+					data, _ := json.Marshal(res)
 					raw, _ := json.Marshal(protocol.GitResponsePayload{Ok: true, Data: data})
 					_ = client.SendFrame(protocol.WSFrame{
 						Type:    protocol.WSFrameTypeExternalReport,
@@ -593,6 +680,24 @@ func handleSessionCommand(client *transport.Client, mgr *adapters.Manager, frame
 		}
 		err := mgr.ResolveApproval(cmd)
 		sendResp(err == nil, map[string]any{"resolved": true}, err)
+
+	case protocol.WSFrameTypeSessionSetModel:
+		var cmd protocol.SessionSetModelCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		err := mgr.SetModel(cmd)
+		sendResp(err == nil, map[string]any{"updated": true, "model": cmd.Model, "effort": cmd.Effort}, err)
+
+	case protocol.WSFrameTypeSessionSetPermission:
+		var cmd protocol.SessionSetPermissionCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		err := mgr.SetPermission(cmd)
+		sendResp(err == nil, map[string]any{"updated": true, "permissionLevel": cmd.PermissionLevel}, err)
 	}
 }
 

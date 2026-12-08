@@ -189,6 +189,7 @@ export function createHostRoutes(db: AppDb, hub: HostHub, publicOrigin?: string)
         os: h.os,
         arch: h.arch,
         version: h.version,
+        capabilities: hub.getHostCapabilities(h.id),
         online: hub.isHostOnline(h.id) || (h.online && !h.revokedAt),
         lastSeenAt: h.lastSeenAt instanceof Date ? h.lastSeenAt.toISOString() : h.lastSeenAt,
         lastAckSeq: Number(h.lastAckSeq ?? 0),

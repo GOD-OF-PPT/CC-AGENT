@@ -3,9 +3,12 @@ package scanner
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -47,6 +50,25 @@ func ScanAll() []protocol.ExternalSessionSummary {
 	return out
 }
 
+func indexCodexRolloutFiles(home string) map[string]string {
+	sessionsDir := filepath.Join(home, ".codex", "sessions")
+	byID := make(map[string]string)
+	if _, err := os.Stat(sessionsDir); err != nil {
+		return byID
+	}
+	uuidRe := regexp.MustCompile(`([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$`)
+	_ = filepath.WalkDir(sessionsDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
+			return nil
+		}
+		if m := uuidRe.FindStringSubmatch(d.Name()); len(m) == 2 {
+			byID[strings.ToLower(m[1])] = p
+		}
+		return nil
+	})
+	return byID
+}
+
 func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 	idxPath := filepath.Join(home, ".codex", "session_index.jsonl")
 	st, err := os.Stat(idxPath)
@@ -59,6 +81,7 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 	}
 	defer f.Close()
 
+	rolloutPaths := indexCodexRolloutFiles(home)
 	var out []protocol.ExternalSessionSummary
 	br := bufio.NewReaderSize(f, 256*1024)
 	for {
@@ -91,13 +114,19 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 				if t, terr := time.Parse(time.RFC3339, row.UpdatedAt); terr == nil {
 					upd = t.UTC()
 				}
+				filePath := rolloutPaths[strings.ToLower(id)]
+				cwd := row.Cwd
+				if cwd == "" && filePath != "" {
+					_, cwd = peekJSONLTitleAndCwd(filePath, title)
+				}
 				out = append(out, protocol.ExternalSessionSummary{
 					Harness:       protocol.HarnessKindCodex,
 					ExternalId:    id,
 					Title:         redact.String(truncate(title, 120)),
-					Cwd:           row.Cwd,
+					Cwd:           cwd,
 					UpdatedAt:     upd.Format(time.RFC3339),
 					ActiveWriting: now.Sub(upd) < activeWriteWindow,
+					FilePath:      filePath,
 				})
 			}
 		}
@@ -132,6 +161,7 @@ func scanClaude(home string, now time.Time) []protocol.ExternalSessionSummary {
 			Cwd:           cwd,
 			UpdatedAt:     mod.Format(time.RFC3339),
 			ActiveWriting: now.Sub(mod) < activeWriteWindow,
+			FilePath:      p,
 		})
 		return nil
 	})
@@ -151,6 +181,10 @@ func scanDroid(home string, now time.Time) []protocol.ExternalSessionSummary {
 		if !strings.HasSuffix(d.Name(), ".jsonl") && !strings.HasSuffix(d.Name(), ".json") {
 			return nil
 		}
+		// Skip Droid per-session settings sidecar files (<uuid>.settings.json)
+		if strings.HasSuffix(strings.ToLower(d.Name()), ".settings.json") {
+			return nil
+		}
 		info, ierr := d.Info()
 		if ierr != nil {
 			return nil
@@ -165,6 +199,7 @@ func scanDroid(home string, now time.Time) []protocol.ExternalSessionSummary {
 			Cwd:           cwd,
 			UpdatedAt:     mod.Format(time.RFC3339),
 			ActiveWriting: now.Sub(mod) < activeWriteWindow,
+			FilePath:      p,
 		})
 		return nil
 	})
@@ -191,6 +226,7 @@ func scanAntigravity(home string, now time.Time) []protocol.ExternalSessionSumma
 			Title:         "Antigravity Conversation " + shortID(extID),
 			UpdatedAt:     mod.Format(time.RFC3339),
 			ActiveWriting: now.Sub(mod) < activeWriteWindow,
+			FilePath:      filepath.Join(root, entry.Name()),
 		})
 	}
 	return out
@@ -214,6 +250,10 @@ func peekJSONLTitleAndCwd(filePath, fallbackTitle string) (string, string) {
 				if cwd == "" {
 					if v, ok := obj["cwd"].(string); ok {
 						cwd = v
+					} else if pObj, ok := obj["payload"].(map[string]any); ok {
+						if v, ok := pObj["cwd"].(string); ok {
+							cwd = v
+						}
 					}
 				}
 				if title == "" {
@@ -317,4 +357,235 @@ func CheckActiveLock(harness protocol.HarnessKind, externalID string) LockStatus
 		}
 	}
 	return LockStatus{Found: false, ActiveWriting: false}
+}
+
+func isWithinAllowedRoots(target string, roots []string) bool {
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	cleanTarget := filepath.Clean(absTarget)
+	for _, root := range roots {
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		cleanRoot := filepath.Clean(absRoot)
+		rel, err := filepath.Rel(cleanRoot, cleanTarget)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+var dataImageBase64Re = regexp.MustCompile(`data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+`)
+
+func redactPreservingDataImages(raw string) string {
+	// Preserve data:image/...;base64,... payloads verbatim so base64 images are never mangled
+	placeholders := make([]string, 0)
+	replaced := dataImageBase64Re.ReplaceAllStringFunc(raw, func(match string) string {
+		idx := len(placeholders)
+		placeholders = append(placeholders, match)
+		return "__CC_DATA_IMG_" + string(rune('0'+idx%10)) + "_" + strings.Repeat("X", 4) + "__"
+	})
+	// Use unique index tokens when multiple images exist
+	if len(placeholders) > 0 {
+		placeholders = placeholders[:0]
+		replaced = dataImageBase64Re.ReplaceAllStringFunc(raw, func(match string) string {
+			idx := len(placeholders)
+			placeholders = append(placeholders, match)
+			return "__CC_IMG_SLOT_" + intToStr(idx) + "__"
+		})
+	}
+	redacted := redact.String(replaced)
+	for i, img := range placeholders {
+		redacted = strings.Replace(redacted, "__CC_IMG_SLOT_"+intToStr(i)+"__", img, 1)
+	}
+	return redacted
+}
+
+func intToStr(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits []byte
+	for n > 0 {
+		digits = append([]byte{byte('0' + n%10)}, digits...)
+		n /= 10
+	}
+	return string(digits)
+}
+
+func locateTranscriptPath(home string, harness protocol.HarnessKind, externalID string) string {
+	if externalID == "" || strings.Contains(externalID, "..") || strings.ContainsAny(externalID, `/\`) {
+		return ""
+	}
+	switch harness {
+	case protocol.HarnessKindCodex:
+		byID := indexCodexRolloutFiles(home)
+		if p, ok := byID[strings.ToLower(externalID)]; ok {
+			return p
+		}
+		var found string
+		_ = filepath.WalkDir(filepath.Join(home, ".codex", "sessions"), func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || found != "" {
+				return nil
+			}
+			if strings.HasSuffix(d.Name(), ".jsonl") && strings.Contains(strings.ToLower(d.Name()), strings.ToLower(externalID)) {
+				found = p
+				return fs.SkipAll
+			}
+			return nil
+		})
+		return found
+	case protocol.HarnessKindClaude:
+		var found string
+		_ = filepath.WalkDir(filepath.Join(home, ".claude", "projects"), func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || found != "" {
+				return nil
+			}
+			if d.Name() == externalID+".jsonl" {
+				found = p
+				return fs.SkipAll
+			}
+			return nil
+		})
+		return found
+	case protocol.HarnessKindDroid:
+		var found string
+		_ = filepath.WalkDir(filepath.Join(home, ".factory", "sessions"), func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || found != "" {
+				return nil
+			}
+			low := strings.ToLower(d.Name())
+			if strings.HasSuffix(low, ".settings.json") {
+				return nil
+			}
+			if d.Name() == externalID+".jsonl" || d.Name() == externalID+".json" {
+				found = p
+				return fs.SkipAll
+			}
+			return nil
+		})
+		return found
+	case protocol.HarnessKindAntigravity:
+		root := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return ""
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			if strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())) == externalID || strings.Contains(e.Name(), externalID) {
+				return filepath.Join(root, e.Name())
+			}
+		}
+	}
+	return ""
+}
+
+// ReadTranscript directly locates and reads an external CLI session transcript on disk
+// without relying on the 500-entry directory listing limit of git.worktree.files.
+func ReadTranscript(cmd protocol.ExternalReadCommand) (map[string]any, error) {
+	home := resolveBaseHome()
+	if home == "" {
+		return nil, errors.New("unable to resolve host home directory")
+	}
+	allowedRoots := []string{
+		filepath.Join(home, ".codex", "sessions"),
+		filepath.Join(home, ".claude", "projects"),
+		filepath.Join(home, ".factory", "sessions"),
+		filepath.Join(home, ".gemini", "antigravity-cli", "conversations"),
+	}
+
+	target := strings.TrimSpace(cmd.FilePath)
+	if target != "" {
+		if !isWithinAllowedRoots(target, allowedRoots) {
+			return nil, errors.New("transcript path outside allowed CLI session roots")
+		}
+		if _, err := os.Stat(target); err != nil {
+			target = ""
+		}
+	}
+	if target == "" {
+		target = locateTranscriptPath(home, cmd.Harness, cmd.ExternalId)
+	}
+	if target == "" {
+		return nil, errors.New("external session transcript file not found")
+	}
+	if !isWithinAllowedRoots(target, allowedRoots) {
+		return nil, errors.New("resolved transcript path outside allowed roots")
+	}
+
+	f, err := os.Open(target)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := st.Size()
+
+	maxBytes := cmd.MaxBytes
+	if maxBytes <= 0 || maxBytes > 2*1024*1024 {
+		maxBytes = 1536 * 1024 // 1.5MB default
+	}
+
+	var content string
+	truncated := false
+	isJSONL := strings.HasSuffix(strings.ToLower(target), ".jsonl")
+
+	if size <= maxBytes {
+		raw, err := io.ReadAll(f)
+		if err != nil {
+			return nil, err
+		}
+		content = string(raw)
+	} else if isJSONL {
+		// Head (256KB) + Tail (maxBytes - 256KB) preserving complete JSONL line boundaries
+		headCap := int64(256 * 1024)
+		if headCap > maxBytes/3 {
+			headCap = maxBytes / 3
+		}
+		tailCap := maxBytes - headCap
+
+		headBuf := make([]byte, headCap)
+		hn, _ := io.ReadFull(f, headBuf)
+		headSlice := headBuf[:hn]
+		if idx := strings.LastIndexByte(string(headSlice), '\n'); idx > 0 {
+			headSlice = headSlice[:idx+1]
+		}
+
+		tailOffset := size - tailCap
+		if tailOffset < int64(len(headSlice)) {
+			tailOffset = int64(len(headSlice))
+		}
+		_, _ = f.Seek(tailOffset, io.SeekStart)
+		tailRaw, _ := io.ReadAll(io.LimitReader(f, tailCap))
+		if idx := strings.IndexByte(string(tailRaw), '\n'); idx >= 0 && idx+1 < len(tailRaw) {
+			tailRaw = tailRaw[idx+1:]
+		}
+		content = string(headSlice) + "\n" + string(tailRaw)
+		truncated = true
+	} else {
+		raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
+		if err != nil {
+			return nil, err
+		}
+		content = string(raw)
+		truncated = true
+	}
+
+	return map[string]any{
+		"path":      target,
+		"size":      size,
+		"truncated": truncated,
+		"content":   redactPreservingDataImages(content),
+	}, nil
 }

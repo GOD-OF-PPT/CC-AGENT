@@ -1,4 +1,14 @@
-# Multi-stage production Dockerfile for CC-AGENT Cloud + Web PWA (Overseas VPS)
+# Multi-stage production Dockerfile for CC-AGENT Cloud + Web PWA + Cross-Compiled Host Binaries (Overseas VPS)
+FROM golang:1.24-alpine AS host-builder
+WORKDIR /src/host
+COPY host/go.mod host/go.sum ./
+RUN go mod download
+COPY host ./
+RUN mkdir -p /out \
+  && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/cc-host-windows-amd64.exe ./cmd/cc-host \
+  && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /out/cc-host-darwin-arm64 ./cmd/cc-host \
+  && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/cc-host-darwin-amd64 ./cmd/cc-host
+
 FROM node:22-alpine AS builder
 WORKDIR /app
 
@@ -25,6 +35,9 @@ ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 ENV PORT=8787
 ENV WEB_DIST_DIR=/app/apps/web/dist
+ENV HOST_BINARIES_DIR=/app/downloads
+
+COPY --from=host-builder /out ./downloads
 
 COPY --from=builder /app/package.json /app/pnpm-workspace.yaml ./
 COPY --from=builder /app/node_modules ./node_modules

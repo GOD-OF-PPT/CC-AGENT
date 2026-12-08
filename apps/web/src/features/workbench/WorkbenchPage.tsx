@@ -1,5 +1,6 @@
 import type {
   ApprovalDecisionKind,
+  CanonicalToolEventPayload,
   HarnessKind,
   PermissionLevel,
   WorktreeMode,
@@ -25,9 +26,19 @@ import {
   type ExternalSessionPreviewResponse,
   type HostItem,
   type ProjectItem,
+  type StoredHarnessCatalogItem,
   type TaskDetailResponse,
   type TaskItem,
 } from '../../lib/api';
+import {
+  EFFORT_LABELS,
+  EMERGENCY_BASELINES,
+  formatModelOptionLabel,
+  isLegacyBootstrapNoise,
+  normalizeLiveToolEvent,
+  resolveHarnessModels,
+  TOOL_CATEGORY_META,
+} from '../../lib/modelCatalog';
 import type { CloudWSClient } from '../../lib/ws';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
 import { matchExternalToProject, type WorkbenchSelection } from './sessionGrouping';
@@ -36,22 +47,6 @@ import {
   type InspectorTab,
   type InspectorTarget,
 } from './WorkspaceInspectorDock';
-
-const MODEL_DEFAULTS: Record<HarnessKind, { model: string; effort: string }> = {
-  codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
-  claude: { model: 'opus', effort: 'high' },
-  droid: { model: 'claude-opus-5-5', effort: 'high' },
-  antigravity: { model: 'gemini4-carbon', effort: 'high' },
-  pty: { model: '', effort: '' },
-};
-
-const MODEL_PRESETS: Record<HarnessKind, string[]> = {
-  codex: ['gpt-6.2-sol', 'o3', 'o4-mini', 'gpt-5-codex'],
-  claude: ['opus', 'sonnet', 'claude-opus-4-6', 'claude-sonnet-4-6'],
-  droid: ['claude-opus-5-5', 'gpt-6.2-sol', 'gemini-2.5-pro'],
-  antigravity: ['gemini4-carbon', 'gemini-2.5-pro', 'gemini-2.5-flash'],
-  pty: [''],
-};
 
 const SLASH_COMMANDS: ReadonlyArray<{
   cmd: string;
@@ -137,10 +132,13 @@ interface WorkbenchPageProps {
   projects: ProjectItem[];
   tasks: TaskItem[];
   externalSessions: ExternalSessionItem[];
+  modelCatalogs?: StoredHarnessCatalogItem[];
+  modelsRefreshing?: boolean;
   selectedHostId: string | null;
   ws: CloudWSClient | null;
   theme: 'dark' | 'light';
   onSelectHost: (hostId: string) => void;
+  onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
   onSelectSession: (next: WorkbenchSelection) => void;
   onRefreshWorkspace: () => Promise<void>;
   onRefreshDetail: () => Promise<void>;
@@ -188,10 +186,13 @@ export function WorkbenchPage({
   projects,
   tasks,
   externalSessions,
+  modelCatalogs = [],
+  modelsRefreshing = false,
   selectedHostId,
   ws,
   theme,
   onSelectHost,
+  onRefreshModels,
   onSelectSession,
   onRefreshWorkspace,
   onRefreshDetail,
@@ -226,13 +227,13 @@ export function WorkbenchPage({
   // Inline new-session & external-resume composer controls
   const [draftProjectId, setDraftProjectId] = useState<string>('');
   const [draftHarness, setDraftHarness] = useState<HarnessKind>('codex');
-  const [draftModel, setDraftModel] = useState(MODEL_DEFAULTS.codex.model);
-  const [draftEffort, setDraftEffort] = useState(MODEL_DEFAULTS.codex.effort);
+  const [draftModel, setDraftModel] = useState(EMERGENCY_BASELINES.codex.model);
+  const [draftEffort, setDraftEffort] = useState(EMERGENCY_BASELINES.codex.effort);
   const [draftMode, setDraftMode] = useState<WorktreeMode>('worktree');
   const [draftPerm, setDraftPerm] = useState<PermissionLevel>('auto_in_worktree');
 
-  const [resumeModel, setResumeModel] = useState(MODEL_DEFAULTS.codex.model);
-  const [resumeEffort, setResumeEffort] = useState(MODEL_DEFAULTS.codex.effort);
+  const [resumeModel, setResumeModel] = useState(EMERGENCY_BASELINES.codex.model);
+  const [resumeEffort, setResumeEffort] = useState(EMERGENCY_BASELINES.codex.effort);
   const [resumePerm, setResumePerm] = useState<PermissionLevel>('auto_in_worktree');
 
   // External session live preview state
@@ -259,14 +260,25 @@ export function WorkbenchPage({
     }
   }, [selection, projects, draftProjectId]);
 
-  // Sync external resume model defaults when switching external sessions
+  // Sync external resume model defaults from live catalog (or transcript detectedModel)
   useEffect(() => {
     if (selectedExternal) {
-      const def = MODEL_DEFAULTS[selectedExternal.harness] ?? MODEL_DEFAULTS.codex;
-      setResumeModel(def.model);
-      setResumeEffort(def.effort);
+      const resolved = resolveHarnessModels(
+        modelCatalogs,
+        selectedExternal.hostId,
+        selectedExternal.harness,
+      );
+      setResumeModel(resolved.defaultModel);
+      setResumeEffort(resolved.defaultEffort);
     }
-  }, [selectedExternal?.id, selectedExternal?.harness]);
+  }, [selectedExternal?.id, selectedExternal?.harness, selectedExternal?.hostId]);
+
+  useEffect(() => {
+    const detModel = extPreview?.contextMeta?.detectedModel;
+    const detEffort = extPreview?.contextMeta?.detectedEffort;
+    if (detModel) setResumeModel(detModel);
+    if (detEffort) setResumeEffort(detEffort);
+  }, [extPreview?.item?.id, extPreview?.contextMeta?.detectedModel, extPreview?.contextMeta?.detectedEffort]);
 
   // Close Lightbox on Esc
   useEffect(() => {
@@ -648,7 +660,7 @@ export function WorkbenchPage({
     }
   }
 
-  // Group contiguous task delta events into readable messages (including persisted image attachments!)
+  // Group contiguous task delta events and pair tool_call + tool_result into structured capsules
   const taskMessages = useMemo(() => {
     if (!detail || selection.kind !== 'task') return [];
     const out: Array<{
@@ -657,9 +669,12 @@ export function WorkbenchPage({
       text: string;
       kind: string;
       attachments?: SavedEventAttachment[];
+      toolMeta?: CanonicalToolEventPayload;
     }> = [];
+    const toolIndexByCallId = new Map<string, number>();
+
     for (const ev of detail.events) {
-      const p = ev.payload ?? {};
+      const p = (ev.payload ?? {}) as Record<string, unknown>;
       if (ev.eventType === 'message') {
         const role = p.role === 'user' ? 'user' : 'assistant';
         const text = String(p.text ?? '');
@@ -686,19 +701,61 @@ export function WorkbenchPage({
         } else {
           out.push({ id: ev.id, role: 'assistant', text, kind: 'reasoning' });
         }
-      } else if (ev.eventType === 'tool_call' || ev.eventType === 'tool_result' || ev.eventType === 'error') {
-        out.push({ id: ev.id, role: 'system', text: JSON.stringify(p), kind: ev.eventType });
+      } else if (ev.eventType === 'tool_call' || ev.eventType === 'tool_result') {
+        const norm = normalizeLiveToolEvent(ev.eventType, p);
+        if (!norm) continue;
+        if (norm.callId && toolIndexByCallId.has(norm.callId)) {
+          const idx = toolIndexByCallId.get(norm.callId)!;
+          const existing = out[idx];
+          if (existing?.toolMeta) {
+            existing.toolMeta = {
+              ...existing.toolMeta,
+              ...norm,
+              command: norm.command || existing.toolMeta.command,
+              filePath: norm.filePath || existing.toolMeta.filePath,
+              outputPreview: norm.outputPreview || existing.toolMeta.outputPreview,
+              isError: Boolean(norm.isError || existing.toolMeta.isError),
+            };
+            existing.text = existing.toolMeta.summary;
+            continue;
+          }
+        }
+        const nextIdx = out.length;
+        out.push({
+          id: ev.id,
+          role: 'tool',
+          text: norm.summary,
+          kind: 'tool',
+          toolMeta: norm,
+        });
+        if (norm.callId) {
+          toolIndexByCallId.set(norm.callId, nextIdx);
+        }
+      } else if (ev.eventType === 'error') {
+        const errMsg =
+          typeof p.message === 'string' && p.message.trim()
+            ? p.message
+            : typeof p.error === 'string' && p.error.trim()
+              ? p.error
+              : JSON.stringify(p);
+        out.push({ id: ev.id, role: 'system', text: errMsg, kind: 'error' });
       }
     }
     return out;
   }, [detail, selection.kind]);
 
-  // Imported local history preserved above resumed turns after external takeover
+  // Imported local history preserved above resumed turns after external takeover (filtered free of bootstrap noise)
   const importedHistory = useMemo<ExternalPreviewMessage[]>(() => {
     if (!activeTask?.sourceRef) return [];
     const raw = (activeTask.sourceRef as Record<string, unknown>).importedMessages;
-    return Array.isArray(raw) ? (raw as ExternalPreviewMessage[]) : [];
+    if (!Array.isArray(raw)) return [];
+    return (raw as ExternalPreviewMessage[]).filter((m) => !isLegacyBootstrapNoise(m));
   }, [activeTask?.sourceRef]);
+
+  const cleanExternalMessages = useMemo<ExternalPreviewMessage[]>(() => {
+    if (!extPreview?.messages) return [];
+    return extPreview.messages.filter((m) => !isLegacyBootstrapNoise(m));
+  }, [extPreview?.messages]);
 
   const activeHost =
     hosts.find(
@@ -745,22 +802,77 @@ export function WorkbenchPage({
         ? resumePerm
         : draftPerm;
 
-  const modelChoices = useMemo(() => {
-    const base = MODEL_PRESETS[currentHarness] ?? MODEL_PRESETS.codex;
-    return currentModel && !base.includes(currentModel) ? [currentModel, ...base] : base;
-  }, [currentHarness, currentModel]);
+  const resolvedModelCatalog = useMemo(
+    () => resolveHarnessModels(modelCatalogs, activeHost?.id, currentHarness, currentModel),
+    [modelCatalogs, activeHost?.id, currentHarness, currentModel],
+  );
+
+  const supportedEfforts = useMemo(() => {
+    const list = resolvedModelCatalog.effortsForModel(currentModel);
+    return currentEffort && !list.includes(currentEffort) ? [currentEffort, ...list] : list;
+  }, [resolvedModelCatalog, currentModel, currentEffort]);
+
+  // Keep draftModel aligned when live catalogs arrive for the first time
+  useEffect(() => {
+    if (composerMode === 'new' && resolvedModelCatalog.models.length > 0) {
+      if (!resolvedModelCatalog.models.some((m) => m.id === draftModel)) {
+        setDraftModel(resolvedModelCatalog.defaultModel);
+        setDraftEffort(resolvedModelCatalog.defaultEffort);
+      }
+    }
+  }, [composerMode, resolvedModelCatalog.defaultModel, resolvedModelCatalog.defaultEffort, resolvedModelCatalog.models.length]);
 
   const promptLineCount = useMemo(() => (prompt ? prompt.split('\n').length : 0), [prompt]);
   const isLongPrompt = prompt.length >= 1200 || promptLineCount >= 25;
 
+  function renderToolCapsule(key: string, meta: CanonicalToolEventPayload | undefined, fallbackText: string) {
+    const cat = TOOL_CATEGORY_META[meta?.category ?? 'other'] ?? TOOL_CATEGORY_META.other;
+    const summary = meta?.summary || fallbackText || meta?.toolName || '工具执行';
+    const hasDetails = Boolean(meta?.command || meta?.filePath || meta?.outputPreview || (!meta && fallbackText));
+    return (
+      <details key={key} className={`cc-tool-capsule ${meta?.isError ? 'is-error' : ''}`}>
+        <summary className="cc-tool-capsule-head">
+          <span className="cc-tool-cat">
+            {cat.icon} {cat.label}
+          </span>
+          <span className="cc-tool-summary mono">{summary}</span>
+          {meta?.isError && <span className="cc-tool-err-tag">失败</span>}
+        </summary>
+        {hasDetails && (
+          <div className="cc-tool-capsule-body">
+            {meta?.command && (
+              <div className="cc-tool-row">
+                <span className="cc-tool-row-label">命令</span>
+                <code className="mono">{meta.command}</code>
+              </div>
+            )}
+            {meta?.filePath && (
+              <div className="cc-tool-row">
+                <span className="cc-tool-row-label">文件</span>
+                <button
+                  type="button"
+                  className="cc-md-file-chip mono"
+                  onClick={() => handleOpenFileFromChat(meta.filePath!)}
+                >
+                  {meta.filePath}
+                </button>
+              </div>
+            )}
+            {(meta?.outputPreview || (!meta && fallbackText)) && (
+              <pre className="mono">{meta?.outputPreview || fallbackText}</pre>
+            )}
+          </div>
+        )}
+      </details>
+    );
+  }
+
   function renderExternalMsgCard(m: ExternalPreviewMessage, idx: number, harnessLabel: string) {
-    if (m.role === 'tool' || m.role === 'system') {
-      return (
-        <details key={`extm-${idx}-${m.role}`} className="cc-msg-tool">
-          <summary className="mono">{m.role === 'tool' ? '⚙ 工具调用' : 'ℹ 系统上下文'}</summary>
-          <pre className="mono">{m.text}</pre>
-        </details>
-      );
+    if (isLegacyBootstrapNoise(m)) {
+      return null;
+    }
+    if (m.role === 'tool') {
+      return renderToolCapsule(`extm-${idx}-tool`, m.toolMeta, m.text);
     }
     return (
       <article key={`extm-${idx}-${m.role}`} className={`cc-msg ${m.role === 'user' ? 'user' : 'assistant'}`}>
@@ -953,13 +1065,8 @@ export function WorkbenchPage({
                       <summary>思考过程摘要</summary>
                       <pre className="mono">{m.text}</pre>
                     </details>
-                  ) : m.kind === 'tool_call' || m.kind === 'tool_result' ? (
-                    <details key={m.id} className="cc-msg-tool">
-                      <summary className="mono">
-                        {m.kind === 'tool_call' ? '⚙ 工具调用' : '✓ 工具结果'}
-                      </summary>
-                      <pre className="mono">{m.text}</pre>
-                    </details>
+                  ) : m.kind === 'tool' ? (
+                    renderToolCapsule(m.id, m.toolMeta, m.text)
                   ) : m.kind === 'error' ? (
                     <Banner key={m.id} tone="error">{m.text}</Banner>
                   ) : (
@@ -1026,6 +1133,25 @@ export function WorkbenchPage({
                 {(extPreview?.item ?? selectedExternal).activeWriting && (
                   <Badge tone="amber">活跃写入中</Badge>
                 )}
+                {extPreview?.contextMeta &&
+                  (extPreview.contextMeta.hasAgentsMd ||
+                    extPreview.contextMeta.hasClaudeMd ||
+                    extPreview.contextMeta.shell ||
+                    extPreview.contextMeta.detectedModel) && (
+                    <span
+                      className="cc-ctx-pill mono"
+                      title="已自动隐藏底层系统引导提示词，仅在顶栏保留轻量环境标签"
+                    >
+                      {[
+                        extPreview.contextMeta.hasAgentsMd ? 'AGENTS.md' : null,
+                        extPreview.contextMeta.hasClaudeMd ? 'CLAUDE.md' : null,
+                        extPreview.contextMeta.shell || null,
+                        extPreview.contextMeta.detectedModel || null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  )}
               </div>
               <div className="cc-session-bar-right">
                 {((extPreview?.item ?? selectedExternal).cwd || activeExternalProject?.repoPath) && (
@@ -1077,14 +1203,14 @@ export function WorkbenchPage({
             )}
 
             <div className="cc-feed cc-ide-feed">
-              {extLoading && (!extPreview || extPreview.messages.length === 0) ? (
+              {extLoading && cleanExternalMessages.length === 0 ? (
                 <div className="cc-feed-empty">正在从宿主机实时解析历史对话记录…</div>
-              ) : !extPreview || extPreview.messages.length === 0 ? (
+              ) : cleanExternalMessages.length === 0 ? (
                 <div className="cc-feed-empty">
-                  暂未解析到可读历史消息（可能因本地会话文件格式特殊或宿主机离线）。你可以直接在下方输入框发送新指令，通过原生 Resume 接管此会话继续执行。
+                  暂未解析到可读历史消息（可能因本地会话尚无对话或宿主机离线）。你可以直接在下方输入框发送新指令，通过原生 Resume 接管此会话继续执行。
                 </div>
               ) : (
-                extPreview.messages.map((m, idx) =>
+                cleanExternalMessages.map((m, idx) =>
                   renderExternalMsgCard(m, idx, selectedExternal.harness),
                 )
               )}
@@ -1329,8 +1455,9 @@ export function WorkbenchPage({
                   onChange={(e) => {
                     const next = e.target.value as HarnessKind;
                     setDraftHarness(next);
-                    setDraftModel(MODEL_DEFAULTS[next].model);
-                    setDraftEffort(MODEL_DEFAULTS[next].effort);
+                    const nextCat = resolveHarnessModels(modelCatalogs, activeHost?.id, next);
+                    setDraftModel(nextCat.defaultModel);
+                    setDraftEffort(nextCat.defaultEffort);
                   }}
                   aria-label="选择执行器"
                 >
@@ -1341,30 +1468,64 @@ export function WorkbenchPage({
                 </select>
               )}
 
-              {/* Live Model Selector (Works in ALL 3 modes!) */}
-              <select
-                className="cc-inline-select mono"
-                value={currentModel}
-                aria-label="切换模型"
-                onChange={(e) => {
-                  const nextModel = e.target.value;
-                  if (composerMode === 'task') {
-                    void handleLiveTaskSettingPatch({ model: nextModel });
-                  } else if (composerMode === 'external') {
-                    setResumeModel(nextModel);
-                  } else {
-                    setDraftModel(nextModel);
+              {/* Live Model Selector (Dynamically populated from Host ModelCatalog!) */}
+              <div className="cc-model-select-group">
+                <select
+                  className="cc-inline-select mono"
+                  value={currentModel}
+                  aria-label="切换模型"
+                  title={
+                    !resolvedModelCatalog.installed
+                      ? `当前宿主机未安装 ${currentHarness} CLI`
+                      : `来源：${resolvedModelCatalog.source}（共 ${resolvedModelCatalog.models.length} 个模型）`
                   }
-                }}
-              >
-                {modelChoices.map((m) => (
-                  <option key={m} value={m}>
-                    ◎ {m}
-                  </option>
-                ))}
-              </select>
+                  disabled={!resolvedModelCatalog.installed && resolvedModelCatalog.models.length === 0}
+                  onChange={(e) => {
+                    const nextModel = e.target.value;
+                    const nextEfforts = resolvedModelCatalog.effortsForModel(nextModel);
+                    const nextEffort =
+                      nextEfforts.length > 0 && !nextEfforts.includes(currentEffort)
+                        ? resolvedModelCatalog.models.find((x) => x.id === nextModel)?.defaultEffort || nextEfforts[0]
+                        : undefined;
+                    if (composerMode === 'task') {
+                      void handleLiveTaskSettingPatch({
+                        model: nextModel,
+                        ...(nextEffort ? { effort: nextEffort } : {}),
+                      });
+                    } else if (composerMode === 'external') {
+                      setResumeModel(nextModel);
+                      if (nextEffort) setResumeEffort(nextEffort);
+                    } else {
+                      setDraftModel(nextModel);
+                      if (nextEffort) setDraftEffort(nextEffort);
+                    }
+                  }}
+                >
+                  {resolvedModelCatalog.models.length === 0 ? (
+                    <option value="">未安装 {currentHarness} CLI</option>
+                  ) : (
+                    resolvedModelCatalog.models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {formatModelOptionLabel(m)}
+                      </option>
+                    ))
+                  )}
+                </select>
+                {onRefreshModels && (
+                  <button
+                    type="button"
+                    className="cc-mini-btn cc-model-refresh-btn"
+                    disabled={modelsRefreshing}
+                    title={`从宿主机实时刷新 ${currentHarness} 模型目录`}
+                    aria-label="刷新实时模型列表"
+                    onClick={() => void onRefreshModels(activeHost?.id, currentHarness)}
+                  >
+                    {modelsRefreshing ? '…' : '↻'}
+                  </button>
+                )}
+              </div>
 
-              {/* Live Effort Selector (Works in ALL 3 modes!) */}
+              {/* Live Effort Selector (Dynamically constrained to model's supportedReasoningEfforts!) */}
               <select
                 className="cc-inline-select"
                 value={currentEffort}
@@ -1380,10 +1541,11 @@ export function WorkbenchPage({
                   }
                 }}
               >
-                <option value="xhigh">推理 · 极高</option>
-                <option value="high">推理 · 高</option>
-                <option value="medium">推理 · 中</option>
-                <option value="low">推理 · 低</option>
+                {supportedEfforts.map((eff) => (
+                  <option key={eff} value={eff}>
+                    {EFFORT_LABELS[eff] ?? `推理 · ${eff}`}
+                  </option>
+                ))}
               </select>
 
               {/* Live Permission Selector (Works in ALL 3 modes!) */}

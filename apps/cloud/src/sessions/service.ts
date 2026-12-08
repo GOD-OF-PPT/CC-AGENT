@@ -7,6 +7,8 @@ import {
   type SequencedEventEnvelope,
   type SessionInterruptCommand,
   type SessionSendCommand,
+  type SessionSetModelCommand,
+  type SessionSetPermissionCommand,
   type SessionStartCommand,
   type WriteHandoffCommand,
 } from '@cc-agent/protocol';
@@ -270,6 +272,67 @@ export class SessionService {
       .orderBy(desc(sessions.startedAt))
       .limit(1);
     return rows[0] ?? null;
+  }
+
+  /**
+   * Persist live model / effort / permission changes to the active session row and
+   * forward `session.set_model` / `session.set_permission` over WSS to the running Host adapter.
+   */
+  async applyLiveSettings(
+    task: TaskRow,
+    patch: { model?: string; effort?: string; permissionLevel?: PermissionLevel },
+  ): Promise<{ forwarded: boolean }> {
+    const latest = await this.getLatestSession(task.id);
+    if (!latest) return { forwarded: false };
+
+    const sesUpd: Record<string, unknown> = {};
+    if (patch.model) sesUpd.model = patch.model;
+    if (patch.effort) sesUpd.effort = patch.effort;
+    if (patch.permissionLevel) sesUpd.permissionLevel = patch.permissionLevel;
+    if (Object.keys(sesUpd).length > 0) {
+      await this.db.update(sessions).set(sesUpd).where(eq(sessions.id, latest.id));
+    }
+
+    const isLive =
+      this.hub.isHostOnline(task.hostId) &&
+      (latest.status === 'running' || latest.status === 'idle' || latest.status === 'starting');
+    if (!isLive) return { forwarded: false };
+
+    let forwarded = false;
+    if (patch.model || patch.effort) {
+      try {
+        await this.hub.requestHost(
+          task.hostId,
+          createWSFrame<SessionSetModelCommand>('session.set_model', {
+            sessionId: latest.id,
+            taskId: task.id,
+            model: patch.model ?? latest.model,
+            effort: patch.effort ?? latest.effort,
+          }),
+          5_000,
+        );
+        forwarded = true;
+      } catch {
+        // Legacy host or exited process will pick up DB values on next stateless resume
+      }
+    }
+    if (patch.permissionLevel) {
+      try {
+        await this.hub.requestHost(
+          task.hostId,
+          createWSFrame<SessionSetPermissionCommand>('session.set_permission', {
+            sessionId: latest.id,
+            taskId: task.id,
+            permissionLevel: patch.permissionLevel,
+          }),
+          5_000,
+        );
+        forwarded = true;
+      } catch {
+        // Ignore on legacy host or exited process
+      }
+    }
+    return { forwarded };
   }
 
   /**

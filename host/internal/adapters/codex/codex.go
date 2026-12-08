@@ -37,16 +37,143 @@ func mapPermission(level protocol.PermissionLevel) (sandbox, approvalPolicy stri
 	}
 }
 
+func readCodexConfigDefaults() (model, effort string) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", ""
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
+	if err != nil {
+		return "", ""
+	}
+	inSection := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			inSection = true
+			continue
+		}
+		if inSection {
+			continue
+		}
+		parts := strings.SplitN(trimmed, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		k := strings.TrimSpace(parts[0])
+		v := strings.TrimSpace(parts[1])
+		if idx := strings.Index(v, " #"); idx >= 0 {
+			v = strings.TrimSpace(v[:idx])
+		}
+		v = strings.Trim(v, `"'`)
+		switch k {
+		case "model":
+			if model == "" {
+				model = v
+			}
+		case "model_reasoning_effort":
+			if effort == "" {
+				effort = v
+			}
+		}
+	}
+	return model, effort
+}
+
+func readCodexModelsCache(defaultModel, defaultEffort string) ([]adapters.ModelInfo, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil, err
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".codex", "models_cache.json"))
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		Models []struct {
+			Slug                      string `json:"slug"`
+			ID                        string `json:"id"`
+			DisplayName               string `json:"display_name"`
+			Description               string `json:"description"`
+			Visibility                string `json:"visibility"`
+			DefaultReasoningLevel     string `json:"default_reasoning_level"`
+			SupportedReasoningLevels  []any  `json:"supported_reasoning_levels"`
+			InputModalities           []string `json:"input_modalities"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	out := make([]adapters.ModelInfo, 0, len(parsed.Models))
+	for _, m := range parsed.Models {
+		if strings.EqualFold(m.Visibility, "hide") {
+			continue
+		}
+		id := strings.TrimSpace(m.Slug)
+		if id == "" {
+			id = strings.TrimSpace(m.ID)
+		}
+		if id == "" || strings.HasPrefix(id, "custom:") {
+			continue
+		}
+		var efforts []string
+		for _, item := range m.SupportedReasoningLevels {
+			switch v := item.(type) {
+			case string:
+				if v != "" {
+					efforts = append(efforts, v)
+				}
+			case map[string]any:
+				if e, ok := v["effort"].(string); ok && e != "" {
+					efforts = append(efforts, e)
+				} else if e, ok := v["reasoningEffort"].(string); ok && e != "" {
+					efforts = append(efforts, e)
+				}
+			}
+		}
+		supportsImg := false
+		for _, mod := range m.InputModalities {
+			if strings.EqualFold(mod, "image") {
+				supportsImg = true
+				break
+			}
+		}
+		defEff := m.DefaultReasoningLevel
+		isDef := defaultModel != "" && strings.EqualFold(id, defaultModel)
+		if isDef && defaultEffort != "" {
+			defEff = defaultEffort
+		}
+		out = append(out, adapters.ModelInfo{
+			ID:                 id,
+			DisplayName:        m.DisplayName,
+			Provider:           "openai",
+			Description:        m.Description,
+			Efforts:            efforts,
+			DefaultEffort:      defEff,
+			SupportsImageInput: supportsImg,
+			IsDefault:          isDef,
+		})
+	}
+	return out, nil
+}
+
 func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelInfo, error) {
 	bin, err := rpc.ResolveBinary("CC_BIN_CODEX", "codex")
 	if err != nil {
 		return nil, err
 	}
+	cfgModel, cfgEffort := readCodexConfigDefaults()
 	pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	proc, err := rpc.Start(pCtx, cwd, bin, "app-server")
 	if err != nil {
+		if cached, cerr := readCodexModelsCache(cfgModel, cfgEffort); cerr == nil && len(cached) > 0 {
+			return cached, nil
+		}
 		return nil, err
 	}
 	defer func() { _ = proc.Close() }()
@@ -54,19 +181,28 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 	if _, err := proc.Call(pCtx, "initialize", map[string]any{
 		"clientInfo": map[string]any{"name": "cc-agent", "version": "0.2.0"},
 	}); err != nil {
+		if cached, cerr := readCodexModelsCache(cfgModel, cfgEffort); cerr == nil && len(cached) > 0 {
+			return cached, nil
+		}
 		return nil, err
 	}
 	_ = proc.Notify("initialized", map[string]any{})
 
 	resp, err := proc.Call(pCtx, "model/list", map[string]any{"limit": 100})
 	if err != nil {
+		if cached, cerr := readCodexModelsCache(cfgModel, cfgEffort); cerr == nil && len(cached) > 0 {
+			return cached, nil
+		}
 		return nil, err
 	}
 	var parsed struct {
 		Data []struct {
-			ID                       string `json:"id"`
-			Model                    string `json:"model"`
-			DisplayName              string `json:"displayName"`
+			ID                       string   `json:"id"`
+			Model                    string   `json:"model"`
+			DisplayName              string   `json:"displayName"`
+			Description              string   `json:"description"`
+			DefaultReasoningEffort   string   `json:"defaultReasoningEffort"`
+			InputModalities          []string `json:"inputModalities"`
 			SupportedReasoningEffort []struct {
 				ReasoningEffort string `json:"reasoningEffort"`
 				Effort          string `json:"effort"`
@@ -75,10 +211,14 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 	}
 	_ = json.Unmarshal(resp.Result, &parsed)
 	out := make([]adapters.ModelInfo, 0, len(parsed.Data))
+	hasDefault := false
 	for _, m := range parsed.Data {
-		id := m.ID
+		id := strings.TrimSpace(m.ID)
 		if id == "" {
-			id = m.Model
+			id = strings.TrimSpace(m.Model)
+		}
+		if id == "" || strings.HasPrefix(id, "custom:") {
+			continue
 		}
 		var efforts []string
 		for _, e := range m.SupportedReasoningEffort {
@@ -88,12 +228,34 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 				efforts = append(efforts, e.Effort)
 			}
 		}
+		supportsImg := false
+		for _, mod := range m.InputModalities {
+			if strings.EqualFold(mod, "image") {
+				supportsImg = true
+				break
+			}
+		}
+		defEff := m.DefaultReasoningEffort
+		isDef := cfgModel != "" && strings.EqualFold(id, cfgModel)
+		if isDef {
+			hasDefault = true
+			if cfgEffort != "" {
+				defEff = cfgEffort
+			}
+		}
 		out = append(out, adapters.ModelInfo{
-			ID:          id,
-			DisplayName: m.DisplayName,
-			Provider:    "openai",
-			Efforts:     efforts,
+			ID:                 id,
+			DisplayName:        m.DisplayName,
+			Provider:           "openai",
+			Description:        m.Description,
+			Efforts:            efforts,
+			DefaultEffort:      defEff,
+			SupportsImageInput: supportsImg,
+			IsDefault:          isDef,
 		})
+	}
+	if !hasDefault && len(out) > 0 {
+		out[0].IsDefault = true
 	}
 	return out, nil
 }
@@ -383,10 +545,14 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 			})
 		}
 	case "item/started":
-		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, json.RawMessage(msg.Params))
+		if norm, ok := adapters.NormalizeCodexItem(msg.Params); ok {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, norm)
+		}
 	case "item/completed":
 		s.handleItemCompleted(msg.Params)
-		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolResult, json.RawMessage(msg.Params))
+		if norm, ok := adapters.NormalizeCodexItem(msg.Params); ok {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolResult, norm)
+		}
 	case "thread/tokenUsage/updated":
 		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeUsage, json.RawMessage(msg.Params))
 	case "account/rateLimits/updated":
@@ -552,6 +718,9 @@ func (s *codexSession) Send(ctx context.Context, prompt string, files []adapters
 		"input":    inputs,
 	}
 	s.mu.Lock()
+	if s.model != "" {
+		params["model"] = s.model
+	}
 	if s.effort != "" {
 		params["effort"] = s.effort
 	}

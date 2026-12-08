@@ -5,6 +5,7 @@ import {
   PERMISSION_LEVELS,
   type AttachmentPayload,
   type ExternalCheckLockCommand,
+  type ExternalReadCommand,
   type ExternalSessionSummary,
   type HarnessKind,
   type PermissionLevel,
@@ -22,18 +23,27 @@ import type { AppDb } from '../db/index.js';
 import { externalSessions, hosts, projects, tasks } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { SessionService } from '../sessions/service.js';
+import {
+  parseExternalTranscript,
+  redactSecrets,
+  sanitizeCachedMessages,
+  TRANSCRIPT_PARSER_VERSION,
+  type ExternalContextMeta,
+  type ExternalPreviewImage,
+  type ExternalPreviewMessage,
+  type ParsedTranscript,
+} from './transcript.js';
 
-export interface ExternalPreviewImage {
-  mimeType: string;
-  dataUrl: string;
-}
-
-export interface ExternalPreviewMessage {
-  role: 'user' | 'assistant' | 'tool' | 'system';
-  text: string;
-  timestamp?: string;
-  images?: ExternalPreviewImage[];
-}
+export {
+  parseExternalTranscript,
+  redactSecrets,
+  sanitizeCachedMessages,
+  TRANSCRIPT_PARSER_VERSION,
+  type ExternalContextMeta,
+  type ExternalPreviewImage,
+  type ExternalPreviewMessage,
+  type ParsedTranscript,
+};
 
 interface HostFileEntry {
   path: string;
@@ -47,10 +57,8 @@ interface HostCliInfo {
   credentialDir?: string;
 }
 
-interface ParsedTranscript {
-  messages: ExternalPreviewMessage[];
-  inferredTitle?: string;
-  inferredCwd?: string;
+function isBogusDroidSettingsSidecar(harness: string, externalId: string): boolean {
+  return harness === 'droid' && externalId.trim().toLowerCase().endsWith('.settings');
 }
 
 const IGNORED_PROJECT_DIRS = new Set([
@@ -69,20 +77,6 @@ const GENERIC_TITLE_RE =
 export function isGenericExternalTitle(title: string | null | undefined): boolean {
   if (!title || !title.trim()) return true;
   return GENERIC_TITLE_RE.test(title.trim());
-}
-
-export function redactSecrets(input: string): string {
-  if (!input) return input;
-  return input
-    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_KEY]')
-    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, '[REDACTED_GH_TOKEN]')
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED_GH_TOKEN]')
-    .replace(/\bAIza[A-Za-z0-9_-]{25,}\b/g, '[REDACTED_GOOGLE_KEY]')
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{20,}\b/gi, 'Bearer [REDACTED_TOKEN]')
-    .replace(
-      /\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|password)\s*[:=]\s*["']?[A-Za-z0-9._+/=-]{16,}["']?/gi,
-      '$1=[REDACTED]',
-    );
 }
 
 export function matchProjectForCwd<T extends { id: string; name: string; repoPath: string }>(
@@ -199,316 +193,6 @@ function isExcludedWorkspacePath(
   return false;
 }
 
-function stripWrapperTags(raw: string): string {
-  return raw
-    .replace(
-      /<(?:ide_opened_file|ide_selection|system-reminder|local-command-caveat|command-name|command-message|command-args|environment_context|instructions|user_instructions)[^>]*>[\s\S]*?<\/(?:ide_opened_file|ide_selection|system-reminder|local-command-caveat|command-name|command-message|command-args|environment_context|instructions|user_instructions)>/gi,
-      ' ',
-    )
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function cleanTitleCandidate(raw: string): string {
-  const cleaned = stripWrapperTags(raw);
-  if (!cleaned) return '';
-  if (/^(?:Caveat:|# AGENTS\.md instructions|\[工具调用\]|\[工具结果\])/i.test(cleaned)) {
-    return '';
-  }
-  const redacted = redactSecrets(cleaned);
-  return redacted.length > 100 ? `${redacted.slice(0, 100)}…` : redacted;
-}
-
-function extractContentParts(content: unknown): {
-  text: string;
-  toolOnly: boolean;
-  images: ExternalPreviewImage[];
-} {
-  if (typeof content === 'string') {
-    return { text: content.trim(), toolOnly: false, images: [] };
-  }
-  if (!Array.isArray(content)) {
-    return { text: '', toolOnly: false, images: [] };
-  }
-
-  const textParts: string[] = [];
-  const toolParts: string[] = [];
-  const images: ExternalPreviewImage[] = [];
-
-  for (const item of content) {
-    if (typeof item === 'string') {
-      if (item.trim()) textParts.push(item.trim());
-      continue;
-    }
-    if (!item || typeof item !== 'object') continue;
-    const block = item as Record<string, unknown>;
-    const type = typeof block.type === 'string' ? block.type : '';
-
-    if (type === 'text' || type === 'input_text' || type === 'output_text') {
-      const t =
-        typeof block.text === 'string'
-          ? block.text
-          : typeof block.content === 'string'
-            ? block.content
-            : '';
-      if (t.trim()) textParts.push(t.trim());
-    } else if (type === 'image' && block.source && typeof block.source === 'object') {
-      // Claude Code base64 image block
-      const src = block.source as Record<string, unknown>;
-      const mediaType = typeof src.media_type === 'string' ? src.media_type : 'image/png';
-      const data = typeof src.data === 'string' ? src.data : '';
-      if (data && data.length <= 5_500_000) {
-        images.push({ mimeType: mediaType, dataUrl: `data:${mediaType};base64,${data}` });
-      }
-    } else if (type === 'input_image' || type === 'image_url') {
-      // Codex rollout / OpenAI input_image block
-      const rawUrl =
-        typeof block.image_url === 'string'
-          ? block.image_url
-          : block.image_url && typeof block.image_url === 'object' && typeof (block.image_url as Record<string, unknown>).url === 'string'
-            ? String((block.image_url as Record<string, unknown>).url)
-            : '';
-      if (rawUrl && (rawUrl.startsWith('data:image/') || rawUrl.startsWith('https://')) && rawUrl.length <= 5_500_000) {
-        const mimeMatch = rawUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);/);
-        images.push({ mimeType: mimeMatch?.[1] ?? 'image/png', dataUrl: rawUrl });
-      }
-    } else if (type === 'tool_use') {
-      const name = typeof block.name === 'string' ? block.name : 'tool';
-      toolParts.push(`[工具调用] ${name}`);
-    } else if (type === 'tool_result') {
-      const rawRes =
-        typeof block.content === 'string'
-          ? block.content
-          : Array.isArray(block.content)
-            ? block.content
-                .map((sub) =>
-                  sub && typeof sub === 'object' && typeof (sub as Record<string, unknown>).text === 'string'
-                    ? String((sub as Record<string, unknown>).text)
-                    : '',
-                )
-                .filter(Boolean)
-                .join(' ')
-            : '';
-      const compact = rawRes.replace(/\s+/g, ' ').trim();
-      if (compact) {
-        toolParts.push(`[工具结果] ${compact.length > 260 ? `${compact.slice(0, 260)}…` : compact}`);
-      }
-    }
-  }
-
-  if (textParts.length > 0) {
-    const combined = toolParts.length > 0 ? `${textParts.join('\n')}\n${toolParts.join('\n')}` : textParts.join('\n');
-    return { text: combined.trim(), toolOnly: false, images };
-  }
-  if (toolParts.length > 0) {
-    return { text: toolParts.join('\n').trim(), toolOnly: true, images };
-  }
-  return { text: '', toolOnly: false, images };
-}
-
-export function parseExternalTranscript(harness: string, rawText: string): ParsedTranscript {
-  const messages: ExternalPreviewMessage[] = [];
-  let inferredTitle: string | undefined;
-  let inferredCwd: string | undefined;
-
-  const pushMsg = (
-    role: ExternalPreviewMessage['role'],
-    rawContent: string,
-    timestamp?: string,
-    images?: ExternalPreviewImage[],
-  ) => {
-    const trimmed = rawContent.trim();
-    const hasImages = Array.isArray(images) && images.length > 0;
-    if (!trimmed && !hasImages) return;
-    const redacted = trimmed ? redactSecrets(trimmed) : '';
-    const bounded = redacted.length > 32_000 ? `${redacted.slice(0, 32_000)}\n…(已截断)` : redacted;
-    const prev = messages[messages.length - 1];
-    if (prev && prev.role === role && prev.text === bounded) {
-      if (hasImages && (!prev.images || prev.images.length === 0)) {
-        prev.images = images;
-      }
-      return;
-    }
-    messages.push({
-      role,
-      text: bounded,
-      timestamp,
-      ...(hasImages ? { images } : {}),
-    });
-    if (role === 'user' && !inferredTitle && trimmed) {
-      const cand = cleanTitleCandidate(trimmed);
-      if (cand) inferredTitle = cand;
-    }
-  };
-
-  const processRecord = (obj: Record<string, unknown>) => {
-    if (!inferredCwd && typeof obj.cwd === 'string' && obj.cwd.trim()) {
-      inferredCwd = obj.cwd.trim();
-    }
-    const ts =
-      typeof obj.timestamp === 'string'
-        ? obj.timestamp
-        : typeof obj.createdAt === 'string'
-          ? obj.createdAt
-          : undefined;
-    const type = typeof obj.type === 'string' ? obj.type : '';
-
-    // Summary metadata lines (Claude / Droid)
-    if (type === 'summary' && typeof obj.summary === 'string' && !inferredTitle) {
-      const cand = cleanTitleCandidate(obj.summary);
-      if (cand) inferredTitle = cand;
-      return;
-    }
-    if (type === 'session_start') {
-      if (!inferredTitle && typeof obj.title === 'string') {
-        const cand = cleanTitleCandidate(obj.title);
-        if (cand) inferredTitle = cand;
-      }
-      return;
-    }
-
-    // Codex rollout format
-    if (type === 'session_meta' && obj.payload && typeof obj.payload === 'object') {
-      const payload = obj.payload as Record<string, unknown>;
-      if (!inferredCwd && typeof payload.cwd === 'string' && payload.cwd.trim()) {
-        inferredCwd = payload.cwd.trim();
-      }
-      return;
-    }
-    if (type === 'response_item' && obj.payload && typeof obj.payload === 'object') {
-      const payload = obj.payload as Record<string, unknown>;
-      const pType = typeof payload.type === 'string' ? payload.type : '';
-      if (pType === 'message') {
-        const rawRole = typeof payload.role === 'string' ? payload.role : '';
-        const { text, toolOnly, images } = extractContentParts(payload.content);
-        if (!text && images.length === 0) return;
-        if (rawRole === 'user') {
-          const cleaned = stripWrapperTags(text);
-          if ((!cleaned || /^# AGENTS\.md instructions/i.test(cleaned)) && images.length === 0) {
-            pushMsg('system', text, ts);
-          } else {
-            pushMsg(toolOnly ? 'tool' : 'user', text, ts, images);
-          }
-        } else if (rawRole === 'assistant') {
-          pushMsg(toolOnly ? 'tool' : 'assistant', text, ts, images);
-        } else if (rawRole === 'developer' || rawRole === 'system') {
-          pushMsg('system', text, ts);
-        }
-      } else if (pType === 'function_call') {
-        const name = typeof payload.name === 'string' ? payload.name : 'function';
-        pushMsg('tool', `[工具调用] ${name}`, ts);
-      }
-      return;
-    }
-    if (type === 'event_msg' && obj.payload && typeof obj.payload === 'object') {
-      const payload = obj.payload as Record<string, unknown>;
-      const pType = typeof payload.type === 'string' ? payload.type : '';
-      if (pType === 'user_message' && typeof payload.message === 'string') {
-        pushMsg('user', payload.message, ts);
-      } else if (pType === 'agent_message' && typeof payload.message === 'string') {
-        pushMsg('assistant', payload.message, ts);
-      }
-      return;
-    }
-
-    // Skip noise frames
-    if (type === 'file-history-snapshot' || type === 'progress' || type === 'queue-operation') {
-      return;
-    }
-
-    // Claude Code v2.1+ and Droid JSONL message lines
-    if (obj.message && typeof obj.message === 'object') {
-      const msg = obj.message as Record<string, unknown>;
-      const roleStr =
-        typeof msg.role === 'string'
-          ? msg.role
-          : type === 'user' || type === 'assistant'
-            ? type
-            : '';
-      const { text, toolOnly, images } = extractContentParts(msg.content);
-      if (!text && images.length === 0) return;
-      if (roleStr === 'user') {
-        if (obj.isMeta === true) {
-          pushMsg('system', text, ts);
-        } else {
-          pushMsg(toolOnly ? 'tool' : 'user', text, ts, images);
-        }
-      } else if (roleStr === 'assistant') {
-        pushMsg(toolOnly ? 'tool' : 'assistant', text, ts, images);
-      } else if (roleStr === 'system') {
-        pushMsg('system', text, ts);
-      }
-      return;
-    }
-
-    // Generic message format
-    const roleStr = typeof obj.role === 'string' ? obj.role : type;
-    if (roleStr === 'user' || roleStr === 'assistant' || roleStr === 'system' || roleStr === 'tool') {
-      const contentSource = obj.content ?? obj.text ?? obj.prompt ?? obj.message;
-      const { text, toolOnly, images } = extractContentParts(contentSource);
-      if (text || images.length > 0) {
-        pushMsg(toolOnly ? 'tool' : (roleStr as ExternalPreviewMessage['role']), text, ts, images);
-      }
-    }
-  };
-
-  const trimmedAll = rawText.trim();
-  if (!trimmedAll) {
-    return { messages: [] };
-  }
-
-  // Handle single JSON object files (e.g. Droid .json)
-  if (trimmedAll.startsWith('{') && trimmedAll.endsWith('}')) {
-    try {
-      const parsed = JSON.parse(trimmedAll) as Record<string, unknown>;
-      if (typeof parsed.cwd === 'string' && parsed.cwd.trim()) {
-        inferredCwd = parsed.cwd.trim();
-      }
-      if (typeof parsed.title === 'string' && parsed.title.trim()) {
-        const cand = cleanTitleCandidate(parsed.title);
-        if (cand) inferredTitle = cand;
-      }
-      if (Array.isArray(parsed.messages)) {
-        for (const item of parsed.messages) {
-          if (item && typeof item === 'object') {
-            processRecord(item as Record<string, unknown>);
-          }
-        }
-        return {
-          messages: messages.slice(-80),
-          inferredTitle,
-          inferredCwd,
-        };
-      }
-    } catch {
-      // Fall through to JSONL parsing
-    }
-  }
-
-  for (const line of rawText.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const obj = JSON.parse(trimmed) as unknown;
-      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-        processRecord(obj as Record<string, unknown>);
-      }
-    } catch {
-      // Ignore malformed/partial lines (e.g., if truncated at 512KB)
-    }
-  }
-
-  // Unused harness parameter kept for future harness-specific heuristics
-  void harness;
-
-  return {
-    messages: messages.slice(-80),
-    inferredTitle,
-    inferredCwd,
-  };
-}
-
 function encodeClaudeProjectDirCandidates(cwd: string): string[] {
   const trimmed = cwd.trim().replace(/[\\/]+$/, '');
   if (!trimmed) return [];
@@ -582,7 +266,11 @@ export class ExternalSessionService {
 
   async upsertItems(hostId: string, items: ExternalSessionSummary[]): Promise<number> {
     const now = new Date();
+    let upserted = 0;
     for (const item of items) {
+      if (isBogusDroidSettingsSidecar(item.harness, item.externalId)) {
+        continue;
+      }
       const updated = new Date(item.updatedAt);
       const validUpdated = Number.isNaN(updated.getTime()) ? now : updated;
 
@@ -605,6 +293,11 @@ export class ExternalSessionService {
             ? cur.title
             : item.title;
         const nextCwd = item.cwd?.trim() || cur.cwd || null;
+        const nextSummary: Record<string, unknown> = {
+          ...(cur.summaryJson ?? {}),
+          ...(item.snippet ? { snippet: item.snippet } : {}),
+          ...(item.filePath ? { filePath: item.filePath } : {}),
+        };
         await this.db
           .update(externalSessions)
           .set({
@@ -612,9 +305,7 @@ export class ExternalSessionService {
             cwd: nextCwd,
             updatedAtExt: validUpdated,
             activeWriting: Boolean(item.activeWriting),
-            summaryJson: item.snippet
-              ? { ...cur.summaryJson, snippet: item.snippet }
-              : cur.summaryJson,
+            summaryJson: nextSummary,
             syncedAt: now,
           })
           .where(eq(externalSessions.id, cur.id));
@@ -628,20 +319,58 @@ export class ExternalSessionService {
           cwd: item.cwd?.trim() || null,
           updatedAtExt: validUpdated,
           activeWriting: Boolean(item.activeWriting),
-          summaryJson: item.snippet ? { snippet: item.snippet } : {},
+          summaryJson: {
+            ...(item.snippet ? { snippet: item.snippet } : {}),
+            ...(item.filePath ? { filePath: item.filePath } : {}),
+          },
           syncedAt: now,
         });
       }
+      upserted++;
     }
-    return items.length;
+    return upserted;
   }
 
   private async readExternalTranscript(
     ext: typeof externalSessions.$inferSelect,
     hostRow: typeof hosts.$inferSelect,
     dirCache?: Map<string, HostFileEntry[]>,
-  ): Promise<{ parsed: ParsedTranscript; relPath?: string } | null> {
+  ): Promise<{ parsed: ParsedTranscript; relPath?: string; filePath?: string } | null> {
     if (!this.hub.isHostOnline(ext.hostId)) return null;
+    const summaryObj = (ext.summaryJson ?? {}) as Record<string, unknown>;
+    const knownFilePath =
+      typeof summaryObj.filePath === 'string' && summaryObj.filePath.trim()
+        ? summaryObj.filePath.trim()
+        : undefined;
+
+    // Path 1: Direct Host `external.read` RPC (cc-host v0.2.0+, zero 500-file directory cap!)
+    if (this.hub.hasHostCapability(ext.hostId, 'external.read')) {
+      try {
+        const direct = await this.hub.requestHost<{
+          path?: string;
+          content?: string;
+          size?: number;
+          truncated?: boolean;
+        }>(
+          ext.hostId,
+          createWSFrame<ExternalReadCommand>('external.read', {
+            harness: ext.harness as HarnessKind,
+            externalId: ext.externalId,
+            filePath: knownFilePath,
+          }),
+          8_000,
+        );
+        if (typeof direct?.content === 'string' && direct.content.length > 0) {
+          return {
+            parsed: parseExternalTranscript(ext.harness, direct.content),
+            filePath: direct.path || knownFilePath,
+          };
+        }
+      } catch {
+        // Fall through to legacy git.worktree.read_file fallback
+      }
+    }
+
     const isWin = hostRow.os.toLowerCase().includes('win');
     const clisJson = Array.isArray(hostRow.clisJson) ? hostRow.clisJson : [];
     const credDir = resolveCliCredentialDir(ext.harness, clisJson, isWin);
@@ -817,43 +546,74 @@ export class ExternalSessionService {
         }
       }
 
-      // 2. Enrich generic titles + discover missing cwds for up to 20 most recent external sessions
-      const hostExternalRows = await this.db
+      // Clean up legacy bogus Droid *.settings sidecar rows from previous host scans
+      const existingHostRows = await this.db
         .select()
         .from(externalSessions)
         .where(eq(externalSessions.hostId, hostId))
         .orderBy(desc(externalSessions.updatedAtExt));
+      for (const row of existingHostRows) {
+        if (isBogusDroidSettingsSidecar(row.harness, row.externalId)) {
+          await this.db.delete(externalSessions).where(eq(externalSessions.id, row.id));
+        }
+      }
+
+      // 2. Enrich generic titles, missing cwds, and stale parserVersion transcripts (up to 40 recent sessions)
+      const hostExternalRows = existingHostRows.filter(
+        (r) => !isBogusDroidSettingsSidecar(r.harness, r.externalId),
+      );
 
       const dirCache = new Map<string, HostFileEntry[]>();
-      const enrichTargets = hostExternalRows.slice(0, 20);
+      const enrichTargets = hostExternalRows.slice(0, 40);
       for (const ext of enrichTargets) {
         if (!this.hub.isHostOnline(hostId)) break;
         const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
         const needsTitle = isGenericExternalTitle(ext.title);
         const needsCwd = !ext.cwd;
-        const needsPreview = !Array.isArray(summary.lastMessages) || summary.lastMessages.length === 0;
+        const isStaleParser = Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION;
+        const needsPreview =
+          isStaleParser || !Array.isArray(summary.lastMessages) || summary.lastMessages.length === 0;
         if (!needsTitle && !needsCwd && !needsPreview) continue;
 
         const readRes = await this.readExternalTranscript(ext, hostRow, dirCache);
-        if (!readRes) continue;
-        const { parsed, relPath } = readRes;
+        if (!readRes) {
+          if (isStaleParser && Array.isArray(summary.lastMessages) && summary.lastMessages.length > 0) {
+            const cleaned = sanitizeCachedMessages(summary.lastMessages as ExternalPreviewMessage[]);
+            await this.db
+              .update(externalSessions)
+              .set({
+                summaryJson: {
+                  ...summary,
+                  parserVersion: TRANSCRIPT_PARSER_VERSION,
+                  contextMeta: {
+                    ...((summary.contextMeta as Record<string, unknown>) ?? {}),
+                    ...cleaned.contextMeta,
+                  },
+                  lastMessages: cleaned.messages,
+                },
+              })
+              .where(eq(externalSessions.id, ext.id));
+          }
+          continue;
+        }
+        const { parsed, relPath, filePath } = readRes;
 
         const nextTitle =
           needsTitle && parsed.inferredTitle ? parsed.inferredTitle : ext.title;
         const nextCwd = needsCwd && parsed.inferredCwd ? parsed.inferredCwd : ext.cwd;
-        const cachedMessages = parsed.messages.slice(-25).map((m) => ({
+        const cachedMessages = parsed.messages.slice(-30).map((m) => ({
           role: m.role,
           text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
           timestamp: m.timestamp,
           ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
+          ...(m.toolMeta ? { toolMeta: m.toolMeta } : {}),
         }));
         const firstUser = parsed.messages.find((m) => m.role === 'user');
-        const nextSnippet =
-          typeof summary.snippet === 'string' && summary.snippet
+        const nextSnippet = firstUser
+          ? firstUser.text.replace(/\s+/g, ' ').slice(0, 140)
+          : typeof summary.snippet === 'string' && summary.snippet
             ? summary.snippet
-            : firstUser
-              ? firstUser.text.replace(/\s+/g, ' ').slice(0, 140)
-              : undefined;
+            : undefined;
 
         await this.db
           .update(externalSessions)
@@ -862,8 +622,11 @@ export class ExternalSessionService {
             cwd: nextCwd,
             summaryJson: {
               ...summary,
+              parserVersion: TRANSCRIPT_PARSER_VERSION,
+              contextMeta: parsed.contextMeta,
               ...(nextSnippet ? { snippet: nextSnippet } : {}),
               ...(relPath ? { transcriptRelPath: relPath } : {}),
+              ...(filePath ? { filePath } : {}),
               lastMessages: cachedMessages,
             },
           })
@@ -1004,6 +767,7 @@ export class ExternalSessionService {
     projectId: string | null;
     online: boolean;
     messages: ExternalPreviewMessage[];
+    contextMeta: ExternalContextMeta;
   } | null> {
     const [ext] = await this.db
       .select()
@@ -1016,38 +780,44 @@ export class ExternalSessionService {
     const isWin = hostRow?.os?.toLowerCase().includes('win') ?? false;
     const online = this.hub.isHostOnline(ext.hostId);
     const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+    const isStaleParser = Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION;
 
     let messages: ExternalPreviewMessage[] = Array.isArray(summary.lastMessages)
       ? (summary.lastMessages as ExternalPreviewMessage[])
       : [];
+    let contextMeta: ExternalContextMeta =
+      summary.contextMeta && typeof summary.contextMeta === 'object'
+        ? (summary.contextMeta as ExternalContextMeta)
+        : {};
     let currentTitle = ext.title;
     let currentCwd = ext.cwd;
 
+    let refreshedFromHost = false;
     if (online && hostRow) {
       const readRes = await this.readExternalTranscript(ext, hostRow);
       if (readRes) {
-        const { parsed, relPath } = readRes;
-        if (parsed.messages.length > 0) {
-          messages = parsed.messages;
-        }
+        refreshedFromHost = true;
+        const { parsed, relPath, filePath } = readRes;
+        messages = parsed.messages;
+        contextMeta = parsed.contextMeta;
         const nextTitle =
           isGenericExternalTitle(currentTitle) && parsed.inferredTitle
             ? parsed.inferredTitle
             : currentTitle;
         const nextCwd = !currentCwd && parsed.inferredCwd ? parsed.inferredCwd : currentCwd;
-        const cachedMessages = messages.slice(-25).map((m) => ({
+        const cachedMessages = messages.slice(-30).map((m) => ({
           role: m.role,
           text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
           timestamp: m.timestamp,
           ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
+          ...(m.toolMeta ? { toolMeta: m.toolMeta } : {}),
         }));
         const firstUser = messages.find((m) => m.role === 'user');
-        const nextSnippet =
-          typeof summary.snippet === 'string' && summary.snippet
+        const nextSnippet = firstUser
+          ? firstUser.text.replace(/\s+/g, ' ').slice(0, 140)
+          : typeof summary.snippet === 'string' && summary.snippet
             ? summary.snippet
-            : firstUser
-              ? firstUser.text.replace(/\s+/g, ' ').slice(0, 140)
-              : undefined;
+            : undefined;
 
         await this.db
           .update(externalSessions)
@@ -1056,8 +826,11 @@ export class ExternalSessionService {
             cwd: nextCwd,
             summaryJson: {
               ...summary,
+              parserVersion: TRANSCRIPT_PARSER_VERSION,
+              contextMeta,
               ...(nextSnippet ? { snippet: nextSnippet } : {}),
               ...(relPath ? { transcriptRelPath: relPath } : {}),
+              ...(filePath ? { filePath } : {}),
               lastMessages: cachedMessages,
             },
           })
@@ -1065,6 +838,12 @@ export class ExternalSessionService {
         currentTitle = nextTitle;
         currentCwd = nextCwd;
       }
+    }
+
+    if (!refreshedFromHost && (isStaleParser || messages.some((m) => m.role === 'system'))) {
+      const cleaned = sanitizeCachedMessages(messages);
+      messages = cleaned.messages;
+      contextMeta = { ...contextMeta, ...cleaned.contextMeta };
     }
 
     let projectId: string | null = null;
@@ -1096,6 +875,7 @@ export class ExternalSessionService {
       projectId,
       online,
       messages,
+      contextMeta,
     };
   }
 
@@ -1326,13 +1106,12 @@ export class ExternalSessionService {
     const chosenEffort = opts.effort?.trim() || defaults.effort;
     const chosenPermission: PermissionLevel = opts.permissionLevel ?? 'auto_in_worktree';
 
-    // Preserve prior conversation history snapshot on the resumed task so chat history never disappears on takeover
-    let importedMessages: ExternalPreviewMessage[] = Array.isArray(
-      (ext.summaryJson as Record<string, unknown>)?.lastMessages,
-    )
-      ? ((ext.summaryJson as Record<string, unknown>).lastMessages as ExternalPreviewMessage[])
+    // Preserve prior clean conversation history snapshot on the resumed task
+    const extSummary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+    let importedMessages: ExternalPreviewMessage[] = Array.isArray(extSummary.lastMessages)
+      ? sanitizeCachedMessages(extSummary.lastMessages as ExternalPreviewMessage[]).messages
       : [];
-    if (importedMessages.length === 0 && hostRow) {
+    if ((importedMessages.length === 0 || Number(extSummary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION) && hostRow) {
       const readRes = await this.readExternalTranscript(ext, hostRow).catch(() => null);
       if (readRes?.parsed.messages.length) {
         importedMessages = readRes.parsed.messages.slice(-30);
@@ -1438,6 +1217,7 @@ export function createExternalSessionRoutes(
       .orderBy(desc(externalSessions.updatedAtExt));
 
     const filtered = rows.filter((r) => {
+      if (isBogusDroidSettingsSidecar(r.harness, r.externalId)) return false;
       if (hostId && r.hostId !== hostId) return false;
       if (harness && r.harness !== harness) return false;
       if (q) {

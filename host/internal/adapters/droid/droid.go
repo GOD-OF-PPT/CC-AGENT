@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -43,7 +45,39 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		Args:        args,
 		InitTimeout: 15 * time.Second,
 		Model:       model,
+		ModelNormalizer: func(m, _ string) string {
+			return NormalizeModel(m)
+		},
+		ArgsForModel: func(m string) []string {
+			a := []string{"exec", "--output-format", "acp"}
+			if strings.TrimSpace(m) != "" {
+				a = append(a, "-m", strings.TrimSpace(m))
+			}
+			return a
+		},
 	}, params, cb)
+}
+
+func readDroidDefaultModel() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".factory", "settings.json"))
+	if err != nil {
+		return ""
+	}
+	var cfg struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(raw, &cfg) != nil {
+		return ""
+	}
+	m := strings.TrimSpace(cfg.Model)
+	if m == "" || strings.HasPrefix(strings.ToLower(m), "custom:") {
+		return ""
+	}
+	return m
 }
 
 // ListModels queries Factory Droid built-in models via stream-jsonrpc while strictly
@@ -85,6 +119,7 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 		} `json:"models"`
 	}
 	_ = json.Unmarshal(resp.Result, &data)
+	defaultModel := readDroidDefaultModel()
 	out := make([]adapters.ModelInfo, 0, len(data.Models))
 	for _, m := range data.Models {
 		id := m.ModelID
@@ -95,11 +130,13 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 			continue
 		}
 		out = append(out, adapters.ModelInfo{
-			ID:            id,
-			DisplayName:   m.DisplayName,
-			Provider:      m.ModelProvider,
-			Efforts:       m.SupportedReasoning,
-			DefaultEffort: m.DefaultReasoningEffort,
+			ID:                 id,
+			DisplayName:        m.DisplayName,
+			Provider:           m.ModelProvider,
+			Efforts:            m.SupportedReasoning,
+			DefaultEffort:      m.DefaultReasoningEffort,
+			SupportsImageInput: true,
+			IsDefault:          defaultModel != "" && strings.EqualFold(id, defaultModel),
 		})
 	}
 	return out, nil

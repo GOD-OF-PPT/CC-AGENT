@@ -1,9 +1,12 @@
 import type {
   ApprovalDecisionKind,
+  CanonicalToolEventPayload,
   CLIProbeInfo,
   GitDiffFile,
   HarnessKind,
+  HarnessModelCatalog,
   HostMetrics,
+  ModelCatalogEntry,
   PermissionLevel,
   TaskStatus,
   WorktreeMode,
@@ -63,6 +66,7 @@ export interface HostItem {
   os: string;
   arch: string;
   version: string;
+  capabilities?: string[];
   online: boolean;
   lastSeenAt: string | null;
   lastAckSeq: number;
@@ -776,9 +780,40 @@ export const quotasApi = {
   },
 };
 
+export interface StoredHarnessCatalogItem extends HarnessModelCatalog {
+  hostId: string;
+  updatedAt: string;
+}
+
+export type { CanonicalToolEventPayload, ModelCatalogEntry };
+
+export const modelsApi = {
+  list(hostId?: string) {
+    const qs = hostId ? `?hostId=${encodeURIComponent(hostId)}` : '';
+    return apiFetch<{ items: StoredHarnessCatalogItem[] }>(`/api/models${qs}`);
+  },
+  refresh(payload: { hostId?: string; harness?: HarnessKind } = {}) {
+    return apiFetch<{ ok: true; refreshedHosts: number; items: StoredHarnessCatalogItem[] }>(
+      '/api/models/refresh',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+};
+
 export interface ExternalPreviewImage {
   mimeType: string;
   dataUrl: string;
+}
+
+export interface ExternalContextMeta {
+  hasAgentsMd?: boolean;
+  hasClaudeMd?: boolean;
+  shell?: string;
+  detectedModel?: string;
+  detectedEffort?: string;
 }
 
 export interface ExternalPreviewMessage {
@@ -786,6 +821,7 @@ export interface ExternalPreviewMessage {
   text: string;
   timestamp?: string;
   images?: ExternalPreviewImage[];
+  toolMeta?: CanonicalToolEventPayload;
 }
 
 export interface ExternalSessionItem {
@@ -807,6 +843,7 @@ export interface ExternalSessionPreviewResponse {
   projectId: string | null;
   online: boolean;
   messages: ExternalPreviewMessage[];
+  contextMeta?: ExternalContextMeta;
 }
 
 export const externalApi = {

@@ -428,26 +428,25 @@ export function createTaskRoutes(
     if (parsed.data.imageBudgetLimit !== undefined) updates.imageBudgetLimit = parsed.data.imageBudgetLimit;
 
     await db.update(tasks).set(updates).where(eq(tasks.id, id));
+    let forwarded = false;
     if (sessionService && (parsed.data.model || parsed.data.effort || parsed.data.permissionLevel)) {
-      const latest = await sessionService.getLatestSession(id);
-      if (latest) {
-        const sesUpd: Record<string, unknown> = {};
-        if (parsed.data.model) sesUpd.model = parsed.data.model;
-        if (parsed.data.effort) sesUpd.effort = parsed.data.effort;
-        if (parsed.data.permissionLevel) sesUpd.permissionLevel = parsed.data.permissionLevel;
-        await db.update(sessions).set(sesUpd).where(eq(sessions.id, latest.id));
-      }
+      const liveRes = await sessionService.applyLiveSettings(task, {
+        model: parsed.data.model,
+        effort: parsed.data.effort,
+        permissionLevel: parsed.data.permissionLevel,
+      });
+      forwarded = liveRes.forwarded;
     }
     await recordAudit(db, {
       actor: auth.user.username,
       action: 'task.settings.updated',
       targetType: 'task',
       targetId: id,
-      detail: parsed.data,
+      detail: { ...parsed.data, forwarded },
       ip: getClientIp(c),
       userAgent: c.req.header('user-agent'),
     });
-    return c.json({ ok: true, id, ...parsed.data });
+    return c.json({ ok: true, id, forwarded, ...parsed.data });
   });
 
   // Inline diff comments & bundle-send to active agent (FR-REV-02)

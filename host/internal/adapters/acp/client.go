@@ -17,25 +17,28 @@ import (
 )
 
 type Config struct {
-	Harness     protocol.HarnessKind
-	Binary      string
-	Args        []string
-	InitTimeout time.Duration
-	Model       string
+	Harness         protocol.HarnessKind
+	Binary          string
+	Args            []string
+	InitTimeout     time.Duration
+	Model           string
+	ModelNormalizer func(model, effort string) string
+	ArgsForModel    func(model string) []string
 }
 
 type Session struct {
-	ctx          context.Context
-	proc         *rpc.Process
-	cfg          Config
-	params       adapters.StartParams
-	cb           adapters.SessionCallbacks
-	mu           sync.Mutex
-	turnMu       sync.Mutex
-	acpSessionID string
-	model        string
-	effort       string
-	permLevel    protocol.PermissionLevel
+	ctx              context.Context
+	proc             *rpc.Process
+	cfg              Config
+	params           adapters.StartParams
+	cb               adapters.SessionCallbacks
+	mu               sync.Mutex
+	turnMu           sync.Mutex
+	acpSessionID     string
+	model            string
+	effort           string
+	permLevel        protocol.PermissionLevel
+	reloadOnNextTurn bool
 }
 
 // StartSession launches a pure-Go ACP JSON-RPC 2.0 client (D36: zero Python sidecar)
@@ -289,17 +292,80 @@ func (s *Session) handleUpdate(msg rpc.RawMessage) {
 			})
 		}
 	case "tool_call":
-		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, json.RawMessage(msg.Params))
+		norm := adapters.NormalizeACPToolUpdate(msg.Params)
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, norm)
 	case "tool_call_update":
-		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolResult, json.RawMessage(msg.Params))
+		norm := adapters.NormalizeACPToolUpdate(msg.Params)
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolResult, norm)
 	case "usage_update":
 		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeUsage, json.RawMessage(msg.Params))
 	}
 }
 
+func (s *Session) reloadForModelLocked() error {
+	if s.acpSessionID == "" {
+		return nil
+	}
+	args := s.cfg.Args
+	if s.cfg.ArgsForModel != nil {
+		args = s.cfg.ArgsForModel(s.model)
+	}
+	nextProc, err := rpc.Start(s.ctx, s.params.WorktreePath, s.cfg.Binary, args...)
+	if err != nil {
+		return err
+	}
+	nextProc.SetServerRequestHandler(s.handleServerRequest)
+	nextProc.SetLineHandler(s.handleUpdate)
+
+	initTimeout := s.cfg.InitTimeout
+	if initTimeout <= 0 {
+		initTimeout = 15 * time.Second
+	}
+	initCtx, cancel := context.WithTimeout(s.ctx, initTimeout)
+	defer cancel()
+
+	if _, err := nextProc.Call(initCtx, "initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{},
+		"clientInfo":         map[string]any{"name": "cc-agent", "version": "0.2.0"},
+	}); err != nil {
+		_ = nextProc.Close()
+		return err
+	}
+	loadParams := map[string]any{
+		"sessionId":  s.acpSessionID,
+		"cwd":        s.params.WorktreePath,
+		"mcpServers": []any{},
+	}
+	if s.model != "" {
+		loadParams["model"] = s.model
+	}
+	if _, err := nextProc.Call(initCtx, "session/load", loadParams); err != nil {
+		_ = nextProc.Close()
+		return err
+	}
+	oldProc := s.proc
+	s.proc = nextProc
+	s.reloadOnNextTurn = false
+	if oldProc != nil {
+		go func() { _ = oldProc.Close() }()
+	}
+	return nil
+}
+
 func (s *Session) Send(_ context.Context, prompt string, files []adapters.StagedFile) error {
+	s.mu.Lock()
+	if s.reloadOnNextTurn && s.acpSessionID != "" {
+		if err := s.reloadForModelLocked(); err != nil {
+			s.mu.Unlock()
+			return fmt.Errorf("%s acp reload with model %s: %w", s.cfg.Harness, s.model, err)
+		}
+	}
+	proc := s.proc
+	s.mu.Unlock()
+
 	select {
-	case <-s.proc.Done():
+	case <-proc.Done():
 		return fmt.Errorf("%s acp process already exited", s.cfg.Harness)
 	default:
 	}
@@ -336,7 +402,7 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 		callCtx, cancel := context.WithTimeout(s.ctx, 10*time.Minute)
 		defer cancel()
 
-		_, err := s.proc.Call(callCtx, "session/prompt", map[string]any{
+		_, err := proc.Call(callCtx, "session/prompt", map[string]any{
 			"sessionId": s.acpSessionID,
 			"prompt":    blocks,
 		})
@@ -377,14 +443,33 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 }
 
 func (s *Session) Interrupt(_ context.Context) error {
-	_ = s.proc.Notify("session/cancel", map[string]any{"sessionId": s.acpSessionID})
+	s.mu.Lock()
+	proc := s.proc
+	s.mu.Unlock()
+	if proc == nil {
+		return nil
+	}
+	_ = proc.Notify("session/cancel", map[string]any{"sessionId": s.acpSessionID})
 	return nil
 }
 
 func (s *Session) SetModel(model, effort string) error {
 	s.mu.Lock()
+	eff := effort
+	if eff == "" {
+		eff = s.effort
+	}
 	if model != "" {
-		s.model = model
+		next := strings.TrimSpace(model)
+		if s.cfg.ModelNormalizer != nil {
+			next = s.cfg.ModelNormalizer(next, eff)
+		}
+		if next != s.model {
+			s.model = next
+			if s.acpSessionID != "" {
+				s.reloadOnNextTurn = true
+			}
+		}
 	}
 	if effort != "" {
 		s.effort = effort
@@ -402,4 +487,12 @@ func (s *Session) SetPermission(level protocol.PermissionLevel) error {
 
 func (s *Session) ExternalThreadID() string { return s.acpSessionID }
 
-func (s *Session) Close() error { return s.proc.Close() }
+func (s *Session) Close() error {
+	s.mu.Lock()
+	proc := s.proc
+	s.mu.Unlock()
+	if proc == nil {
+		return nil
+	}
+	return proc.Close()
+}

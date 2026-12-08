@@ -21,6 +21,7 @@ import type { HostHub } from './hosts/hub.js';
 import { createHostRoutes, createPublicHostPairRoute } from './hosts/routes.js';
 import { createHostMcpRoute, createMcpRoutes } from './mcp/routes.js';
 import type { McpOrchestrationService } from './mcp/server.js';
+import { createModelRoutes, type ModelCatalogService } from './models/routes.js';
 import { createProjectRoutes } from './projects/routes.js';
 import { createPushRoutes, type PushService } from './push/service.js';
 import { createQuotaRoutes, type QuotaService } from './quotas/routes.js';
@@ -41,6 +42,7 @@ export interface CloudAppOptions {
   approvalService: ApprovalService;
   pushService: PushService;
   quotaService: QuotaService;
+  modelService?: ModelCatalogService;
   externalService: ExternalSessionService;
   githubService: GithubService;
   contextService: ContextService;
@@ -55,7 +57,14 @@ export interface CloudAppOptions {
   publicOrigin?: string;
   rateLimitMax?: number;
   webDistDir?: string;
+  hostBinariesDir?: string;
 }
+
+const ALLOWED_HOST_BINARIES = new Set([
+  'cc-host-windows-amd64.exe',
+  'cc-host-darwin-arm64',
+  'cc-host-darwin-amd64',
+]);
 
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -102,6 +111,31 @@ export function createApp(options: CloudAppOptions): Hono {
   // Host-authenticated MCP JSON-RPC endpoint invoked by `cc-host mcp-stdio`
   app.route('/api/mcp/host', createHostMcpRoute(options.dbHandle.db, options.mcpService));
 
+  // Pre-built cross-compiled cc-host binaries for easy Windows / macOS upgrade
+  const hostBinariesDir = path.resolve(
+    options.hostBinariesDir ?? process.env.HOST_BINARIES_DIR?.trim() ?? '/app/downloads',
+  );
+  app.get('/downloads/:filename', (c) => {
+    const filename = c.req.param('filename');
+    if (!ALLOWED_HOST_BINARIES.has(filename)) {
+      return c.json({ error: 'Not found' }, 404);
+    }
+    const target = path.resolve(hostBinariesDir, filename);
+    if (!target.startsWith(hostBinariesDir) || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      return c.json({ error: 'Binary not available on this server' }, 404);
+    }
+    const body = fs.readFileSync(target);
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'content-disposition': `attachment; filename="${filename}"`,
+        'content-length': String(body.byteLength),
+        'cache-control': 'no-cache',
+      },
+    });
+  });
+
   // Protected API routes (authenticated + CSRF enforced on mutations)
   const protectedApi = new Hono<AuthEnv>();
   protectedApi.use('*', createAuthMiddleware(options.dbHandle.db));
@@ -139,6 +173,9 @@ export function createApp(options: CloudAppOptions): Hono {
   protectedApi.route('/approvals', createApprovalRoutes(options.dbHandle.db, options.approvalService));
   protectedApi.route('/push', createPushRoutes(options.dbHandle.db, options.pushService));
   protectedApi.route('/quotas', createQuotaRoutes(options.dbHandle.db, options.hub, options.quotaService));
+  if (options.modelService) {
+    protectedApi.route('/models', createModelRoutes(options.dbHandle.db, options.hub, options.modelService));
+  }
   protectedApi.route('/external-sessions', createExternalSessionRoutes(options.dbHandle.db, options.externalService));
   app.route('/api', protectedApi);
 

@@ -1,0 +1,690 @@
+import crypto from 'node:crypto';
+import {
+  createWSFrame,
+  HARNESS_KINDS,
+  type CLIProbeInfo,
+  type HarnessKind,
+  type HarnessModelCatalog,
+  type ModelCatalogEntry,
+  type ModelsPollCommand,
+  type ModelsReportPayload,
+  type WorktreeReadFileCommand,
+  type WSFrame,
+} from '@cc-agent/protocol';
+import { and, desc, eq } from 'drizzle-orm';
+import { Hono } from 'hono';
+import { z } from 'zod';
+import type { AuthEnv } from '../auth/middleware.js';
+import type { AppDb } from '../db/index.js';
+import { hosts, modelCatalogs } from '../db/schema.js';
+import type { HostHub } from '../hosts/hub.js';
+
+export interface StoredHarnessCatalog extends HarnessModelCatalog {
+  hostId: string;
+  updatedAt: string;
+}
+
+interface CatalogMetaWrapper {
+  __catalogMeta: {
+    installed: boolean;
+    authenticated?: boolean;
+    source: string;
+    defaultModel?: string;
+    defaultEffort?: string;
+    error?: string;
+    probedAt: string;
+  };
+}
+
+function isCustomModelId(id: string): boolean {
+  const low = id.trim().toLowerCase();
+  return !low || low.startsWith('custom:') || low.includes('://');
+}
+
+function serializeCatalog(catalog: HarnessModelCatalog): unknown[] {
+  const cleanModels = (catalog.models ?? []).filter((m) => m && typeof m.id === 'string' && !isCustomModelId(m.id));
+  const meta: CatalogMetaWrapper = {
+    __catalogMeta: {
+      installed: Boolean(catalog.installed),
+      authenticated: catalog.authenticated,
+      source: catalog.source || 'local_cache',
+      defaultModel: catalog.defaultModel,
+      defaultEffort: catalog.defaultEffort,
+      error: catalog.error,
+      probedAt: catalog.probedAt || new Date().toISOString(),
+    },
+  };
+  return [meta, ...cleanModels];
+}
+
+function deserializeCatalog(
+  hostId: string,
+  harness: string,
+  modelsJson: unknown[],
+  updatedAt: Date | string,
+): StoredHarnessCatalog {
+  const items = Array.isArray(modelsJson) ? modelsJson : [];
+  let meta: CatalogMetaWrapper['__catalogMeta'] | null = null;
+  const models: ModelCatalogEntry[] = [];
+
+  for (const raw of items) {
+    if (!raw || typeof raw !== 'object') continue;
+    const obj = raw as Record<string, unknown>;
+    if ('__catalogMeta' in obj && obj.__catalogMeta && typeof obj.__catalogMeta === 'object') {
+      meta = obj.__catalogMeta as CatalogMetaWrapper['__catalogMeta'];
+      continue;
+    }
+    if (typeof obj.id === 'string' && !isCustomModelId(obj.id)) {
+      models.push({
+        id: obj.id,
+        displayName: typeof obj.displayName === 'string' ? obj.displayName : undefined,
+        provider: typeof obj.provider === 'string' ? obj.provider : undefined,
+        description: typeof obj.description === 'string' ? obj.description : undefined,
+        efforts: Array.isArray(obj.efforts)
+          ? obj.efforts.filter((e): e is string => typeof e === 'string' && e.length > 0)
+          : undefined,
+        defaultEffort: typeof obj.defaultEffort === 'string' ? obj.defaultEffort : undefined,
+        supportsImageInput: typeof obj.supportsImageInput === 'boolean' ? obj.supportsImageInput : undefined,
+        isDefault: typeof obj.isDefault === 'boolean' ? obj.isDefault : undefined,
+      });
+    }
+  }
+
+  const updatedIso = updatedAt instanceof Date ? updatedAt.toISOString() : String(updatedAt);
+  return {
+    hostId,
+    harness: harness as HarnessKind,
+    installed: meta ? meta.installed : models.length > 0,
+    authenticated: meta?.authenticated,
+    source: meta?.source ?? (models.length > 0 ? 'local_cache' : 'unknown'),
+    defaultModel: meta?.defaultModel ?? models.find((m) => m.isDefault)?.id ?? models[0]?.id,
+    defaultEffort: meta?.defaultEffort ?? models.find((m) => m.isDefault)?.defaultEffort ?? models[0]?.defaultEffort,
+    models,
+    error: meta?.error,
+    probedAt: meta?.probedAt ?? updatedIso,
+    updatedAt: updatedIso,
+  };
+}
+
+/**
+ * Balanced-brace extractor for `~/.codex/models_cache.json` that succeeds even when
+ * legacy `cc-host 0.1.0` truncates the file at 512KB.
+ */
+export function parseCodexModelsCacheText(
+  raw: string,
+  defaultModel?: string,
+  defaultEffort?: string,
+): ModelCatalogEntry[] {
+  const rawModels: Array<Record<string, unknown>> = [];
+  try {
+    const full = JSON.parse(raw) as { models?: unknown[] };
+    if (Array.isArray(full.models)) {
+      for (const item of full.models) {
+        if (item && typeof item === 'object') rawModels.push(item as Record<string, unknown>);
+      }
+    }
+  } catch {
+    // Truncated JSON fallback: walk complete objects inside `"models": [ ...`
+    const mIdx = raw.indexOf('"models"');
+    const arrStart = mIdx >= 0 ? raw.indexOf('[', mIdx) : raw.indexOf('[');
+    if (arrStart >= 0) {
+      let depth = 0;
+      let inStr = false;
+      let esc = false;
+      let objStart = -1;
+      for (let i = arrStart + 1; i < raw.length; i++) {
+        const ch = raw[i];
+        if (inStr) {
+          if (esc) {
+            esc = false;
+          } else if (ch === '\\') {
+            esc = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === '{') {
+          if (depth === 0) objStart = i;
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0 && objStart >= 0) {
+            try {
+              const obj = JSON.parse(raw.slice(objStart, i + 1)) as Record<string, unknown>;
+              rawModels.push(obj);
+            } catch {
+              // ignore malformed slice
+            }
+            objStart = -1;
+          }
+        } else if (ch === ']' && depth === 0) {
+          break;
+        }
+      }
+    }
+  }
+
+  const out: ModelCatalogEntry[] = [];
+  const seen = new Set<string>();
+  for (const m of rawModels) {
+    if (typeof m.visibility === 'string' && m.visibility.toLowerCase() === 'hide') continue;
+    const id = String(m.slug ?? m.id ?? '').trim();
+    if (!id || isCustomModelId(id) || seen.has(id.toLowerCase())) continue;
+    seen.add(id.toLowerCase());
+
+    const efforts: string[] = [];
+    if (Array.isArray(m.supported_reasoning_levels)) {
+      for (const item of m.supported_reasoning_levels) {
+        if (typeof item === 'string' && item) {
+          efforts.push(item);
+        } else if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          const e = String(rec.effort ?? rec.reasoningEffort ?? '').trim();
+          if (e) efforts.push(e);
+        }
+      }
+    }
+    const modalities = Array.isArray(m.input_modalities) ? m.input_modalities : [];
+    const supportsImageInput = modalities.some((x) => typeof x === 'string' && x.toLowerCase() === 'image');
+    const isDefault = Boolean(defaultModel && id.toLowerCase() === defaultModel.toLowerCase());
+    const defEff =
+      (isDefault && defaultEffort) ||
+      (typeof m.default_reasoning_level === 'string' && m.default_reasoning_level) ||
+      efforts[0] ||
+      'high';
+
+    out.push({
+      id,
+      displayName: typeof m.display_name === 'string' && m.display_name ? m.display_name : id,
+      provider: 'openai',
+      description: typeof m.description === 'string' ? m.description : undefined,
+      efforts: efforts.length > 0 ? efforts : undefined,
+      defaultEffort: defEff,
+      supportsImageInput,
+      isDefault,
+    });
+  }
+
+  // Sort default model first, then latest GPT-6.x / GPT-5.x models ahead of others
+  out.sort((a, b) => {
+    if (a.isDefault && !b.isDefault) return -1;
+    if (!a.isDefault && b.isDefault) return 1;
+    const aGpt = a.id.startsWith('gpt-') ? 0 : 1;
+    const bGpt = b.id.startsWith('gpt-') ? 0 : 1;
+    if (aGpt !== bGpt) return aGpt - bGpt;
+    return b.id.localeCompare(a.id);
+  });
+
+  return out;
+}
+
+export function parseCodexConfigTomlDefaults(raw: string): { model?: string; effort?: string } {
+  let model: string | undefined;
+  let effort: string | undefined;
+  let inSection = false;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('[')) {
+      inSection = true;
+      continue;
+    }
+    if (inSection) continue;
+    const idx = trimmed.indexOf('=');
+    if (idx < 0) continue;
+    const key = trimmed.slice(0, idx).trim();
+    let val = trimmed.slice(idx + 1).trim();
+    const commentIdx = val.indexOf(' #');
+    if (commentIdx >= 0) val = val.slice(0, commentIdx).trim();
+    val = val.replace(/^["']|["']$/g, '').trim();
+    if (key === 'model' && !model && val && !isCustomModelId(val)) model = val;
+    if (key === 'model_reasoning_effort' && !effort && val) effort = val;
+  }
+  return { model, effort };
+}
+
+export class ModelCatalogService {
+  private readonly db: AppDb;
+  private readonly hub: HostHub;
+  private readonly refreshingHosts = new Set<string>();
+
+  constructor(db: AppDb, hub: HostHub) {
+    this.db = db;
+    this.hub = hub;
+    this.hub.setHostFrameHandler((hostId, frame) => this.handleHostFrame(hostId, frame));
+    this.hub.onHostOnline((hostId) => {
+      void this.refreshHostModels(hostId).catch(() => {});
+    });
+  }
+
+  private async handleHostFrame(hostId: string, frame: WSFrame): Promise<void> {
+    if (frame.type !== 'models.report') return;
+    const payload = (frame.payload ?? {}) as Partial<ModelsReportPayload>;
+    const catalogs = Array.isArray(payload.catalogs) ? payload.catalogs : [];
+    if (catalogs.length > 0) {
+      await this.upsertCatalogs(hostId, catalogs);
+    }
+  }
+
+  async upsertCatalogs(hostId: string, catalogs: HarnessModelCatalog[]): Promise<void> {
+    const now = new Date();
+    const sanitized: HarnessModelCatalog[] = [];
+    for (const cat of catalogs) {
+      if (!cat?.harness) continue;
+      const cleanModels = (Array.isArray(cat.models) ? cat.models : []).filter(
+        (m) => m && typeof m.id === 'string' && !isCustomModelId(m.id),
+      );
+      const cleanCat: HarnessModelCatalog = {
+        ...cat,
+        models: cleanModels,
+        probedAt: cat.probedAt || now.toISOString(),
+      };
+      sanitized.push(cleanCat);
+      const serialized = serializeCatalog(cleanCat);
+
+      const existing = await this.db
+        .select()
+        .from(modelCatalogs)
+        .where(and(eq(modelCatalogs.hostId, hostId), eq(modelCatalogs.harness, cleanCat.harness)))
+        .limit(1);
+
+      if (existing.length > 0) {
+        await this.db
+          .update(modelCatalogs)
+          .set({ modelsJson: serialized, updatedAt: now })
+          .where(eq(modelCatalogs.id, existing[0].id));
+      } else {
+        await this.db.insert(modelCatalogs).values({
+          id: `mcat_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          hostId,
+          harness: cleanCat.harness,
+          modelsJson: serialized,
+          updatedAt: now,
+        });
+      }
+    }
+
+    if (sanitized.length > 0) {
+      this.hub.broadcastToClients(
+        createWSFrame<ModelsReportPayload>('models.report', {
+          hostId,
+          catalogs: sanitized,
+        }),
+      );
+    }
+  }
+
+  private async readHostFileText(hostId: string, baseDir: string, relPath: string): Promise<string | null> {
+    try {
+      const res = await this.hub.requestHost<{ content?: string }>(
+        hostId,
+        createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+          worktreePath: baseDir,
+          relPath,
+        }),
+        6_000,
+      );
+      return typeof res?.content === 'string' && res.content.length > 0 ? res.content : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Legacy fallback for connected `cc-host 0.1.0` hosts that do not advertise
+   * the `models.catalog` capability yet: reads strictly non-secret local CLI
+   * model cache / config files over existing `git.worktree.read_file`.
+   */
+  private async probeLegacyHostModels(
+    hostId: string,
+    filterHarness?: HarnessKind,
+  ): Promise<HarnessModelCatalog[]> {
+    const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    if (!hostRow || !this.hub.isHostOnline(hostId)) return [];
+
+    const clis = (Array.isArray(hostRow.clisJson) ? hostRow.clisJson : []) as CLIProbeInfo[];
+    const cliByKind = new Map<string, CLIProbeInfo>();
+    for (const cli of clis) {
+      if (cli?.kind) cliByKind.set(cli.kind, cli);
+    }
+
+    const targets: HarnessKind[] = filterHarness
+      ? [filterHarness]
+      : ['codex', 'claude', 'droid', 'antigravity'];
+    const nowIso = new Date().toISOString();
+    const out: HarnessModelCatalog[] = [];
+
+    for (const harness of targets) {
+      const cli = cliByKind.get(harness);
+      const installed = Boolean(cli?.installed);
+      const credDir = cli?.credentialDir?.trim();
+
+      if (!installed) {
+        out.push({
+          harness,
+          installed: false,
+          authenticated: false,
+          source: 'not_installed',
+          models: [],
+          probedAt: nowIso,
+        });
+        continue;
+      }
+
+      if (harness === 'codex') {
+        let cfgDefaults: { model?: string; effort?: string } = {};
+        let models: ModelCatalogEntry[] = [];
+        if (credDir) {
+          const [tomlRaw, cacheRaw] = await Promise.all([
+            this.readHostFileText(hostId, credDir, 'config.toml'),
+            this.readHostFileText(hostId, credDir, 'models_cache.json'),
+          ]);
+          if (tomlRaw) cfgDefaults = parseCodexConfigTomlDefaults(tomlRaw);
+          if (cacheRaw) models = parseCodexModelsCacheText(cacheRaw, cfgDefaults.model, cfgDefaults.effort);
+        }
+        if (cfgDefaults.model && !models.some((m) => m.id.toLowerCase() === cfgDefaults.model!.toLowerCase())) {
+          models.unshift({
+            id: cfgDefaults.model,
+            displayName: cfgDefaults.model,
+            provider: 'openai',
+            efforts: ['low', 'medium', 'high', 'xhigh'],
+            defaultEffort: cfgDefaults.effort || 'xhigh',
+            supportsImageInput: true,
+            isDefault: true,
+          });
+        }
+        out.push({
+          harness: 'codex',
+          installed: true,
+          authenticated: Boolean(cli?.credentialPresent),
+          source: models.length > 0 ? 'local_cache' : 'local_config',
+          defaultModel: cfgDefaults.model ?? models.find((m) => m.isDefault)?.id ?? models[0]?.id,
+          defaultEffort: cfgDefaults.effort ?? models.find((m) => m.isDefault)?.defaultEffort ?? 'xhigh',
+          models,
+          probedAt: nowIso,
+        });
+      } else if (harness === 'claude') {
+        const seen = new Set<string>();
+        const discovered: string[] = [];
+        let configuredDefault: string | undefined;
+
+        const addId = (raw?: string) => {
+          if (!raw) return;
+          let id = raw.trim();
+          if (isCustomModelId(id) || id.includes(' ')) return;
+          if (id.toLowerCase().startsWith('anthropic/')) id = id.slice('anthropic/'.length);
+          if (seen.has(id.toLowerCase())) return;
+          seen.add(id.toLowerCase());
+          discovered.push(id);
+        };
+
+        if (credDir) {
+          const [settingsRaw, statsRaw] = await Promise.all([
+            this.readHostFileText(hostId, credDir, 'settings.json'),
+            this.readHostFileText(hostId, credDir, 'stats-cache.json'),
+          ]);
+          if (settingsRaw) {
+            try {
+              const cfg = JSON.parse(settingsRaw) as { model?: string; env?: Record<string, string> };
+              if (typeof cfg.model === 'string' && !isCustomModelId(cfg.model)) {
+                configuredDefault = cfg.model.trim();
+                addId(configuredDefault);
+              }
+              if (cfg.env && typeof cfg.env === 'object') {
+                for (const key of [
+                  'ANTHROPIC_MODEL',
+                  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+                  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+                  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+                ]) {
+                  const val = cfg.env[key];
+                  if (typeof val === 'string' && !isCustomModelId(val)) {
+                    if (key === 'ANTHROPIC_MODEL' && !configuredDefault) configuredDefault = val.trim();
+                    addId(val);
+                  }
+                }
+              }
+            } catch {
+              // ignore malformed settings.json
+            }
+          }
+          if (statsRaw) {
+            try {
+              const stats = JSON.parse(statsRaw) as { modelUsage?: Record<string, unknown> };
+              if (stats.modelUsage && typeof stats.modelUsage === 'object') {
+                for (const k of Object.keys(stats.modelUsage).sort()) {
+                  addId(k);
+                }
+              }
+            } catch {
+              // ignore malformed stats-cache.json
+            }
+          }
+        }
+
+        const aliases: ModelCatalogEntry[] = [
+          { id: 'opus', displayName: 'Claude Opus (Alias)', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+          { id: 'sonnet', displayName: 'Claude Sonnet (Alias)', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+          { id: 'haiku', displayName: 'Claude Haiku (Alias)', provider: 'anthropic', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', supportsImageInput: true },
+        ];
+        const outSeen = new Set<string>();
+        const models: ModelCatalogEntry[] = [];
+        for (const a of aliases) {
+          outSeen.add(a.id);
+          models.push({
+            ...a,
+            isDefault: configuredDefault ? a.id === configuredDefault.toLowerCase() : false,
+          });
+        }
+        for (const id of discovered) {
+          if (outSeen.has(id.toLowerCase())) continue;
+          outSeen.add(id.toLowerCase());
+          models.push({
+            id,
+            displayName: id,
+            provider: 'anthropic',
+            efforts: id.toLowerCase().includes('haiku') ? ['low', 'medium', 'high'] : ['low', 'medium', 'high', 'max'],
+            defaultEffort: 'high',
+            supportsImageInput: true,
+            isDefault: Boolean(configuredDefault && id.toLowerCase() === configuredDefault.toLowerCase()),
+          });
+        }
+        if (!models.some((m) => m.isDefault) && models.length > 0) {
+          models[0].isDefault = true;
+        }
+        out.push({
+          harness: 'claude',
+          installed: true,
+          authenticated: Boolean(cli?.credentialPresent),
+          source: 'local_config',
+          defaultModel: configuredDefault ?? models.find((m) => m.isDefault)?.id ?? 'opus',
+          defaultEffort: 'high',
+          models,
+          probedAt: nowIso,
+        });
+      } else if (harness === 'droid') {
+        let configuredDefault: string | undefined;
+        let configuredEffort: string | undefined;
+        if (credDir) {
+          const settingsRaw = await this.readHostFileText(hostId, credDir, 'settings.json');
+          if (settingsRaw) {
+            try {
+              const cfg = JSON.parse(settingsRaw) as { model?: string; reasoningEffort?: string };
+              if (typeof cfg.model === 'string' && !isCustomModelId(cfg.model)) {
+                configuredDefault = cfg.model.trim();
+              }
+              if (typeof cfg.reasoningEffort === 'string' && cfg.reasoningEffort.trim()) {
+                configuredEffort = cfg.reasoningEffort.trim();
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+        const builtinFallback: ModelCatalogEntry[] = [
+          { id: 'claude-opus-5-5', displayName: 'Opus 5.5', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },
+          { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },
+          { id: 'claude-fable-5.1', displayName: 'Fable 5.1', provider: 'anthropic', efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },
+        ];
+        if (configuredDefault && !builtinFallback.some((m) => m.id.toLowerCase() === configuredDefault!.toLowerCase())) {
+          builtinFallback.unshift({
+            id: configuredDefault,
+            displayName: configuredDefault,
+            provider: 'factory',
+            efforts: ['low', 'medium', 'high', 'xhigh'],
+            defaultEffort: configuredEffort || 'high',
+            supportsImageInput: true,
+            isDefault: true,
+          });
+        } else if (configuredDefault) {
+          for (const m of builtinFallback) {
+            if (m.id.toLowerCase() === configuredDefault.toLowerCase()) m.isDefault = true;
+          }
+        } else {
+          builtinFallback[0].isDefault = true;
+        }
+        out.push({
+          harness: 'droid',
+          installed: true,
+          authenticated: Boolean(cli?.credentialPresent),
+          source: 'local_config',
+          defaultModel: configuredDefault ?? builtinFallback[0].id,
+          defaultEffort: configuredEffort ?? 'high',
+          models: builtinFallback,
+          probedAt: nowIso,
+        });
+      } else if (harness === 'antigravity') {
+        out.push({
+          harness: 'antigravity',
+          installed: true,
+          authenticated: Boolean(cli?.credentialPresent),
+          source: 'local_config',
+          defaultModel: 'gemini-4-carbon-high',
+          defaultEffort: 'high',
+          models: [
+            { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', provider: 'google', efforts: ['high'], defaultEffort: 'high', supportsImageInput: true, isDefault: true },
+            { id: 'gemini-4-neon-xhigh', displayName: 'Gemini 4 Neon (XHigh)', provider: 'google', efforts: ['xhigh'], defaultEffort: 'xhigh', supportsImageInput: true },
+            { id: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)', provider: 'anthropic', efforts: ['high'], defaultEffort: 'high', supportsImageInput: true },
+          ],
+          probedAt: nowIso,
+        });
+      }
+    }
+
+    return out;
+  }
+
+  async refreshHostModels(
+    hostId: string,
+    opts: { harness?: HarnessKind; force?: boolean } = {},
+  ): Promise<HarnessModelCatalog[]> {
+    if (!this.hub.isHostOnline(hostId)) return [];
+    if (this.refreshingHosts.has(hostId) && !opts.force) return [];
+    this.refreshingHosts.add(hostId);
+    try {
+      const supportsNative = this.hub.hasHostCapability(hostId, 'models.catalog');
+      if (supportsNative) {
+        try {
+          const resp = await this.hub.requestHost<ModelsReportPayload>(
+            hostId,
+            createWSFrame<ModelsPollCommand>('models.poll', {
+              harness: opts.harness,
+              force: opts.force,
+            }),
+            30_000,
+          );
+          const catalogs = Array.isArray(resp?.catalogs) ? resp.catalogs : [];
+          if (catalogs.length > 0) {
+            await this.upsertCatalogs(hostId, catalogs);
+            return catalogs;
+          }
+        } catch {
+          // Fall through to legacy cache reader on timeout/failure
+        }
+      }
+
+      const legacy = await this.probeLegacyHostModels(hostId, opts.harness);
+      if (legacy.length > 0) {
+        await this.upsertCatalogs(hostId, legacy);
+      }
+      return legacy;
+    } finally {
+      this.refreshingHosts.delete(hostId);
+    }
+  }
+
+  async listCatalogs(hostId?: string): Promise<StoredHarnessCatalog[]> {
+    const rows = hostId
+      ? await this.db
+          .select()
+          .from(modelCatalogs)
+          .where(eq(modelCatalogs.hostId, hostId))
+          .orderBy(desc(modelCatalogs.updatedAt))
+      : await this.db.select().from(modelCatalogs).orderBy(desc(modelCatalogs.updatedAt));
+
+    return rows.map((r) => deserializeCatalog(r.hostId, r.harness, r.modelsJson, r.updatedAt));
+  }
+
+  async ensureOnlineHostsPopulated(targetHostId?: string): Promise<void> {
+    const allHosts = targetHostId
+      ? await this.db.select().from(hosts).where(eq(hosts.id, targetHostId))
+      : await this.db.select().from(hosts);
+    for (const h of allHosts) {
+      if (h.revokedAt || !this.hub.isHostOnline(h.id)) continue;
+      const existing = await this.db
+        .select({ id: modelCatalogs.id })
+        .from(modelCatalogs)
+        .where(eq(modelCatalogs.hostId, h.id))
+        .limit(1);
+      if (existing.length === 0) {
+        await this.refreshHostModels(h.id).catch(() => {});
+      }
+    }
+  }
+}
+
+const refreshSchema = z.object({
+  hostId: z.string().min(1).optional(),
+  harness: z.enum(HARNESS_KINDS).optional(),
+});
+
+export function createModelRoutes(db: AppDb, hub: HostHub, modelService: ModelCatalogService): Hono<AuthEnv> {
+  const router = new Hono<AuthEnv>();
+
+  router.get('/', async (c) => {
+    const hostId = c.req.query('hostId')?.trim() || undefined;
+    await modelService.ensureOnlineHostsPopulated(hostId);
+    const items = await modelService.listCatalogs(hostId);
+    return c.json({ items });
+  });
+
+  router.post('/refresh', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = refreshSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid model refresh payload' }, 400);
+    }
+
+    const targetHosts = parsed.data.hostId
+      ? await db.select().from(hosts).where(eq(hosts.id, parsed.data.hostId))
+      : await db.select().from(hosts);
+
+    let refreshedHosts = 0;
+    for (const h of targetHosts) {
+      if (h.revokedAt || !hub.isHostOnline(h.id)) continue;
+      await modelService.refreshHostModels(h.id, {
+        harness: parsed.data.harness,
+        force: true,
+      });
+      refreshedHosts++;
+    }
+
+    const items = await modelService.listCatalogs(parsed.data.hostId);
+    return c.json({ ok: true, refreshedHosts, items });
+  });
+
+  return router;
+}

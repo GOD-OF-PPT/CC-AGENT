@@ -11,15 +11,25 @@ import {
   type GithubRepoItem,
   type HostItem,
   type ProjectItem,
+  type StoredHarnessCatalogItem,
   type TaskItem,
   type TeamTemplateItem,
 } from '../../lib/api';
+import {
+  EFFORT_LABELS,
+  EMERGENCY_BASELINES,
+  formatModelOptionLabel,
+  resolveHarnessModels,
+} from '../../lib/modelCatalog';
 import { Banner, Button } from '../../components/ui/primitives';
 
 interface NewTaskModalProps {
   open: boolean;
   hosts: HostItem[];
   projects: ProjectItem[];
+  modelCatalogs?: StoredHarnessCatalogItem[];
+  modelsRefreshing?: boolean;
+  onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
   defaultHostId: string | null;
   defaultProjectId?: string | null;
   onClose: () => void;
@@ -27,18 +37,13 @@ interface NewTaskModalProps {
   onTaskCreated: (t: TaskItem) => void;
 }
 
-const MODEL_DEFAULTS: Record<HarnessKind, { model: string; effort: string }> = {
-  codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
-  claude: { model: 'opus', effort: 'high' },
-  droid: { model: 'claude-opus-5-5', effort: 'high' },
-  antigravity: { model: 'gemini4-carbon', effort: 'high' },
-  pty: { model: '', effort: '' },
-};
-
 export function NewTaskModal({
   open,
   hosts,
   projects,
+  modelCatalogs = [],
+  modelsRefreshing = false,
+  onRefreshModels,
   defaultHostId,
   defaultProjectId,
   onClose,
@@ -69,8 +74,8 @@ export function NewTaskModal({
   const [teamTemplates, setTeamTemplates] = useState<TeamTemplateItem[]>([]);
   const [teamTemplateId, setTeamTemplateId] = useState<string>('tpl_default_coding_team');
   const [harness, setHarness] = useState<HarnessKind>('codex');
-  const [model, setModel] = useState(MODEL_DEFAULTS.codex.model);
-  const [effort, setEffort] = useState(MODEL_DEFAULTS.codex.effort);
+  const [model, setModel] = useState(EMERGENCY_BASELINES.codex.model);
+  const [effort, setEffort] = useState(EMERGENCY_BASELINES.codex.effort);
   const [mode, setMode] = useState<WorktreeMode>('worktree');
   const [permissionLevel, setPermissionLevel] = useState<PermissionLevel>('auto_in_worktree');
   const [listening, setListening] = useState(false);
@@ -106,12 +111,16 @@ export function NewTaskModal({
       .catch(() => {});
   }, [open, teamTemplateId]);
 
+  const resolvedCatalog = resolveHarnessModels(modelCatalogs, hostId, harness, model);
+  const supportedEfforts = resolvedCatalog.effortsForModel(model);
+
   if (!open) return null;
 
   function handleHarnessChange(next: HarnessKind) {
     setHarness(next);
-    setModel(MODEL_DEFAULTS[next].model);
-    setEffort(MODEL_DEFAULTS[next].effort);
+    const nextCat = resolveHarnessModels(modelCatalogs, hostId, next);
+    setModel(nextCat.defaultModel);
+    setEffort(nextCat.defaultEffort);
   }
 
   function triggerVoiceInput() {
@@ -707,7 +716,7 @@ export function NewTaskModal({
               </div>
             </div>
           ) : (
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.3fr 1fr', gap: 8 }}>
               <label className="cc-field">
                 <span className="cc-label">执行器</span>
                 <select className="cc-input" value={harness} onChange={(e) => handleHarnessChange(e.target.value as HarnessKind)}>
@@ -718,16 +727,54 @@ export function NewTaskModal({
                 </select>
               </label>
               <label className="cc-field">
-                <span className="cc-label">模型</span>
-                <input className="cc-input mono" value={model} onChange={(e) => setModel(e.target.value)} />
+                <span className="cc-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span>
+                    模型{!resolvedCatalog.installed ? ' (未安装 CLI)' : ''}
+                  </span>
+                  {onRefreshModels && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      disabled={modelsRefreshing}
+                      onClick={() => void onRefreshModels(hostId, harness)}
+                      title="从宿主机实时刷新模型目录"
+                    >
+                      {modelsRefreshing ? '刷新中…' : '↻ 刷新'}
+                    </button>
+                  )}
+                </span>
+                <select
+                  className="cc-input mono"
+                  value={model}
+                  disabled={!resolvedCatalog.installed && resolvedCatalog.models.length === 0}
+                  onChange={(e) => {
+                    const nextM = e.target.value;
+                    setModel(nextM);
+                    const effs = resolvedCatalog.effortsForModel(nextM);
+                    if (effs.length > 0 && !effs.includes(effort)) {
+                      setEffort(resolvedCatalog.models.find((x) => x.id === nextM)?.defaultEffort || effs[0]);
+                    }
+                  }}
+                >
+                  {resolvedCatalog.models.length === 0 ? (
+                    <option value="">宿主机未安装 {harness} CLI</option>
+                  ) : (
+                    resolvedCatalog.models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {formatModelOptionLabel(m)}
+                      </option>
+                    ))
+                  )}
+                </select>
               </label>
               <label className="cc-field">
                 <span className="cc-label">推理强度</span>
                 <select className="cc-input" value={effort} onChange={(e) => setEffort(e.target.value)}>
-                  <option value="xhigh">xhigh</option>
-                  <option value="high">high</option>
-                  <option value="medium">medium</option>
-                  <option value="low">low</option>
+                  {(supportedEfforts.includes(effort) ? supportedEfforts : [effort, ...supportedEfforts]).map((eff) => (
+                    <option key={eff} value={eff}>
+                      {EFFORT_LABELS[eff] ?? eff}
+                    </option>
+                  ))}
                 </select>
               </label>
             </div>

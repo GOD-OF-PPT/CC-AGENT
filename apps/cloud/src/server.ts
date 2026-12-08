@@ -11,6 +11,7 @@ import { ExternalSessionService } from './external/routes.js';
 import { GithubService } from './github/routes.js';
 import { HostHub } from './hosts/hub.js';
 import { McpOrchestrationService } from './mcp/server.js';
+import { ModelCatalogService } from './models/routes.js';
 import { PtyRelay } from './pty/relay.js';
 import { PushService } from './push/service.js';
 import { QuotaService } from './quotas/routes.js';
@@ -67,6 +68,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const approvalService = new ApprovalService(dbHandle.db, hub, pushService);
   const quotaService = new QuotaService(dbHandle.db, hub, pushService);
   await quotaService.seedDefaults();
+  const modelService = new ModelCatalogService(dbHandle.db, hub);
   const externalService = new ExternalSessionService(dbHandle.db, hub);
   const teamService = new TeamService(dbHandle.db);
   await teamService.seedDefaults();
@@ -123,6 +125,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     approvalService,
     pushService,
     quotaService,
+    modelService,
     externalService,
     githubService,
     contextService,

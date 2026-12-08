@@ -1,4 +1,4 @@
-import type { ApprovalDecisionKind, HostStatusEvent, PermissionLevel } from '@cc-agent/protocol';
+import type { ApprovalDecisionKind, HarnessKind, HostStatusEvent, ModelsReportPayload, PermissionLevel } from '@cc-agent/protocol';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppShell, type NavTab } from './components/layout/AppShell';
 import { Button } from './components/ui/primitives';
@@ -24,12 +24,14 @@ import {
   authApi,
   externalApi,
   hostsApi,
+  modelsApi,
   projectsApi,
   tasksApi,
   type AuthUser,
   type ExternalSessionItem,
   type HostItem,
   type ProjectItem,
+  type StoredHarnessCatalogItem,
   type TaskDetailResponse,
   type TaskItem,
 } from './lib/api';
@@ -48,6 +50,8 @@ export function App() {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [externalSessions, setExternalSessions] = useState<ExternalSessionItem[]>([]);
+  const [modelCatalogs, setModelCatalogs] = useState<StoredHarnessCatalogItem[]>([]);
+  const [modelsRefreshing, setModelsRefreshing] = useState(false);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [selection, setSelection] = useState<WorkbenchSelection>({ kind: 'new', projectId: null });
   const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
@@ -107,18 +111,20 @@ export function App() {
 
   const refreshWorkspace = useCallback(async () => {
     try {
-      const [hRes, pRes, tRes, aRes, extRes] = await Promise.all([
+      const [hRes, pRes, tRes, aRes, extRes, mRes] = await Promise.all([
         hostsApi.list(),
         projectsApi.list(),
         tasksApi.list(),
         approvalsApi.list(),
         externalApi.list(),
+        modelsApi.list().catch(() => ({ items: [] as StoredHarnessCatalogItem[] })),
       ]);
       setHosts(hRes.items);
       setProjects(pRes.items);
       setTasks(tRes.items);
       setApprovals(aRes.items);
       setExternalSessions(extRes.items);
+      setModelCatalogs(mRes.items);
       setSelectedHostId((prev) => {
         if (prev && hRes.items.some((h) => h.id === prev && !h.revokedAt)) return prev;
         return hRes.items.find((h) => h.online && !h.revokedAt)?.id ?? hRes.items[0]?.id ?? null;
@@ -193,6 +199,8 @@ export function App() {
                       ...h,
                       online: ev.online,
                       lastSeenAt: ev.lastSeenAt ?? h.lastSeenAt,
+                      version: ev.version ?? h.version,
+                      capabilities: ev.capabilities ?? h.capabilities,
                       metrics: ev.metrics ?? h.metrics,
                       clis: ev.clis ?? h.clis,
                     }
@@ -200,6 +208,28 @@ export function App() {
               )
             : prev,
         );
+      }
+      if (frame.type === 'models.report' && frame.payload) {
+        const rep = frame.payload as ModelsReportPayload;
+        if (rep.hostId && Array.isArray(rep.catalogs)) {
+          const nowIso = new Date().toISOString();
+          setModelCatalogs((prev) => {
+            const next = [...prev];
+            for (const cat of rep.catalogs) {
+              const item: StoredHarnessCatalogItem = {
+                ...cat,
+                hostId: rep.hostId!,
+                updatedAt: nowIso,
+              };
+              const idx = next.findIndex(
+                (x) => x.hostId === item.hostId && x.harness === item.harness,
+              );
+              if (idx >= 0) next[idx] = item;
+              else next.push(item);
+            }
+            return next;
+          });
+        }
       }
       if (frame.type === 'task.updated' || frame.type === 'approval.updated' || frame.type === 'host.event') {
         void refreshWorkspace();
@@ -249,6 +279,30 @@ export function App() {
     }, 150);
     return () => window.clearTimeout(t);
   }, [searchOpen, searchQuery]);
+
+  const handleRefreshModels = useCallback(
+    async (hostId?: string | null, harness?: HarnessKind) => {
+      setModelsRefreshing(true);
+      try {
+        const res = await modelsApi.refresh({
+          ...(hostId ? { hostId } : {}),
+          ...(harness ? { harness } : {}),
+        });
+        if (Array.isArray(res.items)) {
+          setModelCatalogs((prev) => {
+            if (!hostId) return res.items;
+            const others = prev.filter((x) => x.hostId !== hostId);
+            return [...others, ...res.items];
+          });
+        }
+      } catch {
+        // ignore
+      } finally {
+        setModelsRefreshing(false);
+      }
+    },
+    [],
+  );
 
   async function handleDiscoverWorkspace() {
     setSyncing(true);
@@ -476,10 +530,13 @@ export function App() {
             projects={projects}
             tasks={tasks}
             externalSessions={externalSessions}
+            modelCatalogs={modelCatalogs}
+            modelsRefreshing={modelsRefreshing}
             selectedHostId={selectedHostId}
             ws={wsRef.current}
             theme={theme}
             onSelectHost={setSelectedHostId}
+            onRefreshModels={handleRefreshModels}
             onSelectSession={(next) => {
               hasAutoSelectedRef.current = true;
               setSelection(next);
@@ -556,6 +613,9 @@ export function App() {
         open={newTaskOpen}
         hosts={hosts}
         projects={projects}
+        modelCatalogs={modelCatalogs}
+        modelsRefreshing={modelsRefreshing}
+        onRefreshModels={handleRefreshModels}
         defaultHostId={selectedHostId}
         defaultProjectId={newTaskDefaultProjectId}
         onClose={() => {
