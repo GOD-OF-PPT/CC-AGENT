@@ -319,12 +319,14 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
     const droidExt = list.data.items.find((x) => x.externalId === '3bf678ba-777c-4f01-abe1-c396730fa903')!;
 
     startedModels.length = 0;
+    // Exact 3-line truncated stderr produced by cc-host v0.3.1 StderrTail(3) + droid v0.188.0
+    // where line 1 (`Invalid model: claude-opus-5-5`) was truncated off by the 4th line.
     sessionStartHandler = (p) => {
-      if (p.model === 'claude-opus-5-5') {
+      if (p.model === 'claude-opus-5-5' || p.model === 'auto') {
         return {
           ok: false,
           error:
-            'droid acp initialize: process exited while waiting for initialize (stderr=Invalid model: claude-opus-5-5 | Available built-in models: | auto, claude-opus-4-6, claude-sonnet-4-6, gpt-5.4)',
+            'droid acp initialize: process exited while waiting for initialize (stderr=Available built-in models: | auto, claude-fable-5, claude-opus-5, claude-opus-4-6, gpt-5.4 | No custom models configured. Add them to ~/.factory/settings.json)',
         };
       }
       return { ok: true, data: { externalThreadId: '3bf678ba-777c-4f01-abe1-c396730fa903' } };
@@ -338,12 +340,24 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
       },
     );
     expect(okTakeover.status).toBe(201);
-    expect(startedModels).toEqual(['claude-opus-5-5', 'claude-opus-4-6']);
+    expect(startedModels).toEqual(['claude-opus-5-5', 'claude-opus-5']);
 
     const taskId = okTakeover.data.taskId;
     const detailAfterTakeover = await apiJson<{ task: { model: string; status: string } }>(`/api/tasks/${taskId}`);
-    expect(detailAfterTakeover.data.task.model).toBe('claude-opus-4-6');
+    expect(detailAfterTakeover.data.task.model).toBe('claude-opus-5');
     expect(detailAfterTakeover.data.task.status).toBe('running');
+
+    // Verify self-healed Droid model catalog overwrote the static local_config fallback with authoritative models
+    const modelsRes = await apiJson<{
+      items: Array<{ hostId: string; harness: string; models: Array<{ id: string }> }>;
+    }>(`/api/models?hostId=${hostId}`);
+    const droidCat = modelsRes.data.items.find((c) => c.harness === 'droid');
+    expect(droidCat?.models.map((m) => m.id)).toEqual([
+      'claude-fable-5',
+      'claude-opus-5',
+      'claude-opus-4-6',
+      'gpt-5.4',
+    ]);
 
     // Interrupt the task, then send a follow-up that fails -> must NOT duplicate user message, must set task.status=failed, and return 422 (not 502)
     const intRes = await apiJson('/api/tasks/' + taskId + '/interrupt', { method: 'POST', body: {} });

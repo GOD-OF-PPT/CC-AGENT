@@ -20,7 +20,7 @@ import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
-import { externalSessions, hostEvents, hosts, projects, tasks } from '../db/schema.js';
+import { externalSessions, hostEvents, hosts, modelCatalogs, projects, tasks } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import { classifySessionError, type SessionService } from '../sessions/service.js';
 import {
@@ -1323,12 +1323,39 @@ export class ExternalSessionService {
     const defaultModels: Record<HarnessKind, { model: string; effort: string }> = {
       codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
       claude: { model: 'opus', effort: 'high' },
-      droid: { model: 'auto', effort: 'high' },
+      droid: { model: 'claude-opus-4-6', effort: 'high' },
       antigravity: { model: 'gemini4-carbon', effort: 'high' },
       pty: { model: '', effort: '' },
     };
     const defaults = defaultModels[harness] ?? defaultModels.codex;
-    const chosenModel = opts.model?.trim() || detectedModel || defaults.model;
+    let resolvedDetectedModel = detectedModel;
+    if (!opts.model?.trim() && resolvedDetectedModel) {
+      const [catRow] = await this.db
+        .select()
+        .from(modelCatalogs)
+        .where(and(eq(modelCatalogs.hostId, ext.hostId), eq(modelCatalogs.harness, harness)))
+        .limit(1);
+      const rawCat = Array.isArray(catRow?.modelsJson) ? catRow.modelsJson : [];
+      const knownIds = rawCat
+        .map((m) => (m && typeof m === 'object' && typeof (m as { id?: unknown }).id === 'string' ? String((m as { id: string }).id).trim() : ''))
+        .filter((id) => id && id.toLowerCase() !== 'auto');
+      if (
+        knownIds.length > 0 &&
+        !knownIds.some((id) => id.toLowerCase() === resolvedDetectedModel.toLowerCase())
+      ) {
+        const detLow = resolvedDetectedModel.toLowerCase();
+        resolvedDetectedModel =
+          (detLow.includes('opus') && knownIds.find((id) => id.toLowerCase().startsWith('claude-opus-'))) ||
+          (detLow.includes('sonnet') && knownIds.find((id) => id.toLowerCase().startsWith('claude-sonnet-'))) ||
+          (detLow.includes('fable') && knownIds.find((id) => id.toLowerCase().startsWith('claude-fable-'))) ||
+          (detLow.includes('gpt') && knownIds.find((id) => id.toLowerCase().startsWith('gpt-'))) ||
+          knownIds[0];
+      }
+    }
+    let chosenModel = opts.model?.trim() || resolvedDetectedModel || defaults.model;
+    if (harness === 'droid' && chosenModel.toLowerCase() === 'auto') {
+      chosenModel = defaults.model;
+    }
     const chosenEffort = opts.effort?.trim() || detectedEffort || defaults.effort;
     const chosenPermission: PermissionLevel = opts.permissionLevel ?? 'auto_in_worktree';
 

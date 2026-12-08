@@ -44,7 +44,8 @@ func isInvalidModelErr(err error) bool {
 	low := strings.ToLower(err.Error())
 	return strings.Contains(low, "invalid model") ||
 		strings.Contains(low, "unknown model") ||
-		strings.Contains(low, "unsupported model")
+		strings.Contains(low, "unsupported model") ||
+		strings.Contains(low, "available built-in models:")
 }
 
 func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams, cb adapters.SessionCallbacks) (adapters.SessionHandle, error) {

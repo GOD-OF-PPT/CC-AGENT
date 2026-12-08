@@ -76,6 +76,12 @@ export function classifySessionError(err: unknown): {
       message: `宿主机 CLI 不支持模型 "${badModel}"（可能因宿主机 CLI 版本较旧，请在模型选择器切换模型或升级宿主机 CLI）。`,
     };
   }
+  if (/available built-in models:/i.test(trimmed)) {
+    return {
+      status: 422,
+      message: '宿主机 Droid CLI 版本较旧，不支持所选模型，请在模型选择器切换模型或升级宿主机 droid CLI。',
+    };
+  }
   if (/authentication required|not logged in|api[_ -]?key/i.test(trimmed)) {
     return {
       status: 422,
@@ -102,7 +108,7 @@ export function pickFallbackDroidModelFromError(
   rejectedModel: string,
   errMsg: string,
 ): { fallbackModel: string; parsedModels: string[] } | null {
-  if (!/invalid model|unknown model|unsupported model/i.test(errMsg)) {
+  if (!/invalid model|unknown model|unsupported model|available built-in models:/i.test(errMsg)) {
     return null;
   }
   const rejectedLow = rejectedModel.trim().toLowerCase();
@@ -122,7 +128,10 @@ export function pickFallbackDroidModelFromError(
     }
   }
 
-  const candidates = parsedModels.filter((m) => m.toLowerCase() !== rejectedLow);
+  // `droid exec -m auto` is rejected by Droid CLI even though `auto` appears in its built-in list.
+  const candidates = parsedModels.filter(
+    (m) => m.toLowerCase() !== 'auto' && m.toLowerCase() !== rejectedLow,
+  );
   if (candidates.length > 0) {
     let picked: string | undefined;
     if (rejectedLow.includes('opus')) {
@@ -135,7 +144,7 @@ export function pickFallbackDroidModelFromError(
       picked = candidates.find((m) => m.toLowerCase().startsWith('gpt-'));
     }
     if (!picked) {
-      picked = candidates.find((m) => m.toLowerCase() === 'auto') ?? candidates[0];
+      picked = candidates[0];
     }
     if (picked) {
       return { fallbackModel: picked, parsedModels };
@@ -345,7 +354,7 @@ export class SessionService {
         }
         // Self-heal model_catalogs with actual supported models reported by this host's droid CLI
         if (fallback.parsedModels.length > 0) {
-          void this.selfHealDroidModelCatalog(task.hostId, fallback.parsedModels, fallback.fallbackModel).catch(
+          await this.selfHealDroidModelCatalog(task.hostId, fallback.parsedModels, fallback.fallbackModel).catch(
             () => {},
           );
         }
@@ -1747,10 +1756,20 @@ export class SessionService {
       .where(and(eq(modelCatalogs.hostId, hostId), eq(modelCatalogs.harness, 'droid')))
       .limit(1);
     const existingItems = Array.isArray(existing[0]?.modelsJson) ? existing[0].modelsJson : [];
-    const hasRealModels = existingItems.some(
-      (item) => item && typeof item === 'object' && 'id' in (item as Record<string, unknown>),
-    );
-    if (hasRealModels) return;
+    let existingSource = '';
+    let hasRealModels = false;
+    for (const item of existingItems) {
+      if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        if ('__catalogMeta' in obj && obj.__catalogMeta && typeof obj.__catalogMeta === 'object') {
+          existingSource = String((obj.__catalogMeta as Record<string, unknown>).source ?? '');
+        } else if ('id' in obj) {
+          hasRealModels = true;
+        }
+      }
+    }
+    // Always overwrite non-live_rpc fallback/error catalogs with authoritative CLI built-in models
+    if (existingSource === 'live_rpc' && hasRealModels) return;
 
     const now = new Date();
     const entries: ModelCatalogEntry[] = cleanIds.map((id) => ({

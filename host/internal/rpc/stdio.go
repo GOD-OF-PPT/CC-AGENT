@@ -447,7 +447,7 @@ func (p *Process) Call(ctx context.Context, method string, params any) (RawMessa
 	select {
 	case msg, ok := <-ch:
 		if !ok {
-			return RawMessage{}, fmt.Errorf("process exited while waiting for %s (stderr=%s)", method, p.StderrTail(3))
+			return RawMessage{}, fmt.Errorf("process exited while waiting for %s (stderr=%s)", method, p.StderrTail(8))
 		}
 		if len(msg.Error) > 0 && string(msg.Error) != "null" {
 			return msg, fmt.Errorf("rpc error for %s: %s", method, string(msg.Error))
@@ -490,7 +490,7 @@ func (p *Process) CallFactory(ctx context.Context, method string, params any) (R
 	select {
 	case msg, ok := <-ch:
 		if !ok {
-			return RawMessage{}, fmt.Errorf("droid exited waiting for %s (stderr=%s)", method, p.StderrTail(3))
+			return RawMessage{}, fmt.Errorf("droid exited waiting for %s (stderr=%s)", method, p.StderrTail(8))
 		}
 		if len(msg.Error) > 0 && string(msg.Error) != "null" {
 			return msg, fmt.Errorf("droid rpc error for %s: %s", method, string(msg.Error))
