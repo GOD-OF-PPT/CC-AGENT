@@ -4,6 +4,7 @@ import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import {
   isGenericExternalTitle,
+  matchProjectForCwd,
   normalizePathKey,
   parseExternalTranscript,
   redactSecrets,
@@ -120,6 +121,13 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
     expect(isGenericExternalTitle('修复 Windows 宿主机项目预览')).toBe(false);
     expect(normalizePathKey('E:\\GitHome\\CC-AGENT\\', true)).toBe('e:/githome/cc-agent');
     expect(redactSecrets('Bearer abcdefghijklmnopqrstuvwxyz12345')).toBe('Bearer [REDACTED_TOKEN]');
+
+    const matchedWt = matchProjectForCwd(
+      'C:\\Users\\KSG\\.codex\\worktrees\\6270\\tuilan-demo',
+      [{ id: 'prj_1', name: 'tuilan-demo', repoPath: 'E:\\githome\\tuilan-demo' }],
+      true,
+    );
+    expect(matchedWt?.id).toBe('prj_1');
   });
 
   describe('Live Cloud + Mock Windows Host RPC integration', () => {
@@ -272,6 +280,14 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
                       activeWriting: false,
                     },
                     {
+                      harness: 'codex',
+                      externalId: 'sess-wt-pruned',
+                      title: 'Codex Worktree Session',
+                      cwd: 'C:\\Users\\KSG\\.codex\\worktrees\\6270\\alpha-repo',
+                      updatedAt: '2026-12-08T02:30:00Z',
+                      activeWriting: false,
+                    },
+                    {
                       harness: 'claude',
                       externalId: 'sess-home-ignore',
                       title: 'Home Dir Session',
@@ -302,6 +318,13 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
                   },
                   { id: frame.id },
                 ),
+              ),
+            );
+          } else if (p.worktreePath?.toLowerCase().includes('.codex\\worktrees')) {
+            // Simulate a pruned Codex worktree so Cloud must fall back to matched project repoPath
+            hostWs!.send(
+              JSON.stringify(
+                createWSFrame('git.response', { ok: false, error: 'worktree pruned' }, { id: frame.id }),
               ),
             );
           } else if (p.worktreePath?.toLowerCase().includes('alpha-repo')) {
@@ -441,6 +464,27 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
       expect(previewRes.data.messages).toHaveLength(2);
       expect(previewRes.data.messages[0].text).toContain('帮我检查 alpha-repo 的构建配置');
       expect(previewRes.data.messages[1].text).toContain('package.json');
+
+      // Worktree Codex session links to alpha-repo and falls back to project repoPath for live file preview
+      const wtExt = extList.data.items.find((e) => e.externalId === 'sess-wt-pruned')!;
+      expect(wtExt).toBeDefined();
+      const wtPreview = await apiJson<{ projectId: string | null }>(
+        `/api/external-sessions/${wtExt.id}/preview`,
+      );
+      expect(wtPreview.status).toBe(200);
+      expect(wtPreview.data.projectId).toBe(alphaProject.id);
+
+      const wtFiles = await apiJson<{ rootPath: string; items: Array<{ path: string }> }>(
+        `/api/external-sessions/${wtExt.id}/files`,
+      );
+      expect(wtFiles.status).toBe(200);
+      expect(wtFiles.data.items.some((f) => f.path === 'README.md')).toBe(true);
+
+      const wtContent = await apiJson<{ content: string }>(
+        `/api/external-sessions/${wtExt.id}/file-content?path=README.md`,
+      );
+      expect(wtContent.status).toBe(200);
+      expect(wtContent.data.content).toContain('Hello from Windows host!');
 
       // Explicit POST /api/projects/discover is idempotent (no duplicate projects)
       const discoverAgain = await apiJson<{

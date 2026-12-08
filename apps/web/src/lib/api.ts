@@ -803,6 +803,25 @@ export const externalApi = {
       `/api/external-sessions/${encodeURIComponent(id)}/preview`,
     );
   },
+  files(id: string, subPath?: string) {
+    const qs = subPath ? `?subPath=${encodeURIComponent(subPath)}` : '';
+    return apiFetch<{
+      sessionId: string;
+      rootPath: string;
+      subPath: string;
+      items: ProjectFileEntry[];
+    }>(`/api/external-sessions/${encodeURIComponent(id)}/files${qs}`);
+  },
+  readFile(id: string, filePath: string) {
+    return apiFetch<{
+      sessionId: string;
+      rootPath: string;
+      path: string;
+      content: string;
+      size: number;
+      truncated: boolean;
+    }>(`/api/external-sessions/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`);
+  },
   takeover(id: string, opts: { force?: boolean; projectId?: string; initialPrompt?: string } = {}) {
     return apiFetch<{ ok: true; taskId: string; sessionId: string; harness: HarnessKind; externalThreadId: string }>(
       `/api/external-sessions/${encodeURIComponent(id)}/takeover`,

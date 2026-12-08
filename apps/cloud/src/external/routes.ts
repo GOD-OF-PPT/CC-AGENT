@@ -76,6 +76,31 @@ export function redactSecrets(input: string): string {
     );
 }
 
+export function matchProjectForCwd<T extends { id: string; name: string; repoPath: string }>(
+  cwd: string | null | undefined,
+  hostProjects: T[],
+  isWin: boolean,
+): T | undefined {
+  if (!cwd || !cwd.trim()) return undefined;
+  const targetKey = normalizePathKey(cwd, isWin);
+  // 1. Exact or subdirectory match against repoPath
+  const direct = hostProjects.find((p) => {
+    const pk = normalizePathKey(p.repoPath, isWin);
+    return targetKey === pk || targetKey.startsWith(`${pk}/`);
+  });
+  if (direct) return direct;
+
+  // 2. Codex / CC-Agent worktree path match (e.g. C:\Users\KSG\.codex\worktrees\6270\tuilan-demo -> tuilan-demo)
+  if (targetKey.includes('/.codex/worktrees/') || targetKey.includes('/.worktrees/')) {
+    const base = baseNameOfPath(cwd).toLowerCase();
+    if (base) {
+      const byName = hostProjects.find((p) => p.name.trim().toLowerCase() === base);
+      if (byName) return byName;
+    }
+  }
+  return undefined;
+}
+
 export function normalizePathKey(rawPath: string, isWin: boolean): string {
   let s = rawPath.trim().replace(/\\/g, '/');
   if (s.length > 1) {
@@ -986,8 +1011,7 @@ export class ExternalSessionService {
         .select()
         .from(projects)
         .where(eq(projects.hostId, ext.hostId));
-      const targetKey = normalizePathKey(currentCwd, isWin);
-      const matched = hostProjects.find((p) => normalizePathKey(p.repoPath, isWin) === targetKey);
+      const matched = matchProjectForCwd(currentCwd, hostProjects, isWin);
       if (matched) projectId = matched.id;
     }
 
@@ -1011,6 +1035,123 @@ export class ExternalSessionService {
       online,
       messages,
     };
+  }
+
+  private async resolveCandidateRoots(ext: typeof externalSessions.$inferSelect): Promise<string[]> {
+    const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, ext.hostId)).limit(1);
+    const isWin = hostRow?.os?.toLowerCase().includes('win') ?? false;
+    const hostProjects = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.hostId, ext.hostId));
+    const matchedProject = matchProjectForCwd(ext.cwd, hostProjects, isWin);
+
+    const roots: string[] = [];
+    const seen = new Set<string>();
+    const pushRoot = (candidate: string | null | undefined) => {
+      if (!candidate || !candidate.trim()) return;
+      const key = normalizePathKey(candidate, isWin);
+      if (seen.has(key)) return;
+      seen.add(key);
+      roots.push(candidate.trim());
+    };
+    pushRoot(ext.cwd);
+    pushRoot(matchedProject?.repoPath);
+    pushRoot(hostRow?.cloneRoot);
+    return roots;
+  }
+
+  async listSessionFiles(
+    externalSessionId: string,
+    subPath?: string,
+  ): Promise<{ sessionId: string; rootPath: string; subPath: string; items: HostFileEntry[] } | null> {
+    const [ext] = await this.db
+      .select()
+      .from(externalSessions)
+      .where(eq(externalSessions.id, externalSessionId))
+      .limit(1);
+    if (!ext) return null;
+    if (!this.hub.isHostOnline(ext.hostId)) {
+      throw Object.assign(new Error('宿主机当前离线，无法读取实时目录'), { status: 409 });
+    }
+
+    const roots = await this.resolveCandidateRoots(ext);
+    if (roots.length === 0) {
+      return { sessionId: ext.id, rootPath: '', subPath: subPath ?? '', items: [] };
+    }
+
+    let lastErr: Error | null = null;
+    for (const rootPath of roots) {
+      try {
+        const files = await this.hub.requestHost<HostFileEntry[]>(
+          ext.hostId,
+          createWSFrame<WorktreeFilesCommand>('git.worktree.files', {
+            worktreePath: rootPath,
+            subPath: subPath || undefined,
+          }),
+          15_000,
+        );
+        return {
+          sessionId: ext.id,
+          rootPath,
+          subPath: subPath ?? '',
+          items: Array.isArray(files) ? files : [],
+        };
+      } catch (err) {
+        lastErr = err as Error;
+      }
+    }
+    throw lastErr ?? new Error('无法读取该会话目录');
+  }
+
+  async readSessionFile(
+    externalSessionId: string,
+    relPath: string,
+  ): Promise<{
+    sessionId: string;
+    rootPath: string;
+    path: string;
+    content: string;
+    size: number;
+    truncated: boolean;
+  } | null> {
+    const [ext] = await this.db
+      .select()
+      .from(externalSessions)
+      .where(eq(externalSessions.id, externalSessionId))
+      .limit(1);
+    if (!ext) return null;
+    if (!this.hub.isHostOnline(ext.hostId)) {
+      throw Object.assign(new Error('宿主机当前离线，无法预览文件内容'), { status: 409 });
+    }
+
+    const roots = await this.resolveCandidateRoots(ext);
+    let lastErr: Error | null = null;
+    for (const rootPath of roots) {
+      try {
+        const res = await this.hub.requestHost<{
+          path: string;
+          content: string;
+          size: number;
+          truncated: boolean;
+        }>(
+          ext.hostId,
+          createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+            worktreePath: rootPath,
+            relPath,
+          }),
+          15_000,
+        );
+        return {
+          sessionId: ext.id,
+          rootPath,
+          ...res,
+        };
+      } catch (err) {
+        lastErr = err as Error;
+      }
+    }
+    throw lastErr ?? new Error('无法读取该文件内容');
   }
 
   /**
@@ -1086,8 +1227,7 @@ export class ExternalSessionService {
 
     if (!project) {
       const hostProjects = await this.db.select().from(projects).where(eq(projects.hostId, ext.hostId));
-      const targetKey = normalizePathKey(targetCwd, isWin);
-      project = hostProjects.find((p) => normalizePathKey(p.repoPath, isWin) === targetKey);
+      project = matchProjectForCwd(targetCwd, hostProjects, isWin);
     }
 
     if (!project) {
@@ -1252,6 +1392,39 @@ export function createExternalSessionRoutes(
       return c.json({ error: 'External session not found' }, 404);
     }
     return c.json(preview);
+  });
+
+  router.get('/:id/files', async (c) => {
+    const id = c.req.param('id');
+    const subPath = c.req.query('subPath')?.trim() || undefined;
+    try {
+      const res = await extService.listSessionFiles(id, subPath);
+      if (!res) {
+        return c.json({ error: 'External session not found' }, 404);
+      }
+      return c.json(res);
+    } catch (err) {
+      const status = (err as { status?: number }).status === 409 ? 409 : 400;
+      return c.json({ error: (err as Error).message }, status);
+    }
+  });
+
+  router.get('/:id/file-content', async (c) => {
+    const id = c.req.param('id');
+    const filePath = c.req.query('path')?.trim();
+    if (!filePath) {
+      return c.json({ error: 'Missing path query parameter' }, 400);
+    }
+    try {
+      const res = await extService.readSessionFile(id, filePath);
+      if (!res) {
+        return c.json({ error: 'External session not found' }, 404);
+      }
+      return c.json(res);
+    } catch (err) {
+      const status = (err as { status?: number }).status === 409 ? 409 : 400;
+      return c.json({ error: (err as Error).message }, status);
+    }
   });
 
   router.post('/:id/takeover', async (c) => {

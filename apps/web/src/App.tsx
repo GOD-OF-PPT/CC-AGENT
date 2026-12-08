@@ -8,11 +8,6 @@ import { LoginPage } from './features/auth/LoginPage';
 import { KanbanBoardPage } from './features/board/KanbanBoardPage';
 import { MobileInboxView } from './features/inbox/MobileInboxView';
 import { PlanApprovalPage } from './features/plans/PlanApprovalPage';
-import {
-  ExternalSessionPreviewView,
-  HostExplorerView,
-  ProjectDetailView,
-} from './features/projects/HostAndProjectExplorer';
 import { AddToHomeScreenGuide } from './features/pwa/AddToHomeScreenGuide';
 import { QuotaPage } from './features/quotas/QuotaPage';
 import { DiffReviewView } from './features/review/DiffReviewView';
@@ -20,6 +15,7 @@ import { SettingsPage } from './features/settings/SettingsPage';
 import { NewTaskModal } from './features/tasks/NewTaskModal';
 import { TerminalView } from './features/terminal/TerminalView';
 import { TaskTimelinePage } from './features/timeline/TaskTimelinePage';
+import type { WorkbenchSelection } from './features/workbench/sessionGrouping';
 import { WorkbenchPage } from './features/workbench/WorkbenchPage';
 import { WorkflowPage } from './features/workflows/WorkflowPage';
 import {
@@ -53,23 +49,31 @@ export function App() {
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [externalSessions, setExternalSessions] = useState<ExternalSessionItem[]>([]);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
-  const [selectedExternalId, setSelectedExternalId] = useState<string | null>(null);
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [selection, setSelection] = useState<WorkbenchSelection>({ kind: 'new', projectId: null });
   const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
   const [activeApproval, setActiveApproval] = useState<ApprovalItem | null>(null);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [newTaskDefaultProjectId, setNewTaskDefaultProjectId] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsModalTab, setSettingsModalTab] = useState<'general' | 'pwa'>('general');
+  const [syncing, setSyncing] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<TaskItem[]>([]);
-  const [takeoverConflict, setTakeoverConflict] = useState<{ ext: ExternalSessionItem; reason: string } | null>(null);
+  const [takeoverConflict, setTakeoverConflict] = useState<{
+    ext: ExternalSessionItem;
+    reason: string;
+    initialPrompt?: string;
+  } | null>(null);
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [activeTab, setActiveTab] = useState<NavTab>(() =>
     typeof window !== 'undefined' && window.innerWidth <= 860 ? 'inbox' : 'workbench',
   );
   const [wsConnected, setWsConnected] = useState(false);
   const wsRef = useRef<CloudWSClient | null>(null);
+  const hasAutoSelectedRef = useRef(false);
+
+  const selectedTaskId = selection.kind === 'task' ? selection.id : null;
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -80,7 +84,7 @@ export function App() {
     }
   }, [theme]);
 
-  // Global Cmd/Ctrl+K search shortcut
+  // Global Cmd/Ctrl+K search & Esc modal close shortcut
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -88,6 +92,7 @@ export function App() {
         setSearchOpen((v) => !v);
       } else if (e.key === 'Escape') {
         setSearchOpen(false);
+        setSettingsOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -112,7 +117,23 @@ export function App() {
         if (prev && hRes.items.some((h) => h.id === prev && !h.revokedAt)) return prev;
         return hRes.items.find((h) => h.online && !h.revokedAt)?.id ?? hRes.items[0]?.id ?? null;
       });
-      setSelectedTaskId((prev) => prev ?? tRes.items[0]?.id ?? null);
+
+      // Smart first-load selection so the 3-column workbench is immediately alive
+      if (!hasAutoSelectedRef.current) {
+        if (tRes.items.length > 0) {
+          hasAutoSelectedRef.current = true;
+          setSelection({ kind: 'task', id: tRes.items[0].id });
+        } else if (extRes.items.length > 0) {
+          hasAutoSelectedRef.current = true;
+          setSelection({ kind: 'external', id: extRes.items[0].id });
+        } else if (pRes.items.length > 0) {
+          setSelection((prev) =>
+            prev.kind === 'new' && !prev.projectId
+              ? { kind: 'new', projectId: pRes.items[0].id }
+              : prev,
+          );
+        }
+      }
     } catch {
       // ignore
     }
@@ -162,7 +183,13 @@ export function App() {
           prev.some((h) => h.id === ev.hostId)
             ? prev.map((h) =>
                 h.id === ev.hostId
-                  ? { ...h, online: ev.online, lastSeenAt: ev.lastSeenAt ?? h.lastSeenAt, metrics: ev.metrics ?? h.metrics, clis: ev.clis ?? h.clis }
+                  ? {
+                      ...h,
+                      online: ev.online,
+                      lastSeenAt: ev.lastSeenAt ?? h.lastSeenAt,
+                      metrics: ev.metrics ?? h.metrics,
+                      clis: ev.clis ?? h.clis,
+                    }
                   : h,
               )
             : prev,
@@ -184,6 +211,8 @@ export function App() {
   useEffect(() => {
     if (user && selectedTaskId) {
       void refreshTaskDetail(selectedTaskId);
+    } else if (!selectedTaskId) {
+      setTaskDetail(null);
     }
   }, [user, selectedTaskId, refreshTaskDetail]);
 
@@ -194,7 +223,8 @@ export function App() {
     const tid = sp.get('task');
     const aid = sp.get('approval');
     if (tid) {
-      setSelectedTaskId(tid);
+      hasAutoSelectedRef.current = true;
+      setSelection({ kind: 'task', id: tid });
       setActiveTab('workbench');
     }
     if (aid) {
@@ -214,17 +244,37 @@ export function App() {
     return () => window.clearTimeout(t);
   }, [searchOpen, searchQuery]);
 
-  async function handleTakeoverExternal(ext: ExternalSessionItem, force = false) {
+  async function handleDiscoverWorkspace() {
+    setSyncing(true);
+    try {
+      await projectsApi.discover();
+      await refreshWorkspace();
+    } catch {
+      // ignore
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleTakeoverExternal(
+    ext: ExternalSessionItem,
+    force = false,
+    initialPrompt?: string,
+  ) {
     setTakeoverBusy(true);
     try {
-      const res = await externalApi.takeover(ext.id, { force });
+      const res = await externalApi.takeover(ext.id, { force, initialPrompt });
       setTakeoverConflict(null);
-      await refreshWorkspace();
-      setSelectedTaskId(res.taskId);
+      hasAutoSelectedRef.current = true;
+      setSelection({ kind: 'task', id: res.taskId });
       setActiveTab('workbench');
+      await refreshWorkspace();
+      await refreshTaskDetail(res.taskId);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        setTakeoverConflict({ ext, reason: err.message });
+        setTakeoverConflict({ ext, reason: err.message, initialPrompt });
+      } else {
+        throw err;
       }
     } finally {
       setTakeoverBusy(false);
@@ -248,6 +298,17 @@ export function App() {
     setUser(null);
     setHosts([]);
     setTasks([]);
+    hasAutoSelectedRef.current = false;
+  }
+
+  function openNewTaskModal(projectId?: string | null) {
+    setNewTaskDefaultProjectId(projectId ?? null);
+    setNewTaskOpen(true);
+  }
+
+  function selectTask(taskId: string) {
+    hasAutoSelectedRef.current = true;
+    setSelection({ kind: 'task', id: taskId });
   }
 
   if (loading) {
@@ -273,17 +334,6 @@ export function App() {
   }
 
   const pendingApprovalCount = approvals.filter((a) => a.status === 'pending').length;
-  const activeHostObj = hosts.find((h) => h.id === selectedHostId) ?? hosts.find((h) => !h.revokedAt) ?? null;
-  const activeProjectObj = projects.find((p) => p.id === selectedProjectId) ?? null;
-  const activeProjectHost = activeProjectObj
-    ? hosts.find((h) => h.id === activeProjectObj.hostId) ?? null
-    : activeHostObj;
-  const activeExternalObj = externalSessions.find((e) => e.id === selectedExternalId) ?? null;
-
-  function openNewTaskForProject(projectId?: string | null) {
-    setNewTaskDefaultProjectId(projectId ?? null);
-    setNewTaskOpen(true);
-  }
 
   return (
     <>
@@ -297,44 +347,29 @@ export function App() {
         externalSessions={externalSessions}
         pendingApprovalCount={pendingApprovalCount}
         selectedHostId={selectedHostId}
-        selectedProjectId={selectedProjectId}
-        selectedExternalId={selectedExternalId}
-        selectedTaskId={selectedTaskId}
+        selection={selection}
         activeTab={activeTab}
+        syncing={syncing}
         onSelectTab={setActiveTab}
-        onSelectHost={(hid) => {
-          setSelectedHostId(hid);
-          setActiveTab('host');
+        onSelectHost={setSelectedHostId}
+        onSelectSession={(next) => {
+          hasAutoSelectedRef.current = true;
+          setSelection(next);
         }}
-        onSelectProject={(pid) => {
-          const p = projects.find((x) => x.id === pid);
-          if (p) setSelectedHostId(p.hostId);
-          setSelectedProjectId(pid);
-          setActiveTab('project');
+        onFocusProject={(projectId) => {
+          if (selection.kind === 'new') {
+            setSelection({ kind: 'new', projectId });
+          }
         }}
-        onSelectExternal={(eid) => {
-          const ext = externalSessions.find((x) => x.id === eid);
-          if (ext) setSelectedHostId(ext.hostId);
-          setSelectedExternalId(eid);
-          setActiveTab('external');
-        }}
-        onSelectTask={setSelectedTaskId}
         onDiscoverProjects={() => {
-          projectsApi
-            .discover()
-            .then(() => refreshWorkspace())
-            .catch(() => {});
+          void handleDiscoverWorkspace();
         }}
-        onSyncExternal={() => {
-          externalApi
-            .sync()
-            .then(() => refreshWorkspace())
-            .catch(() => {});
+        onProjectCreated={(p) => setProjects((prev) => [p, ...prev])}
+        onOpenNewTask={() => openNewTaskModal(null)}
+        onOpenSettings={() => {
+          setSettingsModalTab('general');
+          setSettingsOpen(true);
         }}
-        onTakeoverExternal={(ext) => {
-          void handleTakeoverExternal(ext, false);
-        }}
-        onOpenNewTask={() => openNewTaskForProject(null)}
         onOpenSearch={() => setSearchOpen(true)}
         onToggleTheme={toggleTheme}
         onLogout={handleLogout}
@@ -346,11 +381,11 @@ export function App() {
             onDecideApproval={handleDecideApproval}
             onOpenApproval={setActiveApproval}
             onOpenTask={(tid) => {
-              setSelectedTaskId(tid);
+              selectTask(tid);
               setActiveTab('workbench');
             }}
             onOpenPlan={(tid) => {
-              setSelectedTaskId(tid);
+              selectTask(tid);
               setActiveTab('plan');
             }}
           />
@@ -360,18 +395,18 @@ export function App() {
             projects={projects}
             tasks={tasks}
             onOpenTask={(tid) => {
-              setSelectedTaskId(tid);
+              selectTask(tid);
               const t = tasks.find((x) => x.id === tid);
               setActiveTab(t?.status === 'plan_review' ? 'plan' : 'workbench');
             }}
-            onOpenNewTask={() => setNewTaskOpen(true)}
+            onOpenNewTask={() => openNewTaskModal(null)}
           />
         ) : activeTab === 'plan' && taskDetail ? (
           <PlanApprovalPage
             task={taskDetail.task}
             onBack={() => setActiveTab('workbench')}
             onOpenSubtask={(subId) => {
-              setSelectedTaskId(subId);
+              selectTask(subId);
               setActiveTab('workbench');
             }}
             onPlanChanged={async () => {
@@ -384,86 +419,9 @@ export function App() {
             task={taskDetail.task}
             onBack={() => setActiveTab('workbench')}
             onOpenSubtask={(subId) => {
-              setSelectedTaskId(subId);
+              selectTask(subId);
               setActiveTab('workbench');
             }}
-          />
-        ) : activeTab === 'host' ? (
-          <HostExplorerView
-            host={activeHostObj}
-            projects={projects}
-            tasks={tasks}
-            externalSessions={externalSessions}
-            onRefreshWorkspace={refreshWorkspace}
-            onOpenProject={(pid) => {
-              const p = projects.find((x) => x.id === pid);
-              if (p) setSelectedHostId(p.hostId);
-              setSelectedProjectId(pid);
-              setActiveTab('project');
-            }}
-            onOpenExternal={(eid) => {
-              setSelectedExternalId(eid);
-              setActiveTab('external');
-            }}
-            onOpenTask={(tid) => {
-              setSelectedTaskId(tid);
-              setActiveTab('workbench');
-            }}
-            onTakeoverExternal={(ext) => {
-              void handleTakeoverExternal(ext, false);
-            }}
-            onOpenTerminal={() => setActiveTab('terminal')}
-            onOpenNewTask={(pid) => openNewTaskForProject(pid)}
-          />
-        ) : activeTab === 'project' ? (
-          <ProjectDetailView
-            project={activeProjectObj}
-            host={activeProjectHost}
-            tasks={tasks}
-            externalSessions={externalSessions}
-            onBackToHost={() => setActiveTab('host')}
-            onOpenTask={(tid) => {
-              setSelectedTaskId(tid);
-              setActiveTab('workbench');
-            }}
-            onOpenExternal={(eid) => {
-              setSelectedExternalId(eid);
-              setActiveTab('external');
-            }}
-            onTakeoverExternal={(ext) => {
-              void handleTakeoverExternal(ext, false);
-            }}
-            onOpenNewTask={(pid) => openNewTaskForProject(pid)}
-          />
-        ) : activeTab === 'external' ? (
-          <ExternalSessionPreviewView
-            externalId={selectedExternalId}
-            fallbackItem={activeExternalObj}
-            onBack={() => setActiveTab(selectedProjectId ? 'project' : 'host')}
-            onOpenProject={(pid) => {
-              const p = projects.find((x) => x.id === pid);
-              if (p) setSelectedHostId(p.hostId);
-              setSelectedProjectId(pid);
-              setActiveTab('project');
-            }}
-            onOpenTask={(tid) => {
-              setSelectedTaskId(tid);
-              setActiveTab('workbench');
-            }}
-            onTakeoverExternal={(ext) => {
-              void handleTakeoverExternal(ext, false);
-            }}
-          />
-        ) : activeTab === 'workbench' ? (
-          <WorkbenchPage
-            taskId={selectedTaskId}
-            detail={taskDetail}
-            onRefreshDetail={() => refreshTaskDetail(selectedTaskId)}
-            onDecideApproval={handleDecideApproval}
-            onOpenDiffReview={() => setActiveTab('diff')}
-            onOpenPlanApproval={() => setActiveTab('plan')}
-            onOpenTimeline={() => setActiveTab('timeline')}
-            onOpenNewTask={() => setNewTaskOpen(true)}
           />
         ) : activeTab === 'diff' && taskDetail ? (
           <DiffReviewView
@@ -476,7 +434,7 @@ export function App() {
           <WorkflowPage
             projects={projects}
             onOpenTask={(tid) => {
-              setSelectedTaskId(tid);
+              selectTask(tid);
               setActiveTab('workbench');
             }}
           />
@@ -484,7 +442,7 @@ export function App() {
           <AutomationsUsagePage
             projects={projects}
             onOpenTask={(tid) => {
-              setSelectedTaskId(tid);
+              selectTask(tid);
               setActiveTab('workbench');
             }}
           />
@@ -498,17 +456,91 @@ export function App() {
             theme={theme}
             onSelectHost={setSelectedHostId}
           />
-        ) : activeTab === 'settings' ? (
-          <SettingsPage
-            user={user}
-            hosts={hosts}
-            onRefreshHosts={refreshWorkspace}
-            onUserUpdated={setUser}
-          />
         ) : (
-          <AddToHomeScreenGuide />
+          <WorkbenchPage
+            selection={selection}
+            detail={taskDetail}
+            hosts={hosts}
+            projects={projects}
+            tasks={tasks}
+            externalSessions={externalSessions}
+            selectedHostId={selectedHostId}
+            ws={wsRef.current}
+            theme={theme}
+            onSelectHost={setSelectedHostId}
+            onSelectSession={(next) => {
+              hasAutoSelectedRef.current = true;
+              setSelection(next);
+            }}
+            onRefreshWorkspace={refreshWorkspace}
+            onRefreshDetail={() => refreshTaskDetail(selectedTaskId)}
+            onDecideApproval={handleDecideApproval}
+            onTakeoverExternal={(ext, initialPrompt) =>
+              handleTakeoverExternal(ext, false, initialPrompt)
+            }
+            onTaskCreated={(t) => {
+              setTasks((prev) => [t, ...prev]);
+              selectTask(t.id);
+              setActiveTab('workbench');
+            }}
+            onOpenDiffReview={() => setActiveTab('diff')}
+            onOpenPlanApproval={() => setActiveTab('plan')}
+            onOpenTimeline={() => setActiveTab('timeline')}
+            onOpenNewTask={(pid) => openNewTaskModal(pid)}
+          />
         )}
       </AppShell>
+
+      {/* Independent Settings & Host Management Modal (no longer occupies left sidebar!) */}
+      {settingsOpen && (
+        <div
+          role="dialog"
+          aria-label="系统设置与宿主机管理"
+          className="cc-modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSettingsOpen(false);
+          }}
+        >
+          <div className="cc-modal-sheet">
+            <div className="cc-modal-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                <strong style={{ fontSize: 15, color: 'var(--ink)' }}>设置与宿主机管理</strong>
+                <div className="cc-segment">
+                  <button
+                    type="button"
+                    className={settingsModalTab === 'general' ? 'active' : ''}
+                    onClick={() => setSettingsModalTab('general')}
+                  >
+                    主机 · 安全 · 偏好
+                  </button>
+                  <button
+                    type="button"
+                    className={settingsModalTab === 'pwa' ? 'active' : ''}
+                    onClick={() => setSettingsModalTab('pwa')}
+                  >
+                    添加到主屏幕 (PWA)
+                  </button>
+                </div>
+              </div>
+              <Button type="button" size="sm" variant="ghost" onClick={() => setSettingsOpen(false)}>
+                关闭 (Esc)
+              </Button>
+            </div>
+            <div className="cc-modal-body">
+              {settingsModalTab === 'general' ? (
+                <SettingsPage
+                  user={user}
+                  hosts={hosts}
+                  onRefreshHosts={refreshWorkspace}
+                  onUserUpdated={setUser}
+                />
+              ) : (
+                <AddToHomeScreenGuide />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       <NewTaskModal
         open={newTaskOpen}
@@ -523,7 +555,7 @@ export function App() {
         onProjectCreated={(p) => setProjects((prev) => [p, ...prev])}
         onTaskCreated={(t) => {
           setTasks((prev) => [t, ...prev]);
-          setSelectedTaskId(t.id);
+          selectTask(t.id);
           setActiveTab('workbench');
         }}
       />
@@ -538,16 +570,8 @@ export function App() {
         <div
           role="dialog"
           aria-label="外部会话冲突警告"
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 90,
-            background: 'rgba(0,0,0,0.6)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 16,
-          }}
+          className="cc-modal-backdrop"
+          style={{ zIndex: 95 }}
         >
           <div className="cc-card" style={{ width: '100%', maxWidth: 440, display: 'grid', gap: 12 }}>
             <strong style={{ color: 'var(--amber)' }}>检测到桌面/终端活跃会话</strong>
@@ -566,7 +590,13 @@ export function App() {
                 variant="danger"
                 size="sm"
                 disabled={takeoverBusy}
-                onClick={() => void handleTakeoverExternal(takeoverConflict.ext, true)}
+                onClick={() =>
+                  void handleTakeoverExternal(
+                    takeoverConflict.ext,
+                    true,
+                    takeoverConflict.initialPrompt,
+                  )
+                }
               >
                 {takeoverBusy ? '接管中…' : '确认强制接管'}
               </Button>
@@ -608,7 +638,7 @@ export function App() {
                   type="button"
                   className="cc-nav-item"
                   onClick={() => {
-                    setSelectedTaskId(t.id);
+                    selectTask(t.id);
                     setActiveTab('workbench');
                     setSearchOpen(false);
                   }}
