@@ -1,0 +1,238 @@
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+
+interface HighlightRegistryLike {
+  set(name: string, highlight: unknown): void;
+  delete(name: string): void;
+}
+
+function getCssHighlights(): HighlightRegistryLike | null {
+  if (typeof CSS === 'undefined' || !('highlights' in CSS)) return null;
+  const reg = (CSS as unknown as { highlights?: HighlightRegistryLike }).highlights;
+  return reg && typeof reg.set === 'function' ? reg : null;
+}
+
+function createHighlight(ranges: Range[]): unknown | null {
+  const Ctor = (globalThis as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight;
+  if (typeof Ctor !== 'function') return null;
+  try {
+    return new Ctor(...ranges);
+  } catch {
+    return null;
+  }
+}
+
+export function TimelineFindBar({
+  open,
+  onOpenChange,
+  containerRef,
+  contentVersion,
+}: {
+  open: boolean;
+  onOpenChange: (next: boolean) => void;
+  containerRef: RefObject<HTMLDivElement | null>;
+  contentVersion: number;
+}) {
+  const [query, setQuery] = useState('');
+  const [matchCount, setMatchCount] = useState(0);
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const rangesRef = useRef<Range[]>([]);
+  const lastFallbackBlockRef = useRef<HTMLElement | null>(null);
+
+  const clearVisualHighlights = useCallback(() => {
+    const reg = getCssHighlights();
+    if (reg) {
+      reg.delete('cc-find');
+      reg.delete('cc-find-current');
+    }
+    if (lastFallbackBlockRef.current) {
+      lastFallbackBlockRef.current.classList.remove('v3-find-hit-block');
+      lastFallbackBlockRef.current = null;
+    }
+  }, []);
+
+  // Intercept Cmd+F / Ctrl+F when focus is inside center pane or body
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
+        const active = document.activeElement;
+        const inCenter =
+          !active ||
+          active === document.body ||
+          active === document.documentElement ||
+          Boolean(active.closest('.cc-center-pane'));
+        if (!inCenter) return;
+        e.preventDefault();
+        onOpenChange(true);
+        window.requestAnimationFrame(() => {
+          inputRef.current?.focus();
+          inputRef.current?.select();
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onOpenChange]);
+
+  const highlightCurrent = useCallback(
+    (idx: number) => {
+      const ranges = rangesRef.current;
+      if (ranges.length === 0) {
+        clearVisualHighlights();
+        return;
+      }
+      const safeIdx = ((idx % ranges.length) + ranges.length) % ranges.length;
+      const currentRange = ranges[safeIdx];
+      const reg = getCssHighlights();
+
+      if (reg) {
+        const allHl = createHighlight(ranges);
+        const curHl = createHighlight([currentRange]);
+        if (allHl) reg.set('cc-find', allHl);
+        if (curHl) reg.set('cc-find-current', curHl);
+      } else {
+        if (lastFallbackBlockRef.current) {
+          lastFallbackBlockRef.current.classList.remove('v3-find-hit-block');
+          lastFallbackBlockRef.current = null;
+        }
+        const hostEl =
+          currentRange.startContainer.nodeType === Node.ELEMENT_NODE
+            ? (currentRange.startContainer as HTMLElement)
+            : currentRange.startContainer.parentElement;
+        const blockEl = hostEl?.closest<HTMLElement>('[data-block-id]') ?? null;
+        if (blockEl) {
+          blockEl.classList.add('v3-find-hit-block');
+          lastFallbackBlockRef.current = blockEl;
+        }
+      }
+
+      const targetEl =
+        currentRange.startContainer.nodeType === Node.ELEMENT_NODE
+          ? (currentRange.startContainer as HTMLElement)
+          : currentRange.startContainer.parentElement;
+      targetEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    },
+    [clearVisualHighlights],
+  );
+
+  // Re-scan DOM text nodes whenever query or expanded content changes
+  useEffect(() => {
+    if (!open) {
+      rangesRef.current = [];
+      setMatchCount(0);
+      setActiveIdx(0);
+      clearVisualHighlights();
+      return;
+    }
+
+    const q = query.trim().toLowerCase();
+    if (!q || !containerRef.current) {
+      rangesRef.current = [];
+      setMatchCount(0);
+      setActiveIdx(0);
+      clearVisualHighlights();
+      return;
+    }
+
+    const frame = window.requestAnimationFrame(() => {
+      const root = containerRef.current;
+      if (!root) return;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const found: Range[] = [];
+      let node = walker.nextNode();
+      while (node) {
+        const text = node.textContent ?? '';
+        const lower = text.toLowerCase();
+        let pos = 0;
+        while (pos < lower.length) {
+          const hit = lower.indexOf(q, pos);
+          if (hit === -1) break;
+          try {
+            const range = document.createRange();
+            range.setStart(node, hit);
+            range.setEnd(node, hit + q.length);
+            found.push(range);
+          } catch {
+            // ignore invalid range
+          }
+          pos = hit + q.length;
+          if (found.length >= 500) break;
+        }
+        if (found.length >= 500) break;
+        node = walker.nextNode();
+      }
+      rangesRef.current = found;
+      setMatchCount(found.length);
+      setActiveIdx(0);
+      highlightCurrent(0);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [open, query, containerRef, contentVersion, clearVisualHighlights, highlightCurrent]);
+
+  // Cleanup on unmount
+  useEffect(() => () => clearVisualHighlights(), [clearVisualHighlights]);
+
+  if (!open) return null;
+
+  const stepMatch = (delta: number) => {
+    if (matchCount === 0) return;
+    const next = ((activeIdx + delta) % matchCount + matchCount) % matchCount;
+    setActiveIdx(next);
+    highlightCurrent(next);
+  };
+
+  return (
+    <div className="v3-find-bar" role="search" aria-label="会话内搜索">
+      <input
+        ref={inputRef}
+        type="text"
+        className="v3-find-input"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="在当前对话中搜索…"
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            onOpenChange(false);
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            stepMatch(e.shiftKey ? -1 : 1);
+          }
+        }}
+      />
+      <span className="v3-find-count mono">
+        {matchCount > 0 ? `${activeIdx + 1}/${matchCount}` : '0/0'}
+      </span>
+      <button
+        type="button"
+        className="cc-mini-btn"
+        disabled={matchCount === 0}
+        onClick={() => stepMatch(-1)}
+        title="上一个匹配 (Shift+Enter)"
+        aria-label="上一个匹配"
+      >
+        ↑
+      </button>
+      <button
+        type="button"
+        className="cc-mini-btn"
+        disabled={matchCount === 0}
+        onClick={() => stepMatch(1)}
+        title="下一个匹配 (Enter)"
+        aria-label="下一个匹配"
+      >
+        ↓
+      </button>
+      <button
+        type="button"
+        className="cc-mini-btn"
+        onClick={() => onOpenChange(false)}
+        title="关闭搜索 (Esc)"
+        aria-label="关闭搜索"
+      >
+        ×
+      </button>
+    </div>
+  );
+}

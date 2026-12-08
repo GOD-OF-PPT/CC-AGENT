@@ -1,5 +1,6 @@
 import {
   PERMISSION_LEVELS,
+  type ApprovalDecisionKind,
   type HarnessKind,
   type PermissionLevel,
   type WorktreeMode,
@@ -24,6 +25,7 @@ import {
   type HostItem,
   type SkillCatalogItem,
   type StoredHarnessCatalogItem,
+  type TaskDetailResponse,
   type TaskItem,
   type ThreadQueueItem,
 } from '../../lib/api';
@@ -261,6 +263,9 @@ export interface ComposerProps {
   onDeleteQueueItem: (itemId: string) => Promise<void>;
   onPromoteQueueItem: (itemId: string) => Promise<void>;
   onResumeQueue: () => Promise<void>;
+  pendingApprovals?: TaskDetailResponse['approvals'];
+  onDecideApproval?: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  onJumpToBlock?: (blockId: string) => void;
   workspaceFiles: string[];
   recentTasks: TaskItem[];
   busy: boolean;
@@ -314,6 +319,9 @@ export function Composer({
   onDeleteQueueItem,
   onPromoteQueueItem,
   onResumeQueue,
+  pendingApprovals = [],
+  onDecideApproval,
+  onJumpToBlock,
   workspaceFiles,
   recentTasks,
   busy,
@@ -328,6 +336,7 @@ export function Composer({
   onNotice,
 }: ComposerProps) {
   const [compactLongText, setCompactLongText] = useState(false);
+  const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [popoverIdx, setPopoverIdx] = useState(0);
   const [skills, setSkills] = useState<SkillCatalogItem[]>([]);
@@ -893,6 +902,69 @@ export function Composer({
               )}
             </button>
           ))}
+        </div>
+      )}
+
+      {/* Pending Approval Quick-Action Strip above Composer (Stage 3) */}
+      {composerMode === 'task' && pendingApprovals.length > 0 && (
+        <div
+          className="v3-pending-approval-bar v3-security-surface"
+          data-security-surface="true"
+          role="region"
+          aria-label="待审批快捷条"
+        >
+          <span className="v3-pending-approval-text" title={pendingApprovals[0].title}>
+            ⚠ 待审批 ({pendingApprovals.length})：{pendingApprovals[0].title}
+          </span>
+          <div className="v3-pending-approval-actions">
+            {onDecideApproval && (
+              <>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  disabled={approvalBusyId === pendingApprovals[0].id}
+                  onClick={async () => {
+                    const ap = pendingApprovals[0];
+                    setApprovalBusyId(ap.id);
+                    try {
+                      await onDecideApproval(ap.id, 'allow_once');
+                    } finally {
+                      setApprovalBusyId(null);
+                    }
+                  }}
+                >
+                  允许本次
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="danger"
+                  disabled={approvalBusyId === pendingApprovals[0].id}
+                  onClick={async () => {
+                    const ap = pendingApprovals[0];
+                    setApprovalBusyId(ap.id);
+                    try {
+                      await onDecideApproval(ap.id, 'deny');
+                    } finally {
+                      setApprovalBusyId(null);
+                    }
+                  }}
+                >
+                  拒绝
+                </Button>
+              </>
+            )}
+            {onJumpToBlock && (
+              <button
+                type="button"
+                className="cc-mini-btn"
+                onClick={() => onJumpToBlock(`ap-${pendingApprovals[0].id}`)}
+              >
+                定位
+              </button>
+            )}
+          </div>
         </div>
       )}
 

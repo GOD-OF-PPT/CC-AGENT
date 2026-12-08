@@ -177,6 +177,7 @@ export function WorkbenchPage({
   const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
 
   const feedEndRef = useRef<HTMLDivElement | null>(null);
+  const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
 
   const showTransientNotice = useCallback((msg: string | null) => {
@@ -217,6 +218,9 @@ export function WorkbenchPage({
         ? `ext:${selection.id}`
         : `new:${selection.projectId ?? 'default'}`;
 
+  const [draftOwnerKey, setDraftOwnerKey] = useState<string | null>(null);
+  const [attachmentsOwnerKey, setAttachmentsOwnerKey] = useState<string | null>(null);
+
   const prevDraftKeyRef = useRef<string | null>(null);
   const liveDraftRef = useRef<{
     prompt: string;
@@ -237,12 +241,15 @@ export function WorkbenchPage({
     const loaded = loadThreadTextAndChips(threadDraftKey);
     setPrompt(loaded.prompt);
     setChips(loaded.chips);
+    setDraftOwnerKey(threadDraftKey);
     setAttachments([]);
+    setAttachmentsOwnerKey(null);
 
     let cancelled = false;
     void loadThreadAttachments(threadDraftKey).then((atts) => {
       if (!cancelled) {
         setAttachments(atts);
+        setAttachmentsOwnerKey(threadDraftKey);
       }
     });
     return () => {
@@ -251,14 +258,14 @@ export function WorkbenchPage({
   }, [threadDraftKey]);
 
   useEffect(() => {
-    if (prevDraftKeyRef.current !== threadDraftKey) return;
+    if (draftOwnerKey !== threadDraftKey) return;
     saveThreadTextAndChips(threadDraftKey, prompt, chips);
-  }, [threadDraftKey, prompt, chips]);
+  }, [draftOwnerKey, threadDraftKey, prompt, chips]);
 
   useEffect(() => {
-    if (prevDraftKeyRef.current !== threadDraftKey) return;
+    if (attachmentsOwnerKey !== threadDraftKey) return;
     saveThreadAttachmentsDebounced(threadDraftKey, attachments);
-  }, [threadDraftKey, attachments]);
+  }, [attachmentsOwnerKey, threadDraftKey, attachments]);
 
   const selectedExternal = useMemo(
     () =>
@@ -420,6 +427,17 @@ export function WorkbenchPage({
     setInspectorOpen(true);
     setInspectorTab('files');
     setRequestedPreview(line ? { path: filePath, line } : { path: filePath });
+  }, []);
+
+  const handleJumpToBlock = useCallback((blockId: string) => {
+    const root = timelineScrollRef.current;
+    if (!root) return;
+    const selector = `[data-block-id="${typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(blockId) : blockId}"]`;
+    const target = root.querySelector<HTMLElement>(selector);
+    if (!target) return;
+    target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    target.classList.add('v3-block-flash');
+    window.setTimeout(() => target.classList.remove('v3-block-flash'), 1800);
   }, []);
 
   const handleZoomImage = useCallback((src: string, alt?: string) => {
@@ -701,11 +719,19 @@ export function WorkbenchPage({
     return buildTimelineBlocks({
       importedHistory,
       liveEvents: detail.events,
+      approvals: detail.approvals,
+      switches: detail.switches,
+      checkpoints,
       harness: activeTask.harness,
       model: activeTask.model,
       showHistoryDivider: importedHistory.length > 0 && detail.events.length > 0,
     });
-  }, [detail, activeTask, selection.kind, importedHistory]);
+  }, [detail, activeTask, selection.kind, importedHistory, checkpoints]);
+
+  const pendingApprovals = useMemo(
+    () => (detail?.approvals ?? []).filter((a) => a.status === 'pending'),
+    [detail?.approvals],
+  );
 
   const externalTimelineBlocks = useMemo(() => {
     if (!selectedExternal || selection.kind !== 'external') return [];
@@ -1007,18 +1033,23 @@ export function WorkbenchPage({
             <ConversationTimeline
               blocks={taskTimelineBlocks}
               viewMode={timelineMode}
+              threadKey={threadDraftKey}
               taskId={activeTask.id}
               harness={activeTask.harness}
               isRunning={activeTask.status === 'running'}
               ws={ws}
-              switches={detail.switches}
-              approvals={detail.approvals}
               emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}
               onDecideApproval={onDecideApproval}
               onOpenFilePath={handleOpenFileFromChat}
               onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}
+              onOpenTurnDiff={() => {
+                setInspectorOpen(true);
+                setInspectorTab('diff');
+              }}
               onZoomImage={handleZoomImage}
               onQuoteText={handleQuoteText}
+              onJumpToBlock={handleJumpToBlock}
+              scrollRef={timelineScrollRef}
               feedEndRef={feedEndRef}
             />
           </>
@@ -1098,6 +1129,7 @@ export function WorkbenchPage({
             <ConversationTimeline
               blocks={externalTimelineBlocks}
               viewMode={timelineMode}
+              threadKey={threadDraftKey}
               harness={selectedExternal.harness}
               loading={extLoading}
               loadingText="正在从宿主机实时解析历史对话记录…"
@@ -1106,6 +1138,8 @@ export function WorkbenchPage({
               onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}
               onZoomImage={handleZoomImage}
               onQuoteText={handleQuoteText}
+              onJumpToBlock={handleJumpToBlock}
+              scrollRef={timelineScrollRef}
             />
           </>
         ) : (
@@ -1330,6 +1364,9 @@ export function WorkbenchPage({
           onDeleteQueueItem={handleDeleteQueueItem}
           onPromoteQueueItem={handlePromoteQueueItem}
           onResumeQueue={handleResumeQueue}
+          pendingApprovals={pendingApprovals}
+          onDecideApproval={onDecideApproval}
+          onJumpToBlock={handleJumpToBlock}
           workspaceFiles={workspaceFiles}
           recentTasks={tasks}
           busy={busy}

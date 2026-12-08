@@ -3,6 +3,7 @@ import {
   clearThreadFullDraft,
   loadThreadAttachments,
   loadThreadTextAndChips,
+  saveThreadAttachmentsDebounced,
   saveThreadAttachmentsImmediate,
   saveThreadTextAndChips,
 } from '../composer/composerDraftStore';
@@ -57,5 +58,23 @@ describe('Stage 2 P0 pure helpers: chronology, file:line parsing & draft isolati
 
     clearThreadFullDraft(k1);
     expect(await loadThreadAttachments(k1)).toHaveLength(0);
+  });
+
+  it('cancels stale debounced empty attachment save when immediate real attachment arrives within 400ms', async () => {
+    const k = 'task:race-check';
+    clearThreadFullDraft(k);
+
+    const loadPromise = loadThreadAttachments(k);
+    saveThreadAttachmentsDebounced(k, []);
+    saveThreadAttachmentsImmediate(k, [
+      { id: 'real1', name: 'real.png', mimeType: 'image/png', size: 24, dataBase64: 'BBBB' },
+    ]);
+    await loadPromise;
+
+    await new Promise((r) => setTimeout(r, 450));
+    const finalAtts = await loadThreadAttachments(k);
+    expect(finalAtts).toHaveLength(1);
+    expect(finalAtts[0]?.id).toBe('real1');
+    clearThreadFullDraft(k);
   });
 });

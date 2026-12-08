@@ -108,4 +108,137 @@ describe('ConversationTimeline semantic tool grouping & 4-tier Zen filtering', (
     expect(zen.some((b) => b.type === 'message' && b.role === 'user')).toBe(true);
     expect(zen.some((b) => b.type === 'error')).toBe(true);
   });
+
+  it('chronologically interleaves approvals, cross-harness switches, context boundaries & turn checkpoints', () => {
+    const blocks = buildTimelineBlocks({
+      harness: 'claude',
+      model: 'opus',
+      liveEvents: [
+        {
+          id: 'u1',
+          seq: -100,
+          sessionId: 's1',
+          eventType: 'message',
+          payload: { role: 'user', text: '第一轮需求' },
+          createdAt: '2026-12-08T06:00:00Z',
+        },
+        {
+          id: 'a1',
+          seq: 1,
+          sessionId: 's1',
+          eventType: 'message',
+          payload: { role: 'assistant', text: '第一轮完成' },
+          createdAt: '2026-12-08T06:00:10Z',
+        },
+        {
+          id: 'ctx1',
+          seq: -200,
+          sessionId: 's2',
+          eventType: 'status',
+          payload: { kind: 'context_boundary', action: 'compact', text: '上下文已压缩为 16k 便携摘要' },
+          createdAt: '2026-12-08T06:00:20Z',
+        },
+        {
+          id: 'u2',
+          seq: -300,
+          sessionId: 's2',
+          eventType: 'message',
+          payload: { role: 'user', text: '第二轮需求' },
+          createdAt: '2026-12-08T06:00:30Z',
+        },
+      ],
+      approvals: [
+        {
+          id: 'ap_resolved',
+          taskId: 't1',
+          sessionId: 's1',
+          hostId: 'h1',
+          harness: 'claude',
+          category: 'command',
+          title: '运行构建',
+          commandText: 'pnpm build',
+          filePath: null,
+          status: 'allowed',
+          decisionNote: null,
+          requestedAt: '2026-12-08T06:00:05Z',
+          resolvedAt: '2026-12-08T06:00:06Z',
+        },
+        {
+          id: 'ap_pending',
+          taskId: 't1',
+          sessionId: 's2',
+          hostId: 'h1',
+          harness: 'claude',
+          category: 'command',
+          title: '推送分支',
+          commandText: 'git push',
+          filePath: null,
+          status: 'pending',
+          decisionNote: null,
+          requestedAt: '2026-12-08T06:00:35Z',
+          resolvedAt: null,
+        },
+      ],
+      switches: [
+        {
+          id: 'sw_same',
+          fromHarness: 'claude',
+          toHarness: 'claude',
+          reason: 'compact',
+          handoffMarkdown: '',
+          createdAt: '2026-12-08T06:00:19Z',
+        },
+        {
+          id: 'sw_cross',
+          fromHarness: 'claude',
+          toHarness: 'codex',
+          reason: '切换执行器',
+          handoffMarkdown: '',
+          createdAt: '2026-12-08T06:00:25Z',
+        },
+      ],
+      checkpoints: [
+        {
+          id: 'cp0',
+          taskId: 't1',
+          turnSeq: 0,
+          refName: 'refs/cc-agent/checkpoints/t1/0',
+          baseCommit: 'abc',
+          authoredFiles: [],
+          additions: 0,
+          deletions: 0,
+          status: 'ready',
+          createdAt: '2026-12-08T05:59:59Z',
+        },
+        {
+          id: 'cp1',
+          taskId: 't1',
+          turnSeq: 1,
+          refName: 'refs/cc-agent/checkpoints/t1/1',
+          baseCommit: 'abc',
+          authoredFiles: ['src/app.ts'],
+          additions: 12,
+          deletions: 3,
+          status: 'ready',
+          createdAt: '2026-12-08T06:00:12Z',
+        },
+      ],
+    });
+
+    // Expected order: u1 -> ap_resolved -> a1 -> cp1 -> ctx1 -> sw_cross (sw_same skipped) -> u2 -> ap_pending
+    expect(blocks.map((b) => b.id)).toEqual([
+      'u1',
+      'ap-ap_resolved',
+      'a1',
+      'cp-cp1',
+      'ctx-ctx1',
+      'sw-sw_cross',
+      'u2',
+      'ap-ap_pending',
+    ]);
+
+    // Zen hides resolved approval & switch, but ALWAYS preserves pending approval, divider & turn_rollup
+    const zen = filterTimelineBlocks(blocks, 'zen');
+    expect(zen.map((b) => b.id)).toEqual(['u1', 'a1', 'cp-cp1', 'ctx-ctx1', 'u2', 'ap-ap_pending']);
+  });
 });
