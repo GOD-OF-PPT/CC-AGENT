@@ -11,6 +11,7 @@ COPY apps/web/package.json ./apps/web/
 
 RUN pnpm install --frozen-lockfile
 
+COPY tsconfig.base.json ./
 COPY packages/protocol ./packages/protocol
 COPY apps/cloud ./apps/cloud
 COPY apps/web ./apps/web
