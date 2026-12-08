@@ -1398,7 +1398,7 @@ pre,
 
 .cc-ide-workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(336px, 384px);
+  grid-template-columns: minmax(0, 1fr) var(--cc-dock-w, 396px);
   width: 100%;
   height: 100%;
   min-height: 0;
@@ -7116,4 +7116,360 @@ pre,
 
 .v3-spin-icon {
   animation: v3-spin 0.9s linear infinite;
+}
+
+/* ==========================================================================
+   Phase 2: Right Inspector Dock Resizer, Persistent Worktree Terminal,
+            Syntax-Highlighted Code Cite & Full Diff Review
+   ========================================================================== */
+.cc-dock {
+  position: relative;
+}
+
+.cc-dock.is-hidden {
+  display: none !important;
+}
+
+.v3-dock-resizer {
+  position: absolute;
+  top: 0;
+  left: -3px;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 25;
+  transition: background 120ms;
+}
+
+.v3-dock-resizer:hover,
+.v3-dock-resizer:active {
+  background: var(--line-strong);
+}
+
+.cc-dock-close.active {
+  background: var(--active);
+  color: var(--ink);
+}
+
+.cc-dock-terminal-pane {
+  flex: 1;
+  min-height: 0;
+  padding: 8px;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.v3-terminal-shell {
+  min-height: 0;
+}
+
+.v3-terminal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.v3-terminal-header-left,
+.v3-terminal-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.v3-terminal-cwd-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hair);
+  background: var(--well);
+  color: var(--dim);
+  font-size: 11px;
+  min-width: 0;
+}
+
+.v3-terminal-cwd-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v3-terminal-drift-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--amberline);
+  background: var(--amberwash);
+  color: var(--amber);
+  font-size: 11px;
+}
+
+.v3-terminal-drift-bar > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v3-terminal-cmd-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+}
+
+.v3-terminal-cmd-preview {
+  display: block;
+  font-size: 11.5px;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 72px;
+  overflow-y: auto;
+}
+
+.v3-terminal-cmd-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.v3-terminal-stage {
+  flex: 1;
+  min-height: 180px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  padding: 6px;
+  overflow: hidden;
+}
+
+.v3-terminal-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.v3-terminal-quick-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.v3-terminal-quick-chip {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--dim);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: background 120ms, color 120ms, border-color 120ms;
+}
+
+.v3-terminal-quick-chip:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.v3-terminal-quick-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Files Tab: Repo-wide Search, Icons & Selectable Code Cite */
+.v3-dock-search-hint {
+  font-size: 10.5px;
+  color: var(--quiet);
+  padding: 2px 6px 4px;
+}
+
+.v3-tree-icon {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 5px;
+  flex-shrink: 0;
+}
+
+.v3-tree-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.v3-file-cite-hint {
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--hair);
+  background: var(--well);
+  color: var(--quiet);
+  font-size: 10.5px;
+}
+
+.v3-cite-range-btn {
+  border-color: var(--blueborder, var(--line-strong)) !important;
+  background: var(--bluewash) !important;
+  color: var(--blue) !important;
+  font-weight: 600;
+}
+
+.cc-file-line {
+  cursor: pointer;
+}
+
+.cc-file-line:hover .cc-file-ln {
+  color: var(--ink);
+}
+
+.cc-file-line.v3-code-line-selected {
+  background: var(--bluewash);
+}
+
+.cc-file-line.v3-code-line-selected .cc-file-ln {
+  color: var(--blue);
+  font-weight: 600;
+}
+
+/* Diff Tab: File Jump Strip, Viewed Toggle & Expandable Lines */
+.v3-diff-jump-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.v3-diff-jump-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 10.5px;
+  cursor: pointer;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v3-diff-jump-chip:hover {
+  background: var(--hover);
+  border-color: var(--line-strong);
+}
+
+.v3-diff-jump-chip.viewed {
+  opacity: 0.58;
+  text-decoration: line-through;
+}
+
+.v3-diff-file-card {
+  padding: 8px 10px;
+}
+
+.v3-diff-file-card.is-viewed {
+  opacity: 0.72;
+}
+
+.v3-diff-file-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.v3-diff-file-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.v3-diff-file-chevron {
+  color: var(--quiet);
+  flex-shrink: 0;
+}
+
+.v3-diff-file-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v3-diff-file-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.v3-diff-viewed-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--quiet);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.v3-diff-viewed-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.v3-diff-viewed-btn.active {
+  border-color: var(--line-strong);
+  background: var(--active);
+  color: var(--green);
+  font-weight: 600;
+}
+
+.v3-diff-expand-btn {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-top: 1px solid var(--hair);
+  background: var(--well);
+  color: var(--blue);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-align: center;
+  cursor: pointer;
+}
+
+.v3-diff-expand-btn:hover {
+  background: var(--hover);
 }

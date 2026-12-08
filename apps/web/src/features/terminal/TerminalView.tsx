@@ -3,16 +3,28 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { FolderIcon, PlayIcon, RefreshIcon, TerminalIcon } from '../../components/ui/icons';
+import { Badge, Banner, Button, StatusDot } from '../../components/ui/primitives';
 import type { HostItem } from '../../lib/api';
 import type { CloudWSClient } from '../../lib/ws';
-import { Badge, Banner, Button, StatusDot } from '../../components/ui/primitives';
 
-interface TerminalViewProps {
+export interface TerminalViewProps {
   ws: CloudWSClient | null;
   hosts: HostItem[];
   selectedHostId: string | null;
   theme: 'dark' | 'light';
   onSelectHost: (hostId: string) => void;
+  /** Exact session worktree / repository directory for pty.open */
+  cwd?: string | null;
+  /** Short human-readable label for the directory chip */
+  cwdLabel?: string | null;
+  /** Command sent from a chat code block; opens PTY if needed and shows confirmation bar */
+  pendingCommand?: { text: string; seq: number } | null;
+  onConsumePendingCommand?: () => void;
+  /** Quote selected xterm output directly into Composer */
+  onQuoteSelection?: (text: string) => void;
+  /** Whether rendered inside RightInspectorDock (uses 100% flex height) */
+  compact?: boolean;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -44,91 +56,142 @@ const MOBILE_KEYS: ReadonlyArray<{ label: string; seq: string }> = [
   { label: 'Enter', seq: '\r' },
 ];
 
+const QUICK_COMMANDS: ReadonlyArray<{ label: string; cmd: string }> = [
+  { label: 'git status', cmd: 'git status' },
+  { label: 'git diff --stat', cmd: 'git diff --stat' },
+  { label: 'pnpm test', cmd: 'pnpm test' },
+];
+
 export function TerminalView({
   ws,
   hosts,
   selectedHostId,
   theme,
   onSelectHost,
+  cwd,
+  cwdLabel,
+  pendingCommand,
+  onConsumePendingCommand,
+  onQuoteSelection,
+  compact = false,
 }: TerminalViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const activePtyIdRef = useRef<string | null>(null);
+
   const [ptyState, setPtyState] = useState<'idle' | 'open' | 'closed'>('idle');
+  const [openedCwd, setOpenedCwd] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [queuedCmd, setQueuedCmd] = useState<string | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
 
   const activeHosts = hosts.filter((h) => !h.revokedAt);
   const targetHost = activeHosts.find((h) => h.id === selectedHostId) ?? activeHosts[0] ?? null;
+  const targetHostId = targetHost?.id ?? null;
+  const resolvedCwd = (cwd && cwd.trim()) || targetHost?.cloneRoot || '';
 
-  const sendInputText = useCallback(
-    (text: string) => {
-      if (!ws || !targetHost || !activePtyIdRef.current) return;
-      const bytes = new TextEncoder().encode(text);
-      ws.send(
-        createWSFrame('pty.input', {
-          ptyId: activePtyIdRef.current,
-          hostId: targetHost.id,
-          dataBase64: bytesToBase64(bytes),
-        }),
-      );
-    },
-    [ws, targetHost],
-  );
+  // Keep latest ws/host in refs so host metric refreshes NEVER tear down xterm!
+  const wsRef = useRef(ws);
+  wsRef.current = ws;
+  const targetHostRef = useRef(targetHost);
+  targetHostRef.current = targetHost;
+
+  const sendInputText = useCallback((text: string) => {
+    const curWs = wsRef.current;
+    const curHost = targetHostRef.current;
+    if (!curWs || !curHost || !activePtyIdRef.current) return;
+    const bytes = new TextEncoder().encode(text);
+    curWs.send(
+      createWSFrame('pty.input', {
+        ptyId: activePtyIdRef.current,
+        hostId: curHost.id,
+        dataBase64: bytesToBase64(bytes),
+      }),
+    );
+  }, []);
 
   const closeCurrentPty = useCallback(() => {
     const ptyId = activePtyIdRef.current;
-    if (ptyId && ws && targetHost) {
-      ws.send(
+    const curWs = wsRef.current;
+    const curHost = targetHostRef.current;
+    if (ptyId && curWs && curHost) {
+      curWs.send(
         createWSFrame('pty.close', {
           ptyId,
-          hostId: targetHost.id,
+          hostId: curHost.id,
         }),
       );
     }
     activePtyIdRef.current = null;
     setPtyState('closed');
-  }, [ws, targetHost]);
+  }, []);
 
-  const openNewPty = useCallback(() => {
-    if (!ws || !targetHost) return;
-    if (!targetHost.online) {
-      setStatusNote(`主机 ${targetHost.name} 当前离线，无法打开远程终端。`);
-      return;
+  const openNewPty = useCallback(
+    (overrideCwd?: string) => {
+      const curWs = wsRef.current;
+      const curHost = targetHostRef.current;
+      if (!curWs || !curHost) return;
+      if (!curHost.online) {
+        setStatusNote(`主机 ${curHost.name} 当前离线，无法打开远程终端。`);
+        return;
+      }
+      if (activePtyIdRef.current) {
+        closeCurrentPty();
+      }
+
+      const desiredCwd = (overrideCwd ?? resolvedCwd).trim() || undefined;
+      const ptyId = `pty_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      activePtyIdRef.current = ptyId;
+      setPtyState('open');
+      setOpenedCwd(desiredCwd ?? null);
+      setStatusNote(null);
+
+      if (containerRef.current && containerRef.current.clientWidth > 0 && containerRef.current.clientHeight > 0) {
+        fitRef.current?.fit();
+      }
+      const cols = Math.max(40, termRef.current?.cols ?? 100);
+      const rows = Math.max(12, termRef.current?.rows ?? 28);
+      termRef.current?.reset();
+      termRef.current?.writeln(
+        `\x1b[36m[CC-AGENT] Connecting to ${curHost.name} (${curHost.os}/${curHost.arch})${desiredCwd ? ` · ${desiredCwd}` : ''}...\x1b[0m`,
+      );
+
+      curWs.send(
+        createWSFrame('pty.open', {
+          ptyId,
+          hostId: curHost.id,
+          cwd: desiredCwd,
+          cols,
+          rows,
+        }),
+      );
+      termRef.current?.focus();
+    },
+    [resolvedCwd, closeCurrentPty],
+  );
+
+  // Consume pending command sent from chat code blocks: show confirmation bar & auto-open PTY if idle/closed
+  const lastConsumedSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!pendingCommand || pendingCommand.seq === lastConsumedSeqRef.current) return;
+    lastConsumedSeqRef.current = pendingCommand.seq;
+    const text = pendingCommand.text.trim();
+    if (text) {
+      setQueuedCmd(text);
+      if (ptyState !== 'open' && targetHostRef.current?.online && wsRef.current) {
+        openNewPty();
+      }
     }
-    if (activePtyIdRef.current) {
-      closeCurrentPty();
-    }
+    onConsumePendingCommand?.();
+  }, [pendingCommand, ptyState, openNewPty, onConsumePendingCommand]);
 
-    const ptyId = `pty_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    activePtyIdRef.current = ptyId;
-    setPtyState('open');
-    setStatusNote(null);
-
-    fitRef.current?.fit();
-    const cols = termRef.current?.cols ?? 100;
-    const rows = termRef.current?.rows ?? 28;
-    termRef.current?.reset();
-    termRef.current?.writeln(`\x1b[36m[CC-AGENT] Connecting to ${targetHost.name} (${targetHost.os}/${targetHost.arch})...\x1b[0m`);
-
-    ws.send(
-      createWSFrame('pty.open', {
-        ptyId,
-        hostId: targetHost.id,
-        cwd: targetHost.cloneRoot || undefined,
-        cols,
-        rows,
-      }),
-    );
-    termRef.current?.focus();
-  }, [ws, targetHost, closeCurrentPty]);
-
+  // Initialize xterm cleanly ONLY when theme or selected host ID changes (never on host metrics!)
   useEffect(() => {
     if (!containerRef.current) return;
     const term = new Terminal({
       cursorBlink: true,
-      fontSize: 13,
+      fontSize: 12.5,
       fontFamily: "var(--font-mono), 'JetBrains Mono', ui-monospace, monospace",
       theme:
         theme === 'light'
@@ -148,30 +211,42 @@ export function TerminalView({
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(containerRef.current);
-    fitAddon.fit();
+    if (containerRef.current.clientWidth > 0 && containerRef.current.clientHeight > 0) {
+      fitAddon.fit();
+    }
 
     termRef.current = term;
     fitRef.current = fitAddon;
 
     const dataDisposable = term.onData((data) => {
-      if (!ws || !activePtyIdRef.current || !targetHost) return;
+      const curWs = wsRef.current;
+      const curHost = targetHostRef.current;
+      if (!curWs || !activePtyIdRef.current || !curHost) return;
       const bytes = new TextEncoder().encode(data);
-      ws.send(
+      curWs.send(
         createWSFrame('pty.input', {
           ptyId: activePtyIdRef.current,
-          hostId: targetHost.id,
+          hostId: curHost.id,
           dataBase64: bytesToBase64(bytes),
         }),
       );
     });
 
     const resizeObs = new ResizeObserver(() => {
-      fitAddon.fit();
-      if (ws && activePtyIdRef.current && targetHost) {
-        ws.send(
+      const el = containerRef.current;
+      if (!el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
+      try {
+        fitAddon.fit();
+      } catch {
+        return;
+      }
+      const curWs = wsRef.current;
+      const curHost = targetHostRef.current;
+      if (curWs && activePtyIdRef.current && curHost) {
+        curWs.send(
           createWSFrame('pty.resize', {
             ptyId: activePtyIdRef.current,
-            hostId: targetHost.id,
+            hostId: curHost.id,
             cols: term.cols,
             rows: term.rows,
           }),
@@ -187,8 +262,7 @@ export function TerminalView({
       termRef.current = null;
       fitRef.current = null;
     };
-    // Re-initialize terminal cleanly when theme or targetHost changes
-  }, [theme, ws, targetHost]);
+  }, [theme, targetHostId]);
 
   useEffect(() => {
     if (!ws) return;
@@ -225,37 +299,52 @@ export function TerminalView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [fullscreen]);
 
+  const cwdDrifted = Boolean(
+    ptyState === 'open' && resolvedCwd && openedCwd && resolvedCwd !== openedCwd,
+  );
+
+  const handleRunQuickCmd = (cmd: string) => {
+    if (ptyState === 'open' && activePtyIdRef.current) {
+      sendInputText(`${cmd}\r`);
+      termRef.current?.focus();
+    } else {
+      setQueuedCmd(cmd);
+      if (targetHost?.online && ws) {
+        openNewPty();
+      }
+    }
+  };
+
   return (
     <div
+      className="v3-terminal-shell"
       style={
         fullscreen
           ? {
               position: 'fixed',
               inset: 0,
-              zIndex: 60,
+              zIndex: 85,
               background: 'var(--bg)',
               padding: 14,
               display: 'flex',
               flexDirection: 'column',
-              gap: 10,
+              gap: 8,
             }
-          : { display: 'flex', flexDirection: 'column', gap: 12, height: 'calc(100vh - 96px)' }
+          : {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              height: compact ? '100%' : 'calc(100vh - 96px)',
+              minHeight: 0,
+            }
       }
     >
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: 10,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <strong style={{ color: 'var(--ink)', fontSize: 15 }}>远程交互终端 (PTY)</strong>
+      <div className="v3-terminal-header">
+        <div className="v3-terminal-header-left">
+          <TerminalIcon size={14} />
           <select
-            className="cc-input"
-            style={{ width: 220, height: 33 }}
+            className="cc-inline-select"
+            style={{ maxWidth: 165 }}
             value={targetHost?.id ?? ''}
             onChange={(e) => onSelectHost(e.target.value)}
             aria-label="选择目标宿主机"
@@ -265,7 +354,6 @@ export function TerminalView({
             ) : (
               activeHosts.map((h) => (
                 <option key={h.id} value={h.id}>
-                  {h.online ? '● ' : '○ '}
                   {h.name} ({h.os})
                 </option>
               ))
@@ -273,72 +361,164 @@ export function TerminalView({
           </select>
           <Badge tone={ptyState === 'open' ? 'green' : 'default'}>
             <StatusDot status={ptyState === 'open' ? 'online' : 'offline'} />
-            {ptyState === 'open' ? '终端会话已连接' : '未连接'}
+            {ptyState === 'open' ? '已连接' : '未连接'}
           </Badge>
         </div>
 
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div className="v3-terminal-header-right">
           <Button
             type="button"
             variant="primary"
             size="sm"
             disabled={!targetHost || !targetHost.online}
-            onClick={openNewPty}
+            onClick={() => openNewPty()}
           >
-            {ptyState === 'open' ? '重新连接' : '启动终端'}
+            {ptyState === 'open' ? '重开' : '启动终端'}
           </Button>
           {ptyState === 'open' && (
             <Button type="button" variant="danger" size="sm" onClick={closeCurrentPty}>
               断开
             </Button>
           )}
-          <Button type="button" size="sm" onClick={() => setFullscreen((v) => !v)}>
-            {fullscreen ? '退出全屏 (Esc)' : '全屏'}
+          <Button type="button" size="sm" variant="ghost" onClick={() => setFullscreen((v) => !v)}>
+            {fullscreen ? '退出全屏' : '全屏'}
           </Button>
         </div>
       </div>
+
+      {/* Exact Worktree / Repository CWD indicator */}
+      <div className="v3-terminal-cwd-bar">
+        <FolderIcon size={12} />
+        <span className="mono v3-terminal-cwd-path" title={resolvedCwd || '宿主机默认目录'}>
+          {cwdLabel ? `${cwdLabel} · ` : ''}
+          {openedCwd || resolvedCwd || '宿主机默认目录'}
+        </span>
+        {onQuoteSelection && (
+          <button
+            type="button"
+            className="cc-mini-btn"
+            title="将终端内鼠标选中的输出作为引用 Chip 插入对话框"
+            onClick={() => {
+              const sel = termRef.current?.getSelection()?.trim();
+              if (sel) {
+                onQuoteSelection(sel);
+              } else {
+                setStatusNote('请先在终端内拖拽选中一段输出文本，再点击引用。');
+              }
+            }}
+          >
+            引用选中输出
+          </button>
+        )}
+      </div>
+
+      {/* Non-destructive banner when switching threads while PTY stays alive in previous dir */}
+      {cwdDrifted && (
+        <div className="v3-terminal-drift-bar">
+          <span className="mono">
+            终端仍在旧目录运行（保留历史输出）· 新会话目录：{resolvedCwd}
+          </span>
+          <button
+            type="button"
+            className="cc-mini-btn"
+            onClick={() => openNewPty(resolvedCwd)}
+          >
+            <RefreshIcon size={11} /> 在新目录重开
+          </button>
+        </div>
+      )}
+
+      {/* Quick Command Confirmation Bar (from chat code blocks or quick triggers) */}
+      {queuedCmd && (
+        <div className="v3-terminal-cmd-bar">
+          <code className="mono v3-terminal-cmd-preview" title={queuedCmd}>
+            $ {queuedCmd}
+          </code>
+          <div className="v3-terminal-cmd-actions">
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              disabled={ptyState !== 'open'}
+              onClick={() => {
+                sendInputText(`${queuedCmd}\r`);
+                setQueuedCmd(null);
+                termRef.current?.focus();
+              }}
+            >
+              <PlayIcon size={11} /> 立即执行 ⏎
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={ptyState !== 'open'}
+              onClick={() => {
+                sendInputText(queuedCmd);
+                setQueuedCmd(null);
+                termRef.current?.focus();
+              }}
+            >
+              仅填入
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setQueuedCmd(null)}>
+              取消
+            </Button>
+          </div>
+        </div>
+      )}
 
       {statusNote && <Banner tone="amber">{statusNote}</Banner>}
 
       <div
         ref={containerRef}
+        className="v3-terminal-stage"
         style={{
-          flex: 1,
-          minHeight: 300,
-          borderRadius: 10,
-          border: '1px solid var(--line)',
           background: theme === 'light' ? '#f5f7fa' : '#101318',
-          padding: 8,
-          overflow: 'hidden',
         }}
       />
 
-      {/* Mobile & Touch quick control key toolbar */}
-      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }} aria-label="终端快捷控制键">
-        {MOBILE_KEYS.map((k) => (
+      {/* Quick project commands + touch control key toolbar */}
+      <div className="v3-terminal-footer">
+        <div className="v3-terminal-quick-row" aria-label="常用快捷命令">
+          {QUICK_COMMANDS.map((item) => (
+            <button
+              key={item.cmd}
+              type="button"
+              className="v3-terminal-quick-chip mono"
+              disabled={!targetHost?.online}
+              onClick={() => handleRunQuickCmd(item.cmd)}
+            >
+              $ {item.label}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }} aria-label="终端快捷控制键">
+          {MOBILE_KEYS.map((k) => (
+            <Button
+              key={k.label}
+              type="button"
+              size="sm"
+              disabled={ptyState !== 'open'}
+              onClick={() => {
+                sendInputText(k.seq);
+                termRef.current?.focus();
+              }}
+            >
+              <span className="mono">{k.label}</span>
+            </Button>
+          ))}
           <Button
-            key={k.label}
             type="button"
             size="sm"
-            disabled={ptyState !== 'open'}
             onClick={() => {
-              sendInputText(k.seq);
+              termRef.current?.clear();
               termRef.current?.focus();
             }}
           >
-            <span className="mono">{k.label}</span>
+            清屏
           </Button>
-        ))}
-        <Button
-          type="button"
-          size="sm"
-          onClick={() => {
-            termRef.current?.clear();
-            termRef.current?.focus();
-          }}
-        >
-          清屏
-        </Button>
+        </div>
       </div>
     </div>
   );

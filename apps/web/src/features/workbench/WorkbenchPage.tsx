@@ -11,6 +11,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
 } from 'react';
 import {
   EditPenIcon,
@@ -72,10 +73,24 @@ import {
 } from './ConversationTimeline';
 import { matchExternalToProject, type WorkbenchSelection } from './sessionGrouping';
 import {
+  formatFileRangeChip,
   WorkspaceInspectorDock,
   type InspectorTab,
   type InspectorTarget,
 } from './WorkspaceInspectorDock';
+
+const DOCK_WIDTH_STORAGE_KEY = 'cc_dock_w_v3';
+
+function loadSavedDockWidth(): number {
+  try {
+    const raw = localStorage.getItem(DOCK_WIDTH_STORAGE_KEY);
+    const n = raw ? Number(raw) : NaN;
+    if (Number.isFinite(n) && n >= 320 && n <= 780) return Math.round(n);
+  } catch {
+    // ignore
+  }
+  return 396;
+}
 
 const TIMELINE_VIS_STORAGE_KEY = 'cc_v3_timeline_vis';
 const PLAN_MODE_STORAGE_PREFIX = 'cc_plan_mode_v1:';
@@ -228,6 +243,12 @@ export function WorkbenchPage({
     typeof window !== 'undefined' ? window.innerWidth > 920 : true,
   );
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
+  const [dockWidth, setDockWidth] = useState<number>(loadSavedDockWidth);
+  const [dockWide, setDockWide] = useState(false);
+  const [pendingTerminalCommand, setPendingTerminalCommand] = useState<{
+    text: string;
+    seq: number;
+  } | null>(null);
   const [timelineMode, setTimelineMode] = useState<TimelineViewMode>(loadStoredTimelineMode);
   const [requestedPreview, setRequestedPreview] = useState<{ path: string; line?: number } | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
@@ -1351,10 +1372,47 @@ export function WorkbenchPage({
 
   const handleRunCommandInTerminal = useCallback(
     (command: string) => {
-      void navigator.clipboard?.writeText(command);
+      const clean = command.trim();
+      if (!clean) return;
+      void navigator.clipboard?.writeText(clean);
       setInspectorOpen(true);
       setInspectorTab('terminal');
-      showTransientNotice('已打开终端并复制命令，按 ⌘V / Ctrl+V 粘贴执行');
+      setPendingTerminalCommand((prev) => ({ text: clean, seq: (prev?.seq ?? 0) + 1 }));
+      showTransientNotice('已在右侧终端载入命令确认条（同时已复制到剪贴板）');
+    },
+    [showTransientNotice],
+  );
+
+  const handleChangeDockWidth = useCallback((nextWidth: number) => {
+    const clamped = Math.max(320, Math.min(780, Math.round(nextWidth)));
+    setDockWidth(clamped);
+    try {
+      localStorage.setItem(DOCK_WIDTH_STORAGE_KEY, String(clamped));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleCiteFileRange = useCallback(
+    (payload: { filePath: string; startLine: number; endLine?: number; snippet: string }) => {
+      const info = formatFileRangeChip(payload.filePath, payload.startLine, payload.endLine);
+      const rand = Math.random().toString(36).slice(2, 7);
+      const chipValue = payload.snippet.trim()
+        ? `${info.citation}\n\`\`\`\n${payload.snippet}\n\`\`\``
+        : info.citation;
+      setChips((prev) =>
+        [
+          ...prev,
+          {
+            id: `cite-${Date.now()}-${rand}`,
+            kind: 'file' as const,
+            label: info.label,
+            value: chipValue.slice(0, 3800),
+          },
+        ].slice(0, 12),
+      );
+      showTransientNotice(`已引用 ${info.label} 到输入框`);
+      composerApiRef.current?.focus();
     },
     [showTransientNotice],
   );
@@ -1461,8 +1519,18 @@ export function WorkbenchPage({
     );
   }
 
+  const workspaceStyle = useMemo<CSSProperties | undefined>(() => {
+    if (!inspectorOpen) return undefined;
+    return {
+      '--cc-dock-w': dockWide ? 'min(50vw, 840px)' : `${dockWidth}px`,
+    } as CSSProperties;
+  }, [inspectorOpen, dockWide, dockWidth]);
+
   return (
-    <div className={`cc-ide-workspace ${inspectorOpen ? '' : 'dock-collapsed'}`}>
+    <div
+      className={`cc-ide-workspace ${inspectorOpen ? '' : 'dock-collapsed'}`}
+      style={workspaceStyle}
+    >
       {/* CENTER COLUMN: Unified Session Header + Rich Markdown Feed + Full Bottom Composer */}
       <section className="cc-center-pane">
         {composerMode === 'task' && activeTask ? (
@@ -2220,34 +2288,41 @@ export function WorkbenchPage({
         </div>
       </section>
 
-      {/* RIGHT COLUMN: Contextual Multi-Tab Inspector Dock */}
-      {inspectorOpen && (
-        <WorkspaceInspectorDock
-          activeTab={inspectorTab}
-          onTabChange={setInspectorTab}
-          onCollapse={() => setInspectorOpen(false)}
-          target={inspectorTarget}
-          checkpoints={checkpoints}
-          rewindDrawerRequestSeq={rewindRequestSeq}
-          requestedTurnSeq={requestedTurnSeq}
-          requestedPreview={requestedPreview}
-          onClearRequestedPreview={() => setRequestedPreview(null)}
-          onAttachReviewComments={handleAttachReviewComments}
-          onFilesLoaded={handleFilesLoaded}
-          onZoomImage={handleZoomImage}
-          hosts={hosts}
-          selectedHostId={selectedHostId}
-          tasks={tasks}
-          ws={ws}
-          theme={theme}
-          onSelectHost={onSelectHost}
-          onRefreshDetail={onRefreshDetail}
-          onOpenFullDiff={onOpenDiffReview}
-          onOpenPlanApproval={onOpenPlanApproval}
-          onOpenTimeline={onOpenTimeline}
-          onSelectTask={(tid) => onSelectSession({ kind: 'task', id: tid })}
-        />
-      )}
+      {/* RIGHT COLUMN: Contextual Multi-Tab Inspector Dock (stays mounted so live PTY survives collapse) */}
+      <WorkspaceInspectorDock
+        hidden={!inspectorOpen}
+        activeTab={inspectorTab}
+        onTabChange={setInspectorTab}
+        onCollapse={() => setInspectorOpen(false)}
+        dockWidth={dockWidth}
+        dockWide={dockWide}
+        onChangeDockWidth={handleChangeDockWidth}
+        onToggleDockWide={() => setDockWide((v) => !v)}
+        target={inspectorTarget}
+        checkpoints={checkpoints}
+        rewindDrawerRequestSeq={rewindRequestSeq}
+        requestedTurnSeq={requestedTurnSeq}
+        requestedPreview={requestedPreview}
+        onClearRequestedPreview={() => setRequestedPreview(null)}
+        pendingTerminalCommand={pendingTerminalCommand}
+        onConsumePendingTerminalCommand={() => setPendingTerminalCommand(null)}
+        onCiteFileRange={handleCiteFileRange}
+        onQuoteTerminalOutput={(text) => handleQuoteText(text)}
+        onAttachReviewComments={handleAttachReviewComments}
+        onFilesLoaded={handleFilesLoaded}
+        onZoomImage={handleZoomImage}
+        hosts={hosts}
+        selectedHostId={selectedHostId}
+        tasks={tasks}
+        ws={ws}
+        theme={theme}
+        onSelectHost={onSelectHost}
+        onRefreshDetail={onRefreshDetail}
+        onOpenFullDiff={onOpenDiffReview}
+        onOpenPlanApproval={onOpenPlanApproval}
+        onOpenTimeline={onOpenTimeline}
+        onSelectTask={(tid) => onSelectSession({ kind: 'task', id: tid })}
+      />
 
       {/* Full-Screen Image Lightbox Modal */}
       {lightbox && (

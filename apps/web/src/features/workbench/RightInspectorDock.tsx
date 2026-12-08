@@ -1,5 +1,17 @@
 import type { GitDiffFile, HarnessKind } from '@cc-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { highlightCodeHtml } from '../../components/ui/CodeHighlight';
+import {
+  CheckIcon,
+  CloseIcon,
+  ColumnsIcon,
+  FileCodeIcon,
+  FileTextIcon,
+  FolderIcon,
+  ImageIcon,
+  RefreshIcon,
+  RewindIcon,
+} from '../../components/ui/icons';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import {
@@ -54,16 +66,137 @@ export function formatQuotaCountdown(resetAt?: string | null, nowMs = Date.now()
   return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
 }
 
+const NOISE_DIFF_PATTERNS: ReadonlyArray<RegExp> = [
+  /(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lockb?|go\.sum|Cargo\.lock|poetry\.lock|Gemfile\.lock|composer\.lock)$/i,
+  /(?:^|\/)(?:__tests__|__snapshots__|__mocks__)\//i,
+  /\.(?:test|spec)\.[cm]?[jt]sx?$/i,
+  /_test\.go$/i,
+  /\.snap$/i,
+  /\.min\.(?:js|css)$/i,
+  /\.map$/i,
+];
+
+export function isNoiseDiffFile(filePath: string): boolean {
+  const clean = filePath.replace(/\\/g, '/').trim();
+  if (!clean) return false;
+  return NOISE_DIFF_PATTERNS.some((re) => re.test(clean));
+}
+
+export function formatFileRangeChip(
+  filePath: string,
+  startLine: number,
+  endLine?: number,
+): { label: string; rangeText: string; citation: string } {
+  const norm = normalizeLineRange(startLine, endLine ?? startLine);
+  const rangeText =
+    norm.endLine && norm.endLine > norm.startLine
+      ? `L${norm.startLine}–L${norm.endLine}`
+      : `L${norm.startLine}`;
+  const base = filePath.split('/').pop() || filePath;
+  const citation =
+    norm.endLine && norm.endLine > norm.startLine
+      ? `@${filePath}:${norm.startLine}-${norm.endLine}`
+      : `@${filePath}:${norm.startLine}`;
+  return {
+    label: `${base}:${rangeText}`,
+    rangeText,
+    citation,
+  };
+}
+
+export function inferHighlightLang(filePath: string): string {
+  const clean = filePath.replace(/\\/g, '/').trim();
+  const base = (clean.split('/').pop() || '').toLowerCase();
+  if (base === 'dockerfile' || base.startsWith('dockerfile.')) return 'dockerfile';
+  const dot = base.lastIndexOf('.');
+  if (dot < 0) return '';
+  const ext = base.slice(dot + 1);
+  const map: Record<string, string> = {
+    ts: 'typescript',
+    tsx: 'typescript',
+    mts: 'typescript',
+    cts: 'typescript',
+    js: 'javascript',
+    jsx: 'javascript',
+    mjs: 'javascript',
+    cjs: 'javascript',
+    json: 'json',
+    jsonc: 'json',
+    sh: 'bash',
+    bash: 'bash',
+    zsh: 'bash',
+    py: 'python',
+    go: 'go',
+    rs: 'rust',
+    yml: 'yaml',
+    yaml: 'yaml',
+    css: 'css',
+    scss: 'css',
+    html: 'xml',
+    htm: 'xml',
+    xml: 'xml',
+    svg: 'xml',
+    vue: 'xml',
+    sql: 'sql',
+    md: 'markdown',
+    mdx: 'markdown',
+    diff: 'diff',
+    patch: 'diff',
+    java: 'java',
+    ps1: 'powershell',
+    toml: 'ini',
+    ini: 'ini',
+    conf: 'ini',
+    cfg: 'ini',
+  };
+  return map[ext] || '';
+}
+
+export function splitHighlightedHtmlLines(html: string): string[] {
+  const rawLines = html.split('\n');
+  const openStack: string[] = [];
+  return rawLines.map((rawLine) => {
+    const prefix = openStack.join('');
+    const tagRe = /<span\b[^>]*>|<\/span>/g;
+    let m: RegExpExecArray | null;
+    while ((m = tagRe.exec(rawLine)) !== null) {
+      if (m[0] === '</span>') {
+        openStack.pop();
+      } else {
+        openStack.push(m[0]);
+      }
+    }
+    const suffix = '</span>'.repeat(openStack.length);
+    return `${prefix}${rawLine}${suffix}`;
+  });
+}
+
+const DEFAULT_DIFF_VISIBLE_LINES = 300;
+
 export interface RightInspectorDockProps {
   activeTab: InspectorTab;
   onTabChange: (tab: InspectorTab) => void;
   onCollapse: () => void;
+  hidden?: boolean;
+  dockWidth?: number;
+  dockWide?: boolean;
+  onChangeDockWidth?: (nextWidth: number) => void;
+  onToggleDockWide?: () => void;
   target: InspectorTarget;
   checkpoints?: ThreadCheckpointItem[];
   rewindDrawerRequestSeq?: number;
   requestedTurnSeq?: { turnSeq: number; seq: number } | null;
   requestedPreview?: { path: string; line?: number } | null;
   onClearRequestedPreview?: () => void;
+  pendingTerminalCommand?: { text: string; seq: number } | null;
+  onConsumePendingTerminalCommand?: () => void;
+  onCiteFileRange?: (payload: {
+    filePath: string;
+    startLine: number;
+    endLine?: number;
+    snippet: string;
+  }) => void;
+  onQuoteTerminalOutput?: (text: string) => void;
   onAttachReviewComments?: (comments: TaskDetailResponse['comments']) => void;
   onFilesLoaded?: (paths: string[]) => void;
   onZoomImage?: (src: string, alt?: string) => void;
@@ -98,12 +231,21 @@ export function RightInspectorDock({
   activeTab,
   onTabChange,
   onCollapse,
+  hidden = false,
+  dockWidth = 396,
+  dockWide = false,
+  onChangeDockWidth,
+  onToggleDockWide,
   target,
   checkpoints: propCheckpoints,
   rewindDrawerRequestSeq = 0,
   requestedTurnSeq = null,
   requestedPreview,
   onClearRequestedPreview,
+  pendingTerminalCommand = null,
+  onConsumePendingTerminalCommand,
+  onCiteFileRange,
+  onQuoteTerminalOutput,
   onAttachReviewComments,
   onFilesLoaded,
   onZoomImage,
@@ -126,6 +268,8 @@ export function RightInspectorDock({
   const [filesLoading, setFilesLoading] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
   const [fileFilter, setFileFilter] = useState('');
+  const [remoteSearchEntries, setRemoteSearchEntries] = useState<ProjectFileEntry[] | null>(null);
+  const [remoteSearching, setRemoteSearching] = useState(false);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState<{
     path: string;
@@ -141,15 +285,30 @@ export function RightInspectorDock({
   const [copied, setCopied] = useState(false);
   const [pendingScrollLine, setPendingScrollLine] = useState<number | null>(null);
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
+  const [codeSelectRange, setCodeSelectRange] = useState<{
+    filePath: string;
+    startLine: number;
+    endLine?: number;
+  } | null>(null);
   const fileCodePreRef = useRef<HTMLPreElement | null>(null);
 
-  // Code Review inline diff, multi-line annotation, Commit/PR & Rewind state
+  // Persistent terminal mount flag (keeps live PTY across tab switches)
+  const [terminalMounted, setTerminalMounted] = useState(() => activeTab === 'terminal');
+
+  // Code Review inline diff, multi-line annotation, viewed/noise filtering, Commit/PR & Rewind state
   const [diffScope, setDiffScope] = useState<'working' | 'turn'>('working');
   const [selectedTurnSeq, setSelectedTurnSeq] = useState<number | null>(null);
   const [diffFiles, setDiffFiles] = useState<GitDiffFile[]>([]);
   const [diffStats, setDiffStats] = useState({ add: 0, del: 0 });
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
+  const [hideNoiseFiles, setHideNoiseFiles] = useState(false);
+  const [viewedFiles, setViewedFiles] = useState<Record<string, boolean>>({});
+  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
+  const [expandedDiffLines, setExpandedDiffLines] = useState<Record<string, boolean>>({});
+  const [confirmMergeArm, setConfirmMergeArm] = useState(false);
+  const mergeConfirmTimerRef = useRef<number | null>(null);
+  const diffCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [draftRange, setDraftRange] = useState<{
     filePath: string;
     startLine: number;
@@ -197,6 +356,13 @@ export function RightInspectorDock({
       : target.kind === 'external'
         ? target.session.cwd || target.project?.repoPath || ''
         : target.project?.repoPath || '';
+
+  // Mount terminal once first opened or triggered by pending command, and keep alive across tab switches
+  useEffect(() => {
+    if (activeTab === 'terminal' || pendingTerminalCommand) {
+      setTerminalMounted(true);
+    }
+  }, [activeTab, pendingTerminalCommand]);
 
   // Open Rewind drawer when triggered from header button
   useEffect(() => {
@@ -345,7 +511,13 @@ export function RightInspectorDock({
     setFileError(null);
     setFilesError(null);
     setFileFilter('');
+    setRemoteSearchEntries(null);
+    setCodeSelectRange(null);
     setDraftRange(null);
+    setViewedFiles({});
+    setCollapsedFiles({});
+    setExpandedDiffLines({});
+    setConfirmMergeArm(false);
     setCommitDrawerOpen(false);
     setPrDrawerOpen(false);
     setConfirmRewindTarget(null);
@@ -405,6 +577,43 @@ export function RightInspectorDock({
     };
   }, [pendingScrollLine, fileLoading, fileContent]);
 
+  // Debounced repo-wide search via tasksApi.searchFiles / projectsApi.searchFiles when typing in file filter
+  useEffect(() => {
+    const q = fileFilter.trim();
+    if (q.length < 2) {
+      setRemoteSearchEntries(null);
+      setRemoteSearching(false);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setRemoteSearching(true);
+      try {
+        let items: Array<{ path: string }> = [];
+        if (target.kind === 'task') {
+          const res = await tasksApi.searchFiles(target.task.id, q, 60);
+          items = res.items ?? [];
+        } else if (target.project) {
+          const res = await projectsApi.searchFiles(target.project.id, q, 60);
+          items = res.items ?? [];
+        }
+        if (!cancelled && items.length > 0) {
+          setRemoteSearchEntries(items.map((m) => ({ path: m.path, isDir: false, size: 0 })));
+        } else if (!cancelled) {
+          setRemoteSearchEntries(null);
+        }
+      } catch {
+        if (!cancelled) setRemoteSearchEntries(null);
+      } finally {
+        if (!cancelled) setRemoteSearching(false);
+      }
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [fileFilter, target]);
+
   // Load inline git diff when Diff tab is active on a Task
   useEffect(() => {
     if (activeTab !== 'diff' || target.kind !== 'task') return;
@@ -412,13 +621,19 @@ export function RightInspectorDock({
   }, [activeTab, targetKey, loadDiffNow]);
 
   const visibleEntries = useMemo(() => {
+    const q = fileFilter.trim().toLowerCase();
+    if (q) {
+      if (remoteSearchEntries && remoteSearchEntries.length > 0) {
+        return remoteSearchEntries.slice(0, 200);
+      }
+      const cleanEntries = entries.filter(
+        (f) => f.path !== '.git' && !f.path.endsWith('/.git') && !f.path.startsWith('.git/'),
+      );
+      return cleanEntries.filter((f) => f.path.toLowerCase().includes(q)).slice(0, 200);
+    }
     const cleanEntries = entries.filter(
       (f) => f.path !== '.git' && !f.path.endsWith('/.git') && !f.path.startsWith('.git/'),
     );
-    const q = fileFilter.trim().toLowerCase();
-    if (q) {
-      return cleanEntries.filter((f) => f.path.toLowerCase().includes(q)).slice(0, 200);
-    }
     const prefix = subPath ? `${subPath.replace(/\/+$/, '')}/` : '';
     const immediate: ProjectFileEntry[] = [];
     const seen = new Set<string>();
@@ -445,7 +660,7 @@ export function RightInspectorDock({
       return a.path.localeCompare(b.path);
     });
     return immediate;
-  }, [entries, subPath, fileFilter]);
+  }, [entries, subPath, fileFilter, remoteSearchEntries]);
 
   const breadcrumbs = subPath ? subPath.split('/').filter(Boolean) : [];
   const childTasks = useMemo(
@@ -641,8 +856,112 @@ export function RightInspectorDock({
       ? `data:image/svg+xml;utf8,${encodeURIComponent(fileContent.content)}`
       : null;
 
+  const highlightedFileLines = useMemo<string[] | null>(() => {
+    if (!fileContent || fileContent.isBase64 || isBinaryImageFile) return null;
+    if ((isMarkdownFile || isSvgFile) && renderMd) return null;
+    const lang = inferHighlightLang(fileContent.path);
+    if (!lang) return null;
+    const html = highlightCodeHtml(fileContent.content, lang);
+    return html ? splitHighlightedHtmlLines(html) : null;
+  }, [fileContent, isBinaryImageFile, isMarkdownFile, isSvgFile, renderMd]);
+
+  const rawFileLines = useMemo(
+    () => (fileContent && !fileContent.isBase64 ? (fileContent.content || '（空文件）').split('\n') : []),
+    [fileContent],
+  );
+
+  const terminalCwd =
+    target.kind === 'task'
+      ? target.task.worktreePath || target.project?.repoPath || null
+      : target.kind === 'external'
+        ? target.session.cwd || target.project?.repoPath || null
+        : target.project?.repoPath || null;
+
+  const terminalCwdLabel =
+    target.kind === 'task'
+      ? target.project?.name || (target.task.branchName ? `branch:${target.task.branchName}` : null)
+      : target.kind === 'external'
+        ? target.project?.name || null
+        : target.project?.name || null;
+
+  const noiseDiffCount = useMemo(
+    () => diffFiles.filter((f) => isNoiseDiffFile(f.path)).length,
+    [diffFiles],
+  );
+
+  const visibleDiffFiles = useMemo(
+    () => (hideNoiseFiles ? diffFiles.filter((f) => !isNoiseDiffFile(f.path)) : diffFiles),
+    [diffFiles, hideNoiseFiles],
+  );
+
+  const handleCodeLineClick = (lineNum: number, shiftKey: boolean) => {
+    if (!selectedFile || lineNum <= 0) return;
+    if (shiftKey && codeSelectRange && codeSelectRange.filePath === selectedFile) {
+      const norm = normalizeLineRange(codeSelectRange.startLine, lineNum);
+      setCodeSelectRange({
+        filePath: selectedFile,
+        startLine: norm.startLine,
+        endLine: norm.endLine,
+      });
+    } else {
+      setCodeSelectRange({ filePath: selectedFile, startLine: lineNum });
+    }
+  };
+
+  const handleCiteSelectedCode = () => {
+    if (!codeSelectRange || !fileContent || !onCiteFileRange) return;
+    const lines = fileContent.content.split('\n');
+    const startIdx = Math.max(0, codeSelectRange.startLine - 1);
+    const endIdx = Math.min(lines.length, codeSelectRange.endLine ?? codeSelectRange.startLine);
+    const snippet = lines.slice(startIdx, endIdx).join('\n').slice(0, 3500);
+    onCiteFileRange({
+      filePath: codeSelectRange.filePath,
+      startLine: codeSelectRange.startLine,
+      endLine: codeSelectRange.endLine,
+      snippet,
+    });
+    setCodeSelectRange(null);
+  };
+
+  const startResizeDock = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!onChangeDockWidth) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = dockWidth;
+    const onMove = (mv: MouseEvent) => {
+      const delta = startX - mv.clientX;
+      const next = Math.max(320, Math.min(780, Math.round(startW + delta)));
+      onChangeDockWidth(next);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
   return (
-    <aside className="cc-dock" aria-label="右侧详情、Diff 审查与检查点面板">
+    <aside
+      className={`cc-dock ${hidden ? 'is-hidden' : ''}`}
+      data-workspace-area="inspector"
+      aria-label="右侧详情、Diff 审查与检查点面板"
+      aria-hidden={hidden || undefined}
+    >
+      {onChangeDockWidth && !dockWide && (
+        <div
+          className="v3-dock-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整右侧检查器宽度"
+          title="拖拽调整右侧面板宽度（320px–780px）"
+          onMouseDown={startResizeDock}
+        />
+      )}
       <div className="cc-dock-tabs">
         <button
           type="button"
@@ -687,13 +1006,25 @@ export function RightInspectorDock({
           终端
         </button>
         <span style={{ flex: 1 }} />
+        {onToggleDockWide && (
+          <button
+            type="button"
+            className={`cc-dock-close ${dockWide ? 'active' : ''}`}
+            onClick={onToggleDockWide}
+            title={dockWide ? '退出宽屏审查模式' : '切换宽屏审查模式 (50%)'}
+            aria-label={dockWide ? '退出宽屏审查模式' : '切换宽屏审查模式'}
+          >
+            <ColumnsIcon size={13} />
+          </button>
+        )}
         <button
           type="button"
           className="cc-dock-close"
           onClick={onCollapse}
-          title="收起右侧面板"
+          title="收起右侧面板 (⌘\)"
+          aria-label="收起右侧面板"
         >
-          ✕
+          <CloseIcon size={13} />
         </button>
       </div>
 
@@ -728,8 +1059,17 @@ export function RightInspectorDock({
                   className="cc-input cc-dock-filter"
                   value={fileFilter}
                   onChange={(e) => setFileFilter(e.target.value)}
-                  placeholder="过滤文件名..."
+                  placeholder="全仓模糊搜索文件..."
                 />
+                {fileFilter.trim().length >= 2 && (
+                  <div className="v3-dock-search-hint">
+                    {remoteSearching
+                      ? '全仓检索中…'
+                      : remoteSearchEntries
+                        ? `全仓命中 ${remoteSearchEntries.length} 个文件`
+                        : `本地目录匹配 ${visibleEntries.length} 项`}
+                  </div>
+                )}
                 {subPath && !fileFilter && (
                   <div className="cc-dock-crumbs">
                     <button type="button" onClick={() => navigateFolder('')}>
@@ -790,14 +1130,16 @@ export function RightInspectorDock({
                           }}
                         >
                           <span className="cc-tree-name mono">
-                            <span style={{ color: entry.isDir ? 'var(--amber)' : 'var(--dim)' }}>
-                              {entry.isDir
-                                ? '📁'
-                                : /\.(?:png|jpg|jpeg|gif|webp|svg|bmp|ico)$/i.test(entry.path)
-                                  ? '🖼'
-                                  : '📄'}
-                            </span>{' '}
-                            {name}
+                            <span className="v3-tree-icon" style={{ color: entry.isDir ? 'var(--amber)' : 'var(--dim)' }}>
+                              {entry.isDir ? (
+                                <FolderIcon size={12} />
+                              ) : /\.(?:png|jpg|jpeg|gif|webp|svg|bmp|ico)$/i.test(entry.path) ? (
+                                <ImageIcon size={12} />
+                              ) : (
+                                <FileCodeIcon size={12} />
+                              )}
+                            </span>
+                            <span className="v3-tree-label">{name}</span>
                           </span>
                         </button>
                       );
@@ -828,6 +1170,25 @@ export function RightInspectorDock({
                         >
                           {renderMd ? '源码' : '渲染'}
                         </button>
+                      )}
+                      {codeSelectRange && codeSelectRange.filePath === selectedFile && onCiteFileRange && (
+                        <>
+                          <button
+                            type="button"
+                            className="cc-mini-btn v3-cite-range-btn"
+                            onClick={handleCiteSelectedCode}
+                            title="将选中的代码行范围及代码摘录挂载到输入框"
+                          >
+                            引用 {formatFileRangeChip(selectedFile, codeSelectRange.startLine, codeSelectRange.endLine).rangeText} 到对话
+                          </button>
+                          <button
+                            type="button"
+                            className="cc-mini-btn"
+                            onClick={() => setCodeSelectRange(null)}
+                          >
+                            清除
+                          </button>
+                        </>
                       )}
                       {fileContent && !isBinaryImageFile && (
                         <button
@@ -891,18 +1252,48 @@ export function RightInspectorDock({
                             />
                           </div>
                         ) : (
-                          <pre ref={fileCodePreRef} className="cc-file-code mono">
-                            {(fileContent.content || '（空文件）').split('\n').map((line, i) => (
-                              <div
-                                key={i}
-                                data-line={i + 1}
-                                className={`cc-file-line ${highlightedLine === i + 1 ? 'v3-line-target' : ''}`}
-                              >
-                                <span className="cc-file-ln">{i + 1}</span>
-                                <span className="cc-file-txt">{line || ' '}</span>
+                          <>
+                            {onCiteFileRange && !codeSelectRange && (
+                              <div className="v3-file-cite-hint">
+                                点击行号或 <strong>Shift + 点击</strong> 框选多行，一键引用代码片段到对话
                               </div>
-                            ))}
-                          </pre>
+                            )}
+                            <pre ref={fileCodePreRef} className="cc-file-code mono hljs">
+                              {rawFileLines.map((line, i) => {
+                                const ln = i + 1;
+                                const isRangeSelected = Boolean(
+                                  codeSelectRange &&
+                                    codeSelectRange.filePath === selectedFile &&
+                                    ln >= codeSelectRange.startLine &&
+                                    ln <= (codeSelectRange.endLine ?? codeSelectRange.startLine),
+                                );
+                                const htmlLine = highlightedFileLines?.[i];
+                                return (
+                                  <div
+                                    key={i}
+                                    data-line={ln}
+                                    className={`cc-file-line ${highlightedLine === ln ? 'v3-line-target' : ''} ${isRangeSelected ? 'v3-code-line-selected' : ''}`}
+                                    onClick={(e) => handleCodeLineClick(ln, e.shiftKey)}
+                                  >
+                                    <span
+                                      className="cc-file-ln"
+                                      title={`点击选中 L${ln}，Shift+点击框选多行`}
+                                    >
+                                      {ln}
+                                    </span>
+                                    {htmlLine !== undefined ? (
+                                      <span
+                                        className="cc-file-txt"
+                                        dangerouslySetInnerHTML={{ __html: htmlLine || ' ' }}
+                                      />
+                                    ) : (
+                                      <span className="cc-file-txt">{line || ' '}</span>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </pre>
+                          </>
                         )}
                       </>
                     ) : null}
@@ -962,20 +1353,31 @@ export function RightInspectorDock({
                 </div>
 
                 <div className="v3-diff-toolbar-right">
+                  {noiseDiffCount > 0 && (
+                    <button
+                      type="button"
+                      className={`cc-mini-btn ${hideNoiseFiles ? 'active' : ''}`}
+                      title="隐藏测试文件、锁文件与生成产物以专注核心逻辑"
+                      onClick={() => setHideNoiseFiles((v) => !v)}
+                    >
+                      {hideNoiseFiles ? `已隐藏测试/锁 (${noiseDiffCount})` : `隐藏测试/锁 (${noiseDiffCount})`}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="cc-mini-btn"
                     disabled={diffLoading}
                     onClick={() => void loadDiffNow()}
+                    title="刷新实时 Diff"
                   >
-                    {diffLoading ? '…' : '↻ 刷新'}
+                    <RefreshIcon size={11} className={diffLoading ? 'v3-spin-icon' : ''} /> 刷新
                   </button>
                   <button
                     type="button"
                     className={`cc-mini-btn ${rewindOpen ? 'active' : ''}`}
                     onClick={() => setRewindOpen((v) => !v)}
                   >
-                    ⏪ 检查点 ({checkpoints.length})
+                    <RewindIcon size={11} /> 检查点 ({checkpoints.length})
                   </button>
                   <button type="button" className="cc-mini-btn" onClick={onOpenFullDiff}>
                     全屏分栏
@@ -1053,11 +1455,29 @@ export function RightInspectorDock({
                   <Button
                     type="button"
                     size="sm"
-                    variant="ghost"
+                    variant={confirmMergeArm ? 'danger' : 'ghost'}
                     disabled={diffActionBusy}
-                    onClick={() => void handleMergeInline()}
+                    onClick={() => {
+                      if (!confirmMergeArm) {
+                        setConfirmMergeArm(true);
+                        if (mergeConfirmTimerRef.current !== null) {
+                          window.clearTimeout(mergeConfirmTimerRef.current);
+                        }
+                        mergeConfirmTimerRef.current = window.setTimeout(() => {
+                          setConfirmMergeArm(false);
+                          mergeConfirmTimerRef.current = null;
+                        }, 3500);
+                        return;
+                      }
+                      if (mergeConfirmTimerRef.current !== null) {
+                        window.clearTimeout(mergeConfirmTimerRef.current);
+                        mergeConfirmTimerRef.current = null;
+                      }
+                      setConfirmMergeArm(false);
+                      void handleMergeInline();
+                    }}
                   >
-                    合并回 {activeTask.baseBranch}
+                    {confirmMergeArm ? `确认合并回 ${activeTask.baseBranch}？` : `合并回 ${activeTask.baseBranch}`}
                   </Button>
                 )}
               </div>
@@ -1271,163 +1691,243 @@ export function RightInspectorDock({
                 <div style={{ fontSize: 12, color: 'var(--dim)' }}>正在计算实时 Git Diff…</div>
               ) : diffError ? (
                 <Banner tone="error">{diffError}</Banner>
-              ) : diffFiles.length === 0 ? (
+              ) : visibleDiffFiles.length === 0 ? (
                 <div style={{ fontSize: 12.5, color: 'var(--dim)', padding: '12px 4px' }}>
-                  {diffScope === 'turn' ? '该检查点本轮无新增文件改动。' : '当前 worktree 暂无未提交改动。'}
+                  {diffFiles.length > 0 && hideNoiseFiles
+                    ? `当前 ${diffFiles.length} 个改动均为测试/锁文件，点击上方按钮可取消隐藏。`
+                    : diffScope === 'turn'
+                      ? '该检查点本轮无新增文件改动。'
+                      : '当前 worktree 暂无未提交改动。'}
                 </div>
               ) : (
-                diffFiles.map((f) => {
-                  const fileComments = (activeDetail?.comments ?? []).filter(
-                    (c) => c.filePath === f.path,
-                  );
-                  return (
-                    <details key={f.path} open className="cc-card" style={{ padding: 10 }}>
-                      <summary
-                        className="mono"
-                        style={{
-                          cursor: 'pointer',
-                          fontSize: 12,
-                          color: 'var(--ink)',
-                          display: 'flex',
-                          justifyContent: 'space-between',
+                <>
+                  {/* Changed File Jump Strip */}
+                  {visibleDiffFiles.length > 1 && (
+                    <div className="v3-diff-jump-strip" aria-label="变更文件快跳条">
+                      {visibleDiffFiles.map((f) => {
+                        const base = f.path.split('/').pop() || f.path;
+                        const isViewed = Boolean(viewedFiles[f.path]);
+                        return (
+                          <button
+                            key={f.path}
+                            type="button"
+                            className={`v3-diff-jump-chip mono ${isViewed ? 'viewed' : ''}`}
+                            title={f.path}
+                            onClick={() => {
+                              setCollapsedFiles((prev) => ({ ...prev, [f.path]: false }));
+                              window.requestAnimationFrame(() => {
+                                diffCardRefs.current[f.path]?.scrollIntoView({
+                                  behavior: 'smooth',
+                                  block: 'nearest',
+                                });
+                              });
+                            }}
+                          >
+                            {isViewed && <CheckIcon size={10} />}
+                            <span>{base}</span>
+                            <span style={{ color: 'var(--green)' }}>+{f.additions}</span>
+                            {f.deletions > 0 && <span style={{ color: 'var(--red)' }}>-{f.deletions}</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {visibleDiffFiles.map((f) => {
+                    const fileComments = (activeDetail?.comments ?? []).filter(
+                      (c) => c.filePath === f.path,
+                    );
+                    const isViewed = Boolean(viewedFiles[f.path]);
+                    const isCollapsed = Boolean(collapsedFiles[f.path]);
+                    const isExpandedAll = Boolean(expandedDiffLines[f.path]);
+                    const shownLines = isExpandedAll
+                      ? f.lines
+                      : f.lines.slice(0, DEFAULT_DIFF_VISIBLE_LINES);
+                    const hiddenLineCount = f.lines.length - shownLines.length;
+                    return (
+                      <div
+                        key={f.path}
+                        ref={(el) => {
+                          diffCardRefs.current[f.path] = el;
                         }}
+                        className={`cc-card v3-diff-file-card ${isViewed ? 'is-viewed' : ''}`}
                       >
-                        <span>{f.path}</span>
-                        <span>
-                          <span style={{ color: 'var(--green)' }}>+{f.additions}</span>{' '}
-                          <span style={{ color: 'var(--red)' }}>-{f.deletions}</span>
-                        </span>
-                      </summary>
-                      <div className="cc-diff-table" style={{ marginTop: 8, maxHeight: 340, overflow: 'auto' }}>
-                        {f.lines.slice(0, 160).map((ln, idx) => {
-                          const lineNum = ln.newLine || ln.oldLine || 0;
-                          const side: 'old' | 'new' = ln.kind === 'del' ? 'old' : 'new';
-                          const lineNotes = lineNum
-                            ? fileComments.filter((c) => (c.endLine ?? c.lineNumber) === lineNum)
-                            : [];
-                          const inSelectedRange = Boolean(
-                            draftRange &&
-                              draftRange.filePath === f.path &&
-                              lineNum >= draftRange.startLine &&
-                              lineNum <= (draftRange.endLine ?? draftRange.startLine),
-                          );
-                          const isDraftAnchorEnd = Boolean(
-                            draftRange &&
-                              draftRange.filePath === f.path &&
-                              lineNum === (draftRange.endLine ?? draftRange.startLine) &&
-                              lineNum > 0,
-                          );
-                          return (
-                            <div key={idx}>
-                              <div
-                                className={`cc-diff-row ${ln.kind} ${inSelectedRange ? 'v3-diff-row-selected' : ''}`}
-                                style={{ cursor: lineNum > 0 ? 'pointer' : 'default' }}
-                                title={
-                                  lineNum > 0
-                                    ? `点击标注 L${lineNum}（按住 Shift 点击可框选多行范围）`
-                                    : undefined
-                                }
-                                onClick={(e) => handleDiffLineClick(f.path, lineNum, side, e.shiftKey)}
-                              >
-                                <span className="cc-diff-ln">{lineNum || ''}</span>
-                                <span className="cc-diff-sig">
-                                  {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ' '}
-                                </span>
-                                <span className="cc-diff-code">{ln.text}</span>
-                              </div>
-                              {lineNotes.map((note) => {
-                                const rangeTag =
-                                  note.endLine && note.endLine > note.lineNumber
-                                    ? `L${note.lineNumber}–L${note.endLine}`
-                                    : `L${note.lineNumber}`;
-                                const isResolved = Boolean(note.resolvedAt);
-                                return (
+                        <div className="v3-diff-file-head">
+                          <button
+                            type="button"
+                            className="v3-diff-file-toggle mono"
+                            onClick={() =>
+                              setCollapsedFiles((prev) => ({ ...prev, [f.path]: !prev[f.path] }))
+                            }
+                            title={f.path}
+                          >
+                            <span className="v3-diff-file-chevron">{isCollapsed ? '▸' : '▾'}</span>
+                            <span className="v3-diff-file-path">{f.path}</span>
+                          </button>
+                          <div className="v3-diff-file-meta">
+                            <span className="mono" style={{ fontSize: 11 }}>
+                              <span style={{ color: 'var(--green)' }}>+{f.additions}</span>{' '}
+                              <span style={{ color: 'var(--red)' }}>-{f.deletions}</span>
+                            </span>
+                            <button
+                              type="button"
+                              className={`v3-diff-viewed-btn ${isViewed ? 'active' : ''}`}
+                              title={isViewed ? '取消已阅标记' : '标记已阅并自动折叠此文件'}
+                              onClick={() => {
+                                const nextViewed = !isViewed;
+                                setViewedFiles((prev) => ({ ...prev, [f.path]: nextViewed }));
+                                setCollapsedFiles((prev) => ({ ...prev, [f.path]: nextViewed }));
+                              }}
+                            >
+                              <CheckIcon size={11} />
+                              <span>{isViewed ? '已阅' : '标为已阅'}</span>
+                            </button>
+                          </div>
+                        </div>
+                        {!isCollapsed && (
+                          <div className="cc-diff-table" style={{ marginTop: 8, maxHeight: isExpandedAll ? 680 : 420, overflow: 'auto' }}>
+                            {shownLines.map((ln, idx) => {
+                              const lineNum = ln.newLine || ln.oldLine || 0;
+                              const side: 'old' | 'new' = ln.kind === 'del' ? 'old' : 'new';
+                              const lineNotes = lineNum
+                                ? fileComments.filter((c) => (c.endLine ?? c.lineNumber) === lineNum)
+                                : [];
+                              const inSelectedRange = Boolean(
+                                draftRange &&
+                                  draftRange.filePath === f.path &&
+                                  lineNum >= draftRange.startLine &&
+                                  lineNum <= (draftRange.endLine ?? draftRange.startLine),
+                              );
+                              const isDraftAnchorEnd = Boolean(
+                                draftRange &&
+                                  draftRange.filePath === f.path &&
+                                  lineNum === (draftRange.endLine ?? draftRange.startLine) &&
+                                  lineNum > 0,
+                              );
+                              return (
+                                <div key={idx}>
                                   <div
-                                    key={note.id}
-                                    className={`v3-diff-note ${isResolved ? 'resolved' : note.sentToAgent ? 'sent' : 'pending'}`}
+                                    className={`cc-diff-row ${ln.kind} ${inSelectedRange ? 'v3-diff-row-selected' : ''}`}
+                                    style={{ cursor: lineNum > 0 ? 'pointer' : 'default' }}
+                                    title={
+                                      lineNum > 0
+                                        ? `点击标注 L${lineNum}（按住 Shift 点击可框选多行范围）`
+                                        : undefined
+                                    }
+                                    onClick={(e) => handleDiffLineClick(f.path, lineNum, side, e.shiftKey)}
                                   >
-                                    <div className="v3-diff-note-head">
-                                      <span className="mono">
-                                        {rangeTag} ·{' '}
-                                        {isResolved ? '已解决' : note.sentToAgent ? '已发回 Agent' : '待发批注'}
-                                      </span>
-                                      <div style={{ display: 'flex', gap: 4 }}>
-                                        <button
+                                    <span className="cc-diff-ln">{lineNum || ''}</span>
+                                    <span className="cc-diff-sig">
+                                      {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ' '}
+                                    </span>
+                                    <span className="cc-diff-code">{ln.text}</span>
+                                  </div>
+                                  {lineNotes.map((note) => {
+                                    const rangeTag =
+                                      note.endLine && note.endLine > note.lineNumber
+                                        ? `L${note.lineNumber}–L${note.endLine}`
+                                        : `L${note.lineNumber}`;
+                                    const isResolved = Boolean(note.resolvedAt);
+                                    return (
+                                      <div
+                                        key={note.id}
+                                        className={`v3-diff-note ${isResolved ? 'resolved' : note.sentToAgent ? 'sent' : 'pending'}`}
+                                      >
+                                        <div className="v3-diff-note-head">
+                                          <span className="mono">
+                                            {rangeTag} ·{' '}
+                                            {isResolved ? '已解决' : note.sentToAgent ? '已发回 Agent' : '待发批注'}
+                                          </span>
+                                          <div style={{ display: 'flex', gap: 4 }}>
+                                            <button
+                                              type="button"
+                                              className="cc-mini-btn"
+                                              onClick={async () => {
+                                                await tasksApi.resolveComment(activeTask.id, note.id, !isResolved);
+                                                await onRefreshDetail();
+                                              }}
+                                            >
+                                              {isResolved ? '重开' : '解决'}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="cc-mini-btn"
+                                              onClick={async () => {
+                                                await tasksApi.deleteComment(activeTask.id, note.id);
+                                                await onRefreshDetail();
+                                              }}
+                                            >
+                                              ×
+                                            </button>
+                                          </div>
+                                        </div>
+                                        <div style={{ color: 'var(--ink)' }}>{note.body}</div>
+                                      </div>
+                                    );
+                                  })}
+                                  {isDraftAnchorEnd && draftRange && (
+                                    <div className="v3-diff-draft-box">
+                                      <div className="mono" style={{ fontSize: 10.5, color: 'var(--amber)' }}>
+                                        {draftRange.endLine && draftRange.endLine > draftRange.startLine
+                                          ? `多行批注范围 L${draftRange.startLine}–L${draftRange.endLine}`
+                                          : `单行批注 L${draftRange.startLine}（Shift+点击其他行可扩展范围）`}
+                                      </div>
+                                      <input
+                                        autoFocus
+                                        className="cc-input"
+                                        style={{ height: 28, fontSize: 12 }}
+                                        value={draftCommentBody}
+                                        onChange={(e) => setDraftCommentBody(e.target.value)}
+                                        placeholder="输入审查意见（Enter 保存）…"
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Escape') {
+                                            setDraftRange(null);
+                                          } else if (e.key === 'Enter' && draftCommentBody.trim()) {
+                                            void saveDraftComment();
+                                          }
+                                        }}
+                                      />
+                                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                        <Button
                                           type="button"
-                                          className="cc-mini-btn"
-                                          onClick={async () => {
-                                            await tasksApi.resolveComment(activeTask.id, note.id, !isResolved);
-                                            await onRefreshDetail();
-                                          }}
+                                          size="sm"
+                                          variant="ghost"
+                                          onClick={() => setDraftRange(null)}
                                         >
-                                          {isResolved ? '重开' : '✓ 解决'}
-                                        </button>
-                                        <button
+                                          取消
+                                        </Button>
+                                        <Button
                                           type="button"
-                                          className="cc-mini-btn"
-                                          onClick={async () => {
-                                            await tasksApi.deleteComment(activeTask.id, note.id);
-                                            await onRefreshDetail();
-                                          }}
+                                          size="sm"
+                                          variant="primary"
+                                          disabled={diffActionBusy || !draftCommentBody.trim()}
+                                          onClick={() => void saveDraftComment()}
                                         >
-                                          ×
-                                        </button>
+                                          保存批注
+                                        </Button>
                                       </div>
                                     </div>
-                                    <div style={{ color: 'var(--ink)' }}>{note.body}</div>
-                                  </div>
-                                );
-                              })}
-                              {isDraftAnchorEnd && draftRange && (
-                                <div className="v3-diff-draft-box">
-                                  <div className="mono" style={{ fontSize: 10.5, color: 'var(--amber)' }}>
-                                    {draftRange.endLine && draftRange.endLine > draftRange.startLine
-                                      ? `多行批注范围 L${draftRange.startLine}–L${draftRange.endLine}`
-                                      : `单行批注 L${draftRange.startLine}（Shift+点击其他行可扩展范围）`}
-                                  </div>
-                                  <input
-                                    autoFocus
-                                    className="cc-input"
-                                    style={{ height: 28, fontSize: 12 }}
-                                    value={draftCommentBody}
-                                    onChange={(e) => setDraftCommentBody(e.target.value)}
-                                    placeholder="输入审查意见（Enter 保存）…"
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Escape') {
-                                        setDraftRange(null);
-                                      } else if (e.key === 'Enter' && draftCommentBody.trim()) {
-                                        void saveDraftComment();
-                                      }
-                                    }}
-                                  />
-                                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-                                    <Button
-                                      type="button"
-                                      size="sm"
-                                      variant="ghost"
-                                      onClick={() => setDraftRange(null)}
-                                    >
-                                      取消
-                                    </Button>
-                                    <Button
-                                      type="button"
-                                      size="sm"
-                                      variant="primary"
-                                      disabled={diffActionBusy || !draftCommentBody.trim()}
-                                      onClick={() => void saveDraftComment()}
-                                    >
-                                      保存批注
-                                    </Button>
-                                  </div>
+                                  )}
                                 </div>
-                              )}
-                            </div>
-                          );
-                        })}
+                              );
+                            })}
+                            {hiddenLineCount > 0 && (
+                              <button
+                                type="button"
+                                className="v3-diff-expand-btn"
+                                onClick={() =>
+                                  setExpandedDiffLines((prev) => ({ ...prev, [f.path]: true }))
+                                }
+                              >
+                                展开剩余 {hiddenLineCount} 行 Diff（共 {f.lines.length} 行）
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
-                    </details>
-                  );
-                })
+                    );
+                  })}
+                </>
               )}
             </div>
           ) : (
@@ -1587,7 +2087,7 @@ export function RightInspectorDock({
                           void loadFile(art.filePath!);
                         }}
                       >
-                        📄 {art.filePath}
+                        <FileTextIcon size={11} /> {art.filePath}
                       </button>
                     )}
                   </div>
@@ -1768,14 +2268,26 @@ export function RightInspectorDock({
             )}
           </div>
         </div>
-      ) : (
-        <div className="cc-dock-scroll" style={{ padding: 8 }}>
+      ) : null}
+
+      {/* Persistent Terminal Pane: stays mounted across tab switches once opened */}
+      {terminalMounted && (
+        <div
+          className="cc-dock-terminal-pane"
+          style={{ display: activeTab === 'terminal' ? 'flex' : 'none' }}
+        >
           <TerminalView
             ws={ws}
             hosts={hosts}
             selectedHostId={targetHost?.id ?? selectedHostId}
             theme={theme}
             onSelectHost={onSelectHost}
+            cwd={terminalCwd}
+            cwdLabel={terminalCwdLabel}
+            pendingCommand={pendingTerminalCommand}
+            onConsumePendingCommand={onConsumePendingTerminalCommand}
+            onQuoteSelection={onQuoteTerminalOutput}
+            compact
           />
         </div>
       )}

@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { formatQuotaCountdown, normalizeLineRange } from './RightInspectorDock';
+import {
+  formatFileRangeChip,
+  formatQuotaCountdown,
+  inferHighlightLang,
+  isNoiseDiffFile,
+  normalizeLineRange,
+  splitHighlightedHtmlLines,
+} from './RightInspectorDock';
 
 describe('M4 RightInspectorDock helpers: multi-line diff range & live quota countdown', () => {
   it('normalizes single-line and multi-line diff comment ranges in ascending order', () => {
@@ -16,5 +23,44 @@ describe('M4 RightInspectorDock helpers: multi-line diff range & live quota coun
     expect(formatQuotaCountdown('2026-12-08T10:42:00Z', base)).toBe('42m');
     expect(formatQuotaCountdown('2026-12-08T12:15:00Z', base)).toBe('2h 15m');
     expect(formatQuotaCountdown('2026-12-11T14:00:00Z', base)).toBe('3d 4h');
+  });
+
+  it('identifies test, snapshot, minified, and lock files as noise diff files', () => {
+    expect(isNoiseDiffFile('pnpm-lock.yaml')).toBe(true);
+    expect(isNoiseDiffFile('apps/web/src/App.test.tsx')).toBe(true);
+    expect(isNoiseDiffFile('host/internal/pty/manager_test.go')).toBe(true);
+    expect(isNoiseDiffFile('packages/ui/__tests__/Button.ts')).toBe(true);
+    expect(isNoiseDiffFile('dist/bundle.min.js')).toBe(true);
+    expect(isNoiseDiffFile('apps/web/src/features/workbench/WorkbenchPage.tsx')).toBe(false);
+    expect(isNoiseDiffFile('apps/cloud/src/tasks/routes.ts')).toBe(false);
+  });
+
+  it('formats single and multi-line file citations consistently', () => {
+    expect(formatFileRangeChip('apps/web/src/App.tsx', 42)).toEqual({
+      label: 'App.tsx:L42',
+      rangeText: 'L42',
+      citation: '@apps/web/src/App.tsx:42',
+    });
+    expect(formatFileRangeChip('apps/web/src/App.tsx', 28, 12)).toEqual({
+      label: 'App.tsx:L12–L28',
+      rangeText: 'L12–L28',
+      citation: '@apps/web/src/App.tsx:12-28',
+    });
+  });
+
+  it('infers syntax highlight languages and balances multi-line span tags safely', () => {
+    expect(inferHighlightLang('apps/web/src/App.tsx')).toBe('typescript');
+    expect(inferHighlightLang('Dockerfile.prod')).toBe('dockerfile');
+    expect(inferHighlightLang('host/cmd/cc-host/main.go')).toBe('go');
+    expect(inferHighlightLang('README.unknownext')).toBe('');
+
+    const lines = splitHighlightedHtmlLines(
+      '<span class="hljs-comment">/* line 1\nline 2\nline 3 */</span>',
+    );
+    expect(lines).toEqual([
+      '<span class="hljs-comment">/* line 1</span>',
+      '<span class="hljs-comment">line 2</span>',
+      '<span class="hljs-comment">line 3 */</span>',
+    ]);
   });
 });
