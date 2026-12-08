@@ -7,6 +7,8 @@
   --surface: #161619;
   --raised: #1c1c20;
   --well: #0d0d0f;
+  --user-bubble-bg: #1e1e23;
+  --user-bubble-border: rgba(255, 255, 255, 0.085);
   --hover: rgba(255, 255, 255, 0.048);
   --active: rgba(255, 255, 255, 0.085);
   --line: rgba(255, 255, 255, 0.085);
@@ -79,6 +81,8 @@
   --surface: #fafafa;
   --raised: #ffffff;
   --well: #f4f4f5;
+  --user-bubble-bg: #f4f4f5;
+  --user-bubble-border: rgba(9, 9, 11, 0.06);
   --hover: rgba(9, 9, 11, 0.045);
   --active: rgba(9, 9, 11, 0.075);
   --line: rgba(9, 9, 11, 0.09);
@@ -3555,15 +3559,30 @@ pre,
   gap: 20px;
 }
 
-/* User Prompt Bubble — Right-Aligned Quiet Monochrome Card */
-.v3-msg-user {
+/* User Prompt Bubble — Right-Aligned Quiet Monochrome Pill with Outer Action Footer */
+.v3-msg-user-wrap {
   align-self: flex-end;
-  max-width: min(86%, 680px);
+  max-width: min(82%, 640px);
   min-width: 0;
-  padding: 10px 14px;
-  border-radius: 10px;
-  background: var(--raised);
-  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.v3-msg-user-wrap.delegated {
+  align-self: stretch;
+  max-width: 100%;
+  align-items: stretch;
+}
+
+.v3-msg-user {
+  max-width: 100%;
+  min-width: 0;
+  padding: 9px 14px;
+  border-radius: 16px;
+  background: var(--user-bubble-bg);
+  border: 1px solid var(--user-bubble-border);
   color: var(--ink);
   display: flex;
   flex-direction: column;
@@ -3571,11 +3590,33 @@ pre,
   overflow-wrap: anywhere;
 }
 
+.v3-msg-user .cc-md {
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
 .v3-msg-user.delegated {
-  align-self: stretch;
-  max-width: 100%;
+  border-radius: 10px;
   background: var(--surface);
   border-color: var(--line);
+}
+
+.v3-msg-user-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-height: 18px;
+  padding: 0 4px;
+}
+
+.v3-msg-user-foot .v3-msg-time {
+  margin-left: 0;
+}
+
+.v3-msg-user-foot .v3-msg-actions {
+  margin-top: 0;
 }
 
 .v3-msg-meta {
@@ -3885,8 +3926,8 @@ pre,
   .v3-timeline-scroll {
     padding: 12px 12px 18px;
   }
-  .v3-msg-user {
-    max-width: 94%;
+  .v3-msg-user-wrap {
+    max-width: 92%;
   }
   .v3-tool-detail {
     margin: 0 8px 8px 12px;
@@ -4766,6 +4807,8 @@ pre,
   transition: opacity 140ms ease;
 }
 
+.v3-msg-user-wrap:hover .v3-msg-actions,
+.v3-msg-user-wrap:focus-within .v3-msg-actions,
 .v3-msg-user:hover .v3-msg-actions,
 .v3-msg-user:focus-within .v3-msg-actions,
 .v3-msg-assistant:hover .v3-msg-actions,
@@ -4824,6 +4867,11 @@ pre,
   box-shadow: var(--shadow-floating);
   display: grid;
   gap: 8px;
+}
+
+.v3-msg-actions.user .v3-rewind-confirm-pop {
+  left: auto;
+  right: 0;
 }
 
 .v3-rewind-confirm-title {

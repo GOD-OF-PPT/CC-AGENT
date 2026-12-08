@@ -1404,17 +1404,23 @@ export function ConversationTimeline({
 
               if (block.role === 'user') {
                 return (
-                  <article
+                  <div
                     key={block.id}
-                    data-block-id={block.id}
-                    className={`v3-msg-user ${block.isDelegated ? 'delegated' : ''}`}
+                    className={`v3-msg-user-wrap ${block.isDelegated ? 'delegated' : ''}`}
                   >
-                  <div className="v3-msg-meta">
-                    <span className="v3-msg-author">{block.isDelegated ? '主控委托' : '你'}</span>
-                    {block.isDelegated && <span className="v3-origin-tag">Subagent</span>}
-                    {block.isSteer && <span className="v3-origin-tag v3-steer-tag">⚡ Steer 纠偏</span>}
-                    {timeStr && <span className="v3-msg-time mono">{timeStr}</span>}
-                  </div>
+                    <article
+                      data-block-id={block.id}
+                      className={`v3-msg-user ${block.isDelegated ? 'delegated' : ''}`}
+                    >
+                      {(block.isDelegated || block.isSteer) && (
+                        <div className="v3-msg-meta">
+                          {block.isDelegated && <span className="v3-msg-author">主控委托</span>}
+                          {block.isDelegated && <span className="v3-origin-tag">Subagent</span>}
+                          {block.isSteer && (
+                            <span className="v3-origin-tag v3-steer-tag">⚡ Steer 纠偏</span>
+                          )}
+                        </div>
+                      )}
                   {Array.isArray(block.chips) && block.chips.length > 0 && (
                     <div className="v3-msg-chips" aria-label="附加引用上下文">
                       {block.chips.map((ch) => {
@@ -1546,21 +1552,25 @@ export function ConversationTimeline({
                       )}
                     </div>
                   )}
-                  <UserMessageActions
-                    blockId={block.id}
-                    text={block.text}
-                    chips={block.chips}
-                    timestamp={block.timestamp}
-                    isTaskMode={isTaskMode}
-                    taskMode={taskMode}
-                    isRunning={isRunning}
-                    checkpoints={checkpoints}
-                    onReply={onReplyMessage}
-                    onRewindAndEdit={onRewindAndEdit}
-                  />
-                </article>
-              );
-            }
+                    </article>
+                    <div className="v3-msg-user-foot">
+                      <UserMessageActions
+                        blockId={block.id}
+                        text={block.text}
+                        chips={block.chips}
+                        timestamp={block.timestamp}
+                        isTaskMode={isTaskMode}
+                        taskMode={taskMode}
+                        isRunning={isRunning}
+                        checkpoints={checkpoints}
+                        onReply={onReplyMessage}
+                        onRewindAndEdit={onRewindAndEdit}
+                      />
+                      {timeStr && <span className="v3-msg-time mono">{timeStr}</span>}
+                    </div>
+                  </div>
+                );
+              }
 
             return (
               <article
