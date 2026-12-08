@@ -38,7 +38,8 @@ import {
   type CloudWSClient,
   type WsPhaseSnapshot,
 } from '../../lib/ws';
-import { Composer, type ComposerAttachment } from './Composer';
+import { Composer, type ComposerAttachment, type ComposerHandle } from './Composer';
+import { formatPromptWithChips } from './composer/composerFormat';
 import {
   clearThreadFullDraft,
   loadThreadAttachments,
@@ -80,15 +81,21 @@ const QUICK_PROMPTS = [
   '运行当前项目的测试套件，分析并修复存在的错误',
 ];
 
-function formatClientChipsPrefix(prompt: string, chips: ComposerChipItem[]): string {
-  if (chips.length === 0) return prompt;
-  const lines = chips.map((c) => {
-    const val = c.value ?? c.label;
-    if (c.kind === 'file') return `- 引用文件: \`${val}\``;
-    if (c.kind === 'thread') return `- 引用会话: ${c.label} (\`${val}\`)`;
-    return `> ${val.replace(/\r?\n/g, '\n> ')}`;
-  });
-  return `${lines.join('\n')}\n\n${prompt}`.trim();
+function isEditableOrModalContext(target: EventTarget | null): boolean {
+  const check = (el: Element | null): boolean => {
+    if (!el) return false;
+    return Boolean(
+      el.closest(
+        'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="dialog"], .xterm',
+      ),
+    );
+  };
+  if (target instanceof Element && check(target)) return true;
+  if (typeof document !== 'undefined') {
+    if (document.activeElement instanceof Element && check(document.activeElement)) return true;
+    if (document.querySelector('[role="dialog"]')) return true;
+  }
+  return false;
 }
 
 export interface TakeoverSubmitOptions {
@@ -178,6 +185,7 @@ export function WorkbenchPage({
 
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const composerApiRef = useRef<ComposerHandle | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
 
   const showTransientNotice = useCallback((msg: string | null) => {
@@ -315,6 +323,40 @@ export function WorkbenchPage({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [lightbox]);
+
+  // Global focus-on-type & paste-anywhere forwarding to Composer
+  useEffect(() => {
+    const onGlobalKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      if (e.key.length !== 1 || e.key === ' ') return;
+      if (isEditableOrModalContext(e.target)) return;
+      if (
+        (e.target instanceof Element && e.target.closest('button, a, [role="button"]')) ||
+        (document.activeElement instanceof Element &&
+          document.activeElement.closest('button, a, [role="button"]'))
+      ) {
+        return;
+      }
+      composerApiRef.current?.focus();
+    };
+    const onGlobalPaste = (e: globalThis.ClipboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (isEditableOrModalContext(e.target)) return;
+      const dt = e.clipboardData;
+      if (!dt) return;
+      const hasFiles = Array.from(dt.items ?? []).some((item) => item.kind === 'file');
+      const hasText = Boolean(dt.getData('text/plain'));
+      if (!hasFiles && !hasText) return;
+      e.preventDefault();
+      composerApiRef.current?.ingestPaste(dt);
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    window.addEventListener('paste', onGlobalPaste);
+    return () => {
+      window.removeEventListener('keydown', onGlobalKeyDown);
+      window.removeEventListener('paste', onGlobalPaste);
+    };
+  }, []);
 
   const loadExternalPreview = useCallback(async (extId: string) => {
     setExtLoading(true);
@@ -462,6 +504,7 @@ export function WorkbenchPage({
         ].slice(0, 12),
       );
       showTransientNotice('已将选中文本作为引用 Chip 插入输入框');
+      composerApiRef.current?.focus();
     },
     [showTransientNotice],
   );
@@ -484,6 +527,7 @@ export function WorkbenchPage({
         ].slice(0, 12),
       );
       showTransientNotice('已添加消息回复引用（点击 Chip 可跳回原消息）');
+      composerApiRef.current?.focus();
     },
     [showTransientNotice],
   );
@@ -506,6 +550,7 @@ export function WorkbenchPage({
             ? `已回退至检查点 #${res.turnSeq}（恢复 ${res.restoredFiles} 个文件），原指令已回填输入框`
             : `已仅回退对话至检查点 #${res.turnSeq}，原指令已回填输入框`,
         );
+        composerApiRef.current?.focus();
         await onRefreshDetail();
         await onRefreshWorkspace();
       } catch (err) {
@@ -623,7 +668,7 @@ export function WorkbenchPage({
       setBusy(true);
       setError(null);
       try {
-        const finalPrompt = formatClientChipsPrefix(prompt.trim(), chips);
+        const finalPrompt = formatPromptWithChips(prompt.trim(), chips, selectedExternal.harness);
         await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
           initialPrompt: finalPrompt || undefined,
           model: resumeModel,
@@ -648,7 +693,7 @@ export function WorkbenchPage({
       setError('请先选择或登记一个本地项目目录。');
       return;
     }
-    const text = formatClientChipsPrefix(prompt.trim(), chips);
+    const text = formatPromptWithChips(prompt.trim(), chips, draftHarness);
     if (!text && attachments.length === 0) {
       setError('请先输入指令或粘贴截图。');
       return;
@@ -704,6 +749,117 @@ export function WorkbenchPage({
       await onRefreshWorkspace();
     } catch (err) {
       setError(err instanceof Error ? err.message : '切换执行器失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleUpdateQueueItem(itemId: string, nextPrompt: string) {
+    if (!activeTask) return;
+    setError(null);
+    try {
+      const res = await tasksApi.updateQueueItem(activeTask.id, itemId, { prompt: nextPrompt });
+      setQueueItems(res.items);
+      showTransientNotice('已更新排队指令内容');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '更新排队项失败');
+    }
+  }
+
+  async function handleReorderQueueItems(index: number, direction: 'up' | 'down') {
+    if (!activeTask) return;
+    const targetIdx = direction === 'up' ? index - 1 : index + 1;
+    if (index < 0 || targetIdx < 0 || index >= queueItems.length || targetIdx >= queueItems.length) {
+      return;
+    }
+    const itemA = queueItems[index]!;
+    const itemB = queueItems[targetIdx]!;
+    setBusy(true);
+    setError(null);
+    try {
+      const posA = itemA.position !== itemB.position ? itemB.position : targetIdx + 1;
+      const posB = itemA.position !== itemB.position ? itemA.position : index + 1;
+      await tasksApi.updateQueueItem(activeTask.id, itemA.id, { position: posA });
+      const res = await tasksApi.updateQueueItem(activeTask.id, itemB.id, { position: posB });
+      setQueueItems(res.items);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '调整队列顺序失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleMergeQueueItems() {
+    if (!activeTask || queueItems.length < 2) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const [first, ...rest] = queueItems;
+      const mergedPrompt = queueItems
+        .map((q) => q.prompt.trim())
+        .filter(Boolean)
+        .join('\n\n---\n\n');
+      const seenChipKey = new Set<string>();
+      const mergedChips: ComposerChipItem[] = [];
+      for (const q of queueItems) {
+        for (const ch of q.chips ?? []) {
+          const key = `${ch.kind}::${ch.value ?? ch.label}`;
+          if (seenChipKey.has(key)) continue;
+          seenChipKey.add(key);
+          mergedChips.push(ch);
+          if (mergedChips.length >= 24) break;
+        }
+      }
+      await tasksApi.updateQueueItem(activeTask.id, first!.id, {
+        prompt: mergedPrompt,
+        chips: mergedChips,
+      });
+      let latestItems: ThreadQueueItem[] = [];
+      for (const item of rest) {
+        const res = await tasksApi.deleteQueueItem(activeTask.id, item.id);
+        latestItems = res.items;
+      }
+      setQueueItems(latestItems);
+      showTransientNotice(`已将 ${queueItems.length} 条排队指令合并为 1 条`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '合并队列失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClearQueueItems() {
+    if (!activeTask || queueItems.length === 0) return;
+    setBusy(true);
+    setError(null);
+    try {
+      for (const item of queueItems) {
+        await tasksApi.deleteQueueItem(activeTask.id, item.id);
+      }
+      setQueueItems([]);
+      showTransientNotice('已清空待发队列');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '清空队列失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResetContext(action: 'compact' | 'clear') {
+    if (!activeTask) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await tasksApi.resetContext(activeTask.id, action);
+      showTransientNotice(
+        action === 'compact'
+          ? `上下文已压缩并生成交接摘要${res.estimatedTokens ? `（约 ${res.estimatedTokens} tokens）` : ''}`
+          : '已清空模型上下文，开启全新空白会话（历史记录已保留）',
+      );
+      await onRefreshDetail();
+      await onRefreshWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `执行 /${action} 失败`);
     } finally {
       setBusy(false);
     }
@@ -1388,8 +1544,9 @@ export function WorkbenchPage({
           </>
         )}
 
-        {/* UNIFIED M3 HIGH-PRODUCTIVITY COMPOSER (Queue/Steer, @/Skills, Chips, Stash & Handoff) */}
+        {/* UNIFIED M3 HIGH-PRODUCTIVITY COMPOSER (Queue/Steer, @/$/Skills, Chips, Stash & Handoff) */}
         <Composer
+          ref={composerApiRef}
           composerMode={composerMode}
           threadKey={threadDraftKey}
           activeTask={activeTask}
@@ -1455,9 +1612,15 @@ export function WorkbenchPage({
           attachments={attachments}
           onChangeAttachments={setAttachments}
           queueItems={queueItems}
+          onUpdateQueueItem={handleUpdateQueueItem}
+          onReorderQueueItems={handleReorderQueueItems}
+          onMergeQueueItems={handleMergeQueueItems}
+          onClearQueueItems={handleClearQueueItems}
           onDeleteQueueItem={handleDeleteQueueItem}
           onPromoteQueueItem={handlePromoteQueueItem}
           onResumeQueue={handleResumeQueue}
+          onResetContext={handleResetContext}
+          onForkSession={() => handleForkFromEvent()}
           pendingApprovals={pendingApprovals}
           onDecideApproval={onDecideApproval}
           onJumpToBlock={handleJumpToBlock}

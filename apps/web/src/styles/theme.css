@@ -4984,3 +4984,86 @@ pre,
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* === Stage 5: QueueTray Inline Editor, History Badge & Text Attachment Trigger === */
+.v3-queue-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.v3-queue-row.is-editing {
+  align-items: flex-start;
+  background: var(--well);
+}
+
+.v3-queue-inline-editor {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.v3-queue-inline-textarea {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  min-height: 48px;
+  max-height: 160px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  outline: none;
+}
+
+.v3-queue-inline-textarea:focus {
+  border-color: var(--ink);
+}
+
+.v3-queue-inline-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.v3-queue-more-bar {
+  display: flex;
+  justify-content: center;
+  padding-top: 6px;
+  border-top: 1px solid var(--hair);
+  margin-top: 4px;
+}
+
+.v3-history-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--raised);
+  color: var(--dim);
+}
+
+.cc-att-text-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.cc-att-text-trigger:hover .cc-att-name {
+  text-decoration: underline;
+  color: var(--ink);
+}

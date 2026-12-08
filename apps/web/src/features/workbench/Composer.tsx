@@ -6,7 +6,9 @@ import {
   type WorktreeMode,
 } from '@cc-agent/protocol';
 import {
+  forwardRef,
   useEffect,
+  useImperativeHandle,
   useMemo,
   useRef,
   useState,
@@ -34,9 +36,23 @@ import {
   formatModelOptionLabel,
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
+import {
+  detectTriggerAtCaret,
+  extractFolderCandidates,
+  replaceRange,
+} from './composer/composerTriggers';
+import {
+  getHistoryForThread,
+  recordPromptHistory,
+  stepHistoryIndex,
+} from './composer/promptHistory';
+import { QueueTray } from './composer/QueueTray';
+import { TextPreviewModal, type TextPreviewTarget } from './timeline/TextPreviewModal';
 
 export const PASTE_ATTACHMENT_BYTE_THRESHOLD = 32 * 1024;
 const STASH_PREFIX = 'cc_stash_v3:';
+const TEXT_ATTACHMENT_EXT_RE =
+  /\.(?:txt|md|log|json|csv|ts|tsx|js|jsx|mjs|cjs|py|go|rs|yaml|yml|css|html|xml|sql|sh|zsh|bash|ps1|toml|ini|env|diff|patch)$/i;
 
 export interface ComposerAttachment {
   id: string;
@@ -51,6 +67,12 @@ export interface ThreadStashPayload {
   prompt: string;
   chips: ComposerChipItem[];
   savedAt: number;
+}
+
+export interface ComposerHandle {
+  focus: () => void;
+  ingestPaste: (dataTransfer: DataTransfer | null) => void;
+  openModelPicker: () => void;
 }
 
 const HARNESS_DISPLAY: Record<HarnessKind, string> = {
@@ -68,21 +90,47 @@ const PERM_LABELS: Record<PermissionLevel, string> = {
   full_auto: '● 完全放开',
 };
 
-const BUILTIN_PROMPT_TEMPLATES: Record<string, string> = {
-  '/review': '请审查当前工作区的全部改动，按 P0/P1/P2 严重级别列出潜在缺陷、边界情况与修改建议：',
-  '/test': '请运行当前项目的完整测试与类型检查，定位并修复所有失败项，最后汇报测试结果：',
-  '/plan': '请先调研相关代码并给出分步实施计划（含修改文件清单与验收步骤），确认后再动手修改：',
-};
-
 interface WorkbenchSlashAction {
   trigger: string;
   name: string;
   description: string;
   source: 'workbench';
-  action: 'diff' | 'handoff' | 'clear';
+  action: 'compact' | 'clear' | 'fork' | 'model' | 'diff' | 'handoff' | 'draft-clear';
+  taskOnly?: boolean;
 }
 
 const WORKBENCH_SLASH_ACTIONS: ReadonlyArray<WorkbenchSlashAction> = [
+  {
+    trigger: '/compact',
+    name: 'compact',
+    description: '压缩上下文并开启携带 Portable Handoff 的新会话',
+    source: 'workbench',
+    action: 'compact',
+    taskOnly: true,
+  },
+  {
+    trigger: '/clear',
+    name: 'clear',
+    description: '清空模型上下文并开启空白新会话（保留历史记录）',
+    source: 'workbench',
+    action: 'clear',
+    taskOnly: true,
+  },
+  {
+    trigger: '/fork',
+    name: 'fork',
+    description: '从当前节点分叉出独立 Worktree 新会话',
+    source: 'workbench',
+    action: 'fork',
+    taskOnly: true,
+  },
+  {
+    trigger: '/model',
+    name: 'model',
+    description: '打开并聚焦模型选择器',
+    source: 'workbench',
+    action: 'model',
+  },
   {
     trigger: '/diff',
     name: 'diff',
@@ -96,23 +144,24 @@ const WORKBENCH_SLASH_ACTIONS: ReadonlyArray<WorkbenchSlashAction> = [
     description: '打开同 worktree 执行器切换与交接面板',
     source: 'workbench',
     action: 'handoff',
+    taskOnly: true,
   },
   {
-    trigger: '/clear',
-    name: 'clear',
-    description: '清空当前输入框、引用 Chips 与待发附件',
+    trigger: '/draft-clear',
+    name: 'draft-clear',
+    description: '清空当前输入框文本、引用 Chips 与待发附件',
     source: 'workbench',
-    action: 'clear',
+    action: 'draft-clear',
   },
 ];
 
 type CombinedSlashEntry =
-  | (SkillCatalogItem & { action?: undefined })
+  | (SkillCatalogItem & { action?: undefined; taskOnly?: undefined })
   | WorkbenchSlashAction;
 
 interface AtMentionItem {
   id: string;
-  kind: 'file' | 'thread';
+  kind: 'file' | 'folder' | 'thread';
   label: string;
   value: string;
   sublabel?: string;
@@ -133,6 +182,28 @@ export function bytesToBase64(bytes: Uint8Array): string {
     bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
   return btoa(bin);
+}
+
+export function decodeBase64Utf8(base64: string): string {
+  try {
+    const bin = atob(base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  } catch {
+    return '';
+  }
+}
+
+function isPreviewableTextAttachment(att: ComposerAttachment): boolean {
+  if (att.previewUrl) return false;
+  const mime = (att.mimeType || '').toLowerCase();
+  if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml') {
+    return true;
+  }
+  return TEXT_ATTACHMENT_EXT_RE.test(att.name || '');
 }
 
 export function textToAttachment(text: string): ComposerAttachment {
@@ -260,9 +331,15 @@ export interface ComposerProps {
     next: ComposerAttachment[] | ((prev: ComposerAttachment[]) => ComposerAttachment[]),
   ) => void;
   queueItems: ThreadQueueItem[];
+  onUpdateQueueItem?: (itemId: string, nextPrompt: string) => Promise<void>;
+  onReorderQueueItems?: (index: number, direction: 'up' | 'down') => Promise<void>;
+  onMergeQueueItems?: () => Promise<void>;
+  onClearQueueItems?: () => Promise<void>;
   onDeleteQueueItem: (itemId: string) => Promise<void>;
   onPromoteQueueItem: (itemId: string) => Promise<void>;
   onResumeQueue: () => Promise<void>;
+  onResetContext?: (action: 'compact' | 'clear') => Promise<void>;
+  onForkSession?: () => Promise<void>;
   pendingApprovals?: TaskDetailResponse['approvals'];
   onDecideApproval?: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onJumpToBlock?: (blockId: string) => void;
@@ -289,62 +366,85 @@ export interface ComposerProps {
   onNotice: (msg: string | null) => void;
 }
 
-export function Composer({
-  composerMode,
-  threadKey,
-  activeTask,
-  activeTaskPriorHarnesses,
-  activeHost,
-  activeProjectId,
-  modelCatalogs,
-  modelsRefreshing = false,
-  onRefreshModels,
-  currentHarness,
-  currentModel,
-  currentEffort,
-  currentPerm,
-  draftMode,
-  onChangeDraftHarness,
-  onChangeModel,
-  onChangeEffort,
-  onChangePerm,
-  onChangeDraftMode,
-  prompt,
-  onChangePrompt,
-  chips,
-  onChangeChips,
-  attachments,
-  onChangeAttachments,
-  queueItems,
-  onDeleteQueueItem,
-  onPromoteQueueItem,
-  onResumeQueue,
-  pendingApprovals = [],
-  onDecideApproval,
-  onJumpToBlock,
-  workspaceFiles,
-  recentTasks,
-  busy,
-  canCreateNew,
-  onSubmit,
-  onImmediateSwitchHarness,
-  onInterrupt,
-  onOpenDiff,
-  onOpenSwitchStrip,
-  onZoomImage,
-  onError,
-  onNotice,
-}: ComposerProps) {
+export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(
+  {
+    composerMode,
+    threadKey,
+    activeTask,
+    activeTaskPriorHarnesses,
+    activeHost,
+    activeProjectId,
+    modelCatalogs,
+    modelsRefreshing = false,
+    onRefreshModels,
+    currentHarness,
+    currentModel,
+    currentEffort,
+    currentPerm,
+    draftMode,
+    onChangeDraftHarness,
+    onChangeModel,
+    onChangeEffort,
+    onChangePerm,
+    onChangeDraftMode,
+    prompt,
+    onChangePrompt,
+    chips,
+    onChangeChips,
+    attachments,
+    onChangeAttachments,
+    queueItems,
+    onUpdateQueueItem,
+    onReorderQueueItems,
+    onMergeQueueItems,
+    onClearQueueItems,
+    onDeleteQueueItem,
+    onPromoteQueueItem,
+    onResumeQueue,
+    onResetContext,
+    onForkSession,
+    pendingApprovals = [],
+    onDecideApproval,
+    onJumpToBlock,
+    workspaceFiles,
+    recentTasks,
+    busy,
+    canCreateNew,
+    onSubmit,
+    onImmediateSwitchHarness,
+    onInterrupt,
+    onOpenDiff,
+    onOpenSwitchStrip,
+    onZoomImage,
+    onError,
+    onNotice,
+  },
+  ref,
+) {
   const [compactLongText, setCompactLongText] = useState(false);
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [popoverIdx, setPopoverIdx] = useState(0);
+  const [caretPos, setCaretPos] = useState<number>(prompt.length);
+  const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
   const [skills, setSkills] = useState<SkillCatalogItem[]>([]);
   const [skillsRefreshing, setSkillsRefreshing] = useState(false);
   const [remoteFileHits, setRemoteFileHits] = useState<FileSearchMatch[] | null>(null);
   const [stashedDraft, setStashedDraft] = useState<ThreadStashPayload | null>(() =>
     loadThreadStash(threadKey),
   );
+  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+  const [textPreview, setTextPreview] = useState<TextPreviewTarget | null>(null);
+
+  // Prompt history recall state
+  const [historyIdx, setHistoryIdx] = useState<number | null>(null);
+  const preRecallDraftRef = useRef<{ prompt: string; chips: ComposerChipItem[] }>({
+    prompt: '',
+    chips: [],
+  });
+
+  // Mod+Shift+V 1s force-inline paste bypass window
+  const forceInlinePasteUntilRef = useRef<number>(0);
 
   // Mid-thread cross-harness switch preview state (task mode only)
   const [pendingHarness, setPendingHarness] = useState<HarnessKind | null>(null);
@@ -353,6 +453,7 @@ export function Composer({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const modelSelectRef = useRef<HTMLSelectElement | null>(null);
 
   const isRunning = composerMode === 'task' && activeTask?.status === 'running';
   const pendingCrossHarness = Boolean(
@@ -362,14 +463,22 @@ export function Composer({
   const effectiveModel = pendingCrossHarness ? pendingModel : currentModel;
   const effectiveEffort = pendingCrossHarness ? pendingEffort : currentEffort;
 
-  // Reset cross-harness staging & reload stash pill on thread switch
+  // Reset cross-harness staging, history recall, queue edit & reload stash pill on thread switch
   useEffect(() => {
     setPendingHarness(null);
     setPendingModel('');
     setPendingEffort('');
     setStashedDraft(loadThreadStash(threadKey));
     setCompactLongText(false);
+    setHistoryIdx(null);
+    setEditingQueueId(null);
+    setDismissedTriggerKey(null);
   }, [threadKey, activeTask?.id, activeTask?.harness]);
+
+  // Keep caretPos within bounds if prompt changes externally (e.g. thread switch / rewind / clear)
+  useEffect(() => {
+    setCaretPos((prev) => Math.min(prev, prompt.length));
+  }, [prompt]);
 
   // Fetch dynamic local skills for current host + project
   useEffect(() => {
@@ -441,35 +550,73 @@ export function Composer({
     return base.includes(currentPerm) ? base : [currentPerm, ...base];
   }, [activeHost, effectiveHarness, currentPerm]);
 
+  function syncPromptAndCaret(nextText: string, nextCaret: number) {
+    onChangePrompt(nextText);
+    setCaretPos(nextCaret);
+    setDismissedTriggerKey(null);
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  }
+
+  // Caret-aware trigger detection (`@`, `/`, `$`)
+  const rawTrigger = useMemo(() => detectTriggerAtCaret(prompt, caretPos), [prompt, caretPos]);
+  const triggerKey = rawTrigger
+    ? `${rawTrigger.trigger}:${rawTrigger.start}:${rawTrigger.query}`
+    : null;
+  const activeTrigger =
+    rawTrigger && triggerKey !== dismissedTriggerKey ? rawTrigger : null;
+
   // Dynamic `/` Slash Skills + Workbench Commands Popover
   const slashMatches = useMemo<CombinedSlashEntry[]>(() => {
-    if (!prompt.startsWith('/') || prompt.includes('\n') || prompt.includes(' ')) return [];
-    const q = prompt.toLowerCase();
+    if (!activeTrigger || activeTrigger.trigger !== '/') return [];
+    const q = activeTrigger.query.toLowerCase();
     const byTrigger = new Map<string, CombinedSlashEntry>();
     for (const s of skills) {
       const trig = s.trigger.startsWith('/') ? s.trigger : `/${s.trigger}`;
+      // `/compact` is owned by the workbench action in task mode and unavailable in non-task mode
+      if (trig.toLowerCase() === '/compact') continue;
       byTrigger.set(trig.toLowerCase(), { ...s, trigger: trig });
     }
     for (const w of WORKBENCH_SLASH_ACTIONS) {
+      if (w.taskOnly && composerMode !== 'task') continue;
       byTrigger.set(w.trigger.toLowerCase(), w);
     }
     const all = Array.from(byTrigger.values());
     return all
-      .filter(
-        (item) =>
-          item.trigger.toLowerCase().startsWith(q) ||
-          item.name.toLowerCase().includes(q.slice(1)),
-      )
+      .filter((item) => {
+        if (!q) return true;
+        const trigNoSlash = item.trigger.slice(1).toLowerCase();
+        return trigNoSlash.startsWith(q) || item.name.toLowerCase().includes(q);
+      })
       .slice(0, 12);
-  }, [prompt, skills]);
+  }, [activeTrigger, skills, composerMode]);
 
-  // Detect active `@query` token at caret/end
-  const atToken = useMemo(() => {
-    if (slashMatches.length > 0) return null;
-    const m = prompt.match(/(?:^|\s)@([^\s`]*)$/);
-    if (!m) return null;
-    return { rawToken: `@${m[1]}`, query: m[1] };
-  }, [prompt, slashMatches.length]);
+  // Dynamic `$` Skill-only Popover (mid-sentence or start)
+  const dollarSkillMatches = useMemo<SkillCatalogItem[]>(() => {
+    if (!activeTrigger || activeTrigger.trigger !== '$') return [];
+    const q = activeTrigger.query.toLowerCase();
+    const seen = new Set<string>();
+    const list: SkillCatalogItem[] = [];
+    for (const s of skills) {
+      const cleanName = (s.name || s.trigger.replace(/^[/\$]+/, '')).trim();
+      if (!cleanName || cleanName.toLowerCase() === 'compact') continue;
+      const key = cleanName.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (!q || key.includes(q) || s.description.toLowerCase().includes(q)) {
+        list.push({ ...s, name: cleanName, trigger: `$${cleanName}` });
+      }
+    }
+    return list.slice(0, 12);
+  }, [activeTrigger, skills]);
+
+  // Active `@query` token at caret (works mid-sentence)
+  const atToken = activeTrigger?.trigger === '@' ? activeTrigger : null;
 
   // Debounced live `@` file search against Cloud/Host
   useEffect(() => {
@@ -505,19 +652,39 @@ export function Composer({
   const atItems = useMemo<AtMentionItem[]>(() => {
     if (!atToken) return [];
     const qLow = atToken.query.toLowerCase();
-    const filePaths =
-      remoteFileHits && remoteFileHits.length > 0
-        ? remoteFileHits.map((m) => m.path)
-        : workspaceFiles.filter((p) => !qLow || p.toLowerCase().includes(qLow));
 
     const items: AtMentionItem[] = [];
     const seen = new Set<string>();
-    for (const p of filePaths.slice(0, 10)) {
-      if (seen.has(p)) continue;
-      seen.add(p);
+
+    // 1. Folders (explicit `isDir` hits + unique parent directories)
+    const folderHits = extractFolderCandidates(workspaceFiles, remoteFileHits, atToken.query, 4);
+    for (const dir of folderHits) {
+      const key = `folder:${dir}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const base = dir.slice(dir.lastIndexOf('/') + 1) || dir;
+      items.push({
+        id: key,
+        kind: 'folder',
+        label: base,
+        value: dir,
+        sublabel: `${dir}/`,
+      });
+    }
+
+    // 2. Files
+    const filePaths =
+      remoteFileHits && remoteFileHits.length > 0
+        ? remoteFileHits.filter((m) => !m.isDir).map((m) => m.path)
+        : workspaceFiles.filter((p) => !qLow || p.toLowerCase().includes(qLow));
+
+    for (const p of filePaths.slice(0, 8)) {
+      const key = `file:${p}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       const base = p.slice(p.lastIndexOf('/') + 1) || p;
       items.push({
-        id: `file:${p}`,
+        id: key,
         kind: 'file',
         label: base,
         value: p,
@@ -525,6 +692,7 @@ export function Composer({
       });
     }
 
+    // 3. Recent threads
     const threadHits = recentTasks
       .filter((t) => {
         if (activeTask && t.id === activeTask.id) return false;
@@ -547,7 +715,7 @@ export function Composer({
 
   useEffect(() => {
     setPopoverIdx(0);
-  }, [slashMatches.length, atToken?.query, atItems.length]);
+  }, [slashMatches.length, dollarSkillMatches.length, atToken?.query, atItems.length]);
 
   function addChipUnique(chip: ComposerChipItem) {
     onChangeChips((prev) => {
@@ -558,30 +726,75 @@ export function Composer({
     });
   }
 
+  function openModelPickerInternal() {
+    const el = modelSelectRef.current;
+    if (el) {
+      el.focus();
+      onNotice('已聚焦模型选择器，可使用 ↑/↓ 键切换模型');
+    }
+  }
+
+  function applySkillChip(entry: SkillCatalogItem) {
+    const rawName = (entry.name || entry.trigger.replace(/^[/\$]+/, '')).trim();
+    if (!rawName) return;
+    addChipUnique({
+      id: `skill::${rawName}`,
+      kind: 'skill',
+      label: rawName,
+      value: rawName,
+    });
+    if (activeTrigger) {
+      const next = replaceRange(prompt, activeTrigger.start, activeTrigger.end, '');
+      syncPromptAndCaret(next.text, next.caret);
+    } else {
+      textareaRef.current?.focus();
+    }
+  }
+
   function applySlashEntry(entry: CombinedSlashEntry) {
     if (entry.source === 'workbench') {
-      if (entry.action === 'clear') {
-        onChangePrompt('');
+      const stripTrigger = () => {
+        if (activeTrigger) {
+          const next = replaceRange(prompt, activeTrigger.start, activeTrigger.end, '');
+          syncPromptAndCaret(next.text, next.caret);
+        } else {
+          syncPromptAndCaret('', 0);
+        }
+      };
+
+      if (entry.action === 'draft-clear') {
+        syncPromptAndCaret('', 0);
         onChangeChips([]);
         onChangeAttachments([]);
         setCompactLongText(false);
       } else if (entry.action === 'diff') {
-        onChangePrompt('');
+        stripTrigger();
         onOpenDiff();
       } else if (entry.action === 'handoff') {
-        onChangePrompt('');
+        stripTrigger();
         onOpenSwitchStrip();
+      } else if (entry.action === 'model') {
+        stripTrigger();
+        openModelPickerInternal();
+      } else if (entry.action === 'fork') {
+        stripTrigger();
+        void onForkSession?.();
+      } else if (entry.action === 'compact') {
+        stripTrigger();
+        if (window.confirm('确认执行 /compact？将生成 Portable Handoff 摘要并开启压缩后的新上下文。')) {
+          void onResetContext?.('compact');
+        }
+      } else if (entry.action === 'clear') {
+        stripTrigger();
+        if (window.confirm('确认执行 /clear？将开启全新空白模型上下文（历史时间线记录会保留）。')) {
+          void onResetContext?.('clear');
+        }
       }
       return;
     }
-    const builtinTpl =
-      entry.source === 'builtin' ? BUILTIN_PROMPT_TEMPLATES[entry.trigger.toLowerCase()] : undefined;
-    if (builtinTpl) {
-      onChangePrompt(builtinTpl);
-    } else {
-      onChangePrompt(`${entry.trigger} `);
-    }
-    textareaRef.current?.focus();
+
+    // Skill selected via `/` -> add `kind: 'skill'` chip and strip trigger token
+    applySkillChip(entry);
   }
 
   function applyAtMention(item: AtMentionItem) {
@@ -592,14 +805,8 @@ export function Composer({
       label: item.label,
       value: item.value,
     });
-    onChangePrompt((prev) => {
-      const idx = prev.lastIndexOf(atToken.rawToken);
-      if (idx === -1) return prev;
-      return `${prev.slice(0, idx)}${prev.slice(idx + atToken.rawToken.length)}`.replace(/\s+$/, '')
-        ? `${prev.slice(0, idx).replace(/\s+$/, '')} `
-        : '';
-    });
-    textareaRef.current?.focus();
+    const next = replaceRange(prompt, atToken.start, atToken.end, '');
+    syncPromptAndCaret(next.text, next.caret);
   }
 
   async function addFilesToComposer(files: File[]) {
@@ -624,32 +831,80 @@ export function Composer({
     e.target.value = '';
   }
 
-  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
-    const items = Array.from(e.clipboardData?.items ?? []);
-    const imageFiles: File[] = [];
+  function processClipboardData(dataTransfer: DataTransfer | null, isGlobalPaste: boolean): boolean {
+    if (!dataTransfer) return false;
+    const forceInline = Date.now() <= forceInlinePasteUntilRef.current;
+    forceInlinePasteUntilRef.current = 0;
+
+    const items = Array.from(dataTransfer.items ?? []);
+    const pastedFiles: File[] = [];
     for (const item of items) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
+      if (item.kind === 'file') {
         const f = item.getAsFile();
-        if (f) imageFiles.push(f);
+        if (f && (item.type.startsWith('image/') || isGlobalPaste)) {
+          pastedFiles.push(f);
+        }
       }
     }
-    if (imageFiles.length > 0) {
-      const plainText = e.clipboardData.getData('text/plain');
-      if (!plainText) {
-        e.preventDefault();
+    if (pastedFiles.length > 0) {
+      const plainText = dataTransfer.getData('text/plain');
+      void addFilesToComposer(pastedFiles);
+      if (isGlobalPaste) {
+        textareaRef.current?.focus();
       }
-      void addFilesToComposer(imageFiles);
-      return;
+      return !plainText || isGlobalPaste;
     }
 
-    const plainText = e.clipboardData?.getData('text/plain') ?? '';
-    if (plainText && shouldConvertPasteToAttachment(plainText)) {
+    const plainText = dataTransfer.getData('text/plain') ?? '';
+    if (!plainText) return false;
+
+    if (shouldConvertPasteToAttachment(plainText)) {
+      if (!forceInline) {
+        const att = textToAttachment(plainText);
+        onChangeAttachments((prev) => [...prev, att].slice(0, 8));
+        onNotice(`超长文本（${formatShortBytes(att.size)} ≥ 32 KiB）已自动转为附件 ${att.name}（按 ⌘⇧V 可按纯文本粘贴）`);
+        if (isGlobalPaste) {
+          textareaRef.current?.focus();
+        }
+        return true;
+      }
+      onNotice('已按纯文本粘贴（跳过 ≥32 KiB 自动转附件）');
+    }
+
+    if (isGlobalPaste) {
+      const start = textareaRef.current?.selectionStart ?? prompt.length;
+      const end = textareaRef.current?.selectionEnd ?? start;
+      const next = replaceRange(prompt, start, end, plainText);
+      setHistoryIdx(null);
+      syncPromptAndCaret(next.text, next.caret);
+      return true;
+    }
+
+    return false;
+  }
+
+  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    const handled = processClipboardData(e.clipboardData, false);
+    if (handled) {
       e.preventDefault();
-      const att = textToAttachment(plainText);
-      onChangeAttachments((prev) => [...prev, att].slice(0, 8));
-      onNotice(`超长文本（${formatShortBytes(att.size)} ≥ 32 KiB）已自动转为附件 ${att.name}`);
     }
   }
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      focus() {
+        textareaRef.current?.focus();
+      },
+      ingestPaste(dataTransfer: DataTransfer | null) {
+        processClipboardData(dataTransfer, true);
+      },
+      openModelPicker() {
+        openModelPickerInternal();
+      },
+    }),
+    [prompt, onChangeAttachments, onNotice, onError],
+  );
 
   function handleDrop(e: DragEvent<HTMLDivElement>) {
     e.preventDefault();
@@ -668,24 +923,17 @@ export function Composer({
       onChangePrompt('');
       onChangeChips([]);
       setCompactLongText(false);
+      setHistoryIdx(null);
       onNotice('当前草稿已暂存（按 ⌘S 或点击暂存条随时恢复）');
     } else if (stashedDraft) {
       onChangePrompt(stashedDraft.prompt);
       onChangeChips(stashedDraft.chips);
       clearThreadStash(threadKey);
       setStashedDraft(null);
+      setHistoryIdx(null);
       onNotice('已恢复暂存草稿');
       textareaRef.current?.focus();
     }
-  }
-
-  async function recallQueueItemToEditor(item: ThreadQueueItem) {
-    onChangePrompt(item.prompt);
-    if (Array.isArray(item.chips) && item.chips.length > 0) {
-      onChangeChips(item.chips);
-    }
-    await onDeleteQueueItem(item.id);
-    textareaRef.current?.focus();
   }
 
   async function dispatchSubmit(explicitMode?: 'auto' | 'queue' | 'steer') {
@@ -698,6 +946,9 @@ export function Composer({
         pendingCrossHarness,
       });
 
+    const submittedPrompt = prompt.trim();
+    const submittedChips = [...chips];
+
     await onSubmit({
       dispatchMode,
       ...(pendingCrossHarness && pendingHarness
@@ -709,6 +960,15 @@ export function Composer({
         : {}),
     });
 
+    if (submittedPrompt || submittedChips.length > 0) {
+      recordPromptHistory({
+        threadKey,
+        prompt: submittedPrompt,
+        chips: submittedChips,
+      });
+    }
+    setHistoryIdx(null);
+
     if (pendingCrossHarness) {
       setPendingHarness(null);
       setPendingModel('');
@@ -719,24 +979,20 @@ export function Composer({
   function handleComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     const mod = e.metaKey || e.ctrlKey;
 
-    // Cmd+S / Ctrl+S draft stash / restore
+    // 1. Mod+Shift+V: arm 1s force-inline paste bypass (do NOT preventDefault so browser pastes)
+    if (mod && e.shiftKey && e.key.toLowerCase() === 'v') {
+      forceInlinePasteUntilRef.current = Date.now() + 1000;
+      return;
+    }
+
+    // 2. Cmd+S / Ctrl+S draft stash / restore
     if (mod && e.key.toLowerCase() === 's') {
       e.preventDefault();
       toggleDraftStash();
       return;
     }
 
-    // Alt+ArrowUp (⌥↑) on empty input recalls latest queued follow-up back into editor
-    if (e.altKey && e.key === 'ArrowUp' && !prompt.trim() && queueItems.length > 0) {
-      e.preventDefault();
-      const latest = queueItems[queueItems.length - 1];
-      if (latest) {
-        void recallQueueItemToEditor(latest);
-      }
-      return;
-    }
-
-    // Popover navigation: `/` Skills
+    // 3. Popover navigation: `/` Slash & Skills
     if (slashMatches.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -750,17 +1006,41 @@ export function Composer({
       }
       if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
         e.preventDefault();
-        applySlashEntry(slashMatches[popoverIdx] ?? slashMatches[0]);
+        applySlashEntry(slashMatches[popoverIdx] ?? slashMatches[0]!);
         return;
       }
       if (e.key === 'Escape') {
         e.preventDefault();
-        onChangePrompt('');
+        setDismissedTriggerKey(triggerKey);
         return;
       }
     }
 
-    // Popover navigation: `@` files / threads
+    // 3b. Popover navigation: `$` Skills
+    if (dollarSkillMatches.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setPopoverIdx((i) => (i + 1) % dollarSkillMatches.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setPopoverIdx((i) => (i - 1 + dollarSkillMatches.length) % dollarSkillMatches.length);
+        return;
+      }
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+        e.preventDefault();
+        applySkillChip(dollarSkillMatches[popoverIdx] ?? dollarSkillMatches[0]!);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDismissedTriggerKey(triggerKey);
+        return;
+      }
+    }
+
+    // 3c. Popover navigation: `@` folders / files / threads
     if (atItems.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -774,16 +1054,96 @@ export function Composer({
       }
       if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
         e.preventDefault();
-        applyAtMention(atItems[popoverIdx] ?? atItems[0]);
+        applyAtMention(atItems[popoverIdx] ?? atItems[0]!);
         return;
       }
       if (e.key === 'Escape') {
         e.preventDefault();
+        setDismissedTriggerKey(triggerKey);
         setRemoteFileHits(null);
         return;
       }
     }
 
+    // 4. Alt+ArrowUp (⌥↑) opens inline non-destructive editor on latest queued follow-up
+    if (e.altKey && e.key === 'ArrowUp' && composerMode === 'task' && queueItems.length > 0) {
+      e.preventDefault();
+      const latest = queueItems[queueItems.length - 1];
+      if (latest) {
+        setEditingQueueId(latest.id);
+      }
+      return;
+    }
+
+    // 5. Prompt history recall (`ArrowUp` / `ArrowDown` / `Escape`)
+    const selStart = e.currentTarget.selectionStart ?? 0;
+    const selEnd = e.currentTarget.selectionEnd ?? 0;
+    const noSelection = selStart === selEnd;
+    if (!e.altKey && !e.shiftKey && !mod && noSelection) {
+      if (e.key === 'ArrowUp' && (!prompt.trim() || (historyIdx !== null && selStart === 0))) {
+        const entries = getHistoryForThread(threadKey);
+        if (entries.length > 0) {
+          e.preventDefault();
+          if (historyIdx === null) {
+            preRecallDraftRef.current = { prompt, chips };
+          }
+          const nextIdx = stepHistoryIndex(historyIdx, 'up', entries.length);
+          if (nextIdx !== null && entries[nextIdx]) {
+            const target = entries[nextIdx]!;
+            setHistoryIdx(nextIdx);
+            onChangePrompt(target.prompt);
+            onChangeChips(target.chips);
+            setCaretPos(0);
+            window.requestAnimationFrame(() => {
+              textareaRef.current?.setSelectionRange(0, 0);
+            });
+          }
+          return;
+        }
+      }
+
+      if (
+        e.key === 'ArrowDown' &&
+        historyIdx !== null &&
+        (selStart === 0 || selStart === prompt.length)
+      ) {
+        const entries = getHistoryForThread(threadKey);
+        e.preventDefault();
+        const nextIdx = stepHistoryIndex(historyIdx, 'down', entries.length);
+        if (nextIdx === null) {
+          const restored = preRecallDraftRef.current;
+          setHistoryIdx(null);
+          onChangePrompt(restored.prompt);
+          onChangeChips(restored.chips);
+          setCaretPos(restored.prompt.length);
+          window.requestAnimationFrame(() => {
+            textareaRef.current?.setSelectionRange(restored.prompt.length, restored.prompt.length);
+          });
+        } else if (entries[nextIdx]) {
+          const target = entries[nextIdx]!;
+          setHistoryIdx(nextIdx);
+          onChangePrompt(target.prompt);
+          onChangeChips(target.chips);
+          setCaretPos(0);
+          window.requestAnimationFrame(() => {
+            textareaRef.current?.setSelectionRange(0, 0);
+          });
+        }
+        return;
+      }
+
+      if (e.key === 'Escape' && historyIdx !== null) {
+        e.preventDefault();
+        const restored = preRecallDraftRef.current;
+        setHistoryIdx(null);
+        onChangePrompt(restored.prompt);
+        onChangeChips(restored.chips);
+        setCaretPos(restored.prompt.length);
+        return;
+      }
+    }
+
+    // 6. Enter / Mod+Enter submit
     const isModEnter = mod && e.key === 'Enter';
     const isPlainEnter = e.key === 'Enter' && !e.shiftKey && !mod && !e.nativeEvent.isComposing;
     if (isPlainEnter || isModEnter) {
@@ -817,7 +1177,6 @@ export function Composer({
     }
   }
 
-  const hasPausedQueue = queueItems.some((item) => item.status === 'paused');
   const promptLineCount = useMemo(() => (prompt ? prompt.split('\n').length : 0), [prompt]);
   const isLongPrompt = prompt.length >= 1200 || promptLineCount >= 25;
   const isDeltaReturn = Boolean(
@@ -834,7 +1193,7 @@ export function Composer({
       onDragLeave={() => setDragOver(false)}
       onDrop={handleDrop}
     >
-      {/* Floating Dynamic `/` Skills & Commands Popover */}
+      {/* Floating Dynamic `/` Slash Commands & Local Skills Popover */}
       {slashMatches.length > 0 && (
         <div className="cc-composer-popover" role="listbox" aria-label="斜杠命令与本地 Skills">
           <div className="cc-popover-head v3-popover-head-bar">
@@ -875,11 +1234,52 @@ export function Composer({
         </div>
       )}
 
-      {/* Floating Live `@` Workspace Files & Recent Threads Popover */}
+      {/* Floating Dynamic `$` Skills Popover (mid-sentence or start) */}
+      {dollarSkillMatches.length > 0 && (
+        <div className="cc-composer-popover" role="listbox" aria-label="插入 Skill Chip">
+          <div className="cc-popover-head v3-popover-head-bar">
+            <span>$ 插入本地 Skill ({dollarSkillMatches.length}) · Enter / Tab 插入 Chip</span>
+            <button
+              type="button"
+              className="cc-mini-btn"
+              disabled={skillsRefreshing}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                void handleRefreshSkills();
+              }}
+            >
+              {skillsRefreshing ? '扫描中…' : '↻ 刷新 Skills'}
+            </button>
+          </div>
+          {dollarSkillMatches.map((item, idx) => (
+            <button
+              key={`dollar:${item.source}:${item.name}`}
+              type="button"
+              className={`cc-popover-row ${idx === popoverIdx ? 'active' : ''}`}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                applySkillChip(item);
+              }}
+            >
+              <span className="v3-popover-left">
+                <span className="mono" style={{ color: 'var(--blue)', fontWeight: 600 }}>
+                  ${item.name}
+                </span>
+                <span className={`v3-skill-src-tag src-${item.source}`}>
+                  {skillSourceLabel(item.source)}
+                </span>
+              </span>
+              <span className="v3-popover-desc">{item.description}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Floating Live `@` Workspace Folders, Files & Recent Threads Popover */}
       {atToken && atItems.length > 0 && (
-        <div className="cc-composer-popover" role="listbox" aria-label="检索工作区文件与会话">
+        <div className="cc-composer-popover" role="listbox" aria-label="检索工作区目录、文件与会话">
           <div className="cc-popover-head">
-            @ 引用文件与会话 ({atItems.length}) · Enter / Tab 插入 Chip
+            @ 引用目录、文件与会话 ({atItems.length}) · Enter / Tab 插入 Chip
           </div>
           {atItems.map((item, idx) => (
             <button
@@ -892,9 +1292,15 @@ export function Composer({
               }}
             >
               <span className="v3-popover-left">
-                <span className="v3-skill-src-tag">{item.kind === 'file' ? '文件' : '会话'}</span>
+                <span className="v3-skill-src-tag">
+                  {item.kind === 'folder' ? '目录' : item.kind === 'file' ? '文件' : '会话'}
+                </span>
                 <span className="mono" style={{ color: 'var(--ink)' }}>
-                  {item.kind === 'file' ? item.value : item.label}
+                  {item.kind === 'folder'
+                    ? `${item.value}/`
+                    : item.kind === 'file'
+                      ? item.value
+                      : item.label}
                 </span>
               </span>
               {item.kind === 'thread' && item.sublabel && (
@@ -968,67 +1374,29 @@ export function Composer({
         </div>
       )}
 
-      {/* Follow-up Queue Tray above Composer (M3 Section 3.3) */}
+      {/* Follow-up Queue Tray above Composer (Stage 5 non-destructive inline edit + reorder/merge/clear) */}
       {composerMode === 'task' && queueItems.length > 0 && (
-        <div className={`v3-queue-tray ${hasPausedQueue ? 'is-paused' : ''}`} aria-label="后续指令排队队列">
-          <div className="v3-queue-head">
-            <span className="v3-queue-title">
-              {hasPausedQueue
-                ? `⏸ 队列已暂停（共 ${queueItems.length} 条 · 前序回合出错/中断保护）`
-                : `待发送队列 · ${queueItems.length} 条（当前回合结束后自动按序下发 · ⌥↑ 召回编辑）`}
-            </span>
-            {hasPausedQueue && (
-              <button
-                type="button"
-                className="cc-mini-btn v3-queue-resume-btn"
-                disabled={busy}
-                onClick={() => void onResumeQueue()}
-              >
-                ▶ 继续发送
-              </button>
-            )}
-          </div>
-          <div className="v3-queue-list">
-            {queueItems.map((item, idx) => (
-              <div key={item.id} className="v3-queue-row">
-                <span className="v3-queue-idx mono">#{idx + 1}</span>
-                <span className="v3-queue-text" title={item.prompt}>
-                  {item.prompt}
-                </span>
-                {Array.isArray(item.chips) && item.chips.length > 0 && (
-                  <span className="v3-queue-chips mono">+{item.chips.length} 引用</span>
-                )}
-                <div className="v3-queue-actions">
-                  <button
-                    type="button"
-                    className="cc-mini-btn"
-                    title="召回至输入框编辑（快捷键 ⌥↑）"
-                    onClick={() => void recallQueueItemToEditor(item)}
-                  >
-                    编辑
-                  </button>
-                  <button
-                    type="button"
-                    className="cc-mini-btn v3-steer-mini-btn"
-                    disabled={busy}
-                    title="立即插队作为 Steer 纠偏指令发送"
-                    onClick={() => void onPromoteQueueItem(item.id)}
-                  >
-                    ⚡ 插队 Steer
-                  </button>
-                  <button
-                    type="button"
-                    className="cc-mini-btn"
-                    title="移除该排队指令"
-                    onClick={() => void onDeleteQueueItem(item.id)}
-                  >
-                    ×
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
+        <QueueTray
+          items={queueItems}
+          busy={busy}
+          editingItemId={editingQueueId}
+          onStartEdit={setEditingQueueId}
+          onSaveEdit={async (itemId, nextPrompt) => {
+            await onUpdateQueueItem?.(itemId, nextPrompt);
+          }}
+          onReorder={async (idx, dir) => {
+            await onReorderQueueItems?.(idx, dir);
+          }}
+          onMergeAll={async () => {
+            await onMergeQueueItems?.();
+          }}
+          onClearAll={async () => {
+            await onClearQueueItems?.();
+          }}
+          onPromote={onPromoteQueueItem}
+          onDelete={onDeleteQueueItem}
+          onResume={onResumeQueue}
+        />
       )}
 
       {/* Mid-Thread Cross-Harness Portable Handoff Preview Strip (M3 Section 3.4) */}
@@ -1097,7 +1465,7 @@ export function Composer({
         </div>
       )}
 
-      {/* Structured Context Chips Strip (`@file`, `@会话`, `❝ 引用`, `↩ 回复`, `/skill`) */}
+      {/* Structured Context Chips Strip (`@file`, `📁 folder`, `@会话`, `❝ 引用`, `↩ 回复`, `/skill`) */}
       {chips.length > 0 && (
         <div className="v3-chip-strip" aria-label="已附加结构化上下文引用">
           {chips.map((chip) => {
@@ -1113,7 +1481,9 @@ export function Composer({
                   : chip.kind === 'thread'
                     ? '◈'
                     : chip.kind === 'skill'
-                      ? '/'
+                      ? effectiveHarness === 'codex'
+                        ? '$'
+                        : '/'
                       : chip.kind === 'review_comment'
                         ? '✎'
                         : chip.kind === 'reply'
@@ -1154,39 +1524,70 @@ export function Composer({
         </div>
       )}
 
-      {/* Attachment Thumbnail Preview Tray (Images + >=32KiB Auto-Converted Files) */}
+      {/* Attachment Thumbnail & Clickable Text Preview Tray */}
       {attachments.length > 0 && (
         <div className="cc-att-tray" aria-label="已附加文件与图片">
-          {attachments.map((att) => (
-            <div key={att.id} className="cc-att-chip">
-              {att.previewUrl ? (
+          {attachments.map((att) => {
+            const canPreviewText = isPreviewableTextAttachment(att);
+            return (
+              <div key={att.id} className="cc-att-chip">
+                {att.previewUrl ? (
+                  <button
+                    type="button"
+                    className="cc-att-thumb-btn"
+                    onClick={() => onZoomImage(att.previewUrl!, att.name)}
+                    title={`点击预览：${att.name}`}
+                  >
+                    <img src={att.previewUrl} alt={att.name} className="cc-att-thumb" />
+                  </button>
+                ) : canPreviewText ? (
+                  <button
+                    type="button"
+                    className="cc-att-text-trigger"
+                    title={`点击预览文本附件：${att.name}`}
+                    onClick={() =>
+                      setTextPreview({
+                        name: att.name,
+                        content: decodeBase64Utf8(att.dataBase64),
+                      })
+                    }
+                  >
+                    <span style={{ fontSize: 13 }}>📄</span>
+                    <div className="cc-att-meta">
+                      <span className="mono cc-att-name">{att.name}</span>
+                      <span className="mono cc-att-size">{formatShortBytes(att.size)} · 预览</span>
+                    </div>
+                  </button>
+                ) : (
+                  <>
+                    <span style={{ fontSize: 14 }}>📎</span>
+                    <div className="cc-att-meta">
+                      <span className="mono cc-att-name" title={att.name}>
+                        {att.name}
+                      </span>
+                      <span className="mono cc-att-size">{formatShortBytes(att.size)}</span>
+                    </div>
+                  </>
+                )}
+                {att.previewUrl && (
+                  <div className="cc-att-meta">
+                    <span className="mono cc-att-name" title={att.name}>
+                      {att.name}
+                    </span>
+                    <span className="mono cc-att-size">{formatShortBytes(att.size)}</span>
+                  </div>
+                )}
                 <button
                   type="button"
-                  className="cc-att-thumb-btn"
-                  onClick={() => onZoomImage(att.previewUrl!, att.name)}
-                  title={`点击预览：${att.name}`}
+                  className="cc-att-remove"
+                  aria-label={`移除 ${att.name}`}
+                  onClick={() => onChangeAttachments((prev) => prev.filter((x) => x.id !== att.id))}
                 >
-                  <img src={att.previewUrl} alt={att.name} className="cc-att-thumb" />
+                  ×
                 </button>
-              ) : (
-                <span style={{ fontSize: 14 }}>📎</span>
-              )}
-              <div className="cc-att-meta">
-                <span className="mono cc-att-name" title={att.name}>
-                  {att.name}
-                </span>
-                <span className="mono cc-att-size">{formatShortBytes(att.size)}</span>
               </div>
-              <button
-                type="button"
-                className="cc-att-remove"
-                aria-label={`移除 ${att.name}`}
-                onClick={() => onChangeAttachments((prev) => prev.filter((x) => x.id !== att.id))}
-              >
-                ×
-              </button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -1208,7 +1609,7 @@ export function Composer({
               type="button"
               className="cc-mini-btn"
               onClick={() => {
-                onChangePrompt('');
+                syncPromptAndCaret('', 0);
                 setCompactLongText(false);
               }}
             >
@@ -1218,20 +1619,34 @@ export function Composer({
         </div>
       )}
 
-      {/* Textarea (ALWAYS first textarea in Workbench DOM!) */}
+      {/* Textarea (ALWAYS first textarea in Workbench DOM when queue isn't inline-editing!) */}
       <textarea
         ref={textareaRef}
         className={`cc-composer-input ${compactLongText ? 'compact' : ''}`}
         value={prompt}
-        onChange={(e) => onChangePrompt(e.target.value)}
+        onChange={(e) => {
+          setHistoryIdx(null);
+          setDismissedTriggerKey(null);
+          onChangePrompt(e.target.value);
+          setCaretPos(e.target.selectionStart ?? e.target.value.length);
+        }}
+        onSelect={(e) => {
+          setCaretPos(e.currentTarget.selectionStart ?? prompt.length);
+        }}
+        onClick={(e) => {
+          setCaretPos(e.currentTarget.selectionStart ?? prompt.length);
+        }}
+        onKeyUp={(e) => {
+          setCaretPos(e.currentTarget.selectionStart ?? prompt.length);
+        }}
         onPaste={handlePaste}
         onKeyDown={handleComposerKeyDown}
         placeholder={
           isRunning && !pendingCrossHarness
-            ? `AI 正在运行：⏎ 加入排队队列 · ⌘⏎ 立即 Steer 纠偏 · ⌘S 暂存草稿 · @ 引用文件 · / 调用本地 Skill…`
+            ? `AI 正在运行：⏎ 加入排队 · ⌘⏎ Steer 纠偏 · ⌥↑ 行内编辑末条 · @/$ 句中引用 · ↑ 历史指令…`
             : composerMode === 'external'
-              ? `向 ${effectiveHarness} 历史会话发送指令（支持 / 本地 Skills、@ 检索文件、Ctrl+V 粘贴截图或超长文本；发送自动 Resume 接管）…`
-              : `向 ${effectiveHarness} 发送指令（支持 / 本地 Skills、@ 检索文件与会话、⌘S 暂存草稿、Ctrl+V 粘贴截图/超长文本）…`
+              ? `向 ${effectiveHarness} 历史会话发送指令（支持 / 命令、$ Skill、@ 句中引用文件与目录、↑ 召回历史）…`
+              : `向 ${effectiveHarness} 发送指令（支持 / 命令、$ Skill、@ 句中引用文件/目录/会话、↑ 历史、⌘S 暂存）…`
         }
       />
 
@@ -1260,6 +1675,7 @@ export function Composer({
           {/* Live Model Selector */}
           <div className="cc-model-select-group">
             <select
+              ref={modelSelectRef}
               className="cc-inline-select mono"
               value={effectiveModel}
               aria-label="切换模型"
@@ -1368,7 +1784,7 @@ export function Composer({
           <button
             type="button"
             className="cc-mini-btn"
-            title="上传截图或文件（也支持 Ctrl+V 粘贴或拖拽，≥32KiB 文本自动转附件）"
+            title="上传截图或文件（也支持 Ctrl+V 粘贴或拖拽，≥32KiB 文本自动转附件，⌘⇧V 纯文本粘贴）"
             onClick={() => fileInputRef.current?.click()}
           >
             + 附件
@@ -1376,10 +1792,13 @@ export function Composer({
           <button
             type="button"
             className="cc-mini-btn mono"
-            title="插入 @ 实时检索工作区文件与会话"
+            title="在光标处插入 @ 实时检索目录、文件与会话"
             onClick={() => {
-              onChangePrompt((prev) => (prev && !prev.endsWith(' ') ? `${prev} @` : `${prev}@`));
-              textareaRef.current?.focus();
+              const pos = textareaRef.current?.selectionStart ?? prompt.length;
+              const needsSpace = pos > 0 && !/\s/.test(prompt[pos - 1]!);
+              const ins = needsSpace ? ' @' : '@';
+              const next = replaceRange(prompt, pos, pos, ins);
+              syncPromptAndCaret(next.text, next.caret);
             }}
           >
             @
@@ -1387,10 +1806,15 @@ export function Composer({
           <button
             type="button"
             className="cc-mini-btn mono"
-            title="打开 / 动态本地 Skills 与命令"
+            title="打开 / 动态本地 Skills 与工作台命令"
             onClick={() => {
-              onChangePrompt('/');
-              textareaRef.current?.focus();
+              if (!prompt.trim()) {
+                syncPromptAndCaret('/', 1);
+              } else {
+                const prefix = prompt.endsWith('\n') ? '' : '\n';
+                const nextText = `${prompt}${prefix}/`;
+                syncPromptAndCaret(nextText, nextText.length);
+              }
             }}
           >
             /
@@ -1406,6 +1830,11 @@ export function Composer({
         </div>
 
         <div className="cc-composer-right">
+          {historyIdx !== null && (
+            <span className="mono v3-history-badge" title="使用 ↑/↓ 浏览历史，Esc 恢复当前草稿">
+              历史 #{historyIdx + 1}
+            </span>
+          )}
           {prompt.length > 0 && !isLongPrompt && (
             <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
               {prompt.length} 字
@@ -1477,6 +1906,9 @@ export function Composer({
           )}
         </div>
       </div>
+
+      {/* Pending Text Attachment Preview Modal */}
+      <TextPreviewModal target={textPreview} onClose={() => setTextPreview(null)} />
     </div>
   );
-}
+});
