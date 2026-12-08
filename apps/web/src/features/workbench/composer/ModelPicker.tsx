@@ -1,0 +1,335 @@
+import type { HarnessKind } from '@cc-agent/protocol';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { HostItem, StoredHarnessCatalogItem } from '../../../lib/api';
+import { formatModelOptionLabel, resolveHarnessModels } from '../../../lib/modelCatalog';
+
+export interface ParallelModelChoice {
+  harness: HarnessKind;
+  model: string;
+  effort: string;
+}
+
+const HARNESS_ORDER: HarnessKind[] = ['codex', 'claude', 'droid', 'antigravity'];
+
+const HARNESS_SHORT: Record<HarnessKind, string> = {
+  codex: 'Codex',
+  claude: 'Claude',
+  droid: 'Droid',
+  antigravity: 'Antigravity',
+  pty: 'Terminal',
+};
+
+export interface ModelPickerProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  composerMode: 'task' | 'external' | 'new';
+  activeHost: HostItem | null;
+  modelCatalogs: StoredHarnessCatalogItem[];
+  modelsRefreshing?: boolean;
+  onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
+  effectiveHarness: HarnessKind;
+  effectiveModel: string;
+  effectiveEffort: string;
+  pendingCrossHarness: boolean;
+  parallelChoices: ParallelModelChoice[];
+  onChangeParallelChoices: (next: ParallelModelChoice[]) => void;
+  onSelectModel: (harness: HarnessKind, model: string, defaultEffort: string) => void;
+}
+
+export function ModelPicker({
+  open,
+  onOpenChange,
+  composerMode,
+  activeHost,
+  modelCatalogs,
+  modelsRefreshing = false,
+  onRefreshModels,
+  effectiveHarness,
+  effectiveModel,
+  effectiveEffort,
+  pendingCrossHarness,
+  parallelChoices,
+  onChangeParallelChoices,
+  onSelectModel,
+}: ModelPickerProps) {
+  const [browsedHarness, setBrowsedHarness] = useState<HarnessKind>(effectiveHarness);
+  const [query, setQuery] = useState('');
+  const [highlightIdx, setHighlightIdx] = useState(0);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Keep browsed harness synced whenever popover opens
+  useEffect(() => {
+    if (open) {
+      setBrowsedHarness(effectiveHarness);
+      setQuery('');
+      setHighlightIdx(0);
+      window.setTimeout(() => {
+        searchInputRef.current?.focus();
+      }, 0);
+    }
+  }, [open, effectiveHarness]);
+
+  // Close on click outside or Escape
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        onOpenChange(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onOpenChange(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open, onOpenChange]);
+
+  const availableHarnesses: HarnessKind[] =
+    composerMode === 'external' ? [effectiveHarness] : HARNESS_ORDER;
+
+  const browsedCatalog = useMemo(
+    () =>
+      resolveHarnessModels(
+        modelCatalogs,
+        activeHost?.id,
+        browsedHarness,
+        browsedHarness === effectiveHarness ? effectiveModel : undefined,
+      ),
+    [modelCatalogs, activeHost?.id, browsedHarness, effectiveHarness, effectiveModel],
+  );
+
+  const filteredModels = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return browsedCatalog.models;
+    return browsedCatalog.models.filter(
+      (m) =>
+        m.id.toLowerCase().includes(q) ||
+        (m.displayName && m.displayName.toLowerCase().includes(q)),
+    );
+  }, [browsedCatalog.models, query]);
+
+  useEffect(() => {
+    setHighlightIdx(0);
+  }, [browsedHarness, query]);
+
+  function resolveEffortFor(modelId: string): string {
+    const efforts = browsedCatalog.effortsForModel(modelId);
+    const meta = browsedCatalog.models.find((x) => x.id === modelId);
+    if (browsedHarness === effectiveHarness && efforts.includes(effectiveEffort)) {
+      return effectiveEffort;
+    }
+    return meta?.defaultEffort || efforts[0] || browsedCatalog.defaultEffort;
+  }
+
+  function handlePickRow(modelId: string, shiftKey: boolean) {
+    const effort = resolveEffortFor(modelId);
+
+    // Shift+Click multi-select in `new` mode
+    if (composerMode === 'new' && shiftKey) {
+      const baseList: ParallelModelChoice[] =
+        parallelChoices.length > 0
+          ? parallelChoices
+          : [{ harness: effectiveHarness, model: effectiveModel, effort: effectiveEffort }];
+
+      const existsIdx = baseList.findIndex(
+        (c) => c.harness === browsedHarness && c.model === modelId,
+      );
+      let next: ParallelModelChoice[];
+      if (existsIdx >= 0) {
+        next = baseList.filter((_, i) => i !== existsIdx);
+      } else {
+        next = [...baseList, { harness: browsedHarness, model: modelId, effort }].slice(0, 6);
+      }
+      if (next.length <= 1) {
+        onChangeParallelChoices([]);
+        if (next.length === 1) {
+          onSelectModel(next[0]!.harness, next[0]!.model, next[0]!.effort);
+        }
+      } else {
+        onChangeParallelChoices(next);
+      }
+      return;
+    }
+
+    // Standard single selection
+    if (parallelChoices.length > 0) {
+      onChangeParallelChoices([]);
+    }
+    onSelectModel(browsedHarness, modelId, effort);
+    onOpenChange(false);
+  }
+
+  const isMulti = composerMode === 'new' && parallelChoices.length > 1;
+  const triggerLabel = isMulti
+    ? `并行 ${parallelChoices.length} 个模型`
+    : `${HARNESS_SHORT[effectiveHarness] ?? effectiveHarness} · ${effectiveModel || '未安装'}`;
+
+  return (
+    <div ref={wrapRef} className="v3-model-picker-wrap">
+      <button
+        type="button"
+        className={`cc-inline-select v3-model-picker-trigger mono ${pendingCrossHarness ? 'v3-select-pending' : ''} ${isMulti ? 'is-multi' : ''}`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label="切换执行器与模型"
+        title={
+          isMulti
+            ? `已多选：${parallelChoices.map((c) => `${HARNESS_SHORT[c.harness]}:${c.model}`).join(', ')}`
+            : `切换执行器与模型 (⌘⇧M 或 /model) · 当前 ${HARNESS_SHORT[effectiveHarness]} / ${effectiveModel}`
+        }
+        onClick={() => onOpenChange(!open)}
+      >
+        <span className="v3-model-trigger-text">{triggerLabel}</span>
+        <span className="v3-model-trigger-caret" aria-hidden="true">
+          ▾
+        </span>
+      </button>
+
+      {open && (
+        <div
+          className="v3-model-popover"
+          role="dialog"
+          aria-label="执行器与模型选择器"
+        >
+          <div className="v3-model-popover-body">
+            {/* Left Harness Rail */}
+            <div className="v3-model-rail" role="tablist" aria-label="选择执行器">
+              {availableHarnesses.map((h) => {
+                const countInMulti = isMulti
+                  ? parallelChoices.filter((c) => c.harness === h).length
+                  : 0;
+                const isSelectedRail = browsedHarness === h;
+                return (
+                  <button
+                    key={h}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelectedRail}
+                    className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''}`}
+                    onClick={() => setBrowsedHarness(h)}
+                  >
+                    <span>{HARNESS_SHORT[h]}</span>
+                    {countInMulti > 0 && (
+                      <span className="v3-model-rail-badge mono">{countInMulti}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Right Search + Model List */}
+            <div className="v3-model-pane">
+              <div className="v3-model-search-bar">
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  className="v3-model-search-input"
+                  value={query}
+                  placeholder={`搜索 ${HARNESS_SHORT[browsedHarness]} 模型…`}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setHighlightIdx((i) =>
+                        filteredModels.length > 0 ? (i + 1) % filteredModels.length : 0,
+                      );
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setHighlightIdx((i) =>
+                        filteredModels.length > 0
+                          ? (i - 1 + filteredModels.length) % filteredModels.length
+                          : 0,
+                      );
+                    } else if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const picked = filteredModels[highlightIdx] ?? filteredModels[0];
+                      if (picked) {
+                        handlePickRow(picked.id, e.shiftKey);
+                      }
+                    }
+                  }}
+                />
+                {onRefreshModels && (
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    disabled={modelsRefreshing}
+                    title={`实时刷新 ${HARNESS_SHORT[browsedHarness]} 模型目录`}
+                    aria-label="刷新实时模型列表"
+                    onClick={() => void onRefreshModels(activeHost?.id, browsedHarness)}
+                  >
+                    {modelsRefreshing ? '…' : '↻'}
+                  </button>
+                )}
+              </div>
+
+              <div className="v3-model-list" role="listbox" aria-label="模型列表">
+                {filteredModels.length === 0 ? (
+                  <div className="v3-model-empty">
+                    {browsedCatalog.models.length === 0
+                      ? `宿主机未安装 ${HARNESS_SHORT[browsedHarness]} CLI`
+                      : '无匹配模型'}
+                  </div>
+                ) : (
+                  filteredModels.map((m, idx) => {
+                    const isChecked = isMulti
+                      ? parallelChoices.some(
+                          (c) => c.harness === browsedHarness && c.model === m.id,
+                        )
+                      : browsedHarness === effectiveHarness && m.id === effectiveModel;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isChecked}
+                        className={`v3-model-row ${idx === highlightIdx ? 'focused' : ''} ${isChecked ? 'selected' : ''}`}
+                        onMouseEnter={() => setHighlightIdx(idx)}
+                        onClick={(e) => handlePickRow(m.id, e.shiftKey)}
+                      >
+                        <span className="v3-model-row-check mono" aria-hidden="true">
+                          {isChecked ? '✓' : ' '}
+                        </span>
+                        <span className="v3-model-row-label mono">
+                          {formatModelOptionLabel(m)}
+                        </span>
+                        {m.isDefault && <span className="v3-model-default-tag">默认</span>}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="v3-model-footer">
+                <span className="v3-model-footer-hint">
+                  {composerMode === 'new'
+                    ? 'Shift+点击可多选并行创建独立 Worktree 会话'
+                    : composerMode === 'task'
+                      ? '跨引擎选择将通过 Portable Handoff 自动交接'
+                      : `来源：${browsedCatalog.source}`}
+                </span>
+                {isMulti && (
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => onChangeParallelChoices([])}
+                  >
+                    清空多选
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

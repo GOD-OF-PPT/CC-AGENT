@@ -34,14 +34,22 @@ import {
 } from '../../lib/api';
 import {
   EFFORT_LABELS,
-  formatModelOptionLabel,
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
+import { BaseBranchPicker } from './composer/BaseBranchPicker';
+import {
+  ContextUsageRing,
+  type ContextUsageSummary,
+} from './composer/ContextUsageRing';
 import {
   detectTriggerAtCaret,
   extractFolderCandidates,
   replaceRange,
 } from './composer/composerTriggers';
+import {
+  ModelPicker,
+  type ParallelModelChoice,
+} from './composer/ModelPicker';
 import {
   getHistoryForThread,
   recordPromptHistory,
@@ -318,6 +326,13 @@ export interface ComposerProps {
   currentEffort: string;
   currentPerm: PermissionLevel;
   draftMode: WorktreeMode;
+  draftBaseBranch?: string;
+  onChangeDraftBaseBranch?: (branch: string) => void;
+  parallelChoices?: ParallelModelChoice[];
+  onChangeParallelChoices?: (next: ParallelModelChoice[]) => void;
+  contextUsage?: ContextUsageSummary | null;
+  planMode?: boolean;
+  onTogglePlanMode?: () => void;
   onChangeDraftHarness: (next: HarnessKind, defaultModel: string, defaultEffort: string) => void;
   onChangeModel: (nextModel: string, nextEffort?: string) => void;
   onChangeEffort: (nextEffort: string) => void;
@@ -384,6 +399,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     currentEffort,
     currentPerm,
     draftMode,
+    draftBaseBranch = '',
+    onChangeDraftBaseBranch,
+    parallelChoices = [],
+    onChangeParallelChoices,
+    contextUsage = null,
+    planMode = false,
+    onTogglePlanMode,
     onChangeDraftHarness,
     onChangeModel,
     onChangeEffort,
@@ -439,6 +461,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [planStripExpanded, setPlanStripExpanded] = useState(false);
   const [textPreview, setTextPreview] = useState<TextPreviewTarget | null>(null);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const [barWidth, setBarWidth] = useState<number>(960);
 
   // Prompt history recall state
   const [historyIdx, setHistoryIdx] = useState<number | null>(null);
@@ -457,7 +482,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const modelSelectRef = useRef<HTMLSelectElement | null>(null);
+  const composerBarRef = useRef<HTMLDivElement | null>(null);
+  const overflowWrapRef = useRef<HTMLDivElement | null>(null);
 
   const isRunning = composerMode === 'task' && activeTask?.status === 'running';
   const pendingCrossHarness = Boolean(
@@ -477,7 +503,48 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setHistoryIdx(null);
     setEditingQueueId(null);
     setDismissedTriggerKey(null);
+    setModelPickerOpen(false);
+    setOverflowOpen(false);
   }, [threadKey, activeTask?.id, activeTask?.harness]);
+
+  // Observe Composer bottom bar width for responsive progressive disclosure
+  useEffect(() => {
+    const el = composerBarRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setBarWidth(w);
+    };
+    measure();
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.contentRect.width > 0) {
+          setBarWidth(entry.contentRect.width);
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Close narrow overflow popover on outside click or Escape
+  useEffect(() => {
+    if (!overflowOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (overflowWrapRef.current && !overflowWrapRef.current.contains(e.target as Node)) {
+        setOverflowOpen(false);
+      }
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setOverflowOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [overflowOpen]);
 
   // Keep caretPos within bounds if prompt changes externally (e.g. thread switch / rewind / clear)
   useEffect(() => {
@@ -731,11 +798,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function openModelPickerInternal() {
-    const el = modelSelectRef.current;
-    if (el) {
-      el.focus();
-      onNotice('已聚焦模型选择器，可使用 ↑/↓ 键切换模型');
-    }
+    setModelPickerOpen(true);
   }
 
   function applySkillChip(entry: SkillCatalogItem) {
@@ -989,6 +1052,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return;
     }
 
+    // 1b. Mod+Shift+M: open / toggle ModelPicker
+    if (mod && e.shiftKey && e.key.toLowerCase() === 'm') {
+      e.preventDefault();
+      setModelPickerOpen((v) => !v);
+      return;
+    }
+
     // 2. Cmd+S / Ctrl+S draft stash / restore
     if (mod && e.key.toLowerCase() === 's') {
       e.preventDefault();
@@ -1162,24 +1232,165 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }
 
-  function handleSelectHarness(next: HarnessKind) {
-    const nextCat = resolveHarnessModels(modelCatalogs, activeHost?.id, next);
+  function handleModelPickerSelect(nextHarness: HarnessKind, nextModel: string, nextEffort: string) {
     if (composerMode === 'new') {
-      onChangeDraftHarness(next, nextCat.defaultModel, nextCat.defaultEffort);
+      if (nextHarness !== currentHarness) {
+        onChangeDraftHarness(nextHarness, nextModel, nextEffort);
+      } else {
+        onChangeModel(nextModel, nextEffort);
+      }
       return;
     }
     if (composerMode === 'task' && activeTask) {
-      if (next === activeTask.harness) {
+      if (nextHarness === activeTask.harness) {
         setPendingHarness(null);
         setPendingModel('');
         setPendingEffort('');
+        onChangeModel(nextModel, nextEffort);
       } else {
-        setPendingHarness(next);
-        setPendingModel(nextCat.defaultModel);
-        setPendingEffort(nextCat.defaultEffort);
+        setPendingHarness(nextHarness);
+        setPendingModel(nextModel);
+        setPendingEffort(nextEffort);
       }
+      return;
     }
+    // external mode
+    onChangeModel(nextModel, nextEffort);
   }
+
+  const isCompactBar = barWidth < 760;
+  const isNarrowBar = barWidth < 560;
+  const isUltraNarrowBar = barWidth < 460;
+  const isMultiParallel = composerMode === 'new' && parallelChoices.length > 1;
+  const showBaseBranch =
+    composerMode === 'new' && (draftMode === 'worktree' || isMultiParallel) && Boolean(onChangeDraftBaseBranch);
+
+  const secondaryControls = (
+    <>
+      {/* Live Effort Selector */}
+      <select
+        className="cc-inline-select"
+        value={effectiveEffort}
+        aria-label="切换推理强度"
+        onChange={(e) => {
+          const nextEffort = e.target.value;
+          if (pendingCrossHarness) {
+            setPendingEffort(nextEffort);
+          } else {
+            onChangeEffort(nextEffort);
+          }
+        }}
+      >
+        {supportedEfforts.map((eff) => (
+          <option key={eff} value={eff}>
+            {EFFORT_LABELS[eff] ?? `推理 · ${eff}`}
+          </option>
+        ))}
+      </select>
+
+      {/* Capability-Driven Permission Selector */}
+      <select
+        className="cc-inline-select"
+        value={currentPerm}
+        aria-label="切换权限档位"
+        onChange={(e) => onChangePerm(e.target.value as PermissionLevel)}
+      >
+        {supportedPermModes.map((perm) => (
+          <option key={perm} value={perm}>
+            {PERM_LABELS[perm] ?? perm}
+          </option>
+        ))}
+      </select>
+
+      {composerMode === 'new' && (
+        <select
+          className="cc-inline-select"
+          value={isMultiParallel ? 'worktree' : draftMode}
+          disabled={isMultiParallel}
+          onChange={(e) => onChangeDraftMode(e.target.value as WorktreeMode)}
+          aria-label="目录模式"
+          title={isMultiParallel ? '并行多模型模式固定使用隔离 Worktree' : '选择目录模式'}
+        >
+          <option value="worktree">隔离 Worktree</option>
+          <option value="main_dir">主目录直写</option>
+        </select>
+      )}
+
+      {showBaseBranch && onChangeDraftBaseBranch && (
+        <BaseBranchPicker
+          projectId={activeProjectId}
+          value={draftBaseBranch}
+          onChange={onChangeDraftBaseBranch}
+        />
+      )}
+
+      {onTogglePlanMode && (
+        <button
+          type="button"
+          className={`cc-mini-btn v3-plan-mode-btn ${planMode ? 'active' : ''}`}
+          aria-pressed={planMode}
+          title="开启计划模式：发送时自动附加只读规划指令约束（按线程记忆）"
+          onClick={onTogglePlanMode}
+        >
+          {planMode ? '☑ 计划模式' : '☐ 计划'}
+        </button>
+      )}
+    </>
+  );
+
+  const inlineToolButtons = (
+    <>
+      <button
+        type="button"
+        className="cc-mini-btn mono"
+        title="在光标处插入 @ 实时检索目录、文件与会话"
+        onClick={() => {
+          const pos = textareaRef.current?.selectionStart ?? prompt.length;
+          const needsSpace = pos > 0 && !/\s/.test(prompt[pos - 1]!);
+          const ins = needsSpace ? ' @' : '@';
+          const next = replaceRange(prompt, pos, pos, ins);
+          syncPromptAndCaret(next.text, next.caret);
+          setOverflowOpen(false);
+        }}
+      >
+        @
+      </button>
+      <button
+        type="button"
+        className="cc-mini-btn mono"
+        title="打开 / 动态本地 Skills 与工作台命令"
+        onClick={() => {
+          if (!prompt.trim()) {
+            syncPromptAndCaret('/', 1);
+          } else {
+            const prefix = prompt.endsWith('\n') ? '' : '\n';
+            const nextText = `${prompt}${prefix}/`;
+            syncPromptAndCaret(nextText, nextText.length);
+          }
+          setOverflowOpen(false);
+        }}
+      >
+        /
+      </button>
+      <button
+        type="button"
+        className="cc-mini-btn"
+        title="暂存当前草稿或恢复上次暂存（快捷键 ⌘S / Ctrl+S）"
+        onClick={() => {
+          toggleDraftStash();
+          setOverflowOpen(false);
+        }}
+      >
+        {isCompactBar
+          ? '📦'
+          : prompt.trim() || chips.length > 0
+            ? '暂存'
+            : stashedDraft
+              ? '恢复草稿'
+              : '暂存'}
+      </button>
+    </>
+  );
 
   const promptLineCount = useMemo(() => (prompt ? prompt.split('\n').length : 0), [prompt]);
   const isLongPrompt = prompt.length >= 1200 || promptLineCount >= 25;
@@ -1637,6 +1848,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         </div>
       )}
 
+      {/* Plan Mode Active Indicator Strip (Stage 7) */}
+      {planMode && (
+        <div className="v3-plan-mode-banner" role="status">
+          <span>☑ 计划模式已开启：发送时将自动附加只读调研与分步规划约束</span>
+          {onTogglePlanMode && (
+            <button type="button" className="cc-mini-btn" onClick={onTogglePlanMode}>
+              关闭
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Long-Text Paste Indicator Bar (< 32 KiB inline drafts) */}
       {isLongPrompt && (
         <div className="cc-longtext-bar">
@@ -1696,129 +1919,32 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         }
       />
 
-      {/* Bottom Control Bar: Harness + Live Model + Effort + Permission + Tools + Queue/Steer/Send */}
-      <div className="cc-composer-bar">
+      {/* Bottom Control Bar: ModelPicker + Responsive Secondary Controls + Context Ring + Queue/Steer/Send */}
+      <div
+        ref={composerBarRef}
+        className={`cc-composer-bar ${isCompactBar ? 'is-compact' : ''} ${isNarrowBar ? 'is-narrow' : ''}`}
+      >
         <div className="cc-composer-left">
-          {(composerMode === 'new' || composerMode === 'task') && (
-            <select
-              className={`cc-inline-select ${pendingCrossHarness ? 'v3-select-pending' : ''}`}
-              value={effectiveHarness}
-              onChange={(e) => handleSelectHarness(e.target.value as HarnessKind)}
-              aria-label="选择或切换执行器"
-              title={
-                composerMode === 'task'
-                  ? '中途切换执行器将自动通过 16k 动态预算 Portable Handoff 交接上下文'
-                  : '选择执行器'
-              }
-            >
-              <option value="codex">Codex</option>
-              <option value="claude">Claude Code</option>
-              <option value="droid">Factory Droid</option>
-              <option value="antigravity">Antigravity</option>
-            </select>
-          )}
+          <ModelPicker
+            open={modelPickerOpen}
+            onOpenChange={setModelPickerOpen}
+            composerMode={composerMode}
+            activeHost={activeHost}
+            modelCatalogs={modelCatalogs}
+            modelsRefreshing={modelsRefreshing}
+            onRefreshModels={onRefreshModels}
+            effectiveHarness={effectiveHarness}
+            effectiveModel={effectiveModel}
+            effectiveEffort={effectiveEffort}
+            pendingCrossHarness={pendingCrossHarness}
+            parallelChoices={parallelChoices}
+            onChangeParallelChoices={(next) => onChangeParallelChoices?.(next)}
+            onSelectModel={handleModelPickerSelect}
+          />
 
-          {/* Live Model Selector */}
-          <div className="cc-model-select-group">
-            <select
-              ref={modelSelectRef}
-              className="cc-inline-select mono"
-              value={effectiveModel}
-              aria-label="切换模型"
-              title={
-                !resolvedModelCatalog.installed
-                  ? `当前宿主机未安装 ${effectiveHarness} CLI`
-                  : `来源：${resolvedModelCatalog.source}（共 ${resolvedModelCatalog.models.length} 个模型）`
-              }
-              disabled={!resolvedModelCatalog.installed && resolvedModelCatalog.models.length === 0}
-              onChange={(e) => {
-                const nextModel = e.target.value;
-                const nextEfforts = resolvedModelCatalog.effortsForModel(nextModel);
-                const nextEffort =
-                  nextEfforts.length > 0 && !nextEfforts.includes(effectiveEffort)
-                    ? resolvedModelCatalog.models.find((x) => x.id === nextModel)?.defaultEffort ||
-                      nextEfforts[0]
-                    : undefined;
-                if (pendingCrossHarness) {
-                  setPendingModel(nextModel);
-                  if (nextEffort) setPendingEffort(nextEffort);
-                } else {
-                  onChangeModel(nextModel, nextEffort);
-                }
-              }}
-            >
-              {resolvedModelCatalog.models.length === 0 ? (
-                <option value="">未安装 {effectiveHarness} CLI</option>
-              ) : (
-                resolvedModelCatalog.models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {formatModelOptionLabel(m)}
-                  </option>
-                ))
-              )}
-            </select>
-            {onRefreshModels && (
-              <button
-                type="button"
-                className="cc-mini-btn cc-model-refresh-btn"
-                disabled={modelsRefreshing}
-                title={`从宿主机实时刷新 ${effectiveHarness} 模型目录`}
-                aria-label="刷新实时模型列表"
-                onClick={() => void onRefreshModels(activeHost?.id, effectiveHarness)}
-              >
-                {modelsRefreshing ? '…' : '↻'}
-              </button>
-            )}
-          </div>
+          {!isNarrowBar && secondaryControls}
 
-          {/* Live Effort Selector */}
-          <select
-            className="cc-inline-select"
-            value={effectiveEffort}
-            aria-label="切换推理强度"
-            onChange={(e) => {
-              const nextEffort = e.target.value;
-              if (pendingCrossHarness) {
-                setPendingEffort(nextEffort);
-              } else {
-                onChangeEffort(nextEffort);
-              }
-            }}
-          >
-            {supportedEfforts.map((eff) => (
-              <option key={eff} value={eff}>
-                {EFFORT_LABELS[eff] ?? `推理 · ${eff}`}
-              </option>
-            ))}
-          </select>
-
-          {/* Capability-Driven Permission Selector */}
-          <select
-            className="cc-inline-select"
-            value={currentPerm}
-            aria-label="切换权限档位"
-            onChange={(e) => onChangePerm(e.target.value as PermissionLevel)}
-          >
-            {supportedPermModes.map((perm) => (
-              <option key={perm} value={perm}>
-                {PERM_LABELS[perm] ?? perm}
-              </option>
-            ))}
-          </select>
-
-          {composerMode === 'new' && (
-            <select
-              className="cc-inline-select"
-              value={draftMode}
-              onChange={(e) => onChangeDraftMode(e.target.value as WorktreeMode)}
-              aria-label="目录模式"
-            >
-              <option value="worktree">隔离 Worktree</option>
-              <option value="main_dir">主目录直写</option>
-            </select>
-          )}
-
-          {/* Tools: Attach, @, /, Stash */}
+          {/* File Attach (always directly accessible) */}
           <input
             ref={fileInputRef}
             type="file"
@@ -1831,64 +1957,63 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             type="button"
             className="cc-mini-btn"
             title="上传截图或文件（也支持 Ctrl+V 粘贴或拖拽，≥32KiB 文本自动转附件，⌘⇧V 纯文本粘贴）"
+            aria-label="添加附件"
             onClick={() => fileInputRef.current?.click()}
           >
-            + 附件
+            {isCompactBar ? '📎' : '+ 附件'}
           </button>
-          <button
-            type="button"
-            className="cc-mini-btn mono"
-            title="在光标处插入 @ 实时检索目录、文件与会话"
-            onClick={() => {
-              const pos = textareaRef.current?.selectionStart ?? prompt.length;
-              const needsSpace = pos > 0 && !/\s/.test(prompt[pos - 1]!);
-              const ins = needsSpace ? ' @' : '@';
-              const next = replaceRange(prompt, pos, pos, ins);
-              syncPromptAndCaret(next.text, next.caret);
-            }}
-          >
-            @
-          </button>
-          <button
-            type="button"
-            className="cc-mini-btn mono"
-            title="打开 / 动态本地 Skills 与工作台命令"
-            onClick={() => {
-              if (!prompt.trim()) {
-                syncPromptAndCaret('/', 1);
-              } else {
-                const prefix = prompt.endsWith('\n') ? '' : '\n';
-                const nextText = `${prompt}${prefix}/`;
-                syncPromptAndCaret(nextText, nextText.length);
-              }
-            }}
-          >
-            /
-          </button>
-          <button
-            type="button"
-            className="cc-mini-btn"
-            title="暂存当前草稿或恢复上次暂存（快捷键 ⌘S / Ctrl+S）"
-            onClick={toggleDraftStash}
-          >
-            {prompt.trim() || chips.length > 0 ? '暂存' : stashedDraft ? '恢复草稿' : '暂存'}
-          </button>
+
+          {!isUltraNarrowBar && inlineToolButtons}
+
+          {/* Narrow Viewport Overflow Popover (`< 560px`) */}
+          {isNarrowBar && (
+            <div ref={overflowWrapRef} className="v3-overflow-wrap">
+              <button
+                type="button"
+                className={`cc-mini-btn v3-overflow-trigger ${planMode ? 'has-badge' : ''}`}
+                aria-haspopup="dialog"
+                aria-expanded={overflowOpen}
+                aria-label="更多发送选项"
+                title="更多选项（推理强度、权限、分支、计划模式等）"
+                onClick={() => setOverflowOpen((v) => !v)}
+              >
+                …
+              </button>
+              {overflowOpen && (
+                <div className="v3-overflow-popover" role="dialog" aria-label="更多发送选项">
+                  <div className="v3-overflow-grid">{secondaryControls}</div>
+                  {isUltraNarrowBar && (
+                    <div className="v3-overflow-tools">{inlineToolButtons}</div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="cc-composer-right">
-          {historyIdx !== null && (
+          {composerMode === 'task' && contextUsage && (
+            <ContextUsageRing
+              usage={contextUsage}
+              busy={busy}
+              onCompact={onResetContext ? () => void onResetContext('compact') : undefined}
+            />
+          )}
+          {historyIdx !== null && !isNarrowBar && (
             <span className="mono v3-history-badge" title="使用 ↑/↓ 浏览历史，Esc 恢复当前草稿">
               历史 #{historyIdx + 1}
             </span>
           )}
-          {prompt.length > 0 && !isLongPrompt && (
+          {prompt.length > 0 && !isLongPrompt && !isNarrowBar && (
             <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
               {prompt.length} 字
             </span>
           )}
-          <span className="mono v3-composer-hint">
-            {isRunning && !pendingCrossHarness ? '⏎ 排队 · ⌘⏎ Steer · ⇧⏎ 换行' : '⏎ 发送 · ⇧⏎ 换行 · ⌘S 暂存'}
-          </span>
+          {!isCompactBar && (
+            <span className="mono v3-composer-hint">
+              {isRunning && !pendingCrossHarness ? '⏎ 排队 · ⌘⏎ Steer · ⇧⏎ 换行' : '⏎ 发送 · ⇧⏎ 换行 · ⌘S 暂存'}
+            </span>
+          )}
 
           {composerMode === 'task' && isRunning && (
             <Button type="button" size="sm" variant="danger" disabled={busy} onClick={() => void onInterrupt()}>
@@ -1906,7 +2031,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 onClick={() => void dispatchSubmit('queue')}
                 title="加入排队队列，当前回合结束后自动按序执行 (Enter)"
               >
-                {busy ? '提交中…' : '排队 ⏎'}
+                {busy ? '提交中…' : isNarrowBar ? '排队' : '排队 ⏎'}
               </Button>
               <Button
                 type="button"
@@ -1916,7 +2041,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 onClick={() => void dispatchSubmit('steer')}
                 title="立即插队纠偏（支持原生 activeSteer 或自动中断续聊回退）(⌘⏎)"
               >
-                ⚡ Steer ⌘⏎
+                {isNarrowBar ? '⚡' : '⚡ Steer ⌘⏎'}
               </Button>
             </>
           ) : composerMode === 'task' ? (
@@ -1947,7 +2072,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               disabled={busy || !canCreateNew}
               onClick={() => void dispatchSubmit('auto')}
             >
-              {busy ? '创建中…' : '创建并发送'}
+              {busy
+                ? '创建中…'
+                : isMultiParallel
+                  ? `并行创建 (${parallelChoices.length})`
+                  : isNarrowBar
+                    ? '创建'
+                    : '创建并发送'}
             </Button>
           )}
         </div>

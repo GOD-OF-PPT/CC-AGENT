@@ -41,6 +41,8 @@ import {
 } from '../../lib/ws';
 import { Composer, type ComposerAttachment, type ComposerHandle } from './Composer';
 import { formatPromptWithChips } from './composer/composerFormat';
+import { extractLatestContextUsage } from './composer/ContextUsageRing';
+import type { ParallelModelChoice } from './composer/ModelPicker';
 import {
   clearThreadFullDraft,
   loadThreadAttachments,
@@ -63,6 +65,29 @@ import {
 } from './WorkspaceInspectorDock';
 
 const TIMELINE_VIS_STORAGE_KEY = 'cc_v3_timeline_vis';
+const PLAN_MODE_STORAGE_PREFIX = 'cc_plan_mode_v1:';
+const PLAN_MODE_PROMPT_PREFIX =
+  '【计划模式】请先只读调研并输出分步实施计划（含改动文件与验收方式），在我确认前不要修改任何文件或执行有副作用的命令。\n\n';
+
+function loadThreadPlanMode(threadKey: string): boolean {
+  try {
+    return localStorage.getItem(`${PLAN_MODE_STORAGE_PREFIX}${threadKey}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveThreadPlanMode(threadKey: string, enabled: boolean): void {
+  try {
+    if (enabled) {
+      localStorage.setItem(`${PLAN_MODE_STORAGE_PREFIX}${threadKey}`, '1');
+    } else {
+      localStorage.removeItem(`${PLAN_MODE_STORAGE_PREFIX}${threadKey}`);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function loadStoredTimelineMode(): TimelineViewMode {
   try {
@@ -210,7 +235,9 @@ export function WorkbenchPage({
   const [draftModel, setDraftModel] = useState(EMERGENCY_BASELINES.codex.model);
   const [draftEffort, setDraftEffort] = useState(EMERGENCY_BASELINES.codex.effort);
   const [draftMode, setDraftMode] = useState<WorktreeMode>('worktree');
+  const [draftBaseBranch, setDraftBaseBranch] = useState('');
   const [draftPerm, setDraftPerm] = useState<PermissionLevel>('auto_in_worktree');
+  const [parallelChoices, setParallelChoices] = useState<ParallelModelChoice[]>([]);
 
   const [resumeModel, setResumeModel] = useState(EMERGENCY_BASELINES.codex.model);
   const [resumeEffort, setResumeEffort] = useState(EMERGENCY_BASELINES.codex.effort);
@@ -230,6 +257,7 @@ export function WorkbenchPage({
 
   const [draftOwnerKey, setDraftOwnerKey] = useState<string | null>(null);
   const [attachmentsOwnerKey, setAttachmentsOwnerKey] = useState<string | null>(null);
+  const [planMode, setPlanMode] = useState<boolean>(() => loadThreadPlanMode(threadDraftKey));
 
   const prevDraftKeyRef = useRef<string | null>(null);
   const liveDraftRef = useRef<{
@@ -252,6 +280,10 @@ export function WorkbenchPage({
     setPrompt(loaded.prompt);
     setChips(loaded.chips);
     setDraftOwnerKey(threadDraftKey);
+    setPlanMode(loadThreadPlanMode(threadDraftKey));
+    if (!threadDraftKey.startsWith('new:')) {
+      setParallelChoices([]);
+    }
     setAttachments([]);
     setAttachmentsOwnerKey(null);
 
@@ -296,6 +328,11 @@ export function WorkbenchPage({
     }
   }, [selection, projects, draftProjectId]);
 
+  // Reset draftBaseBranch when selected new-session project changes
+  useEffect(() => {
+    setDraftBaseBranch('');
+  }, [draftProjectId]);
+
   // Sync external resume model defaults from live catalog (or transcript detectedModel)
   useEffect(() => {
     if (selectedExternal) {
@@ -326,9 +363,16 @@ export function WorkbenchPage({
     return () => window.removeEventListener('keydown', onKey);
   }, [lightbox]);
 
-  // Global focus-on-type & paste-anywhere forwarding to Composer
+  // Global focus-on-type, Cmd/Ctrl+Shift+M model picker & paste-anywhere forwarding to Composer
   useEffect(() => {
     const onGlobalKeyDown = (e: globalThis.KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
+        if (!document.querySelector('[role="dialog"]')) {
+          e.preventDefault();
+          composerApiRef.current?.openModelPicker();
+        }
+        return;
+      }
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
       if (e.key.length !== 1 || e.key === ' ') return;
       if (isEditableOrModalContext(e.target)) return;
@@ -617,14 +661,19 @@ export function WorkbenchPage({
     targetModel?: string;
     targetEffort?: string;
   }) {
+    const applyPlanPrefix = (text: string) =>
+      planMode && text ? `${PLAN_MODE_PROMPT_PREFIX}${text}` : text;
+
     if (composerMode === 'task' && activeTask) {
       if (!prompt.trim() && attachments.length === 0 && chips.length === 0) return;
       setBusy(true);
       setError(null);
       try {
+        const basePrompt =
+          prompt.trim() || (chips.length > 0 ? '请结合以上引用上下文处理' : '请查看附件图片/文件');
         const res = await tasksApi.sendMessage(
           activeTask.id,
-          prompt.trim() || (chips.length > 0 ? '请结合以上引用上下文处理' : '请查看附件图片/文件'),
+          applyPlanPrefix(basePrompt),
           stripAttachmentsForApi(),
           {
             chips: chips.length > 0 ? chips : undefined,
@@ -681,7 +730,9 @@ export function WorkbenchPage({
       setBusy(true);
       setError(null);
       try {
-        const finalPrompt = formatPromptWithChips(prompt.trim(), chips, selectedExternal.harness);
+        const finalPrompt = applyPlanPrefix(
+          formatPromptWithChips(prompt.trim(), chips, selectedExternal.harness),
+        );
         await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
           initialPrompt: finalPrompt || undefined,
           model: resumeModel,
@@ -706,27 +757,69 @@ export function WorkbenchPage({
       setError('请先选择或登记一个本地项目目录。');
       return;
     }
-    const text = formatPromptWithChips(prompt.trim(), chips, draftHarness);
-    if (!text && attachments.length === 0) {
+    const baseTitle = (prompt.trim() || attachments[0]?.name || '新编码任务').slice(0, 56);
+    const hasParallel = parallelChoices.length > 1;
+    const sampleText = formatPromptWithChips(prompt.trim(), chips, draftHarness);
+    if (!sampleText && attachments.length === 0) {
       setError('请先输入指令或粘贴截图。');
       return;
     }
     setBusy(true);
     setError(null);
     try {
+      const apiAtts = stripAttachmentsForApi();
+      if (hasParallel) {
+        const createdList: TaskItem[] = [];
+        for (const choice of parallelChoices) {
+          const perHarnessText = applyPlanPrefix(
+            formatPromptWithChips(prompt.trim(), chips, choice.harness) || '请查看附件图片/文件',
+          );
+          const created = await tasksApi.create({
+            projectId: pid,
+            title: `${baseTitle.slice(0, 42)} · ${choice.model}`.slice(0, 64),
+            description: perHarnessText,
+            mode: 'worktree',
+            ...(draftBaseBranch ? { baseBranch: draftBaseBranch } : {}),
+            harness: choice.harness,
+            model: choice.model,
+            effort: choice.effort,
+            permissionLevel: draftPerm,
+          });
+          if (apiAtts && apiAtts.length > 0) {
+            await tasksApi
+              .sendMessage(created.id, perHarnessText, apiAtts)
+              .catch(() => {});
+          }
+          createdList.push(created);
+        }
+        setPrompt('');
+        clearThreadFullDraft(threadDraftKey);
+        setChips([]);
+        setAttachments([]);
+        setParallelChoices([]);
+        if (createdList[0]) {
+          onTaskCreated(createdList[0]);
+        }
+        showTransientNotice(`已并行创建 ${createdList.length} 个独立 Worktree 会话`);
+        await onRefreshWorkspace();
+        return;
+      }
+
+      const text = applyPlanPrefix(sampleText);
       const created = await tasksApi.create({
         projectId: pid,
-        title: (prompt.trim() || attachments[0]?.name || '新编码任务').slice(0, 56),
+        title: baseTitle,
         description: text || '请查看附件图片/文件',
         mode: draftMode,
+        ...(draftMode === 'worktree' && draftBaseBranch ? { baseBranch: draftBaseBranch } : {}),
         harness: draftHarness,
         model: draftModel,
         effort: draftEffort,
         permissionLevel: draftPerm,
       });
-      if (attachments.length > 0) {
+      if (apiAtts && apiAtts.length > 0) {
         await tasksApi
-          .sendMessage(created.id, text || '请查看附件图片/文件', stripAttachmentsForApi())
+          .sendMessage(created.id, text || '请查看附件图片/文件', apiAtts)
           .catch(() => {});
       }
       setPrompt('');
@@ -1036,6 +1129,11 @@ export function WorkbenchPage({
     }
     return [];
   }, [taskTimelineBlocks]);
+
+  const latestContextUsage = useMemo(
+    () => (activeTask ? extractLatestContextUsage(detail?.events, activeTask.harness) : null),
+    [detail?.events, activeTask?.harness],
+  );
 
   const externalTimelineBlocks = useMemo(() => {
     if (!selectedExternal || selection.kind !== 'external') return [];
@@ -1645,6 +1743,19 @@ export function WorkbenchPage({
           currentEffort={currentEffort}
           currentPerm={currentPerm}
           draftMode={draftMode}
+          draftBaseBranch={draftBaseBranch}
+          onChangeDraftBaseBranch={setDraftBaseBranch}
+          parallelChoices={parallelChoices}
+          onChangeParallelChoices={setParallelChoices}
+          contextUsage={latestContextUsage}
+          planMode={planMode}
+          onTogglePlanMode={() => {
+            setPlanMode((prev) => {
+              const next = !prev;
+              saveThreadPlanMode(threadDraftKey, next);
+              return next;
+            });
+          }}
           onChangeDraftHarness={(next, defaultModel, defaultEffort) => {
             setDraftHarness(next);
             setDraftModel(defaultModel);

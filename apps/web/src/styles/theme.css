@@ -5536,3 +5536,395 @@ pre,
   max-height: 160px;
   overflow-y: auto;
 }
+
+/* === Stage 7: ModelPicker, BaseBranchPicker, ContextUsageRing, Plan Mode & Responsive Composer Bar === */
+.v3-model-picker-wrap,
+.v3-branch-picker-wrap,
+.v3-ctx-ring-wrap,
+.v3-overflow-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.v3-model-picker-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 240px;
+  cursor: pointer;
+  padding: 0 8px;
+  text-align: left;
+}
+.v3-model-picker-trigger.is-multi {
+  border-color: var(--amberline);
+  background: var(--amberwash);
+  color: var(--ink);
+}
+.v3-model-trigger-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.v3-model-trigger-caret {
+  flex-shrink: 0;
+  opacity: 0.7;
+  font-size: 10px;
+}
+
+.v3-model-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 60;
+  width: min(460px, calc(100vw - 24px));
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-floating);
+  overflow: hidden;
+}
+.v3-model-popover-body {
+  display: flex;
+  min-height: 240px;
+  max-height: 360px;
+}
+.v3-model-rail {
+  width: 108px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--hair);
+  background: var(--well);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.v3-model-rail-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+.v3-model-rail-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.v3-model-rail-btn.active {
+  background: var(--active);
+  border-color: var(--line);
+  color: var(--ink);
+  font-weight: 600;
+}
+.v3-model-rail-badge {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--amberwash);
+  border: 1px solid var(--amberline);
+  color: var(--amber);
+}
+
+.v3-model-pane {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.v3-model-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--hair);
+  background: var(--raised);
+}
+.v3-model-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.v3-model-search-input:focus {
+  border-color: var(--ink);
+}
+.v3-model-list,
+.v3-branch-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.v3-model-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+}
+.v3-model-row:hover,
+.v3-model-row.focused {
+  background: var(--hover);
+  color: var(--ink);
+}
+.v3-model-row.selected {
+  background: var(--active);
+  color: var(--ink);
+  font-weight: 500;
+}
+.v3-model-row-check {
+  width: 14px;
+  flex-shrink: 0;
+  color: var(--green);
+  text-align: center;
+}
+.v3-model-row-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.v3-model-default-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  color: var(--dim);
+  flex-shrink: 0;
+}
+.v3-model-empty {
+  padding: 16px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--quiet);
+}
+.v3-model-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--hair);
+  background: var(--well);
+}
+.v3-model-footer-hint {
+  font-size: 10.5px;
+  color: var(--quiet);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Base Branch Picker */
+.v3-branch-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  padding: 0 8px;
+  max-width: 185px;
+}
+.v3-branch-src-tag {
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  color: var(--dim);
+  flex-shrink: 0;
+}
+.v3-branch-src-tag.live {
+  color: var(--green);
+  border-color: var(--line-strong);
+}
+.v3-branch-remote-tag {
+  font-size: 10px;
+  color: var(--quiet);
+  flex-shrink: 0;
+}
+.v3-branch-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 60;
+  width: min(280px, calc(100vw - 24px));
+  max-height: 280px;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-floating);
+  overflow: hidden;
+}
+
+/* Context Usage Ring */
+.v3-ctx-ring-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hair);
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.v3-ctx-ring-btn:hover {
+  background: var(--hover);
+  border-color: var(--line);
+  color: var(--ink);
+}
+.v3-ctx-ring-btn.is-warning {
+  border-color: var(--amberline);
+  background: var(--amberwash);
+  color: var(--amber);
+}
+.v3-ctx-ring-pct {
+  font-size: 10.5px;
+}
+.v3-ctx-ring-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 60;
+  width: 220px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-floating);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.v3-ctx-ring-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.v3-ctx-ring-stats {
+  font-size: 11.5px;
+  color: var(--text);
+}
+.v3-ctx-ring-warn {
+  font-size: 11px;
+  color: var(--amber);
+}
+.v3-ctx-compact-btn {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
+/* Plan Mode Toggle & Banner */
+.v3-plan-mode-btn.active {
+  border-color: var(--amberline);
+  background: var(--amberwash);
+  color: var(--ink);
+  font-weight: 500;
+}
+.v3-plan-mode-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--amberline);
+  background: var(--amberwash);
+  color: var(--ink);
+  font-size: 11.5px;
+}
+
+/* Narrow Responsive Composer Bar & Overflow Popover */
+.cc-composer-bar {
+  min-width: 0;
+  max-width: 100%;
+}
+.cc-composer-bar.is-narrow {
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+.cc-composer-bar.is-narrow .cc-composer-left {
+  flex-wrap: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: visible;
+}
+.cc-composer-bar.is-narrow .cc-composer-right {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  gap: 4px;
+}
+.cc-composer-bar.is-narrow .v3-model-picker-trigger {
+  max-width: 138px;
+}
+.v3-overflow-trigger.has-badge {
+  border-color: var(--amberline);
+  background: var(--amberwash);
+}
+.v3-overflow-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 60;
+  width: min(290px, calc(100vw - 24px));
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-floating);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.v3-overflow-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.v3-overflow-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hair);
+}
+@media (max-width: 420px) {
+  .cc-composer-bar.is-narrow .v3-model-picker-trigger {
+    max-width: 112px;
+  }
+}
