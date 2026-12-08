@@ -1,21 +1,28 @@
-import type { ApprovalDecisionKind, HarnessKind, HostStatusEvent, ModelsReportPayload, PermissionLevel } from '@cc-agent/protocol';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppShell, type NavTab } from './components/layout/AppShell';
+import type {
+  ApprovalDecisionKind,
+  HarnessKind,
+  HostStatusEvent,
+  ModelsReportPayload,
+  PermissionLevel,
+} from '@cc-agent/protocol';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AppShell } from './components/layout/AppShell';
 import { Button } from './components/ui/primitives';
 import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
 import { AutomationsUsagePage } from './features/automations/AutomationsUsagePage';
 import { LoginPage } from './features/auth/LoginPage';
 import { KanbanBoardPage } from './features/board/KanbanBoardPage';
-import { MobileInboxView } from './features/inbox/MobileInboxView';
+import { JumpPaletteModal } from './features/modals/JumpPaletteModal';
+import { SettingsModal, type SettingsModalTab } from './features/modals/SettingsModal';
 import { PlanApprovalPage } from './features/plans/PlanApprovalPage';
-import { AddToHomeScreenGuide } from './features/pwa/AddToHomeScreenGuide';
-import { QuotaPage } from './features/quotas/QuotaPage';
 import { DiffReviewView } from './features/review/DiffReviewView';
-import { SettingsPage } from './features/settings/SettingsPage';
 import { NewTaskModal } from './features/tasks/NewTaskModal';
-import { TerminalView } from './features/terminal/TerminalView';
 import { TaskTimelinePage } from './features/timeline/TaskTimelinePage';
-import type { WorkbenchSelection } from './features/workbench/sessionGrouping';
+import {
+  buildUnifiedSessions,
+  type UnifiedSessionItem,
+  type WorkbenchSelection,
+} from './features/workbench/sessionGrouping';
 import { WorkbenchPage } from './features/workbench/WorkbenchPage';
 import { WorkflowPage } from './features/workflows/WorkflowPage';
 import {
@@ -26,16 +33,48 @@ import {
   hostsApi,
   modelsApi,
   projectsApi,
+  quotasApi,
   tasksApi,
   type AuthUser,
   type ExternalSessionItem,
   type HostItem,
   type ProjectItem,
+  type QuotaStateItem,
   type StoredHarnessCatalogItem,
   type TaskDetailResponse,
   type TaskItem,
 } from './lib/api';
-import { CloudWSClient } from './lib/ws';
+import { WsSupervisor, type WsPhaseSnapshot } from './lib/wsSupervisor';
+
+type SecondaryModalView = 'board' | 'automations' | 'workflows' | 'plan' | 'timeline' | 'diff' | null;
+
+interface UndoToastState {
+  id: number;
+  message: string;
+  undo?: () => void;
+}
+
+function loadJsonArray(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadVisitedMap(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem('cc_visited_v3');
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
 
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -51,19 +90,29 @@ export function App() {
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [externalSessions, setExternalSessions] = useState<ExternalSessionItem[]>([]);
   const [modelCatalogs, setModelCatalogs] = useState<StoredHarnessCatalogItem[]>([]);
+  const [quotas, setQuotas] = useState<QuotaStateItem[]>([]);
   const [modelsRefreshing, setModelsRefreshing] = useState(false);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [selection, setSelection] = useState<WorkbenchSelection>({ kind: 'new', projectId: null });
   const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
   const [activeApproval, setActiveApproval] = useState<ApprovalItem | null>(null);
+
+  // Local fallbacks for not-yet-resumed external threads (pin/settle/visited)
+  const [localPinnedKeys, setLocalPinnedKeys] = useState<string[]>(() => loadJsonArray('cc_pinned_sessions'));
+  const [localSettledKeys, setLocalSettledKeys] = useState<string[]>(() => loadJsonArray('cc_settled_ext_v3'));
+  const [visitedAtByKey, setVisitedAtByKey] = useState<Record<string, number>>(() => loadVisitedMap());
+
+  // Modals & Toasts
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [newTaskDefaultProjectId, setNewTaskDefaultProjectId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsModalTab, setSettingsModalTab] = useState<'general' | 'pwa'>('general');
+  const [settingsTab, setSettingsTab] = useState<SettingsModalTab>('hosts');
+  const [jumpOpen, setJumpOpen] = useState(false);
+  const [secondaryView, setSecondaryView] = useState<SecondaryModalView>(null);
   const [syncing, setSyncing] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<TaskItem[]>([]);
+  const [undoToast, setUndoToast] = useState<UndoToastState | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
+
   const [takeoverConflict, setTakeoverConflict] = useState<{
     ext: ExternalSessionItem;
     reason: string;
@@ -76,14 +125,42 @@ export function App() {
     };
   } | null>(null);
   const [takeoverBusy, setTakeoverBusy] = useState(false);
-  const [activeTab, setActiveTab] = useState<NavTab>(() =>
-    typeof window !== 'undefined' && window.innerWidth <= 860 ? 'inbox' : 'workbench',
-  );
-  const [wsConnected, setWsConnected] = useState(false);
-  const wsRef = useRef<CloudWSClient | null>(null);
+
+  // Single global WsSupervisor state (never torn down on thread selection!)
+  const [wsSnapshot, setWsSnapshot] = useState<WsPhaseSnapshot>({
+    connected: false,
+    phase: 'offline',
+    rttMs: null,
+    attempt: 0,
+  });
+  const wsRef = useRef<WsSupervisor | null>(null);
   const hasAutoSelectedRef = useRef(false);
 
   const selectedTaskId = selection.kind === 'task' ? selection.id : null;
+  const selectedTaskIdRef = useRef<string | null>(null);
+  selectedTaskIdRef.current = selectedTaskId;
+
+  const unifiedSessions = useMemo(
+    () =>
+      buildUnifiedSessions(tasks, externalSessions, projects, {
+        pinnedKeys: localPinnedKeys,
+        settledKeys: localSettledKeys,
+        visitedAtByKey,
+      }),
+    [tasks, externalSessions, projects, localPinnedKeys, localSettledKeys, visitedAtByKey],
+  );
+
+  const showToast = useCallback((message: string, undo?: () => void) => {
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+    }
+    const id = Date.now();
+    setUndoToast({ id, message, undo });
+    undoTimerRef.current = window.setTimeout(() => {
+      setUndoToast((cur) => (cur?.id === id ? null : cur));
+      undoTimerRef.current = null;
+    }, 5000);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -94,30 +171,48 @@ export function App() {
     }
   }, [theme]);
 
-  // Global Cmd/Ctrl+K search & Esc modal close shortcut
+  // Global shortcuts: Cmd+J / Cmd+K (Jump Palette), Cmd+, (Settings), Cmd+Z (5s Undo), Esc
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+      if (mod && (key === 'j' || key === 'k')) {
         e.preventDefault();
-        setSearchOpen((v) => !v);
+        setJumpOpen((v) => !v);
+      } else if (mod && e.key === ',') {
+        e.preventDefault();
+        setSettingsOpen((v) => !v);
+      } else if (
+        mod &&
+        key === 'z' &&
+        undoToast?.undo &&
+        document.activeElement?.tagName !== 'TEXTAREA' &&
+        document.activeElement?.tagName !== 'INPUT'
+      ) {
+        e.preventDefault();
+        const fn = undoToast.undo;
+        setUndoToast(null);
+        fn();
       } else if (e.key === 'Escape') {
-        setSearchOpen(false);
+        setJumpOpen(false);
         setSettingsOpen(false);
+        setSecondaryView(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [undoToast]);
 
   const refreshWorkspace = useCallback(async () => {
     try {
-      const [hRes, pRes, tRes, aRes, extRes, mRes] = await Promise.all([
+      const [hRes, pRes, tRes, aRes, extRes, mRes, qRes] = await Promise.all([
         hostsApi.list(),
         projectsApi.list(),
         tasksApi.list(),
         approvalsApi.list(),
         externalApi.list(),
         modelsApi.list().catch(() => ({ items: [] as StoredHarnessCatalogItem[] })),
+        quotasApi.get().catch(() => ({ items: [] as QuotaStateItem[], groups: [] })),
       ]);
       setHosts(hRes.items);
       setProjects(pRes.items);
@@ -125,16 +220,17 @@ export function App() {
       setApprovals(aRes.items);
       setExternalSessions(extRes.items);
       setModelCatalogs(mRes.items);
+      setQuotas(qRes.items);
       setSelectedHostId((prev) => {
         if (prev && hRes.items.some((h) => h.id === prev && !h.revokedAt)) return prev;
         return hRes.items.find((h) => h.online && !h.revokedAt)?.id ?? hRes.items[0]?.id ?? null;
       });
 
-      // Smart first-load selection so the 3-column workbench is immediately alive
       if (!hasAutoSelectedRef.current) {
         if (tRes.items.length > 0) {
           hasAutoSelectedRef.current = true;
-          setSelection({ kind: 'task', id: tRes.items[0].id });
+          const active = tRes.items.find((t) => t.lifecycleState !== 'settled') ?? tRes.items[0];
+          setSelection({ kind: 'task', id: active.id });
         } else if (extRes.items.length > 0) {
           hasAutoSelectedRef.current = true;
           setSelection({ kind: 'external', id: extRes.items[0].id });
@@ -147,7 +243,7 @@ export function App() {
         }
       }
     } catch {
-      // ignore
+      // ignore transient HTTP failure — never tear down healthy WS!
     }
   }, []);
 
@@ -164,6 +260,11 @@ export function App() {
     }
   }, []);
 
+  const refreshWorkspaceRef = useRef(refreshWorkspace);
+  refreshWorkspaceRef.current = refreshWorkspace;
+  const refreshTaskDetailRef = useRef(refreshTaskDetail);
+  refreshTaskDetailRef.current = refreshTaskDetail;
+
   useEffect(() => {
     authApi
       .status()
@@ -178,16 +279,18 @@ export function App() {
       .finally(() => setLoading(false));
   }, []);
 
+  // Single long-lived WsSupervisor scoped ONLY to authenticated user.id!
+  const userId = user?.id ?? null;
   useEffect(() => {
-    if (!user) {
+    if (!userId) {
       wsRef.current?.disconnect();
       wsRef.current = null;
       return;
     }
-    void refreshWorkspace();
-    const ws = new CloudWSClient();
+    void refreshWorkspaceRef.current();
+    const ws = new WsSupervisor();
     wsRef.current = ws;
-    const unsubStatus = ws.onStatus(setWsConnected);
+    const unsubPhase = ws.onPhaseChange(setWsSnapshot);
     const unsubFrame = ws.onFrame((frame) => {
       if (frame.type === 'host.status' && frame.payload) {
         const ev = frame.payload as HostStatusEvent;
@@ -232,17 +335,18 @@ export function App() {
         }
       }
       if (frame.type === 'task.updated' || frame.type === 'approval.updated' || frame.type === 'host.event') {
-        void refreshWorkspace();
-        if (selectedTaskId) void refreshTaskDetail(selectedTaskId);
+        void refreshWorkspaceRef.current();
+        if (selectedTaskIdRef.current) void refreshTaskDetailRef.current(selectedTaskIdRef.current);
       }
     });
     ws.connect();
     return () => {
-      unsubStatus();
+      unsubPhase();
       unsubFrame();
       ws.disconnect();
+      if (wsRef.current === ws) wsRef.current = null;
     };
-  }, [user, refreshWorkspace, refreshTaskDetail, selectedTaskId]);
+  }, [userId]);
 
   useEffect(() => {
     if (user && selectedTaskId) {
@@ -252,6 +356,39 @@ export function App() {
     }
   }, [user, selectedTaskId, refreshTaskDetail]);
 
+  // Mark thread visited when opened
+  const markThreadVisited = useCallback((next: WorkbenchSelection) => {
+    if (next.kind === 'new') return;
+    const key = next.kind === 'task' ? `task:${next.id}` : `ext:${next.id}`;
+    const nowMs = Date.now();
+    setVisitedAtByKey((prev) => {
+      const updated = { ...prev, [key]: nowMs };
+      try {
+        localStorage.setItem('cc_visited_v3', JSON.stringify(updated));
+      } catch {
+        // ignore
+      }
+      return updated;
+    });
+    if (next.kind === 'task') {
+      void tasksApi
+        .updateLifecycle(next.id, { markVisited: true })
+        .then((updated) => {
+          setTasks((prev) => prev.map((t) => (t.id === updated.id ? { ...t, ...updated } : t)));
+        })
+        .catch(() => {});
+    }
+  }, []);
+
+  const handleSelectSession = useCallback(
+    (next: WorkbenchSelection) => {
+      hasAutoSelectedRef.current = true;
+      setSelection(next);
+      markThreadVisited(next);
+    },
+    [markThreadVisited],
+  );
+
   // Deep-link support from Web Push notifications (/?task=...&approval=...)
   useEffect(() => {
     if (!user) return;
@@ -259,26 +396,13 @@ export function App() {
     const tid = sp.get('task');
     const aid = sp.get('approval');
     if (tid) {
-      hasAutoSelectedRef.current = true;
-      setSelection({ kind: 'task', id: tid });
-      setActiveTab('workbench');
+      handleSelectSession({ kind: 'task', id: tid });
     }
     if (aid) {
       const hit = approvals.find((a) => a.id === aid);
       if (hit) setActiveApproval(hit);
     }
-  }, [user, approvals]);
-
-  useEffect(() => {
-    if (!searchOpen) return;
-    const t = window.setTimeout(() => {
-      tasksApi
-        .list({ q: searchQuery.trim() || undefined })
-        .then((res) => setSearchResults(res.items))
-        .catch(() => {});
-    }, 150);
-    return () => window.clearTimeout(t);
-  }, [searchOpen, searchQuery]);
+  }, [user, approvals, handleSelectSession]);
 
   const handleRefreshModels = useCallback(
     async (hostId?: string | null, harness?: HarnessKind) => {
@@ -309,10 +433,97 @@ export function App() {
     try {
       await projectsApi.discover();
       await refreshWorkspace();
+      showToast('已同步宿主机项目与本地 CLI 会话');
     } catch {
       // ignore
     } finally {
       setSyncing(false);
+    }
+  }
+
+  function handleTogglePin(item: UnifiedSessionItem) {
+    const prevPinned = item.pinned;
+    const nextPinned = !prevPinned;
+    if (item.kind === 'task') {
+      const apply = (val: boolean) => {
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.id === item.id ? { ...t, pinnedAt: val ? new Date().toISOString() : null } : t,
+          ),
+        );
+        void tasksApi.updateLifecycle(item.id, { pinned: val }).catch(() => {});
+      };
+      apply(nextPinned);
+      showToast(nextPinned ? `已置顶「${item.title}」` : `已取消置顶「${item.title}」`, () =>
+        apply(prevPinned),
+      );
+    } else {
+      const applyLocal = (val: boolean) => {
+        setLocalPinnedKeys((prev) => {
+          const next = val
+            ? [item.key, ...prev.filter((k) => k !== item.key)]
+            : prev.filter((k) => k !== item.key);
+          try {
+            localStorage.setItem('cc_pinned_sessions', JSON.stringify(next));
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+      };
+      applyLocal(nextPinned);
+      showToast(nextPinned ? `已置顶「${item.title}」` : `已取消置顶「${item.title}」`, () =>
+        applyLocal(prevPinned),
+      );
+    }
+  }
+
+  function handleToggleSettle(item: UnifiedSessionItem) {
+    const prevState = item.lifecycleState;
+    const nextState: 'active' | 'settled' = prevState === 'settled' ? 'active' : 'settled';
+    if (item.kind === 'task') {
+      const apply = (val: 'active' | 'settled') => {
+        setTasks((prev) => prev.map((t) => (t.id === item.id ? { ...t, lifecycleState: val } : t)));
+        void tasksApi.updateLifecycle(item.id, { lifecycleState: val }).catch(() => {});
+      };
+      apply(nextState);
+      showToast(
+        nextState === 'settled' ? `已结案「${item.title}」` : `已恢复「${item.title}」到 Active`,
+        () => apply(prevState),
+      );
+    } else {
+      const applyLocal = (val: 'active' | 'settled') => {
+        setLocalSettledKeys((prev) => {
+          const next =
+            val === 'settled'
+              ? [item.key, ...prev.filter((k) => k !== item.key)]
+              : prev.filter((k) => k !== item.key);
+          try {
+            localStorage.setItem('cc_settled_ext_v3', JSON.stringify(next));
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+      };
+      applyLocal(nextState);
+      showToast(
+        nextState === 'settled' ? `已结案「${item.title}」` : `已恢复「${item.title}」到 Active`,
+        () => applyLocal(prevState),
+      );
+    }
+  }
+
+  async function handleRestartThread(item: UnifiedSessionItem) {
+    if (item.kind !== 'task') return;
+    handleSelectSession({ kind: 'task', id: item.id });
+    try {
+      await tasksApi.sendMessage(item.id, '请继续上次中断的任务并汇报当前状态。');
+      await refreshWorkspace();
+      await refreshTaskDetail(item.id);
+      showToast(`已重启并恢复「${item.title}」`);
+    } catch {
+      showToast('重启失败，请检查宿主机在线状态');
     }
   }
 
@@ -333,7 +544,6 @@ export function App() {
       setTakeoverConflict(null);
       hasAutoSelectedRef.current = true;
       setSelection({ kind: 'task', id: res.taskId });
-      setActiveTab('workbench');
       await refreshWorkspace();
       await refreshTaskDetail(res.taskId);
     } catch (err) {
@@ -372,9 +582,9 @@ export function App() {
     setNewTaskOpen(true);
   }
 
-  function selectTask(taskId: string) {
-    hasAutoSelectedRef.current = true;
-    setSelection({ kind: 'task', id: taskId });
+  function openSettingsModal(tab: SettingsModalTab = 'hosts') {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
   }
 
   if (loading) {
@@ -399,211 +609,233 @@ export function App() {
     );
   }
 
-  const pendingApprovalCount = approvals.filter((a) => a.status === 'pending').length;
+  const pendingApprovals = approvals.filter((a) => a.status === 'pending');
 
   return (
     <>
       <AppShell
         user={user}
         theme={theme}
-        wsConnected={wsConnected}
+        wsSnapshot={wsSnapshot}
         hosts={hosts}
         projects={projects}
-        tasks={tasks}
-        externalSessions={externalSessions}
-        pendingApprovalCount={pendingApprovalCount}
+        unifiedSessions={unifiedSessions}
+        quotas={quotas}
+        pendingApprovalCount={pendingApprovals.length}
         selectedHostId={selectedHostId}
         selection={selection}
-        activeTab={activeTab}
         syncing={syncing}
-        onSelectTab={setActiveTab}
         onSelectHost={setSelectedHostId}
-        onSelectSession={(next) => {
-          hasAutoSelectedRef.current = true;
-          setSelection(next);
-        }}
+        onSelectSession={handleSelectSession}
         onFocusProject={(projectId) => {
           if (selection.kind === 'new') {
             setSelection({ kind: 'new', projectId });
           }
         }}
-        onDiscoverProjects={() => {
-          void handleDiscoverWorkspace();
-        }}
+        onTogglePin={handleTogglePin}
+        onToggleSettle={handleToggleSettle}
+        onRestartThread={(item) => void handleRestartThread(item)}
+        onDiscoverProjects={() => void handleDiscoverWorkspace()}
         onProjectCreated={(p) => setProjects((prev) => [p, ...prev])}
         onOpenNewTask={() => openNewTaskModal(null)}
-        onOpenSettings={() => {
-          setSettingsModalTab('general');
-          setSettingsOpen(true);
+        onOpenSettings={openSettingsModal}
+        onOpenJumpPalette={() => setJumpOpen(true)}
+        onOpenSecondaryView={(v) => setSecondaryView(v)}
+        onProbeOrReconnect={() => wsRef.current?.forceReconnect()}
+        onJumpToPendingApproval={() => {
+          const first = pendingApprovals[0];
+          if (first) {
+            handleSelectSession({ kind: 'task', id: first.taskId });
+          }
         }}
-        onOpenSearch={() => setSearchOpen(true)}
         onToggleTheme={toggleTheme}
         onLogout={handleLogout}
       >
-        {activeTab === 'inbox' ? (
-          <MobileInboxView
-            approvals={approvals}
-            tasks={tasks}
-            onDecideApproval={handleDecideApproval}
-            onOpenApproval={setActiveApproval}
-            onOpenTask={(tid) => {
-              selectTask(tid);
-              setActiveTab('workbench');
-            }}
-            onOpenPlan={(tid) => {
-              selectTask(tid);
-              setActiveTab('plan');
-            }}
-          />
-        ) : activeTab === 'board' ? (
-          <KanbanBoardPage
-            hosts={hosts}
-            projects={projects}
-            tasks={tasks}
-            onOpenTask={(tid) => {
-              selectTask(tid);
-              const t = tasks.find((x) => x.id === tid);
-              setActiveTab(t?.status === 'plan_review' ? 'plan' : 'workbench');
-            }}
-            onOpenNewTask={() => openNewTaskModal(null)}
-          />
-        ) : activeTab === 'plan' && taskDetail ? (
-          <PlanApprovalPage
-            task={taskDetail.task}
-            onBack={() => setActiveTab('workbench')}
-            onOpenSubtask={(subId) => {
-              selectTask(subId);
-              setActiveTab('workbench');
-            }}
-            onPlanChanged={async () => {
-              await refreshWorkspace();
-              await refreshTaskDetail(selectedTaskId);
-            }}
-          />
-        ) : activeTab === 'timeline' && taskDetail ? (
-          <TaskTimelinePage
-            task={taskDetail.task}
-            onBack={() => setActiveTab('workbench')}
-            onOpenSubtask={(subId) => {
-              selectTask(subId);
-              setActiveTab('workbench');
-            }}
-          />
-        ) : activeTab === 'diff' && taskDetail ? (
-          <DiffReviewView
-            task={taskDetail.task}
-            comments={taskDetail.comments}
-            onRefresh={() => refreshTaskDetail(selectedTaskId)}
-            onBack={() => setActiveTab('workbench')}
-          />
-        ) : activeTab === 'workflows' ? (
-          <WorkflowPage
-            projects={projects}
-            onOpenTask={(tid) => {
-              selectTask(tid);
-              setActiveTab('workbench');
-            }}
-          />
-        ) : activeTab === 'automations' ? (
-          <AutomationsUsagePage
-            projects={projects}
-            onOpenTask={(tid) => {
-              selectTask(tid);
-              setActiveTab('workbench');
-            }}
-          />
-        ) : activeTab === 'quotas' ? (
-          <QuotaPage hosts={hosts} />
-        ) : activeTab === 'terminal' ? (
-          <TerminalView
-            ws={wsRef.current}
-            hosts={hosts}
-            selectedHostId={selectedHostId}
-            theme={theme}
-            onSelectHost={setSelectedHostId}
-          />
-        ) : (
-          <WorkbenchPage
-            selection={selection}
-            detail={taskDetail}
-            hosts={hosts}
-            projects={projects}
-            tasks={tasks}
-            externalSessions={externalSessions}
-            modelCatalogs={modelCatalogs}
-            modelsRefreshing={modelsRefreshing}
-            selectedHostId={selectedHostId}
-            ws={wsRef.current}
-            theme={theme}
-            onSelectHost={setSelectedHostId}
-            onRefreshModels={handleRefreshModels}
-            onSelectSession={(next) => {
-              hasAutoSelectedRef.current = true;
-              setSelection(next);
-            }}
-            onRefreshWorkspace={refreshWorkspace}
-            onRefreshDetail={() => refreshTaskDetail(selectedTaskId)}
-            onDecideApproval={handleDecideApproval}
-            onTakeoverExternal={(ext, opts) => handleTakeoverExternal(ext, false, opts)}
-            onTaskCreated={(t) => {
-              setTasks((prev) => [t, ...prev]);
-              selectTask(t.id);
-              setActiveTab('workbench');
-            }}
-            onOpenDiffReview={() => setActiveTab('diff')}
-            onOpenPlanApproval={() => setActiveTab('plan')}
-            onOpenTimeline={() => setActiveTab('timeline')}
-            onOpenNewTask={(pid) => openNewTaskModal(pid)}
-          />
-        )}
+        <WorkbenchPage
+          selection={selection}
+          detail={taskDetail}
+          hosts={hosts}
+          projects={projects}
+          tasks={tasks}
+          externalSessions={externalSessions}
+          modelCatalogs={modelCatalogs}
+          modelsRefreshing={modelsRefreshing}
+          selectedHostId={selectedHostId}
+          ws={wsRef.current}
+          wsSnapshot={wsSnapshot}
+          onForceReconnectWs={() => wsRef.current?.forceReconnect()}
+          theme={theme}
+          onSelectHost={setSelectedHostId}
+          onRefreshModels={handleRefreshModels}
+          onSelectSession={handleSelectSession}
+          onRefreshWorkspace={refreshWorkspace}
+          onRefreshDetail={() => refreshTaskDetail(selectedTaskId)}
+          onDecideApproval={handleDecideApproval}
+          onTakeoverExternal={(ext, opts) => handleTakeoverExternal(ext, false, opts)}
+          onTaskCreated={(t) => {
+            setTasks((prev) => [t, ...prev]);
+            handleSelectSession({ kind: 'task', id: t.id });
+          }}
+          onOpenDiffReview={() => setSecondaryView('diff')}
+          onOpenPlanApproval={() => setSecondaryView('plan')}
+          onOpenTimeline={() => setSecondaryView('timeline')}
+          onOpenNewTask={(pid) => openNewTaskModal(pid)}
+        />
       </AppShell>
 
-      {/* Independent Settings & Host Management Modal (no longer occupies left sidebar!) */}
-      {settingsOpen && (
+      {/* Freeze-Order Jump Palette (⌘J / ⌘K) */}
+      <JumpPaletteModal
+        open={jumpOpen}
+        unifiedSessions={unifiedSessions}
+        onClose={() => setJumpOpen(false)}
+        onSelectSession={handleSelectSession}
+        onOpenNewTask={() => openNewTaskModal(null)}
+        onOpenSettings={() => openSettingsModal('hosts')}
+        onOpenSecondaryView={(v) => setSecondaryView(v)}
+        onToggleTheme={toggleTheme}
+      />
+
+      {/* Independent Orca-style Settings Modal (⌘,) */}
+      <SettingsModal
+        open={settingsOpen}
+        tab={settingsTab}
+        onTabChange={setSettingsTab}
+        onClose={() => setSettingsOpen(false)}
+        user={user}
+        hosts={hosts}
+        modelCatalogs={modelCatalogs}
+        modelsRefreshing={modelsRefreshing}
+        wsSnapshot={wsSnapshot}
+        theme={theme}
+        onProbeWs={() => {
+          const ok = wsRef.current?.probeNow();
+          showToast(ok ? '已发起 WS 即刻探活…' : '当前未连接，正在尝试重连');
+        }}
+        onForceReconnectWs={() => {
+          wsRef.current?.forceReconnect();
+          showToast('已重置退避并重新建立 WebSocket 连接');
+        }}
+        onRefreshHosts={refreshWorkspace}
+        onRefreshModels={handleRefreshModels}
+        onUserUpdated={setUser}
+        onToggleTheme={toggleTheme}
+      />
+
+      {/* Secondary Views Modal (Kanban Board / Automations / Workflows / Full Diff / Plan / Timeline) */}
+      {secondaryView && (
         <div
           role="dialog"
-          aria-label="系统设置与宿主机管理"
-          className="cc-modal-backdrop"
+          aria-label="二级视图"
+          className="v3-modal-backdrop"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setSettingsOpen(false);
+            if (e.target === e.currentTarget) setSecondaryView(null);
           }}
         >
-          <div className="cc-modal-sheet">
-            <div className="cc-modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                <strong style={{ fontSize: 15, color: 'var(--ink)' }}>设置与宿主机管理</strong>
-                <div className="cc-segment">
-                  <button
-                    type="button"
-                    className={settingsModalTab === 'general' ? 'active' : ''}
-                    onClick={() => setSettingsModalTab('general')}
-                  >
-                    主机 · 安全 · 偏好
-                  </button>
-                  <button
-                    type="button"
-                    className={settingsModalTab === 'pwa' ? 'active' : ''}
-                    onClick={() => setSettingsModalTab('pwa')}
-                  >
-                    添加到主屏幕 (PWA)
-                  </button>
-                </div>
+          <div className="v3-modal-card xl">
+            <div className="v3-modal-head">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
+                  {secondaryView === 'diff'
+                    ? '完整 Diff 审查与 PR'
+                    : secondaryView === 'plan'
+                      ? '经理执行计划'
+                      : secondaryView === 'timeline'
+                        ? '任务时间线与监督者'
+                        : '任务看板 · 自动化 · 工作流'}
+                </strong>
+                {(secondaryView === 'board' ||
+                  secondaryView === 'automations' ||
+                  secondaryView === 'workflows') && (
+                  <div className="v3-segmented">
+                    <button
+                      type="button"
+                      className={secondaryView === 'board' ? 'active' : ''}
+                      onClick={() => setSecondaryView('board')}
+                    >
+                      7 列任务看板
+                    </button>
+                    <button
+                      type="button"
+                      className={secondaryView === 'automations' ? 'active' : ''}
+                      onClick={() => setSecondaryView('automations')}
+                    >
+                      定时自动化与用量
+                    </button>
+                    <button
+                      type="button"
+                      className={secondaryView === 'workflows' ? 'active' : ''}
+                      onClick={() => setSecondaryView('workflows')}
+                    >
+                      多步骤工作流
+                    </button>
+                  </div>
+                )}
               </div>
-              <Button type="button" size="sm" variant="ghost" onClick={() => setSettingsOpen(false)}>
+              <Button type="button" size="sm" variant="ghost" onClick={() => setSecondaryView(null)}>
                 关闭 (Esc)
               </Button>
             </div>
-            <div className="cc-modal-body">
-              {settingsModalTab === 'general' ? (
-                <SettingsPage
-                  user={user}
+            <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+              {secondaryView === 'board' ? (
+                <KanbanBoardPage
                   hosts={hosts}
-                  onRefreshHosts={refreshWorkspace}
-                  onUserUpdated={setUser}
+                  projects={projects}
+                  tasks={tasks}
+                  onOpenTask={(tid) => {
+                    handleSelectSession({ kind: 'task', id: tid });
+                    setSecondaryView(null);
+                  }}
+                  onOpenNewTask={() => {
+                    setSecondaryView(null);
+                    openNewTaskModal(null);
+                  }}
                 />
-              ) : (
-                <AddToHomeScreenGuide />
-              )}
+              ) : secondaryView === 'automations' ? (
+                <AutomationsUsagePage
+                  projects={projects}
+                  onOpenTask={(tid) => {
+                    handleSelectSession({ kind: 'task', id: tid });
+                    setSecondaryView(null);
+                  }}
+                />
+              ) : secondaryView === 'workflows' ? (
+                <WorkflowPage
+                  projects={projects}
+                  onOpenTask={(tid) => {
+                    handleSelectSession({ kind: 'task', id: tid });
+                    setSecondaryView(null);
+                  }}
+                />
+              ) : secondaryView === 'diff' && taskDetail ? (
+                <DiffReviewView
+                  task={taskDetail.task}
+                  comments={taskDetail.comments}
+                  onRefresh={() => refreshTaskDetail(selectedTaskId)}
+                  onBack={() => setSecondaryView(null)}
+                />
+              ) : secondaryView === 'plan' && taskDetail ? (
+                <PlanApprovalPage
+                  task={taskDetail.task}
+                  onBack={() => setSecondaryView(null)}
+                  onOpenSubtask={(subId) => {
+                    handleSelectSession({ kind: 'task', id: subId });
+                    setSecondaryView(null);
+                  }}
+                  onPlanChanged={async () => {
+                    await refreshWorkspace();
+                    await refreshTaskDetail(selectedTaskId);
+                  }}
+                />
+              ) : secondaryView === 'timeline' && taskDetail ? (
+                <TaskTimelinePage
+                  task={taskDetail.task}
+                  onBack={() => setSecondaryView(null)}
+                  onOpenSubtask={(subId) => {
+                    handleSelectSession({ kind: 'task', id: subId });
+                    setSecondaryView(null);
+                  }}
+                />
+              ) : null}
             </div>
           </div>
         </div>
@@ -625,8 +857,7 @@ export function App() {
         onProjectCreated={(p) => setProjects((prev) => [p, ...prev])}
         onTaskCreated={(t) => {
           setTasks((prev) => [t, ...prev]);
-          selectTask(t.id);
-          setActiveTab('workbench');
+          handleSelectSession({ kind: 'task', id: t.id });
         }}
       />
 
@@ -639,20 +870,24 @@ export function App() {
       {takeoverConflict && (
         <div
           role="dialog"
-          aria-label="外部会话冲突警告"
-          className="cc-modal-backdrop"
-          style={{ zIndex: 95 }}
+          aria-label="本地活跃写入冲突警告"
+          className="v3-modal-backdrop"
+          style={{ zIndex: 150 }}
         >
-          <div className="cc-card" style={{ width: '100%', maxWidth: 440, display: 'grid', gap: 12 }}>
-            <strong style={{ color: 'var(--amber)' }}>检测到桌面/终端活跃会话</strong>
+          <div
+            className="v3-modal-card v3-security-surface"
+            data-security-surface="true"
+            style={{ maxWidth: 440, padding: 16, display: 'grid', gap: 12 }}
+          >
+            <strong style={{ color: 'var(--amber)' }}>检测到本机终端正在活跃写入</strong>
             <div style={{ fontSize: 13, color: 'var(--text)' }}>
-              外部会话「{takeoverConflict.ext.title}」正在活跃写入中：{takeoverConflict.reason}
+              本地会话「{takeoverConflict.ext.title}」正在被桌面 CLI 写入：{takeoverConflict.reason}
             </div>
             <div style={{ fontSize: 12, color: 'var(--dim)' }}>
-              为避免与桌面端并发写入冲突，建议先退出本地 CLI 后再接管，或确认强制接管。
+              为避免双端并发写乱上下文，建议先停止桌面 CLI 再继续，或确认强制续聊。
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <Button type="button" size="sm" onClick={() => setTakeoverConflict(null)}>
+              <Button type="button" size="sm" variant="ghost" onClick={() => setTakeoverConflict(null)}>
                 取消
               </Button>
               <Button
@@ -661,73 +896,34 @@ export function App() {
                 size="sm"
                 disabled={takeoverBusy}
                 onClick={() =>
-                  void handleTakeoverExternal(
-                    takeoverConflict.ext,
-                    true,
-                    takeoverConflict.opts,
-                  )
+                  void handleTakeoverExternal(takeoverConflict.ext, true, takeoverConflict.opts)
                 }
               >
-                {takeoverBusy ? '接管中…' : '确认强制接管'}
+                {takeoverBusy ? '唤醒中…' : '强制原地续聊'}
               </Button>
             </div>
           </div>
         </div>
       )}
 
-      {searchOpen && (
-        <div
-          role="dialog"
-          aria-label="全局任务搜索"
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 85,
-            background: 'rgba(0,0,0,0.55)',
-            display: 'flex',
-            alignItems: 'flex-start',
-            justifyContent: 'center',
-            paddingTop: 72,
-          }}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setSearchOpen(false);
-          }}
-        >
-          <div className="cc-card" style={{ width: '100%', maxWidth: 520, display: 'grid', gap: 10 }}>
-            <input
-              autoFocus
-              className="cc-input"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索任务标题、分支名或描述…"
-            />
-            <div style={{ maxHeight: 320, overflowY: 'auto', display: 'grid', gap: 4 }}>
-              {searchResults.map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  className="cc-nav-item"
-                  onClick={() => {
-                    selectTask(t.id);
-                    setActiveTab('workbench');
-                    setSearchOpen(false);
-                  }}
-                >
-                  <span style={{ flex: 1 }}>{t.title}</span>
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
-                    {t.branchName || t.status}
-                  </span>
-                </button>
-              ))}
-              {searchResults.length === 0 && (
-                <div style={{ padding: 12, color: 'var(--dim)', fontSize: 12 }}>无匹配任务</div>
-              )}
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <Button type="button" size="sm" onClick={() => setSearchOpen(false)}>
-                关闭 (Esc)
+      {/* 5-second Undo Toast Host */}
+      {undoToast && (
+        <div className="v3-toast-host" role="status" aria-live="polite">
+          <div className="v3-toast">
+            <span>{undoToast.message}</span>
+            {undoToast.undo && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  const fn = undoToast.undo!;
+                  setUndoToast(null);
+                  fn();
+                }}
+              >
+                撤销 <span className="v3-kbd">⌘Z</span>
               </Button>
-            </div>
+            )}
           </div>
         </div>
       )}

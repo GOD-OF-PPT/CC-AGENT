@@ -242,7 +242,10 @@ export class ExternalSessionService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
   private sessionService: SessionService | null = null;
-  private readonly discoveringHosts = new Set<string>();
+  private readonly discoveringHosts = new Map<
+    string,
+    Promise<{ discoveredSessions: number; projectsDiscovered: number }>
+  >();
 
   constructor(db: AppDb, hub: HostHub) {
     this.db = db;
@@ -515,10 +518,23 @@ export class ExternalSessionService {
   async discoverHostWorkspace(
     hostId: string,
   ): Promise<{ discoveredSessions: number; projectsDiscovered: number }> {
-    if (this.discoveringHosts.has(hostId) || !this.hub.isHostOnline(hostId)) {
+    const inFlight = this.discoveringHosts.get(hostId);
+    if (inFlight) {
+      return inFlight;
+    }
+    if (!this.hub.isHostOnline(hostId)) {
       return { discoveredSessions: 0, projectsDiscovered: 0 };
     }
-    this.discoveringHosts.add(hostId);
+    const work = this.runDiscoverHostWorkspace(hostId).finally(() => {
+      this.discoveringHosts.delete(hostId);
+    });
+    this.discoveringHosts.set(hostId, work);
+    return work;
+  }
+
+  private async runDiscoverHostWorkspace(
+    hostId: string,
+  ): Promise<{ discoveredSessions: number; projectsDiscovered: number }> {
     try {
       const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
       if (!hostRow || hostRow.revokedAt) {
@@ -720,8 +736,8 @@ export class ExternalSessionService {
       }
 
       return { discoveredSessions, projectsDiscovered };
-    } finally {
-      this.discoveringHosts.delete(hostId);
+    } catch {
+      return { discoveredSessions: 0, projectsDiscovered: 0 };
     }
   }
 
@@ -1118,16 +1134,60 @@ export class ExternalSessionService {
       }
     }
 
+    // Idempotent reuse: if this external session was already seamlessly resumed into a task, continue on it
+    const existingRows = await this.db
+      .select()
+      .from(tasks)
+      .where(
+        and(
+          eq(tasks.hostId, ext.hostId),
+          eq(tasks.harness, harness),
+          eq(tasks.originExternalId, ext.externalId),
+        ),
+      )
+      .limit(1);
+    const existingTask = existingRows[0];
+    if (existingTask && !existingTask.archivedAt) {
+      if (existingTask.lifecycleState === 'settled') {
+        await this.db
+          .update(tasks)
+          .set({ lifecycleState: 'active', updatedAt: new Date() })
+          .where(eq(tasks.id, existingTask.id));
+      }
+      const followUp = opts.initialPrompt?.trim();
+      let sessionId = '';
+      if (followUp) {
+        const sent = await this.sessionService.sendMessage(
+          existingTask,
+          followUp,
+          opts.attachments,
+          opts.actor,
+          opts.ip,
+          opts.userAgent,
+        );
+        sessionId = sent.sessionId;
+      } else {
+        const latest = await this.sessionService.getLatestSession(existingTask.id);
+        sessionId = latest?.id ?? '';
+      }
+      return {
+        taskId: existingTask.id,
+        sessionId,
+        harness,
+        externalThreadId: ext.externalId,
+      };
+    }
+
     const taskId = `t-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
     const prompt =
       opts.initialPrompt?.trim() ||
-      `已从本机外部会话 (${harness}:${ext.externalId}) 接管。请简述当前进度并准备继续执行。`;
+      `继续本机历史会话 (${harness}:${ext.externalId})。请简述当前进度并准备继续执行。`;
 
     await this.db.insert(tasks).values({
       id: taskId,
       projectId: project.id,
       hostId: ext.hostId,
-      title: `[接管] ${ext.title}`,
+      title: ext.title,
       description: prompt,
       status: 'running',
       mode: 'main_dir',
@@ -1139,6 +1199,10 @@ export class ExternalSessionService {
       effort: chosenEffort,
       permissionLevel: chosenPermission,
       source: 'external_takeover',
+      originKind: 'external_resumed',
+      originExternalId: ext.externalId,
+      lifecycleState: 'active',
+      lastVisitedAt: new Date(),
       sourceRefJson: {
         externalSessionId: ext.id,
         externalId: ext.externalId,

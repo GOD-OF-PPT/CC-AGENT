@@ -52,6 +52,13 @@ const patchTaskSettingsSchema = z.object({
   teamTemplateId: z.string().max(80).nullable().optional(),
 });
 
+const patchTaskLifecycleSchema = z.object({
+  lifecycleState: z.enum(['active', 'settled']).optional(),
+  pinned: z.boolean().optional(),
+  pinOrder: z.number().int().nullable().optional(),
+  markVisited: z.boolean().optional(),
+});
+
 const addCommentSchema = z.object({
   filePath: z.string().min(1).max(512),
   lineNumber: z.number().int().min(1),
@@ -172,6 +179,19 @@ function formatTask(t: TaskRow) {
     parentTaskId: t.parentTaskId ?? null,
     role: t.role ?? null,
     teamTemplateId: t.teamTemplateId ?? null,
+    lifecycleState: (t.lifecycleState === 'settled' ? 'settled' : 'active') as 'active' | 'settled',
+    pinnedAt: t.pinnedAt instanceof Date ? t.pinnedAt.toISOString() : (t.pinnedAt ?? null),
+    pinOrder: t.pinOrder ?? null,
+    lastVisitedAt:
+      t.lastVisitedAt instanceof Date ? t.lastVisitedAt.toISOString() : (t.lastVisitedAt ?? null),
+    originKind: (t.originKind === 'external_resumed' || t.source === 'external_takeover'
+      ? 'external_resumed'
+      : 'managed') as 'managed' | 'external_resumed',
+    originExternalId:
+      t.originExternalId ??
+      (typeof (t.sourceRefJson as Record<string, unknown> | null)?.externalId === 'string'
+        ? String((t.sourceRefJson as Record<string, unknown>).externalId)
+        : null),
     archivedAt: t.archivedAt instanceof Date ? t.archivedAt.toISOString() : t.archivedAt,
     createdAt: t.createdAt instanceof Date ? t.createdAt.toISOString() : String(t.createdAt),
     updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : String(t.updatedAt),
@@ -284,6 +304,54 @@ export function createTaskRoutes(
       artifacts: taskArtifacts,
       switches,
     });
+  });
+
+  router.patch('/:id/lifecycle', async (c) => {
+    const id = c.req.param('id');
+    const parsed = patchTaskLifecycleSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid lifecycle payload', details: parsed.error.flatten() }, 400);
+    }
+
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+
+    const updates: Partial<typeof tasks.$inferInsert> = {};
+    let shouldNotify = false;
+
+    if (parsed.data.lifecycleState !== undefined) {
+      updates.lifecycleState = parsed.data.lifecycleState;
+      updates.updatedAt = new Date();
+      shouldNotify = true;
+    }
+    if (parsed.data.pinned !== undefined) {
+      updates.pinnedAt = parsed.data.pinned ? new Date() : null;
+      if (!parsed.data.pinned) {
+        updates.pinOrder = null;
+      }
+      shouldNotify = true;
+    }
+    if (parsed.data.pinOrder !== undefined) {
+      updates.pinOrder = parsed.data.pinOrder;
+      shouldNotify = true;
+    }
+    if (parsed.data.markVisited === true) {
+      // Do NOT bump updatedAt so marking a thread read clears unread without reordering
+      updates.lastVisitedAt = new Date();
+    }
+
+    if (Object.keys(updates).length > 0) {
+      await db.update(tasks).set(updates).where(eq(tasks.id, id));
+    }
+
+    const [updated] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (shouldNotify) {
+      taskService.notifyTaskUpdated(id, {
+        lifecycleState: updated.lifecycleState,
+        pinnedAt: updated.pinnedAt instanceof Date ? updated.pinnedAt.toISOString() : updated.pinnedAt,
+      });
+    }
+    return c.json(formatTask(updated));
   });
 
   router.post('/:id/cancel', async (c) => {

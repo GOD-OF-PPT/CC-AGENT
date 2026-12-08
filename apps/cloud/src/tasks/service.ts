@@ -67,6 +67,10 @@ export class TaskService {
     this.onTaskDispatched = hook;
   }
 
+  notifyTaskUpdated(taskId: string, extra?: Record<string, unknown>): void {
+    this.hub.broadcastToClients(createWSFrame('task.updated', { taskId, ...(extra ?? {}) }));
+  }
+
   async hasConcurrencyCapacity(hostId: string, projectId: string): Promise<boolean> {
     const [[host], [project]] = await Promise.all([
       this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1),

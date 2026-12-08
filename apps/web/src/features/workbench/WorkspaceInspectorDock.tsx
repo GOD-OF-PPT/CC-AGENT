@@ -95,11 +95,19 @@ export function WorkspaceInspectorDock({
   const [renderMd, setRenderMd] = useState(true);
   const [copied, setCopied] = useState(false);
 
-  // Code Review inline diff state
+  // Code Review inline diff & annotation state
   const [diffFiles, setDiffFiles] = useState<GitDiffFile[]>([]);
   const [diffStats, setDiffStats] = useState({ add: 0, del: 0 });
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
+  const [draftCommentLine, setDraftCommentLine] = useState<{
+    filePath: string;
+    lineNumber: number;
+    side: 'old' | 'new';
+  } | null>(null);
+  const [draftCommentBody, setDraftCommentBody] = useState('');
+  const [diffActionBusy, setDiffActionBusy] = useState(false);
+  const [diffNotice, setDiffNotice] = useState<string | null>(null);
 
   // Artifacts cross-review & rule-sync state
   const [crossReviewHarness, setCrossReviewHarness] = useState<HarnessKind>('droid');
@@ -626,18 +634,56 @@ export function WorkspaceInspectorDock({
         <div className="cc-dock-scroll">
           {activeTask ? (
             <div style={{ display: 'grid', gap: 10 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <Badge tone="green">+{diffStats.add}</Badge>
                   <Badge tone="red">-{diffStats.del}</Badge>
                   <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                    {diffFiles.length} 个变更文件 · {unsentComments} 条待发评论
+                    {diffFiles.length} 个文件 · {unsentComments} 条待发批注
                   </span>
                 </div>
-                <Button type="button" size="sm" variant="primary" onClick={onOpenFullDiff}>
-                  打开完整 Diff 审查
-                </Button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  {unsentComments > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      disabled={diffActionBusy}
+                      onClick={async () => {
+                        setDiffActionBusy(true);
+                        setDiffError(null);
+                        setDiffNotice(null);
+                        try {
+                          const res = await tasksApi.sendComments(activeTask.id);
+                          setDiffNotice(`已打包 ${res.sentCount} 条行级批注发回 ${activeTask.harness} 修订`);
+                          await onRefreshDetail();
+                        } catch (err) {
+                          setDiffError(err instanceof Error ? err.message : '发送批注失败');
+                        } finally {
+                          setDiffActionBusy(false);
+                        }
+                      }}
+                    >
+                      {diffActionBusy ? '发送中…' : `打包 ${unsentComments} 条批注发回 Agent`}
+                    </Button>
+                  )}
+                  <Button type="button" size="sm" variant="ghost" onClick={onOpenFullDiff}>
+                    全屏 / PR
+                  </Button>
+                </div>
               </div>
+              <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                点击任意 Diff 代码行添加精确行号批注，随后一键打包发回当前 Agent 修订。
+              </div>
+              {diffNotice && <Banner tone="green">{diffNotice}</Banner>}
               {diffLoading ? (
                 <div style={{ fontSize: 12, color: 'var(--dim)' }}>正在计算实时 Git Diff…</div>
               ) : diffError ? (
@@ -647,42 +693,170 @@ export function WorkspaceInspectorDock({
                   当前 worktree 暂无未提交改动。
                 </div>
               ) : (
-                diffFiles.map((f) => (
-                  <details key={f.path} open className="cc-card" style={{ padding: 10 }}>
-                    <summary
-                      className="mono"
-                      style={{
-                        cursor: 'pointer',
-                        fontSize: 12,
-                        color: 'var(--ink)',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                      }}
-                    >
-                      <span>{f.path}</span>
-                      <span>
-                        <span style={{ color: 'var(--green)' }}>+{f.additions}</span>{' '}
-                        <span style={{ color: 'var(--red)' }}>-{f.deletions}</span>
-                      </span>
-                    </summary>
-                    <div className="cc-diff-table" style={{ marginTop: 8, maxHeight: 240, overflow: 'auto' }}>
-                      {f.lines.slice(0, 60).map((ln, idx) => (
-                        <div key={idx} className={`cc-diff-row ${ln.kind}`}>
-                          <span className="cc-diff-ln">{ln.newLine || ln.oldLine || ''}</span>
-                          <span className="cc-diff-sig">
-                            {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ' '}
-                          </span>
-                          <span className="cc-diff-code">{ln.text}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </details>
-                ))
+                diffFiles.map((f) => {
+                  const fileComments = (activeDetail?.comments ?? []).filter(
+                    (c) => c.filePath === f.path,
+                  );
+                  return (
+                    <details key={f.path} open className="cc-card" style={{ padding: 10 }}>
+                      <summary
+                        className="mono"
+                        style={{
+                          cursor: 'pointer',
+                          fontSize: 12,
+                          color: 'var(--ink)',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                        }}
+                      >
+                        <span>{f.path}</span>
+                        <span>
+                          <span style={{ color: 'var(--green)' }}>+{f.additions}</span>{' '}
+                          <span style={{ color: 'var(--red)' }}>-{f.deletions}</span>
+                        </span>
+                      </summary>
+                      <div className="cc-diff-table" style={{ marginTop: 8, maxHeight: 320, overflow: 'auto' }}>
+                        {f.lines.slice(0, 120).map((ln, idx) => {
+                          const lineNum = ln.newLine || ln.oldLine || 0;
+                          const side: 'old' | 'new' = ln.kind === 'del' ? 'old' : 'new';
+                          const lineNotes = lineNum
+                            ? fileComments.filter((c) => c.lineNumber === lineNum)
+                            : [];
+                          const isDrafting =
+                            draftCommentLine &&
+                            draftCommentLine.filePath === f.path &&
+                            draftCommentLine.lineNumber === lineNum &&
+                            lineNum > 0;
+                          return (
+                            <div key={idx}>
+                              <div
+                                className={`cc-diff-row ${ln.kind}`}
+                                style={{ cursor: lineNum > 0 ? 'pointer' : 'default' }}
+                                title={lineNum > 0 ? `点击在第 ${lineNum} 行添加审查批注` : undefined}
+                                onClick={() => {
+                                  if (lineNum > 0) {
+                                    setDraftCommentLine({ filePath: f.path, lineNumber: lineNum, side });
+                                    setDraftCommentBody('');
+                                  }
+                                }}
+                              >
+                                <span className="cc-diff-ln">{lineNum || ''}</span>
+                                <span className="cc-diff-sig">
+                                  {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ' '}
+                                </span>
+                                <span className="cc-diff-code">{ln.text}</span>
+                              </div>
+                              {lineNotes.map((note) => (
+                                <div
+                                  key={note.id}
+                                  style={{
+                                    margin: '4px 6px 6px 36px',
+                                    padding: '6px 9px',
+                                    borderRadius: 6,
+                                    border: `1px solid ${note.sentToAgent ? 'var(--hair)' : 'var(--amberline)'}`,
+                                    background: 'var(--surface)',
+                                    fontSize: 12,
+                                  }}
+                                >
+                                  <div style={{ fontSize: 10.5, color: note.sentToAgent ? 'var(--quiet)' : 'var(--amber)', marginBottom: 2 }}>
+                                    L{note.lineNumber} · {note.sentToAgent ? '已发回 Agent' : '待发批注'}
+                                  </div>
+                                  <div style={{ color: 'var(--ink)' }}>{note.body}</div>
+                                </div>
+                              ))}
+                              {isDrafting && (
+                                <div
+                                  style={{
+                                    margin: '4px 6px 6px 36px',
+                                    padding: 8,
+                                    borderRadius: 6,
+                                    border: '1px solid var(--amberline)',
+                                    background: 'var(--surface)',
+                                    display: 'grid',
+                                    gap: 6,
+                                  }}
+                                >
+                                  <input
+                                    autoFocus
+                                    className="cc-input"
+                                    style={{ height: 28, fontSize: 12 }}
+                                    value={draftCommentBody}
+                                    onChange={(e) => setDraftCommentBody(e.target.value)}
+                                    placeholder={`在 L${lineNum} 输入审查批注（Enter 保存）…`}
+                                    onKeyDown={async (e) => {
+                                      if (e.key === 'Escape') {
+                                        setDraftCommentLine(null);
+                                      } else if (e.key === 'Enter' && draftCommentBody.trim()) {
+                                        setDiffActionBusy(true);
+                                        try {
+                                          await tasksApi.addComment(activeTask.id, {
+                                            filePath: f.path,
+                                            lineNumber: lineNum,
+                                            side,
+                                            body: draftCommentBody.trim(),
+                                          });
+                                          setDraftCommentLine(null);
+                                          setDraftCommentBody('');
+                                          await onRefreshDetail();
+                                        } catch (err) {
+                                          setDiffError(err instanceof Error ? err.message : '保存批注失败');
+                                        } finally {
+                                          setDiffActionBusy(false);
+                                        }
+                                      }
+                                    }}
+                                  />
+                                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="ghost"
+                                      onClick={() => setDraftCommentLine(null)}
+                                    >
+                                      取消
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="primary"
+                                      disabled={diffActionBusy || !draftCommentBody.trim()}
+                                      onClick={async () => {
+                                        if (!draftCommentBody.trim()) return;
+                                        setDiffActionBusy(true);
+                                        try {
+                                          await tasksApi.addComment(activeTask.id, {
+                                            filePath: f.path,
+                                            lineNumber: lineNum,
+                                            side,
+                                            body: draftCommentBody.trim(),
+                                          });
+                                          setDraftCommentLine(null);
+                                          setDraftCommentBody('');
+                                          await onRefreshDetail();
+                                        } catch (err) {
+                                          setDiffError(err instanceof Error ? err.message : '保存批注失败');
+                                        } finally {
+                                          setDiffActionBusy(false);
+                                        }
+                                      }}
+                                    >
+                                      保存批注
+                                    </Button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </details>
+                  );
+                })
               )}
             </div>
           ) : (
             <div style={{ fontSize: 12.5, color: 'var(--dim)', padding: 12 }}>
-              Code Review 仅针对已创建的云端任务 worktree 生效。点击下方输入框「接管并发送」或新建任务后即可在此实时审查 Diff。
+              发送首条消息唤醒当前会话或新建 Worktree 任务后，即可在此实时查看 Diff 并添加行级批注。
             </div>
           )}
         </div>

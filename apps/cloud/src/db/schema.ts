@@ -191,6 +191,12 @@ export const tasks = pgTable(
     parentTaskId: text('parent_task_id'),
     role: text('role'),
     teamTemplateId: text('team_template_id'),
+    lifecycleState: text('lifecycle_state').notNull().default('active'), // 'active' | 'settled'
+    pinnedAt: timestamp('pinned_at', { withTimezone: true }),
+    pinOrder: integer('pin_order'),
+    lastVisitedAt: timestamp('last_visited_at', { withTimezone: true }),
+    originKind: text('origin_kind').notNull().default('managed'), // 'managed' | 'external_resumed'
+    originExternalId: text('origin_external_id'),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),

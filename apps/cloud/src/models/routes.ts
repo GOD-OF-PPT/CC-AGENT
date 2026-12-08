@@ -285,26 +285,22 @@ export class ModelCatalogService {
       sanitized.push(cleanCat);
       const serialized = serializeCatalog(cleanCat);
 
-      const existing = await this.db
-        .select()
-        .from(modelCatalogs)
-        .where(and(eq(modelCatalogs.hostId, hostId), eq(modelCatalogs.harness, cleanCat.harness)))
-        .limit(1);
-
-      if (existing.length > 0) {
-        await this.db
-          .update(modelCatalogs)
-          .set({ modelsJson: serialized, updatedAt: now })
-          .where(eq(modelCatalogs.id, existing[0].id));
-      } else {
-        await this.db.insert(modelCatalogs).values({
+      await this.db
+        .insert(modelCatalogs)
+        .values({
           id: `mcat_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
           hostId,
           harness: cleanCat.harness,
           modelsJson: serialized,
           updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: [modelCatalogs.hostId, modelCatalogs.harness],
+          set: {
+            modelsJson: serialized,
+            updatedAt: now,
+          },
         });
-      }
     }
 
     if (sanitized.length > 0) {

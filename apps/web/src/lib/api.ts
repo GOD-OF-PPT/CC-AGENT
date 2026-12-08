@@ -355,6 +355,12 @@ export interface TaskItem {
   parentTaskId?: string | null;
   role?: StandardRole | null;
   teamTemplateId?: string | null;
+  lifecycleState?: 'active' | 'settled';
+  pinnedAt?: string | null;
+  pinOrder?: number | null;
+  lastVisitedAt?: string | null;
+  originKind?: 'managed' | 'external_resumed';
+  originExternalId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -571,6 +577,20 @@ export const tasksApi = {
     },
   ) {
     return apiFetch<{ ok: true; id: string }>(`/api/tasks/${encodeURIComponent(id)}/settings`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  },
+  updateLifecycle(
+    id: string,
+    patch: {
+      lifecycleState?: 'active' | 'settled';
+      pinned?: boolean;
+      pinOrder?: number | null;
+      markVisited?: boolean;
+    },
+  ) {
+    return apiFetch<TaskItem>(`/api/tasks/${encodeURIComponent(id)}/lifecycle`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     });

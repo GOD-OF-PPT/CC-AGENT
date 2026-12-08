@@ -39,7 +39,13 @@ import {
   resolveHarnessModels,
   TOOL_CATEGORY_META,
 } from '../../lib/modelCatalog';
-import type { CloudWSClient } from '../../lib/ws';
+import {
+  clearThreadDraft,
+  loadThreadDraft,
+  saveThreadDraft,
+  type CloudWSClient,
+  type WsPhaseSnapshot,
+} from '../../lib/ws';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
 import { matchExternalToProject, type WorkbenchSelection } from './sessionGrouping';
 import {
@@ -136,6 +142,8 @@ interface WorkbenchPageProps {
   modelsRefreshing?: boolean;
   selectedHostId: string | null;
   ws: CloudWSClient | null;
+  wsSnapshot?: WsPhaseSnapshot;
+  onForceReconnectWs?: () => void;
   theme: 'dark' | 'light';
   onSelectHost: (hostId: string) => void;
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
@@ -190,6 +198,8 @@ export function WorkbenchPage({
   modelsRefreshing = false,
   selectedHostId,
   ws,
+  wsSnapshot,
+  onForceReconnectWs,
   theme,
   onSelectHost,
   onRefreshModels,
@@ -240,6 +250,21 @@ export function WorkbenchPage({
   const [extPreview, setExtPreview] = useState<ExternalSessionPreviewResponse | null>(null);
   const [extLoading, setExtLoading] = useState(false);
   const [extError, setExtError] = useState<string | null>(null);
+
+  const threadDraftKey =
+    selection.kind === 'task'
+      ? `task:${selection.id}`
+      : selection.kind === 'external'
+        ? `ext:${selection.id}`
+        : `new:${selection.projectId ?? 'default'}`;
+
+  useEffect(() => {
+    setPrompt(loadThreadDraft(threadDraftKey));
+  }, [threadDraftKey]);
+
+  useEffect(() => {
+    saveThreadDraft(threadDraftKey, prompt);
+  }, [threadDraftKey, prompt]);
 
   const selectedExternal = useMemo(
     () =>
@@ -523,6 +548,7 @@ export function WorkbenchPage({
         stripAttachmentsForApi(),
       );
       setPrompt('');
+      clearThreadDraft(threadDraftKey);
       setAttachments([]);
       setCompactLongText(false);
       await onRefreshDetail();
@@ -546,10 +572,11 @@ export function WorkbenchPage({
         attachments: stripAttachmentsForApi(),
       });
       setPrompt('');
+      clearThreadDraft(threadDraftKey);
       setAttachments([]);
       setCompactLongText(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '接管外部会话失败');
+      setError(err instanceof Error ? err.message : '原生续聊启动失败');
     } finally {
       setBusy(false);
     }
@@ -585,6 +612,7 @@ export function WorkbenchPage({
           .catch(() => {});
       }
       setPrompt('');
+      clearThreadDraft(threadDraftKey);
       setAttachments([]);
       setCompactLongText(false);
       onTaskCreated(created);
@@ -637,7 +665,10 @@ export function WorkbenchPage({
       }
     }
 
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    const isEnterSubmit =
+      e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing;
+    const isModEnterSubmit = (e.metaKey || e.ctrlKey) && e.key === 'Enter';
+    if (isEnterSubmit || isModEnterSubmit) {
       e.preventDefault();
       if (selection.kind === 'task' && activeTask) {
         void handleSendTaskMessage();
@@ -974,7 +1005,15 @@ export function WorkbenchPage({
                 <Button type="button" size="sm" variant="ghost" onClick={() => setSwitchOpen((v) => !v)}>
                   切换执行器
                 </Button>
-                <Button type="button" size="sm" variant="ghost" onClick={onOpenDiffReview}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setInspectorOpen(true);
+                    setInspectorTab('diff');
+                  }}
+                >
                   Diff 审查
                 </Button>
                 <Button
@@ -987,6 +1026,21 @@ export function WorkbenchPage({
                 </Button>
               </div>
             </header>
+
+            {wsSnapshot && (wsSnapshot.phase === 'probing' || wsSnapshot.phase === 'reconnecting' || wsSnapshot.phase === 'offline') && (
+              <div className={`v3-net-banner ${wsSnapshot.phase === 'probing' ? 'probing' : 'offline'}`}>
+                <span>
+                  {wsSnapshot.phase === 'probing'
+                    ? '⚡ 切回前台探活中（notifyForeground ≤8s），不中断当前输入'
+                    : '✕ 与云端连接暂时中断：当前输入草稿已落盘保护，恢复后自动同步'}
+                </span>
+                {onForceReconnectWs && (
+                  <Button type="button" size="sm" variant="ghost" onClick={onForceReconnectWs}>
+                    立即重连
+                  </Button>
+                )}
+              </div>
+            )}
 
             {error && (
               <div style={{ padding: '8px 16px 0' }}>
@@ -1116,7 +1170,13 @@ export function WorkbenchPage({
               ))}
 
               {detail.approvals.map((ap) => (
-                <ApprovalCard key={ap.id} approval={ap} onDecide={onDecideApproval} />
+                <div
+                  key={ap.id}
+                  className={ap.status === 'pending' ? 'v3-security-surface' : undefined}
+                  data-security-surface={ap.status === 'pending' ? 'true' : undefined}
+                >
+                  <ApprovalCard approval={ap} onDecide={onDecideApproval} />
+                </div>
               ))}
               <div ref={feedEndRef} />
             </div>
@@ -1129,7 +1189,7 @@ export function WorkbenchPage({
                 <h1 className="cc-session-title" title={(extPreview?.item ?? selectedExternal).title}>
                   {(extPreview?.item ?? selectedExternal).title}
                 </h1>
-                <Badge tone="default">本地历史</Badge>
+                <Badge tone="default">本地原生续聊</Badge>
                 {(extPreview?.item ?? selectedExternal).activeWriting && (
                   <Badge tone="amber">活跃写入中</Badge>
                 )}
@@ -1272,6 +1332,21 @@ export function WorkbenchPage({
                 </Button>
               </div>
             </header>
+
+            {wsSnapshot && (wsSnapshot.phase === 'probing' || wsSnapshot.phase === 'reconnecting' || wsSnapshot.phase === 'offline') && (
+              <div className={`v3-net-banner ${wsSnapshot.phase === 'probing' ? 'probing' : 'offline'}`}>
+                <span>
+                  {wsSnapshot.phase === 'probing'
+                    ? '⚡ 切回前台探活中（notifyForeground ≤8s），不中断当前输入'
+                    : '✕ 与云端连接暂时中断：当前输入草稿已落盘保护，恢复后自动同步'}
+                </span>
+                {onForceReconnectWs && (
+                  <Button type="button" size="sm" variant="ghost" onClick={onForceReconnectWs}>
+                    立即重连
+                  </Button>
+                )}
+              </div>
+            )}
 
             {error && (
               <div style={{ padding: '8px 16px 0' }}>
@@ -1630,7 +1705,7 @@ export function WorkbenchPage({
                 </span>
               )}
               <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                ⌘↵
+                ⏎ 发送 · ⇧⏎ 换行
               </span>
               {composerMode === 'task' && activeTask?.status === 'running' && (
                 <Button type="button" size="sm" variant="danger" disabled={busy} onClick={handleInterrupt}>
@@ -1649,7 +1724,7 @@ export function WorkbenchPage({
                   disabled={busy}
                   onClick={() => void handleResumeExternalWithPrompt()}
                 >
-                  {busy ? '接管中…' : '接管并发送'}
+                  {busy ? '唤醒续聊中…' : '发送'}
                 </Button>
               ) : (
                 <Button

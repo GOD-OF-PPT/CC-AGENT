@@ -18,10 +18,21 @@ export interface UnifiedSessionItem {
   subtitle: string;
   updatedAt: string;
   status: TaskStatus | 'external';
+  lifecycleState: 'active' | 'settled';
+  pinned: boolean;
+  pinOrder: number | null;
+  unread: boolean;
+  originKind: 'managed' | 'external_resumed' | 'external_local';
   activeWriting?: boolean;
   isWorktree?: boolean;
   task?: TaskItem;
   external?: ExternalSessionItem;
+}
+
+export interface LocalThreadMeta {
+  pinnedKeys?: readonly string[];
+  settledKeys?: readonly string[];
+  visitedAtByKey?: Readonly<Record<string, number>>;
 }
 
 export function normalizeComparePath(raw: string | null | undefined): string {
@@ -68,43 +79,90 @@ export function matchExternalToProject(
   return { project: null, isWorktree };
 }
 
+function parseMs(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const ms = new Date(iso).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 export function buildUnifiedSessions(
   tasks: TaskItem[],
   externalSessions: ExternalSessionItem[],
   projects: ProjectItem[],
+  localMeta?: LocalThreadMeta,
 ): UnifiedSessionItem[] {
   const projectMap = new Map(projects.map((p) => [p.id, p]));
   const taskIdSet = new Set(tasks.map((t) => t.id));
+  const resumedExtKeys = new Set<string>();
+  const pinnedLocalSet = new Set(localMeta?.pinnedKeys ?? []);
+  const settledLocalSet = new Set(localMeta?.settledKeys ?? []);
+  const visitedMap = localMeta?.visitedAtByKey ?? {};
   const out: UnifiedSessionItem[] = [];
 
   for (const t of tasks) {
+    const extId =
+      t.originExternalId ??
+      (typeof (t.sourceRef as Record<string, unknown> | undefined)?.externalId === 'string'
+        ? String((t.sourceRef as Record<string, unknown>).externalId)
+        : null);
+    if (extId) {
+      resumedExtKeys.add(`${t.hostId}::${t.harness}::${extId}`);
+    }
+
     const proj = projectMap.get(t.projectId) ?? null;
+    const key = `task:${t.id}`;
+    const updatedIso = t.updatedAt || t.createdAt;
+    const updatedMs = parseMs(updatedIso);
+    const serverVisitedMs = parseMs(t.lastVisitedAt);
+    const localVisitedMs = visitedMap[key] ?? 0;
+    const visitedMs = Math.max(serverVisitedMs, localVisitedMs);
+    const unread =
+      t.lifecycleState !== 'settled' &&
+      updatedMs > 0 &&
+      (visitedMs === 0 ? t.status === 'waiting_approval' || t.status === 'plan_review' || t.status === 'review' || t.status === 'failed' : updatedMs > visitedMs + 1000);
+
     out.push({
-      key: `task:${t.id}`,
+      key,
       kind: 'task',
       id: t.id,
       hostId: t.hostId,
       projectId: t.projectId,
       projectLabel: proj?.name ?? '未归类项目',
       harness: t.harness,
-      title: t.title,
+      title: t.title.replace(/^\[接管\]\s*/, ''),
       subtitle: t.branchName || t.status,
-      updatedAt: t.updatedAt || t.createdAt,
+      updatedAt: updatedIso,
       status: t.status,
+      lifecycleState: t.lifecycleState === 'settled' ? 'settled' : 'active',
+      pinned: Boolean(t.pinnedAt) || pinnedLocalSet.has(key),
+      pinOrder: t.pinOrder ?? null,
+      unread,
+      originKind:
+        t.originKind === 'external_resumed' || t.source === 'external_takeover'
+          ? 'external_resumed'
+          : 'managed',
       isWorktree: t.mode === 'worktree',
       task: t,
     });
   }
 
   for (const ext of externalSessions) {
-    // Skip duplicate external entry when already linked to an active task in the list
+    // Deduplicate against tasks via either explicit takenOverTaskId OR (hostId, harness, originExternalId)
     if (ext.takenOverTaskId && taskIdSet.has(ext.takenOverTaskId)) {
+      continue;
+    }
+    if (resumedExtKeys.has(`${ext.hostId}::${ext.harness}::${ext.externalId}`)) {
       continue;
     }
     const { project, isWorktree } = matchExternalToProject(ext, projects);
     const fallbackLabel = project?.name || pathBasename(ext.cwd) || '默认工作区';
+    const key = `ext:${ext.id}`;
+    const updatedMs = parseMs(ext.updatedAt);
+    const localVisitedMs = visitedMap[key] ?? 0;
+    const unread = localVisitedMs > 0 && updatedMs > localVisitedMs + 1000;
+
     out.push({
-      key: `ext:${ext.id}`,
+      key,
       kind: 'external',
       id: ext.id,
       hostId: ext.hostId,
@@ -112,9 +170,14 @@ export function buildUnifiedSessions(
       projectLabel: fallbackLabel,
       harness: ext.harness,
       title: ext.title,
-      subtitle: isWorktree ? 'worktree · 本地历史' : '本地历史',
+      subtitle: isWorktree ? 'worktree · 本地续聊' : '本地续聊',
       updatedAt: ext.updatedAt,
       status: 'external',
+      lifecycleState: settledLocalSet.has(key) ? 'settled' : 'active',
+      pinned: pinnedLocalSet.has(key),
+      pinOrder: null,
+      unread,
+      originKind: 'external_local',
       activeWriting: ext.activeWriting,
       isWorktree,
       external: ext,
@@ -122,12 +185,37 @@ export function buildUnifiedSessions(
   }
 
   out.sort((a, b) => {
-    const ta = new Date(a.updatedAt).getTime() || 0;
-    const tb = new Date(b.updatedAt).getTime() || 0;
+    const ta = parseMs(a.updatedAt);
+    const tb = parseMs(b.updatedAt);
     return tb - ta;
   });
 
   return out;
+}
+
+/**
+ * Computes priority rank for Cmd+J Jump Palette (frozen on modal open so rows never jump under cursor):
+ * 0: Needs you (approval / plan_review)
+ * 1: Working (running / activeWriting)
+ * 2: Failed or unread review/completed
+ * 3: Active idle / local external
+ * 4: Settled
+ */
+export function threadAttentionRank(item: UnifiedSessionItem): number {
+  if (item.lifecycleState === 'settled') return 4;
+  if (item.status === 'waiting_approval' || item.status === 'plan_review') return 0;
+  if (item.status === 'running' || item.activeWriting) return 1;
+  if (item.status === 'failed' || item.unread || item.status === 'review') return 2;
+  return 3;
+}
+
+export function rankThreadsForJumpPalette(items: readonly UnifiedSessionItem[]): UnifiedSessionItem[] {
+  return [...items].sort((a, b) => {
+    const ra = threadAttentionRank(a);
+    const rb = threadAttentionRank(b);
+    if (ra !== rb) return ra - rb;
+    return parseMs(b.updatedAt) - parseMs(a.updatedAt);
+  });
 }
 
 export function formatShortTime(iso: string | null | undefined): string {

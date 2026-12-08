@@ -77,7 +77,7 @@ export class HostHub {
   private readonly hostEventListeners: HostEventListener[] = [];
   private readonly hostOnlineListeners: HostOnlineListener[] = [];
   private readonly hostFrameHandlers: HostFrameHandler[] = [];
-  private onClientFrame: ClientFrameHandler | null = null;
+  private readonly clientFrameHandlers: ClientFrameHandler[] = [];
   private onMcpCall: McpCallHandler | null = null;
 
   constructor(db: AppDb) {
@@ -85,7 +85,7 @@ export class HostHub {
   }
 
   setClientFrameHandler(handler: ClientFrameHandler): void {
-    this.onClientFrame = handler;
+    this.clientFrameHandlers.push(handler);
   }
 
   setHostFrameHandler(handler: HostFrameHandler): void {
@@ -560,8 +560,15 @@ export class HostHub {
     } catch {
       return;
     }
-    if (this.onClientFrame) {
-      await this.onClientFrame(client, frame);
+    if (frame.type === 'client.subscribe') {
+      // Round-trip liveness probe support for WsSupervisor.notifyForeground()
+      this.sendToClient(
+        client.id,
+        createWSFrame<AckFrame>('cloud.ack', { ackSeq: 0 }, { id: frame.id }),
+      );
+    }
+    for (const handler of this.clientFrameHandlers) {
+      await handler(client, frame);
     }
   }
 }

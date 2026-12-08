@@ -394,6 +394,15 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
   `CREATE INDEX IF NOT EXISTS idx_supervisor_notes_task_id ON supervisor_notes(task_id);`,
+  // v3 M1 Thread Lifecycle & Unified Provenance Migrations (idempotent)
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS lifecycle_state TEXT NOT NULL DEFAULT 'active';`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pin_order INTEGER;`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS last_visited_at TIMESTAMPTZ;`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS origin_kind TEXT NOT NULL DEFAULT 'managed';`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS origin_external_id TEXT;`,
+  `CREATE INDEX IF NOT EXISTS idx_tasks_lifecycle_state ON tasks(lifecycle_state);`,
+  `CREATE INDEX IF NOT EXISTS idx_tasks_origin_ext ON tasks(host_id, harness, origin_external_id);`,
 ];
 
 export async function createDb(databaseUrl = process.env.DATABASE_URL): Promise<DbHandle> {
