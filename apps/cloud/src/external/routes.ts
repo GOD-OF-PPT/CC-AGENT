@@ -20,9 +20,9 @@ import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
-import { externalSessions, hosts, projects, tasks } from '../db/schema.js';
+import { externalSessions, hostEvents, hosts, projects, tasks } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
-import type { SessionService } from '../sessions/service.js';
+import { classifySessionError, type SessionService } from '../sessions/service.js';
 import {
   parseExternalTranscript,
   redactSecrets,
@@ -61,6 +61,49 @@ function isBogusDroidSettingsSidecar(harness: string, externalId: string): boole
   return harness === 'droid' && externalId.trim().toLowerCase().endsWith('.settings');
 }
 
+function isOrphanCodexIndexSummary(
+  harness: string,
+  cwd?: string | null,
+  filePath?: string | null,
+): boolean {
+  return harness === 'codex' && (!cwd || !cwd.trim()) && (!filePath || !filePath.trim());
+}
+
+function latestMessageTimestamp(messages: ExternalPreviewMessage[]): Date | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const ts = messages[i]?.timestamp;
+    if (!ts) continue;
+    const d = new Date(ts);
+    if (!Number.isNaN(d.getTime())) {
+      return d;
+    }
+  }
+  return null;
+}
+
+function applyDroidSettingsMeta(rawJson: string, contextMeta: ExternalContextMeta): void {
+  try {
+    const parsed = JSON.parse(rawJson) as { model?: unknown; reasoningEffort?: unknown };
+    if (
+      !contextMeta.detectedModel &&
+      typeof parsed.model === 'string' &&
+      parsed.model.trim() &&
+      !parsed.model.trim().toLowerCase().startsWith('custom:')
+    ) {
+      contextMeta.detectedModel = parsed.model.trim();
+    }
+    if (
+      !contextMeta.detectedEffort &&
+      typeof parsed.reasoningEffort === 'string' &&
+      parsed.reasoningEffort.trim()
+    ) {
+      contextMeta.detectedEffort = parsed.reasoningEffort.trim();
+    }
+  } catch {
+    // ignore malformed settings sidecar
+  }
+}
+
 const IGNORED_PROJECT_DIRS = new Set([
   '.git',
   '.worktrees',
@@ -86,12 +129,19 @@ export function matchProjectForCwd<T extends { id: string; name: string; repoPat
 ): T | undefined {
   if (!cwd || !cwd.trim()) return undefined;
   const targetKey = normalizePathKey(cwd, isWin);
-  // 1. Exact or subdirectory match against repoPath
-  const direct = hostProjects.find((p) => {
+  // 1. Exact or most-specific (longest) subdirectory match against repoPath
+  let bestDirect: T | undefined;
+  let bestLen = -1;
+  for (const p of hostProjects) {
     const pk = normalizePathKey(p.repoPath, isWin);
-    return targetKey === pk || targetKey.startsWith(`${pk}/`);
-  });
-  if (direct) return direct;
+    if (pk && (targetKey === pk || targetKey.startsWith(`${pk}/`))) {
+      if (pk.length > bestLen) {
+        bestLen = pk.length;
+        bestDirect = p;
+      }
+    }
+  }
+  if (bestDirect) return bestDirect;
 
   // 2. Codex / CC-Agent worktree path match (e.g. C:\Users\KSG\.codex\worktrees\6270\tuilan-demo -> tuilan-demo)
   if (targetKey.includes('/.codex/worktrees/') || targetKey.includes('/.worktrees/')) {
@@ -271,7 +321,10 @@ export class ExternalSessionService {
     const now = new Date();
     let upserted = 0;
     for (const item of items) {
-      if (isBogusDroidSettingsSidecar(item.harness, item.externalId)) {
+      if (
+        isBogusDroidSettingsSidecar(item.harness, item.externalId) ||
+        isOrphanCodexIndexSummary(item.harness, item.cwd, item.filePath)
+      ) {
         continue;
       }
       const updated = new Date(item.updatedAt);
@@ -364,9 +417,34 @@ export class ExternalSessionService {
           8_000,
         );
         if (typeof direct?.content === 'string' && direct.content.length > 0) {
+          const parsed = parseExternalTranscript(ext.harness, direct.content);
+          const resolvedPath = direct.path || knownFilePath;
+          if (
+            ext.harness === 'droid' &&
+            !parsed.contextMeta.detectedModel &&
+            resolvedPath &&
+            /\.jsonl$/i.test(resolvedPath)
+          ) {
+            try {
+              const sidecar = await this.hub.requestHost<{ content?: string }>(
+                ext.hostId,
+                createWSFrame<ExternalReadCommand>('external.read', {
+                  harness: 'droid',
+                  externalId: ext.externalId,
+                  filePath: resolvedPath.replace(/\.jsonl$/i, '.settings.json'),
+                }),
+                4_000,
+              );
+              if (typeof sidecar?.content === 'string' && sidecar.content.trim()) {
+                applyDroidSettingsMeta(sidecar.content, parsed.contextMeta);
+              }
+            } catch {
+              // Sibling settings sidecar is optional
+            }
+          }
           return {
-            parsed: parseExternalTranscript(ext.harness, direct.content),
-            filePath: direct.path || knownFilePath,
+            parsed,
+            filePath: resolvedPath,
           };
         }
       } catch {
@@ -406,8 +484,30 @@ export class ExternalSessionService {
           6_000,
         );
         if (typeof res?.content === 'string' && res.content.length > 0) {
+          const parsed = parseExternalTranscript(ext.harness, res.content);
+          if (
+            ext.harness === 'droid' &&
+            !parsed.contextMeta.detectedModel &&
+            /\.jsonl$/i.test(relPath)
+          ) {
+            try {
+              const sidecar = await this.hub.requestHost<{ content?: string }>(
+                ext.hostId,
+                createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+                  worktreePath: baseDir,
+                  relPath: relPath.replace(/\.jsonl$/i, '.settings.json'),
+                }),
+                4_000,
+              );
+              if (typeof sidecar?.content === 'string' && sidecar.content.trim()) {
+                applyDroidSettingsMeta(sidecar.content, parsed.contextMeta);
+              }
+            } catch {
+              // Sibling settings sidecar is optional
+            }
+          }
           return {
-            parsed: parseExternalTranscript(ext.harness, res.content),
+            parsed,
             relPath,
           };
         }
@@ -548,6 +648,8 @@ export class ExternalSessionService {
 
       // 1. Scan external CLI sessions
       let discoveredSessions = 0;
+      let scanSucceeded = false;
+      let scannedItems: ExternalSessionSummary[] = [];
       if (this.hub.isHostOnline(hostId)) {
         try {
           const res = await this.hub.requestHost<{ items?: ExternalSessionSummary[] }>(
@@ -555,29 +657,88 @@ export class ExternalSessionService {
             createWSFrame('external.scan', {}),
             10_000,
           );
-          const items = Array.isArray(res?.items) ? res.items : [];
-          discoveredSessions = await this.upsertItems(hostId, items);
+          scannedItems = Array.isArray(res?.items) ? res.items : [];
+          scanSucceeded = true;
+          discoveredSessions = await this.upsertItems(hostId, scannedItems);
         } catch {
           // Host may not respond or timed out
         }
       }
 
-      // Clean up legacy bogus Droid *.settings sidecar rows from previous host scans
+      // Clean up legacy bogus Droid *.settings sidecars, orphan Codex session_index ghosts
+      // (cwd=null & filePath=null), and deleted/archived local sessions within the scan window.
       const existingHostRows = await this.db
         .select()
         .from(externalSessions)
         .where(eq(externalSessions.hostId, hostId))
         .orderBy(desc(externalSessions.updatedAtExt));
+
+      const hostTasks = await this.db
+        .select({
+          harness: tasks.harness,
+          originExternalId: tasks.originExternalId,
+          sourceRefJson: tasks.sourceRefJson,
+        })
+        .from(tasks)
+        .where(eq(tasks.hostId, hostId));
+      const takenOverExtKeys = new Set<string>();
+      for (const t of hostTasks) {
+        const extId =
+          t.originExternalId ||
+          (typeof (t.sourceRefJson as Record<string, unknown> | undefined)?.externalId === 'string'
+            ? String((t.sourceRefJson as Record<string, unknown>).externalId)
+            : null);
+        if (extId) takenOverExtKeys.add(`${t.harness}::${extId}`);
+      }
+
+      const validScannedItems = scannedItems.filter(
+        (it) =>
+          !isBogusDroidSettingsSidecar(it.harness, it.externalId) &&
+          !isOrphanCodexIndexSummary(it.harness, it.cwd, it.filePath),
+      );
+      const scannedKeySet = new Set(validScannedItems.map((it) => `${it.harness}::${it.externalId}`));
+      let minScannedMs = Infinity;
+      for (const it of validScannedItems) {
+        const ms = Date.parse(it.updatedAt);
+        if (Number.isFinite(ms) && ms < minScannedMs) {
+          minScannedMs = ms;
+        }
+      }
+      if (!Number.isFinite(minScannedMs)) minScannedMs = 0;
+
+      const keptHostRows: typeof existingHostRows = [];
       for (const row of existingHostRows) {
+        const rowSummary = (row.summaryJson ?? {}) as Record<string, unknown>;
+        const filePathStr = typeof rowSummary.filePath === 'string' ? rowSummary.filePath : '';
+        const isTakenOver =
+          Boolean(typeof rowSummary.takenOverTaskId === 'string' && rowSummary.takenOverTaskId.trim()) ||
+          takenOverExtKeys.has(`${row.harness}::${row.externalId}`);
+
         if (isBogusDroidSettingsSidecar(row.harness, row.externalId)) {
           await this.db.delete(externalSessions).where(eq(externalSessions.id, row.id));
+          continue;
         }
+        if (!isTakenOver && isOrphanCodexIndexSummary(row.harness, row.cwd, filePathStr)) {
+          await this.db.delete(externalSessions).where(eq(externalSessions.id, row.id));
+          continue;
+        }
+        const rowUpdatedMs =
+          row.updatedAtExt instanceof Date ? row.updatedAtExt.getTime() : Date.parse(String(row.updatedAtExt)) || 0;
+        if (
+          !isTakenOver &&
+          scanSucceeded &&
+          scannedItems.length > 0 &&
+          !scannedKeySet.has(`${row.harness}::${row.externalId}`) &&
+          (scannedItems.length < 200 || (minScannedMs > 0 && rowUpdatedMs > minScannedMs))
+        ) {
+          await this.db.delete(externalSessions).where(eq(externalSessions.id, row.id));
+          continue;
+        }
+        keptHostRows.push(row);
       }
 
       // 2. Enrich generic titles, missing cwds, and stale parserVersion transcripts (up to 40 recent sessions)
-      const hostExternalRows = existingHostRows.filter(
-        (r) => !isBogusDroidSettingsSidecar(r.harness, r.externalId),
-      );
+      const hostExternalRows = keptHostRows;
 
       const dirCache = new Map<string, HostFileEntry[]>();
       const enrichTargets = hostExternalRows.slice(0, 40);
@@ -631,11 +792,18 @@ export class ExternalSessionService {
             ? summary.snippet
             : undefined;
 
+        const lastMsgDate = latestMessageTimestamp(parsed.messages);
+        const curUpdatedMs =
+          ext.updatedAtExt instanceof Date ? ext.updatedAtExt.getTime() : Date.parse(String(ext.updatedAtExt)) || 0;
+        const nextUpdatedAtExt =
+          lastMsgDate && lastMsgDate.getTime() > curUpdatedMs ? lastMsgDate : ext.updatedAtExt;
+
         await this.db
           .update(externalSessions)
           .set({
             title: nextTitle,
             cwd: nextCwd,
+            updatedAtExt: nextUpdatedAtExt,
             summaryJson: {
               ...summary,
               parserVersion: TRANSCRIPT_PARSER_VERSION,
@@ -649,6 +817,7 @@ export class ExternalSessionService {
           .where(eq(externalSessions.id, ext.id));
         ext.title = nextTitle;
         ext.cwd = nextCwd;
+        ext.updatedAtExt = nextUpdatedAtExt;
       }
 
       // 3. Collect local project candidates from cloneRoot and external session cwds
@@ -807,6 +976,7 @@ export class ExternalSessionService {
         : {};
     let currentTitle = ext.title;
     let currentCwd = ext.cwd;
+    let currentUpdatedAtExt = ext.updatedAtExt;
 
     let refreshedFromHost = false;
     if (online && hostRow) {
@@ -821,6 +991,13 @@ export class ExternalSessionService {
             ? parsed.inferredTitle
             : currentTitle;
         const nextCwd = !currentCwd && parsed.inferredCwd ? parsed.inferredCwd : currentCwd;
+        const lastMsgDate = latestMessageTimestamp(messages);
+        const curUpdMs =
+          currentUpdatedAtExt instanceof Date
+            ? currentUpdatedAtExt.getTime()
+            : Date.parse(String(currentUpdatedAtExt)) || 0;
+        const nextUpdatedAtExt =
+          lastMsgDate && lastMsgDate.getTime() > curUpdMs ? lastMsgDate : currentUpdatedAtExt;
         const cachedMessages = messages.slice(-30).map((m) => ({
           role: m.role,
           text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
@@ -840,6 +1017,7 @@ export class ExternalSessionService {
           .set({
             title: nextTitle,
             cwd: nextCwd,
+            updatedAtExt: nextUpdatedAtExt,
             summaryJson: {
               ...summary,
               parserVersion: TRANSCRIPT_PARSER_VERSION,
@@ -853,6 +1031,7 @@ export class ExternalSessionService {
           .where(eq(externalSessions.id, ext.id));
         currentTitle = nextTitle;
         currentCwd = nextCwd;
+        currentUpdatedAtExt = nextUpdatedAtExt;
       }
     }
 
@@ -881,7 +1060,9 @@ export class ExternalSessionService {
         title: currentTitle,
         cwd: currentCwd,
         updatedAt:
-          ext.updatedAtExt instanceof Date ? ext.updatedAtExt.toISOString() : String(ext.updatedAtExt),
+          currentUpdatedAtExt instanceof Date
+            ? currentUpdatedAtExt.toISOString()
+            : String(currentUpdatedAtExt),
         activeWriting: ext.activeWriting,
         takenOverTaskId:
           typeof summary.takenOverTaskId === 'string' ? String(summary.takenOverTaskId) : null,
@@ -1110,29 +1291,46 @@ export class ExternalSessionService {
       [project] = await this.db.select().from(projects).where(eq(projects.id, projId)).limit(1);
     }
 
-    const defaultModels: Record<HarnessKind, { model: string; effort: string }> = {
-      codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
-      claude: { model: 'opus', effort: 'high' },
-      droid: { model: 'claude-opus-5-5', effort: 'high' },
-      antigravity: { model: 'gemini4-carbon', effort: 'high' },
-      pty: { model: '', effort: '' },
-    };
-    const defaults = defaultModels[harness] ?? defaultModels.codex;
-    const chosenModel = opts.model?.trim() || defaults.model;
-    const chosenEffort = opts.effort?.trim() || defaults.effort;
-    const chosenPermission: PermissionLevel = opts.permissionLevel ?? 'auto_in_worktree';
-
-    // Preserve prior clean conversation history snapshot on the resumed task
+    // Preserve prior clean conversation history snapshot & detected model on the resumed task
     const extSummary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+    const summaryMeta =
+      extSummary.contextMeta && typeof extSummary.contextMeta === 'object'
+        ? (extSummary.contextMeta as ExternalContextMeta)
+        : {};
+    let detectedModel = summaryMeta.detectedModel?.trim() || '';
+    let detectedEffort = summaryMeta.detectedEffort?.trim() || '';
     let importedMessages: ExternalPreviewMessage[] = Array.isArray(extSummary.lastMessages)
       ? sanitizeCachedMessages(extSummary.lastMessages as ExternalPreviewMessage[]).messages
       : [];
-    if ((importedMessages.length === 0 || Number(extSummary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION) && hostRow) {
+    if (
+      (importedMessages.length === 0 ||
+        Number(extSummary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION ||
+        (harness === 'droid' && !detectedModel)) &&
+      hostRow
+    ) {
       const readRes = await this.readExternalTranscript(ext, hostRow).catch(() => null);
       if (readRes?.parsed.messages.length) {
         importedMessages = readRes.parsed.messages.slice(-30);
       }
+      if (!detectedModel && readRes?.parsed.contextMeta.detectedModel) {
+        detectedModel = readRes.parsed.contextMeta.detectedModel.trim();
+      }
+      if (!detectedEffort && readRes?.parsed.contextMeta.detectedEffort) {
+        detectedEffort = readRes.parsed.contextMeta.detectedEffort.trim();
+      }
     }
+
+    const defaultModels: Record<HarnessKind, { model: string; effort: string }> = {
+      codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
+      claude: { model: 'opus', effort: 'high' },
+      droid: { model: 'auto', effort: 'high' },
+      antigravity: { model: 'gemini4-carbon', effort: 'high' },
+      pty: { model: '', effort: '' },
+    };
+    const defaults = defaultModels[harness] ?? defaultModels.codex;
+    const chosenModel = opts.model?.trim() || detectedModel || defaults.model;
+    const chosenEffort = opts.effort?.trim() || detectedEffort || defaults.effort;
+    const chosenPermission: PermissionLevel = opts.permissionLevel ?? 'auto_in_worktree';
 
     // Idempotent reuse: if this external session was already seamlessly resumed into a task, continue on it
     const existingRows = await this.db
@@ -1213,15 +1411,23 @@ export class ExternalSessionService {
 
     const [taskRow] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
 
-    const sessionRow = await this.sessionService.startSessionForTask(taskRow, project, {
-      harness,
-      model: chosenModel,
-      effort: chosenEffort,
-      permissionLevel: chosenPermission,
-      resumeThreadId: ext.externalId,
-      initialPrompt: prompt,
-      attachments: opts.attachments,
-    });
+    let sessionRow: Awaited<ReturnType<SessionService['startSessionForTask']>>;
+    try {
+      sessionRow = await this.sessionService.startSessionForTask(taskRow, project, {
+        harness,
+        model: chosenModel,
+        effort: chosenEffort,
+        permissionLevel: chosenPermission,
+        resumeThreadId: ext.externalId,
+        initialPrompt: prompt,
+        attachments: opts.attachments,
+      });
+    } catch (err) {
+      // Atomic rollback: never leave an orphaned running/failed task behind when initial takeover fails
+      await this.db.delete(hostEvents).where(eq(hostEvents.taskId, taskId)).catch(() => {});
+      await this.db.delete(tasks).where(eq(tasks.id, taskId)).catch(() => {});
+      throw err;
+    }
 
     await this.db
       .update(externalSessions)
@@ -1282,6 +1488,9 @@ export function createExternalSessionRoutes(
 
     const filtered = rows.filter((r) => {
       if (isBogusDroidSettingsSidecar(r.harness, r.externalId)) return false;
+      const summary = (r.summaryJson ?? {}) as Record<string, unknown>;
+      const filePath = typeof summary.filePath === 'string' ? summary.filePath : '';
+      if (isOrphanCodexIndexSummary(r.harness, r.cwd, filePath)) return false;
       if (hostId && r.hostId !== hostId) return false;
       if (harness && r.harness !== harness) return false;
       if (q) {
@@ -1387,7 +1596,9 @@ export function createExternalSessionRoutes(
           409,
         );
       }
-      return c.json({ error: (err as Error).message }, 400);
+      const classified = classifySessionError(err);
+      const status = classified.status === 502 ? 400 : classified.status;
+      return c.json({ error: classified.message }, status);
     }
   });
 

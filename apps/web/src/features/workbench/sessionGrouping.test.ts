@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ExternalSessionItem, ProjectItem, TaskItem } from '../../lib/api';
-import { buildUnifiedSessions, rankThreadsForJumpPalette } from './sessionGrouping';
+import { buildUnifiedSessions, matchExternalToProject, rankThreadsForJumpPalette } from './sessionGrouping';
 
 const PROJECTS: ProjectItem[] = [
   {
@@ -113,5 +113,42 @@ describe('sessionGrouping unified Thread model & Jump Palette ranking', () => {
     );
     const ranked = rankThreadsForJumpPalette(unified);
     expect(ranked.map((r) => r.id)).toEqual(['t-approval', 't-working', 't-idle', 't-settled']);
+  });
+
+  it('prefers the longest most-specific project repoPath when parent and child directories are both registered', () => {
+    const nestedProjects: ProjectItem[] = [
+      {
+        id: 'prj_parent',
+        hostId: 'h_1',
+        name: 'githome',
+        repoPath: 'E:/githome',
+        defaultBranch: 'main',
+        safeCommands: [],
+        createdAt: '2026-12-08T00:00:00Z',
+      },
+      {
+        id: 'prj_child',
+        hostId: 'h_1',
+        name: 'jx3-brain',
+        repoPath: 'E:/githome/jx3-brain',
+        defaultBranch: 'main',
+        safeCommands: [],
+        createdAt: '2026-12-08T01:00:00Z',
+      },
+    ];
+    const ext: ExternalSessionItem = {
+      id: 'ext_brain',
+      hostId: 'h_1',
+      harness: 'codex',
+      externalId: '01a254cc-8572-7ec2-ba78-9c3cbee011a7',
+      title: '梳理项目大脑跨部门调用需求',
+      cwd: 'E:\\githome\\jx3-brain',
+      updatedAt: '2026-12-08T11:34:00Z',
+      activeWriting: false,
+      syncedAt: '2026-12-08T11:35:00Z',
+    };
+    const matched = matchExternalToProject(ext, nestedProjects);
+    expect(matched.project?.id).toBe('prj_child');
+    expect(matched.project?.name).toBe('jx3-brain');
   });
 });

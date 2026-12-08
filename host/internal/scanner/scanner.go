@@ -44,10 +44,17 @@ func ScanAll() []protocol.ExternalSessionSummary {
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].UpdatedAt > out[j].UpdatedAt
 	})
-	if len(out) > 200 {
-		out = out[:200]
+	if len(out) > 500 {
+		out = out[:500]
 	}
 	return out
+}
+
+type codexIndexMeta struct {
+	id        string
+	title     string
+	cwd       string
+	updatedAt time.Time
 }
 
 func indexCodexRolloutFiles(home string) map[string]string {
@@ -63,29 +70,33 @@ func indexCodexRolloutFiles(home string) map[string]string {
 		}
 		if m := uuidRe.FindStringSubmatch(d.Name()); len(m) == 2 {
 			byID[strings.ToLower(m[1])] = p
+			return nil
+		}
+		stem := strings.TrimSuffix(d.Name(), ".jsonl")
+		if stem != "" {
+			byID[strings.ToLower(stem)] = p
 		}
 		return nil
 	})
 	return byID
 }
 
-func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
+func readCodexSessionIndex(home string) map[string]codexIndexMeta {
+	byID := make(map[string]codexIndexMeta)
 	idxPath := filepath.Join(home, ".codex", "session_index.jsonl")
 	st, err := os.Stat(idxPath)
 	if err != nil || st.IsDir() {
-		return nil
+		return byID
 	}
 	f, err := os.Open(idxPath)
 	if err != nil {
-		return nil
+		return byID
 	}
 	defer f.Close()
 
-	rolloutPaths := indexCodexRolloutFiles(home)
-	var out []protocol.ExternalSessionSummary
 	br := bufio.NewReaderSize(f, 256*1024)
 	for {
-		line, err := br.ReadBytes('\n')
+		line, rerr := br.ReadBytes('\n')
 		if len(line) > 0 {
 			var row struct {
 				ID         string `json:"id"`
@@ -96,43 +107,96 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 				UpdatedAt  string `json:"updated_at"`
 			}
 			if json.Unmarshal(line, &row) == nil {
-				id := row.ID
+				id := strings.TrimSpace(row.ID)
 				if id == "" {
-					id = row.ThreadID
+					id = strings.TrimSpace(row.ThreadID)
 				}
 				if id == "" {
 					continue
 				}
-				title := row.ThreadName
+				key := strings.ToLower(id)
+				prev := byID[key]
+				title := strings.TrimSpace(row.ThreadName)
 				if title == "" {
-					title = row.Title
+					title = strings.TrimSpace(row.Title)
 				}
 				if title == "" {
-					title = "Codex Session " + shortID(id)
+					title = prev.title
 				}
-				upd := st.ModTime().UTC()
-				if t, terr := time.Parse(time.RFC3339, row.UpdatedAt); terr == nil {
+				cwd := strings.TrimSpace(row.Cwd)
+				if cwd == "" {
+					cwd = prev.cwd
+				}
+				upd := prev.updatedAt
+				if t, terr := time.Parse(time.RFC3339Nano, row.UpdatedAt); terr == nil {
+					upd = t.UTC()
+				} else if t, terr := time.Parse(time.RFC3339, row.UpdatedAt); terr == nil {
 					upd = t.UTC()
 				}
-				filePath := rolloutPaths[strings.ToLower(id)]
-				cwd := row.Cwd
-				if cwd == "" && filePath != "" {
-					_, cwd = peekJSONLTitleAndCwd(filePath, title)
+				byID[key] = codexIndexMeta{
+					id:        id,
+					title:     title,
+					cwd:       cwd,
+					updatedAt: upd,
 				}
-				out = append(out, protocol.ExternalSessionSummary{
-					Harness:       protocol.HarnessKindCodex,
-					ExternalId:    id,
-					Title:         redact.String(truncate(title, 120)),
-					Cwd:           cwd,
-					UpdatedAt:     upd.Format(time.RFC3339),
-					ActiveWriting: now.Sub(upd) < activeWriteWindow,
-					FilePath:      filePath,
-				})
 			}
 		}
-		if err != nil {
+		if rerr != nil {
 			break
 		}
+	}
+	return byID
+}
+
+func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
+	rolloutPaths := indexCodexRolloutFiles(home)
+	if len(rolloutPaths) == 0 {
+		return nil
+	}
+	indexByID := readCodexSessionIndex(home)
+	var out []protocol.ExternalSessionSummary
+
+	for lowerID, filePath := range rolloutPaths {
+		fi, err := os.Stat(filePath)
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		meta, hasMeta := indexByID[lowerID]
+		extID := lowerID
+		if hasMeta && meta.id != "" {
+			extID = meta.id
+		}
+		upd := fi.ModTime().UTC()
+		if hasMeta && !meta.updatedAt.IsZero() && meta.updatedAt.After(upd) {
+			upd = meta.updatedAt
+		}
+		title := ""
+		cwd := ""
+		if hasMeta {
+			title = meta.title
+			cwd = meta.cwd
+		}
+		if title == "" || cwd == "" {
+			inferredTitle, inferredCwd := peekJSONLTitleAndCwd(filePath, "Codex Session "+shortID(extID))
+			if title == "" {
+				title = inferredTitle
+			}
+			if cwd == "" {
+				cwd = inferredCwd
+			}
+		}
+		if title == "" {
+			title = "Codex Session " + shortID(extID)
+		}
+		out = append(out, protocol.ExternalSessionSummary{
+			Harness:       protocol.HarnessKindCodex,
+			ExternalId:    extID,
+			Title:         redact.String(truncate(title, 120)),
+			Cwd:           cwd,
+			UpdatedAt:     upd.Format(time.RFC3339),
+			ActiveWriting: now.Sub(upd) < activeWriteWindow,
+			FilePath:      filePath,
+		})
 	}
 	return out
 }

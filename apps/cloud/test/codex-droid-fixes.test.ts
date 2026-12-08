@@ -1,0 +1,375 @@
+import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
+import { generateTotpCode } from '../src/auth/totp.js';
+import { startCloudServer, type RunningCloudServer } from '../src/server.js';
+
+function extractCookie(setCookieHeader: string | null, name: string): string | null {
+  if (!setCookieHeader) return null;
+  const parts = setCookieHeader.split(/,\s*(?=[^;]+=)/);
+  for (const part of parts) {
+    const first = part.split(';')[0]?.trim();
+    if (first?.startsWith(`${name}=`)) return first;
+  }
+  return null;
+}
+
+describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () => {
+  let server: RunningCloudServer;
+  let hostWs: WebSocket | null = null;
+  let sessionCookie = '';
+  let csrfToken = '';
+  let hostId = '';
+
+  let scannedExternalItems: Array<Record<string, unknown>> = [];
+  let sessionStartHandler: (payload: Record<string, unknown>) => { ok: boolean; data?: unknown; error?: string } = () => ({
+    ok: true,
+    data: { externalThreadId: 'thr-default' },
+  });
+  const startedModels: string[] = [];
+
+  async function apiJson<T>(
+    pathname: string,
+    opts: { method?: string; body?: unknown } = {},
+  ): Promise<{ status: number; data: T; setCookie: string | null }> {
+    const headers: Record<string, string> = {};
+    if (opts.body !== undefined) headers['content-type'] = 'application/json';
+    if (sessionCookie) headers.cookie = sessionCookie;
+    if (csrfToken && opts.method && !['GET', 'HEAD'].includes(opts.method)) {
+      headers['x-csrf-token'] = csrfToken;
+    }
+    const res = await fetch(`${server.url}${pathname}`, {
+      method: opts.method ?? 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const text = await res.text();
+    return {
+      status: res.status,
+      data: (text ? JSON.parse(text) : null) as T,
+      setCookie: res.headers.get('set-cookie'),
+    };
+  }
+
+  beforeAll(async () => {
+    server = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      bootstrapToken: 'test-bootstrap-codex-droid',
+      sessionSecret: 'test-secret-codex-droid-0123456789',
+    });
+
+    const startRes = await apiJson<{
+      userId: string;
+      username: string;
+      displayName: string;
+      totpSecret: string;
+    }>('/api/auth/bootstrap/start', {
+      method: 'POST',
+      body: { bootstrapToken: 'test-bootstrap-codex-droid', username: 'owner', displayName: 'Owner' },
+    });
+    const totpCode = generateTotpCode(startRes.data.totpSecret);
+    const completeRes = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+      method: 'POST',
+      body: {
+        bootstrapToken: 'test-bootstrap-codex-droid',
+        userId: startRes.data.userId,
+        username: startRes.data.username,
+        displayName: startRes.data.displayName,
+        totpSecret: startRes.data.totpSecret,
+        totpCode,
+      },
+    });
+    sessionCookie = extractCookie(completeRes.setCookie, 'cc_session') ?? '';
+    csrfToken = completeRes.data.csrfToken;
+
+    const pairCode = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+      method: 'POST',
+      body: { labelHint: 'WIN-FIX-HOST' },
+    });
+    const paired = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
+      method: 'POST',
+      body: {
+        code: pairCode.data.code,
+        name: 'WIN-FIX-HOST',
+        os: 'windows',
+        arch: 'amd64',
+        version: '0.3.1',
+        defaultCloneRoot: 'E:\\githome',
+      },
+    });
+    hostId = paired.data.hostId;
+
+    scannedExternalItems = [
+      {
+        harness: 'codex',
+        externalId: '01a254c7-f386-78a2-b4e5-d05adf95bb08',
+        title: '梳理项目大脑跨部门调用需求',
+        cwd: '',
+        filePath: '',
+        updatedAt: '2026-12-08T08:32:18Z',
+        activeWriting: false,
+      },
+      {
+        harness: 'codex',
+        externalId: '01a254cc-8572-7ec2-ba78-9c3cbee011a7',
+        title: '梳理项目大脑跨部门调用需求',
+        cwd: 'E:\\githome\\jx3-brain',
+        filePath:
+          'C:\\Users\\KSG\\.codex\\sessions\\2026\\12\\08\\rollout-2026-12-08T16-36-59-01a254cc-8572-7ec2-ba78-9c3cbee011a7.jsonl',
+        updatedAt: '2026-12-08T08:37:10Z',
+        activeWriting: false,
+      },
+      {
+        harness: 'droid',
+        externalId: '3bf678ba-777c-4f01-abe1-c396730fa903',
+        title: 'Review PRD document requirements',
+        cwd: 'E:\\githome\\jx3-brain',
+        filePath:
+          'C:\\Users\\KSG\\.factory\\sessions\\-E-githome-jx3-brain\\3bf678ba-777c-4f01-abe1-c396730fa903.jsonl',
+        updatedAt: '2026-12-08T11:15:46Z',
+        activeWriting: false,
+      },
+    ];
+
+    const wsUrl = server.url.replace(/^http/, 'ws') + '/ws/host';
+    hostWs = new WebSocket(wsUrl, {
+      headers: { authorization: `Bearer ${paired.data.deviceToken}` },
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      hostWs!.once('error', reject);
+      hostWs!.on('open', () => {
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.hello', {
+              hostId,
+              name: 'WIN-FIX-HOST',
+              os: 'windows',
+              arch: 'amd64',
+              version: '0.3.1',
+              capabilities: ['models.catalog', 'external.read'],
+              defaultCloneRoot: 'E:\\githome',
+              lastSeq: 0,
+              clis: [
+                { kind: 'codex', installed: true, version: '0.162.1', credentialDir: 'C:\\Users\\KSG\\.codex', credentialPresent: true },
+                { kind: 'droid', installed: true, version: '0.188.0', credentialDir: 'C:\\Users\\KSG\\.factory', credentialPresent: true },
+              ],
+            }),
+          ),
+        );
+      });
+      hostWs!.on('message', (raw) => {
+        const frame = JSON.parse(String(raw)) as WSFrame;
+        if (frame.type === 'cloud.welcome') {
+          resolve();
+        } else if (frame.type === 'external.scan') {
+          hostWs!.send(
+            JSON.stringify(
+              createWSFrame('external.report', { items: scannedExternalItems }, { id: frame.id }),
+            ),
+          );
+        } else if (frame.type === 'external.check_lock') {
+          hostWs!.send(
+            JSON.stringify(
+              createWSFrame('external.report', { ok: true, data: { found: true, activeWriting: false } }, { id: frame.id }),
+            ),
+          );
+        } else if (frame.type === 'external.read') {
+          const p = (frame.payload ?? {}) as { harness?: string; filePath?: string };
+          if (p.filePath?.endsWith('.settings.json')) {
+            hostWs!.send(
+              JSON.stringify(
+                createWSFrame(
+                  'external.report',
+                  {
+                    ok: true,
+                    data: {
+                      path: p.filePath,
+                      content: JSON.stringify({ model: 'claude-opus-5-5', reasoningEffort: 'high' }),
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          } else {
+            hostWs!.send(
+              JSON.stringify(
+                createWSFrame(
+                  'external.report',
+                  {
+                    ok: true,
+                    data: {
+                      path: p.filePath ?? '',
+                      content: `${JSON.stringify({
+                        type: 'message',
+                        timestamp: '2026-12-08T11:34:00Z',
+                        message: { role: 'user', content: [{ type: 'text', text: 'push docs' }] },
+                      })}\n`,
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          }
+        } else if (frame.type === 'git.worktree.files') {
+          hostWs!.send(
+            JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })),
+          );
+        } else if (frame.type === 'models.poll') {
+          hostWs!.send(
+            JSON.stringify(
+              createWSFrame(
+                'models.report',
+                {
+                  hostId,
+                  catalogs: [
+                    {
+                      harness: 'droid',
+                      installed: true,
+                      source: 'error',
+                      error: 'droid rpc error for droid.list_models: {"code":-32601,"message":"Unknown method: droid.list_models"}',
+                      models: [],
+                      probedAt: new Date().toISOString(),
+                    },
+                  ],
+                },
+                { id: frame.id },
+              ),
+            ),
+          );
+        } else if (frame.type === 'session.start') {
+          const p = (frame.payload ?? {}) as Record<string, unknown>;
+          startedModels.push(String(p.model ?? ''));
+          const result = sessionStartHandler(p);
+          hostWs!.send(
+            JSON.stringify(
+              createWSFrame(
+                'session.response',
+                result.ok
+                  ? { ok: true, data: result.data ?? { externalThreadId: p.resumeThreadId ?? 'thr-ok' } }
+                  : { ok: false, error: result.error ?? 'start failed' },
+                { id: frame.id },
+              ),
+            ),
+          );
+        } else if (frame.type === 'session.interrupt') {
+          hostWs!.send(
+            JSON.stringify(createWSFrame('session.response', { ok: true }, { id: frame.id })),
+          );
+        } else if (frame.type === 'session.send') {
+          hostWs!.send(
+            JSON.stringify(createWSFrame('session.response', { ok: false, error: 'session not active' }, { id: frame.id })),
+          );
+        }
+      });
+    });
+  });
+
+  afterAll(async () => {
+    hostWs?.close();
+    await server?.close();
+  });
+
+  it('ignores orphan Codex session_index items with empty cwd+filePath and advances updatedAt from transcript', async () => {
+    const sync = await apiJson<{ ok: boolean }>('/api/external-sessions/sync', {
+      method: 'POST',
+      body: { hostId },
+    });
+    expect(sync.status).toBe(200);
+
+    const list = await apiJson<{
+      items: Array<{ id: string; harness: string; externalId: string; cwd: string | null; updatedAt: string }>;
+    }>('/api/external-sessions');
+    expect(list.status).toBe(200);
+    const ids = list.data.items.map((x) => x.externalId);
+    expect(ids).not.toContain('01a254c7-f386-78a2-b4e5-d05adf95bb08');
+    expect(ids).toContain('01a254cc-8572-7ec2-ba78-9c3cbee011a7');
+
+    const realCodex = list.data.items.find((x) => x.externalId === '01a254cc-8572-7ec2-ba78-9c3cbee011a7')!;
+    expect(realCodex.updatedAt).toBe('2026-12-08T11:34:00.000Z');
+  });
+
+  it('rolls back newly created takeover task on session.start failure and returns 422 instead of leaving a running zombie', async () => {
+    const list = await apiJson<{ items: Array<{ id: string; externalId: string }> }>('/api/external-sessions');
+    const droidExt = list.data.items.find((x) => x.externalId === '3bf678ba-777c-4f01-abe1-c396730fa903')!;
+    expect(droidExt).toBeTruthy();
+
+    sessionStartHandler = () => ({
+      ok: false,
+      error: 'droid acp initialize: process exited while waiting for initialize (stderr=Authentication required)',
+    });
+
+    const failedTakeover = await apiJson<{ error: string }>(`/api/external-sessions/${droidExt.id}/takeover`, {
+      method: 'POST',
+      body: { initialPrompt: '交互式问答和我确认' },
+    });
+    expect(failedTakeover.status).toBe(422);
+    expect(failedTakeover.data.error).toContain('认证凭据');
+
+    // Verify ZERO lingering running tasks were created
+    const tasksRes = await apiJson<{ items: Array<{ id: string; status: string }> }>('/api/tasks');
+    expect(tasksRes.data.items).toHaveLength(0);
+  });
+
+  it('auto-retries Droid Invalid model error with supported built-in model from stderr, handles interrupted resume without duplicating user messages, and returns 422 on subsequent failure', async () => {
+    const list = await apiJson<{ items: Array<{ id: string; externalId: string }> }>('/api/external-sessions');
+    const droidExt = list.data.items.find((x) => x.externalId === '3bf678ba-777c-4f01-abe1-c396730fa903')!;
+
+    startedModels.length = 0;
+    sessionStartHandler = (p) => {
+      if (p.model === 'claude-opus-5-5') {
+        return {
+          ok: false,
+          error:
+            'droid acp initialize: process exited while waiting for initialize (stderr=Invalid model: claude-opus-5-5 | Available built-in models: | auto, claude-opus-4-6, claude-sonnet-4-6, gpt-5.4)',
+        };
+      }
+      return { ok: true, data: { externalThreadId: '3bf678ba-777c-4f01-abe1-c396730fa903' } };
+    };
+
+    const okTakeover = await apiJson<{ ok: boolean; taskId: string; sessionId: string }>(
+      `/api/external-sessions/${droidExt.id}/takeover`,
+      {
+        method: 'POST',
+        body: { initialPrompt: '交互式问答和我确认', model: 'claude-opus-5-5' },
+      },
+    );
+    expect(okTakeover.status).toBe(201);
+    expect(startedModels).toEqual(['claude-opus-5-5', 'claude-opus-4-6']);
+
+    const taskId = okTakeover.data.taskId;
+    const detailAfterTakeover = await apiJson<{ task: { model: string; status: string } }>(`/api/tasks/${taskId}`);
+    expect(detailAfterTakeover.data.task.model).toBe('claude-opus-4-6');
+    expect(detailAfterTakeover.data.task.status).toBe('running');
+
+    // Interrupt the task, then send a follow-up that fails -> must NOT duplicate user message, must set task.status=failed, and return 422 (not 502)
+    const intRes = await apiJson('/api/tasks/' + taskId + '/interrupt', { method: 'POST', body: {} });
+    expect(intRes.status).toBe(200);
+
+    sessionStartHandler = () => ({
+      ok: false,
+      error: 'droid acp session/load: rpc error for session/load: {"code":-32000,"message":"Authentication required"}',
+    });
+
+    const msgRes = await apiJson<{ error: string }>(`/api/tasks/${taskId}/messages`, {
+      method: 'POST',
+      body: { prompt: '第二次重试消息' },
+    });
+    expect(msgRes.status).toBe(422);
+
+    const detailAfterFail = await apiJson<{
+      task: { status: string };
+      events: Array<{ eventType: string; payload: { role?: string; text?: string; message?: string } }>;
+    }>(`/api/tasks/${taskId}`);
+    expect(detailAfterFail.data.task.status).toBe('failed');
+
+    const retryUserMsgs = detailAfterFail.data.events.filter(
+      (ev) => ev.eventType === 'message' && ev.payload?.role === 'user' && ev.payload?.text === '第二次重试消息',
+    );
+    expect(retryUserMsgs).toHaveLength(1);
+    expect(detailAfterFail.data.events.some((ev) => ev.eventType === 'error')).toBe(true);
+  });
+});

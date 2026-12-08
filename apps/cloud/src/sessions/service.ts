@@ -8,6 +8,9 @@ import {
   type GitCheckpointRewindCommand,
   type GitCheckpointSnapshot,
   type HarnessKind,
+  type HarnessModelCatalog,
+  type ModelCatalogEntry,
+  type ModelsReportPayload,
   type PermissionLevel,
   type SequencedEventEnvelope,
   type SessionInterruptCommand,
@@ -33,6 +36,7 @@ import {
   executorSwitches,
   hostEvents,
   hosts,
+  modelCatalogs,
   projects,
   sessions,
   tasks,
@@ -45,11 +49,104 @@ import {
   type ThreadQueueItemRow,
 } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import { serializeCatalog } from '../models/routes.js';
 import { searchHostWorkspaceFiles } from '../skills/routes.js';
 import type { TaskService } from '../tasks/service.js';
 
 const TEXT_ATTACHMENT_EXT_RE = /\.(?:txt|md|log|json|csv|ts|tsx|js|py|go)$/i;
 const MAX_SAVED_TEXT_ATTACHMENT_BYTES = 64 * 1024;
+
+export function classifySessionError(err: unknown): {
+  status: 400 | 422 | 502 | 503;
+  message: string;
+} {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  const trimmed = raw.trim() || '宿主机执行失败';
+  if (/\b(?:offline|not connected)\b|host .* disconnected|cannot reach host/i.test(trimmed)) {
+    return {
+      status: 503,
+      message: '宿主机当前离线，请确认 cc-host 在线后重试。',
+    };
+  }
+  const invalidModelMatch = trimmed.match(/invalid model:\s*([^\s|)]+)/i);
+  if (invalidModelMatch) {
+    const badModel = invalidModelMatch[1];
+    return {
+      status: 422,
+      message: `宿主机 CLI 不支持模型 "${badModel}"（可能因宿主机 CLI 版本较旧，请在模型选择器切换模型或升级宿主机 CLI）。`,
+    };
+  }
+  if (/authentication required|not logged in|api[_ -]?key/i.test(trimmed)) {
+    return {
+      status: 422,
+      message: `宿主机 CLI 未登录或缺少认证凭据：${trimmed}`,
+    };
+  }
+  if (
+    /unknown model|unsupported model|\bacp\b|rpc error for |process exited while waiting|droid exited|binary not found/i.test(
+      trimmed,
+    )
+  ) {
+    return {
+      status: 422,
+      message: trimmed,
+    };
+  }
+  return {
+    status: 502,
+    message: trimmed,
+  };
+}
+
+export function pickFallbackDroidModelFromError(
+  rejectedModel: string,
+  errMsg: string,
+): { fallbackModel: string; parsedModels: string[] } | null {
+  if (!/invalid model|unknown model|unsupported model/i.test(errMsg)) {
+    return null;
+  }
+  const rejectedLow = rejectedModel.trim().toLowerCase();
+  const listMatch = errMsg.match(/available built-in models:\s*(?:\|\s*)?([^\n)]+)/i);
+  const parsedModels: string[] = [];
+  if (listMatch) {
+    const rawSegment = listMatch[1].split('|')[0] ?? '';
+    for (const part of rawSegment.split(',')) {
+      const token = part.trim();
+      if (
+        token &&
+        /^[a-z0-9][a-z0-9._-]*$/i.test(token) &&
+        !token.toLowerCase().startsWith('custom:')
+      ) {
+        parsedModels.push(token);
+      }
+    }
+  }
+
+  const candidates = parsedModels.filter((m) => m.toLowerCase() !== rejectedLow);
+  if (candidates.length > 0) {
+    let picked: string | undefined;
+    if (rejectedLow.includes('opus')) {
+      picked = candidates.find((m) => m.toLowerCase().startsWith('claude-opus-'));
+    } else if (rejectedLow.includes('sonnet')) {
+      picked = candidates.find((m) => m.toLowerCase().startsWith('claude-sonnet-'));
+    } else if (rejectedLow.includes('fable')) {
+      picked = candidates.find((m) => m.toLowerCase().startsWith('claude-fable-'));
+    } else if (rejectedLow.includes('gpt')) {
+      picked = candidates.find((m) => m.toLowerCase().startsWith('gpt-'));
+    }
+    if (!picked) {
+      picked = candidates.find((m) => m.toLowerCase() === 'auto') ?? candidates[0];
+    }
+    if (picked) {
+      return { fallbackModel: picked, parsedModels };
+    }
+  }
+
+  if (rejectedLow !== 'claude-opus-4-6') {
+    return { fallbackModel: 'claude-opus-4-6', parsedModels };
+  }
+  return null;
+}
 
 export function formatPromptWithChips(
   prompt: string,
@@ -167,6 +264,7 @@ export class SessionService {
       preserveTaskStatus?: boolean;
       steer?: boolean;
       chips?: ComposerChipPayload[];
+      skipInitialUserEvent?: boolean;
     } = {},
   ): Promise<SessionRow> {
     if (!task.worktreePath) {
@@ -176,7 +274,7 @@ export class SessionService {
     const sessionId = opts.sessionId ?? `ses_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const harness = (opts.harness ?? task.harness) as HarnessKind;
     const role = opts.role !== undefined ? opts.role : (task.role ?? null);
-    const model = opts.model ?? task.model;
+    const model = opts.model !== undefined ? opts.model : task.model;
     const effort = opts.effort ?? task.effort;
     const permissionLevel = (opts.permissionLevel ?? task.permissionLevel) as PermissionLevel;
 
@@ -197,7 +295,10 @@ export class SessionService {
 
     // Persist initial user prompt (including image/file attachment previews) into host_events
     const prompt = opts.initialPrompt ?? task.description;
-    if ((prompt && prompt.trim() !== '') || (opts.attachments && opts.attachments.length > 0)) {
+    if (
+      !opts.skipInitialUserEvent &&
+      ((prompt && prompt.trim() !== '') || (opts.attachments && opts.attachments.length > 0))
+    ) {
       await this.recordUserMessageEvent(
         task.hostId,
         task.id,
@@ -208,8 +309,8 @@ export class SessionService {
       );
     }
 
-    try {
-      const resp = await this.hub.requestHost<{
+    const requestSessionStart = (chosenModel: string) =>
+      this.hub.requestHost<{
         sessionId: string;
         externalThreadId?: string;
       }>(
@@ -218,8 +319,8 @@ export class SessionService {
           sessionId,
           taskId: task.id,
           harness,
-          worktreePath: task.worktreePath,
-          model,
+          worktreePath: task.worktreePath!,
+          model: chosenModel,
           effort,
           permissionLevel,
           safeCommands: project.safeCommandsJson ?? [],
@@ -230,9 +331,32 @@ export class SessionService {
         45_000,
       );
 
+    try {
+      let effectiveModel = model;
+      let resp: { sessionId: string; externalThreadId?: string };
+      try {
+        resp = await requestSessionStart(effectiveModel);
+      } catch (firstErr) {
+        const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr ?? '');
+        const fallback =
+          harness === 'droid' ? pickFallbackDroidModelFromError(effectiveModel, errMsg) : null;
+        if (!fallback || fallback.fallbackModel === effectiveModel) {
+          throw firstErr;
+        }
+        // Self-heal model_catalogs with actual supported models reported by this host's droid CLI
+        if (fallback.parsedModels.length > 0) {
+          void this.selfHealDroidModelCatalog(task.hostId, fallback.parsedModels, fallback.fallbackModel).catch(
+            () => {},
+          );
+        }
+        effectiveModel = fallback.fallbackModel;
+        resp = await requestSessionStart(effectiveModel);
+      }
+
       await this.db
         .update(sessions)
         .set({
+          model: effectiveModel,
           externalThreadId: resp.externalThreadId || opts.resumeThreadId || null,
           status: prompt ? 'running' : 'idle',
         })
@@ -243,7 +367,7 @@ export class SessionService {
           .update(tasks)
           .set({
             harness,
-            model,
+            model: effectiveModel,
             effort,
             permissionLevel,
             status: prompt ? 'running' : 'review',
@@ -256,6 +380,17 @@ export class SessionService {
         .update(sessions)
         .set({ status: 'failed', endedAt: new Date() })
         .where(eq(sessions.id, sessionId));
+      if (!opts.preserveTaskStatus && role !== 'supervisor') {
+        const classified = classifySessionError(err);
+        await this.db
+          .update(tasks)
+          .set({ status: 'failed', updatedAt: new Date() })
+          .where(eq(tasks.id, task.id));
+        await this.recordSessionErrorEvent(task.hostId, task.id, sessionId, classified.message).catch(() => {});
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', { taskId: task.id, status: 'failed' }),
+        );
+      }
       throw err;
     }
 
@@ -283,7 +418,12 @@ export class SessionService {
     if (!project) throw new Error('Project not found');
 
     const latest = await this.getLatestSession(task.id);
-    if (!latest || latest.status === 'failed' || latest.status === 'completed') {
+    if (
+      !latest ||
+      latest.status === 'failed' ||
+      latest.status === 'completed' ||
+      latest.status === 'interrupted'
+    ) {
       const created = await this.startSessionForTask(task, project, {
         initialPrompt: prompt,
         attachments,
@@ -314,6 +454,8 @@ export class SessionService {
         attachments,
         resumeThreadId: latest.externalThreadId ?? undefined,
         parentSessionId: latest.id,
+        chips,
+        skipInitialUserEvent: true,
       });
       return { sessionId: resumed.id };
     }
@@ -1557,6 +1699,106 @@ export class SessionService {
         eventType: 'message',
         ts: new Date().toISOString(),
         payload,
+      }),
+    );
+  }
+
+  private async recordSessionErrorEvent(
+    hostId: string,
+    taskId: string,
+    sessionId: string,
+    message: string,
+  ): Promise<void> {
+    const virtualSeq = -Date.now() * 1000 - (Math.floor(Math.random() * 899) + 100);
+    const payload = { message };
+    await this.db.insert(hostEvents).values({
+      id: `eev_${crypto.randomUUID().replace(/-/g, '')}`,
+      hostId,
+      seq: virtualSeq,
+      sessionId,
+      taskId,
+      eventType: 'error',
+      payloadJson: payload,
+    });
+    this.hub.broadcastToClients(
+      createWSFrame('host.event', {
+        seq: virtualSeq,
+        hostId,
+        sessionId,
+        taskId,
+        eventType: 'error',
+        ts: new Date().toISOString(),
+        payload,
+      }),
+    );
+  }
+
+  private async selfHealDroidModelCatalog(
+    hostId: string,
+    parsedModels: string[],
+    defaultModel: string,
+  ): Promise<void> {
+    const cleanIds = parsedModels.filter((m) => m.toLowerCase() !== 'auto');
+    if (cleanIds.length === 0) return;
+
+    const existing = await this.db
+      .select()
+      .from(modelCatalogs)
+      .where(and(eq(modelCatalogs.hostId, hostId), eq(modelCatalogs.harness, 'droid')))
+      .limit(1);
+    const existingItems = Array.isArray(existing[0]?.modelsJson) ? existing[0].modelsJson : [];
+    const hasRealModels = existingItems.some(
+      (item) => item && typeof item === 'object' && 'id' in (item as Record<string, unknown>),
+    );
+    if (hasRealModels) return;
+
+    const now = new Date();
+    const entries: ModelCatalogEntry[] = cleanIds.map((id) => ({
+      id,
+      displayName: id,
+      provider: id.startsWith('claude-')
+        ? 'anthropic'
+        : id.startsWith('gpt-')
+          ? 'openai'
+          : id.startsWith('gemini-')
+            ? 'google'
+            : 'factory',
+      efforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultEffort: 'high',
+      supportsImageInput: true,
+      isDefault: id.toLowerCase() === defaultModel.toLowerCase(),
+    }));
+    const catalog: HarnessModelCatalog = {
+      harness: 'droid',
+      installed: true,
+      authenticated: true,
+      source: 'local_config',
+      defaultModel: entries.find((e) => e.isDefault)?.id ?? entries[0].id,
+      defaultEffort: 'high',
+      models: entries,
+      probedAt: now.toISOString(),
+    };
+    const serialized = serializeCatalog(catalog);
+    await this.db
+      .insert(modelCatalogs)
+      .values({
+        id: `mcat_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        hostId,
+        harness: 'droid',
+        modelsJson: serialized,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [modelCatalogs.hostId, modelCatalogs.harness],
+        set: {
+          modelsJson: serialized,
+          updatedAt: now,
+        },
+      });
+    this.hub.broadcastToClients(
+      createWSFrame<ModelsReportPayload>('models.report', {
+        hostId,
+        catalogs: [catalog],
       }),
     );
   }

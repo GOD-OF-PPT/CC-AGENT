@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,20 +21,26 @@ import (
 )
 
 // DefaultEnv returns a clean cross-platform subprocess environment ensuring
-// user-scoped CLI bin directories are resolvable and nested Claude guards are stripped.
+// user-scoped CLI bin directories take precedence and nested Claude guards are stripped.
 func DefaultEnv() []string {
 	home, _ := os.UserHomeDir()
 	var extras []string
 	if runtime.GOOS == "windows" {
 		if home != "" {
-			extras = append(extras, filepath.Join(home, ".local", "bin"))
+			extras = append(extras,
+				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, ".factory", "bin"),
+			)
 		}
 		if appData := os.Getenv("APPDATA"); appData != "" {
 			extras = append(extras, filepath.Join(appData, "npm"))
 		}
 	} else {
 		if home != "" {
-			extras = append(extras, filepath.Join(home, ".local", "bin"))
+			extras = append(extras,
+				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, ".factory", "bin"),
+			)
 		}
 		extras = append(extras, "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin")
 	}
@@ -53,7 +61,7 @@ func DefaultEnv() []string {
 			key := kv[:eqIdx]
 			val := kv[eqIdx+1:]
 			if extraPath != "" {
-				out = append(out, key+"="+val+sep+extraPath)
+				out = append(out, key+"="+extraPath+sep+val)
 			} else {
 				out = append(out, kv)
 			}
@@ -67,13 +75,147 @@ func DefaultEnv() []string {
 	return out
 }
 
+var semverRe = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
+
+func parseSemverTuple(raw string) ([3]int, bool) {
+	m := semverRe.FindStringSubmatch(raw)
+	if len(m) != 4 {
+		return [3]int{}, false
+	}
+	a, err1 := strconv.Atoi(m[1])
+	b, err2 := strconv.Atoi(m[2])
+	c, err3 := strconv.Atoi(m[3])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return [3]int{}, false
+	}
+	return [3]int{a, b, c}, true
+}
+
+func compareSemver(a, b [3]int) int {
+	for i := 0; i < 3; i++ {
+		if a[i] != b[i] {
+			if a[i] > b[i] {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
+}
+
+func probeBinaryVersion(binPath string) ([3]int, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, "--version")
+	raw, err := cmd.Output()
+	if err != nil {
+		return [3]int{}, false
+	}
+	return parseSemverTuple(string(raw))
+}
+
+func resolveNewestDroidBinary() (string, error) {
+	home, _ := os.UserHomeDir()
+	exeName := "droid"
+	if runtime.GOOS == "windows" {
+		exeName = "droid.exe"
+	}
+	var rawCandidates []string
+	if home != "" {
+		rawCandidates = append(rawCandidates,
+			filepath.Join(home, ".local", "bin", exeName),
+			filepath.Join(home, ".factory", "bin", exeName),
+		)
+	}
+	if runtime.GOOS == "windows" {
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+			rawCandidates = append(rawCandidates,
+				filepath.Join(localApp, "Programs", "Factory", "resources", "bin", "droid.exe"),
+				filepath.Join(localApp, "Programs", "factory", "resources", "bin", "droid.exe"),
+				filepath.Join(localApp, "Factory", "bin", "droid.exe"),
+			)
+		}
+	}
+	if looked, err := exec.LookPath("droid"); err == nil && looked != "" {
+		rawCandidates = append(rawCandidates, looked)
+	}
+
+	seen := make(map[string]bool)
+	var existing []string
+	for _, cand := range rawCandidates {
+		if cand == "" {
+			continue
+		}
+		abs, err := filepath.Abs(cand)
+		if err != nil {
+			abs = cand
+		}
+		key := abs
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(abs)
+		}
+		if seen[key] {
+			continue
+		}
+		fi, err := os.Stat(abs)
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		seen[key] = true
+		existing = append(existing, abs)
+	}
+
+	if len(existing) == 0 {
+		return exec.LookPath("droid")
+	}
+	if len(existing) == 1 {
+		return existing[0], nil
+	}
+
+	bestPath := existing[0]
+	bestVer, bestHasVer := probeBinaryVersion(bestPath)
+	bestMod := time.Time{}
+	if fi, err := os.Stat(bestPath); err == nil {
+		bestMod = fi.ModTime()
+	}
+
+	for _, p := range existing[1:] {
+		ver, hasVer := probeBinaryVersion(p)
+		var mod time.Time
+		if fi, err := os.Stat(p); err == nil {
+			mod = fi.ModTime()
+		}
+		better := false
+		if hasVer && !bestHasVer {
+			better = true
+		} else if hasVer && bestHasVer {
+			cmp := compareSemver(ver, bestVer)
+			if cmp > 0 || (cmp == 0 && mod.After(bestMod)) {
+				better = true
+			}
+		} else if !hasVer && !bestHasVer && mod.After(bestMod) {
+			better = true
+		}
+		if better {
+			bestPath = p
+			bestVer = ver
+			bestHasVer = hasVer
+			bestMod = mod
+		}
+	}
+	return bestPath, nil
+}
+
 // ResolveBinary returns the CLI executable from envOverride if configured (used by Mock CLI tests),
-// otherwise resolves defaultName via PATH.
+// otherwise resolves defaultName (preferring the newest Factory Droid installation when multiple exist).
 func ResolveBinary(envOverride, defaultName string) (string, error) {
 	if envOverride != "" {
 		if v := strings.TrimSpace(os.Getenv(envOverride)); v != "" {
 			return v, nil
 		}
+	}
+	if strings.EqualFold(defaultName, "droid") {
+		return resolveNewestDroidBinary()
 	}
 	return exec.LookPath(defaultName)
 }

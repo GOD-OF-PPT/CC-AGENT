@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -23,10 +25,26 @@ func (a *Adapter) Kind() protocol.HarnessKind { return protocol.HarnessKindDroid
 
 func NormalizeModel(model string) string {
 	m := strings.TrimSpace(model)
-	if m == "" || strings.EqualFold(m, "opus-5.5") || strings.EqualFold(m, "opus") {
+	if m == "" || strings.EqualFold(m, "auto") || strings.EqualFold(m, "default") {
+		return ""
+	}
+	if strings.EqualFold(m, "opus-5.5") {
 		return "claude-opus-5-5"
 	}
+	if strings.EqualFold(m, "sonnet-5.5") {
+		return "claude-sonnet-5-5"
+	}
 	return m
+}
+
+func isInvalidModelErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "invalid model") ||
+		strings.Contains(low, "unknown model") ||
+		strings.Contains(low, "unsupported model")
 }
 
 func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams, cb adapters.SessionCallbacks) (adapters.SessionHandle, error) {
@@ -35,27 +53,39 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		return nil, fmt.Errorf("droid binary not found: %w", err)
 	}
 	model := NormalizeModel(params.Model)
-	args := []string{"exec", "--output-format", "acp"}
-	if model != "" {
-		args = append(args, "-m", model)
+	startWithModel := func(m string) (adapters.SessionHandle, error) {
+		args := []string{"exec", "--output-format", "acp"}
+		if m != "" {
+			args = append(args, "-m", m)
+		}
+		return acp.StartSession(ctx, acp.Config{
+			Harness:     protocol.HarnessKindDroid,
+			Binary:      bin,
+			Args:        args,
+			InitTimeout: 15 * time.Second,
+			Model:       m,
+			ModelNormalizer: func(nextM, _ string) string {
+				return NormalizeModel(nextM)
+			},
+			ArgsForModel: func(nextM string) []string {
+				a := []string{"exec", "--output-format", "acp"}
+				if strings.TrimSpace(nextM) != "" {
+					a = append(a, "-m", strings.TrimSpace(nextM))
+				}
+				return a
+			},
+		}, params, cb)
 	}
-	return acp.StartSession(ctx, acp.Config{
-		Harness:     protocol.HarnessKindDroid,
-		Binary:      bin,
-		Args:        args,
-		InitTimeout: 15 * time.Second,
-		Model:       model,
-		ModelNormalizer: func(m, _ string) string {
-			return NormalizeModel(m)
-		},
-		ArgsForModel: func(m string) []string {
-			a := []string{"exec", "--output-format", "acp"}
-			if strings.TrimSpace(m) != "" {
-				a = append(a, "-m", strings.TrimSpace(m))
-			}
-			return a
-		},
-	}, params, cb)
+
+	handle, err := startWithModel(model)
+	if err != nil && model != "" && isInvalidModelErr(err) {
+		// Older droid CLIs (e.g. v0.188.0) reject newer model IDs like claude-opus-5-5;
+		// retry once without -m so droid uses the session's or local default supported model.
+		if retryHandle, retryErr := startWithModel(""); retryErr == nil {
+			return retryHandle, nil
+		}
+	}
+	return handle, err
 }
 
 func readDroidDefaultModel() string {
@@ -80,7 +110,161 @@ func readDroidDefaultModel() string {
 	return m
 }
 
-// ListModels queries Factory Droid built-in models via stream-jsonrpc while strictly
+func inferDroidProvider(modelID string) string {
+	low := strings.ToLower(modelID)
+	switch {
+	case strings.HasPrefix(low, "claude-"):
+		return "anthropic"
+	case strings.HasPrefix(low, "gpt-"):
+		return "openai"
+	case strings.HasPrefix(low, "gemini-"):
+		return "google"
+	default:
+		return "factory"
+	}
+}
+
+var (
+	helpModelRowRe    = regexp.MustCompile(`^\s{2,}([A-Za-z0-9][A-Za-z0-9._:-]*)\s{2,}(.+?)\s*$`)
+	helpDetailLineRe  = regexp.MustCompile(`^\s*-\s+(.+?):\s+supports reasoning:.*supported:\s*\[([^\]]*)\];\s*default:\s*([A-Za-z0-9_-]+)`)
+)
+
+func parseDroidHelpOutput(raw string, defaultModel string) []adapters.ModelInfo {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+
+	type detailInfo struct {
+		efforts       []string
+		defaultEffort string
+	}
+	detailsByName := make(map[string]detailInfo)
+
+	section := ""
+	type rawModel struct {
+		id          string
+		displayName string
+		helpDefault bool
+	}
+	var parsed []rawModel
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case trimmed == "Available Models:":
+			section = "models"
+			continue
+		case trimmed == "Model details:":
+			section = "details"
+			continue
+		case section != "" && trimmed != "" && !strings.HasPrefix(line, " ") && strings.HasSuffix(trimmed, ":"):
+			section = ""
+			continue
+		}
+
+		if section == "models" {
+			if trimmed == "" {
+				section = ""
+				continue
+			}
+			m := helpModelRowRe.FindStringSubmatch(line)
+			if len(m) != 3 {
+				continue
+			}
+			id := strings.TrimSpace(m[1])
+			disp := strings.TrimSpace(m[2])
+			if id == "" || strings.HasPrefix(strings.ToLower(id), "custom:") || strings.Contains(disp, "[Deprecated]") {
+				continue
+			}
+			helpDefault := false
+			if strings.HasSuffix(disp, "(default)") {
+				helpDefault = true
+				disp = strings.TrimSpace(strings.TrimSuffix(disp, "(default)"))
+			}
+			parsed = append(parsed, rawModel{id: id, displayName: disp, helpDefault: helpDefault})
+		} else if section == "details" {
+			if trimmed == "" {
+				section = ""
+				continue
+			}
+			m := helpDetailLineRe.FindStringSubmatch(line)
+			if len(m) != 4 {
+				continue
+			}
+			nameKey := strings.ToLower(strings.TrimSpace(m[1]))
+			rawEffs := strings.Split(m[2], ",")
+			effs := make([]string, 0, len(rawEffs))
+			for _, e := range rawEffs {
+				if v := strings.TrimSpace(e); v != "" {
+					effs = append(effs, v)
+				}
+			}
+			detailsByName[nameKey] = detailInfo{
+				efforts:       effs,
+				defaultEffort: strings.TrimSpace(m[3]),
+			}
+		}
+	}
+
+	out := make([]adapters.ModelInfo, 0, len(parsed))
+	hasConfiguredMatch := false
+	if defaultModel != "" {
+		for _, item := range parsed {
+			if strings.EqualFold(item.id, defaultModel) {
+				hasConfiguredMatch = true
+				break
+			}
+		}
+	}
+
+	for _, item := range parsed {
+		det := detailsByName[strings.ToLower(item.displayName)]
+		effs := det.efforts
+		if len(effs) == 0 {
+			effs = []string{"low", "medium", "high"}
+		}
+		defEff := det.defaultEffort
+		if defEff == "" {
+			defEff = "high"
+		}
+		isDef := false
+		if hasConfiguredMatch {
+			isDef = strings.EqualFold(item.id, defaultModel)
+		} else {
+			isDef = item.helpDefault
+		}
+		out = append(out, adapters.ModelInfo{
+			ID:                 item.id,
+			DisplayName:        item.displayName,
+			Provider:           inferDroidProvider(item.id),
+			Efforts:            effs,
+			DefaultEffort:      defEff,
+			SupportsImageInput: true,
+			IsDefault:          isDef,
+		})
+	}
+	return out
+}
+
+func listModelsFromHelp(ctx context.Context, cwd, bin string) ([]adapters.ModelInfo, error) {
+	hCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(hCtx, bin, "exec", "--help")
+	if cwd != "" {
+		cmd.Dir = cwd
+	}
+	cmd.Env = rpc.DefaultEnv()
+	raw, err := cmd.CombinedOutput()
+	if err != nil && len(raw) == 0 {
+		return nil, err
+	}
+	models := parseDroidHelpOutput(string(raw), readDroidDefaultModel())
+	if len(models) == 0 {
+		return nil, fmt.Errorf("no built-in models found in droid exec --help")
+	}
+	return models, nil
+}
+
+// ListModels queries Factory Droid built-in models via stream-jsonrpc (with automatic
+// `droid exec --help` fallback for older CLIs lacking `droid.list_models`) while strictly
 // skipping user custom:* entries (never exposing custom endpoints or API keys).
 func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelInfo, error) {
 	bin, err := rpc.ResolveBinary("CC_BIN_DROID", "droid")
@@ -90,6 +274,20 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 	pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
+	rpcModels, rpcErr := a.listModelsViaRPC(pCtx, cwd, bin)
+	if rpcErr == nil && len(rpcModels) > 0 {
+		return rpcModels, nil
+	}
+	if helpModels, helpErr := listModelsFromHelp(ctx, cwd, bin); helpErr == nil && len(helpModels) > 0 {
+		return helpModels, nil
+	}
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	return rpcModels, nil
+}
+
+func (a *Adapter) listModelsViaRPC(pCtx context.Context, cwd, bin string) ([]adapters.ModelInfo, error) {
 	proc, err := rpc.Start(pCtx, cwd, bin, "exec", "--input-format", "stream-jsonrpc", "--output-format", "stream-jsonrpc")
 	if err != nil {
 		return nil, err

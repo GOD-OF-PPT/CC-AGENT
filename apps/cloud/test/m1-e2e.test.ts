@@ -68,9 +68,10 @@ function seedMockExternalHome(scanHome: string): void {
   const oldTime = new Date(Date.now() - 10 * 60 * 1000);
   const fakeSecret = 'sk' + '-proj-abc1234567890SecretValue';
 
-  // 1. Codex session_index.jsonl (idle, with secret to verify redaction)
+  // 1. Codex session_index.jsonl + rollout file (idle, with secret to verify redaction)
   const codexDir = path.join(scanHome, '.codex');
-  fs.mkdirSync(codexDir, { recursive: true });
+  const codexSessDir = path.join(codexDir, 'sessions', '2026', '12', '08');
+  fs.mkdirSync(codexSessDir, { recursive: true });
   fs.writeFileSync(
     path.join(codexDir, 'session_index.jsonl'),
     `${JSON.stringify({
@@ -80,6 +81,9 @@ function seedMockExternalHome(scanHome: string): void {
       updated_at: oldTime.toISOString(),
     })}\n`,
   );
+  const codexRollout = path.join(codexSessDir, 'ext-codex-001.jsonl');
+  fs.writeFileSync(codexRollout, `${JSON.stringify({ type: 'session_meta', payload: { cwd: '/tmp/demo' } })}\n`);
+  fs.utimesSync(codexRollout, oldTime, oldTime);
 
   // 2. Claude Code session (actively being written within 60s -> activeWriting=true)
   const claudeDir = path.join(scanHome, '.claude', 'projects', 'demo');

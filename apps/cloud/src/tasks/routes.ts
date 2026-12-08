@@ -22,7 +22,11 @@ import type { ContextService } from '../context/service.js';
 import type { GithubService } from '../github/routes.js';
 import { mountPlanRoutes } from '../mcp/routes.js';
 import type { McpOrchestrationService } from '../mcp/server.js';
-import { formatPromptWithChips, type SessionService } from '../sessions/service.js';
+import {
+  classifySessionError,
+  formatPromptWithChips,
+  type SessionService,
+} from '../sessions/service.js';
 import { buildLazyEventDetail, projectEventPayloadForWire } from '../sessions/wireProjection.js';
 import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engine.js';
 import type { TaskService } from './service.js';
@@ -599,7 +603,8 @@ export function createTaskRoutes(
       );
       return c.json(res);
     } catch (err) {
-      return c.json({ error: (err as Error).message }, 502);
+      const classified = classifySessionError(err);
+      return c.json({ error: classified.message }, classified.status);
     }
   });
 
@@ -665,7 +670,8 @@ export function createTaskRoutes(
       );
       return c.json(res);
     } catch (err) {
-      return c.json({ error: (err as Error).message }, 502);
+      const classified = classifySessionError(err);
+      return c.json({ error: classified.message }, classified.status);
     }
   });
 
@@ -934,7 +940,8 @@ export function createTaskRoutes(
       });
       return c.json(res);
     } catch (err) {
-      return c.json({ error: (err as Error).message }, 502);
+      const classified = classifySessionError(err);
+      return c.json({ error: classified.message }, classified.status);
     }
   });
 
@@ -1161,7 +1168,8 @@ export function createTaskRoutes(
       });
       return c.json(res);
     } catch (err) {
-      return c.json({ error: (err as Error).message }, 502);
+      const classified = classifySessionError(err);
+      return c.json({ error: classified.message }, classified.status);
     }
   });
 

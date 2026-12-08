@@ -147,8 +147,27 @@ export function ThreadSidebar({
       if (!q) return true;
       return g.rows.length > 0 || g.name.toLowerCase().includes(q);
     });
+    const latestMsOf = (rows: UnifiedSessionItem[]) => {
+      let max = 0;
+      for (const r of rows) {
+        const t = Date.parse(r.updatedAt);
+        if (Number.isFinite(t) && t > max) max = t;
+      }
+      return max;
+    };
     list.sort((a, b) => {
-      if (b.rows.length !== a.rows.length) return b.rows.length - a.rows.length;
+      const aHas = a.rows.length > 0;
+      const bHas = b.rows.length > 0;
+      if (aHas !== bHas) return aHas ? -1 : 1;
+      if (aHas && bHas) {
+        const aFallback = a.groupId === 'label:默认工作区';
+        const bFallback = b.groupId === 'label:默认工作区';
+        if (aFallback !== bFallback) return aFallback ? 1 : -1;
+        const aLatest = latestMsOf(a.rows);
+        const bLatest = latestMsOf(b.rows);
+        if (bLatest !== aLatest) return bLatest - aLatest;
+        if (b.rows.length !== a.rows.length) return b.rows.length - a.rows.length;
+      }
       return a.name.localeCompare(b.name);
     });
     return list;

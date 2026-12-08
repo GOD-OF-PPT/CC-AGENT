@@ -126,7 +126,8 @@ describe('M2 End-to-End Integration (External Session Takeover + GitHub Clone, I
     // Seed external CLI sessions (1 idle Codex session + 1 active-writing Claude session)
     const oldTime = new Date(Date.now() - 10 * 60 * 1000);
     const codexDir = path.join(scanHome, '.codex');
-    fs.mkdirSync(codexDir, { recursive: true });
+    const codexSessDir = path.join(codexDir, 'sessions', '2026', '12', '08');
+    fs.mkdirSync(codexSessDir, { recursive: true });
     fs.writeFileSync(
       path.join(codexDir, 'session_index.jsonl'),
       `${JSON.stringify({
@@ -136,6 +137,12 @@ describe('M2 End-to-End Integration (External Session Takeover + GitHub Clone, I
         updated_at: oldTime.toISOString(),
       })}\n`,
     );
+    const codexRollout = path.join(codexSessDir, 'codex-ext-takeover-1.jsonl');
+    fs.writeFileSync(
+      codexRollout,
+      `${JSON.stringify({ type: 'session_meta', payload: { cwd: externalWorkspaceDir } })}\n`,
+    );
+    fs.utimesSync(codexRollout, oldTime, oldTime);
 
     const claudeDir = path.join(scanHome, '.claude', 'projects', 'demo');
     fs.mkdirSync(claudeDir, { recursive: true });

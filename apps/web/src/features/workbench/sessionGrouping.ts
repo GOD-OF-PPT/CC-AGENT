@@ -60,12 +60,19 @@ export function matchExternalToProject(
 
   const isWorktree = cwdNorm.includes('/.codex/worktrees/') || cwdNorm.includes('/.worktrees/');
 
-  // 1. Exact or subdirectory path match
-  const direct = hostProjects.find((p) => {
+  // 1. Exact or most-specific (longest) subdirectory path match
+  let bestDirect: ProjectItem | null = null;
+  let bestLen = -1;
+  for (const p of hostProjects) {
     const pk = normalizeComparePath(p.repoPath);
-    return Boolean(pk) && (cwdNorm === pk || cwdNorm.startsWith(`${pk}/`));
-  });
-  if (direct) return { project: direct, isWorktree };
+    if (pk && (cwdNorm === pk || cwdNorm.startsWith(`${pk}/`))) {
+      if (pk.length > bestLen) {
+        bestLen = pk.length;
+        bestDirect = p;
+      }
+    }
+  }
+  if (bestDirect) return { project: bestDirect, isWorktree };
 
   // 2. Worktree basename match (e.g. C:\Users\KSG\.codex\worktrees\6270\tuilan-demo -> tuilan-demo)
   if (isWorktree) {

@@ -69,7 +69,6 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 	}
 
 	proc.SetServerRequestHandler(s.handleServerRequest)
-	proc.SetLineHandler(s.handleUpdate)
 
 	initCtx, cancel := context.WithTimeout(ctx, initTimeout)
 	defer cancel()
@@ -113,6 +112,10 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		_ = json.Unmarshal(resp.Result, &out)
 		s.acpSessionID = out.SessionID
 	}
+
+	// Register update handler only after session/load finishes so ACP history replay
+	// notifications are not re-emitted as duplicate live assistant messages.
+	proc.SetLineHandler(s.handleUpdate)
 
 	if cb.Emit != nil {
 		cb.Emit(params.SessionID, params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
@@ -315,7 +318,6 @@ func (s *Session) reloadForModelLocked() error {
 		return err
 	}
 	nextProc.SetServerRequestHandler(s.handleServerRequest)
-	nextProc.SetLineHandler(s.handleUpdate)
 
 	initTimeout := s.cfg.InitTimeout
 	if initTimeout <= 0 {
@@ -344,6 +346,7 @@ func (s *Session) reloadForModelLocked() error {
 		_ = nextProc.Close()
 		return err
 	}
+	nextProc.SetLineHandler(s.handleUpdate)
 	oldProc := s.proc
 	s.proc = nextProc
 	s.reloadOnNextTurn = false

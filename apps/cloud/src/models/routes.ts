@@ -41,7 +41,7 @@ function isCustomModelId(id: string): boolean {
   return !low || low.startsWith('custom:') || low.includes('://');
 }
 
-function serializeCatalog(catalog: HarnessModelCatalog): unknown[] {
+export function serializeCatalog(catalog: HarnessModelCatalog): unknown[] {
   const cleanModels = (catalog.models ?? []).filter((m) => m && typeof m.id === 'string' && !isCustomModelId(m.id));
   const meta: CatalogMetaWrapper = {
     __catalogMeta: {
@@ -277,11 +277,41 @@ export class ModelCatalogService {
       const cleanModels = (Array.isArray(cat.models) ? cat.models : []).filter(
         (m) => m && typeof m.id === 'string' && !isCustomModelId(m.id),
       );
-      const cleanCat: HarnessModelCatalog = {
+      let cleanCat: HarnessModelCatalog = {
         ...cat,
         models: cleanModels,
         probedAt: cat.probedAt || now.toISOString(),
       };
+      // If a host reports an empty RPC error for installed Droid (e.g. older droid 0.188.0
+      // lacking `droid.list_models`), fall back to reading local ~/.factory/settings.json
+      // or preserving any previously discovered non-empty catalog.
+      if (cat.harness === 'droid' && cat.installed && cat.source === 'error' && cleanModels.length === 0) {
+        const existingRows = await this.db
+          .select()
+          .from(modelCatalogs)
+          .where(and(eq(modelCatalogs.hostId, hostId), eq(modelCatalogs.harness, 'droid')))
+          .limit(1);
+        const existingDeserialized =
+          existingRows.length > 0
+            ? deserializeCatalog(
+                hostId,
+                'droid',
+                Array.isArray(existingRows[0].modelsJson) ? existingRows[0].modelsJson : [],
+                existingRows[0].updatedAt,
+              )
+            : null;
+        if (existingDeserialized && existingDeserialized.models.length > 0) {
+          cleanCat = {
+            ...existingDeserialized,
+            probedAt: now.toISOString(),
+          };
+        } else {
+          const fallback = await this.probeLegacyHostModels(hostId, 'droid').catch(() => []);
+          if (fallback.length > 0 && fallback[0].models.length > 0) {
+            cleanCat = fallback[0];
+          }
+        }
+      }
       sanitized.push(cleanCat);
       const serialized = serializeCatalog(cleanCat);
 
@@ -521,6 +551,9 @@ export class ModelCatalogService {
           }
         }
         const builtinFallback: ModelCatalogEntry[] = [
+          { id: 'claude-opus-4-6', displayName: 'Opus 4.6', provider: 'anthropic', efforts: ['off', 'low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+          { id: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6', provider: 'anthropic', efforts: ['off', 'low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+          { id: 'gpt-5.4', displayName: 'GPT-5.4', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium', supportsImageInput: true },
           { id: 'claude-opus-5-5', displayName: 'Opus 5.5', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },
           { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },
           { id: 'claude-fable-5.1', displayName: 'Fable 5.1', provider: 'anthropic', efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },

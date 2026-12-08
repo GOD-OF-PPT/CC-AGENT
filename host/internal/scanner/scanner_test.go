@@ -14,16 +14,21 @@ func TestScanAllFourPlatformsAndActiveIsolation(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("CC_SCAN_HOME", fakeHome)
 
-	// 1. Codex session index (old timestamp -> inactive, includes fake secret to verify redaction)
+	// 1. Codex session index + rollout file (old timestamp -> inactive, includes fake secret to verify redaction)
 	codexDir := filepath.Join(fakeHome, ".codex")
-	_ = os.MkdirAll(codexDir, 0o755)
-	oldTime := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+	codexSessDir := filepath.Join(codexDir, "sessions", "2026", "12", "08")
+	_ = os.MkdirAll(codexSessDir, 0o755)
+	oldTimeVal := time.Now().Add(-2 * time.Hour).UTC()
+	oldTime := oldTimeVal.Format(time.RFC3339)
 	fakeTok := "sk-" + "testSecret1234567890"
 	_ = os.WriteFile(
 		filepath.Join(codexDir, "session_index.jsonl"),
 		[]byte(`{"id":"codex-thr-1","thread_name":"Fix auth token `+fakeTok+`","cwd":"/repo/a","updated_at":"`+oldTime+`"}`+"\n"),
 		0o644,
 	)
+	codexRollout := filepath.Join(codexSessDir, "codex-thr-1.jsonl")
+	_ = os.WriteFile(codexRollout, []byte(`{"type":"session_meta","payload":{"cwd":"/repo/a"}}`+"\n"), 0o644)
+	_ = os.Chtimes(codexRollout, oldTimeVal, oldTimeVal)
 
 	// 2. Claude project JSONL (recent mtime -> activeWriting = true)
 	claudeDir := filepath.Join(fakeHome, ".claude", "projects", "demo")
@@ -126,5 +131,81 @@ func TestScanSkipsDroidSettingsSidecarAndReadsTranscriptDirectly(t *testing.T) {
 		FilePath:   filepath.Join(fakeHome, "outside.txt"),
 	}); err == nil {
 		t.Fatalf("expected path outside allowed session roots to be rejected")
+	}
+}
+
+func TestScanCodexSkipsOrphansUsesRolloutMtimeAndDiscoversUnindexed(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("CC_SCAN_HOME", fakeHome)
+
+	codexDir := filepath.Join(fakeHome, ".codex")
+	sessDir := filepath.Join(codexDir, "sessions", "2026", "12", "08")
+	_ = os.MkdirAll(sessDir, 0o755)
+
+	oldIndexTime := time.Now().Add(-3 * time.Hour).UTC().Truncate(time.Second)
+	recentRolloutTime := time.Now().Add(-20 * time.Second).UTC().Truncate(time.Second)
+
+	realID := "01a254cc-8572-7ec2-ba78-9c3cbee011a7"
+	orphanID := "01a254c7-f386-78a2-b4e5-d05adf95bb08"
+	unindexedID := "01a25500-1111-7222-8333-444455556666"
+
+	// session_index.jsonl contains:
+	// 1. orphanID with NO rollout file (archived/deleted) -> MUST be skipped
+	// 2. realID listed twice (renamed title) with old updated_at -> MUST use latest title + newer rollout mtime
+	indexContent := strings.Join([]string{
+		`{"id":"` + orphanID + `","thread_name":"Orphan Ghost Session","updated_at":"` + oldIndexTime.Format(time.RFC3339) + `"}`,
+		`{"id":"` + realID + `","thread_name":"Old Title","updated_at":"` + oldIndexTime.Format(time.RFC3339) + `"}`,
+		`{"id":"` + realID + `","thread_name":"Renamed Real Session","updated_at":"` + oldIndexTime.Format(time.RFC3339) + `"}`,
+	}, "\n") + "\n"
+	_ = os.WriteFile(filepath.Join(codexDir, "session_index.jsonl"), []byte(indexContent), 0o644)
+
+	realRollout := filepath.Join(sessDir, "rollout-2026-12-08T16-36-59-"+realID+".jsonl")
+	_ = os.WriteFile(realRollout, []byte(`{"type":"session_meta","payload":{"cwd":"E:\\githome\\jx3-brain"}}`+"\n"), 0o644)
+	_ = os.Chtimes(realRollout, recentRolloutTime, recentRolloutTime)
+
+	unindexedRollout := filepath.Join(sessDir, "rollout-2026-12-08T19-30-00-"+unindexedID+".jsonl")
+	_ = os.WriteFile(
+		unindexedRollout,
+		[]byte(`{"type":"session_meta","payload":{"cwd":"E:\\githome\\brand-new"}}`+"\n"+`{"type":"response_item","message":{"role":"user","content":"Build new gateway"}}`+"\n"),
+		0o644,
+	)
+	_ = os.Chtimes(unindexedRollout, oldIndexTime, oldIndexTime)
+
+	items := ScanAll()
+	if len(items) != 2 {
+		t.Fatalf("expected 2 valid codex sessions (orphan skipped), got %d: %+v", len(items), items)
+	}
+
+	byID := map[string]protocol.ExternalSessionSummary{}
+	for _, it := range items {
+		byID[it.ExternalId] = it
+	}
+	if _, exists := byID[orphanID]; exists {
+		t.Fatalf("orphan session %s without rollout file should not be emitted", orphanID)
+	}
+
+	real, ok := byID[realID]
+	if !ok {
+		t.Fatalf("missing real codex session %s", realID)
+	}
+	if real.Title != "Renamed Real Session" {
+		t.Fatalf("expected latest title from session_index.jsonl, got %q", real.Title)
+	}
+	if real.Cwd != `E:\githome\jx3-brain` {
+		t.Fatalf("expected cwd from rollout file, got %q", real.Cwd)
+	}
+	if real.UpdatedAt != recentRolloutTime.Format(time.RFC3339) {
+		t.Fatalf("expected rollout mtime %s, got %s", recentRolloutTime.Format(time.RFC3339), real.UpdatedAt)
+	}
+	if !real.ActiveWriting {
+		t.Fatalf("expected recent rollout mtime within activeWriteWindow to set ActiveWriting=true")
+	}
+
+	unindexed, ok := byID[unindexedID]
+	if !ok {
+		t.Fatalf("expected unindexed rollout session %s to be discovered", unindexedID)
+	}
+	if unindexed.Cwd != `E:\githome\brand-new` || unindexed.Title != "Build new gateway" {
+		t.Fatalf("unexpected unindexed session metadata: %+v", unindexed)
 	}
 }

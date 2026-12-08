@@ -10,19 +10,21 @@ import (
 	"time"
 
 	"cc-agent/host/internal/protocol"
+	"cc-agent/host/internal/rpc"
 )
 
 type cliSpec struct {
-	kind    protocol.HarnessKind
-	binName string
-	credRel string
+	kind        protocol.HarnessKind
+	binName     string
+	envOverride string
+	credRel     string
 }
 
 var defaultCLISpecs = []cliSpec{
-	{kind: protocol.HarnessKindCodex, binName: "codex", credRel: ".codex"},
-	{kind: protocol.HarnessKindClaude, binName: "claude", credRel: ".claude"},
-	{kind: protocol.HarnessKindDroid, binName: "droid", credRel: ".factory"},
-	{kind: protocol.HarnessKindAntigravity, binName: "agy", credRel: ".gemini"},
+	{kind: protocol.HarnessKindCodex, binName: "codex", envOverride: "CC_BIN_CODEX", credRel: ".codex"},
+	{kind: protocol.HarnessKindClaude, binName: "claude", envOverride: "CC_BIN_CLAUDE", credRel: ".claude"},
+	{kind: protocol.HarnessKindDroid, binName: "droid", envOverride: "CC_BIN_DROID", credRel: ".factory"},
+	{kind: protocol.HarnessKindAntigravity, binName: "agy", envOverride: "CC_BIN_AGY", credRel: ".gemini"},
 }
 
 // CapabilitiesForHarness declares each CLI adapter's genuine runtime capabilities
@@ -95,7 +97,7 @@ func ProbeCLIs() []protocol.CLIProbeInfo {
 			}
 		}
 
-		binPath, err := exec.LookPath(spec.binName)
+		binPath, err := rpc.ResolveBinary(spec.envOverride, spec.binName)
 		if err == nil && binPath != "" {
 			info.Installed = true
 			info.BinaryPath = binPath

@@ -244,6 +244,7 @@ export function WorkbenchPage({
   const [resumeModel, setResumeModel] = useState(EMERGENCY_BASELINES.codex.model);
   const [resumeEffort, setResumeEffort] = useState(EMERGENCY_BASELINES.codex.effort);
   const [resumePerm, setResumePerm] = useState<PermissionLevel>('auto_in_worktree');
+  const resumeModelTouchedRef = useRef(false);
 
   // External session live preview state
   const [extPreview, setExtPreview] = useState<ExternalSessionPreviewResponse | null>(null);
@@ -337,6 +338,7 @@ export function WorkbenchPage({
 
   // Sync external resume model defaults from live catalog (or transcript detectedModel)
   useEffect(() => {
+    resumeModelTouchedRef.current = false;
     if (selectedExternal) {
       const resolved = resolveHarnessModels(
         modelCatalogs,
@@ -742,9 +744,19 @@ export function WorkbenchPage({
         const finalPrompt = applyPlanPrefix(
           formatPromptWithChips(prompt.trim(), chips, selectedExternal.harness),
         );
+        const resolvedResumeCatalog = resolveHarnessModels(
+          modelCatalogs,
+          selectedExternal.hostId,
+          selectedExternal.harness,
+          resumeModel,
+        );
+        const shouldSendExplicitModel =
+          resumeModelTouchedRef.current ||
+          Boolean(extPreview?.contextMeta?.detectedModel) ||
+          resolvedResumeCatalog.source === 'live_rpc';
         await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
           initialPrompt: finalPrompt || undefined,
-          model: resumeModel,
+          model: shouldSendExplicitModel ? resumeModel : undefined,
           effort: resumeEffort,
           permissionLevel: resumePerm,
           attachments: stripAttachmentsForApi(),
@@ -1779,6 +1791,7 @@ export function WorkbenchPage({
                 ...(nextEffort ? { effort: nextEffort } : {}),
               });
             } else if (composerMode === 'external') {
+              resumeModelTouchedRef.current = true;
               setResumeModel(nextModel);
               if (nextEffort) setResumeEffort(nextEffort);
             } else {
