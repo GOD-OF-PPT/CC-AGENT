@@ -27,7 +27,7 @@ export type ApprovalDecisionKind = (typeof APPROVAL_DECISION_KINDS)[number];
 export const UNIFIED_EVENT_TYPES = ["message","reasoning","tool_call","tool_result","approval_request","file_change","usage","rate_limit","error","status"] as const;
 export type UnifiedEventType = (typeof UNIFIED_EVENT_TYPES)[number];
 
-export const WS_FRAME_TYPES = ["host.hello","cloud.welcome","host.heartbeat","host.event","cloud.ack","pty.open","pty.input","pty.resize","pty.close","pty.output","git.worktree.create","git.worktree.diff","git.worktree.files","git.worktree.search_files","git.worktree.read_file","git.worktree.finish","git.write_handoff","git.artifact.read","git.artifact.write","git.agents_md.preview_sync","git.agents_md.apply_sync","git.checkpoint.capture","git.checkpoint.diff","git.checkpoint.rewind","git.worktree.inspect_config","git.worktree.approve_setup","git.response","session.start","session.send","session.steer","session.interrupt","session.approve","session.set_model","session.set_permission","session.response","quota.poll","quota.report","models.poll","models.report","skills.poll","skills.report","external.scan","external.check_lock","external.read","external.report","gh.repos.list","gh.repo.clone","gh.pr.create","gh.issues.list","gh.prs.list","gh.pr.comments","gh.response","mcp.call","mcp.response","client.subscribe","command.output.delta","command.output.subscribe","command.output.unsubscribe","host.status","task.updated","thread.queue.updated","thread.checkpoint.created","worktree.setup.progress","approval.updated","error"] as const;
+export const WS_FRAME_TYPES = ["host.hello","cloud.welcome","host.heartbeat","host.event","cloud.ack","pty.open","pty.input","pty.resize","pty.close","pty.output","git.worktree.create","git.worktree.diff","git.worktree.files","git.worktree.search_files","git.worktree.read_file","git.worktree.finish","git.write_handoff","git.artifact.read","git.artifact.write","git.agents_md.preview_sync","git.agents_md.apply_sync","git.checkpoint.capture","git.checkpoint.diff","git.checkpoint.rewind","git.worktree.inspect_config","git.worktree.approve_setup","git.branches.list","git.response","session.start","session.send","session.steer","session.interrupt","session.approve","session.set_model","session.set_permission","session.response","quota.poll","quota.report","models.poll","models.report","skills.poll","skills.report","external.scan","external.check_lock","external.read","external.report","gh.repos.list","gh.repo.clone","gh.pr.create","gh.issues.list","gh.prs.list","gh.pr.comments","gh.response","mcp.call","mcp.response","client.subscribe","command.output.delta","command.output.subscribe","command.output.unsubscribe","host.status","task.updated","thread.queue.updated","thread.checkpoint.created","worktree.setup.progress","approval.updated","error"] as const;
 export type WSFrameType = (typeof WS_FRAME_TYPES)[number];
 
 /** Explicit per-harness capabilities declared by cc-host so UI and orchestrator read capabilities instead of harness names. */
@@ -308,6 +308,27 @@ export interface SessionSetPermissionCommand {
   permissionLevel: PermissionLevel;
 }
 
+/** Single todo/plan item parsed from TodoWrite or Codex update_plan. */
+export interface ToolTodoItem {
+  content: string;
+  status: string;
+  activeForm?: string;
+}
+
+/** Single selectable option inside a structured AskUserQuestion prompt. */
+export interface ToolQuestionOption {
+  label: string;
+  description?: string;
+}
+
+/** Structured interactive question emitted by AskUserQuestion. */
+export interface ToolQuestionItem {
+  question: string;
+  header?: string;
+  multiSelect?: boolean;
+  options: ToolQuestionOption[];
+}
+
 /** Normalized tool execution event emitted across all CLI adapters and transcript parsers. */
 export interface CanonicalToolEventPayload {
   toolName: string;
@@ -322,6 +343,11 @@ export interface CanonicalToolEventPayload {
   outputOmitted?: boolean;
   outputByteSize?: number;
   detailEventSeq?: number;
+  todos?: ToolTodoItem[];
+  questions?: ToolQuestionItem[];
+  planMarkdown?: string;
+  additions?: number;
+  deletions?: number;
 }
 
 /** Side-channel coalesced live command output delta bypassing host_events persistence. */
@@ -650,4 +676,23 @@ export interface ThreadCheckpointPayload {
 export interface ThreadCheckpointCreatedEvent {
   taskId: string;
   checkpoint: ThreadCheckpointPayload;
+}
+
+/** Local or remote Git branch reference returned by git.branches.list. */
+export interface GitBranchItem {
+  name: string;
+  isRemote: boolean;
+  isCurrent?: boolean;
+  committedAt?: string;
+}
+
+/** List local and remote branches sorted by latest committer date. */
+export interface GitBranchesListCommand {
+  repoPath: string;
+  limit?: number;
+}
+
+/** Branches returned by git.branches.list. */
+export interface GitBranchesListResult {
+  branches: GitBranchItem[];
 }

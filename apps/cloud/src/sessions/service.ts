@@ -27,6 +27,7 @@ import { and, asc, desc, eq, gt, inArray, ne } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import { buildDynamicPortableHandoff } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
+import { sliceUtf8Bytes } from './wireProjection.js';
 import {
   artifacts,
   executorSwitches,
@@ -47,18 +48,44 @@ import type { HostHub } from '../hosts/hub.js';
 import { searchHostWorkspaceFiles } from '../skills/routes.js';
 import type { TaskService } from '../tasks/service.js';
 
-export function formatPromptWithChips(prompt: string, chips?: ComposerChipPayload[]): string {
+const TEXT_ATTACHMENT_EXT_RE = /\.(?:txt|md|log|json|csv|ts|tsx|js|py|go)$/i;
+const MAX_SAVED_TEXT_ATTACHMENT_BYTES = 64 * 1024;
+
+export function formatPromptWithChips(
+  prompt: string,
+  chips?: ComposerChipPayload[],
+  harness?: HarnessKind,
+): string {
   const cleanPrompt = prompt.trim();
   if (!Array.isArray(chips) || chips.length === 0) return cleanPrompt;
 
+  const skillTokens: string[] = [];
   const contextLines: string[] = [];
   for (const ch of chips) {
     if (!ch || !ch.label) continue;
-    if (ch.kind === 'file') {
+    if (ch.kind === 'skill') {
+      const rawName = (ch.value || ch.label).trim().replace(/^[/\$]+/, '');
+      if (rawName) {
+        skillTokens.push(harness === 'codex' ? `$${rawName}` : `/${rawName}`);
+      }
+    } else if (ch.kind === 'file') {
       const target = ch.value || ch.label.replace(/^@/, '');
       contextLines.push(`- 引用文件: \`${target}\``);
+    } else if (ch.kind === 'folder') {
+      const target = ch.value || ch.label.replace(/^@/, '');
+      contextLines.push(`- 引用目录: \`${target}\``);
     } else if (ch.kind === 'thread') {
       contextLines.push(`- 关联会话: ${ch.label}${ch.snippet ? ` — ${ch.snippet}` : ''}`);
+    } else if (ch.kind === 'reply') {
+      const body = (ch.snippet || ch.value || ch.label).trim();
+      contextLines.push(`> 回复此前消息：\n> ${body.replace(/\r?\n/g, '\n> ')}`);
+    } else if (ch.kind === 'review_comment') {
+      const body = (ch.value || ch.snippet || '').trim();
+      if (body) {
+        contextLines.push(`- 代码批注 ${ch.label}:\n  ${body.replace(/\r?\n/g, '\n  ')}`);
+      } else {
+        contextLines.push(`- 代码批注 ${ch.label}`);
+      }
     } else if (ch.kind === 'quote' || ch.kind === 'cite') {
       const body = (ch.snippet || ch.value || ch.label).trim();
       contextLines.push(`> ${body.replace(/\r?\n/g, '\n> ')}`);
@@ -66,8 +93,22 @@ export function formatPromptWithChips(prompt: string, chips?: ComposerChipPayloa
       contextLines.push(`- 上下文: ${ch.label}`);
     }
   }
-  if (contextLines.length === 0) return cleanPrompt;
-  return `${contextLines.join('\n')}\n\n${cleanPrompt}`.trim();
+
+  const sections: string[] = [];
+  if (skillTokens.length > 0) {
+    sections.push(skillTokens.join(' '));
+  }
+  if (contextLines.length > 0) {
+    sections.push(contextLines.join('\n'));
+  }
+  if (cleanPrompt) {
+    sections.push(cleanPrompt);
+  }
+  if (sections.length === 0) return cleanPrompt;
+  if (skillTokens.length > 0 && contextLines.length === 0 && cleanPrompt) {
+    return `${skillTokens.join(' ')}\n${cleanPrompt}`.trim();
+  }
+  return sections.join('\n\n').trim();
 }
 
 function formatQueueRow(row: ThreadQueueItemRow): ThreadQueueItemPayload {
@@ -232,6 +273,7 @@ export class SessionService {
     actor: string,
     ip?: string,
     userAgent?: string,
+    chips?: ComposerChipPayload[],
   ): Promise<{ sessionId: string }> {
     const [project] = await this.db
       .select()
@@ -247,11 +289,12 @@ export class SessionService {
         attachments,
         resumeThreadId: latest?.externalThreadId ?? undefined,
         parentSessionId: latest?.id,
+        chips,
       });
       return { sessionId: created.id };
     }
 
-    await this.recordUserMessageEvent(task.hostId, task.id, latest.id, prompt, attachments);
+    await this.recordUserMessageEvent(task.hostId, task.id, latest.id, prompt, attachments, { chips });
 
     try {
       await this.hub.requestHost(
@@ -516,9 +559,9 @@ export class SessionService {
     const attachments = Array.isArray(nextItem.attachmentsJson)
       ? (nextItem.attachmentsJson as AttachmentPayload[])
       : undefined;
-    const composedPrompt = formatPromptWithChips(nextItem.prompt, chips);
+    const composedPrompt = formatPromptWithChips(nextItem.prompt, chips, task.harness as HarnessKind);
 
-    await this.sendMessage(task, composedPrompt, attachments, actor, ip, userAgent);
+    await this.sendMessage(task, composedPrompt, attachments, actor, ip, userAgent, chips);
     return true;
   }
 
@@ -551,7 +594,7 @@ export class SessionService {
       .limit(1);
     if (!project) throw new Error('Project not found');
 
-    const composedPrompt = formatPromptWithChips(prompt, chips);
+    const composedPrompt = formatPromptWithChips(prompt, chips, task.harness as HarnessKind);
     const latest = await this.getLatestSession(task.id);
 
     if (
@@ -1051,6 +1094,7 @@ export class SessionService {
       attachments?: AttachmentPayload[];
       chips?: ComposerChipPayload[];
       targetContextWindowTokens?: number;
+      forceFreshSession?: boolean;
       actor: string;
       ip?: string;
       userAgent?: string;
@@ -1094,7 +1138,9 @@ export class SessionService {
     ]);
 
     const reason = opts.reason?.trim() || 'Manual or quota-triggered cross-executor switch';
-    const followUp = opts.followUpPrompt ? formatPromptWithChips(opts.followUpPrompt, opts.chips) : undefined;
+    const followUp = opts.followUpPrompt
+      ? formatPromptWithChips(opts.followUpPrompt, opts.chips, opts.targetHarness)
+      : undefined;
 
     const handoff = buildDynamicPortableHandoff({
       task,
@@ -1110,7 +1156,7 @@ export class SessionService {
         payloadJson: e.payloadJson,
         createdAt: e.createdAt,
       })),
-      priorSessions,
+      priorSessions: opts.forceFreshSession ? [] : priorSessions,
       diffFiles: Array.isArray(diffSummary.files)
         ? (diffSummary.files as Array<{ path?: string; additions?: number; deletions?: number }>)
         : [],
@@ -1153,7 +1199,7 @@ export class SessionService {
       effort: nextEffort,
       initialPrompt: handoffPrompt,
       attachments: opts.attachments,
-      resumeThreadId: handoff.resumeExternalThreadId,
+      resumeThreadId: opts.forceFreshSession ? undefined : handoff.resumeExternalThreadId,
       parentSessionId: prevSession?.id,
       handoffSummary: handoffMarkdown,
       chips: opts.chips,
@@ -1224,6 +1270,223 @@ export class SessionService {
     };
   }
 
+  async resetContext(
+    task: TaskRow,
+    taskService: TaskService,
+    opts: {
+      action: 'compact' | 'clear';
+      actor: string;
+      ip?: string;
+      userAgent?: string;
+    },
+  ): Promise<{
+    ok: true;
+    action: 'compact' | 'clear';
+    sessionId?: string;
+    estimatedTokens?: number;
+  }> {
+    let sessionId: string | undefined;
+    let estimatedTokens: number | undefined;
+
+    if (opts.action === 'compact') {
+      const switched = await this.switchExecutor(task, taskService, {
+        targetHarness: task.harness as HarnessKind,
+        targetModel: task.model,
+        targetEffort: task.effort,
+        forceFreshSession: true,
+        reason: '上下文压缩 (/compact)',
+        actor: opts.actor,
+        ip: opts.ip,
+        userAgent: opts.userAgent,
+      });
+      sessionId = switched.sessionId;
+      estimatedTokens = switched.estimatedTokens;
+    } else {
+      await this.interruptTask(task, opts.actor);
+      await this.db
+        .update(sessions)
+        .set({
+          status: 'completed',
+          externalThreadId: null,
+          endedAt: new Date(),
+        })
+        .where(eq(sessions.taskId, task.id));
+      await this.db
+        .update(tasks)
+        .set({ status: 'review', updatedAt: new Date() })
+        .where(eq(tasks.id, task.id));
+    }
+
+    const boundaryText =
+      opts.action === 'compact'
+        ? '上下文已压缩为 16k 便携摘要'
+        : '上下文已清空，下一条消息将开启全新会话';
+    const virtualSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
+    const boundaryPayload: Record<string, unknown> = {
+      kind: 'context_boundary',
+      action: opts.action,
+      text: boundaryText,
+    };
+    await this.db.insert(hostEvents).values({
+      id: `cev_${crypto.randomUUID().replace(/-/g, '')}`,
+      hostId: task.hostId,
+      seq: virtualSeq,
+      sessionId: sessionId ?? null,
+      taskId: task.id,
+      eventType: 'status',
+      payloadJson: boundaryPayload,
+    });
+    this.hub.broadcastToClients(
+      createWSFrame('host.event', {
+        seq: virtualSeq,
+        hostId: task.hostId,
+        sessionId: sessionId ?? undefined,
+        taskId: task.id,
+        eventType: 'status',
+        ts: new Date().toISOString(),
+        payload: boundaryPayload,
+      }),
+    );
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId: task.id,
+        contextAction: opts.action,
+      }),
+    );
+
+    await recordAudit(this.db, {
+      actor: opts.actor,
+      action: `task.context.${opts.action}`,
+      targetType: 'task',
+      targetId: task.id,
+      detail: { action: opts.action, sessionId, estimatedTokens },
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+
+    return { ok: true, action: opts.action, sessionId, estimatedTokens };
+  }
+
+  async forkTask(
+    task: TaskRow,
+    taskService: TaskService,
+    opts: {
+      fromEventId?: string;
+      title?: string;
+      actor: string;
+      ip?: string;
+      userAgent?: string;
+    },
+  ): Promise<TaskRow> {
+    const allEvents = await this.db
+      .select()
+      .from(hostEvents)
+      .where(eq(hostEvents.taskId, task.id))
+      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+
+    let slice = allEvents;
+    if (opts.fromEventId) {
+      const startIdx = allEvents.findIndex((e) => e.id === opts.fromEventId);
+      if (startIdx >= 0) {
+        let endIdx = startIdx + 1;
+        while (endIdx < allEvents.length) {
+          const ev = allEvents[endIdx];
+          const p = (ev.payloadJson ?? {}) as Record<string, unknown>;
+          if (ev.eventType === 'message' && p.role === 'user') {
+            break;
+          }
+          endIdx++;
+        }
+        slice = allEvents.slice(0, endIdx);
+      }
+    }
+
+    const lastSliceEvent = slice[slice.length - 1];
+    const cutoffMs = lastSliceEvent
+      ? lastSliceEvent.createdAt instanceof Date
+        ? lastSliceEvent.createdAt.getTime()
+        : Date.parse(String(lastSliceEvent.createdAt))
+      : Number.POSITIVE_INFINITY;
+
+    const allCheckpoints = await this.db
+      .select()
+      .from(threadCheckpoints)
+      .where(eq(threadCheckpoints.taskId, task.id))
+      .orderBy(desc(threadCheckpoints.turnSeq));
+    const matchedCheckpoint = allCheckpoints.find((cp) => {
+      const ts = cp.createdAt instanceof Date ? cp.createdAt.getTime() : Date.parse(String(cp.createdAt));
+      return Number.isFinite(ts) && ts <= cutoffMs;
+    });
+
+    const baseBranch = matchedCheckpoint?.refName || task.branchName || task.baseBranch || 'main';
+    const handoff = buildDynamicPortableHandoff({
+      task,
+      fromHarness: task.harness,
+      toHarness: task.harness,
+      events: slice.map((e) => ({
+        id: e.id,
+        seq: Number(e.seq),
+        sessionId: e.sessionId,
+        eventType: e.eventType,
+        payloadJson: e.payloadJson,
+        createdAt: e.createdAt,
+      })),
+      priorSessions: [],
+      diffFiles: [],
+      reason: 'Fork',
+    });
+
+    const baseTitle = (opts.title?.trim() || task.title).replace(/\s*·\s*Fork$/i, '').slice(0, 180);
+    const description = [
+      `你正在从历史会话「${task.title}」（${task.id}）分叉出的全新独立 Worktree 中继续工作。`,
+      '',
+      handoff.markdown,
+      '',
+      '请复述当前进展与下一步，然后等待新指令。',
+    ].join('\n');
+
+    const forked = await taskService.createTask({
+      projectId: task.projectId,
+      title: `${baseTitle} · Fork`,
+      description,
+      mode: 'worktree',
+      baseBranch,
+      harness: task.harness as HarnessKind,
+      model: task.model,
+      effort: task.effort,
+      permissionLevel: task.permissionLevel as PermissionLevel,
+      source: 'fork',
+      sourceRefJson: {
+        forkedFrom: {
+          taskId: task.id,
+          title: task.title,
+          eventId: opts.fromEventId ?? null,
+          checkpointTurnSeq: matchedCheckpoint?.turnSeq ?? null,
+        },
+      },
+      actor: opts.actor,
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+
+    await recordAudit(this.db, {
+      actor: opts.actor,
+      action: 'task.forked',
+      targetType: 'task',
+      targetId: forked.id,
+      detail: {
+        sourceTaskId: task.id,
+        fromEventId: opts.fromEventId ?? null,
+        baseBranch,
+        checkpointTurnSeq: matchedCheckpoint?.turnSeq ?? null,
+      },
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+
+    return forked;
+  }
+
   private async recordUserMessageEvent(
     hostId: string,
     taskId: string,
@@ -1237,13 +1500,29 @@ export class SessionService {
     const savedAttachments =
       Array.isArray(attachments) && attachments.length > 0
         ? attachments.slice(0, 8).map((att) => {
-            const isImg = att.mimeType.toLowerCase().startsWith('image/');
+            const lowMime = att.mimeType.toLowerCase();
+            const isImg = lowMime.startsWith('image/');
             if (isImg && att.dataBase64 && att.dataBase64.length <= 5_500_000) {
               return {
                 name: att.name,
                 mimeType: att.mimeType,
                 dataUrl: `data:${att.mimeType};base64,${att.dataBase64}`,
               };
+            }
+            const isText = lowMime.startsWith('text/') || TEXT_ATTACHMENT_EXT_RE.test(att.name);
+            if (isText && att.dataBase64) {
+              try {
+                const decoded = Buffer.from(att.dataBase64, 'base64').toString('utf8');
+                const sliced = sliceUtf8Bytes(decoded, MAX_SAVED_TEXT_ATTACHMENT_BYTES);
+                return {
+                  name: att.name,
+                  mimeType: att.mimeType,
+                  textContent: sliced.text,
+                  ...(sliced.truncated ? { textTruncated: true } : {}),
+                };
+              } catch {
+                // fall through to metadata-only
+              }
             }
             return {
               name: att.name,

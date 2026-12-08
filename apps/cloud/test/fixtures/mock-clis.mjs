@@ -298,6 +298,157 @@ function runClaude() {
         return;
       }
 
+      if (text.includes('[RICH_TURN]')) {
+        fs.writeFileSync(
+          path.join(process.cwd(), 'claude_rich.txt'),
+          'export const richTurn = true;\nexport const lineTwo = "verified";\nexport const lineThree = "ok";\n',
+        );
+        const longPlan = [
+          '# 阶段性实施计划：时间线与输入框体验升级',
+          '',
+          '## 1. 目标范围',
+          '- 补齐时间线时序归位、智能贴底与 ⌘F 搜索',
+          '- 补齐消息级复制/回复/回退重编/分叉操作',
+          '- 补齐结构化 Todo、问答卡、计划卡与 Mermaid 渲染',
+          '',
+          '## 2. 实施步骤',
+          ...Array.from({ length: 24 }, (_, idx) => `${idx + 1}. 步骤 ${idx + 1}：核验组件交互、样式主题与边界测试`),
+        ].join('\n');
+
+        send({
+          type: 'assistant',
+          session_id: sessionId,
+          message: {
+            content: [
+              {
+                type: 'thinking',
+                thinking: '**分析需求**\n正在梳理 tuilan-demo 架构并生成结构化 Todo、文件修改与验收计划。',
+              },
+              {
+                type: 'tool_use',
+                id: 'tu_rich_todo',
+                name: 'TodoWrite',
+                input: {
+                  todos: [
+                    { content: '梳理目录结构与入口文件', status: 'completed' },
+                    { content: '写入 claude_rich.txt 示例改动', status: 'in_progress', activeForm: '正在写入 claude_rich.txt' },
+                    { content: '补充回归单测与视觉验收', status: 'pending' },
+                  ],
+                },
+              },
+              {
+                type: 'tool_use',
+                id: 'tu_rich_edit',
+                name: 'Edit',
+                input: {
+                  file_path: 'claude_rich.txt',
+                  old_string: 'export const richTurn = false;',
+                  new_string: 'export const richTurn = true;\nexport const lineTwo = "verified";\nexport const lineThree = "ok";',
+                },
+              },
+              {
+                type: 'tool_use',
+                id: 'tu_rich_question',
+                name: 'AskUserQuestion',
+                input: {
+                  questions: [
+                    {
+                      header: '发布策略',
+                      question: '本次验收通过后选择哪种发布方式？',
+                      multiSelect: false,
+                      options: [
+                        { label: '立即全量上线', description: '直接构建镜像并重启生产容器' },
+                        { label: '先灰度观察', description: '保留旧版本回滚路径' },
+                      ],
+                    },
+                    {
+                      header: '验收范围',
+                      question: '需要重点复核哪些主题与断点？（可多选）',
+                      multiSelect: true,
+                      options: [
+                        { label: '暗色主题', description: '默认 Monochrome Dark' },
+                        { label: '亮色主题', description: 'Quiet Light 对比度' },
+                        { label: '390px 窄屏', description: '移动端与侧栏挤压无溢出' },
+                      ],
+                    },
+                  ],
+                },
+              },
+              {
+                type: 'tool_use',
+                id: 'tu_rich_plan',
+                name: 'ExitPlanMode',
+                input: {
+                  plan: longPlan,
+                },
+              },
+              {
+                type: 'text',
+                text: [
+                  '已完成富文本验收样本生成，可点击 `src/index.ts:3` 直接定位到第 3 行查看入口代码。',
+                  '',
+                  '```mermaid',
+                  'graph TD',
+                  '  A[用户输入] --> B[结构化时间线]',
+                  '  B --> C[检查点与Diff]',
+                  '```',
+                  '',
+                  '```ts',
+                  'export function verifyRichTimeline(step: number): string {',
+                  '  const status = step > 0 ? "PASS" : "PENDING";',
+                  '  return `timeline:${step}:${status}`;',
+                  '}',
+                  '```',
+                ].join('\n'),
+              },
+            ],
+          },
+        });
+        send({
+          type: 'result',
+          session_id: sessionId,
+          is_error: false,
+          usage: {
+            input_tokens: 12400,
+            cache_creation_input_tokens: 4200,
+            cache_read_input_tokens: 18600,
+            output_tokens: 1950,
+          },
+        });
+        return;
+      }
+
+      if (text.includes('[SLOW]')) {
+        send({
+          type: 'assistant',
+          session_id: sessionId,
+          message: {
+            content: [
+              {
+                type: 'thinking',
+                thinking: '**执行长耗时排查**\n正在等待后台编译与回归检查完成…',
+              },
+            ],
+          },
+        });
+        setTimeout(() => {
+          send({
+            type: 'assistant',
+            session_id: sessionId,
+            message: {
+              content: [{ type: 'text', text: `慢速任务已完成：${text.slice(0, 80)}` }],
+            },
+          });
+          send({
+            type: 'result',
+            session_id: sessionId,
+            is_error: false,
+            usage: { input_tokens: 3200, output_tokens: 450 },
+          });
+        }, 8000);
+        return;
+      }
+
       if (text.includes('[NEED_APPROVAL]')) {
         const reqId = `cl_req_${crypto.randomBytes(3).toString('hex')}`;
         const origInput = { command: 'git push origin main', description: 'Push feature branch' };

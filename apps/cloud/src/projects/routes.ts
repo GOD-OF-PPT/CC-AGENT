@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import {
   createWSFrame,
+  type GitBranchesListCommand,
+  type GitBranchesListResult,
+  type GitBranchItem,
   type WorktreeApproveSetupCommand,
   type WorktreeConfigInspection,
   type WorktreeFilesCommand,
@@ -15,7 +18,7 @@ import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
-import { hosts, projects } from '../db/schema.js';
+import { hosts, projects, tasks } from '../db/schema.js';
 import type { ExternalSessionService } from '../external/routes.js';
 import type { HostHub } from '../hosts/hub.js';
 import { searchHostWorkspaceFiles } from '../skills/routes.js';
@@ -237,6 +240,57 @@ export function createProjectRoutes(
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
     }
+  });
+
+  // List live local/remote git branches (with fallback to project default + task branches for v0.1 hosts)
+  router.get('/:id/branches', async (c) => {
+    const id = c.req.param('id');
+    const [project] = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
+    if (!project) return c.json({ error: 'Project not found' }, 404);
+
+    if (hub && hub.isHostOnline(project.hostId) && hub.hasHostCapability(project.hostId, 'git.branches')) {
+      try {
+        const res = await hub.requestHost<GitBranchesListResult>(
+          project.hostId,
+          createWSFrame<GitBranchesListCommand>('git.branches.list', {
+            repoPath: project.repoPath,
+            limit: 200,
+          }),
+          10_000,
+        );
+        if (res && Array.isArray(res.branches)) {
+          return c.json({ branches: res.branches, source: 'live' as const });
+        }
+      } catch {
+        // Fall through to DB fallback
+      }
+    }
+
+    const projectTasks = await db
+      .select({ baseBranch: tasks.baseBranch, branchName: tasks.branchName })
+      .from(tasks)
+      .where(eq(tasks.projectId, project.id));
+
+    const seen = new Set<string>();
+    const branches: GitBranchItem[] = [];
+    const pushBranch = (name?: string | null, isCurrent = false) => {
+      const clean = name?.trim();
+      if (!clean || clean.startsWith('refs/') || seen.has(clean)) return;
+      seen.add(clean);
+      branches.push({
+        name: clean,
+        isRemote: clean.includes('/') && clean.startsWith('origin/'),
+        ...(isCurrent ? { isCurrent: true } : {}),
+      });
+    };
+
+    pushBranch(project.defaultBranch || 'main', true);
+    for (const t of projectTasks) {
+      pushBranch(t.baseBranch);
+      pushBranch(t.branchName);
+    }
+
+    return c.json({ branches, source: 'fallback' as const });
   });
 
   // Read-only worktree compatibility config inspection (cc-agent.yaml / orca.yaml / t3.json / .worktreeinclude)

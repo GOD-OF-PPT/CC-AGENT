@@ -621,6 +621,57 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 		if norm, ok := adapters.NormalizeCodexItem(msg.Params); ok {
 			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolResult, norm)
 		}
+	case "turn/plan/updated":
+		var p struct {
+			TurnID   string `json:"turnId"`
+			TurnIDSn string `json:"turn_id"`
+			Plan     []struct {
+				Step   string `json:"step"`
+				Status string `json:"status"`
+			} `json:"plan"`
+		}
+		if json.Unmarshal(msg.Params, &p) == nil && len(p.Plan) > 0 {
+			turnID := strings.TrimSpace(p.TurnID)
+			if turnID == "" {
+				turnID = strings.TrimSpace(p.TurnIDSn)
+			}
+			todos := make([]protocol.ToolTodoItem, 0, len(p.Plan))
+			doneCount := 0
+			for i, step := range p.Plan {
+				if i >= 50 {
+					break
+				}
+				content := strings.TrimSpace(step.Step)
+				if content == "" {
+					continue
+				}
+				st := "pending"
+				switch strings.ToLower(strings.TrimSpace(step.Status)) {
+				case "completed", "done":
+					st = "completed"
+					doneCount++
+				case "inprogress", "in_progress", "running", "active":
+					st = "in_progress"
+				}
+				todos = append(todos, protocol.ToolTodoItem{
+					Content: redact.String(content),
+					Status:  st,
+				})
+			}
+			if len(todos) > 0 {
+				callID := "plan-" + turnID
+				if turnID == "" {
+					callID = "plan-current"
+				}
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, protocol.CanonicalToolEventPayload{
+					ToolName: "update_plan",
+					Category: "plan",
+					Summary:  fmt.Sprintf("更新任务清单 (%d/%d)", doneCount, len(todos)),
+					CallId:   callID,
+					Todos:    todos,
+				})
+			}
+		}
 	case "thread/tokenUsage/updated":
 		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeUsage, json.RawMessage(msg.Params))
 	case "account/rateLimits/updated":

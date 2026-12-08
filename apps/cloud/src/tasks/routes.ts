@@ -28,10 +28,10 @@ import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engi
 import type { TaskService } from './service.js';
 
 const composerChipSchema = z.object({
-  id: z.string().min(1).max(80),
+  id: z.string().min(1).max(160),
   kind: z.string().min(1).max(40),
   label: z.string().min(1).max(300),
-  value: z.string().max(1000).optional(),
+  value: z.string().max(4000).optional(),
   snippet: z.string().max(4000).optional(),
 });
 
@@ -100,6 +100,15 @@ const captureCheckpointSchema = z.object({
 const rewindSchema = z.object({
   turnSeq: z.number().int().min(0),
   restoreFiles: z.boolean().default(false),
+});
+
+const resetContextSchema = z.object({
+  action: z.enum(['compact', 'clear']),
+});
+
+const forkTaskSchema = z.object({
+  fromEventId: z.string().min(1).max(120).optional(),
+  title: z.string().min(1).max(200).optional(),
 });
 
 const switchExecutorSchema = z.object({
@@ -320,7 +329,11 @@ export function createTaskRoutes(
     const [taskSessions, events, taskApprovals, comments, taskArtifacts, switches, queueItems, checkpoints] =
       await Promise.all([
         db.select().from(sessions).where(eq(sessions.taskId, id)).orderBy(asc(sessions.startedAt)),
-        db.select().from(hostEvents).where(eq(hostEvents.taskId, id)).orderBy(asc(hostEvents.seq)),
+        db
+          .select()
+          .from(hostEvents)
+          .where(eq(hostEvents.taskId, id))
+          .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq)),
         db.select().from(approvals).where(eq(approvals.taskId, id)).orderBy(desc(approvals.requestedAt)),
         db.select().from(diffComments).where(eq(diffComments.taskId, id)).orderBy(asc(diffComments.createdAt)),
         db.select().from(artifacts).where(eq(artifacts.taskId, id)).orderBy(desc(artifacts.createdAt)),
@@ -570,7 +583,11 @@ export function createTaskRoutes(
         return c.json(steered);
       }
 
-      const composedPrompt = formatPromptWithChips(parsed.data.prompt, parsed.data.chips);
+      const composedPrompt = formatPromptWithChips(
+        parsed.data.prompt,
+        parsed.data.chips,
+        task.harness as HarnessKind,
+      );
       const res = await sessionService.sendMessage(
         task,
         composedPrompt,
@@ -578,6 +595,7 @@ export function createTaskRoutes(
         auth.user.username,
         getClientIp(c),
         c.req.header('user-agent'),
+        parsed.data.chips,
       );
       return c.json(res);
     } catch (err) {
@@ -896,6 +914,49 @@ export function createTaskRoutes(
       const msg = (err as Error).message;
       const status = msg === 'Checkpoint not found' ? 404 : 400;
       return c.json({ error: msg }, status);
+    }
+  });
+
+  router.post('/:id/context', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    const parsed = resetContextSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid context action payload' }, 400);
+    try {
+      const res = await sessionService.resetContext(task, taskService, {
+        action: parsed.data.action,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 502);
+    }
+  });
+
+  router.post('/:id/fork', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    const parsed = forkTaskSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: 'Invalid fork payload' }, 400);
+    try {
+      const forked = await sessionService.forkTask(task, taskService, {
+        fromEventId: parsed.data.fromEventId,
+        title: parsed.data.title,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(formatTask(forked), 201);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
     }
   });
 

@@ -30,6 +30,11 @@ const PROTECTED_META_KEYS = new Set([
   'omitted',
   'preview',
   'byteSize',
+  'todos',
+  'questions',
+  'planMarkdown',
+  'additions',
+  'deletions',
 ]);
 
 export interface Utf8SliceResult {

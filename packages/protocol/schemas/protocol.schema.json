@@ -89,6 +89,7 @@
       "git.checkpoint.rewind",
       "git.worktree.inspect_config",
       "git.worktree.approve_setup",
+      "git.branches.list",
       "git.response",
       "session.start",
       "session.send",
@@ -442,6 +443,30 @@
         { "name": "permissionLevel", "type": "PermissionLevel", "required": true }
       ]
     },
+    "ToolTodoItem": {
+      "description": "Single todo/plan item parsed from TodoWrite or Codex update_plan.",
+      "fields": [
+        { "name": "content", "type": "string", "required": true },
+        { "name": "status", "type": "string", "required": true },
+        { "name": "activeForm", "type": "string", "required": false }
+      ]
+    },
+    "ToolQuestionOption": {
+      "description": "Single selectable option inside a structured AskUserQuestion prompt.",
+      "fields": [
+        { "name": "label", "type": "string", "required": true },
+        { "name": "description", "type": "string", "required": false }
+      ]
+    },
+    "ToolQuestionItem": {
+      "description": "Structured interactive question emitted by AskUserQuestion.",
+      "fields": [
+        { "name": "question", "type": "string", "required": true },
+        { "name": "header", "type": "string", "required": false },
+        { "name": "multiSelect", "type": "boolean", "required": false },
+        { "name": "options", "type": "ToolQuestionOption[]", "required": true }
+      ]
+    },
     "CanonicalToolEventPayload": {
       "description": "Normalized tool execution event emitted across all CLI adapters and transcript parsers.",
       "fields": [
@@ -456,7 +481,12 @@
         { "name": "isError", "type": "boolean", "required": false },
         { "name": "outputOmitted", "type": "boolean", "required": false },
         { "name": "outputByteSize", "type": "integer", "required": false },
-        { "name": "detailEventSeq", "type": "integer", "required": false }
+        { "name": "detailEventSeq", "type": "integer", "required": false },
+        { "name": "todos", "type": "ToolTodoItem[]", "required": false },
+        { "name": "questions", "type": "ToolQuestionItem[]", "required": false },
+        { "name": "planMarkdown", "type": "string", "required": false },
+        { "name": "additions", "type": "integer", "required": false },
+        { "name": "deletions", "type": "integer", "required": false }
       ]
     },
     "CommandOutputDeltaPayload": {
@@ -823,6 +853,28 @@
       "fields": [
         { "name": "taskId", "type": "string", "required": true },
         { "name": "checkpoint", "type": "ThreadCheckpointPayload", "required": true }
+      ]
+    },
+    "GitBranchItem": {
+      "description": "Local or remote Git branch reference returned by git.branches.list.",
+      "fields": [
+        { "name": "name", "type": "string", "required": true },
+        { "name": "isRemote", "type": "boolean", "required": true },
+        { "name": "isCurrent", "type": "boolean", "required": false },
+        { "name": "committedAt", "type": "string", "required": false }
+      ]
+    },
+    "GitBranchesListCommand": {
+      "description": "List local and remote branches sorted by latest committer date.",
+      "fields": [
+        { "name": "repoPath", "type": "string", "required": true },
+        { "name": "limit", "type": "integer", "required": false }
+      ]
+    },
+    "GitBranchesListResult": {
+      "description": "Branches returned by git.branches.list.",
+      "fields": [
+        { "name": "branches", "type": "GitBranchItem[]", "required": true }
       ]
     }
   }

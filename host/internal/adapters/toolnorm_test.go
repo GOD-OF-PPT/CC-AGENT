@@ -51,3 +51,84 @@ func TestNormalizeCodexJSExecInput(t *testing.T) {
 		t.Fatalf("expected running summary label, got %+v", normSummary)
 	}
 }
+
+func TestNormalizeStructuredClaudeAndCodexFileChange(t *testing.T) {
+	// TodoWrite
+	todoNorm := NormalizeClaudeToolUse("tu_todo", "TodoWrite", json.RawMessage(`{
+		"todos": [
+			{"content": "Step 1", "status": "completed"},
+			{"content": "Step 2", "status": "in_progress", "activeForm": "Running step 2"},
+			{"content": "Step 3", "status": "pending"}
+		]
+	}`))
+	if todoNorm.Category != "plan" || len(todoNorm.Todos) != 3 || todoNorm.Summary != "更新任务清单 (1/3)" {
+		t.Fatalf("unexpected TodoWrite norm: %+v", todoNorm)
+	}
+	if todoNorm.Todos[1].ActiveForm != "Running step 2" {
+		t.Fatalf("expected activeForm preserved, got %+v", todoNorm.Todos[1])
+	}
+
+	// AskUserQuestion
+	qNorm := NormalizeClaudeToolUse("tu_q", "AskUserQuestion", json.RawMessage(`{
+		"questions": [
+			{
+				"header": "Database",
+				"question": "Which engine should we use?",
+				"multiSelect": false,
+				"options": [
+					{"label": "Postgres", "description": "Relational"},
+					{"label": "SQLite", "description": "Embedded"}
+				]
+			}
+		]
+	}`))
+	if qNorm.Category != "question" || len(qNorm.Questions) != 1 || qNorm.Summary != "Which engine should we use?" {
+		t.Fatalf("unexpected AskUserQuestion norm: %+v", qNorm)
+	}
+	if len(qNorm.Questions[0].Options) != 2 || qNorm.Questions[0].Options[0].Label != "Postgres" {
+		t.Fatalf("unexpected options: %+v", qNorm.Questions[0])
+	}
+
+	// ExitPlanMode
+	planNorm := NormalizeClaudeToolUse("tu_plan", "ExitPlanMode", json.RawMessage(`{"plan": "# Migration Plan\n\n1. Step one\n2. Step two"}`))
+	if planNorm.Category != "plan" || planNorm.Summary != "提交实施计划" || planNorm.PlanMarkdown == "" {
+		t.Fatalf("unexpected ExitPlanMode norm: %+v", planNorm)
+	}
+
+	// Edit additions/deletions
+	editNorm := NormalizeClaudeToolUse("tu_edit", "Edit", json.RawMessage(`{
+		"file_path": "src/app.ts",
+		"old_string": "const a = 1;\nconst b = 2;",
+		"new_string": "const a = 10;\nconst b = 20;\nconst c = 30;"
+	}`))
+	if editNorm.Additions != 3 || editNorm.Deletions != 2 {
+		t.Fatalf("expected +3/-2 for Edit, got +%d/-%d", editNorm.Additions, editNorm.Deletions)
+	}
+
+	// Write additions
+	writeNorm := NormalizeClaudeToolUse("tu_write", "Write", json.RawMessage(`{
+		"file_path": "src/new.ts",
+		"content": "line1\nline2\n"
+	}`))
+	if writeNorm.Additions != 2 || writeNorm.Deletions != 0 {
+		t.Fatalf("expected +2/-0 for Write, got +%d/-%d", writeNorm.Additions, writeNorm.Deletions)
+	}
+
+	// Codex fileChange diff stats
+	fcNorm, ok := NormalizeCodexItem(json.RawMessage(`{
+		"item": {
+			"id": "fc_1",
+			"type": "fileChange",
+			"status": "completed",
+			"changes": [
+				{
+					"path": "src/foo.ts",
+					"diff": "--- a/src/foo.ts\n+++ b/src/foo.ts\n@@ -1,2 +1,3 @@\n-old1\n+new1\n+new2\n context"
+				}
+			]
+		}
+	}`))
+	if !ok || fcNorm.Category != "edit" || fcNorm.FilePath != "src/foo.ts" || fcNorm.Additions != 2 || fcNorm.Deletions != 1 {
+		t.Fatalf("unexpected codex fileChange norm: %+v", fcNorm)
+	}
+}

@@ -186,6 +186,7 @@ const (
 	WSFrameTypeGitCheckpointRewind WSFrameType = "git.checkpoint.rewind"
 	WSFrameTypeGitWorktreeInspectConfig WSFrameType = "git.worktree.inspect_config"
 	WSFrameTypeGitWorktreeApproveSetup WSFrameType = "git.worktree.approve_setup"
+	WSFrameTypeGitBranchesList WSFrameType = "git.branches.list"
 	WSFrameTypeGitResponse WSFrameType = "git.response"
 	WSFrameTypeSessionStart WSFrameType = "session.start"
 	WSFrameTypeSessionSend WSFrameType = "session.send"
@@ -254,6 +255,7 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeGitCheckpointRewind,
 	WSFrameTypeGitWorktreeInspectConfig,
 	WSFrameTypeGitWorktreeApproveSetup,
+	WSFrameTypeGitBranchesList,
 	WSFrameTypeGitResponse,
 	WSFrameTypeSessionStart,
 	WSFrameTypeSessionSend,
@@ -573,6 +575,27 @@ type SessionSetPermissionCommand struct {
 	PermissionLevel PermissionLevel `json:"permissionLevel"`
 }
 
+// ToolTodoItem: Single todo/plan item parsed from TodoWrite or Codex update_plan.
+type ToolTodoItem struct {
+	Content string `json:"content"`
+	Status string `json:"status"`
+	ActiveForm string `json:"activeForm,omitempty"`
+}
+
+// ToolQuestionOption: Single selectable option inside a structured AskUserQuestion prompt.
+type ToolQuestionOption struct {
+	Label string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// ToolQuestionItem: Structured interactive question emitted by AskUserQuestion.
+type ToolQuestionItem struct {
+	Question string `json:"question"`
+	Header string `json:"header,omitempty"`
+	MultiSelect bool `json:"multiSelect,omitempty"`
+	Options []ToolQuestionOption `json:"options"`
+}
+
 // CanonicalToolEventPayload: Normalized tool execution event emitted across all CLI adapters and transcript parsers.
 type CanonicalToolEventPayload struct {
 	ToolName string `json:"toolName"`
@@ -587,6 +610,11 @@ type CanonicalToolEventPayload struct {
 	OutputOmitted bool `json:"outputOmitted,omitempty"`
 	OutputByteSize int64 `json:"outputByteSize,omitempty"`
 	DetailEventSeq int64 `json:"detailEventSeq,omitempty"`
+	Todos []ToolTodoItem `json:"todos,omitempty"`
+	Questions []ToolQuestionItem `json:"questions,omitempty"`
+	PlanMarkdown string `json:"planMarkdown,omitempty"`
+	Additions int64 `json:"additions,omitempty"`
+	Deletions int64 `json:"deletions,omitempty"`
 }
 
 // CommandOutputDeltaPayload: Side-channel coalesced live command output delta bypassing host_events persistence.
@@ -915,4 +943,23 @@ type ThreadCheckpointPayload struct {
 type ThreadCheckpointCreatedEvent struct {
 	TaskID string `json:"taskId"`
 	Checkpoint ThreadCheckpointPayload `json:"checkpoint"`
+}
+
+// GitBranchItem: Local or remote Git branch reference returned by git.branches.list.
+type GitBranchItem struct {
+	Name string `json:"name"`
+	IsRemote bool `json:"isRemote"`
+	IsCurrent bool `json:"isCurrent,omitempty"`
+	CommittedAt string `json:"committedAt,omitempty"`
+}
+
+// GitBranchesListCommand: List local and remote branches sorted by latest committer date.
+type GitBranchesListCommand struct {
+	RepoPath string `json:"repoPath"`
+	Limit int64 `json:"limit,omitempty"`
+}
+
+// GitBranchesListResult: Branches returned by git.branches.list.
+type GitBranchesListResult struct {
+	Branches []GitBranchItem `json:"branches"`
 }

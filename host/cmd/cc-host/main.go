@@ -36,7 +36,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.3.0"
+const HostVersion = "0.3.1"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -50,6 +50,8 @@ var HostCapabilities = []string{
 	"session.steer",
 	"git.checkpoints",
 	"worktree.config",
+	"git.branches",
+	"tool.structured",
 }
 
 func main() {
@@ -383,7 +385,8 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 				protocol.WSFrameTypeGitCheckpointDiff,
 				protocol.WSFrameTypeGitCheckpointRewind,
 				protocol.WSFrameTypeGitWorktreeInspectConfig,
-				protocol.WSFrameTypeGitWorktreeApproveSetup:
+				protocol.WSFrameTypeGitWorktreeApproveSetup,
+				protocol.WSFrameTypeGitBranchesList:
 				handleGitCommand(client, cfg.HostID, frame)
 			case protocol.WSFrameTypeSessionStart,
 				protocol.WSFrameTypeSessionSend,
@@ -748,6 +751,15 @@ func handleGitCommand(client *transport.Client, hostID string, frame protocol.WS
 			return
 		}
 		res, err := gitops.ApproveWorktreeSetup(cmd.RepoPath, cmd.SetupHash)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitBranchesList:
+		var cmd protocol.GitBranchesListCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.ListBranches(cmd.RepoPath, int(cmd.Limit))
 		sendResp(err == nil, res, err)
 	}
 }

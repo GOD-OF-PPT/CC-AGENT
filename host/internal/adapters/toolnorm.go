@@ -5,10 +5,61 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"cc-agent/host/internal/protocol"
 	"cc-agent/host/internal/redact"
 )
+
+const maxPlanMarkdownBytes = 16 * 1024
+
+func countTextLines(s string) int64 {
+	if s == "" {
+		return 0
+	}
+	trimmed := strings.TrimSuffix(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	if trimmed == "" {
+		return 0
+	}
+	return int64(strings.Count(trimmed, "\n") + 1)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	b := []byte(s)
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(b[end]) {
+		end--
+	}
+	return string(b[:end])
+}
+
+func normalizeTodoStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "completed", "done":
+		return "completed"
+	case "in_progress", "inprogress", "running", "active":
+		return "in_progress"
+	default:
+		return "pending"
+	}
+}
+
+func countDiffLineStats(diff string) (additions int64, deletions int64) {
+	if diff == "" {
+		return 0, 0
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(diff, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
+			additions++
+		} else if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
+			deletions++
+		}
+	}
+	return additions, deletions
+}
 
 var (
 	jsCmdRe  = regexp.MustCompile(`(?:cmd|command|CommandLine)\s*:\s*["'\x60]([^"'\x60\r\n]{2,200})["'\x60]`)
@@ -126,6 +177,35 @@ func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload
 			}
 		}
 	}
+	var additions int64
+	var deletions int64
+	if lowType == "filechange" || lowType == "file_change" {
+		category = "edit"
+		if rawChanges, ok := item["changes"].([]any); ok {
+			for _, entry := range rawChanges {
+				cm, ok := entry.(map[string]any)
+				if !ok {
+					continue
+				}
+				if filePath == "" {
+					if p := extractMapField(cm, "path", "filePath", "file_path"); p != "" {
+						filePath = p
+					}
+				}
+				if diffStr := extractMapField(cm, "diff", "patch"); diffStr != "" {
+					a, d := countDiffLineStats(diffStr)
+					additions += a
+					deletions += d
+				}
+			}
+		}
+		if additions == 0 && deletions == 0 {
+			if diffStr := extractMapField(item, "diff", "patch"); diffStr != "" {
+				additions, deletions = countDiffLineStats(diffStr)
+			}
+		}
+	}
+
 	if cmd != "" {
 		summary = truncateText(cmd, 140)
 		category = "command"
@@ -148,6 +228,8 @@ func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload
 		OutputPreview: truncateText(output, 800),
 		ExitCode:      exitCode,
 		IsError:       isErr,
+		Additions:     additions,
+		Deletions:     deletions,
 	}, true
 }
 
@@ -155,25 +237,172 @@ func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload
 func NormalizeClaudeToolUse(callID, name string, rawInput json.RawMessage) protocol.CanonicalToolEventPayload {
 	var m map[string]any
 	_ = json.Unmarshal(rawInput, &m)
+
+	trimmedName := strings.TrimSpace(name)
+	lowName := strings.ToLower(trimmedName)
+
+	// TodoWrite structured task checklist
+	if lowName == "todowrite" || lowName == "todo_write" {
+		var todos []protocol.ToolTodoItem
+		doneCount := 0
+		if rawTodos, ok := m["todos"].([]any); ok {
+			limit := len(rawTodos)
+			if limit > 50 {
+				limit = 50
+			}
+			for _, item := range rawTodos[:limit] {
+				tm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				content := extractMapField(tm, "content", "step", "title")
+				if content == "" {
+					continue
+				}
+				status := normalizeTodoStatus(extractMapField(tm, "status"))
+				if status == "completed" {
+					doneCount++
+				}
+				todos = append(todos, protocol.ToolTodoItem{
+					Content:    redact.String(content),
+					Status:     status,
+					ActiveForm: redact.String(extractMapField(tm, "activeForm", "active_form")),
+				})
+			}
+		}
+		return protocol.CanonicalToolEventPayload{
+			ToolName: trimmedName,
+			Category: "plan",
+			Summary:  fmt.Sprintf("更新任务清单 (%d/%d)", doneCount, len(todos)),
+			CallId:   callID,
+			Todos:    todos,
+		}
+	}
+
+	// AskUserQuestion structured interactive questions
+	if lowName == "askuserquestion" || lowName == "ask_user_question" {
+		var questions []protocol.ToolQuestionItem
+		if rawQs, ok := m["questions"].([]any); ok {
+			for _, item := range rawQs {
+				qm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				qText := extractMapField(qm, "question", "prompt")
+				if qText == "" {
+					continue
+				}
+				multi, _ := qm["multiSelect"].(bool)
+				if !multi {
+					multi, _ = qm["multi_select"].(bool)
+				}
+				var opts []protocol.ToolQuestionOption
+				if rawOpts, ok := qm["options"].([]any); ok {
+					for _, optItem := range rawOpts {
+						om, ok := optItem.(map[string]any)
+						if !ok {
+							continue
+						}
+						lbl := extractMapField(om, "label", "value")
+						if lbl == "" {
+							continue
+						}
+						opts = append(opts, protocol.ToolQuestionOption{
+							Label:       redact.String(lbl),
+							Description: redact.String(extractMapField(om, "description")),
+						})
+					}
+				}
+				if opts == nil {
+					opts = []protocol.ToolQuestionOption{}
+				}
+				questions = append(questions, protocol.ToolQuestionItem{
+					Question:    redact.String(qText),
+					Header:      redact.String(extractMapField(qm, "header", "title")),
+					MultiSelect: multi,
+					Options:     opts,
+				})
+			}
+		}
+		summary := "等待回答问题"
+		if len(questions) > 0 {
+			summary = truncateText(questions[0].Question, 120)
+		}
+		return protocol.CanonicalToolEventPayload{
+			ToolName:  trimmedName,
+			Category:  "question",
+			Summary:   summary,
+			CallId:    callID,
+			Questions: questions,
+		}
+	}
+
+	// ExitPlanMode proposed implementation plan
+	if lowName == "exitplanmode" || lowName == "exit_plan_mode" {
+		planMd := redact.String(extractMapField(m, "plan", "planMarkdown", "plan_markdown"))
+		planMd = truncateUTF8Bytes(planMd, maxPlanMarkdownBytes)
+		return protocol.CanonicalToolEventPayload{
+			ToolName:     trimmedName,
+			Category:     "plan",
+			Summary:      "提交实施计划",
+			CallId:       callID,
+			PlanMarkdown: planMd,
+		}
+	}
+
 	cmd := redact.String(extractMapField(m, "command", "cmd"))
 	filePath := extractMapField(m, "file_path", "path", "target_file", "pattern")
-	category := classifyToolCategory(name)
-	summary := name
+	category := classifyToolCategory(trimmedName)
+	summary := trimmedName
 	if cmd != "" {
 		summary = truncateText(cmd, 140)
 		category = "command"
 	} else if filePath != "" {
-		summary = fmt.Sprintf("%s · %s", name, truncateText(filePath, 120))
+		summary = fmt.Sprintf("%s · %s", trimmedName, truncateText(filePath, 120))
 	} else if q := extractMapField(m, "query", "pattern", "description"); q != "" {
-		summary = fmt.Sprintf("%s · %s", name, truncateText(q, 120))
+		summary = fmt.Sprintf("%s · %s", trimmedName, truncateText(q, 120))
 	}
+
+	var additions int64
+	var deletions int64
+	switch lowName {
+	case "edit":
+		if newStr, ok := m["new_string"].(string); ok {
+			additions = countTextLines(newStr)
+		}
+		if oldStr, ok := m["old_string"].(string); ok {
+			deletions = countTextLines(oldStr)
+		}
+	case "multiedit", "multi_edit":
+		if rawEdits, ok := m["edits"].([]any); ok {
+			for _, ed := range rawEdits {
+				em, ok := ed.(map[string]any)
+				if !ok {
+					continue
+				}
+				if newStr, ok := em["new_string"].(string); ok {
+					additions += countTextLines(newStr)
+				}
+				if oldStr, ok := em["old_string"].(string); ok {
+					deletions += countTextLines(oldStr)
+				}
+			}
+		}
+	case "write":
+		if contentStr, ok := m["content"].(string); ok {
+			additions = countTextLines(contentStr)
+		}
+	}
+
 	return protocol.CanonicalToolEventPayload{
-		ToolName: name,
-		Category: category,
-		Summary:  summary,
-		CallId:   callID,
-		Command:  truncateText(cmd, 400),
-		FilePath: filePath,
+		ToolName:  trimmedName,
+		Category:  category,
+		Summary:   summary,
+		CallId:    callID,
+		Command:   truncateText(cmd, 400),
+		FilePath:  filePath,
+		Additions: additions,
+		Deletions: deletions,
 	}
 }
 
