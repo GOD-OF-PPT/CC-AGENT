@@ -1,6 +1,48 @@
 import { useEffect, useId, useState } from 'react';
 
+interface MermaidGlobalApi {
+  initialize: (config: Record<string, unknown>) => void;
+  render: (id: string, text: string) => Promise<{ svg: string }>;
+}
+
+declare global {
+  interface Window {
+    mermaid?: MermaidGlobalApi;
+  }
+}
+
 let renderSeq = 0;
+let mermaidLoadPromise: Promise<MermaidGlobalApi> | null = null;
+
+function loadMermaidRuntime(): Promise<MermaidGlobalApi> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Mermaid 渲染需要浏览器环境'));
+  }
+  if (window.mermaid) return Promise.resolve(window.mermaid);
+  if (mermaidLoadPromise) return mermaidLoadPromise;
+
+  mermaidLoadPromise = new Promise<MermaidGlobalApi>((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = '/vendor/mermaid.min.js';
+    script.async = true;
+    script.onload = () => {
+      if (window.mermaid) {
+        resolve(window.mermaid);
+      } else {
+        mermaidLoadPromise = null;
+        reject(new Error('Mermaid 运行时已加载但未暴露 window.mermaid'));
+      }
+    };
+    script.onerror = () => {
+      mermaidLoadPromise = null;
+      script.remove();
+      reject(new Error('加载 /vendor/mermaid.min.js 失败'));
+    };
+    document.head.appendChild(script);
+  });
+
+  return mermaidLoadPromise;
+}
 
 function detectIsLightTheme(): boolean {
   if (typeof document === 'undefined') return false;
@@ -39,10 +81,9 @@ export function MermaidBlock({ code }: { code: string }) {
     const safePrefix = reactId.replace(/[^a-zA-Z0-9_-]/g, '');
     const diagramId = `cc-mmd-${safePrefix}-${++renderSeq}`;
 
-    void import('mermaid')
-      .then(async (mod) => {
+    void loadMermaidRuntime()
+      .then(async (mermaid) => {
         if (cancelled) return;
-        const mermaid = mod.default;
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: 'strict',

@@ -26,6 +26,7 @@ COPY packages/protocol ./packages/protocol
 COPY apps/cloud ./apps/cloud
 COPY apps/web ./apps/web
 
+ENV NODE_OPTIONS="--max-old-space-size=768"
 RUN pnpm build
 
 FROM node:22-alpine AS runner
