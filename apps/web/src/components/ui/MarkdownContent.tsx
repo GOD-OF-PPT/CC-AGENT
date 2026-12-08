@@ -1,6 +1,14 @@
 import { Fragment, useState, type ReactNode } from 'react';
 import { parseFileLineRef, type ParsedFileLineRef } from '../../features/workbench/timeline/timelineModel';
 import { CodeHighlight } from './CodeHighlight';
+import {
+  CheckIcon,
+  CopyIcon,
+  FileCodeIcon,
+  ImageIcon,
+  PlayIcon,
+  WrapTextIcon,
+} from './icons';
 import { MermaidBlock } from './MermaidBlock';
 
 export { parseFileLineRef };
@@ -9,6 +17,28 @@ interface MarkdownContentProps {
   text: string;
   onOpenFilePath?: (filePath: string, line?: number) => void;
   onZoomImage?: (src: string, alt?: string) => void;
+  onRunCommandInTerminal?: (command: string) => void;
+}
+
+const SHELL_LANG_RE = /^(?:sh|bash|zsh|fish|shell|powershell|pwsh)$/i;
+
+export function parseCodeFenceHeader(rawInfo: string): { lang: string; title?: string } {
+  const trimmed = rawInfo.trim();
+  if (!trimmed) return { lang: '' };
+  const langMatch = trimmed.match(/^([a-zA-Z0-9_+-]+)(?:\s+(.*))?$/);
+  if (!langMatch) return { lang: trimmed };
+  const lang = langMatch[1] ?? '';
+  const rest = (langMatch[2] ?? '').trim();
+  if (!rest) return { lang };
+  const titleAttr = rest.match(/title=(?:"([^"]+)"|'([^']+)'|(\S+))/i);
+  if (titleAttr) {
+    const title = (titleAttr[1] || titleAttr[2] || titleAttr[3] || '').trim();
+    return title ? { lang, title } : { lang };
+  }
+  if (!rest.includes('=') && rest.length <= 120) {
+    return { lang, title: rest };
+  }
+  return { lang };
 }
 
 function extractClickableFileRef(codeText: string): ParsedFileLineRef | null {
@@ -73,9 +103,9 @@ function renderInline(
   depth = 0,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
-  // Tokenize Markdown images, inline code, bold, strikethrough, ANY [label](target) link, and bare URLs
+  // Tokenize Markdown images, inline code, bold, italic, strikethrough, balanced [label](target) links, and bare URLs
   const tokenRe =
-    /(!\[[^\]]*\]\([^)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\[[^\]\n]+\]\([^)\s]+\)|https?:\/\/[^\s)<>]+)/g;
+    /(!\[[^\]]*\]\((?:[^()\s]|\([^()\s]*\))+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*(?!\s)([^*\n]+?)(?<!\s)\*|\[(?:[^[\]\n]|\[[^[\]\n]*\])+\]\((?:[^()\s]|\([^()\s]*\))+\)|https?:\/\/[^\s<>]+)/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -87,7 +117,7 @@ function renderInline(
     const tok = match[0];
 
     if (tok.startsWith('![')) {
-      const im = tok.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+      const im = tok.match(/^!\[([^\]]*)\]\((.+)\)$/);
       if (im) {
         const alt = im[1] || '图片';
         const src = im[2].trim();
@@ -113,7 +143,7 @@ function renderInline(
               onClick={() => onOpenFilePath?.(clean)}
               title={`点击在右侧预览图片：${clean}`}
             >
-              <span aria-hidden="true">🖼</span>
+              <ImageIcon size={12} />
               <span>{alt || clean}</span>
             </button>,
           );
@@ -146,7 +176,7 @@ function renderInline(
               title={`点击在右侧文件预览中打开 ${fileCandidate.path}${fileCandidate.line ? ` 第 ${fileCandidate.line} 行` : ''}`}
               onClick={() => onOpenFilePath(fileCandidate.path, fileCandidate.line)}
             >
-              <span aria-hidden="true">{isImgFile ? '🖼' : '📄'}</span>
+              {isImgFile ? <ImageIcon size={12} /> : <FileCodeIcon size={12} />}
               <span>{inner}</span>
             </button>,
           );
@@ -161,7 +191,7 @@ function renderInline(
     } else if (tok.startsWith('**') && tok.endsWith('**')) {
       const inner = tok.slice(2, -2);
       nodes.push(
-        <strong key={`${keyPrefix}-b-${idx++}`} style={{ color: 'var(--ink)', fontWeight: 600 }}>
+        <strong key={`${keyPrefix}-b-${idx++}`} className="cc-md-strong">
           {depth < 2 ? renderInline(inner, `${keyPrefix}-b-${idx}`, onOpenFilePath, onZoomImage, depth + 1) : inner}
         </strong>,
       );
@@ -172,8 +202,15 @@ function renderInline(
           {depth < 2 ? renderInline(inner, `${keyPrefix}-del-${idx}`, onOpenFilePath, onZoomImage, depth + 1) : inner}
         </del>,
       );
+    } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
+      const inner = tok.slice(1, -1);
+      nodes.push(
+        <em key={`${keyPrefix}-em-${idx++}`}>
+          {depth < 2 ? renderInline(inner, `${keyPrefix}-em-${idx}`, onOpenFilePath, onZoomImage, depth + 1) : inner}
+        </em>,
+      );
     } else if (tok.startsWith('[')) {
-      const lm = tok.match(/^\[([^\]\n]+)\]\(([^)\s]+)\)$/);
+      const lm = tok.match(/^\[((?:[^[\]\n]|\[[^[\]\n]*\])+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)$/);
       if (lm) {
         const linkLabel = lm[1];
         const linkTarget = lm[2];
@@ -186,11 +223,12 @@ function renderInline(
               rel="noreferrer"
               className="cc-md-link"
             >
-              {linkLabel}
+              {depth < 2 ? renderInline(linkLabel, `${keyPrefix}-la-${idx}`, undefined, onZoomImage, depth + 1) : linkLabel}
             </a>,
           );
         } else {
-          const { display, fullPath, openPath, openLine } = compactLocalLinkLabel(linkLabel, linkTarget);
+          const plainLabel = linkLabel.replace(/^`(.+)`$/, '$1');
+          const { display, fullPath, openPath, openLine } = compactLocalLinkLabel(plainLabel, linkTarget);
           const isImgFile = /\.(?:png|jpg|jpeg|gif|webp|svg)$/i.test(fullPath);
           if (openPath && onOpenFilePath) {
             nodes.push(
@@ -201,7 +239,7 @@ function renderInline(
                 title={`点击在右侧预览：${fullPath}${openLine ? ` (第 ${openLine} 行)` : ''}`}
                 onClick={() => onOpenFilePath(openPath, openLine)}
               >
-                <span aria-hidden="true">{isImgFile ? '🖼' : '📄'}</span>
+                {isImgFile ? <ImageIcon size={12} /> : <FileCodeIcon size={12} />}
                 <span>{display}</span>
               </button>,
             );
@@ -219,17 +257,31 @@ function renderInline(
         }
       }
     } else if (/^https?:\/\//.test(tok)) {
+      // Trim trailing sentence punctuation from bare URLs while preserving balanced closing ')'
+      let url = tok;
+      let trailing = '';
+      while (/[.,;:!?。，；：！？]$/.test(url)) {
+        trailing = url.slice(-1) + trailing;
+        url = url.slice(0, -1);
+      }
+      while (url.endsWith(')') && (url.match(/\(/g)?.length ?? 0) < (url.match(/\)/g)?.length ?? 0)) {
+        trailing = ')' + trailing;
+        url = url.slice(0, -1);
+      }
       nodes.push(
         <a
           key={`${keyPrefix}-a-${idx++}`}
-          href={tok}
+          href={url}
           target="_blank"
           rel="noreferrer"
           className="cc-md-link mono"
         >
-          {tok}
+          {url}
         </a>,
       );
+      if (trailing) {
+        nodes.push(<Fragment key={`${keyPrefix}-tr-${idx++}`}>{trailing}</Fragment>);
+      }
     }
     lastIdx = match.index + tok.length;
   }
@@ -240,54 +292,106 @@ function renderInline(
   return nodes;
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+function CodeBlock({
+  lang,
+  title,
+  code,
+  onRunCommandInTerminal,
+}: {
+  lang: string;
+  title?: string;
+  code: string;
+  onRunCommandInTerminal?: (command: string) => void;
+}) {
   const [copied, setCopied] = useState(false);
+  const [wrapped, setWrapped] = useState(false);
   const codeLines = code.split('\n');
-  const isLong = codeLines.length > 28;
+  const isLong = codeLines.length > 48;
   const [collapsed, setCollapsed] = useState(isLong);
   const isDiff = lang.toLowerCase() === 'diff' || lang.toLowerCase() === 'patch';
-  const displayed = collapsed ? codeLines.slice(0, 16) : codeLines;
+  const displayed = collapsed ? codeLines.slice(0, 24) : codeLines;
+  const trimmedCmd = code.trim();
+  const canRunShell =
+    Boolean(onRunCommandInTerminal) &&
+    SHELL_LANG_RE.test(lang) &&
+    trimmedCmd.length > 0 &&
+    trimmedCmd.length <= 2000 &&
+    !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(trimmedCmd);
 
   return (
     <div className="cc-md-codewrap">
       <div className="cc-md-codebar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span className="mono">{lang || 'code'}</span>
-          <span className="mono" style={{ opacity: 0.65 }}>{codeLines.length} 行</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+          {title ? (
+            <>
+              <FileCodeIcon size={12} />
+              <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {title}
+              </span>
+            </>
+          ) : (
+            <span className="mono">{lang || 'code'}</span>
+          )}
+          <span className="mono" style={{ opacity: 0.6 }}>
+            {codeLines.length} 行
+          </span>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           {isLong && (
             <button
               type="button"
               className="cc-md-copy"
               onClick={() => setCollapsed((v) => !v)}
             >
-              {collapsed ? `展开全部 (${codeLines.length} 行)` : '折叠代码'}
+              {collapsed ? `展开 (${codeLines.length} 行)` : '折叠'}
+            </button>
+          )}
+          <button
+            type="button"
+            className={`cc-md-copy ${wrapped ? 'is-active' : ''}`}
+            title={wrapped ? '取消自动换行' : '开启自动换行'}
+            aria-pressed={wrapped}
+            onClick={() => setWrapped((v) => !v)}
+          >
+            <WrapTextIcon size={12} />
+          </button>
+          {canRunShell && (
+            <button
+              type="button"
+              className="cc-md-copy"
+              title="发送到右侧终端"
+              onClick={() => onRunCommandInTerminal?.(trimmedCmd)}
+            >
+              <PlayIcon size={11} />
+              <span>终端</span>
             </button>
           )}
           <button
             type="button"
             className="cc-md-copy"
+            title="复制代码"
             onClick={() => {
               void navigator.clipboard?.writeText(code);
               setCopied(true);
               window.setTimeout(() => setCopied(false), 1400);
             }}
           >
-            {copied ? '已复制' : '复制'}
+            {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+            <span>{copied ? '已复制' : '复制'}</span>
           </button>
         </div>
       </div>
-      <pre className="cc-md-pre mono">
+      <pre className={`cc-md-pre mono ${wrapped ? 'is-wrapped' : ''}`}>
         {isDiff ? (
           displayed.map((ln, i) => {
-            const cls = ln.startsWith('+') && !ln.startsWith('+++')
-              ? 'cc-md-diff-add'
-              : ln.startsWith('-') && !ln.startsWith('---')
-                ? 'cc-md-diff-del'
-                : ln.startsWith('@@')
-                  ? 'cc-md-diff-hunk'
-                  : '';
+            const cls =
+              ln.startsWith('+') && !ln.startsWith('+++')
+                ? 'cc-md-diff-add'
+                : ln.startsWith('-') && !ln.startsWith('---')
+                  ? 'cc-md-diff-del'
+                  : ln.startsWith('@@')
+                    ? 'cc-md-diff-hunk'
+                    : '';
             return (
               <div key={i} className={cls}>
                 {ln || ' '}
@@ -305,11 +409,19 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
+interface ParsedListCodeBlock {
+  lang: string;
+  title?: string;
+  code: string;
+}
+
 interface ParsedListItem {
   indent: number;
   ordered: boolean;
   marker: string;
+  checked?: boolean;
   text: string;
+  codeBlocks?: ParsedListCodeBlock[];
 }
 
 function parseTableRow(line: string): string[] {
@@ -346,7 +458,21 @@ function isTableSeparator(line: string): boolean {
   return /^\|?[\s:|-]+\|?$/.test(trimmed);
 }
 
-export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownContentProps) {
+function stripCommonIndent(lines: string[], maxStrip: number): string[] {
+  if (maxStrip <= 0) return lines;
+  return lines.map((ln) => {
+    let count = 0;
+    while (count < maxStrip && count < ln.length && ln[count] === ' ') count++;
+    return ln.slice(count);
+  });
+}
+
+export function MarkdownContent({
+  text,
+  onOpenFilePath,
+  onZoomImage,
+  onRunCommandInTerminal,
+}: MarkdownContentProps) {
   if (!text) return null;
 
   const lines = text.replace(/\r\n/g, '\n').split('\n');
@@ -355,23 +481,64 @@ export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownC
   let blockIdx = 0;
 
   while (i < lines.length) {
-    const line = lines[i];
+    const line = lines[i]!;
 
-    // Fenced code block (even if indented inside a list)
-    const fence = line.match(/^\s*```([a-zA-Z0-9_+-]*)\s*$/);
-    if (fence) {
-      const lang = fence[1] || '';
-      const codeLines: string[] = [];
+    // Collapsible <details><summary>...</summary>...</details> block
+    if (/^\s*<details(?:\s[^>]*)?>\s*$/i.test(line)) {
+      const innerLines: string[] = [];
+      let summaryText = '详细信息';
       i++;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
-        codeLines.push(lines[i]);
+      while (i < lines.length && !/^\s*<\/details>\s*$/i.test(lines[i]!)) {
+        const sumMatch = lines[i]!.match(/^\s*<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary>\s*$/i);
+        if (sumMatch) {
+          summaryText = sumMatch[1]!.trim() || summaryText;
+        } else {
+          innerLines.push(lines[i]!);
+        }
         i++;
       }
       if (i < lines.length) i++;
+      blocks.push(
+        <details key={`det-${blockIdx++}`} className="cc-md-details">
+          <summary>{summaryText}</summary>
+          <div className="cc-md-details-body">
+            <MarkdownContent
+              text={innerLines.join('\n').trim()}
+              onOpenFilePath={onOpenFilePath}
+              onZoomImage={onZoomImage}
+              onRunCommandInTerminal={onRunCommandInTerminal}
+            />
+          </div>
+        </details>,
+      );
+      continue;
+    }
+
+    // Fenced code block (```lang [title])
+    const fence = line.match(/^(\s*)```([^\n]*)$/);
+    if (fence) {
+      const { lang, title } = parseCodeFenceHeader(fence[2] || '');
+      const baseIndent = (fence[1] || '').replace(/\t/g, '  ').length;
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i]!)) {
+        codeLines.push(lines[i]!);
+        i++;
+      }
+      if (i < lines.length) i++;
+      const cleanCode = stripCommonIndent(codeLines, baseIndent).join('\n');
       if (lang.toLowerCase() === 'mermaid') {
-        blocks.push(<MermaidBlock key={`mmd-${blockIdx++}`} code={codeLines.join('\n')} />);
+        blocks.push(<MermaidBlock key={`mmd-${blockIdx++}`} code={cleanCode} />);
       } else {
-        blocks.push(<CodeBlock key={`cb-${blockIdx++}`} lang={lang} code={codeLines.join('\n')} />);
+        blocks.push(
+          <CodeBlock
+            key={`cb-${blockIdx++}`}
+            lang={lang}
+            title={title}
+            code={cleanCode}
+            onRunCommandInTerminal={onRunCommandInTerminal}
+          />,
+        );
       }
       continue;
     }
@@ -390,12 +557,12 @@ export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownC
     }
 
     // Markdown Table (header | separator | rows)
-    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]!)) {
       const headers = parseTableRow(line);
       i += 2;
       const rows: string[][] = [];
-      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
-        rows.push(parseTableRow(lines[i]));
+      while (i < lines.length && lines[i]!.trim() && lines[i]!.includes('|')) {
+        rows.push(parseTableRow(lines[i]!));
         i++;
       }
       const keyBase = `tbl-${blockIdx++}`;
@@ -429,8 +596,8 @@ export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownC
     // Heading (# through ######)
     const heading = line.match(/^(#{1,6})\s+(.+)$/);
     if (heading) {
-      const level = heading[1].length;
-      const content = renderInline(heading[2], `h-${blockIdx}`, onOpenFilePath, onZoomImage);
+      const level = heading[1]!.length;
+      const content = renderInline(heading[2]!, `h-${blockIdx}`, onOpenFilePath, onZoomImage);
       const size = level === 1 ? 15.5 : level === 2 ? 14.5 : level === 3 ? 13.5 : 13;
       blocks.push(
         <div
@@ -451,17 +618,17 @@ export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownC
     // Blockquote / Admonition Callout
     if (/^\s*>\s?/.test(line)) {
       const quoteLines: string[] = [];
-      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
-        quoteLines.push(lines[i].replace(/^\s*>\s?/, ''));
+      while (i < lines.length && /^\s*>\s?/.test(lines[i]!)) {
+        quoteLines.push(lines[i]!.replace(/^\s*>\s?/, ''));
         i++;
       }
       const firstLine = quoteLines[0] ?? '';
       const alertMatch = firstLine.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
       const keyBase = `bq-${blockIdx++}`;
       if (alertMatch) {
-        const kind = alertMatch[1].toUpperCase();
+        const kind = alertMatch[1]!.toUpperCase();
         const tone = kind === 'WARNING' || kind === 'CAUTION' ? 'amber' : 'blue';
-        const bodyLines = [alertMatch[2], ...quoteLines.slice(1)].filter((l) => l.trim().length > 0);
+        const bodyLines = [alertMatch[2]!, ...quoteLines.slice(1)].filter((l) => l.trim().length > 0);
         blocks.push(
           <div key={keyBase} className={`cc-md-callout ${tone}`}>
             <div className="cc-md-callout-title">{kind}</div>
@@ -485,8 +652,8 @@ export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownC
     // Callout paragraph starting with 生效提示： / 注意： / 警告： / 提示：
     if (/^(?:生效提示|注意|警告|重要提示)[：:]/.test(line.trim())) {
       const calloutLines: string[] = [];
-      while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i])) {
-        calloutLines.push(lines[i].trim());
+      while (i < lines.length && lines[i]!.trim() && !/^\s*```/.test(lines[i]!)) {
+        calloutLines.push(lines[i]!.trim());
         i++;
       }
       const keyBase = `co-${blockIdx++}`;
@@ -500,34 +667,81 @@ export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownC
       continue;
     }
 
-    // Nested Multi-Level Lists (supports mixed bullets, sub-bullets, and numbered items with indentation)
+    // Nested Multi-Level Lists (supports mixed bullets, task checkboxes, numbered items, and nested indented code blocks)
     const listMatch = line.match(/^(\s*)(?:([-*•◦▪])|(\d+\.))\s+(.+)$/);
     if (listMatch) {
       const listItems: ParsedListItem[] = [];
       while (i < lines.length) {
-        const lm = lines[i].match(/^(\s*)(?:([-*•◦▪])|(\d+\.))\s+(.+)$/);
+        const curLine = lines[i]!;
+        const lm = curLine.match(/^(\s*)(?:([-*•◦▪])|(\d+\.))\s+(.+)$/);
         if (lm) {
-          const spaces = lm[1].replace(/\t/g, '  ').length;
+          const spaces = lm[1]!.replace(/\t/g, '  ').length;
           const level = Math.min(3, Math.floor(spaces / 2));
+          let rawBody = lm[4]!;
+          let checked: boolean | undefined;
+          if (!lm[3]) {
+            const taskMatch = rawBody.match(/^\[([ xX])\]\s+(.+)$/);
+            if (taskMatch) {
+              checked = taskMatch[1]!.toLowerCase() === 'x';
+              rawBody = taskMatch[2]!;
+            }
+          }
           listItems.push({
             indent: level,
             ordered: Boolean(lm[3]),
             marker: lm[3] || (level === 0 ? '•' : level === 1 ? '▪' : '◦'),
-            text: lm[4],
+            ...(checked !== undefined ? { checked } : {}),
+            text: rawBody,
           });
           i++;
-        } else if (
+          continue;
+        }
+
+        // Indented fenced code block belonging to previous list item
+        const indentedFence = curLine.match(/^(\s{2,})```([^\n]*)$/);
+        if (listItems.length > 0 && indentedFence) {
+          const { lang, title } = parseCodeFenceHeader(indentedFence[2] || '');
+          const baseIndent = indentedFence[1]!.replace(/\t/g, '  ').length;
+          const codeLines: string[] = [];
+          i++;
+          while (i < lines.length && !/^\s*```\s*$/.test(lines[i]!)) {
+            codeLines.push(lines[i]!);
+            i++;
+          }
+          if (i < lines.length) i++;
+          const prev = listItems[listItems.length - 1]!;
+          if (!prev.codeBlocks) prev.codeBlocks = [];
+          prev.codeBlocks.push({
+            lang,
+            title,
+            code: stripCommonIndent(codeLines, baseIndent).join('\n'),
+          });
+          continue;
+        }
+
+        // Single blank line inside a list if followed by another list item or indented code block
+        if (
+          !curLine.trim() &&
           listItems.length > 0 &&
-          /^\s{2,}\S/.test(lines[i]) &&
-          !/^\s*```/.test(lines[i]) &&
-          !lines[i].includes('|')
+          i + 1 < lines.length &&
+          (/^(\s*)(?:([-*•◦▪])|(\d+\.))\s+/.test(lines[i + 1]!) || /^\s{2,}```/.test(lines[i + 1]!))
+        ) {
+          i++;
+          continue;
+        }
+
+        if (
+          listItems.length > 0 &&
+          /^\s{2,}\S/.test(curLine) &&
+          !/^\s*```/.test(curLine) &&
+          !curLine.includes('|')
         ) {
           // Indented continuation line belonging to previous list item
-          listItems[listItems.length - 1].text += ` ${lines[i].trim()}`;
+          listItems[listItems.length - 1]!.text += ` ${curLine.trim()}`;
           i++;
-        } else {
-          break;
+          continue;
         }
+        break;
       }
       const keyBase = `lst-${blockIdx++}`;
       blocks.push(
@@ -538,12 +752,38 @@ export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownC
               className="cc-md-nested-row"
               style={{ paddingLeft: it.indent * 18 }}
             >
-              <span className={`cc-md-marker ${it.ordered ? 'ordered mono' : ''}`}>
-                {it.marker}
-              </span>
-              <span className="cc-md-nested-body">
-                {renderInline(it.text, `${keyBase}-${li}`, onOpenFilePath, onZoomImage)}
-              </span>
+              {it.checked !== undefined ? (
+                <span
+                  className={`cc-md-task-box ${it.checked ? 'is-checked' : ''}`}
+                  aria-label={it.checked ? '已完成' : '未完成'}
+                >
+                  {it.checked ? <CheckIcon size={10} /> : null}
+                </span>
+              ) : (
+                <span className={`cc-md-marker ${it.ordered ? 'ordered mono' : ''}`}>
+                  {it.marker}
+                </span>
+              )}
+              <div className="cc-md-nested-body">
+                <span>{renderInline(it.text, `${keyBase}-${li}`, onOpenFilePath, onZoomImage)}</span>
+                {it.codeBlocks && it.codeBlocks.length > 0 && (
+                  <div className="cc-md-nested-codes">
+                    {it.codeBlocks.map((cb, cbi) =>
+                      cb.lang.toLowerCase() === 'mermaid' ? (
+                        <MermaidBlock key={cbi} code={cb.code} />
+                      ) : (
+                        <CodeBlock
+                          key={cbi}
+                          lang={cb.lang}
+                          title={cb.title}
+                          code={cb.code}
+                          onRunCommandInTerminal={onRunCommandInTerminal}
+                        />
+                      ),
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           ))}
         </div>,
@@ -555,16 +795,17 @@ export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownC
     const paraLines: string[] = [];
     while (
       i < lines.length &&
-      lines[i].trim() &&
-      !/^\s*```/.test(lines[i]) &&
-      !/^(#{1,6})\s+/.test(lines[i]) &&
-      !/^\s*(?:[-*•◦▪]|\d+\.)\s+/.test(lines[i]) &&
-      !/^\s*>\s?/.test(lines[i]) &&
-      !/^(?:生效提示|注意|警告|重要提示)[：:]/.test(lines[i].trim()) &&
-      !/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(lines[i]) &&
-      !(lines[i].includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+      lines[i]!.trim() &&
+      !/^\s*```/.test(lines[i]!) &&
+      !/^\s*<details(?:\s[^>]*)?>\s*$/i.test(lines[i]!) &&
+      !/^(#{1,6})\s+/.test(lines[i]!) &&
+      !/^\s*(?:[-*•◦▪]|\d+\.)\s+/.test(lines[i]!) &&
+      !/^\s*>\s?/.test(lines[i]!) &&
+      !/^(?:生效提示|注意|警告|重要提示)[：:]/.test(lines[i]!.trim()) &&
+      !/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(lines[i]!) &&
+      !(lines[i]!.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]!))
     ) {
-      paraLines.push(lines[i]);
+      paraLines.push(lines[i]!);
       i++;
     }
     const keyBase = `p-${blockIdx++}`;

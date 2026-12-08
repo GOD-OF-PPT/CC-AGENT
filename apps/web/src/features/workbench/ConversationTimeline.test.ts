@@ -324,4 +324,170 @@ describe('ConversationTimeline semantic tool grouping & 4-tier Zen filtering', (
     const todoBlock = blocks.find((b) => b.type === 'todo');
     expect(todoBlock?.type === 'todo' && todoBlock.todos[0]?.status).toBe('completed');
   });
+
+  it('merges imported external tool_call and tool_result sharing the same callId', () => {
+    const history: ExternalPreviewMessage[] = [
+      { role: 'user', text: '跑一下测试' },
+      {
+        role: 'tool',
+        text: 'pnpm test',
+        timestamp: '2026-12-08T08:00:01Z',
+        toolMeta: {
+          callId: 'call-ext-1',
+          toolName: 'Bash',
+          category: 'command',
+          summary: 'pnpm test',
+          command: 'pnpm test',
+        },
+      },
+      {
+        role: 'tool',
+        text: 'tool_result',
+        timestamp: '2026-12-08T08:00:03Z',
+        toolMeta: {
+          callId: 'call-ext-1',
+          toolName: 'tool_result',
+          category: 'other',
+          summary: 'tool_result',
+          outputPreview: 'PASS',
+          isError: false,
+        },
+      },
+    ];
+
+    const blocks = buildTimelineBlocks({
+      importedHistory: history,
+      harness: 'claude',
+    });
+
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]).toMatchObject({ type: 'message', role: 'user' });
+    expect(blocks[1]).toMatchObject({
+      type: 'tool_single',
+      item: {
+        kind: 'tool',
+        toolMeta: {
+          callId: 'call-ext-1',
+          command: 'pnpm test',
+          outputPreview: 'PASS',
+        },
+      },
+    });
+  });
+
+  it('tags intermediate assistant prose as commentary (hidden in zen) and final prose as final_answer with turnDuration', () => {
+    const blocks = buildTimelineBlocks({
+      harness: 'claude',
+      model: 'claude-opus-4-6',
+      liveEvents: [
+        {
+          id: 'u1',
+          seq: -1,
+          sessionId: 's1',
+          eventType: 'message',
+          payload: { role: 'user', text: '帮我优化配置' },
+          createdAt: '2026-12-08T08:00:00Z',
+        },
+        {
+          id: 'a1',
+          seq: 1,
+          sessionId: 's1',
+          eventType: 'message',
+          payload: { role: 'assistant', text: '先读取配置…' },
+          createdAt: '2026-12-08T08:00:02Z',
+        },
+        {
+          id: 't1',
+          seq: 2,
+          sessionId: 's1',
+          eventType: 'tool_result',
+          payload: { toolName: 'Read', category: 'read', summary: 'read config.json', isError: false },
+          createdAt: '2026-12-08T08:00:05Z',
+        },
+        {
+          id: 'a2',
+          seq: 3,
+          sessionId: 's1',
+          eventType: 'message',
+          payload: { role: 'assistant', text: '已完成优化。' },
+          createdAt: '2026-12-08T08:00:12Z',
+        },
+      ],
+    });
+
+    const a1 = blocks.find((b) => b.id === 'a1');
+    const a2 = blocks.find((b) => b.id === 'a2');
+    expect(a1).toMatchObject({ type: 'message', role: 'assistant', phase: 'commentary' });
+    expect(a2).toMatchObject({
+      type: 'message',
+      role: 'assistant',
+      phase: 'final_answer',
+      turnDuration: '12s',
+    });
+
+    const zen = filterTimelineBlocks(blocks, 'zen');
+    expect(zen.map((b) => b.id)).toEqual(['u1', 'a2']);
+  });
+
+  it('coalesces consecutive reasoning chunks into a standalone reasoning block separate from tool_group', () => {
+    const blocks = buildTimelineBlocks({
+      harness: 'codex',
+      model: 'gpt-5.3-codex',
+      liveEvents: [
+        {
+          id: 'u1',
+          seq: -1,
+          sessionId: 's1',
+          eventType: 'message',
+          payload: { role: 'user', text: '排查报错' },
+          createdAt: '2026-12-08T08:00:00Z',
+        },
+        {
+          id: 'r1',
+          seq: 1,
+          sessionId: 's1',
+          eventType: 'reasoning',
+          payload: { text: '**检查日志** ' },
+          createdAt: '2026-12-08T08:00:01Z',
+        },
+        {
+          id: 'r2',
+          seq: 2,
+          sessionId: 's1',
+          eventType: 'reasoning',
+          payload: { text: '定位构建错误' },
+          createdAt: '2026-12-08T08:00:06Z',
+        },
+        {
+          id: 't1',
+          seq: 3,
+          sessionId: 's1',
+          eventType: 'tool_result',
+          payload: { toolName: 'Read', category: 'read', summary: 'read a.ts', isError: false },
+          createdAt: '2026-12-08T08:00:07Z',
+        },
+        {
+          id: 't2',
+          seq: 4,
+          sessionId: 's1',
+          eventType: 'tool_result',
+          payload: { toolName: 'Bash', category: 'command', summary: 'pnpm test', isError: false },
+          createdAt: '2026-12-08T08:00:08Z',
+        },
+      ],
+    });
+
+    expect(blocks.map((b) => b.type)).toEqual(['message', 'tool_single', 'tool_group']);
+    expect(blocks[1]).toMatchObject({
+      type: 'tool_single',
+      item: {
+        kind: 'reasoning',
+        endTimestamp: '2026-12-08T08:00:06Z',
+      },
+    });
+    expect(blocks[2]).toMatchObject({
+      type: 'tool_group',
+      categoryCounts: { read: 1, command: 1 },
+    });
+  });
 });

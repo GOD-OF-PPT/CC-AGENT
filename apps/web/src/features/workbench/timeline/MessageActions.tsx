@@ -1,6 +1,15 @@
 import type { WorktreeMode } from '@cc-agent/protocol';
 import { useEffect, useRef, useState } from 'react';
+import {
+  ArrowUpIcon,
+  CheckIcon,
+  CopyIcon,
+  GitForkIcon,
+  ReplyIcon,
+  RewindIcon,
+} from '../../../components/ui/icons';
 import type { ComposerChipItem, ThreadCheckpointItem } from '../../../lib/api';
+import type { DayAwareTime } from './timelineFormat';
 
 export function findPrecedingCheckpoint(
   checkpoints: ReadonlyArray<ThreadCheckpointItem>,
@@ -108,7 +117,8 @@ export function UserMessageActions({
             window.setTimeout(() => setCopied(false), 1400);
           }}
         >
-          {copied ? '已复制' : '复制'}
+          {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+          <span>{copied ? '已复制' : '复制'}</span>
         </button>
       )}
       {text && onReply && (
@@ -118,7 +128,8 @@ export function UserMessageActions({
           title="引用此条消息并回复"
           onClick={() => onReply(blockId, text)}
         >
-          回复
+          <ReplyIcon size={12} />
+          <span>回复</span>
         </button>
       )}
       {isTaskMode && onRewindAndEdit && (
@@ -130,7 +141,8 @@ export function UserMessageActions({
             title={rewindTitle}
             onClick={() => setConfirmOpen((v) => !v)}
           >
-            ⏪ 回退重编
+            <RewindIcon size={12} />
+            <span>回退重编</span>
           </button>
           {confirmOpen && targetCp && (
             <div className="v3-rewind-confirm-pop" role="dialog" aria-label="确认从此消息回退重编">
@@ -177,6 +189,8 @@ export function AssistantMessageActions({
   text,
   isLatest,
   isTaskMode,
+  dayTime,
+  turnDuration,
   onReply,
   onScrollToTop,
   onForkFromEvent,
@@ -185,6 +199,8 @@ export function AssistantMessageActions({
   text: string;
   isLatest: boolean;
   isTaskMode: boolean;
+  dayTime?: DayAwareTime | null;
+  turnDuration?: string | null;
   onReply?: (blockId: string, text: string) => void;
   onScrollToTop: () => void;
   onForkFromEvent?: (eventId: string) => Promise<void>;
@@ -205,7 +221,8 @@ export function AssistantMessageActions({
             window.setTimeout(() => setCopied(false), 1400);
           }}
         >
-          {copied ? '已复制' : '复制'}
+          {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+          <span>{copied ? '已复制' : '复制'}</span>
         </button>
       )}
       {text && onReply && (
@@ -215,7 +232,8 @@ export function AssistantMessageActions({
           title="引用回复此条内容"
           onClick={() => onReply(blockId, text)}
         >
-          回复
+          <ReplyIcon size={12} />
+          <span>回复</span>
         </button>
       )}
       <button
@@ -224,7 +242,8 @@ export function AssistantMessageActions({
         title="将本条回复滚动至视口顶部"
         onClick={onScrollToTop}
       >
-        ↑ 滚到顶部
+        <ArrowUpIcon size={12} />
+        <span>滚到顶部</span>
       </button>
       {isTaskMode && onForkFromEvent && (
         <button
@@ -241,8 +260,16 @@ export function AssistantMessageActions({
             }
           }}
         >
-          {forking ? '分叉中…' : '⑂ 从此分叉'}
+          <GitForkIcon size={12} />
+          <span>{forking ? '分叉中…' : '从此分叉'}</span>
         </button>
+      )}
+      {(turnDuration || dayTime) && (
+        <span className="v3-msg-act-meta mono" title={dayTime?.full}>
+          {turnDuration ? `用时 ${turnDuration}` : null}
+          {turnDuration && dayTime ? ' · ' : null}
+          {dayTime?.short}
+        </span>
       )}
     </div>
   );

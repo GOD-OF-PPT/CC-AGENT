@@ -49,18 +49,9 @@ export function WorkingStatusRow({
 
   return (
     <div className="v3-working-status" role="status" aria-live="polite">
-      <span className="v3-working-dot" aria-hidden="true">
-        ●
-      </span>
-      <span className="v3-working-label">正在处理</span>
-      <span className="v3-working-sep" aria-hidden="true">
-        ·
-      </span>
+      <span className="v3-spinner" aria-hidden="true" />
       <span className="v3-working-headline" title={headline}>
         {headline}
-      </span>
-      <span className="v3-working-sep" aria-hidden="true">
-        ·
       </span>
       <span ref={timerRef} className="v3-working-timer mono">
         00:00

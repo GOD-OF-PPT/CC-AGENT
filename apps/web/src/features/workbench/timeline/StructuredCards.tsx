@@ -1,9 +1,19 @@
-import type { ToolTodoItem } from '@cc-agent/protocol';
+import type { GitDiffFile, ToolTodoItem } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircleIcon,
+  CheckIcon,
+  ChevronRightIcon,
+  CopyIcon,
+  FilePenIcon,
+  FileTextIcon,
+  RefreshIcon,
+} from '../../../components/ui/icons';
 import { MarkdownContent } from '../../../components/ui/MarkdownContent';
 import { Button } from '../../../components/ui/primitives';
-import type { ThreadCheckpointItem } from '../../../lib/api';
+import { tasksApi, type ThreadCheckpointItem } from '../../../lib/api';
 import type { InteractiveQuestionItem } from './structuredTools';
+import { classifyTimelineError } from './timelineFormat';
 
 export interface StructuredQuestionAnswerPayload {
   answers: Record<string, string>;
@@ -44,7 +54,7 @@ export function TodoCard({ todos }: { todos: ToolTodoItem[] }) {
     <div className="v3-struct-card v3-todo-card" role="region" aria-label="任务清单">
       <div className="v3-struct-card-head">
         <span className="v3-struct-card-title">
-          <span aria-hidden="true">☑</span> 任务清单
+          <CheckIcon size={13} /> 任务清单
         </span>
         <span className="v3-struct-card-meta mono">
           {doneCount}/{todos.length} 已完成
@@ -83,6 +93,7 @@ export function ProposedPlanCard({
   forceExpand = false,
   onOpenFilePath,
   onZoomImage,
+  onRunCommandInTerminal,
   onSendDirect,
   onQuoteText,
 }: {
@@ -92,6 +103,7 @@ export function ProposedPlanCard({
   forceExpand?: boolean;
   onOpenFilePath: (filePath: string, line?: number) => void;
   onZoomImage: (src: string, alt?: string) => void;
+  onRunCommandInTerminal?: (command: string) => void;
   onSendDirect?: (text: string) => Promise<void>;
   onQuoteText?: (snippet: string, blockId?: string) => void;
 }) {
@@ -123,7 +135,7 @@ export function ProposedPlanCard({
     <div className="v3-struct-card v3-plan-card" role="region" aria-label={`实施计划：${title}`}>
       <div className="v3-struct-card-head">
         <span className="v3-struct-card-title">
-          <span aria-hidden="true">📋</span> {title}
+          <FileTextIcon size={13} /> {title}
         </span>
         <div className="v3-struct-card-actions">
           <button
@@ -178,6 +190,7 @@ export function ProposedPlanCard({
           text={planMarkdown}
           onOpenFilePath={onOpenFilePath}
           onZoomImage={onZoomImage}
+          onRunCommandInTerminal={onRunCommandInTerminal}
         />
       </div>
 
@@ -545,23 +558,97 @@ export function QuestionCard({
   );
 }
 
+const MAX_INLINE_ROLLUP_LINES = 180;
+
+function formatDiffFileAsText(file: GitDiffFile): string {
+  const lines = file.lines.map((ln) => {
+    const prefix = ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ln.kind === 'hunk' ? '' : ' ';
+    return `${prefix}${ln.text}`;
+  });
+  return `--- a/${file.path}\n+++ b/${file.path}\n${lines.join('\n')}`;
+}
+
 export function TurnRollupCard({
   checkpoint,
+  taskId,
   onOpenTurnDiff,
+  onOpenFilePath,
+  onToggleExpand,
 }: {
   checkpoint: ThreadCheckpointItem;
+  taskId?: string | null;
   onOpenTurnDiff?: (turnSeq: number) => void;
+  onOpenFilePath?: (filePath: string) => void;
+  onToggleExpand?: () => void;
 }) {
   const files = Array.isArray(checkpoint.authoredFiles) ? checkpoint.authoredFiles : [];
-  const visibleFiles = files.slice(0, 6);
+  const [showAll, setShowAll] = useState(false);
+  const [expandedFiles, setExpandedFiles] = useState<Record<string, boolean>>({});
+  const [diffFilesByPath, setDiffFilesByPath] = useState<Record<string, GitDiffFile> | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [showSpinner, setShowSpinner] = useState(false);
+  const [diffErr, setDiffErr] = useState<string | null>(null);
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+
+  const visibleFiles = showAll ? files : files.slice(0, 6);
   const extraCount = Math.max(0, files.length - visibleFiles.length);
+  const hasAnyExpanded = Object.values(expandedFiles).some(Boolean);
+
+  useEffect(() => {
+    if (!hasAnyExpanded || !taskId || diffFilesByPath !== null || diffLoading) return;
+    let cancelled = false;
+    setDiffLoading(true);
+    setDiffErr(null);
+    const spinTimer = window.setTimeout(() => {
+      if (!cancelled) setShowSpinner(true);
+    }, 200);
+
+    tasksApi
+      .checkpointDiff(taskId, checkpoint.turnSeq, 'turn')
+      .then((res) => {
+        if (cancelled) return;
+        const map: Record<string, GitDiffFile> = {};
+        for (const f of res.files ?? []) {
+          map[f.path] = f;
+        }
+        setDiffFilesByPath(map);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDiffErr(err instanceof Error ? err.message : '加载本轮 Diff 失败');
+        }
+      })
+      .finally(() => {
+        window.clearTimeout(spinTimer);
+        if (!cancelled) {
+          setDiffLoading(false);
+          setShowSpinner(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(spinTimer);
+    };
+  }, [hasAnyExpanded, taskId, checkpoint.turnSeq, diffFilesByPath, diffLoading]);
+
+  function toggleInlineFileDiff(filePath: string) {
+    onToggleExpand?.();
+    setExpandedFiles((prev) => ({
+      ...prev,
+      [filePath]: !prev[filePath],
+    }));
+  }
 
   return (
     <div className="v3-turn-rollup-card" role="region" aria-label={`回合 #${checkpoint.turnSeq} 文件改动汇总`}>
       <div className="v3-turn-rollup-head">
         <span className="v3-turn-rollup-title">
-          本轮修改 <strong>{files.length}</strong> 个文件
-          <span className="v3-diff-stat mono" style={{ marginLeft: 8 }}>
+          <FilePenIcon size={13} />
+          <span>
+            本轮修改 <strong>{files.length}</strong> 个文件
+          </span>
+          <span className="v3-diff-stat mono">
             <span className="add">+{checkpoint.additions}</span>{' '}
             <span className="del">−{checkpoint.deletions}</span>
           </span>
@@ -572,35 +659,230 @@ export function TurnRollupCard({
             className="cc-mini-btn"
             onClick={() => onOpenTurnDiff(checkpoint.turnSeq)}
           >
-            查看本轮 Diff
+            右侧查看完整 Diff
           </button>
         )}
       </div>
 
       {visibleFiles.length > 0 && (
         <div className="v3-turn-rollup-files">
-          {visibleFiles.map((filePath) => (
-            <button
-              key={filePath}
-              type="button"
-              className="v3-turn-rollup-file mono"
-              title={`查看本轮 Diff：${filePath}`}
-              onClick={() => onOpenTurnDiff?.(checkpoint.turnSeq)}
-            >
-              <span>📄</span>
-              <span className="v3-turn-rollup-filepath">{filePath}</span>
-            </button>
-          ))}
+          {visibleFiles.map((filePath) => {
+            const isOpen = Boolean(expandedFiles[filePath]);
+            const fileDiff = diffFilesByPath?.[filePath];
+            const totalLines = fileDiff?.lines?.length ?? 0;
+            const cappedLines = fileDiff ? fileDiff.lines.slice(0, MAX_INLINE_ROLLUP_LINES) : [];
+
+            return (
+              <div key={filePath} className="v3-turn-rollup-file-block">
+                <div className="v3-turn-rollup-file-row">
+                  <button
+                    type="button"
+                    className="v3-turn-rollup-file mono"
+                    title={onOpenFilePath ? `打开文件：${filePath}` : `查看本轮 Diff：${filePath}`}
+                    onClick={() => {
+                      if (onOpenFilePath) onOpenFilePath(filePath);
+                      else onOpenTurnDiff?.(checkpoint.turnSeq);
+                    }}
+                  >
+                    <FilePenIcon size={12} />
+                    <span className="v3-turn-rollup-filepath">{filePath}</span>
+                  </button>
+                  {fileDiff && (
+                    <span className="v3-diff-stat mono">
+                      {fileDiff.additions > 0 && <span className="add">+{fileDiff.additions}</span>}
+                      {fileDiff.deletions > 0 && <span className="del">−{fileDiff.deletions}</span>}
+                    </span>
+                  )}
+                  {taskId && (
+                    <button
+                      type="button"
+                      className={`v3-turn-rollup-diff-btn ${isOpen ? 'active' : ''}`}
+                      aria-expanded={isOpen}
+                      onClick={() => toggleInlineFileDiff(filePath)}
+                    >
+                      <ChevronRightIcon size={11} className={`v3-chev-svg ${isOpen ? 'open' : ''}`} />
+                      <span>{isOpen ? '收起' : 'Diff'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {isOpen && (
+                  <div className="v3-turn-rollup-inline-diff">
+                    {showSpinner && !fileDiff && !diffErr && (
+                      <div className="v3-tool-loading">
+                        <span className="v3-spinner" />
+                        <span>正在加载改动 Diff…</span>
+                      </div>
+                    )}
+                    {diffErr && <div className="v3-tool-err-inline">{diffErr}</div>}
+                    {diffFilesByPath !== null && !fileDiff && !diffErr && (
+                      <div className="v3-tool-cap-note mono">该文件在本轮快照中无文本差异（可能为二进制或已还原）</div>
+                    )}
+                    {fileDiff && (
+                      <div className="v3-inline-diff">
+                        <div className="v3-inline-diff-bar">
+                          <span className="mono">{fileDiff.status || 'modified'}</span>
+                          <button
+                            type="button"
+                            className="cc-mini-btn"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(formatDiffFileAsText(fileDiff));
+                              setCopiedPath(filePath);
+                              window.setTimeout(() => setCopiedPath((cur) => (cur === filePath ? null : cur)), 1400);
+                            }}
+                          >
+                            {copiedPath === filePath ? (
+                              <>
+                                <CheckIcon size={11} /> 已复制
+                              </>
+                            ) : (
+                              <>
+                                <CopyIcon size={11} /> 复制 Diff
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <div className="v3-inline-diff-lines mono">
+                          {cappedLines.map((ln, idx) => {
+                            const kind =
+                              ln.kind === 'add' || ln.kind === 'del' || ln.kind === 'hunk'
+                                ? ln.kind
+                                : 'ctx';
+                            const sig = kind === 'add' ? '+' : kind === 'del' ? '−' : kind === 'hunk' ? '' : ' ';
+                            return (
+                              <div key={idx} className={`v3-inline-diff-line kind-${kind}`}>
+                                {kind !== 'hunk' && <span className="v3-inline-diff-sig">{sig}</span>}
+                                <span className="v3-inline-diff-txt">{ln.text}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                        {totalLines > MAX_INLINE_ROLLUP_LINES && onOpenTurnDiff && (
+                          <div className="v3-inline-diff-more">
+                            <button
+                              type="button"
+                              className="cc-mini-btn"
+                              onClick={() => onOpenTurnDiff(checkpoint.turnSeq)}
+                            >
+                              共 {totalLines} 行，在右侧查看完整 Diff
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
           {extraCount > 0 && (
             <button
               type="button"
               className="v3-turn-rollup-file v3-turn-rollup-more mono"
-              onClick={() => onOpenTurnDiff?.(checkpoint.turnSeq)}
+              onClick={() => {
+                onToggleExpand?.();
+                setShowAll(true);
+              }}
             >
               +{extraCount} 更多文件
             </button>
           )}
+          {showAll && files.length > 6 && (
+            <button
+              type="button"
+              className="v3-turn-rollup-file v3-turn-rollup-more mono"
+              onClick={() => setShowAll(false)}
+            >
+              收起部分文件
+            </button>
+          )}
         </div>
+      )}
+    </div>
+  );
+}
+
+export function ErrorRecoveryCard({
+  text,
+  onRetry,
+  onSwitchModel,
+}: {
+  text: string;
+  onRetry?: () => Promise<void>;
+  onSwitchModel?: () => void;
+}) {
+  const classified = useMemo(() => classifyTimelineError(text), [text]);
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+
+  const highlightModelSwitch =
+    classified.kind === 'invalid_model' || classified.kind === 'rate_limit';
+
+  return (
+    <div className="v3-error-card" role="alert">
+      <div className="v3-error-card-head">
+        <span className="v3-error-card-icon" aria-hidden="true">
+          <AlertCircleIcon size={15} />
+        </span>
+        <span className="v3-error-card-headline">{classified.headline}</span>
+      </div>
+
+      <div className="v3-error-card-actions">
+        {onSwitchModel && (
+          <button
+            type="button"
+            className={`cc-mini-btn ${highlightModelSwitch ? 'v3-error-primary-btn' : ''}`}
+            onClick={onSwitchModel}
+          >
+            切换模型
+          </button>
+        )}
+        {onRetry && (
+          <button
+            type="button"
+            className={`cc-mini-btn ${!highlightModelSwitch ? 'v3-error-primary-btn' : ''}`}
+            disabled={retrying}
+            onClick={async () => {
+              setRetrying(true);
+              try {
+                await onRetry();
+              } finally {
+                setRetrying(false);
+              }
+            }}
+          >
+            <RefreshIcon size={11} />
+            <span>{retrying ? '重试中…' : '重试上一条'}</span>
+          </button>
+        )}
+        <button
+          type="button"
+          className="cc-mini-btn"
+          onClick={() => {
+            void navigator.clipboard?.writeText(text);
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 1400);
+          }}
+        >
+          {copied ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
+          <span>{copied ? '已复制' : '复制错误'}</span>
+        </button>
+        {classified.detail && (
+          <button
+            type="button"
+            className="v3-error-detail-toggle"
+            aria-expanded={detailOpen}
+            onClick={() => setDetailOpen((v) => !v)}
+          >
+            <ChevronRightIcon size={11} className={`v3-chev-svg ${detailOpen ? 'open' : ''}`} />
+            <span>{detailOpen ? '收起原始错误日志' : '查看原始错误日志'}</span>
+          </button>
+        )}
+      </div>
+
+      {detailOpen && classified.detail && (
+        <pre className="v3-error-card-pre mono">{classified.detail}</pre>
       )}
     </div>
   );

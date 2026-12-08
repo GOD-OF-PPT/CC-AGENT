@@ -1216,6 +1216,36 @@ export function WorkbenchPage({
     });
   }, [selectedExternal, selection.kind, cleanExternalMessages]);
 
+  const handleRetryLastTurn = useCallback(async () => {
+    const blocks = composerMode === 'task' ? taskTimelineBlocks : externalTimelineBlocks;
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b?.type === 'message' && b.role === 'user' && b.text.trim()) {
+        await handleSendDirect(b.text);
+        return;
+      }
+    }
+    showTransientNotice('未找到可重试的上一条用户指令');
+  }, [composerMode, taskTimelineBlocks, externalTimelineBlocks, handleSendDirect, showTransientNotice]);
+
+  const handleRequestModelSwitch = useCallback(() => {
+    if (composerMode === 'task' && activeTask) {
+      setSwitchOpen(true);
+    } else {
+      showTransientNotice('请在下方输入框左侧选择其他可用模型');
+    }
+  }, [composerMode, activeTask, showTransientNotice]);
+
+  const handleRunCommandInTerminal = useCallback(
+    (command: string) => {
+      void navigator.clipboard?.writeText(command);
+      setInspectorOpen(true);
+      setInspectorTab('terminal');
+      showTransientNotice('已打开终端并复制命令，按 ⌘V / Ctrl+V 粘贴执行');
+    },
+    [showTransientNotice],
+  );
+
   const activeHost =
     hosts.find(
       (h) =>
@@ -1541,6 +1571,9 @@ export function WorkbenchPage({
               onRewindAndEdit={handleRewindAndEdit}
               onForkFromEvent={(eventId) => handleForkFromEvent(eventId)}
               onSendDirect={handleSendDirect}
+              onRetryLastTurn={handleRetryLastTurn}
+              onRequestModelSwitch={handleRequestModelSwitch}
+              onRunCommandInTerminal={handleRunCommandInTerminal}
               onJumpToBlock={handleJumpToBlock}
               scrollRef={timelineScrollRef}
               feedEndRef={feedEndRef}
@@ -1633,6 +1666,9 @@ export function WorkbenchPage({
               onQuoteText={handleQuoteText}
               onReplyMessage={handleReplyMessage}
               onSendDirect={handleSendDirect}
+              onRetryLastTurn={handleRetryLastTurn}
+              onRequestModelSwitch={handleRequestModelSwitch}
+              onRunCommandInTerminal={handleRunCommandInTerminal}
               onJumpToBlock={handleJumpToBlock}
               scrollRef={timelineScrollRef}
             />

@@ -11,14 +11,17 @@ export function useTimelineFollow(params: {
   innerRef: RefObject<HTMLDivElement | null>;
   threadKey: string;
   blockCount: number;
+  meaningfulIds?: ReadonlyArray<string>;
 }) {
-  const { scrollRef, innerRef, threadKey, blockCount } = params;
+  const { scrollRef, innerRef, threadKey, blockCount, meaningfulIds } = params;
   const [isFollowing, setIsFollowing] = useState(true);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [firstUnreadBlockId, setFirstUnreadBlockId] = useState<string | null>(null);
 
   const followingRef = useRef(true);
   followingRef.current = isFollowing;
   const prevCountRef = useRef(blockCount);
+  const prevMeaningfulIdsRef = useRef<ReadonlyArray<string>>(meaningfulIds ?? []);
   const prevThreadRef = useRef(threadKey);
 
   const scrollToBottomNow = useCallback(() => {
@@ -27,10 +30,18 @@ export function useTimelineFollow(params: {
     el.scrollTop = el.scrollHeight;
   }, [scrollRef]);
 
+  const detachFollow = useCallback(() => {
+    if (followingRef.current) {
+      followingRef.current = false;
+      setIsFollowing(false);
+    }
+  }, []);
+
   const jumpToBottom = useCallback(() => {
     setIsFollowing(true);
     followingRef.current = true;
     setUnreadCount(0);
+    setFirstUnreadBlockId(null);
     const el = scrollRef.current;
     if (!el) return;
     if (typeof el.scrollTo === 'function') {
@@ -44,9 +55,11 @@ export function useTimelineFollow(params: {
   useEffect(() => {
     prevThreadRef.current = threadKey;
     prevCountRef.current = blockCount;
+    prevMeaningfulIdsRef.current = meaningfulIds ?? [];
     setIsFollowing(true);
     followingRef.current = true;
     setUnreadCount(0);
+    setFirstUnreadBlockId(null);
     const frame = window.requestAnimationFrame(() => {
       scrollToBottomNow();
     });
@@ -54,24 +67,35 @@ export function useTimelineFollow(params: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threadKey, scrollToBottomNow]);
 
-  // Track new blocks arriving while scrolled away from bottom
+  // Track new meaningful blocks arriving while scrolled away from bottom
   useEffect(() => {
     if (prevThreadRef.current !== threadKey) {
       prevCountRef.current = blockCount;
+      prevMeaningfulIdsRef.current = meaningfulIds ?? [];
       return;
     }
+
     const delta = blockCount - prevCountRef.current;
     prevCountRef.current = blockCount;
-    if (delta > 0) {
+
+    const prevSet = new Set(prevMeaningfulIdsRef.current);
+    const curIds = meaningfulIds ?? [];
+    const newlyAddedMeaningful = curIds.filter((id) => !prevSet.has(id));
+    prevMeaningfulIdsRef.current = curIds;
+
+    if (delta > 0 || newlyAddedMeaningful.length > 0) {
       if (followingRef.current) {
         const frame = window.requestAnimationFrame(() => {
           if (followingRef.current) scrollToBottomNow();
         });
         return () => window.cancelAnimationFrame(frame);
       }
-      setUnreadCount((n) => n + delta);
+      if (newlyAddedMeaningful.length > 0) {
+        setUnreadCount((n) => n + newlyAddedMeaningful.length);
+        setFirstUnreadBlockId((prev) => prev ?? newlyAddedMeaningful[0]!);
+      }
     }
-  }, [blockCount, threadKey, scrollToBottomNow]);
+  }, [blockCount, meaningfulIds, threadKey, scrollToBottomNow]);
 
   // Listen to scroll events to detach/reattach auto-follow
   useEffect(() => {
@@ -84,9 +108,11 @@ export function useTimelineFollow(params: {
         setIsFollowing(near);
         if (near) {
           setUnreadCount(0);
+          setFirstUnreadBlockId(null);
         }
       } else if (near && unreadCount > 0) {
         setUnreadCount(0);
+        setFirstUnreadBlockId(null);
       }
     };
     el.addEventListener('scroll', onScroll, { passive: true });
@@ -109,6 +135,8 @@ export function useTimelineFollow(params: {
   return {
     isFollowing,
     unreadCount,
+    firstUnreadBlockId,
+    detachFollow,
     jumpToBottom,
   };
 }

@@ -1,9 +1,32 @@
-import { useEffect, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 
 export interface MessageRailItem {
   id: string;
   preview: string;
+  replyPreview?: string;
+  timeLabel?: string;
   index: number;
+}
+
+const MAX_RAIL_TICKS = 36;
+
+export function selectRailTicks(
+  items: ReadonlyArray<MessageRailItem>,
+  activeId: string | null,
+  maxTicks = MAX_RAIL_TICKS,
+): MessageRailItem[] {
+  if (items.length <= maxTicks) return [...items];
+  const keepIndices = new Set<number>([0, items.length - 1]);
+  const activeIdx = activeId ? items.findIndex((it) => it.id === activeId) : -1;
+  if (activeIdx >= 0) keepIndices.add(activeIdx);
+
+  const step = (items.length - 1) / Math.max(1, maxTicks - 1);
+  for (let i = 0; i < maxTicks; i++) {
+    keepIndices.add(Math.round(i * step));
+  }
+  return Array.from(keepIndices)
+    .sort((a, b) => a - b)
+    .map((idx) => items[idx]!);
 }
 
 export function MessageRail({
@@ -16,6 +39,10 @@ export function MessageRail({
   onJumpToBlock: (blockId: string) => void;
 }) {
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [hovered, setHovered] = useState<{ item: MessageRailItem; topPx: number } | null>(null);
+  const navRef = useRef<HTMLElement | null>(null);
+
+  const ticks = useMemo(() => selectRailTicks(items, activeId), [items, activeId]);
 
   useEffect(() => {
     const root = scrollRef.current;
@@ -33,7 +60,6 @@ export function MessageRail({
             visibleSet.delete(bid);
           }
         }
-        // Pick first visible item in order
         for (const it of items) {
           if (visibleSet.has(it.id)) {
             setActiveId(it.id);
@@ -54,22 +80,80 @@ export function MessageRail({
 
   if (items.length < 2) return null;
 
+  const showPreview = (item: MessageRailItem, btn: HTMLElement) => {
+    const navRect = navRef.current?.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    const topPx = navRect ? btnRect.top - navRect.top + btnRect.height / 2 : 0;
+    setHovered({ item, topPx });
+  };
+
   return (
-    <nav className="v3-msg-rail" aria-label="对话轮次导航">
-      {items.map((item) => {
+    <nav
+      ref={navRef}
+      className="v3-msg-rail"
+      aria-label="对话轮次导航"
+      onMouseLeave={() => setHovered(null)}
+      onWheel={(e) => {
+        const el = scrollRef.current;
+        if (!el || e.ctrlKey) return;
+        const factor = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientHeight : 1;
+        el.scrollTop += e.deltaY * factor;
+      }}
+    >
+      {ticks.map((item, tickIdx) => {
         const preview = item.preview.replace(/\s+/g, ' ').trim();
-        const tip = `#${item.index + 1} ${preview.slice(0, 60)}${preview.length > 60 ? '…' : ''}`;
+        const ariaLabel = `#${item.index + 1} ${preview.slice(0, 60)}`;
+        const isLit = hovered ? hovered.item.id === item.id : activeId === item.id;
         return (
           <button
             key={item.id}
             type="button"
-            className={`v3-msg-rail-tick ${activeId === item.id ? 'active' : ''}`}
-            title={tip}
-            aria-label={tip}
+            className={`v3-msg-rail-tick ${isLit ? 'active' : ''}`}
+            aria-label={ariaLabel}
+            onMouseEnter={(e) => showPreview(item, e.currentTarget)}
+            onFocus={(e) => showPreview(item, e.currentTarget)}
+            onBlur={() => setHovered(null)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                e.preventDefault();
+                const btns = navRef.current?.querySelectorAll<HTMLButtonElement>('.v3-msg-rail-tick');
+                if (!btns || btns.length === 0) return;
+                const nextIdx =
+                  e.key === 'Home'
+                    ? 0
+                    : e.key === 'End'
+                      ? btns.length - 1
+                      : e.key === 'ArrowDown'
+                        ? Math.min(btns.length - 1, tickIdx + 1)
+                        : Math.max(0, tickIdx - 1);
+                btns[nextIdx]?.focus();
+              }
+            }}
             onClick={() => onJumpToBlock(item.id)}
           />
         );
       })}
+
+      {hovered && (
+        <div
+          className="v3-rail-hover-card"
+          style={{ top: hovered.topPx }}
+          role="tooltip"
+        >
+          <div className="v3-rail-hover-head">
+            <span className="mono">#{hovered.item.index + 1}</span>
+            {hovered.item.timeLabel && <span className="mono">{hovered.item.timeLabel}</span>}
+          </div>
+          <div className="v3-rail-hover-user">
+            {hovered.item.preview.replace(/\s+/g, ' ').trim().slice(0, 96)}
+          </div>
+          {hovered.item.replyPreview && (
+            <div className="v3-rail-hover-reply">
+              {hovered.item.replyPreview.replace(/\s+/g, ' ').trim().slice(0, 96)}
+            </div>
+          )}
+        </div>
+      )}
     </nav>
   );
 }

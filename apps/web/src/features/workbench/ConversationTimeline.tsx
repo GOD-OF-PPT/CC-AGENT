@@ -6,8 +6,24 @@ import type {
   WorktreeMode,
 } from '@cc-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import {
+  BrainIcon,
+  CheckIcon,
+  ChevronRightIcon,
+  CopyIcon,
+  FileCodeIcon,
+  FilePenIcon,
+  FileTextIcon,
+  FolderIcon,
+  GlobeIcon,
+  LayersIcon,
+  PaperclipIcon,
+  SearchIcon,
+  TerminalIcon,
+  ZapIcon,
+} from '../../components/ui/icons';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
-import { Badge, Banner, HarnessBadge } from '../../components/ui/primitives';
+import { Badge, HarnessBadge } from '../../components/ui/primitives';
 import {
   tasksApi,
   type ComposerChipItem,
@@ -28,6 +44,7 @@ import { AssistantMessageActions, UserMessageActions } from './timeline/MessageA
 import { MessageRail, type MessageRailItem } from './timeline/MessageRail';
 import { SelectionToolbar } from './timeline/SelectionToolbar';
 import {
+  ErrorRecoveryCard,
   ProposedPlanCard,
   QuestionCard,
   TodoCard,
@@ -41,9 +58,15 @@ import {
 } from './timeline/structuredTools';
 import { TextPreviewModal, type TextPreviewTarget } from './timeline/TextPreviewModal';
 import { TimelineFindBar } from './timeline/TimelineFindBar';
+import {
+  buildNaturalToolGroupSentence,
+  extractInlineDiffLines,
+  formatDayAwareTime,
+  formatDurationBetween,
+} from './timeline/timelineFormat';
 import { parseFileLineRef, sortEventsChronologically } from './timeline/timelineModel';
 import { useTimelineFollow } from './timeline/useTimelineFollow';
-import { WorkingStatusRow } from './timeline/WorkingStatusRow';
+import { extractReasoningHeadline, WorkingStatusRow } from './timeline/WorkingStatusRow';
 
 export type TimelineViewMode = 'showAll' | 'hideSuccessful' | 'hideAll' | 'zen';
 
@@ -67,6 +90,7 @@ export interface TimelineToolEntry {
   kind: 'tool' | 'reasoning';
   text: string;
   timestamp?: string;
+  endTimestamp?: string;
   toolMeta?: CanonicalToolEventPayload;
   eventSeq?: number;
   isError: boolean;
@@ -81,6 +105,9 @@ export type TimelineBlock =
       timestamp?: string;
       harness?: HarnessKind;
       model?: string;
+      phase?: 'commentary' | 'final_answer';
+      modelSwitchedFrom?: { harness?: HarnessKind; model?: string };
+      turnDuration?: string;
       isDelegated?: boolean;
       isSteer?: boolean;
       chips?: ComposerChipItem[];
@@ -152,17 +179,6 @@ export type TimelineBlock =
       timestamp?: string;
     };
 
-function formatTimeHHMM(ts?: string): string | null {
-  if (!ts) return null;
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return null;
-  return d.toLocaleTimeString('zh-CN', {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
-}
-
 function formatByteSize(bytes?: number): string {
   if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
   if (bytes < 1024) return `${bytes} B`;
@@ -170,18 +186,17 @@ function formatByteSize(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function summarizeGroupCategories(counts: Record<string, number>): string {
-  const parts: string[] = [];
-  for (const [catKey, count] of Object.entries(counts)) {
-    if (count <= 0) continue;
-    if (catKey === 'reasoning') {
-      parts.push(`思考 ×${count}`);
-      continue;
-    }
-    const meta = TOOL_CATEGORY_META[catKey] ?? TOOL_CATEGORY_META.other;
-    parts.push(`${meta.label} ×${count}`);
+function ToolCategoryIcon({ kind, category }: { kind: 'tool' | 'reasoning'; category?: string }) {
+  if (kind === 'reasoning') return <BrainIcon size={13} className="v3-tool-icon" />;
+  const cat = (category ?? 'other').toLowerCase();
+  if (cat === 'read') return <FileTextIcon size={13} className="v3-tool-icon" />;
+  if (cat === 'edit' || cat === 'write') return <FilePenIcon size={13} className="v3-tool-icon" />;
+  if (cat === 'command' || cat === 'exec') return <TerminalIcon size={13} className="v3-tool-icon" />;
+  if (cat === 'search' || cat === 'grep' || cat === 'glob') {
+    return <SearchIcon size={13} className="v3-tool-icon" />;
   }
-  return parts.join(' · ');
+  if (cat === 'web') return <GlobeIcon size={13} className="v3-tool-icon" />;
+  return <FileCodeIcon size={13} className="v3-tool-icon" />;
 }
 
 type RawTimelineEntry =
@@ -200,31 +215,54 @@ function entryTimestampMs(entry: RawTimelineEntry): number | null {
 
 /**
  * Coalesces raw normalized items into semantic blocks:
- * 2+ contiguous tool/reasoning items merge into a single collapsible `tool_group`.
+ * - Consecutive `reasoning` entries merge into a single standalone `tool_single` (`kind: 'reasoning'`),
+ *   keeping thinking clearly separated from tool runs.
+ * - 2+ contiguous `tool` items merge into a single collapsible `tool_group`.
  */
 function coalesceBlocks(raw: RawTimelineEntry[]): TimelineBlock[] {
   const out: TimelineBlock[] = [];
   let pendingTools: TimelineToolEntry[] = [];
+  let pendingReasonings: TimelineToolEntry[] = [];
+
+  const flushReasonings = () => {
+    if (pendingReasonings.length === 0) return;
+    const first = pendingReasonings[0]!;
+    const last = pendingReasonings[pendingReasonings.length - 1]!;
+    const mergedText = pendingReasonings
+      .map((r) => r.text.trim())
+      .filter(Boolean)
+      .join('\n\n');
+    out.push({
+      type: 'tool_single',
+      id: `ts-${first.id}`,
+      item: {
+        ...first,
+        text: mergedText || first.text,
+        endTimestamp: last.endTimestamp ?? last.timestamp,
+      },
+    });
+    pendingReasonings = [];
+  };
 
   const flushTools = () => {
     if (pendingTools.length === 0) return;
     if (pendingTools.length === 1) {
       out.push({
         type: 'tool_single',
-        id: `ts-${pendingTools[0].id}`,
-        item: pendingTools[0],
+        id: `ts-${pendingTools[0]!.id}`,
+        item: pendingTools[0]!,
       });
     } else {
       const categoryCounts: Record<string, number> = {};
       let errorCount = 0;
       for (const item of pendingTools) {
-        const cat = item.kind === 'reasoning' ? 'reasoning' : item.toolMeta?.category || 'other';
+        const cat = item.toolMeta?.category || 'other';
         categoryCounts[cat] = (categoryCounts[cat] ?? 0) + 1;
         if (item.isError) errorCount++;
       }
       out.push({
         type: 'tool_group',
-        id: `tg-${pendingTools[0].id}`,
+        id: `tg-${pendingTools[0]!.id}`,
         items: pendingTools,
         categoryCounts,
         errorCount,
@@ -236,12 +274,20 @@ function coalesceBlocks(raw: RawTimelineEntry[]): TimelineBlock[] {
 
   for (const entry of raw) {
     if (entry.type === 'tool_raw') {
-      pendingTools.push(entry.item);
+      if (entry.item.kind === 'reasoning') {
+        flushTools();
+        pendingReasonings.push(entry.item);
+      } else {
+        flushReasonings();
+        pendingTools.push(entry.item);
+      }
     } else {
+      flushReasonings();
       flushTools();
       out.push(entry);
     }
   }
+  flushReasonings();
   flushTools();
   return out;
 }
@@ -262,8 +308,32 @@ export function buildTimelineBlocks(params: {
   const raw: RawTimelineEntry[] = [];
 
   const appendExternal = (msgs: ExternalPreviewMessage[], prefix: string) => {
+    const extToolIndexByCallId = new Map<string, number>();
+    const extStructuredIndexByCallId = new Map<string, number>();
+
     msgs.forEach((m, idx) => {
       if (isLegacyBootstrapNoise(m)) return;
+
+      if ((m.role as string) === 'reasoning') {
+        const last = raw[raw.length - 1];
+        if (last && last.type === 'tool_raw' && last.item.kind === 'reasoning') {
+          last.item.text = last.item.text ? `${last.item.text}\n\n${m.text}` : m.text;
+          if (m.timestamp) last.item.endTimestamp = m.timestamp;
+        } else {
+          raw.push({
+            type: 'tool_raw',
+            item: {
+              id: `${prefix}-r-${idx}`,
+              kind: 'reasoning',
+              text: m.text || '',
+              timestamp: m.timestamp,
+              endTimestamp: m.timestamp,
+              isError: false,
+            },
+          });
+        }
+        return;
+      }
 
       if (m.role === 'tool') {
         const delegated = extractClientCodexDelegation(m.toolMeta?.outputPreview || m.text);
@@ -278,37 +348,101 @@ export function buildTimelineBlocks(params: {
           });
           return;
         }
+        const callId = m.toolMeta?.callId?.trim() || undefined;
         const structuredExt = extractStructuredTool(undefined, m.toolMeta);
         if (structuredExt.kind === 'todo' && structuredExt.todos) {
-          raw.push({
+          const nextEntry: RawTimelineEntry = {
             type: 'todo',
             id: `${prefix}-todo-${idx}`,
-            callId: m.toolMeta?.callId,
+            callId,
             todos: structuredExt.todos,
             timestamp: m.timestamp,
-          });
+          };
+          if (callId && extStructuredIndexByCallId.has(callId)) {
+            raw[extStructuredIndexByCallId.get(callId)!] = nextEntry;
+          } else {
+            const nextIdx = raw.length;
+            raw.push(nextEntry);
+            if (callId) extStructuredIndexByCallId.set(callId, nextIdx);
+          }
           return;
         }
         if (structuredExt.kind === 'question' && structuredExt.questions) {
-          raw.push({
+          const nextEntry: RawTimelineEntry = {
             type: 'question',
             id: `${prefix}-q-${idx}`,
-            callId: m.toolMeta?.callId,
+            callId,
             questions: structuredExt.questions,
             timestamp: m.timestamp,
-          });
+          };
+          if (callId && extStructuredIndexByCallId.has(callId)) {
+            raw[extStructuredIndexByCallId.get(callId)!] = nextEntry;
+          } else {
+            const nextIdx = raw.length;
+            raw.push(nextEntry);
+            if (callId) extStructuredIndexByCallId.set(callId, nextIdx);
+          }
           return;
         }
         if (structuredExt.kind === 'plan' && structuredExt.planMarkdown) {
-          raw.push({
+          const nextEntry: RawTimelineEntry = {
             type: 'plan',
             id: `${prefix}-plan-${idx}`,
-            callId: m.toolMeta?.callId,
+            callId,
             planMarkdown: structuredExt.planMarkdown,
             timestamp: m.timestamp,
-          });
+          };
+          if (callId && extStructuredIndexByCallId.has(callId)) {
+            raw[extStructuredIndexByCallId.get(callId)!] = nextEntry;
+          } else {
+            const nextIdx = raw.length;
+            raw.push(nextEntry);
+            if (callId) extStructuredIndexByCallId.set(callId, nextIdx);
+          }
           return;
         }
+        if (callId && extStructuredIndexByCallId.has(callId)) {
+          return;
+        }
+        if (callId && extToolIndexByCallId.has(callId)) {
+          const existing = raw[extToolIndexByCallId.get(callId)!];
+          if (existing?.type === 'tool_raw' && existing.item.toolMeta && m.toolMeta) {
+            const prevMeta = existing.item.toolMeta;
+            const nextMeta = m.toolMeta;
+            const mergedSummary =
+              nextMeta.summary && nextMeta.summary !== nextMeta.toolName
+                ? nextMeta.summary
+                : prevMeta.summary || nextMeta.summary || existing.item.text;
+            const mergedMeta: CanonicalToolEventPayload = {
+              ...prevMeta,
+              ...nextMeta,
+              toolName:
+                prevMeta.toolName && prevMeta.toolName !== 'tool_result'
+                  ? prevMeta.toolName
+                  : nextMeta.toolName,
+              category:
+                prevMeta.category && prevMeta.category !== 'other'
+                  ? prevMeta.category
+                  : nextMeta.category,
+              summary: mergedSummary,
+              command: nextMeta.command || prevMeta.command,
+              filePath: nextMeta.filePath || prevMeta.filePath,
+              outputPreview: nextMeta.outputPreview || prevMeta.outputPreview,
+              isError: Boolean(nextMeta.isError || prevMeta.isError),
+              outputOmitted: Boolean(nextMeta.outputOmitted || prevMeta.outputOmitted),
+              outputByteSize: nextMeta.outputByteSize ?? prevMeta.outputByteSize,
+              detailEventSeq: nextMeta.detailEventSeq ?? prevMeta.detailEventSeq,
+              additions: nextMeta.additions ?? prevMeta.additions,
+              deletions: nextMeta.deletions ?? prevMeta.deletions,
+            };
+            existing.item.toolMeta = mergedMeta;
+            existing.item.text = mergedMeta.summary || existing.item.text;
+            existing.item.isError = Boolean(mergedMeta.isError);
+            if (m.timestamp) existing.item.endTimestamp = m.timestamp;
+            return;
+          }
+        }
+        const nextIdx = raw.length;
         raw.push({
           type: 'tool_raw',
           item: {
@@ -320,6 +454,7 @@ export function buildTimelineBlocks(params: {
             isError: Boolean(m.toolMeta?.isError),
           },
         });
+        if (callId) extToolIndexByCallId.set(callId, nextIdx);
         return;
       }
 
@@ -372,6 +507,7 @@ export function buildTimelineBlocks(params: {
           last.role === 'assistant'
         ) {
           last.text += text;
+          if (ev.createdAt) last.timestamp = ev.createdAt;
         } else {
           raw.push({
             type: 'message',
@@ -391,6 +527,7 @@ export function buildTimelineBlocks(params: {
         const last = raw[raw.length - 1];
         if (last && last.type === 'tool_raw' && last.item.kind === 'reasoning') {
           last.item.text += text;
+          if (ev.createdAt) last.item.endTimestamp = ev.createdAt;
         } else {
           raw.push({
             type: 'tool_raw',
@@ -399,6 +536,7 @@ export function buildTimelineBlocks(params: {
               kind: 'reasoning',
               text,
               timestamp: ev.createdAt,
+              endTimestamp: ev.createdAt,
               eventSeq: ev.seq,
               isError: false,
             },
@@ -619,10 +757,13 @@ export function buildTimelineBlocks(params: {
   const dedupedRaw = dedupedReversed.reverse();
 
   // Enrich assistant turns:
-  // 1) If a turn has a native `user_question` approval RPC, suppress duplicate tool_call `question` cards in that turn.
-  // 2) If an assistant message contains a structured Markdown questionnaire (e.g. `Q1..Qn` with `A/B` options)
+  // 1) Tag intermediate assistant messages as `phase: 'commentary'` and the last assistant message per turn as `phase: 'final_answer'`,
+  //    plus compute `turnDuration` and `modelSwitchedFrom`.
+  // 2) If a turn has a native `user_question` approval RPC, suppress duplicate tool_call `question` cards in that turn.
+  // 3) If an assistant message contains a structured Markdown questionnaire (e.g. `Q1..Qn` with `A/B` options)
   //    and the turn has no native question/user_question block, attach an interactive `question` card right below it.
   const enrichedRaw: RawTimelineEntry[] = [];
+  let prevAssistantSignature = null as { harness?: HarnessKind; model?: string } | null;
   let turnStart = 0;
   while (turnStart < dedupedRaw.length) {
     let turnEnd = turnStart + 1;
@@ -632,6 +773,49 @@ export function buildTimelineBlocks(params: {
       turnEnd++;
     }
     const slice = dedupedRaw.slice(turnStart, turnEnd);
+    const turnUserMsg = slice.find(
+      (e): e is Extract<TimelineBlock, { type: 'message' }> => e.type === 'message' && e.role === 'user',
+    );
+    const assistantMsgs = slice.filter(
+      (e): e is Extract<TimelineBlock, { type: 'message' }> =>
+        e.type === 'message' && e.role === 'assistant',
+    );
+    if (assistantMsgs.length === 1) {
+      const only = assistantMsgs[0]!;
+      only.phase = 'final_answer';
+      const dur = formatDurationBetween(turnUserMsg?.timestamp, only.timestamp);
+      if (dur) only.turnDuration = dur;
+    } else if (assistantMsgs.length > 1) {
+      for (let ai = 0; ai < assistantMsgs.length - 1; ai++) {
+        assistantMsgs[ai]!.phase = 'commentary';
+      }
+      const lastAsst = assistantMsgs[assistantMsgs.length - 1]!;
+      lastAsst.phase = 'final_answer';
+      const dur = formatDurationBetween(turnUserMsg?.timestamp, lastAsst.timestamp);
+      if (dur) lastAsst.turnDuration = dur;
+    }
+
+    for (const asst of assistantMsgs) {
+      const prevSig = prevAssistantSignature;
+      if (prevSig !== null) {
+        const harnessChanged =
+          Boolean(asst.harness) &&
+          Boolean(prevSig.harness) &&
+          asst.harness !== prevSig.harness;
+        const modelChanged =
+          Boolean(asst.model) &&
+          Boolean(prevSig.model) &&
+          asst.model !== prevSig.model;
+        if (harnessChanged || modelChanged) {
+          asst.modelSwitchedFrom = { ...prevSig };
+        }
+      }
+      prevAssistantSignature = {
+        harness: asst.harness ?? (prevSig ? prevSig.harness : undefined),
+        model: asst.model ?? (prevSig ? prevSig.model : undefined),
+      };
+    }
+
     const hasApprovalQuestion = slice.some(
       (e) =>
         e.type === 'approval' &&
@@ -681,8 +865,14 @@ export function filterTimelineBlocks(
 
   const out: TimelineBlock[] = [];
   for (const b of blocks) {
+    if (b.type === 'message') {
+      if (mode === 'zen' && b.role === 'assistant' && b.phase === 'commentary') {
+        continue;
+      }
+      out.push(b);
+      continue;
+    }
     if (
-      b.type === 'message' ||
       b.type === 'error' ||
       b.type === 'divider' ||
       b.type === 'turn_rollup' ||
@@ -746,7 +936,9 @@ function ToolStepRow({
   taskId,
   ws,
   isRunning,
+  isLiveTrailing = false,
   onOpenFilePath,
+  onToggleExpand,
   defaultOpen = false,
   forceExpand = false,
 }: {
@@ -754,7 +946,9 @@ function ToolStepRow({
   taskId?: string | null;
   ws?: CloudWSClient | null;
   isRunning?: boolean;
+  isLiveTrailing?: boolean;
   onOpenFilePath: (filePath: string, line?: number) => void;
+  onToggleExpand?: () => void;
   defaultOpen?: boolean;
   forceExpand?: boolean;
 }) {
@@ -764,15 +958,22 @@ function ToolStepRow({
   const [lazyErr, setLazyErr] = useState<string | null>(null);
   const [showSpinner, setShowSpinner] = useState(false);
   const [liveStreamText, setLiveStreamText] = useState('');
+  const [diffCopied, setDiffCopied] = useState(false);
 
   const meta = item.toolMeta;
   const cat =
     item.kind === 'reasoning'
       ? { label: '思考', icon: '◌' }
       : (TOOL_CATEGORY_META[meta?.category ?? 'other'] ?? TOOL_CATEGORY_META.other);
+  const reasoningDuration =
+    item.kind === 'reasoning'
+      ? formatDurationBetween(item.timestamp, item.endTimestamp)
+      : null;
+  const reasoningHeadline =
+    item.kind === 'reasoning' ? extractReasoningHeadline(item.text) : null;
   const summary =
     item.kind === 'reasoning'
-      ? '思考过程摘要'
+      ? reasoningHeadline || '思考过程'
       : meta?.summary || item.text || meta?.toolName || '工具执行';
   const detailSeq = meta?.detailEventSeq ?? item.eventSeq;
   const needsLazyFetch = Boolean(isExpanded && meta?.outputOmitted && taskId && detailSeq !== undefined && !lazyDetail);
@@ -813,7 +1014,7 @@ function ToolStepRow({
       setLiveStreamText((prev) => (delta.replay ? delta.chunk : prev + delta.chunk));
     });
     return unsub;
-  }, [expanded, isRunning, ws, taskId, meta?.callId]);
+  }, [isExpanded, isRunning, ws, taskId, meta?.callId]);
 
   const hasBody = Boolean(
     item.kind === 'reasoning' ||
@@ -830,16 +1031,68 @@ function ToolStepRow({
       ? item.text
       : lazyDetail?.fullOutput || liveStreamText || meta?.outputPreview || '';
 
+  const inlineDiff = useMemo(
+    () =>
+      item.kind === 'tool' && displayedOutput
+        ? extractInlineDiffLines(meta, displayedOutput)
+        : null,
+    [item.kind, meta, displayedOutput],
+  );
+
+  function handleToggle() {
+    if (!hasBody) return;
+    onToggleExpand?.();
+    setExpanded((v) => !v);
+  }
+
+  if (item.kind === 'reasoning') {
+    const label = isLiveTrailing
+      ? '正在思考'
+      : reasoningDuration
+        ? `已思考 (${reasoningDuration})`
+        : '已思考';
+
+    return (
+      <div className="v3-tool-item is-reasoning">
+        <button
+          type="button"
+          className="v3-tool-row v3-reasoning-row"
+          disabled={!hasBody}
+          onClick={handleToggle}
+          aria-expanded={isExpanded}
+        >
+          <BrainIcon size={13} className="v3-tool-icon" />
+          <span className="v3-reasoning-label">{label}</span>
+          {reasoningHeadline && (
+            <>
+              <span className="v3-reasoning-dot" aria-hidden="true">·</span>
+              <span className="v3-reasoning-headline" title={reasoningHeadline}>
+                {reasoningHeadline}
+              </span>
+            </>
+          )}
+          <ChevronRightIcon size={12} className={`v3-chev-svg ${isExpanded ? 'open' : ''}`} />
+        </button>
+
+        {isExpanded && displayedOutput && (
+          <div className="v3-tool-detail v3-reasoning-detail">
+            <pre className="v3-tool-pre v3-reasoning-pre">{displayedOutput}</pre>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className={`v3-tool-item ${item.isError ? 'is-error' : ''}`}>
       <button
         type="button"
         className="v3-tool-row"
         disabled={!hasBody}
-        onClick={() => hasBody && setExpanded((v) => !v)}
+        onClick={handleToggle}
         aria-expanded={isExpanded}
       >
-        <span className="v3-tool-chev">{hasBody ? (isExpanded ? '▾' : '▸') : '·'}</span>
+        <ToolCategoryIcon kind={item.kind} category={meta?.category} />
         <span className={`v3-tool-kind ${item.isError ? 'err' : ''}`}>
           {cat.label}
         </span>
@@ -856,6 +1109,9 @@ function ToolStepRow({
           <span className="v3-tool-size mono">{formatByteSize(meta.outputByteSize)}</span>
         )}
         {item.isError && <span className="v3-tool-err-tag">失败</span>}
+        {hasBody && (
+          <ChevronRightIcon size={12} className={`v3-chev-svg ${isExpanded ? 'open' : ''}`} />
+        )}
       </button>
 
       {isExpanded && hasBody && (
@@ -877,7 +1133,8 @@ function ToolStepRow({
                   onOpenFilePath(ref?.path ?? meta.filePath!, ref?.line);
                 }}
               >
-                {meta.filePath}
+                <FileCodeIcon size={12} />
+                <span>{meta.filePath}</span>
               </button>
             </div>
           )}
@@ -888,8 +1145,40 @@ function ToolStepRow({
             </div>
           )}
           {lazyErr && <div className="v3-tool-err-inline">{lazyErr}</div>}
-          {displayedOutput && (
-            <pre className="v3-tool-pre mono">{displayedOutput}</pre>
+          {inlineDiff && inlineDiff.length > 0 ? (
+            <div className="v3-inline-diff">
+              <div className="v3-inline-diff-bar">
+                <span className="mono">{meta?.filePath || 'diff'}</span>
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(displayedOutput);
+                    setDiffCopied(true);
+                    window.setTimeout(() => setDiffCopied(false), 1400);
+                  }}
+                >
+                  {diffCopied ? (
+                    <>
+                      <CheckIcon size={11} /> 已复制
+                    </>
+                  ) : (
+                    <>
+                      <CopyIcon size={11} /> 复制 Diff
+                    </>
+                  )}
+                </button>
+              </div>
+              <div className="v3-inline-diff-lines mono">
+                {inlineDiff.map((ln, idx) => (
+                  <div key={idx} className={`v3-inline-diff-line kind-${ln.kind}`}>
+                    <span className="v3-inline-diff-txt">{ln.text}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            displayedOutput && <pre className="v3-tool-pre mono">{displayedOutput}</pre>
           )}
           {lazyDetail?.truncatedToCap && (
             <div className="v3-tool-cap-note mono">
@@ -907,19 +1196,26 @@ function SemanticToolGroup({
   taskId,
   ws,
   isRunning,
+  isLiveTrailing = false,
   onOpenFilePath,
+  onToggleExpand,
   forceExpand = false,
 }: {
   block: Extract<TimelineBlock, { type: 'tool_group' }>;
   taskId?: string | null;
   ws?: CloudWSClient | null;
   isRunning?: boolean;
+  isLiveTrailing?: boolean;
   onOpenFilePath: (filePath: string, line?: number) => void;
+  onToggleExpand?: () => void;
   forceExpand?: boolean;
 }) {
   const [open, setOpen] = useState(block.hasError);
   const isOpen = forceExpand || open;
-  const summaryMeta = summarizeGroupCategories(block.categoryCounts);
+  const naturalSentence = useMemo(
+    () => buildNaturalToolGroupSentence(block.items, { live: isLiveTrailing }),
+    [block.items, isLiveTrailing],
+  );
   const groupDiffStats = useMemo(() => {
     let add = 0;
     let del = 0;
@@ -935,14 +1231,15 @@ function SemanticToolGroup({
       <button
         type="button"
         className="v3-tool-group-head"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          onToggleExpand?.();
+          setOpen((v) => !v);
+        }}
         aria-expanded={isOpen}
       >
-        <span className="v3-tool-chev">{isOpen ? '▾' : '▸'}</span>
-        <span className="v3-tool-group-title">
-          已执行 {block.items.length} 项操作
-        </span>
-        {summaryMeta && <span className="v3-tool-group-breakdown mono">{summaryMeta}</span>}
+        <ChevronRightIcon size={12} className={`v3-chev-svg ${isOpen ? 'open' : ''}`} />
+        <span className="v3-tool-group-title">{naturalSentence}</span>
+        <span className="v3-tool-group-count mono">· {block.items.length} 步</span>
         <span className="v3-tool-group-right">
           {(groupDiffStats.add > 0 || groupDiffStats.del > 0) && (
             <span className="v3-diff-stat mono">
@@ -957,7 +1254,7 @@ function SemanticToolGroup({
       </button>
 
       {isOpen && (
-        <div className="v3-tool-group-list">
+        <div className="v3-tool-group-list v3-tool-rail">
           {block.items.map((item) => (
             <ToolStepRow
               key={item.id}
@@ -966,6 +1263,7 @@ function SemanticToolGroup({
               ws={ws}
               isRunning={isRunning}
               onOpenFilePath={onOpenFilePath}
+              onToggleExpand={onToggleExpand}
               forceExpand={forceExpand}
             />
           ))}
@@ -977,15 +1275,17 @@ function SemanticToolGroup({
 
 function ResolvedApprovalReceipt({
   approval,
+  onToggleExpand,
   forceExpand = false,
 }: {
   approval: TaskDetailResponse['approvals'][number];
+  onToggleExpand?: () => void;
   forceExpand?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const isOpen = forceExpand || open;
   const isAllowed = approval.status === 'allowed';
-  const timeStr = formatTimeHHMM(approval.resolvedAt || approval.requestedAt);
+  const dayTime = formatDayAwareTime(approval.resolvedAt || approval.requestedAt);
   const hasDetail = Boolean(approval.commandText || approval.filePath || approval.decisionNote);
 
   return (
@@ -994,15 +1294,27 @@ function ResolvedApprovalReceipt({
         type="button"
         className="v3-approval-receipt-head"
         disabled={!hasDetail}
-        onClick={() => hasDetail && setOpen((v) => !v)}
+        onClick={() => {
+          if (!hasDetail) return;
+          onToggleExpand?.();
+          setOpen((v) => !v);
+        }}
         aria-expanded={isOpen}
       >
-        <span className="v3-tool-chev">{hasDetail ? (isOpen ? '▾' : '▸') : '·'}</span>
+        {hasDetail ? (
+          <ChevronRightIcon size={12} className={`v3-chev-svg ${isOpen ? 'open' : ''}`} />
+        ) : (
+          <span className="v3-tool-chev">·</span>
+        )}
         <span className={`v3-approval-receipt-status ${isAllowed ? 'ok' : 'err'}`}>
-          {isAllowed ? '✓ 已允许' : '✕ 已拒绝'}
+          {isAllowed ? '已允许' : '已拒绝'}
         </span>
         <span className="v3-approval-receipt-title">{approval.title}</span>
-        {timeStr && <span className="v3-msg-time mono">{timeStr}</span>}
+        {dayTime && (
+          <span className="v3-msg-time mono" title={dayTime.full}>
+            {dayTime.short}
+          </span>
+        )}
       </button>
       {isOpen && hasDetail && (
         <div className="v3-approval-receipt-body">
@@ -1018,18 +1330,82 @@ function ResolvedApprovalReceipt({
   );
 }
 
-function CollapsibleUserBody({
+function DelegatedUserBlock({
   blockId,
   text,
   forceExpand,
   onOpenFilePath,
   onZoomImage,
+  onRunCommandInTerminal,
+  onToggleExpand,
 }: {
   blockId: string;
   text: string;
   forceExpand: boolean;
   onOpenFilePath: (filePath: string, line?: number) => void;
   onZoomImage: (src: string, alt?: string) => void;
+  onRunCommandInTerminal?: (command: string) => void;
+  onToggleExpand?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const isOpen = forceExpand || open;
+
+  const summaryLine = useMemo(() => {
+    const cleaned = text
+      .replace(/^\s*>\s*\*\*主控委托任务\*\*[^\n]*\n?/m, '')
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^[#>*\-\s]+/, '').trim())
+      .find(Boolean);
+    if (!cleaned) return '查看主控委托详情';
+    return cleaned.length > 72 ? `${cleaned.slice(0, 72)}…` : cleaned;
+  }, [text]);
+
+  return (
+    <div className="v3-delegated-fold" data-block-id={blockId}>
+      <button
+        type="button"
+        className="v3-delegated-fold-head"
+        aria-expanded={isOpen}
+        onClick={() => {
+          onToggleExpand?.();
+          setOpen((v) => !v);
+        }}
+      >
+        <LayersIcon size={13} className="v3-tool-icon" />
+        <span className="v3-delegated-fold-tag">主控委托任务</span>
+        <span className="v3-delegated-fold-summary">{summaryLine}</span>
+        <ChevronRightIcon size={12} className={`v3-chev-svg ${isOpen ? 'open' : ''}`} />
+      </button>
+      {isOpen && (
+        <div className="v3-delegated-fold-body" data-msg-body={blockId}>
+          <MarkdownContent
+            text={text}
+            onOpenFilePath={onOpenFilePath}
+            onZoomImage={onZoomImage}
+            onRunCommandInTerminal={onRunCommandInTerminal}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CollapsibleUserBody({
+  blockId,
+  text,
+  forceExpand,
+  onOpenFilePath,
+  onZoomImage,
+  onRunCommandInTerminal,
+  onToggleExpand,
+}: {
+  blockId: string;
+  text: string;
+  forceExpand: boolean;
+  onOpenFilePath: (filePath: string, line?: number) => void;
+  onZoomImage: (src: string, alt?: string) => void;
+  onRunCommandInTerminal?: (command: string) => void;
+  onToggleExpand?: () => void;
 }) {
   const lineCount = text.split('\n').length;
   const shouldFold = text.length > 1200 || lineCount > 18;
@@ -1046,6 +1422,7 @@ function CollapsibleUserBody({
           text={text}
           onOpenFilePath={onOpenFilePath}
           onZoomImage={onZoomImage}
+          onRunCommandInTerminal={onRunCommandInTerminal}
         />
       </div>
       {shouldFold && !forceExpand && (
@@ -1053,7 +1430,10 @@ function CollapsibleUserBody({
           <button
             type="button"
             className="cc-mini-btn"
-            onClick={() => setExpanded((v) => !v)}
+            onClick={() => {
+              onToggleExpand?.();
+              setExpanded((v) => !v);
+            }}
           >
             {expanded ? '收起' : `展开全文 (${lineCount} 行)`}
           </button>
@@ -1090,6 +1470,9 @@ export interface ConversationTimelineProps {
   ) => Promise<void>;
   onForkFromEvent?: (eventId: string) => Promise<void>;
   onSendDirect?: (text: string) => Promise<void>;
+  onRetryLastTurn?: () => Promise<void>;
+  onRequestModelSwitch?: () => void;
+  onRunCommandInTerminal?: (command: string) => void;
   onJumpToBlock?: (blockId: string) => void;
   scrollRef?: RefObject<HTMLDivElement | null>;
   feedEndRef?: RefObject<HTMLDivElement | null>;
@@ -1118,6 +1501,9 @@ export function ConversationTimeline({
   onRewindAndEdit,
   onForkFromEvent,
   onSendDirect,
+  onRetryLastTurn,
+  onRequestModelSwitch,
+  onRunCommandInTerminal,
   onJumpToBlock,
   scrollRef: externalScrollRef,
   feedEndRef,
@@ -1136,12 +1522,28 @@ export function ConversationTimeline({
     [blocks, effectiveViewMode],
   );
 
-  const { isFollowing, unreadCount, jumpToBottom } = useTimelineFollow({
-    scrollRef,
-    innerRef,
-    threadKey,
-    blockCount: visibleBlocks.length,
-  });
+  const meaningfulIds = useMemo(
+    () =>
+      visibleBlocks
+        .filter(
+          (b) =>
+            (b.type === 'message' && b.role === 'assistant' && b.phase !== 'commentary') ||
+            b.type === 'question' ||
+            b.type === 'approval' ||
+            b.type === 'error',
+        )
+        .map((b) => b.id),
+    [visibleBlocks],
+  );
+
+  const { isFollowing, unreadCount, firstUnreadBlockId, detachFollow, jumpToBottom } =
+    useTimelineFollow({
+      scrollRef,
+      innerRef,
+      threadKey,
+      blockCount: visibleBlocks.length,
+      meaningfulIds,
+    });
 
   const handleJumpInternal = useCallback(
     (blockId: string) => {
@@ -1162,11 +1564,23 @@ export function ConversationTimeline({
 
   const railItems = useMemo<MessageRailItem[]>(() => {
     const list: MessageRailItem[] = [];
-    for (const b of visibleBlocks) {
+    for (let i = 0; i < visibleBlocks.length; i++) {
+      const b = visibleBlocks[i]!;
       if (b.type === 'message' && b.role === 'user') {
+        let replyPreview: string | undefined;
+        for (let j = i + 1; j < visibleBlocks.length; j++) {
+          const nb = visibleBlocks[j]!;
+          if (nb.type === 'message' && nb.role === 'user') break;
+          if (nb.type === 'message' && nb.role === 'assistant' && nb.text.trim()) {
+            replyPreview = nb.text.replace(/\s+/g, ' ').trim().slice(0, 120);
+          }
+        }
+        const dayTime = formatDayAwareTime(b.timestamp);
         list.push({
           id: b.id,
           preview: b.text || '（附件消息）',
+          replyPreview,
+          timeLabel: dayTime?.short,
           index: list.length,
         });
       }
@@ -1238,10 +1652,19 @@ export function ConversationTimeline({
           ) : visibleBlocks.length === 0 ? (
             <div className="cc-feed-empty">{emptyText}</div>
           ) : (
-            visibleBlocks.map((block) => {
+            visibleBlocks.map((block, blockIdx) => {
+              const showUnreadMarker = !isFollowing && firstUnreadBlockId === block.id;
+              const unreadSeparator = showUnreadMarker ? (
+                <div className="v3-unread-marker" role="separator" aria-label="以下为新消息">
+                  <span>以下为新消息</span>
+                </div>
+              ) : null;
+              const isLiveTrailing = isRunning && blockIdx === visibleBlocks.length - 1;
+
+              const renderBlock = () => {
               if (block.type === 'divider') {
                 return (
-                  <div key={block.id} data-block-id={block.id} className="cc-history-divider">
+                  <div data-block-id={block.id} className="cc-history-divider">
                     <span>{block.label}</span>
                   </div>
                 );
@@ -1249,15 +1672,19 @@ export function ConversationTimeline({
 
               if (block.type === 'error') {
                 return (
-                  <div key={block.id} data-block-id={block.id}>
-                    <Banner tone="error">{block.text}</Banner>
+                  <div data-block-id={block.id}>
+                    <ErrorRecoveryCard
+                      text={block.text}
+                      onRetry={onRetryLastTurn}
+                      onSwitchModel={onRequestModelSwitch}
+                    />
                   </div>
                 );
               }
 
               if (block.type === 'switch') {
                 return (
-                  <div key={block.id} data-block-id={block.id} className="cc-banner cc-banner-info">
+                  <div data-block-id={block.id} className="cc-banner cc-banner-info">
                     已从 <strong>{block.sw.fromHarness}</strong> 切换至{' '}
                     <strong>{block.sw.toHarness}</strong>（{block.sw.reason}）· 沿用同一 worktree
                   </div>
@@ -1270,7 +1697,6 @@ export function ConversationTimeline({
                 if (apQuestions && apQuestions.length > 0) {
                   return (
                     <div
-                      key={block.id}
                       data-block-id={block.id}
                       className={ap.status === 'pending' ? 'v3-security-surface' : undefined}
                       data-security-surface={ap.status === 'pending' ? 'true' : undefined}
@@ -1301,7 +1727,6 @@ export function ConversationTimeline({
                 if (ap.status === 'pending') {
                   return (
                     <div
-                      key={block.id}
                       data-block-id={block.id}
                       className="v3-security-surface"
                       data-security-surface="true"
@@ -1311,18 +1736,25 @@ export function ConversationTimeline({
                   );
                 }
                 return (
-                  <div key={block.id} data-block-id={block.id}>
-                    <ResolvedApprovalReceipt approval={ap} forceExpand={findOpen} />
+                  <div data-block-id={block.id}>
+                    <ResolvedApprovalReceipt
+                      approval={ap}
+                      onToggleExpand={detachFollow}
+                      forceExpand={findOpen}
+                    />
                   </div>
                 );
               }
 
               if (block.type === 'turn_rollup') {
                 return (
-                  <div key={block.id} data-block-id={block.id}>
+                  <div data-block-id={block.id}>
                     <TurnRollupCard
                       checkpoint={block.checkpoint}
+                      taskId={taskId}
                       onOpenTurnDiff={onOpenTurnDiff}
+                      onOpenFilePath={onOpenFilePath}
+                      onToggleExpand={detachFollow}
                     />
                   </div>
                 );
@@ -1330,7 +1762,7 @@ export function ConversationTimeline({
 
               if (block.type === 'todo') {
                 return (
-                  <div key={block.id} data-block-id={block.id}>
+                  <div data-block-id={block.id}>
                     <TodoCard todos={block.todos} />
                   </div>
                 );
@@ -1338,7 +1770,7 @@ export function ConversationTimeline({
 
               if (block.type === 'plan') {
                 return (
-                  <div key={block.id} data-block-id={block.id}>
+                  <div data-block-id={block.id}>
                     <ProposedPlanCard
                       blockId={block.id}
                       planMarkdown={block.planMarkdown}
@@ -1346,6 +1778,7 @@ export function ConversationTimeline({
                       forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
+                      onRunCommandInTerminal={onRunCommandInTerminal}
                       onSendDirect={onSendDirect}
                       onQuoteText={onQuoteText}
                     />
@@ -1356,7 +1789,7 @@ export function ConversationTimeline({
               if (block.type === 'question') {
                 const isActiveQuestion = block.id === interactiveQuestionBlockId;
                 return (
-                  <div key={block.id} data-block-id={block.id}>
+                  <div data-block-id={block.id}>
                     <QuestionCard
                       questions={block.questions}
                       interactive={isActiveQuestion}
@@ -1372,13 +1805,15 @@ export function ConversationTimeline({
 
               if (block.type === 'tool_group') {
                 return (
-                  <div key={block.id} data-block-id={block.id}>
+                  <div data-block-id={block.id}>
                     <SemanticToolGroup
                       block={block}
                       taskId={taskId}
                       ws={ws}
                       isRunning={isRunning}
+                      isLiveTrailing={isLiveTrailing}
                       onOpenFilePath={onOpenFilePath}
+                      onToggleExpand={detachFollow}
                       forceExpand={findOpen}
                     />
                   </div>
@@ -1387,25 +1822,40 @@ export function ConversationTimeline({
 
               if (block.type === 'tool_single') {
                 return (
-                  <div key={block.id} data-block-id={block.id} className="v3-tool-group single">
+                  <div data-block-id={block.id} className="v3-tool-group single">
                     <ToolStepRow
                       item={block.item}
                       taskId={taskId}
                       ws={ws}
                       isRunning={isRunning}
+                      isLiveTrailing={isLiveTrailing}
                       onOpenFilePath={onOpenFilePath}
+                      onToggleExpand={detachFollow}
                       forceExpand={findOpen}
                     />
                   </div>
                 );
               }
 
-              const timeStr = formatTimeHHMM(block.timestamp);
+              const dayTime = formatDayAwareTime(block.timestamp);
 
               if (block.role === 'user') {
+                if (block.isDelegated && !block.chips?.length && !block.images?.length && !block.attachments?.length) {
+                  return (
+                    <DelegatedUserBlock
+                      blockId={block.id}
+                      text={block.text}
+                      forceExpand={findOpen}
+                      onOpenFilePath={onOpenFilePath}
+                      onZoomImage={onZoomImage}
+                      onRunCommandInTerminal={onRunCommandInTerminal}
+                      onToggleExpand={detachFollow}
+                    />
+                  );
+                }
+
                 return (
                   <div
-                    key={block.id}
                     className={`v3-msg-user-wrap ${block.isDelegated ? 'delegated' : ''}`}
                   >
                     <article
@@ -1417,7 +1867,9 @@ export function ConversationTimeline({
                           {block.isDelegated && <span className="v3-msg-author">主控委托</span>}
                           {block.isDelegated && <span className="v3-origin-tag">Subagent</span>}
                           {block.isSteer && (
-                            <span className="v3-origin-tag v3-steer-tag">⚡ Steer 纠偏</span>
+                            <span className="v3-origin-tag v3-steer-tag">
+                              <ZapIcon size={11} /> Steer 纠偏
+                            </span>
                           )}
                         </div>
                       )}
@@ -1436,7 +1888,7 @@ export function ConversationTimeline({
                               title={`打开文件：${target}`}
                               onClick={() => onOpenFilePath(ref?.path ?? target, ref?.line)}
                             >
-                              <span>@</span>
+                              <FileCodeIcon size={12} />
                               <span>{ch.label}</span>
                             </button>
                           );
@@ -1448,7 +1900,7 @@ export function ConversationTimeline({
                               className="v3-msg-chip mono"
                               title={`目录：${ch.value || ch.label}`}
                             >
-                              <span>📁</span>
+                              <FolderIcon size={12} />
                               <span>{ch.label}</span>
                             </span>
                           );
@@ -1496,6 +1948,8 @@ export function ConversationTimeline({
                       forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
+                      onRunCommandInTerminal={onRunCommandInTerminal}
+                      onToggleExpand={detachFollow}
                     />
                   )}
                   {Array.isArray(block.images) && block.images.length > 0 && (
@@ -1541,12 +1995,12 @@ export function ConversationTimeline({
                               })
                             }
                           >
-                            <span>📄</span>
+                            <FileTextIcon size={12} />
                             <span>{att.name || 'file'}</span>
                           </button>
                         ) : (
                           <Badge key={ai} tone="blue">
-                            📎 {att.name || 'file'}
+                            <PaperclipIcon size={11} /> {att.name || 'file'}
                           </Badge>
                         ),
                       )}
@@ -1566,59 +2020,80 @@ export function ConversationTimeline({
                         onReply={onReplyMessage}
                         onRewindAndEdit={onRewindAndEdit}
                       />
-                      {timeStr && <span className="v3-msg-time mono">{timeStr}</span>}
+                      {dayTime && (
+                        <span className="v3-msg-time mono" title={dayTime.full}>
+                          {dayTime.short}
+                        </span>
+                      )}
                     </div>
                   </div>
                 );
               }
 
-            return (
-              <article
-                key={block.id}
-                data-block-id={block.id}
-                className="v3-msg-assistant"
-              >
-                <div className="v3-msg-assistant-head">
-                  <HarnessBadge kind={block.harness ?? harness} />
-                  {block.model && <span className="v3-msg-model mono">{block.model}</span>}
-                  {timeStr && <span className="v3-msg-time mono">{timeStr}</span>}
-                </div>
-                {block.text && (
-                  <div data-msg-body={block.id}>
-                    <MarkdownContent
+              const isCommentary = block.phase === 'commentary';
+              const isStreamingTail = isRunning && block.id === latestAssistantBlockId;
+
+              return (
+                <article
+                  data-block-id={block.id}
+                  className={`v3-msg-assistant ${isCommentary ? 'is-commentary' : ''}`}
+                >
+                  {block.modelSwitchedFrom && (
+                    <div className="v3-model-switch-pill">
+                      <span>模型已切换</span>
+                      <HarnessBadge kind={block.harness ?? harness} />
+                      {block.model && <span className="mono">{block.model}</span>}
+                    </div>
+                  )}
+                  {block.text && (
+                    <div data-msg-body={block.id}>
+                      <MarkdownContent
+                        text={block.text}
+                        onOpenFilePath={onOpenFilePath}
+                        onZoomImage={onZoomImage}
+                        onRunCommandInTerminal={onRunCommandInTerminal}
+                      />
+                    </div>
+                  )}
+                  {Array.isArray(block.images) && block.images.length > 0 && (
+                    <div className="cc-msg-images">
+                      {block.images.map((img, ii) => (
+                        <button
+                          key={ii}
+                          type="button"
+                          className="cc-msg-img-card"
+                          onClick={() => onZoomImage(img.dataUrl, `历史图片 #${ii + 1}`)}
+                          title="点击放大查看图片"
+                        >
+                          <img src={img.dataUrl} alt={`历史图片 ${ii + 1}`} />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {!isCommentary && !isStreamingTail && (
+                    <AssistantMessageActions
+                      blockId={block.id}
                       text={block.text}
-                      onOpenFilePath={onOpenFilePath}
-                      onZoomImage={onZoomImage}
+                      isLatest={block.id === latestAssistantBlockId}
+                      isTaskMode={isTaskMode}
+                      dayTime={dayTime}
+                      turnDuration={block.turnDuration}
+                      onReply={onReplyMessage}
+                      onScrollToTop={() => scrollBlockToTop(block.id)}
+                      onForkFromEvent={onForkFromEvent}
                     />
-                  </div>
-                )}
-                {Array.isArray(block.images) && block.images.length > 0 && (
-                  <div className="cc-msg-images">
-                    {block.images.map((img, ii) => (
-                      <button
-                        key={ii}
-                        type="button"
-                        className="cc-msg-img-card"
-                        onClick={() => onZoomImage(img.dataUrl, `历史图片 #${ii + 1}`)}
-                        title="点击放大查看图片"
-                      >
-                        <img src={img.dataUrl} alt={`历史图片 ${ii + 1}`} />
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <AssistantMessageActions
-                  blockId={block.id}
-                  text={block.text}
-                  isLatest={block.id === latestAssistantBlockId}
-                  isTaskMode={isTaskMode}
-                  onReply={onReplyMessage}
-                  onScrollToTop={() => scrollBlockToTop(block.id)}
-                  onForkFromEvent={onForkFromEvent}
-                />
-              </article>
-            );
-          })
+                  )}
+                </article>
+              );
+              };
+
+              return (
+                <div key={block.id} className="v3-block-slot">
+                  {unreadSeparator}
+                  {renderBlock()}
+                </div>
+              );
+            })
         )}
 
           <WorkingStatusRow
