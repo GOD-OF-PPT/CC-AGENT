@@ -43,6 +43,7 @@ import {
   type StoredHarnessCatalogItem,
   type TaskDetailResponse,
   type TaskItem,
+  type WorktreeSetupProgressItem,
 } from './lib/api';
 import { WsSupervisor, type WsPhaseSnapshot } from './lib/wsSupervisor';
 
@@ -91,6 +92,9 @@ export function App() {
   const [externalSessions, setExternalSessions] = useState<ExternalSessionItem[]>([]);
   const [modelCatalogs, setModelCatalogs] = useState<StoredHarnessCatalogItem[]>([]);
   const [quotas, setQuotas] = useState<QuotaStateItem[]>([]);
+  const [worktreeProgressByTask, setWorktreeProgressByTask] = useState<
+    Record<string, WorktreeSetupProgressItem>
+  >({});
   const [modelsRefreshing, setModelsRefreshing] = useState(false);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [selection, setSelection] = useState<WorkbenchSelection>({ kind: 'new', projectId: null });
@@ -333,6 +337,28 @@ export function App() {
             return next;
           });
         }
+      }
+      if (frame.type === 'worktree.setup.progress' && frame.payload) {
+        const prog = frame.payload as WorktreeSetupProgressItem;
+        if (prog.taskId) {
+          setWorktreeProgressByTask((prev) => ({ ...prev, [prog.taskId]: prog }));
+          if (prog.phase === 'ready' && !prog.requiresApproval) {
+            window.setTimeout(() => {
+              setWorktreeProgressByTask((prev) => {
+                if (prev[prog.taskId]?.phase !== 'ready') return prev;
+                const next = { ...prev };
+                delete next[prog.taskId];
+                return next;
+              });
+            }, 3000);
+          }
+        }
+      }
+      if (frame.type === 'quota.report') {
+        void quotasApi
+          .get()
+          .then((qRes) => setQuotas(qRes.items))
+          .catch(() => {});
       }
       if (frame.type === 'task.updated' || frame.type === 'approval.updated' || frame.type === 'host.event') {
         void refreshWorkspaceRef.current();
@@ -621,6 +647,7 @@ export function App() {
         projects={projects}
         unifiedSessions={unifiedSessions}
         quotas={quotas}
+        worktreeProgressByTask={worktreeProgressByTask}
         pendingApprovalCount={pendingApprovals.length}
         selectedHostId={selectedHostId}
         selection={selection}
@@ -660,6 +687,14 @@ export function App() {
           externalSessions={externalSessions}
           modelCatalogs={modelCatalogs}
           modelsRefreshing={modelsRefreshing}
+          worktreeProgressByTask={worktreeProgressByTask}
+          onClearWorktreeProgress={(tid) =>
+            setWorktreeProgressByTask((prev) => {
+              const next = { ...prev };
+              delete next[tid];
+              return next;
+            })
+          }
           selectedHostId={selectedHostId}
           ws={wsRef.current}
           wsSnapshot={wsSnapshot}
@@ -703,6 +738,7 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         user={user}
         hosts={hosts}
+        projects={projects}
         modelCatalogs={modelCatalogs}
         modelsRefreshing={modelsRefreshing}
         wsSnapshot={wsSnapshot}

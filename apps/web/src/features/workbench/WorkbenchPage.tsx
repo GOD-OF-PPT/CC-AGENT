@@ -14,6 +14,7 @@ import {
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import {
   externalApi,
+  projectsApi,
   tasksApi,
   type ComposerChipItem,
   type ExternalPreviewMessage,
@@ -24,7 +25,9 @@ import {
   type StoredHarnessCatalogItem,
   type TaskDetailResponse,
   type TaskItem,
+  type ThreadCheckpointItem,
   type ThreadQueueItem,
+  type WorktreeSetupProgressItem,
 } from '../../lib/api';
 import {
   EMERGENCY_BASELINES,
@@ -100,6 +103,8 @@ interface WorkbenchPageProps {
   externalSessions: ExternalSessionItem[];
   modelCatalogs?: StoredHarnessCatalogItem[];
   modelsRefreshing?: boolean;
+  worktreeProgressByTask?: Record<string, WorktreeSetupProgressItem>;
+  onClearWorktreeProgress?: (taskId: string) => void;
   selectedHostId: string | null;
   ws: CloudWSClient | null;
   wsSnapshot?: WsPhaseSnapshot;
@@ -128,6 +133,8 @@ export function WorkbenchPage({
   externalSessions,
   modelCatalogs = [],
   modelsRefreshing = false,
+  worktreeProgressByTask = {},
+  onClearWorktreeProgress,
   selectedHostId,
   ws,
   wsSnapshot,
@@ -150,6 +157,8 @@ export function WorkbenchPage({
   const [chips, setChips] = useState<ComposerChipItem[]>([]);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [queueItems, setQueueItems] = useState<ThreadQueueItem[]>([]);
+  const [checkpoints, setCheckpoints] = useState<ThreadCheckpointItem[]>([]);
+  const [rewindRequestSeq, setRewindRequestSeq] = useState(0);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
   const [timelineMode, setTimelineMode] = useState<TimelineViewMode>(loadStoredTimelineMode);
@@ -289,22 +298,38 @@ export function WorkbenchPage({
     ? projects.find((p) => p.id === activeTask.projectId) ?? null
     : null;
 
-  // Sync queue tray from task snapshot and live WS `thread.queue.updated` frames
+  // Sync queue tray & checkpoints from task snapshot and live WS frames
   useEffect(() => {
     if (!activeTask) {
       setQueueItems([]);
+      setCheckpoints([]);
       return;
     }
     setQueueItems(Array.isArray(detail?.queueItems) ? detail.queueItems : []);
-  }, [activeTask?.id, detail?.queueItems]);
+    setCheckpoints(Array.isArray(detail?.checkpoints) ? detail.checkpoints : []);
+  }, [activeTask?.id, detail?.queueItems, detail?.checkpoints]);
 
   useEffect(() => {
     if (!ws || !activeTask?.id) return;
     return ws.onFrame((frame) => {
-      if (frame.type !== 'thread.queue.updated') return;
-      const p = (frame.payload ?? {}) as { taskId?: string; items?: ThreadQueueItem[] };
-      if (p.taskId === activeTask.id && Array.isArray(p.items)) {
-        setQueueItems(p.items);
+      if (frame.type === 'thread.queue.updated') {
+        const p = (frame.payload ?? {}) as { taskId?: string; items?: ThreadQueueItem[] };
+        if (p.taskId === activeTask.id && Array.isArray(p.items)) {
+          setQueueItems(p.items);
+        }
+      } else if (frame.type === 'thread.checkpoint.created') {
+        const p = (frame.payload ?? {}) as { taskId?: string; checkpoint?: ThreadCheckpointItem };
+        if (p.taskId === activeTask.id && p.checkpoint) {
+          setCheckpoints((prev) => {
+            const idx = prev.findIndex((c) => c.turnSeq === p.checkpoint!.turnSeq);
+            if (idx >= 0) {
+              const copy = [...prev];
+              copy[idx] = p.checkpoint!;
+              return copy;
+            }
+            return [...prev, p.checkpoint!].sort((a, b) => a.turnSeq - b.turnSeq);
+          });
+        }
       }
     });
   }, [ws, activeTask?.id]);
@@ -797,6 +822,19 @@ export function WorkbenchPage({
                   onClick={() => {
                     setInspectorOpen(true);
                     setInspectorTab('diff');
+                    setRewindRequestSeq((n) => n + 1);
+                  }}
+                  title="查看隐藏 Ref 回合检查点或原子回退 (Rewind)"
+                >
+                  ⏪ Rewind{checkpoints.length > 0 ? ` (${checkpoints.length})` : ''}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setInspectorOpen(true);
+                    setInspectorTab('diff');
                   }}
                 >
                   Diff
@@ -824,6 +862,50 @@ export function WorkbenchPage({
                     立即重连
                   </Button>
                 )}
+              </div>
+            )}
+
+            {activeTask && worktreeProgressByTask[activeTask.id]?.requiresApproval && (
+              <div className="v3-setup-gate-banner v3-security-surface" data-security-surface="true">
+                <span>
+                  ⚠ {worktreeProgressByTask[activeTask.id].message}
+                  {worktreeProgressByTask[activeTask.id].setupHash && (
+                    <span className="mono" style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--quiet)' }}>
+                      SHA-256 {worktreeProgressByTask[activeTask.id].setupHash!.slice(0, 12)}…
+                    </span>
+                  )}
+                </span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {worktreeProgressByTask[activeTask.id].setupHash && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      onClick={async () => {
+                        try {
+                          await projectsApi.approveWorktreeSetup(
+                            activeTask.projectId,
+                            worktreeProgressByTask[activeTask.id].setupHash!,
+                          );
+                          onClearWorktreeProgress?.(activeTask.id);
+                          showTransientNotice('已批准该仓库 Worktree Setup 脚本 SHA-256 哈希');
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : '批准 Setup 脚本失败');
+                        }
+                      }}
+                    >
+                      批准脚本哈希
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => onClearWorktreeProgress?.(activeTask.id)}
+                  >
+                    忽略
+                  </Button>
+                </div>
               </div>
             )}
 
@@ -1057,6 +1139,50 @@ export function WorkbenchPage({
               </div>
             )}
 
+            {activeTask && worktreeProgressByTask[activeTask.id]?.requiresApproval && (
+              <div className="v3-setup-gate-banner v3-security-surface" data-security-surface="true">
+                <span>
+                  ⚠ {worktreeProgressByTask[activeTask.id].message}
+                  {worktreeProgressByTask[activeTask.id].setupHash && (
+                    <span className="mono" style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--quiet)' }}>
+                      SHA-256 {worktreeProgressByTask[activeTask.id].setupHash!.slice(0, 12)}…
+                    </span>
+                  )}
+                </span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {worktreeProgressByTask[activeTask.id].setupHash && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      onClick={async () => {
+                        try {
+                          await projectsApi.approveWorktreeSetup(
+                            activeTask.projectId,
+                            worktreeProgressByTask[activeTask.id].setupHash!,
+                          );
+                          onClearWorktreeProgress?.(activeTask.id);
+                          showTransientNotice('已批准该仓库 Worktree Setup 脚本 SHA-256 哈希');
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : '批准 Setup 脚本失败');
+                        }
+                      }}
+                    >
+                      批准脚本哈希
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => onClearWorktreeProgress?.(activeTask.id)}
+                  >
+                    忽略
+                  </Button>
+                </div>
+              </div>
+            )}
+
             {error && (
               <div style={{ padding: '8px 16px 0' }}>
                 <Banner tone="error">{error}</Banner>
@@ -1194,6 +1320,8 @@ export function WorkbenchPage({
           onTabChange={setInspectorTab}
           onCollapse={() => setInspectorOpen(false)}
           target={inspectorTarget}
+          checkpoints={checkpoints}
+          rewindDrawerRequestSeq={rewindRequestSeq}
           requestedPreviewPath={requestedPreviewPath}
           onClearRequestedPreview={() => setRequestedPreviewPath(null)}
           onFilesLoaded={handleFilesLoaded}

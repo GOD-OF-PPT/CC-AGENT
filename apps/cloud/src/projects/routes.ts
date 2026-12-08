@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import {
   createWSFrame,
+  type WorktreeApproveSetupCommand,
+  type WorktreeConfigInspection,
   type WorktreeFilesCommand,
+  type WorktreeInspectConfigCommand,
   type WorktreeReadFileCommand,
 } from '@cc-agent/protocol';
 import { desc, eq } from 'drizzle-orm';
@@ -231,6 +234,75 @@ export function createProjectRoutes(
         Number.isFinite(limit) ? limit : 20,
       );
       return c.json({ items });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  // Read-only worktree compatibility config inspection (cc-agent.yaml / orca.yaml / t3.json / .worktreeinclude)
+  router.get('/:id/worktree-config', async (c) => {
+    const id = c.req.param('id');
+    const [project] = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
+    if (!project) return c.json({ error: 'Project not found' }, 404);
+    const fallback: WorktreeConfigInspection = {
+      repoPath: project.repoPath,
+      sharedDirectories: [],
+      includePatterns: [],
+      setupCommands: [],
+      setupApproved: true,
+    };
+    if (!hub || !hub.isHostOnline(project.hostId) || !hub.hasHostCapability(project.hostId, 'worktree.config')) {
+      return c.json(fallback);
+    }
+    try {
+      const inspected = await hub.requestHost<WorktreeConfigInspection>(
+        project.hostId,
+        createWSFrame<WorktreeInspectConfigCommand>('git.worktree.inspect_config', {
+          repoPath: project.repoPath,
+        }),
+        10_000,
+      );
+      return c.json(inspected ?? fallback);
+    } catch {
+      return c.json(fallback);
+    }
+  });
+
+  // Record user approval for a specific SHA-256 hash of a repository's worktree setup script
+  router.post('/:id/worktree-config/approve', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = (await c.req.json().catch(() => null)) as { setupHash?: string } | null;
+    const setupHash = body?.setupHash?.trim();
+    if (!setupHash) return c.json({ error: 'setupHash is required' }, 400);
+
+    const [project] = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
+    if (!project) return c.json({ error: 'Project not found' }, 404);
+    if (!hub || !hub.isHostOnline(project.hostId)) {
+      return c.json({ error: '宿主机离线，无法写入审批哈希' }, 409);
+    }
+    if (!hub.hasHostCapability(project.hostId, 'worktree.config')) {
+      return c.json({ error: '当前宿主机版本不支持 Worktree 初始化脚本审批，请升级 cc-host 至 v0.3.0+' }, 400);
+    }
+    try {
+      const res = await hub.requestHost<WorktreeConfigInspection>(
+        project.hostId,
+        createWSFrame<WorktreeApproveSetupCommand>('git.worktree.approve_setup', {
+          repoPath: project.repoPath,
+          setupHash,
+        }),
+        10_000,
+      );
+      await recordAudit(db, {
+        actor: auth.user.username,
+        action: 'project.worktree_setup.approved',
+        targetType: 'project',
+        targetId: project.id,
+        detail: { repoPath: project.repoPath, setupHash },
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
     }

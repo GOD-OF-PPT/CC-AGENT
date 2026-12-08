@@ -427,6 +427,26 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
   `CREATE UNIQUE INDEX IF NOT EXISTS uq_host_skills_scope_harness ON host_skills_catalog(host_id, scope_key, harness);`,
+  // v3 M4 Multi-line Diff Comments & Hidden-Ref Turn Checkpoints
+  `ALTER TABLE diff_comments ADD COLUMN IF NOT EXISTS end_line INTEGER;`,
+  `ALTER TABLE diff_comments ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;`,
+  `CREATE TABLE IF NOT EXISTS thread_checkpoints (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT,
+    turn_seq INTEGER NOT NULL,
+    ref_name TEXT NOT NULL,
+    base_commit TEXT NOT NULL DEFAULT '',
+    tree_sha TEXT NOT NULL DEFAULT '',
+    authored_files_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    additions INTEGER NOT NULL DEFAULT 0,
+    deletions INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ready',
+    label TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_thread_checkpoints_task_turn ON thread_checkpoints(task_id, turn_seq);`,
+  `CREATE INDEX IF NOT EXISTS idx_thread_checkpoints_task_id ON thread_checkpoints(task_id);`,
 ];
 
 export async function createDb(databaseUrl = process.env.DATABASE_URL): Promise<DbHandle> {

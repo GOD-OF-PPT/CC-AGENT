@@ -308,9 +308,11 @@ export function DiffReviewView({ task, comments, onRefresh, onBack }: DiffReview
                         {lineComments.map((cm) => (
                           <div key={cm.id} className="cc-comment-card">
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                              <strong style={{ color: 'var(--ink)' }}>你 · 行 {cm.lineNumber}</strong>
-                              <Badge tone={cm.sentToAgent ? 'green' : 'blue'}>
-                                {cm.sentToAgent ? '已发回' : '待发回'}
+                              <strong style={{ color: 'var(--ink)' }}>
+                                你 · 行 {cm.endLine && cm.endLine > cm.lineNumber ? `${cm.lineNumber}–${cm.endLine}` : cm.lineNumber}
+                              </strong>
+                              <Badge tone={cm.resolvedAt ? 'default' : cm.sentToAgent ? 'green' : 'blue'}>
+                                {cm.resolvedAt ? '已解决' : cm.sentToAgent ? '已发回' : '待发回'}
                               </Badge>
                             </div>
                             <p style={{ margin: '4px 0 0', color: 'var(--text)' }}>{cm.body}</p>

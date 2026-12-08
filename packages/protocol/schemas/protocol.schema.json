@@ -84,6 +84,11 @@
       "git.artifact.write",
       "git.agents_md.preview_sync",
       "git.agents_md.apply_sync",
+      "git.checkpoint.capture",
+      "git.checkpoint.diff",
+      "git.checkpoint.rewind",
+      "git.worktree.inspect_config",
+      "git.worktree.approve_setup",
       "git.response",
       "session.start",
       "session.send",
@@ -119,6 +124,8 @@
       "host.status",
       "task.updated",
       "thread.queue.updated",
+      "thread.checkpoint.created",
+      "worktree.setup.progress",
       "approval.updated",
       "error"
     ]
@@ -283,7 +290,9 @@
         { "name": "taskId", "type": "string", "required": true },
         { "name": "repoPath", "type": "string", "required": true },
         { "name": "baseBranch", "type": "string", "required": false },
-        { "name": "mode", "type": "WorktreeMode", "required": true }
+        { "name": "mode", "type": "WorktreeMode", "required": true },
+        { "name": "approveSetupHash", "type": "string", "required": false },
+        { "name": "skipSetupScript", "type": "boolean", "required": false }
       ]
     },
     "WorktreeDiffCommand": {
@@ -714,6 +723,106 @@
         { "name": "taskId", "type": "string", "required": true },
         { "name": "paused", "type": "boolean", "required": false },
         { "name": "items", "type": "ThreadQueueItemPayload[]", "required": true }
+      ]
+    },
+    "GitCheckpointCaptureCommand": {
+      "description": "Capture a zero-touch hidden Git ref checkpoint (refs/cc-agent/checkpoints/<taskId>/<turnSeq>).",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "turnSeq", "type": "integer", "required": true },
+        { "name": "label", "type": "string", "required": false }
+      ]
+    },
+    "GitCheckpointSnapshot": {
+      "description": "Metadata returned by Host after capturing a hidden Git ref checkpoint.",
+      "fields": [
+        { "name": "refName", "type": "string", "required": true },
+        { "name": "commitSha", "type": "string", "required": true },
+        { "name": "treeSha", "type": "string", "required": true },
+        { "name": "baseCommit", "type": "string", "required": true },
+        { "name": "turnSeq", "type": "integer", "required": true },
+        { "name": "authoredFiles", "type": "string[]", "required": true },
+        { "name": "additions", "type": "integer", "required": true },
+        { "name": "deletions", "type": "integer", "required": true },
+        { "name": "clean", "type": "boolean", "required": false }
+      ]
+    },
+    "GitCheckpointDiffCommand": {
+      "description": "Compute structured diff between two hidden checkpoint refs (or a checkpoint ref and current working tree).",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "fromRef", "type": "string", "required": true },
+        { "name": "toRef", "type": "string", "required": false }
+      ]
+    },
+    "GitCheckpointRewindCommand": {
+      "description": "Atomically restore a worktree's files back to a captured hidden checkpoint ref without moving HEAD.",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "targetRef", "type": "string", "required": true }
+      ]
+    },
+    "WorktreeConfigInspection": {
+      "description": "Parsed cc-agent.yaml / orca.yaml / t3.json / .worktreeinclude metadata and setup script SHA-256 approval status.",
+      "fields": [
+        { "name": "repoPath", "type": "string", "required": true },
+        { "name": "configSource", "type": "string", "required": false },
+        { "name": "sharedDirectories", "type": "string[]", "required": true },
+        { "name": "includePatterns", "type": "string[]", "required": true },
+        { "name": "setupCommands", "type": "string[]", "required": true },
+        { "name": "setupHash", "type": "string", "required": false },
+        { "name": "setupApproved", "type": "boolean", "required": true }
+      ]
+    },
+    "WorktreeInspectConfigCommand": {
+      "description": "Inspect worktree compatibility config files inside a repository.",
+      "fields": [
+        { "name": "repoPath", "type": "string", "required": true }
+      ]
+    },
+    "WorktreeApproveSetupCommand": {
+      "description": "Record user approval for a specific SHA-256 hash of a repository's worktree setup script.",
+      "fields": [
+        { "name": "repoPath", "type": "string", "required": true },
+        { "name": "setupHash", "type": "string", "required": true }
+      ]
+    },
+    "WorktreeSetupProgressEvent": {
+      "description": "Non-blocking progress event emitted during worktree creation, linking, and setup script execution.",
+      "fields": [
+        { "name": "hostId", "type": "string", "required": false },
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "phase", "type": "string", "required": true },
+        { "name": "message", "type": "string", "required": true },
+        { "name": "percent", "type": "integer", "required": false },
+        { "name": "setupHash", "type": "string", "required": false },
+        { "name": "requiresApproval", "type": "boolean", "required": false }
+      ]
+    },
+    "ThreadCheckpointPayload": {
+      "description": "Persisted turn checkpoint record exposed to Web clients.",
+      "fields": [
+        { "name": "id", "type": "string", "required": true },
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "sessionId", "type": "string", "required": false },
+        { "name": "turnSeq", "type": "integer", "required": true },
+        { "name": "refName", "type": "string", "required": true },
+        { "name": "baseCommit", "type": "string", "required": true },
+        { "name": "treeSha", "type": "string", "required": false },
+        { "name": "authoredFiles", "type": "string[]", "required": true },
+        { "name": "additions", "type": "integer", "required": true },
+        { "name": "deletions", "type": "integer", "required": true },
+        { "name": "status", "type": "string", "required": true },
+        { "name": "label", "type": "string", "required": false },
+        { "name": "createdAt", "type": "string", "required": true }
+      ]
+    },
+    "ThreadCheckpointCreatedEvent": {
+      "description": "Broadcast to Web clients when a new turn checkpoint is captured.",
+      "fields": [
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "checkpoint", "type": "ThreadCheckpointPayload", "required": true }
       ]
     }
   }

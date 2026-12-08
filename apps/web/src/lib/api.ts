@@ -11,15 +11,21 @@ import type {
   PermissionLevel,
   SkillCatalogEntry,
   TaskStatus,
+  ThreadCheckpointPayload,
   ThreadQueueItemPayload,
+  WorktreeConfigInspection,
   WorktreeFileMatch,
   WorktreeMode,
+  WorktreeSetupProgressEvent,
 } from '@cc-agent/protocol';
 
 export type ComposerChipItem = ComposerChipPayload;
 export type ThreadQueueItem = ThreadQueueItemPayload;
 export type SkillCatalogItem = SkillCatalogEntry;
 export type FileSearchMatch = WorktreeFileMatch;
+export type ThreadCheckpointItem = ThreadCheckpointPayload;
+export type WorktreeConfigInspectionItem = WorktreeConfigInspection;
+export type WorktreeSetupProgressItem = WorktreeSetupProgressEvent;
 
 export interface UserPreferences {
   theme: 'dark' | 'light';
@@ -379,9 +385,11 @@ export interface DiffCommentItem {
   taskId: string;
   filePath: string;
   lineNumber: number;
+  endLine?: number | null;
   side: string;
   body: string;
   sentToAgent: boolean;
+  resolvedAt?: string | null;
   createdAt: string;
 }
 
@@ -454,6 +462,7 @@ export interface TaskDetailResponse {
     createdAt: string;
   }>;
   queueItems?: ThreadQueueItem[];
+  checkpoints?: ThreadCheckpointItem[];
 }
 
 export interface ProjectFileEntry {
@@ -535,6 +544,20 @@ export const projectsApi = {
       body: JSON.stringify({ targetFiles }),
     });
   },
+  inspectWorktreeConfig(id: string) {
+    return apiFetch<WorktreeConfigInspectionItem>(
+      `/api/projects/${encodeURIComponent(id)}/worktree-config`,
+    );
+  },
+  approveWorktreeSetup(id: string, setupHash: string) {
+    return apiFetch<WorktreeConfigInspectionItem>(
+      `/api/projects/${encodeURIComponent(id)}/worktree-config/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ setupHash }),
+      },
+    );
+  },
 };
 
 export const tasksApi = {
@@ -561,6 +584,8 @@ export const tasksApi = {
     teamTemplateId?: string | null;
     role?: StandardRole | null;
     parentTaskId?: string | null;
+    approveSetupHash?: string;
+    skipSetupScript?: boolean;
   }) {
     return apiFetch<TaskItem>('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
   },
@@ -716,16 +741,63 @@ export const tasksApi = {
       body: JSON.stringify({ action, commitMessage }),
     });
   },
-  addComment(id: string, payload: { filePath: string; lineNumber: number; side?: string; body: string }) {
+  addComment(
+    id: string,
+    payload: { filePath: string; lineNumber: number; endLine?: number; side?: string; body: string },
+  ) {
     return apiFetch<DiffCommentItem>(`/api/tasks/${encodeURIComponent(id)}/comments`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
+  resolveComment(id: string, commentId: string, resolved: boolean) {
+    return apiFetch<DiffCommentItem>(
+      `/api/tasks/${encodeURIComponent(id)}/comments/${encodeURIComponent(commentId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ resolved }),
+      },
+    );
+  },
+  deleteComment(id: string, commentId: string) {
+    return apiFetch<{ ok: true }>(
+      `/api/tasks/${encodeURIComponent(id)}/comments/${encodeURIComponent(commentId)}`,
+      { method: 'DELETE' },
+    );
+  },
   sendComments(id: string) {
     return apiFetch<{ ok: true; sentCount: number }>(`/api/tasks/${encodeURIComponent(id)}/comments/send`, {
       method: 'POST',
       body: JSON.stringify({}),
+    });
+  },
+  listCheckpoints(id: string) {
+    return apiFetch<{ items: ThreadCheckpointItem[] }>(
+      `/api/threads/${encodeURIComponent(id)}/checkpoints`,
+    );
+  },
+  captureCheckpoint(id: string, label?: string) {
+    return apiFetch<ThreadCheckpointItem>(`/api/threads/${encodeURIComponent(id)}/checkpoints`, {
+      method: 'POST',
+      body: JSON.stringify(label ? { label } : {}),
+    });
+  },
+  checkpointDiff(id: string, turnSeq: number, scope: 'turn' | 'working' = 'turn') {
+    return apiFetch<{ files: GitDiffFile[]; totalAdditions: number; totalDeletions: number }>(
+      `/api/threads/${encodeURIComponent(id)}/checkpoints/${encodeURIComponent(String(turnSeq))}/diff?scope=${scope}`,
+    );
+  },
+  rewind(id: string, payload: { turnSeq: number; restoreFiles: boolean }) {
+    return apiFetch<{
+      ok: true;
+      turnSeq: number;
+      restoreFiles: boolean;
+      restoredFiles: number;
+      refName: string;
+      conversationMode: 'native_rollback' | 'portable_handoff_reset';
+    }>(`/api/threads/${encodeURIComponent(id)}/rewind`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
   switchExecutor(id: string, payload: { targetHarness: HarnessKind; targetModel?: string; targetEffort?: string; reason?: string }) {
@@ -886,6 +958,13 @@ export interface QuotaStateItem {
   status: 'normal' | 'warning' | 'exhausted' | 'unknown';
   resetAt: string | null;
   source: string;
+  detail?: {
+    window5hPercent?: number;
+    window5hResetAt?: string;
+    weeklyPercent?: number;
+    weeklyResetAt?: string;
+    [k: string]: unknown;
+  };
   updatedAt: string;
 }
 

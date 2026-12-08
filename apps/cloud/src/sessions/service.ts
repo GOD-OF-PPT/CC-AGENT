@@ -3,6 +3,10 @@ import {
   createWSFrame,
   type AttachmentPayload,
   type ComposerChipPayload,
+  type GitCheckpointCaptureCommand,
+  type GitCheckpointDiffCommand,
+  type GitCheckpointRewindCommand,
+  type GitCheckpointSnapshot,
   type HarnessKind,
   type PermissionLevel,
   type SequencedEventEnvelope,
@@ -12,12 +16,14 @@ import {
   type SessionSetPermissionCommand,
   type SessionStartCommand,
   type SessionSteerCommand,
+  type ThreadCheckpointCreatedEvent,
+  type ThreadCheckpointPayload,
   type ThreadQueueItemPayload,
   type ThreadQueueUpdatedEvent,
   type WorktreeFileMatch,
   type WriteHandoffCommand,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, ne } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import { buildDynamicPortableHandoff } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
@@ -29,10 +35,12 @@ import {
   projects,
   sessions,
   tasks,
+  threadCheckpoints,
   threadQueueItems,
   type ProjectRow,
   type SessionRow,
   type TaskRow,
+  type ThreadCheckpointRow,
   type ThreadQueueItemRow,
 } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
@@ -211,6 +219,9 @@ export class SessionService {
     }
 
     const [row] = await this.db.select().from(sessions).where(eq(sessions.id, sessionId)).limit(1);
+    if (role !== 'supervisor' && task.worktreePath && this.hub.hasHostCapability(task.hostId, 'git.checkpoints')) {
+      void this.ensureBaselineCheckpoint(task, sessionId).catch(() => null);
+    }
     return row;
   }
 
@@ -651,6 +662,307 @@ export class SessionService {
     return { ...steered, items };
   }
 
+  private formatCheckpointRow(row: ThreadCheckpointRow): ThreadCheckpointPayload {
+    return {
+      id: row.id,
+      taskId: row.taskId,
+      sessionId: row.sessionId ?? undefined,
+      turnSeq: row.turnSeq,
+      refName: row.refName,
+      baseCommit: row.baseCommit,
+      treeSha: row.treeSha || undefined,
+      authoredFiles: Array.isArray(row.authoredFilesJson) ? row.authoredFilesJson : [],
+      additions: row.additions,
+      deletions: row.deletions,
+      status: row.status,
+      label: row.label || undefined,
+      createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+    };
+  }
+
+  async listCheckpoints(taskId: string): Promise<ThreadCheckpointPayload[]> {
+    const rows = await this.db
+      .select()
+      .from(threadCheckpoints)
+      .where(eq(threadCheckpoints.taskId, taskId))
+      .orderBy(asc(threadCheckpoints.turnSeq));
+    return rows.map((r) => this.formatCheckpointRow(r));
+  }
+
+  private async ensureBaselineCheckpoint(task: TaskRow, sessionId: string): Promise<void> {
+    const existing = await this.db
+      .select({ id: threadCheckpoints.id })
+      .from(threadCheckpoints)
+      .where(eq(threadCheckpoints.taskId, task.id))
+      .limit(1);
+    if (existing.length > 0) return;
+    await this.captureCheckpoint(task, { sessionId, turnSeq: 0, label: '初始基线' });
+  }
+
+  async captureCheckpoint(
+    task: TaskRow,
+    opts: { sessionId?: string | null; turnSeq?: number; label?: string } = {},
+  ): Promise<ThreadCheckpointPayload | null> {
+    if (!task.worktreePath || !this.hub.isHostOnline(task.hostId)) {
+      return null;
+    }
+    if (!this.hub.hasHostCapability(task.hostId, 'git.checkpoints')) {
+      return null;
+    }
+
+    let turnSeq = opts.turnSeq;
+    if (typeof turnSeq !== 'number') {
+      const existing = await this.db
+        .select({ turnSeq: threadCheckpoints.turnSeq })
+        .from(threadCheckpoints)
+        .where(eq(threadCheckpoints.taskId, task.id));
+      turnSeq = existing.length === 0 ? 0 : Math.max(...existing.map((r) => r.turnSeq)) + 1;
+    }
+
+    const label = opts.label?.trim() || (turnSeq === 0 ? '初始基线' : `第 ${turnSeq} 轮完成`);
+    const snap = await this.hub.requestHost<GitCheckpointSnapshot>(
+      task.hostId,
+      createWSFrame<GitCheckpointCaptureCommand>('git.checkpoint.capture', {
+        worktreePath: task.worktreePath,
+        taskId: task.id,
+        turnSeq,
+        label,
+      }),
+      15_000,
+    );
+
+    const id = `chk_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = new Date();
+    await this.db
+      .insert(threadCheckpoints)
+      .values({
+        id,
+        taskId: task.id,
+        sessionId: opts.sessionId ?? null,
+        turnSeq,
+        refName: snap.refName,
+        baseCommit: snap.baseCommit ?? '',
+        treeSha: snap.treeSha ?? '',
+        authoredFilesJson: Array.isArray(snap.authoredFiles) ? snap.authoredFiles : [],
+        additions: Number(snap.additions ?? 0),
+        deletions: Number(snap.deletions ?? 0),
+        status: 'ready',
+        label,
+        createdAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [threadCheckpoints.taskId, threadCheckpoints.turnSeq],
+        set: {
+          sessionId: opts.sessionId ?? null,
+          refName: snap.refName,
+          baseCommit: snap.baseCommit ?? '',
+          treeSha: snap.treeSha ?? '',
+          authoredFilesJson: Array.isArray(snap.authoredFiles) ? snap.authoredFiles : [],
+          additions: Number(snap.additions ?? 0),
+          deletions: Number(snap.deletions ?? 0),
+          status: 'ready',
+          label,
+          createdAt: now,
+        },
+      });
+
+    const [saved] = await this.db
+      .select()
+      .from(threadCheckpoints)
+      .where(and(eq(threadCheckpoints.taskId, task.id), eq(threadCheckpoints.turnSeq, turnSeq)))
+      .limit(1);
+    if (!saved) return null;
+
+    const payload = this.formatCheckpointRow(saved);
+    this.hub.broadcastToClients(
+      createWSFrame<ThreadCheckpointCreatedEvent>('thread.checkpoint.created', {
+        taskId: task.id,
+        checkpoint: payload,
+      }),
+    );
+    return payload;
+  }
+
+  async diffCheckpoint(
+    task: TaskRow,
+    turnSeq: number,
+    scope: 'turn' | 'working' = 'turn',
+  ): Promise<{ files: unknown[]; totalAdditions: number; totalDeletions: number }> {
+    if (!task.worktreePath) {
+      return { files: [], totalAdditions: 0, totalDeletions: 0 };
+    }
+    const all = await this.db
+      .select()
+      .from(threadCheckpoints)
+      .where(eq(threadCheckpoints.taskId, task.id))
+      .orderBy(asc(threadCheckpoints.turnSeq));
+    const target = all.find((c) => c.turnSeq === turnSeq);
+    if (!target) {
+      throw new Error('Checkpoint not found');
+    }
+
+    let fromRef = target.refName;
+    let toRef: string | undefined;
+    if (scope === 'turn') {
+      const prev = [...all].reverse().find((c) => c.turnSeq < turnSeq);
+      fromRef = prev?.refName || target.baseCommit || task.baseBranch || 'HEAD';
+      toRef = target.refName;
+    }
+
+    return this.hub.requestHost<{ files: unknown[]; totalAdditions: number; totalDeletions: number }>(
+      task.hostId,
+      createWSFrame<GitCheckpointDiffCommand>('git.checkpoint.diff', {
+        worktreePath: task.worktreePath,
+        fromRef,
+        ...(toRef ? { toRef } : {}),
+      }),
+      15_000,
+    );
+  }
+
+  private async harnessSupportsNativeRollback(hostId: string, harness: string): Promise<boolean> {
+    const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    const clis = Array.isArray(hostRow?.clisJson) ? hostRow.clisJson : [];
+    const hit = clis.find((c) => (c as { kind?: string }).kind === harness) as
+      | { capabilities?: { conversationRollback?: boolean } }
+      | undefined;
+    return Boolean(hit?.capabilities?.conversationRollback);
+  }
+
+  async rewindToCheckpoint(
+    task: TaskRow,
+    opts: {
+      turnSeq: number;
+      restoreFiles: boolean;
+      actor: string;
+      ip?: string;
+      userAgent?: string;
+    },
+  ): Promise<{
+    ok: true;
+    turnSeq: number;
+    restoreFiles: boolean;
+    restoredFiles: number;
+    refName: string;
+    conversationMode: 'native_rollback' | 'portable_handoff_reset';
+  }> {
+    const [checkpointRow] = await this.db
+      .select()
+      .from(threadCheckpoints)
+      .where(and(eq(threadCheckpoints.taskId, task.id), eq(threadCheckpoints.turnSeq, opts.turnSeq)))
+      .limit(1);
+    if (!checkpointRow) {
+      throw new Error('Checkpoint not found');
+    }
+
+    // Safety Gate 1: File restoration requires isolated worktree mode + exclusive occupancy + checkpoint capability
+    if (opts.restoreFiles) {
+      if (task.mode !== 'worktree') {
+        throw new Error(
+          '主目录直写模式（main_dir）为保护本地工作区安全禁止回滚文件，请改用「仅回退对话上下文」模式',
+        );
+      }
+      if (!task.worktreePath) {
+        throw new Error('Task worktree is not initialized');
+      }
+      const concurrent = await this.db
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(
+          and(
+            eq(tasks.worktreePath, task.worktreePath),
+            ne(tasks.id, task.id),
+            eq(tasks.status, 'running'),
+          ),
+        )
+        .limit(1);
+      if (concurrent.length > 0) {
+        throw new Error('检测到同一 Worktree 存在其他运行中任务，已阻止文件回滚');
+      }
+      if (!this.hub.isHostOnline(task.hostId) || !this.hub.hasHostCapability(task.hostId, 'git.checkpoints')) {
+        throw new Error('宿主机离线或版本不支持隐藏 Ref 文件回滚（需升级 cc-host 至 v0.3.0+）');
+      }
+    }
+
+    // Stop any running session cleanly before mutating history or files
+    await this.interruptTask(task, opts.actor);
+
+    // Safety Gate 2: Reconcile conversation context state BEFORE checking out files
+    await this.db
+      .delete(hostEvents)
+      .where(and(eq(hostEvents.taskId, task.id), gt(hostEvents.createdAt, checkpointRow.createdAt)));
+    await this.db
+      .delete(threadCheckpoints)
+      .where(and(eq(threadCheckpoints.taskId, task.id), gt(threadCheckpoints.turnSeq, opts.turnSeq)));
+
+    const nativeRollback = await this.harnessSupportsNativeRollback(task.hostId, task.harness);
+    await this.db
+      .update(sessions)
+      .set({
+        status: 'interrupted',
+        lastSeenEventSeq: null,
+        ...(!nativeRollback ? { externalThreadId: null } : {}),
+        endedAt: new Date(),
+      })
+      .where(eq(sessions.taskId, task.id));
+
+    let restoredFiles = 0;
+    if (opts.restoreFiles && task.worktreePath) {
+      const rwRes = await this.hub.requestHost<{ ok?: boolean; restoredFiles?: number }>(
+        task.hostId,
+        createWSFrame<GitCheckpointRewindCommand>('git.checkpoint.rewind', {
+          worktreePath: task.worktreePath,
+          targetRef: checkpointRow.refName,
+        }),
+        20_000,
+      );
+      restoredFiles = Number(rwRes?.restoredFiles ?? 0);
+    }
+
+    await this.db
+      .update(tasks)
+      .set({ status: 'review', updatedAt: new Date() })
+      .where(eq(tasks.id, task.id));
+
+    const conversationMode: 'native_rollback' | 'portable_handoff_reset' = nativeRollback
+      ? 'native_rollback'
+      : 'portable_handoff_reset';
+
+    await recordAudit(this.db, {
+      actor: opts.actor,
+      action: 'task.checkpoint.rewound',
+      targetType: 'task',
+      targetId: task.id,
+      detail: {
+        turnSeq: opts.turnSeq,
+        refName: checkpointRow.refName,
+        restoreFiles: opts.restoreFiles,
+        restoredFiles,
+        conversationMode,
+      },
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId: task.id,
+        status: 'review',
+        rewoundToTurnSeq: opts.turnSeq,
+        restoreFiles: opts.restoreFiles,
+      }),
+    );
+
+    return {
+      ok: true,
+      turnSeq: opts.turnSeq,
+      restoreFiles: opts.restoreFiles,
+      restoredFiles,
+      refName: checkpointRow.refName,
+      conversationMode,
+    };
+  }
+
   async getLatestSession(taskId: string): Promise<SessionRow | null> {
     const rows = await this.db
       .select()
@@ -1024,10 +1336,22 @@ export class SessionService {
             this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: env.taskId, status: nextStatus }));
           }
 
-          // Auto-pause queued follow-ups on turn failure, or auto-drain head item on clean idle
+          // Auto-pause queued follow-ups on turn failure, or capture checkpoint + auto-drain head item on clean idle
           if (statusStr === 'failed') {
             await this.pauseQueuedItems(env.taskId).catch(() => {});
           } else if (statusStr === 'idle') {
+            if (this.hub.hasHostCapability(hostId, 'git.checkpoints')) {
+              const [fullTask] = await this.db
+                .select()
+                .from(tasks)
+                .where(eq(tasks.id, env.taskId))
+                .limit(1);
+              if (fullTask) {
+                void this.captureCheckpoint(fullTask, {
+                  sessionId: env.sessionId ?? null,
+                }).catch(() => null);
+              }
+            }
             void this.drainNextQueuedItem(env.taskId).catch(() => {});
           }
         }

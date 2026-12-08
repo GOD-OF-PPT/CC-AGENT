@@ -1,9 +1,13 @@
 import type { HarnessKind } from '@cc-agent/protocol';
+import { useEffect, useState } from 'react';
 import { Button } from '../../components/ui/primitives';
-import type {
-  AuthUser,
-  HostItem,
-  StoredHarnessCatalogItem,
+import {
+  projectsApi,
+  type AuthUser,
+  type HostItem,
+  type ProjectItem,
+  type StoredHarnessCatalogItem,
+  type WorktreeConfigInspectionItem,
 } from '../../lib/api';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
 import { AddToHomeScreenGuide } from '../pwa/AddToHomeScreenGuide';
@@ -19,6 +23,7 @@ export interface SettingsModalProps {
   onClose: () => void;
   user: AuthUser;
   hosts: HostItem[];
+  projects?: ProjectItem[];
   modelCatalogs: StoredHarnessCatalogItem[];
   modelsRefreshing: boolean;
   wsSnapshot: WsPhaseSnapshot;
@@ -46,6 +51,7 @@ export function SettingsModal({
   onClose,
   user,
   hosts,
+  projects = [],
   modelCatalogs,
   modelsRefreshing,
   wsSnapshot,
@@ -57,6 +63,37 @@ export function SettingsModal({
   onUserUpdated,
   onToggleTheme,
 }: SettingsModalProps) {
+  const [wtProjId, setWtProjId] = useState<string>('');
+  const [wtConfig, setWtConfig] = useState<WorktreeConfigInspectionItem | null>(null);
+  const [wtBusy, setWtBusy] = useState(false);
+  const [wtMsg, setWtMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open || tab !== 'hosts') return;
+    const pid = wtProjId && projects.some((p) => p.id === wtProjId) ? wtProjId : (projects[0]?.id ?? '');
+    if (pid !== wtProjId) setWtProjId(pid);
+    if (!pid) {
+      setWtConfig(null);
+      return;
+    }
+    let cancelled = false;
+    setWtBusy(true);
+    projectsApi
+      .inspectWorktreeConfig(pid)
+      .then((res) => {
+        if (!cancelled) setWtConfig(res);
+      })
+      .catch(() => {
+        if (!cancelled) setWtConfig(null);
+      })
+      .finally(() => {
+        if (!cancelled) setWtBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, tab, wtProjId, projects]);
+
   if (!open) return null;
 
   return (
@@ -123,6 +160,107 @@ export function SettingsModal({
                         </Button>
                       </div>
                     </div>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="v3-settings-group-title">
+                    Worktree 兼容配置（cc-agent.yaml / orca.yaml / t3.json / .worktreeinclude）
+                  </div>
+                  <div className="v3-settings-group">
+                    <div className="v3-settings-row">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontWeight: 500, color: 'var(--ink)' }}>
+                          项目配置探测与 Setup 脚本哈希门禁
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--quiet)', marginTop: 2 }}>
+                          自动挂载共享忽略目录（Windows 使用免管理员权限 Directory Junction），私有文件受 2 GiB / 50k 上限保护，Setup 脚本变更 1 字节即需重审。
+                        </div>
+                      </div>
+                      <select
+                        className="cc-inline-select"
+                        style={{ maxWidth: 190 }}
+                        value={wtProjId}
+                        onChange={(e) => {
+                          setWtProjId(e.target.value);
+                          setWtMsg(null);
+                        }}
+                        aria-label="选择要检查配置的项目"
+                      >
+                        {projects.length === 0 ? (
+                          <option value="">暂无已登记项目</option>
+                        ) : (
+                          projects.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+                    {wtProjId && (
+                      <div className="v3-settings-row" style={{ alignItems: 'flex-start' }}>
+                        {wtBusy ? (
+                          <span style={{ fontSize: 12, color: 'var(--dim)' }}>正在从宿主机探测 Worktree 配置…</span>
+                        ) : wtConfig ? (
+                          <div style={{ display: 'grid', gap: 5, fontSize: 12, width: '100%' }}>
+                            <div>
+                              <span style={{ color: 'var(--dim)' }}>命中配置源：</span>
+                              <span className="mono">{wtConfig.configSource || '（未配置，使用默认干净 Worktree）'}</span>
+                            </div>
+                            {wtConfig.sharedDirectories.length > 0 && (
+                              <div>
+                                <span style={{ color: 'var(--dim)' }}>共享目录：</span>
+                                <span className="mono">{wtConfig.sharedDirectories.join(', ')}</span>
+                              </div>
+                            )}
+                            {wtConfig.includePatterns.length > 0 && (
+                              <div>
+                                <span style={{ color: 'var(--dim)' }}>私有复制 (.worktreeinclude)：</span>
+                                <span className="mono">{wtConfig.includePatterns.join(', ')}</span>
+                              </div>
+                            )}
+                            {wtConfig.setupCommands.length > 0 && (
+                              <div style={{ display: 'grid', gap: 4 }}>
+                                <div>
+                                  <span style={{ color: 'var(--dim)' }}>Setup 脚本：</span>
+                                  <code className="mono">{wtConfig.setupCommands.join(' && ')}</code>
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                                  <span className="mono" style={{ fontSize: 10.5, color: wtConfig.setupApproved ? 'var(--green)' : 'var(--amber)' }}>
+                                    SHA-256 {(wtConfig.setupHash || '').slice(0, 14)}… · {wtConfig.setupApproved ? '已批准' : '待人工批准'}
+                                  </span>
+                                  {!wtConfig.setupApproved && wtConfig.setupHash && (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="primary"
+                                      onClick={async () => {
+                                        try {
+                                          const updated = await projectsApi.approveWorktreeSetup(
+                                            wtProjId,
+                                            wtConfig.setupHash!,
+                                          );
+                                          setWtConfig(updated);
+                                          setWtMsg('已记录该 SHA-256 哈希审批，后续新建 Worktree 将自动执行');
+                                        } catch (err) {
+                                          setWtMsg(err instanceof Error ? err.message : '审批失败');
+                                        }
+                                      }}
+                                    >
+                                      批准此脚本哈希
+                                    </Button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                            {wtMsg && <div style={{ fontSize: 11.5, color: 'var(--green)' }}>{wtMsg}</div>}
+                          </div>
+                        ) : (
+                          <span style={{ fontSize: 12, color: 'var(--quiet)' }}>暂无配置数据</span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 

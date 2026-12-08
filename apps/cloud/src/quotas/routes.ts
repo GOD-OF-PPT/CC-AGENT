@@ -187,6 +187,7 @@ export function createQuotaRoutes(db: AppDb, hub: HostHub, quotaService: QuotaSe
         status: q.status,
         resetAt: q.resetAt instanceof Date ? q.resetAt.toISOString() : q.resetAt,
         source: q.source,
+        detail: (q.detailJson as Record<string, unknown>) ?? {},
         updatedAt: q.updatedAt instanceof Date ? q.updatedAt.toISOString() : String(q.updatedAt),
       })),
       groups: groups.map((g) => ({

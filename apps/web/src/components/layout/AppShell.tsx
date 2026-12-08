@@ -1,11 +1,13 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   type AuthUser,
   type HostItem,
   type ProjectItem,
   type QuotaStateItem,
+  type WorktreeSetupProgressItem,
 } from '../../lib/api';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
+import { formatQuotaCountdown } from '../../features/workbench/RightInspectorDock';
 import {
   ThreadSidebar,
 } from '../../features/workbench/ThreadSidebar';
@@ -36,6 +38,7 @@ interface AppShellProps {
   projects: ProjectItem[];
   unifiedSessions: UnifiedSessionItem[];
   quotas?: QuotaStateItem[];
+  worktreeProgressByTask?: Record<string, WorktreeSetupProgressItem>;
   pendingApprovalCount: number;
   selectedHostId: string | null;
   selection: WorkbenchSelection;
@@ -67,6 +70,7 @@ export function AppShell({
   projects,
   unifiedSessions,
   quotas = [],
+  worktreeProgressByTask = {},
   pendingApprovalCount,
   selectedHostId,
   selection,
@@ -91,6 +95,12 @@ export function AppShell({
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => typeof window !== 'undefined' && window.innerWidth <= 860,
   );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const activeHosts = hosts.filter((h) => !h.revokedAt);
   const currentHost =
@@ -163,19 +173,30 @@ export function AppShell({
           {topQuotas.length > 0 && (
             <button
               type="button"
-              className="v3-pill"
+              className={`v3-pill ${topQuotas.some((q) => (q.usedPercent ?? 0) >= 80 || q.status === 'warning' || q.status === 'exhausted') ? 'warning' : ''}`}
               onClick={() => onOpenSettings('quotas')}
-              title="查看实时配额与重置倒计时"
+              title="查看实时 5h / 周配额与重置倒计时"
             >
-              {topQuotas.map((q, idx) => (
-                <span key={q.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  {idx > 0 && <span style={{ opacity: 0.35 }}>|</span>}
-                  <span>{q.harness}</span>
-                  <strong style={{ color: (q.usedPercent ?? 0) >= 80 ? 'var(--amber)' : 'var(--ink)' }}>
-                    {Math.round(q.usedPercent ?? 0)}%
-                  </strong>
-                </span>
-              ))}
+              {topQuotas.map((q, idx) => {
+                const pct5h =
+                  typeof q.detail?.window5hPercent === 'number'
+                    ? q.detail.window5hPercent
+                    : (q.usedPercent ?? 0);
+                const cd = formatQuotaCountdown(
+                  (q.detail?.window5hResetAt as string | undefined) ?? q.resetAt,
+                  nowMs,
+                );
+                return (
+                  <span key={q.id} className="v3-quota-countdown">
+                    {idx > 0 && <span style={{ opacity: 0.35 }}>|</span>}
+                    <span>{q.harness}</span>
+                    <strong style={{ color: pct5h >= 80 ? 'var(--amber)' : 'var(--ink)' }}>
+                      {Math.round(pct5h)}%
+                    </strong>
+                    {cd && <span className="mono v3-quota-cd-tag">↻{cd}</span>}
+                  </span>
+                );
+              })}
             </button>
           )}
 
@@ -247,6 +268,7 @@ export function AppShell({
           currentHost={currentHost}
           projects={projects}
           unifiedSessions={unifiedSessions}
+          worktreeProgressByTask={worktreeProgressByTask}
           selection={selection}
           syncing={syncing}
           onSelectSession={onSelectSession}

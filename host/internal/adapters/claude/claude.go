@@ -172,8 +172,42 @@ func (a *Adapter) ListModels(_ context.Context, _ string) ([]adapters.ModelInfo,
 }
 
 func (a *Adapter) PollQuota(_ context.Context, _ string) ([]protocol.QuotaSnapshotItem, error) {
-	// Claude Code relies on passive rate-limit event parsing (D38)
-	return nil, nil
+	// Claude Code relies primarily on passive rate-limit events + optional local stats-cache.json inspection (zero secrets)
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return nil, nil
+	}
+	statsPath := filepath.Join(home, ".claude", "stats-cache.json")
+	info, err := os.Stat(statsPath)
+	if err != nil || info.IsDir() {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(statsPath)
+	if err != nil || len(raw) == 0 {
+		return nil, nil
+	}
+	var parsed struct {
+		LastComputedDate string `json:"lastComputedDate"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	now := time.Now().UTC()
+	next5h := now.Truncate(5 * time.Hour).Add(5 * time.Hour)
+	detailRaw, _ := json.Marshal(map[string]any{
+		"window5hResetAt":  next5h.Format(time.RFC3339),
+		"lastComputedDate": parsed.LastComputedDate,
+		"note":             "passive local stats-cache",
+	})
+	return []protocol.QuotaSnapshotItem{
+		{
+			Harness:     protocol.HarnessKindClaude,
+			ModelKey:    "opus",
+			UsedPercent: 0,
+			Status:      protocol.QuotaStatusNormal,
+			ResetAt:     next5h.Format(time.RFC3339),
+			Source:      "passive_stats",
+			Detail:      detailRaw,
+		},
+	}, nil
 }
 
 type claudeSession struct {

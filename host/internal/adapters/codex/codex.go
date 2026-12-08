@@ -289,26 +289,33 @@ func (a *Adapter) PollQuota(ctx context.Context, cwd string) ([]protocol.QuotaSn
 }
 
 func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSnapshotItem {
+	type rateWindow struct {
+		UsedPercent        float64 `json:"usedPercent"`
+		ResetsAt           int64   `json:"resetsAt"`
+		WindowDurationMins int64   `json:"windowDurationMins"`
+	}
 	var body struct {
 		RateLimits struct {
-			Primary struct {
-				UsedPercent float64 `json:"usedPercent"`
-				ResetsAt    int64   `json:"resetsAt"`
-			} `json:"primary"`
+			Primary   rateWindow `json:"primary"`
+			Secondary rateWindow `json:"secondary"`
 		} `json:"rateLimits"`
-		Primary struct {
-			UsedPercent float64 `json:"usedPercent"`
-			ResetsAt    int64   `json:"resetsAt"`
-		} `json:"primary"`
+		Primary   rateWindow `json:"primary"`
+		Secondary rateWindow `json:"secondary"`
 	}
 	if json.Unmarshal(raw, &body) != nil {
 		return nil
 	}
-	used := body.RateLimits.Primary.UsedPercent
-	resets := body.RateLimits.Primary.ResetsAt
-	if used == 0 && resets == 0 {
-		used = body.Primary.UsedPercent
-		resets = body.Primary.ResetsAt
+	primary := body.RateLimits.Primary
+	secondary := body.RateLimits.Secondary
+	if primary.UsedPercent == 0 && primary.ResetsAt == 0 {
+		primary = body.Primary
+	}
+	if secondary.UsedPercent == 0 && secondary.ResetsAt == 0 {
+		secondary = body.Secondary
+	}
+	used := primary.UsedPercent
+	if secondary.UsedPercent > used {
+		used = secondary.UsedPercent
 	}
 	status := protocol.QuotaStatusNormal
 	if used >= 100 {
@@ -316,19 +323,43 @@ func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSn
 	} else if used >= 80 {
 		status = protocol.QuotaStatusWarning
 	}
-	resetISO := ""
-	if resets > 0 {
-		resetISO = time.Unix(resets, 0).UTC().Format(time.RFC3339)
+	primaryResetISO := ""
+	if primary.ResetsAt > 0 {
+		primaryResetISO = time.Unix(primary.ResetsAt, 0).UTC().Format(time.RFC3339)
+	}
+	secondaryResetISO := ""
+	if secondary.ResetsAt > 0 {
+		secondaryResetISO = time.Unix(secondary.ResetsAt, 0).UTC().Format(time.RFC3339)
+	}
+	resetISO := primaryResetISO
+	if resetISO == "" {
+		resetISO = secondaryResetISO
+	}
+	detailMap := map[string]any{
+		"window5hPercent": primary.UsedPercent,
+	}
+	if primaryResetISO != "" {
+		detailMap["window5hResetAt"] = primaryResetISO
+	}
+	if secondary.UsedPercent > 0 || secondaryResetISO != "" {
+		detailMap["weeklyPercent"] = secondary.UsedPercent
+		if secondaryResetISO != "" {
+			detailMap["weeklyResetAt"] = secondaryResetISO
+		}
+	}
+	detailRaw, err := json.Marshal(detailMap)
+	if err != nil {
+		detailRaw = raw
 	}
 	return []protocol.QuotaSnapshotItem{
 		{
 			Harness:     protocol.HarnessKindCodex,
 			ModelKey:    "gpt-6.2-sol",
-			UsedPercent: used,
+			UsedPercent: primary.UsedPercent,
 			Status:      status,
 			ResetAt:     resetISO,
 			Source:      source,
-			Detail:      raw,
+			Detail:      detailRaw,
 		},
 	}
 }

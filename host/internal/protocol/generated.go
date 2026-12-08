@@ -181,6 +181,11 @@ const (
 	WSFrameTypeGitArtifactWrite WSFrameType = "git.artifact.write"
 	WSFrameTypeGitAgentsMdPreviewSync WSFrameType = "git.agents_md.preview_sync"
 	WSFrameTypeGitAgentsMdApplySync WSFrameType = "git.agents_md.apply_sync"
+	WSFrameTypeGitCheckpointCapture WSFrameType = "git.checkpoint.capture"
+	WSFrameTypeGitCheckpointDiff WSFrameType = "git.checkpoint.diff"
+	WSFrameTypeGitCheckpointRewind WSFrameType = "git.checkpoint.rewind"
+	WSFrameTypeGitWorktreeInspectConfig WSFrameType = "git.worktree.inspect_config"
+	WSFrameTypeGitWorktreeApproveSetup WSFrameType = "git.worktree.approve_setup"
 	WSFrameTypeGitResponse WSFrameType = "git.response"
 	WSFrameTypeSessionStart WSFrameType = "session.start"
 	WSFrameTypeSessionSend WSFrameType = "session.send"
@@ -216,6 +221,8 @@ const (
 	WSFrameTypeHostStatus WSFrameType = "host.status"
 	WSFrameTypeTaskUpdated WSFrameType = "task.updated"
 	WSFrameTypeThreadQueueUpdated WSFrameType = "thread.queue.updated"
+	WSFrameTypeThreadCheckpointCreated WSFrameType = "thread.checkpoint.created"
+	WSFrameTypeWorktreeSetupProgress WSFrameType = "worktree.setup.progress"
 	WSFrameTypeApprovalUpdated WSFrameType = "approval.updated"
 	WSFrameTypeError WSFrameType = "error"
 )
@@ -242,6 +249,11 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeGitArtifactWrite,
 	WSFrameTypeGitAgentsMdPreviewSync,
 	WSFrameTypeGitAgentsMdApplySync,
+	WSFrameTypeGitCheckpointCapture,
+	WSFrameTypeGitCheckpointDiff,
+	WSFrameTypeGitCheckpointRewind,
+	WSFrameTypeGitWorktreeInspectConfig,
+	WSFrameTypeGitWorktreeApproveSetup,
 	WSFrameTypeGitResponse,
 	WSFrameTypeSessionStart,
 	WSFrameTypeSessionSend,
@@ -277,6 +289,8 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeHostStatus,
 	WSFrameTypeTaskUpdated,
 	WSFrameTypeThreadQueueUpdated,
+	WSFrameTypeThreadCheckpointCreated,
+	WSFrameTypeWorktreeSetupProgress,
 	WSFrameTypeApprovalUpdated,
 	WSFrameTypeError,
 }
@@ -425,6 +439,8 @@ type WorktreeCreateCommand struct {
 	RepoPath string `json:"repoPath"`
 	BaseBranch string `json:"baseBranch,omitempty"`
 	Mode WorktreeMode `json:"mode"`
+	ApproveSetupHash string `json:"approveSetupHash,omitempty"`
+	SkipSetupScript bool `json:"skipSetupScript,omitempty"`
 }
 
 // WorktreeDiffCommand: Compute structured diff inside a task worktree against baseBranch.
@@ -809,4 +825,94 @@ type ThreadQueueUpdatedEvent struct {
 	TaskID string `json:"taskId"`
 	Paused bool `json:"paused,omitempty"`
 	Items []ThreadQueueItemPayload `json:"items"`
+}
+
+// GitCheckpointCaptureCommand: Capture a zero-touch hidden Git ref checkpoint (refs/cc-agent/checkpoints/<taskId>/<turnSeq>).
+type GitCheckpointCaptureCommand struct {
+	WorktreePath string `json:"worktreePath"`
+	TaskID string `json:"taskId"`
+	TurnSeq int64 `json:"turnSeq"`
+	Label string `json:"label,omitempty"`
+}
+
+// GitCheckpointSnapshot: Metadata returned by Host after capturing a hidden Git ref checkpoint.
+type GitCheckpointSnapshot struct {
+	RefName string `json:"refName"`
+	CommitSha string `json:"commitSha"`
+	TreeSha string `json:"treeSha"`
+	BaseCommit string `json:"baseCommit"`
+	TurnSeq int64 `json:"turnSeq"`
+	AuthoredFiles []string `json:"authoredFiles"`
+	Additions int64 `json:"additions"`
+	Deletions int64 `json:"deletions"`
+	Clean bool `json:"clean,omitempty"`
+}
+
+// GitCheckpointDiffCommand: Compute structured diff between two hidden checkpoint refs (or a checkpoint ref and current working tree).
+type GitCheckpointDiffCommand struct {
+	WorktreePath string `json:"worktreePath"`
+	FromRef string `json:"fromRef"`
+	ToRef string `json:"toRef,omitempty"`
+}
+
+// GitCheckpointRewindCommand: Atomically restore a worktree's files back to a captured hidden checkpoint ref without moving HEAD.
+type GitCheckpointRewindCommand struct {
+	WorktreePath string `json:"worktreePath"`
+	TargetRef string `json:"targetRef"`
+}
+
+// WorktreeConfigInspection: Parsed cc-agent.yaml / orca.yaml / t3.json / .worktreeinclude metadata and setup script SHA-256 approval status.
+type WorktreeConfigInspection struct {
+	RepoPath string `json:"repoPath"`
+	ConfigSource string `json:"configSource,omitempty"`
+	SharedDirectories []string `json:"sharedDirectories"`
+	IncludePatterns []string `json:"includePatterns"`
+	SetupCommands []string `json:"setupCommands"`
+	SetupHash string `json:"setupHash,omitempty"`
+	SetupApproved bool `json:"setupApproved"`
+}
+
+// WorktreeInspectConfigCommand: Inspect worktree compatibility config files inside a repository.
+type WorktreeInspectConfigCommand struct {
+	RepoPath string `json:"repoPath"`
+}
+
+// WorktreeApproveSetupCommand: Record user approval for a specific SHA-256 hash of a repository's worktree setup script.
+type WorktreeApproveSetupCommand struct {
+	RepoPath string `json:"repoPath"`
+	SetupHash string `json:"setupHash"`
+}
+
+// WorktreeSetupProgressEvent: Non-blocking progress event emitted during worktree creation, linking, and setup script execution.
+type WorktreeSetupProgressEvent struct {
+	HostID string `json:"hostId,omitempty"`
+	TaskID string `json:"taskId"`
+	Phase string `json:"phase"`
+	Message string `json:"message"`
+	Percent int64 `json:"percent,omitempty"`
+	SetupHash string `json:"setupHash,omitempty"`
+	RequiresApproval bool `json:"requiresApproval,omitempty"`
+}
+
+// ThreadCheckpointPayload: Persisted turn checkpoint record exposed to Web clients.
+type ThreadCheckpointPayload struct {
+	ID string `json:"id"`
+	TaskID string `json:"taskId"`
+	SessionID string `json:"sessionId,omitempty"`
+	TurnSeq int64 `json:"turnSeq"`
+	RefName string `json:"refName"`
+	BaseCommit string `json:"baseCommit"`
+	TreeSha string `json:"treeSha,omitempty"`
+	AuthoredFiles []string `json:"authoredFiles"`
+	Additions int64 `json:"additions"`
+	Deletions int64 `json:"deletions"`
+	Status string `json:"status"`
+	Label string `json:"label,omitempty"`
+	CreatedAt string `json:"createdAt"`
+}
+
+// ThreadCheckpointCreatedEvent: Broadcast to Web clients when a new turn checkpoint is captured.
+type ThreadCheckpointCreatedEvent struct {
+	TaskID string `json:"taskId"`
+	Checkpoint ThreadCheckpointPayload `json:"checkpoint"`
 }

@@ -2,14 +2,21 @@ import { useEffect, useState } from 'react';
 import { quotasApi, type HostItem, type ModelGroupItem, type QuotaStateItem } from '../../lib/api';
 import { RefreshIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
+import { formatQuotaCountdown } from '../workbench/RightInspectorDock';
 
 export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
   const [items, setItems] = useState<QuotaStateItem[]>([]);
   const [groups, setGroups] = useState<ModelGroupItem[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   async function load() {
     try {
@@ -103,11 +110,25 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                   ) : (
                     <div style={{ display: 'grid', gap: 10 }}>
                       {hostQuotas.map((q) => {
-                        const pct = q.usedPercent ?? 0;
+                        const pct5h =
+                          typeof q.detail?.window5hPercent === 'number'
+                            ? q.detail.window5hPercent
+                            : (q.usedPercent ?? 0);
+                        const pctWeekly =
+                          typeof q.detail?.weeklyPercent === 'number' ? q.detail.weeklyPercent : null;
+                        const reset5h = formatQuotaCountdown(
+                          (q.detail?.window5hResetAt as string | undefined) ?? q.resetAt,
+                          nowMs,
+                        );
+                        const resetWeekly = formatQuotaCountdown(
+                          q.detail?.weeklyResetAt as string | undefined,
+                          nowMs,
+                        );
+                        const isWarn = pct5h >= 80 || (pctWeekly !== null && pctWeekly >= 80) || q.status === 'warning';
                         const color =
                           q.status === 'exhausted'
                             ? 'var(--red)'
-                            : q.status === 'warning'
+                            : isWarn
                               ? 'var(--amber)'
                               : 'var(--green)';
                         return (
@@ -117,26 +138,42 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                               padding: 10,
                               borderRadius: 8,
                               background: 'var(--well)',
-                              border: '1px solid var(--hair)',
+                              border: `1px solid ${isWarn ? 'var(--amberline)' : 'var(--hair)'}`,
                               display: 'grid',
                               gap: 6,
                             }}
                           >
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                                 <HarnessBadge kind={q.harness} />
                                 <code style={{ fontSize: 12, color: 'var(--ink)' }}>{q.modelKey}</code>
                               </div>
-                              <Badge tone={q.status === 'exhausted' ? 'red' : q.status === 'warning' ? 'amber' : 'green'}>
-                                {q.usedPercent !== null ? `${Math.round(pct)}% · ` : ''}
-                                {q.status}
+                              <Badge tone={q.status === 'exhausted' ? 'red' : isWarn ? 'amber' : 'green'}>
+                                {q.usedPercent !== null ? `5h ${Math.round(pct5h)}%` : q.status}
+                                {reset5h ? ` · ${reset5h}` : ''}
                               </Badge>
                             </div>
                             <div style={{ height: 6, borderRadius: 99, background: 'var(--raised)', overflow: 'hidden' }}>
-                              <div style={{ width: `${Math.min(100, Math.max(0, pct))}%`, height: '100%', background: color }} />
+                              <div style={{ width: `${Math.min(100, Math.max(0, pct5h))}%`, height: '100%', background: color }} />
                             </div>
+                            {pctWeekly !== null && (
+                              <div className="v3-quota-window-row mono">
+                                <span>周窗口 {Math.round(pctWeekly)}%</span>
+                                <div className="v3-quota-mini-bar">
+                                  <div
+                                    style={{
+                                      width: `${Math.min(100, Math.max(0, pctWeekly))}%`,
+                                      background: pctWeekly >= 80 ? 'var(--amber)' : 'var(--blue)',
+                                    }}
+                                  />
+                                </div>
+                                {resetWeekly && <span>重置 {resetWeekly}</span>}
+                              </div>
+                            )}
                             <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                              来源：{q.source} {q.resetAt ? `· 重置：${new Date(q.resetAt).toLocaleString()}` : ''}
+                              来源：{q.source}
+                              {reset5h ? ` · 5h 重置倒计时 ${reset5h}` : ''}
+                              {q.resetAt ? ` (${new Date(q.resetAt).toLocaleString()})` : ''}
                             </div>
                           </div>
                         );

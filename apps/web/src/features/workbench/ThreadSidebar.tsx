@@ -5,6 +5,7 @@ import {
   projectsApi,
   type HostItem,
   type ProjectItem,
+  type WorktreeSetupProgressItem,
 } from '../../lib/api';
 import {
   formatShortTime,
@@ -26,6 +27,7 @@ export interface ThreadSidebarProps {
   currentHost: HostItem | null;
   projects: ProjectItem[];
   unifiedSessions: UnifiedSessionItem[];
+  worktreeProgressByTask?: Record<string, WorktreeSetupProgressItem>;
   selection: WorkbenchSelection;
   syncing?: boolean;
   onSelectSession: (next: WorkbenchSelection) => void;
@@ -43,6 +45,7 @@ export function ThreadSidebar({
   currentHost,
   projects,
   unifiedSessions,
+  worktreeProgressByTask = {},
   selection,
   syncing = false,
   onSelectSession,
@@ -237,6 +240,8 @@ export function ThreadSidebar({
     const selected = isSelected(item);
     const hTag = HARNESS_SHORT[item.harness] ?? HARNESS_SHORT.codex;
     const isSettled = item.lifecycleState === 'settled';
+    const wtProg = item.kind === 'task' ? worktreeProgressByTask[item.id] : undefined;
+    const showWtProgress = Boolean(wtProg && wtProg.phase !== 'ready');
     const showRestart =
       item.kind === 'task' && (item.status === 'failed' || item.status === 'cancelled');
 
@@ -283,6 +288,19 @@ export function ThreadSidebar({
               </button>
             )}
           </div>
+          {showWtProgress && wtProg && (
+            <div className="v3-wt-progress">
+              <div className="v3-wt-progress-text">
+                {wtProg.requiresApproval ? '⚠ 需确认 Setup 脚本' : wtProg.message}
+              </div>
+              <div className="v3-wt-progress-track">
+                <div
+                  className={`v3-wt-progress-bar ${wtProg.requiresApproval ? 'warn' : ''}`}
+                  style={{ width: `${Math.min(100, Math.max(12, wtProg.percent ?? 40))}%` }}
+                />
+              </div>
+            </div>
+          )}
         </div>
         <div className="v3-thread-actions">
           <button

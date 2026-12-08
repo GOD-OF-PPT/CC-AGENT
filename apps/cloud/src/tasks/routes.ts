@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { HARNESS_KINDS, PERMISSION_LEVELS, WORKTREE_MODES, type HarnessKind } from '@cc-agent/protocol';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -70,6 +70,8 @@ const patchTaskSettingsSchema = z.object({
   parentTaskId: z.string().max(80).nullable().optional(),
   role: z.enum(['orchestrator', 'designer', 'implementer', 'reviewer', 'supervisor']).nullable().optional(),
   teamTemplateId: z.string().max(80).nullable().optional(),
+  approveSetupHash: z.string().max(128).optional(),
+  skipSetupScript: z.boolean().optional(),
 });
 
 const patchTaskLifecycleSchema = z.object({
@@ -82,8 +84,22 @@ const patchTaskLifecycleSchema = z.object({
 const addCommentSchema = z.object({
   filePath: z.string().min(1).max(512),
   lineNumber: z.number().int().min(1),
+  endLine: z.number().int().min(1).optional(),
   side: z.enum(['old', 'new']).default('new'),
   body: z.string().min(1).max(4000),
+});
+
+const patchCommentSchema = z.object({
+  resolved: z.boolean(),
+});
+
+const captureCheckpointSchema = z.object({
+  label: z.string().max(120).optional(),
+});
+
+const rewindSchema = z.object({
+  turnSeq: z.number().int().min(0),
+  restoreFiles: z.boolean().default(false),
 });
 
 const switchExecutorSchema = z.object({
@@ -110,6 +126,8 @@ const createTaskSchema = z.object({
   parentTaskId: z.string().max(80).nullable().optional(),
   role: z.enum(['orchestrator', 'designer', 'implementer', 'reviewer', 'supervisor']).nullable().optional(),
   teamTemplateId: z.string().max(80).nullable().optional(),
+  approveSetupHash: z.string().max(128).optional(),
+  skipSetupScript: z.boolean().optional(),
 });
 
 const reorderSchema = z.object({
@@ -299,7 +317,7 @@ export function createTaskRoutes(
       return c.json({ error: 'Task not found' }, 404);
     }
 
-    const [taskSessions, events, taskApprovals, comments, taskArtifacts, switches, queueItems] =
+    const [taskSessions, events, taskApprovals, comments, taskArtifacts, switches, queueItems, checkpoints] =
       await Promise.all([
         db.select().from(sessions).where(eq(sessions.taskId, id)).orderBy(asc(sessions.startedAt)),
         db.select().from(hostEvents).where(eq(hostEvents.taskId, id)).orderBy(asc(hostEvents.seq)),
@@ -308,6 +326,7 @@ export function createTaskRoutes(
         db.select().from(artifacts).where(eq(artifacts.taskId, id)).orderBy(desc(artifacts.createdAt)),
         db.select().from(executorSwitches).where(eq(executorSwitches.taskId, id)).orderBy(asc(executorSwitches.createdAt)),
         sessionService ? sessionService.listQueue(id) : Promise.resolve([]),
+        sessionService ? sessionService.listCheckpoints(id) : Promise.resolve([]),
       ]);
 
     return c.json({
@@ -326,6 +345,7 @@ export function createTaskRoutes(
       artifacts: taskArtifacts,
       switches,
       queueItems,
+      checkpoints,
     });
   });
 
@@ -701,11 +721,19 @@ export function createTaskRoutes(
     if (!parsed.success) return c.json({ error: 'Invalid diff comment payload' }, 400);
 
     const cid = `cmt_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const startLine = parsed.data.endLine
+      ? Math.min(parsed.data.lineNumber, parsed.data.endLine)
+      : parsed.data.lineNumber;
+    const endLine =
+      parsed.data.endLine && parsed.data.endLine !== parsed.data.lineNumber
+        ? Math.max(parsed.data.lineNumber, parsed.data.endLine)
+        : null;
     await db.insert(diffComments).values({
       id: cid,
       taskId: id,
       filePath: parsed.data.filePath,
-      lineNumber: parsed.data.lineNumber,
+      lineNumber: startLine,
+      endLine,
       side: parsed.data.side,
       body: parsed.data.body,
       sentToAgent: false,
@@ -713,6 +741,20 @@ export function createTaskRoutes(
 
     const [created] = await db.select().from(diffComments).where(eq(diffComments.id, cid)).limit(1);
     return c.json(created, 201);
+  });
+
+  router.patch('/:id/comments/:commentId', async (c) => {
+    const id = c.req.param('id');
+    const commentId = c.req.param('commentId');
+    const parsed = patchCommentSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid comment update payload' }, 400);
+    await db
+      .update(diffComments)
+      .set({ resolvedAt: parsed.data.resolved ? new Date() : null })
+      .where(and(eq(diffComments.id, commentId), eq(diffComments.taskId, id)));
+    const [updated] = await db.select().from(diffComments).where(eq(diffComments.id, commentId)).limit(1);
+    if (!updated) return c.json({ error: 'Comment not found' }, 404);
+    return c.json(updated);
   });
 
   router.delete('/:id/comments/:commentId', async (c) => {
@@ -731,7 +773,13 @@ export function createTaskRoutes(
     const pending = await db
       .select()
       .from(diffComments)
-      .where(and(eq(diffComments.taskId, id), eq(diffComments.sentToAgent, false)))
+      .where(
+        and(
+          eq(diffComments.taskId, id),
+          eq(diffComments.sentToAgent, false),
+          isNull(diffComments.resolvedAt),
+        ),
+      )
       .orderBy(asc(diffComments.createdAt));
 
     if (pending.length === 0) {
@@ -741,7 +789,13 @@ export function createTaskRoutes(
     const lines = [
       '请根据以下 Diff 行内审查意见逐条修改代码，并在完成后重新运行测试验证：',
       '',
-      ...pending.map((cm, idx) => `${idx + 1}. \`${cm.filePath}:${cm.lineNumber}\` (${cm.side}): ${cm.body}`),
+      ...pending.map((cm, idx) => {
+        const range =
+          cm.endLine && cm.endLine > cm.lineNumber
+            ? `L${cm.lineNumber}-L${cm.endLine}`
+            : `L${cm.lineNumber}`;
+        return `${idx + 1}. \`${cm.filePath}:${range}\` (${cm.side}): ${cm.body}`;
+      }),
     ];
     const prompt = lines.join('\n');
 
@@ -757,7 +811,13 @@ export function createTaskRoutes(
     await db
       .update(diffComments)
       .set({ sentToAgent: true })
-      .where(and(eq(diffComments.taskId, id), eq(diffComments.sentToAgent, false)));
+      .where(
+        and(
+          eq(diffComments.taskId, id),
+          eq(diffComments.sentToAgent, false),
+          isNull(diffComments.resolvedAt),
+        ),
+      );
 
     await recordAudit(db, {
       actor: auth.user.username,
@@ -770,6 +830,73 @@ export function createTaskRoutes(
     });
 
     return c.json({ ok: true, sentCount: pending.length, prompt });
+  });
+
+  // Hidden-Ref Turn Checkpoints & Atomic Rewind (M4 Section 3.6)
+  router.get('/:id/checkpoints', async (c) => {
+    if (!sessionService) return c.json({ items: [] });
+    const id = c.req.param('id');
+    const items = await sessionService.listCheckpoints(id);
+    return c.json({ items });
+  });
+
+  router.post('/:id/checkpoints', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    const parsed = captureCheckpointSchema.safeParse(await c.req.json().catch(() => ({})));
+    try {
+      const created = await sessionService.captureCheckpoint(task, {
+        label: parsed.success ? parsed.data.label : undefined,
+      });
+      if (!created) {
+        return c.json({ error: '宿主机离线或不支持隐藏 Ref 检查点（需 cc-host v0.3.0+）' }, 400);
+      }
+      return c.json(created, 201);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.get('/:id/checkpoints/:turnSeq/diff', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const id = c.req.param('id');
+    const turnSeq = Number(c.req.param('turnSeq'));
+    const scope = c.req.query('scope') === 'working' ? 'working' : 'turn';
+    if (!Number.isFinite(turnSeq)) return c.json({ error: 'Invalid turnSeq' }, 400);
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const diff = await sessionService.diffCheckpoint(task, turnSeq, scope);
+      return c.json(diff);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.post('/:id/rewind', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    const parsed = rewindSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid rewind payload' }, 400);
+    try {
+      const res = await sessionService.rewindToCheckpoint(task, {
+        turnSeq: parsed.data.turnSeq,
+        restoreFiles: parsed.data.restoreFiles,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res);
+    } catch (err) {
+      const msg = (err as Error).message;
+      const status = msg === 'Checkpoint not found' ? 404 : 400;
+      return c.json({ error: msg }, status);
+    }
   });
 
   // Markdown session export (FR-SES-05)

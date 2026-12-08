@@ -558,6 +558,20 @@ export class HostHub {
         return;
       }
 
+      case 'worktree.setup.progress': {
+        const body =
+          frame.payload && typeof frame.payload === 'object'
+            ? (frame.payload as Record<string, unknown>)
+            : {};
+        this.broadcastToClients(
+          createWSFrame('worktree.setup.progress', {
+            ...body,
+            hostId,
+          }),
+        );
+        return;
+      }
+
       default: {
         for (const handler of this.hostFrameHandlers) {
           await handler(hostId, frame);

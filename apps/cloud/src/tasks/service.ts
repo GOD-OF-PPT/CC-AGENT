@@ -38,6 +38,8 @@ export interface CreateTaskInput {
   teamTemplateId?: string | null;
   source?: string;
   sourceRefJson?: Record<string, unknown>;
+  approveSetupHash?: string;
+  skipSetupScript?: boolean;
   actor: string;
   ip?: string;
   userAgent?: string;
@@ -207,13 +209,21 @@ export class TaskService {
         return created;
       }
 
-      return await this.dispatchTask(created, project, input.autoStart !== false);
+      return await this.dispatchTask(created, project, input.autoStart !== false, {
+        approveSetupHash: input.approveSetupHash,
+        skipSetupScript: input.skipSetupScript,
+      });
     } finally {
       this.dispatchingTasks.delete(taskId);
     }
   }
 
-  async dispatchTask(task: TaskRow, project: ProjectRow, autoStartSession = true): Promise<TaskRow> {
+  async dispatchTask(
+    task: TaskRow,
+    project: ProjectRow,
+    autoStartSession = true,
+    worktreeOpts?: { approveSetupHash?: string; skipSetupScript?: boolean },
+  ): Promise<TaskRow> {
     const wtRes = await this.hub.requestHost<{
       worktreePath: string;
       branchName: string;
@@ -226,6 +236,8 @@ export class TaskService {
         repoPath: project.repoPath,
         baseBranch: task.baseBranch,
         mode: (task.mode as WorktreeMode) || 'worktree',
+        ...(worktreeOpts?.approveSetupHash ? { approveSetupHash: worktreeOpts.approveSetupHash } : {}),
+        ...(worktreeOpts?.skipSetupScript ? { skipSetupScript: true } : {}),
       }),
     );
 

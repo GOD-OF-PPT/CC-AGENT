@@ -48,6 +48,8 @@ var HostCapabilities = []string{
 	"git.search_files",
 	"skills.catalog",
 	"session.steer",
+	"git.checkpoints",
+	"worktree.config",
 }
 
 func main() {
@@ -376,8 +378,13 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 				protocol.WSFrameTypeGitArtifactRead,
 				protocol.WSFrameTypeGitArtifactWrite,
 				protocol.WSFrameTypeGitAgentsMdPreviewSync,
-				protocol.WSFrameTypeGitAgentsMdApplySync:
-				handleGitCommand(client, frame)
+				protocol.WSFrameTypeGitAgentsMdApplySync,
+				protocol.WSFrameTypeGitCheckpointCapture,
+				protocol.WSFrameTypeGitCheckpointDiff,
+				protocol.WSFrameTypeGitCheckpointRewind,
+				protocol.WSFrameTypeGitWorktreeInspectConfig,
+				protocol.WSFrameTypeGitWorktreeApproveSetup:
+				handleGitCommand(client, cfg.HostID, frame)
 			case protocol.WSFrameTypeSessionStart,
 				protocol.WSFrameTypeSessionSend,
 				protocol.WSFrameTypeSessionSteer,
@@ -561,7 +568,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 	return err
 }
 
-func handleGitCommand(client *transport.Client, frame protocol.WSFrame) {
+func handleGitCommand(client *transport.Client, hostID string, frame protocol.WSFrame) {
 	sendResp := func(ok bool, data any, err error) {
 		resp := protocol.GitResponsePayload{Ok: ok}
 		if err != nil {
@@ -588,7 +595,24 @@ func handleGitCommand(client *transport.Client, frame protocol.WSFrame) {
 			sendResp(false, nil, err)
 			return
 		}
-		res, err := gitops.CreateWorktree(cmd.RepoPath, cmd.TaskID, cmd.BaseBranch, string(cmd.Mode))
+		res, err := gitops.CreateWorktreeWithOptions(gitops.CreateWorktreeOptions{
+			RepoPath:         cmd.RepoPath,
+			TaskID:           cmd.TaskID,
+			BaseBranch:       cmd.BaseBranch,
+			Mode:             string(cmd.Mode),
+			ApproveSetupHash: cmd.ApproveSetupHash,
+			SkipSetupScript:  cmd.SkipSetupScript,
+		}, func(ev protocol.WorktreeSetupProgressEvent) {
+			ev.HostID = hostID
+			rawEv, merr := json.Marshal(ev)
+			if merr == nil {
+				_ = client.SendFrame(protocol.WSFrame{
+					Type:    protocol.WSFrameTypeWorktreeSetupProgress,
+					TS:      time.Now().UTC().Format(time.RFC3339Nano),
+					Payload: rawEv,
+				})
+			}
+		})
 		sendResp(err == nil, res, err)
 
 	case protocol.WSFrameTypeGitWorktreeDiff:
@@ -679,6 +703,51 @@ func handleGitCommand(client *transport.Client, frame protocol.WSFrame) {
 			return
 		}
 		res, err := gitops.SyncAgentsMd(cmd.RepoPath, cmd.TargetFiles, true)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitCheckpointCapture:
+		var cmd protocol.GitCheckpointCaptureCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.CaptureCheckpoint(cmd.WorktreePath, cmd.TaskID, cmd.TurnSeq, cmd.Label)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitCheckpointDiff:
+		var cmd protocol.GitCheckpointDiffCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.DiffCheckpoint(cmd.WorktreePath, cmd.FromRef, cmd.ToRef)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitCheckpointRewind:
+		var cmd protocol.GitCheckpointRewindCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.RewindCheckpoint(cmd.WorktreePath, cmd.TargetRef)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitWorktreeInspectConfig:
+		var cmd protocol.WorktreeInspectConfigCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.InspectWorktreeConfig(cmd.RepoPath)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitWorktreeApproveSetup:
+		var cmd protocol.WorktreeApproveSetupCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.ApproveWorktreeSetup(cmd.RepoPath, cmd.SetupHash)
 		sendResp(err == nil, res, err)
 	}
 }

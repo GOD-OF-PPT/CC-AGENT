@@ -10,15 +10,30 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"cc-agent/host/internal/protocol"
 )
 
 var worktreeMu sync.Mutex
 
 type WorktreeResult struct {
-	WorktreePath string `json:"worktreePath"`
-	BranchName   string `json:"branchName"`
-	BaseBranch   string `json:"baseBranch"`
-	Mode         string `json:"mode"`
+	WorktreePath         string `json:"worktreePath"`
+	BranchName           string `json:"branchName"`
+	BaseBranch           string `json:"baseBranch"`
+	Mode                 string `json:"mode"`
+	ConfigSource         string `json:"configSource,omitempty"`
+	SetupPendingApproval bool   `json:"setupPendingApproval,omitempty"`
+	SetupHash            string `json:"setupHash,omitempty"`
+}
+
+type CreateWorktreeOptions struct {
+	RepoPath          string
+	TaskID            string
+	BaseBranch        string
+	Mode              string
+	ApproveSetupHash  string
+	SkipSetupScript   bool
+	ApprovalStorePath string
 }
 
 var safeTaskIDRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -100,10 +115,38 @@ func EnsureAgentsExclude(repoOrWorktree string) error {
 // CreateWorktree creates an isolated git worktree on branch `agent/<taskId>` or
 // binds `main_dir` directly (FR-GIT-01 / FR-GIT-02 / FR-GIT-03).
 func CreateWorktree(repoPath, taskID, baseBranch, mode string) (*WorktreeResult, error) {
+	return CreateWorktreeWithOptions(CreateWorktreeOptions{
+		RepoPath:   repoPath,
+		TaskID:     taskID,
+		BaseBranch: baseBranch,
+		Mode:       mode,
+	}, nil)
+}
+
+// CreateWorktreeWithOptions creates an isolated worktree with cc-agent.yaml / orca.yaml / t3.json /
+// .worktreeinclude support, SHA-256 setup script approval gating, and streaming progress callbacks.
+func CreateWorktreeWithOptions(
+	opts CreateWorktreeOptions,
+	onProgress func(ev protocol.WorktreeSetupProgressEvent),
+) (*WorktreeResult, error) {
 	worktreeMu.Lock()
 	defer worktreeMu.Unlock()
 
-	absRepo, err := filepath.Abs(repoPath)
+	emit := func(phase, msg string, pct int64, setupHash string, requiresApproval bool) {
+		if onProgress == nil {
+			return
+		}
+		onProgress(protocol.WorktreeSetupProgressEvent{
+			TaskID:           opts.TaskID,
+			Phase:            phase,
+			Message:          msg,
+			Percent:          pct,
+			SetupHash:        setupHash,
+			RequiresApproval: requiresApproval,
+		})
+	}
+
+	absRepo, err := filepath.Abs(opts.RepoPath)
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +157,7 @@ func CreateWorktree(repoPath, taskID, baseBranch, mode string) (*WorktreeResult,
 		return nil, fmt.Errorf("not a git repository: %w", err)
 	}
 
+	baseBranch := opts.BaseBranch
 	if strings.TrimSpace(baseBranch) == "" {
 		detected, err := DetectDefaultBranch(absRepo)
 		if err != nil {
@@ -126,7 +170,8 @@ func CreateWorktree(repoPath, taskID, baseBranch, mode string) (*WorktreeResult,
 		return nil, err
 	}
 
-	if mode == "main_dir" {
+	if opts.Mode == "main_dir" {
+		emit("ready", "已绑定主目录", 100, "", false)
 		return &WorktreeResult{
 			WorktreePath: absRepo,
 			BranchName:   baseBranch,
@@ -135,7 +180,9 @@ func CreateWorktree(repoPath, taskID, baseBranch, mode string) (*WorktreeResult,
 		}, nil
 	}
 
-	safeID := sanitizeTaskID(taskID)
+	emit("creating_worktree", "正在创建独立 Git Worktree…", 20, "", false)
+
+	safeID := sanitizeTaskID(opts.TaskID)
 	branchName := "agent/" + safeID
 	parentDir := filepath.Dir(absRepo)
 	repoName := filepath.Base(absRepo)
@@ -147,6 +194,7 @@ func CreateWorktree(repoPath, taskID, baseBranch, mode string) (*WorktreeResult,
 
 	// If worktree already exists (idempotent retry), return it cleanly
 	if st, err := os.Stat(wtPath); err == nil && st.IsDir() {
+		emit("ready", "复用已有 Worktree", 100, "", false)
 		return &WorktreeResult{
 			WorktreePath: wtPath,
 			BranchName:   branchName,
@@ -166,12 +214,64 @@ func CreateWorktree(repoPath, taskID, baseBranch, mode string) (*WorktreeResult,
 		}
 	}
 
-	return &WorktreeResult{
+	res := &WorktreeResult{
 		WorktreePath: wtPath,
 		BranchName:   branchName,
 		BaseBranch:   baseBranch,
 		Mode:         "worktree",
-	}, nil
+	}
+
+	// Materialize cc-agent.yaml / orca.yaml / t3.json / .worktreeinclude compatibility config
+	cfg, cfgErr := LoadWorktreeConfig(absRepo)
+	if cfgErr == nil && cfg != nil {
+		res.ConfigSource = cfg.ConfigSource
+		if len(cfg.SharedDirectories) > 0 || len(cfg.IncludePatterns) > 0 {
+			emit("linking_shared", "正在挂载共享目录与复制 .worktreeinclude 文件…", 55, "", false)
+			linked, linkErr := linkSharedDirectories(absRepo, wtPath, cfg.SharedDirectories)
+			if linkErr != nil {
+				return nil, linkErr
+			}
+			if _, _, copyErr := materializeIncludePatterns(
+				absRepo,
+				wtPath,
+				cfg.IncludePatterns,
+				linked,
+				MaxIncludeCopyBytes,
+				MaxIncludeCopyFiles,
+			); copyErr != nil {
+				return nil, copyErr
+			}
+		}
+
+		if len(cfg.SetupCommands) > 0 && !opts.SkipSetupScript {
+			storePath := opts.ApprovalStorePath
+			if strings.TrimSpace(storePath) == "" {
+				storePath = defaultApprovalStorePath()
+			}
+			if opts.ApproveSetupHash != "" && opts.ApproveSetupHash == cfg.SetupHash {
+				_ = ApproveWorktreeSetupWithStore(storePath, absRepo, cfg.SetupHash)
+			}
+			if IsWorktreeSetupApprovedWithStore(storePath, absRepo, cfg.SetupHash) {
+				emit("running_setup", "正在执行已批准的 Worktree 初始化脚本…", 80, cfg.SetupHash, false)
+				if err := runWorktreeSetupCommands(wtPath, cfg.SetupCommands); err != nil {
+					return nil, err
+				}
+			} else {
+				res.SetupPendingApproval = true
+				res.SetupHash = cfg.SetupHash
+				emit(
+					"setup_approval_required",
+					fmt.Sprintf("检测到未批准的 %s 初始化脚本（SHA-256 变更或首次运行），需人工确认后执行", cfg.ConfigSource),
+					85,
+					cfg.SetupHash,
+					true,
+				)
+			}
+		}
+	}
+
+	emit("ready", "Worktree 已就绪", 100, res.SetupHash, false)
+	return res, nil
 }
 
 // WriteHandoff writes `.agents/task/handoff.md` inside the task worktree (FR-QUO-04).

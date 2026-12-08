@@ -244,9 +244,11 @@ export const diffComments = pgTable(
       .references(() => tasks.id, { onDelete: 'cascade' }),
     filePath: text('file_path').notNull(),
     lineNumber: integer('line_number').notNull(),
+    endLine: integer('end_line'),
     side: text('side').notNull().default('new'),
     body: text('body').notNull(),
     sentToAgent: boolean('sent_to_agent').notNull().default(false),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index('idx_diff_comments_task_id').on(table.taskId)],
@@ -586,6 +588,31 @@ export const hostSkillsCatalog = pgTable(
   ],
 );
 
+export const threadCheckpoints = pgTable(
+  'thread_checkpoints',
+  {
+    id: text('id').primaryKey(),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    sessionId: text('session_id'),
+    turnSeq: integer('turn_seq').notNull(),
+    refName: text('ref_name').notNull(),
+    baseCommit: text('base_commit').notNull().default(''),
+    treeSha: text('tree_sha').notNull().default(''),
+    authoredFilesJson: jsonb('authored_files_json').$type<string[]>().notNull().default([]),
+    additions: integer('additions').notNull().default(0),
+    deletions: integer('deletions').notNull().default(0),
+    status: text('status').notNull().default('ready'),
+    label: text('label').notNull().default(''),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_thread_checkpoints_task_turn').on(table.taskId, table.turnSeq),
+    index('idx_thread_checkpoints_task_id').on(table.taskId),
+  ],
+);
+
 export const schema = {
   users,
   credentials,
@@ -617,6 +644,7 @@ export const schema = {
   supervisorNotes,
   threadQueueItems,
   hostSkillsCatalog,
+  threadCheckpoints,
 };
 
 export type Schema = typeof schema;
@@ -633,4 +661,5 @@ export type TaskPlanRow = typeof taskPlans.$inferSelect;
 export type SupervisorNoteRow = typeof supervisorNotes.$inferSelect;
 export type ThreadQueueItemRow = typeof threadQueueItems.$inferSelect;
 export type HostSkillsCatalogRow = typeof hostSkillsCatalog.$inferSelect;
+export type ThreadCheckpointRow = typeof threadCheckpoints.$inferSelect;
 export { integer };
