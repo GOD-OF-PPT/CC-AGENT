@@ -5928,3 +5928,161 @@ pre,
     max-width: 112px;
   }
 }
+
+/* === Stage 8 QA Fixes: Header Overlap, <=920px Slide-Over Dock, 390px Zero Overflow & Anchored Popovers === */
+.v3-header {
+  max-width: 100%;
+  overflow: hidden;
+}
+.v3-header-left {
+  overflow: hidden;
+  min-width: 0;
+}
+.v3-header-right {
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.cc-session-bar-left {
+  overflow: hidden;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.cc-session-title {
+  min-width: 48px;
+  flex: 0 1 auto;
+}
+.v3-fork-origin-pill {
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+}
+.cc-session-bar-right {
+  min-width: 0;
+  max-width: 68%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.cc-session-bar-right::-webkit-scrollbar {
+  display: none;
+}
+
+/* Anchor narrow popovers to `.cc-composer-bar` so they never clip off the right edge at 390px */
+.cc-composer-bar {
+  position: relative;
+  flex-wrap: nowrap;
+}
+.cc-composer-bar.is-compact {
+  gap: 5px;
+}
+.cc-composer-bar.is-compact .cc-composer-left {
+  gap: 4px;
+}
+.cc-composer-bar.is-compact .cc-inline-select {
+  font-size: 11px;
+  padding: 0 5px;
+  max-width: 112px;
+}
+.cc-composer-bar.is-compact .v3-model-picker-trigger {
+  max-width: 136px;
+}
+.cc-composer-bar.is-compact .v3-branch-trigger {
+  max-width: 98px;
+}
+.v3-overflow-tools.no-border {
+  padding-top: 0;
+  border-top: none;
+}
+.cc-composer-left {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: visible;
+}
+.cc-composer-right {
+  flex-shrink: 0;
+}
+.v3-overflow-wrap {
+  position: static;
+}
+.v3-overflow-popover {
+  left: 0;
+  right: auto;
+  width: min(320px, 100%);
+  max-width: 100%;
+}
+
+/* On <= 920px, `.cc-dock` renders as a clean slide-over panel whenever explicitly opened */
+@media (max-width: 920px) {
+  .cc-dock {
+    display: flex !important;
+    position: fixed;
+    top: 44px;
+    right: 0;
+    bottom: 0;
+    width: min(390px, 92vw);
+    z-index: 75;
+    box-shadow: var(--shadow-floating);
+    border-left: 1px solid var(--line-strong);
+  }
+}
+
+/* Clean mobile / 390px topbar & session header with ZERO horizontal overflow */
+@media (max-width: 640px) {
+  .v3-header {
+    padding: 0 8px;
+    gap: 6px;
+  }
+  .v3-header-left {
+    gap: 6px;
+  }
+  .v3-header-right {
+    gap: 4px;
+  }
+  .v3-brand-text,
+  .v3-header-host-pill,
+  .v3-header-quota-pill,
+  .v3-jump-trigger,
+  .v3-header-board-btn,
+  .v3-header-settings-btn > span,
+  .v3-header-settings-btn > .v3-kbd {
+    display: none;
+  }
+  .v3-header-settings-btn {
+    padding: 0 7px;
+  }
+  .v3-header-new-btn {
+    padding: 0 8px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+  .cc-session-bar {
+    height: auto;
+    min-height: 40px;
+    padding: 6px 10px;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .cc-session-bar-left {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .cc-session-bar-right {
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 100%;
+    justify-content: flex-start;
+  }
+  .cc-path-pill {
+    display: none;
+  }
+  .v3-model-picker-wrap {
+    position: static;
+  }
+  .v3-model-popover {
+    left: 0;
+    width: 100%;
+    max-width: 100%;
+  }
+}

@@ -1,5 +1,5 @@
 import type { WorktreeMode } from '@cc-agent/protocol';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ComposerChipItem, ThreadCheckpointItem } from '../../../lib/api';
 
 export function findPrecedingCheckpoint(
@@ -53,6 +53,28 @@ export function UserMessageActions({
   const [copied, setCopied] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const rewindWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!confirmOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setConfirmOpen(false);
+      }
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (rewindWrapRef.current && !rewindWrapRef.current.contains(e.target as Node)) {
+        setConfirmOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    document.addEventListener('mousedown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [confirmOpen]);
 
   const targetCp = isTaskMode ? findPrecedingCheckpoint(checkpoints, timestamp) : null;
   const rewindDisabled = isRunning || !targetCp || busy;
@@ -100,7 +122,7 @@ export function UserMessageActions({
         </button>
       )}
       {isTaskMode && onRewindAndEdit && (
-        <div className="v3-rewind-inline-wrap">
+        <div ref={rewindWrapRef} className="v3-rewind-inline-wrap">
           <button
             type="button"
             className="v3-msg-act-btn"

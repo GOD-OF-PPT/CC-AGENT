@@ -198,7 +198,9 @@ export function WorkbenchPage({
   const [checkpoints, setCheckpoints] = useState<ThreadCheckpointItem[]>([]);
   const [rewindRequestSeq, setRewindRequestSeq] = useState(0);
   const [requestedTurnSeq, setRequestedTurnSeq] = useState<{ turnSeq: number; seq: number } | null>(null);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth > 920 : true,
+  );
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
   const [timelineMode, setTimelineMode] = useState<TimelineViewMode>(loadStoredTimelineMode);
   const [requestedPreview, setRequestedPreview] = useState<{ path: string; line?: number } | null>(null);
@@ -377,9 +379,10 @@ export function WorkbenchPage({
       if (e.key.length !== 1 || e.key === ' ') return;
       if (isEditableOrModalContext(e.target)) return;
       if (
-        (e.target instanceof Element && e.target.closest('button, a, [role="button"]')) ||
+        (e.target instanceof Element &&
+          e.target.closest('button, a, [role="button"], .v3-question-card')) ||
         (document.activeElement instanceof Element &&
-          document.activeElement.closest('button, a, [role="button"]'))
+          document.activeElement.closest('button, a, [role="button"], .v3-question-card'))
       ) {
         return;
       }
@@ -427,7 +430,12 @@ export function WorkbenchPage({
     void loadExternalPreview(selection.id);
   }, [selection.kind, selection.kind === 'external' ? selection.id : null, loadExternalPreview]);
 
-  const activeTask = selection.kind === 'task' && detail?.task.id === selection.id ? detail.task : null;
+  const matchedDetail =
+    selection.kind === 'task' && detail?.task.id === selection.id ? detail : null;
+  const activeTask =
+    selection.kind === 'task'
+      ? matchedDetail?.task ?? tasks.find((t) => t.id === selection.id) ?? null
+      : null;
   const activeTaskProject = activeTask
     ? projects.find((p) => p.id === activeTask.projectId) ?? null
     : null;
@@ -439,9 +447,10 @@ export function WorkbenchPage({
       setCheckpoints([]);
       return;
     }
-    setQueueItems(Array.isArray(detail?.queueItems) ? detail.queueItems : []);
-    setCheckpoints(Array.isArray(detail?.checkpoints) ? detail.checkpoints : []);
-  }, [activeTask?.id, detail?.queueItems, detail?.checkpoints]);
+    if (!matchedDetail) return;
+    setQueueItems(Array.isArray(matchedDetail.queueItems) ? matchedDetail.queueItems : []);
+    setCheckpoints(Array.isArray(matchedDetail.checkpoints) ? matchedDetail.checkpoints : []);
+  }, [activeTask?.id, matchedDetail?.queueItems, matchedDetail?.checkpoints]);
 
   useEffect(() => {
     if (!ws || !activeTask?.id) return;
@@ -485,8 +494,8 @@ export function WorkbenchPage({
   const draftProject = projects.find((p) => p.id === draftProjectId) ?? projects[0] ?? null;
 
   const inspectorTarget: InspectorTarget = useMemo(() => {
-    if (selection.kind === 'task' && detail && activeTask) {
-      return { kind: 'task', task: activeTask, detail, project: activeTaskProject };
+    if (selection.kind === 'task' && matchedDetail && activeTask) {
+      return { kind: 'task', task: activeTask, detail: matchedDetail, project: activeTaskProject };
     }
     if (selection.kind === 'external' && selectedExternal) {
       return {
@@ -1104,22 +1113,22 @@ export function WorkbenchPage({
   }, [extPreview?.messages]);
 
   const taskTimelineBlocks = useMemo(() => {
-    if (!detail || !activeTask || selection.kind !== 'task') return [];
+    if (!matchedDetail || !activeTask || selection.kind !== 'task') return [];
     return buildTimelineBlocks({
       importedHistory,
-      liveEvents: detail.events,
-      approvals: detail.approvals,
-      switches: detail.switches,
+      liveEvents: matchedDetail.events,
+      approvals: matchedDetail.approvals,
+      switches: matchedDetail.switches,
       checkpoints,
       harness: activeTask.harness,
       model: activeTask.model,
-      showHistoryDivider: importedHistory.length > 0 && detail.events.length > 0,
+      showHistoryDivider: importedHistory.length > 0 && matchedDetail.events.length > 0,
     });
-  }, [detail, activeTask, selection.kind, importedHistory, checkpoints]);
+  }, [matchedDetail, activeTask, selection.kind, importedHistory, checkpoints]);
 
   const pendingApprovals = useMemo(
-    () => (detail?.approvals ?? []).filter((a) => a.status === 'pending'),
-    [detail?.approvals],
+    () => (matchedDetail?.approvals ?? []).filter((a) => a.status === 'pending'),
+    [matchedDetail?.approvals],
   );
 
   const latestTodoItems = useMemo<ToolTodoItem[]>(() => {
@@ -1131,8 +1140,8 @@ export function WorkbenchPage({
   }, [taskTimelineBlocks]);
 
   const latestContextUsage = useMemo(
-    () => (activeTask ? extractLatestContextUsage(detail?.events, activeTask.harness) : null),
-    [detail?.events, activeTask?.harness],
+    () => (activeTask ? extractLatestContextUsage(matchedDetail?.events, activeTask.harness) : null),
+    [matchedDetail?.events, activeTask?.harness],
   );
 
   const externalTimelineBlocks = useMemo(() => {
@@ -1154,7 +1163,7 @@ export function WorkbenchPage({
 
   // Derived active composer parameters across all 3 modes
   const composerMode: 'task' | 'external' | 'new' =
-    selection.kind === 'task' && activeTask && detail
+    selection.kind === 'task' && activeTask
       ? 'task'
       : selection.kind === 'external' && selectedExternal
         ? 'external'
@@ -1225,7 +1234,7 @@ export function WorkbenchPage({
     <div className={`cc-ide-workspace ${inspectorOpen ? '' : 'dock-collapsed'}`}>
       {/* CENTER COLUMN: Unified Session Header + Rich Markdown Feed + Full Bottom Composer */}
       <section className="cc-center-pane">
-        {composerMode === 'task' && activeTask && detail ? (
+        {composerMode === 'task' && activeTask ? (
           <>
             <header className="cc-session-bar">
               <div className="cc-session-bar-left">
@@ -1457,6 +1466,8 @@ export function WorkbenchPage({
               checkpoints={checkpoints}
               harness={activeTask.harness}
               isRunning={activeTask.status === 'running'}
+              loading={!matchedDetail}
+              loadingText="正在加载会话详情…"
               ws={ws}
               emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}
               onDecideApproval={onDecideApproval}

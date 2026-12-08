@@ -143,6 +143,7 @@ export function App() {
   const selectedTaskId = selection.kind === 'task' ? selection.id : null;
   const selectedTaskIdRef = useRef<string | null>(null);
   selectedTaskIdRef.current = selectedTaskId;
+  const detailReqSeqRef = useRef(0);
 
   const unifiedSessions = useMemo(
     () =>
@@ -252,13 +253,16 @@ export function App() {
   }, []);
 
   const refreshTaskDetail = useCallback(async (id: string | null) => {
+    const seq = ++detailReqSeqRef.current;
     if (!id) {
       setTaskDetail(null);
       return;
     }
     try {
       const d = await tasksApi.detail(id);
-      setTaskDetail(d);
+      if (seq === detailReqSeqRef.current && selectedTaskIdRef.current === id) {
+        setTaskDetail(d);
+      }
     } catch {
       // ignore
     }

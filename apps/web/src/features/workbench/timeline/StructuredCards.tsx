@@ -288,13 +288,21 @@ export function QuestionCard({
       aria-label="需要你确认的问题"
       tabIndex={0}
       onKeyDown={(e) => {
-        if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+        if (
+          e.target instanceof HTMLTextAreaElement ||
+          (e.target instanceof HTMLInputElement &&
+            e.target.type !== 'radio' &&
+            e.target.type !== 'checkbox')
+        ) {
+          return;
+        }
         const digit = Number(e.key);
         if (Number.isInteger(digit) && digit >= 1 && digit <= 9) {
           const q = questions[activeQ];
           const opt = q?.options?.[digit - 1];
           if (q && opt) {
             e.preventDefault();
+            e.stopPropagation();
             toggleOption(activeQ, opt.label, Boolean(q.multiSelect));
           }
         }

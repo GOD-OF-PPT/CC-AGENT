@@ -19,7 +19,7 @@ export function MessageRail({
 
   useEffect(() => {
     const root = scrollRef.current;
-    if (!root || items.length < 3 || typeof IntersectionObserver === 'undefined') return;
+    if (!root || items.length < 2 || typeof IntersectionObserver === 'undefined') return;
 
     const visibleSet = new Set<string>();
     const io = new IntersectionObserver(
@@ -52,7 +52,7 @@ export function MessageRail({
     return () => io.disconnect();
   }, [items, scrollRef]);
 
-  if (items.length < 3) return null;
+  if (items.length < 2) return null;
 
   return (
     <nav className="v3-msg-rail" aria-label="对话轮次导航">

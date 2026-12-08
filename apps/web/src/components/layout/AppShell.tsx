@@ -147,12 +147,12 @@ export function AppShell({
             title="CC-AGENT 主工作台"
           >
             <span className="v3-brand-badge">CC</span>
-            <span>CC-AGENT</span>
+            <span className="v3-brand-text">CC-AGENT</span>
           </button>
 
           <button
             type="button"
-            className={`v3-pill ${isDegraded ? 'offline' : isProbing ? 'warning' : ''}`}
+            className={`v3-pill v3-header-host-pill ${isDegraded ? 'offline' : isProbing ? 'warning' : ''}`}
             onClick={() => {
               if (isDegraded || isProbing) onProbeOrReconnect();
               else onOpenSettings('hosts');
@@ -173,7 +173,7 @@ export function AppShell({
           {topQuotas.length > 0 && (
             <button
               type="button"
-              className={`v3-pill ${topQuotas.some((q) => (q.usedPercent ?? 0) >= 80 || q.status === 'warning' || q.status === 'exhausted') ? 'warning' : ''}`}
+              className={`v3-pill v3-header-quota-pill ${topQuotas.some((q) => (q.usedPercent ?? 0) >= 80 || q.status === 'warning' || q.status === 'exhausted') ? 'warning' : ''}`}
               onClick={() => onOpenSettings('quotas')}
               title="查看实时 5h / 周配额与重置倒计时"
             >
@@ -225,7 +225,7 @@ export function AppShell({
 
           <button
             type="button"
-            className="v3-pill"
+            className="v3-pill v3-header-board-btn"
             onClick={() => onOpenSecondaryView('board')}
             title="二级视图：7 列看板 / 自动化 / 工作流"
           >
@@ -234,7 +234,7 @@ export function AppShell({
 
           <button
             type="button"
-            className="v3-pill"
+            className="v3-pill v3-header-settings-btn"
             onClick={() => onOpenSettings('hosts')}
             title="独立设置弹窗 (⌘,)"
           >
@@ -245,7 +245,13 @@ export function AppShell({
 
           <ThemeToggle theme={theme} onToggle={onToggleTheme} />
 
-          <Button type="button" variant="primary" size="sm" onClick={onOpenNewTask}>
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            className="v3-header-new-btn"
+            onClick={onOpenNewTask}
+          >
             + 新建会话
           </Button>
 

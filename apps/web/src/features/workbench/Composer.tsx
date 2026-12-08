@@ -1258,9 +1258,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onChangeModel(nextModel, nextEffort);
   }
 
-  const isCompactBar = barWidth < 760;
+  const isCompactBar = barWidth < 880;
   const isNarrowBar = barWidth < 560;
-  const isUltraNarrowBar = barWidth < 460;
+  const toolsInOverflow = isNarrowBar || (composerMode === 'new' ? barWidth < 960 : barWidth < 820);
   const isMultiParallel = composerMode === 'new' && parallelChoices.length > 1;
   const showBaseBranch =
     composerMode === 'new' && (draftMode === 'worktree' || isMultiParallel) && Boolean(onChangeDraftBaseBranch);
@@ -1963,28 +1963,32 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             {isCompactBar ? '📎' : '+ 附件'}
           </button>
 
-          {!isUltraNarrowBar && inlineToolButtons}
+          {!toolsInOverflow && inlineToolButtons}
 
-          {/* Narrow Viewport Overflow Popover (`< 560px`) */}
-          {isNarrowBar && (
+          {/* Overflow Popover (tools at mid widths, secondary controls + tools at < 560px) */}
+          {toolsInOverflow && (
             <div ref={overflowWrapRef} className="v3-overflow-wrap">
               <button
                 type="button"
-                className={`cc-mini-btn v3-overflow-trigger ${planMode ? 'has-badge' : ''}`}
+                className={`cc-mini-btn v3-overflow-trigger ${isNarrowBar && planMode ? 'has-badge' : ''}`}
                 aria-haspopup="dialog"
                 aria-expanded={overflowOpen}
                 aria-label="更多发送选项"
-                title="更多选项（推理强度、权限、分支、计划模式等）"
+                title={
+                  isNarrowBar
+                    ? '更多选项（推理强度、权限、分支、计划模式、@ / 暂存）'
+                    : '更多工具（@ 引用、/ 命令、暂存草稿）'
+                }
                 onClick={() => setOverflowOpen((v) => !v)}
               >
                 …
               </button>
               {overflowOpen && (
                 <div className="v3-overflow-popover" role="dialog" aria-label="更多发送选项">
-                  <div className="v3-overflow-grid">{secondaryControls}</div>
-                  {isUltraNarrowBar && (
-                    <div className="v3-overflow-tools">{inlineToolButtons}</div>
-                  )}
+                  {isNarrowBar && <div className="v3-overflow-grid">{secondaryControls}</div>}
+                  <div className={isNarrowBar ? 'v3-overflow-tools' : 'v3-overflow-tools no-border'}>
+                    {inlineToolButtons}
+                  </div>
                 </div>
               )}
             </div>
