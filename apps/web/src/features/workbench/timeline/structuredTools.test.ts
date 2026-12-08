@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { extractStructuredTool } from './structuredTools';
+import {
+  extractMarkdownQuestions,
+  extractQuestionsFromApproval,
+  extractStructuredTool,
+} from './structuredTools';
 
 describe('Stage 6 structuredTools: v0.3.1 canonical & legacy v0.1.0 fallback parsing', () => {
   it('extracts normalized TodoWrite, AskUserQuestion, ExitPlanMode, and diff stats', () => {
@@ -123,5 +127,124 @@ describe('Stage 6 structuredTools: v0.3.1 canonical & legacy v0.1.0 fallback par
     );
     expect(legacyEdit.additions).toBe(4);
     expect(legacyEdit.deletions).toBe(2);
+  });
+
+  it('extracts multi-question Q1..Q8 Markdown questionnaire including recommended options and binary Q8', () => {
+    const droidReply = `AskUser 工具在本会话不可用，我用文本逐项问。每项都给了选项和我的建议，你可以只回复要改的项，其余按建议执行，或者直接说“全部采纳”。
+
+**Q1. 临时目录的隔离粒度（FR-07）**
+
+Codex 强制的可写边界只能是整个大脑实例临时目录。方案让每个大脑会话用自己的子目录，并在每个大脑任务开始前清空。
+
+- A（建议）接受这种约定隔离，把 PRD FR-07 的措辞改为“只允许写入大脑网关分配的临时目录”。
+- B 要求强制隔离，先在 M0 验证 \`thread/start\` 的 \`config\` 参数能否按 thread 单独下发权限配置，不可行再退回 A。
+- C 干脆完全只读，不给任何可写目录，前提是 M0 确认工作流不需要写临时文件。
+
+我建议 A，同时在 M0 顺带试一下 B 的可行性，成本很低。
+
+**Q2. 调用记录的范围（FR-05）**
+
+被拒绝的大脑请求没有对应的大脑任务；认证失败的请求连大脑用户是谁都确定不了。
+
+- A（建议）被拒绝的请求写调用记录（任务标识为空），认证失败只写运行日志。PRD 3.2 补充这条例外。
+- B 认证失败也写一条记录，只记来源地址，大脑用户留空。
+- C 被拒绝的请求也不写调用记录，只写运行日志。代价是 AC-06 按请求标识查不到这类记录。
+
+**Q3. 失败反馈里是否附带会话标识（FR-03）**
+
+- A（建议）附带，方便大脑用户在同一会话里重试，同时修订 PRD FR-03 的措辞。
+- B 不附带，只给失败原因类别和请求标识，严格按现在的 PRD 执行。
+
+**Q4. 额外的默认限制（FR-07）**
+
+- A（建议）按方案执行，M0 确认工作流确实依赖某项后再逐项放开。
+- B 保留网页搜索，如果项目大脑的工作流会联网查资料。
+- C 还有别的位置需要拒绝读取，你补充。
+
+**Q5. 技术栈**
+
+- A（建议）TypeScript 加 Node.js。协议类型可以直接生成，升级 Codex 后一编译就能发现协议变化。
+- B Python。官方 \`openai-codex\` SDK 本身就基于 app-server。
+
+**Q6. Codex 版本策略**
+
+- A（建议）单独安装一份固定版本的 Codex CLI，不低于 0.169.0。
+- B 直接用 Codex Desktop 内置的 \`codex.exe\`。
+
+**Q7. 确认后是否同步修订 PRD**
+
+- A（建议）我按确认结果把 PRD 更新到 v1.2，并在修订说明里记录改动。
+- B 先不动 PRD，差异留在方案 10.2 节，等 M0 验证完一起改。
+
+**Q8. 备份文件 \`PRD.v1.0.md\`**
+
+现在还在工作目录里。要我删掉，还是继续留着？`;
+
+    const extracted = extractMarkdownQuestions(droidReply);
+    expect(extracted).not.toBeNull();
+    expect(extracted).toHaveLength(8);
+    expect(extracted![0]).toMatchObject({
+      header: 'Q1',
+      question: '临时目录的隔离粒度（FR-07）',
+    });
+    expect(extracted![0]!.options).toHaveLength(3);
+    expect(extracted![0]!.options[0]!.label).toContain('A（建议）');
+    expect(extracted![0]!.options[0]!.description).toContain('PRD FR-07');
+    expect(extracted![4]!.options[0]!.label).toBe('A（建议） · TypeScript 加 Node.js');
+    expect(extracted![7]).toMatchObject({
+      header: 'Q8',
+    });
+    expect(extracted![7]!.options.map((o) => o.label)).toEqual(['删掉', '继续留着']);
+  });
+
+  it('does not false-positive on plain numbered summary lists or code-fenced option examples', () => {
+    const summaryProse = `需要你确认的事项（方案 10.2 节）
+1. **临时目录隔离**：Codex 只能把整个大脑实例的临时目录设为可写。
+2. **调用记录范围**：被拒绝的大脑请求也写调用记录。
+3. **技术栈**：默认用 TypeScript 和 Node.js。`;
+    expect(extractMarkdownQuestions(summaryProse)).toBeNull();
+
+    const fencedCode = `下面是一个示例：
+\`\`\`markdown
+**Q1. 示例问题**
+- A 选项一
+- B 选项二
+\`\`\``;
+    expect(extractMarkdownQuestions(fencedCode)).toBeNull();
+  });
+
+  it('extracts questions with ids from Claude and Codex approval rawInputJson payloads', () => {
+    const codexQuestions = extractQuestionsFromApproval({
+      threadId: 'th_1',
+      turnId: 'turn_1',
+      questions: [
+        {
+          id: 'isolation',
+          header: 'FR-07',
+          question: '临时目录隔离策略？',
+          options: [
+            { label: '约定隔离', description: '按会话分目录' },
+            { label: '强制隔离', description: '验证 thread config' },
+          ],
+        },
+      ],
+    });
+    expect(codexQuestions).toHaveLength(1);
+    expect(codexQuestions![0]!.id).toBe('isolation');
+    expect(codexQuestions![0]!.header).toBe('FR-07');
+
+    const claudeQuestions = extractQuestionsFromApproval({
+      input: {
+        questions: [
+          {
+            question: '选择发布策略？',
+            multiSelect: true,
+            options: [{ label: '灰度' }, { label: '全量' }],
+          },
+        ],
+      },
+    });
+    expect(claudeQuestions).toHaveLength(1);
+    expect(claudeQuestions![0]!.multiSelect).toBe(true);
   });
 });

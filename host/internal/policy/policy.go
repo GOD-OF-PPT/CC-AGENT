@@ -41,6 +41,16 @@ func Evaluate(
 		}
 	}
 
+	// Layer 0.5: Interactive user-question tools MUST always suspend for user input,
+	// regardless of permission level (never auto-allow with empty answers and never deny in read_only).
+	if isInteractiveQuestionTool(toolName) {
+		return adapters.PolicyDecision{
+			Action:   "ask",
+			Category: "user_question",
+			Reason:   "agent requested interactive user input",
+		}
+	}
+
 	// Layer 1: High-risk operation classification (FR-PRM-03)
 	highRiskCat, highRiskReason := classifyHighRisk(worktreeRoot, cmd, path)
 
@@ -125,6 +135,15 @@ func matchesAllowlist(cmd string, allowlist []string) bool {
 		}
 	}
 	return false
+}
+
+func isInteractiveQuestionTool(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "askuserquestion", "ask_user", "askuser", "request_user_input", "item/tool/requestuserinput":
+		return true
+	default:
+		return false
+	}
 }
 
 func isReadOnlyTool(toolName, cmd string) bool {

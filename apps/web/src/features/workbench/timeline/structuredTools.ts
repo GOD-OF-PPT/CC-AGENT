@@ -5,10 +5,14 @@ import type {
   ToolTodoItem,
 } from '@cc-agent/protocol';
 
+export interface InteractiveQuestionItem extends ToolQuestionItem {
+  id?: string;
+}
+
 export interface StructuredToolExtraction {
   kind: 'todo' | 'question' | 'plan' | null;
   todos?: ToolTodoItem[];
-  questions?: ToolQuestionItem[];
+  questions?: InteractiveQuestionItem[];
   planMarkdown?: string;
   additions?: number;
   deletions?: number;
@@ -42,9 +46,9 @@ function parseTodosArray(raw: unknown): ToolTodoItem[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
-function parseQuestionsArray(raw: unknown): ToolQuestionItem[] | undefined {
+function parseQuestionsArray(raw: unknown): InteractiveQuestionItem[] | undefined {
   if (!Array.isArray(raw)) return undefined;
-  const items: ToolQuestionItem[] = [];
+  const items: InteractiveQuestionItem[] = [];
   for (const entry of raw) {
     if (!entry || typeof entry !== 'object') continue;
     const obj = entry as Record<string, unknown>;
@@ -67,9 +71,11 @@ function parseQuestionsArray(raw: unknown): ToolQuestionItem[] | undefined {
         }
       }
     }
+    const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : undefined;
     const header =
       typeof obj.header === 'string' && obj.header.trim() ? obj.header.trim() : undefined;
     items.push({
+      ...(id ? { id } : {}),
       question,
       ...(header ? { header } : {}),
       ...(typeof obj.multiSelect === 'boolean' ? { multiSelect: obj.multiSelect } : {}),
@@ -77,6 +83,339 @@ function parseQuestionsArray(raw: unknown): ToolQuestionItem[] | undefined {
     });
   }
   return items.length > 0 ? items : undefined;
+}
+
+/**
+ * Extracts structured questions from an approval item's `rawInputJson` payload
+ * (supports Claude `AskUserQuestion`, Codex `item/tool/requestUserInput`, and ACP nested shapes).
+ */
+export function extractQuestionsFromApproval(rawInputJson: unknown): InteractiveQuestionItem[] | null {
+  if (!rawInputJson || typeof rawInputJson !== 'object') return null;
+  const obj = rawInputJson as Record<string, unknown>;
+  const inputObj =
+    obj.input && typeof obj.input === 'object' ? (obj.input as Record<string, unknown>) : null;
+  const toolCallObj =
+    obj.toolCall && typeof obj.toolCall === 'object'
+      ? (obj.toolCall as Record<string, unknown>)
+      : null;
+  const toolCallRawInput =
+    toolCallObj?.rawInput && typeof toolCallObj.rawInput === 'object'
+      ? (toolCallObj.rawInput as Record<string, unknown>)
+      : null;
+  const paramsObj =
+    obj.params && typeof obj.params === 'object' ? (obj.params as Record<string, unknown>) : null;
+
+  const found =
+    parseQuestionsArray(obj.questions) ??
+    parseQuestionsArray(inputObj?.questions) ??
+    parseQuestionsArray(toolCallRawInput?.questions) ??
+    parseQuestionsArray(paramsObj?.questions);
+  return found && found.length > 0 ? found : null;
+}
+
+const EXPLICIT_Q_HEADING_RE =
+  /^(?:#{1,4}\s*)?(?:[-*+]\s+)?(?:\*\*)?(?:Q|Question|问题)\s*(\d{1,2})\s*(?:[.、:：)\]-]|\s)\s*(.+?)(?:\*\*)?\s*$/i;
+const NUMBERED_BOLD_HEADING_RE = /^(?:#{1,4}\s*)?(\d{1,2})\s*[.、)]\s*\*\*(.+?)\*\*\s*(.*)$/;
+const BULLET_TAGGED_OPT_RE =
+  /^\s*[-*+•]\s+(?:\*\*|`)?([A-H])(?:\*\*|`)?\s*([（(][^）)\n]{1,16}[）)])\s*(?:[.、:：)\]-]\s*)?(.+)$/;
+const BULLET_PLAIN_OPT_RE =
+  /^\s*[-*+•]\s+(?:\*\*|`)?([A-H])(?:\*\*|`)?(?:\s*[.、:：)\]-]\s*|\s+)(.+)$/;
+const PUNCTUATED_OPT_RE =
+  /^\s*(?:\*\*|`)?([A-H])(?:\*\*|`)?(?:\s*([（(][^）)\n]{1,16}[）)]))?\s*[.、:：)]\s+(.+)$/;
+const LEADING_TAG_RE =
+  /^([（(](?:建议|推荐|默认|recommended|default)[^）)\n]{0,10}[）)])\s*(?:[.、:：)\]-]\s*)?(.+)$/i;
+const BINARY_CHOICE_RE =
+  /([^。！？!?\n，,]{1,24})\s*[，,]\s*还是\s*([^。！？!?\n]{1,24})[？?]/;
+
+function stripMarkdownDecorators(text: string): string {
+  return text
+    .replace(/^#+\s*/, '')
+    .replace(/\*\*/g, '')
+    .replace(/`([^`]+)`/g, '$1')
+    .trim();
+}
+
+function findCleanClauseSplit(body: string): { head: string; tail?: string } {
+  const separators = ['。', '，', '；', '. ', ' — ', ' - '];
+  let inBacktick = false;
+  let parenDepth = 0;
+  let quoteDepth = 0;
+
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!;
+    if (ch === '`') {
+      inBacktick = !inBacktick;
+      continue;
+    }
+    if (ch === '(' || ch === '（') {
+      parenDepth++;
+      continue;
+    }
+    if ((ch === ')' || ch === '）') && parenDepth > 0) {
+      parenDepth--;
+      continue;
+    }
+    if (ch === '“') {
+      quoteDepth++;
+      continue;
+    }
+    if (ch === '”' && quoteDepth > 0) {
+      quoteDepth--;
+      continue;
+    }
+    if (inBacktick || parenDepth > 0 || quoteDepth > 0) continue;
+
+    if (i < 2) continue;
+    if (i > 34) break;
+
+    for (const sep of separators) {
+      if (body.startsWith(sep, i)) {
+        const head = body.slice(0, i).trim();
+        const tail = body.slice(i + sep.length).trim();
+        if (head.length >= 2 && tail.length >= 2) {
+          return { head, tail };
+        }
+      }
+    }
+  }
+  return { head: body };
+}
+
+interface ParsedOptionLine {
+  letter: string;
+  option: ToolQuestionOption;
+}
+
+function parseLetterOptionLine(line: string): ParsedOptionLine | null {
+  let letter = '';
+  let tag = '';
+  let rawBody = '';
+
+  const mTagged = line.match(BULLET_TAGGED_OPT_RE);
+  if (mTagged) {
+    letter = mTagged[1]!.toUpperCase();
+    tag = mTagged[2]!.trim();
+    rawBody = mTagged[3]!.trim();
+  } else {
+    const mPlain = line.match(BULLET_PLAIN_OPT_RE);
+    if (mPlain) {
+      letter = mPlain[1]!.toUpperCase();
+      rawBody = mPlain[2]!.trim();
+    } else {
+      const mPunct = line.match(PUNCTUATED_OPT_RE);
+      if (!mPunct) return null;
+      letter = mPunct[1]!.toUpperCase();
+      tag = (mPunct[2] ?? '').trim();
+      rawBody = mPunct[3]!.trim();
+    }
+  }
+
+  if (!rawBody) return null;
+  if (!tag) {
+    const leadTag = rawBody.match(LEADING_TAG_RE);
+    if (leadTag) {
+      tag = leadTag[1]!.trim();
+      rawBody = leadTag[2]!.trim();
+    }
+  }
+
+  const cleanedBody = rawBody.replace(/^\*\*|\*\*$/g, '').trim();
+  if (!cleanedBody) return null;
+
+  const { head, tail } = findCleanClauseSplit(cleanedBody);
+  const label = `${letter}${tag} · ${head}`;
+  return {
+    letter,
+    option: tail ? { label, description: tail } : { label },
+  };
+}
+
+function extractSequentialOptions(lines: string[]): ToolQuestionOption[] {
+  let best: ToolQuestionOption[] = [];
+  let current: ToolQuestionOption[] = [];
+
+  for (const line of lines) {
+    const parsed = parseLetterOptionLine(line);
+    if (parsed) {
+      const expectedLetter = String.fromCharCode(65 + current.length);
+      if (parsed.letter === expectedLetter) {
+        current.push(parsed.option);
+        if (current.length > best.length) best = [...current];
+      } else if (parsed.letter === 'A') {
+        current = [parsed.option];
+      } else {
+        current = [];
+      }
+    } else if (line.trim() !== '' && current.length > 0) {
+      // Non-option text ended this option block
+      current = [];
+    }
+  }
+
+  return best.length >= 2 ? best : [];
+}
+
+function extractBinaryOptionsFromPrompt(text: string): ToolQuestionOption[] {
+  const m = text.match(BINARY_CHOICE_RE);
+  if (!m) return [];
+  const clean1 = m[1]!
+    .trim()
+    .replace(/^(?:你希望|你要|你想要|你想|要我|需要我|是否|应该|直接|先|你是|是)\s*/, '')
+    .replace(/[，,、:：]+$/, '')
+    .trim();
+  const clean2 = m[2]!.trim().replace(/[？?。！!，,]+$/, '').trim();
+  if (!clean1 || !clean2 || clean1.length > 22 || clean2.length > 22) return [];
+  return [{ label: clean1 }, { label: clean2 }];
+}
+
+/**
+ * Extracts interactive multiple-choice questionnaires from plain Markdown assistant
+ * replies (e.g., when headless CLIs like `droid exec --output-format acp` lack a native
+ * `AskUser` tool and output structured `Q1..Qn` + `A/B/C` option lists).
+ *
+ * Guarded against false positives: returns `null` unless at least one question contains
+ * >= 2 sequential lettered options starting at `A` (`A`, `B`, ...), and ignores fenced code.
+ */
+export function extractMarkdownQuestions(markdownText: string): InteractiveQuestionItem[] | null {
+  if (!markdownText || markdownText.trim().length < 12) return null;
+
+  const stripped = markdownText.replace(/```[\s\S]*?```/g, '\n\n');
+  const lines = stripped.replace(/\r\n/g, '\n').split('\n');
+
+  interface RawSection {
+    header: string;
+    title: string;
+    explicitQ: boolean;
+    bodyLines: string[];
+  }
+
+  const sections: RawSection[] = [];
+  let current: RawSection | null = null;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const explicitMatch = trimmed.match(EXPLICIT_Q_HEADING_RE);
+    if (explicitMatch) {
+      if (current) sections.push(current);
+      current = {
+        header: `Q${explicitMatch[1]!}`,
+        title: stripMarkdownDecorators(explicitMatch[2]!),
+        explicitQ: true,
+        bodyLines: [],
+      };
+      continue;
+    }
+    const numberedMatch = trimmed.match(NUMBERED_BOLD_HEADING_RE);
+    if (numberedMatch) {
+      if (current) sections.push(current);
+      const rest = numberedMatch[3]?.trim() ?? '';
+      current = {
+        header: `Q${numberedMatch[1]!}`,
+        title: stripMarkdownDecorators(numberedMatch[2]!),
+        explicitQ: false,
+        bodyLines: rest ? [rest] : [],
+      };
+      continue;
+    }
+    if (current) {
+      current.bodyLines.push(line);
+    }
+  }
+  if (current) sections.push(current);
+
+  if (sections.length > 0) {
+    const parsedSections = sections.map((sec) => {
+      const letterOpts = extractSequentialOptions(sec.bodyLines);
+      return { sec, letterOpts };
+    });
+
+    const hasAnyLetteredSection = parsedSections.some((p) => p.letterOpts.length >= 2);
+    if (hasAnyLetteredSection) {
+      const result: InteractiveQuestionItem[] = [];
+      for (const { sec, letterOpts } of parsedSections) {
+        if (letterOpts.length >= 2) {
+          result.push({
+            id: sec.header.toLowerCase(),
+            header: sec.header,
+            question: sec.title,
+            options: letterOpts,
+          });
+        } else if (sec.explicitQ) {
+          // Include trailing open/binary explicit Qn items (e.g. Q8 in a Q1..Q8 questionnaire)
+          const nonEmptyBody = sec.bodyLines
+            .map((l) => stripMarkdownDecorators(l))
+            .filter(Boolean)
+            .join(' ');
+          const binaryOpts = extractBinaryOptionsFromPrompt(nonEmptyBody || sec.title);
+          const promptText =
+            nonEmptyBody && nonEmptyBody.length <= 160
+              ? `${sec.title} — ${nonEmptyBody}`
+              : sec.title;
+          result.push({
+            id: sec.header.toLowerCase(),
+            header: sec.header,
+            question: promptText,
+            options: binaryOpts,
+          });
+        }
+      }
+      if (result.length > 0) return result;
+    }
+  }
+
+  // Single-question fallback: a question/prompt line immediately preceding sequential A/B options
+  const singleOpts: ToolQuestionOption[] = [];
+  let firstOptLineIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const parsed = parseLetterOptionLine(lines[i]!);
+    if (parsed) {
+      const expected = String.fromCharCode(65 + singleOpts.length);
+      if (parsed.letter === expected) {
+        if (singleOpts.length === 0) firstOptLineIdx = i;
+        singleOpts.push(parsed.option);
+      } else if (parsed.letter === 'A' && singleOpts.length < 2) {
+        singleOpts.length = 0;
+        firstOptLineIdx = i;
+        singleOpts.push(parsed.option);
+      } else if (singleOpts.length >= 2) {
+        break;
+      } else {
+        singleOpts.length = 0;
+        firstOptLineIdx = -1;
+      }
+    } else if (lines[i]!.trim() !== '' && singleOpts.length >= 2) {
+      break;
+    } else if (lines[i]!.trim() !== '' && singleOpts.length > 0) {
+      singleOpts.length = 0;
+      firstOptLineIdx = -1;
+    }
+  }
+
+  if (singleOpts.length >= 2 && firstOptLineIdx > 0) {
+    let promptLine = '';
+    for (let i = firstOptLineIdx - 1; i >= 0; i--) {
+      const t = stripMarkdownDecorators(lines[i]!);
+      if (t) {
+        promptLine = t;
+        break;
+      }
+    }
+    if (
+      promptLine &&
+      (/[?？:：]$/.test(promptLine) ||
+        /(?:请选择|请确认|选择|确认|方案|建议|哪一种|哪个|which|prefer|choose)/i.test(promptLine))
+    ) {
+      return [
+        {
+          id: 'q1',
+          question: promptLine,
+          options: singleOpts,
+        },
+      ];
+    }
+  }
+
+  return null;
 }
 
 function countNonEmptyLines(text: string): number {

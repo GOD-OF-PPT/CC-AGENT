@@ -2,6 +2,8 @@ import type { ApprovalDecisionKind, HarnessKind } from '@cc-agent/protocol';
 import { useState } from 'react';
 import { ShieldIcon } from '../../components/ui/icons';
 import { Badge, Button, HarnessBadge } from '../../components/ui/primitives';
+import { QuestionCard } from '../workbench/timeline/StructuredCards';
+import { extractQuestionsFromApproval } from '../workbench/timeline/structuredTools';
 
 export interface ApprovalItem {
   id: string;
@@ -13,6 +15,7 @@ export interface ApprovalItem {
   title: string;
   commandText: string | null;
   filePath: string | null;
+  rawInputJson?: unknown;
   status: 'pending' | 'allowed' | 'denied';
   decisionNote: string | null;
   requestedAt: string;
@@ -28,6 +31,24 @@ export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
   const [showNote, setShowNote] = useState(false);
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const questions = extractQuestionsFromApproval(approval.rawInputJson);
+
+  if (questions && questions.length > 0) {
+    return (
+      <QuestionCard
+        questions={questions}
+        interactive={approval.status === 'pending'}
+        resolvedNote={approval.decisionNote}
+        onSubmitStructured={async (payload) => {
+          await onDecide(approval.id, 'allow_once', JSON.stringify(payload));
+        }}
+        onSkip={async () => {
+          await onDecide(approval.id, 'deny', '用户跳过提问');
+        }}
+      />
+    );
+  }
 
   async function act(decision: ApprovalDecisionKind) {
     setBusy(true);
@@ -155,7 +176,9 @@ export function ApprovalSheet({
         }}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <strong style={{ color: 'var(--ink)', fontSize: 15 }}>确认高危操作</strong>
+          <strong style={{ color: 'var(--ink)', fontSize: 15 }}>
+            {approval.category === 'user_question' ? '回答 Agent 提问' : '确认高危操作'}
+          </strong>
           <Button type="button" variant="ghost" size="sm" onClick={onClose}>
             关闭
           </Button>

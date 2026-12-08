@@ -439,6 +439,7 @@ export interface TaskDetailResponse {
     title: string;
     commandText: string | null;
     filePath: string | null;
+    rawInputJson?: unknown;
     status: 'pending' | 'allowed' | 'denied';
     decisionNote: string | null;
     requestedAt: string;

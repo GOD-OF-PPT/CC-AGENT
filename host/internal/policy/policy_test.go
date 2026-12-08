@@ -60,4 +60,20 @@ func TestPolicyFourTierMatrixAndHardGuard(t *testing.T) {
 	if d.Action != "ask" {
 		t.Fatalf("expected non-allowlisted command to ask in approve_writes, got %+v", d)
 	}
+
+	// 6. Interactive question tools MUST always suspend as user_question across all 4 permission tiers
+	levels := []protocol.PermissionLevel{
+		protocol.PermissionLevelReadOnly,
+		protocol.PermissionLevelApproveWrites,
+		protocol.PermissionLevelAutoInWorktree,
+		protocol.PermissionLevelFullAuto,
+	}
+	for _, lvl := range levels {
+		for _, tool := range []string{"AskUserQuestion", "item/tool/requestUserInput", "ask_user"} {
+			res := Evaluate(lvl, wt, nil, tool, "", "")
+			if res.Action != "ask" || res.Category != "user_question" {
+				t.Fatalf("level=%s tool=%s: expected ask/user_question, got %+v", lvl, tool, res)
+			}
+		}
+	}
 }

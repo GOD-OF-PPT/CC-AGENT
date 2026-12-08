@@ -3,28 +3,65 @@ import type { TaskDetailResponse } from '../../../lib/api';
 export type TaskEventItem = TaskDetailResponse['events'][number];
 
 /**
- * Sorts task events chronologically by `createdAt`, breaking ties by `seq`
- * and preserving original index stability. Prevents negative virtual user-message
- * seqs (`-Date.now()*1000`) from sorting ahead of positive host seqs.
+ * Sorts task events chronologically by `createdAt` to position synthetic negative
+ * user-message turn boundaries (`seq <= 0`), then enforces strict monotonic
+ * `seq ASC` ordering within each contiguous positive host-event run (`seq > 0`)
+ * per session so sub-millisecond DB insert jitter never scrambles streamed deltas.
  */
-export function sortEventsChronologically<T extends { createdAt: string; seq: number }>(
-  events: ReadonlyArray<T>,
-): T[] {
-  return events
-    .map((ev, index) => {
-      const ts = Date.parse(ev.createdAt);
-      return {
-        ev,
-        index,
-        ts: Number.isFinite(ts) ? ts : 0,
-      };
-    })
-    .sort((a, b) => {
-      if (a.ts !== b.ts) return a.ts - b.ts;
+export function sortEventsChronologically<
+  T extends { createdAt: string; seq: number; sessionId?: string | null },
+>(events: ReadonlyArray<T>): T[] {
+  if (events.length === 0) return [];
+
+  const decorated = events.map((ev, index) => {
+    const ts = Date.parse(ev.createdAt);
+    return {
+      ev,
+      index,
+      ts: Number.isFinite(ts) ? ts : 0,
+    };
+  });
+
+  decorated.sort((a, b) => {
+    if (a.ts !== b.ts) return a.ts - b.ts;
+    if (a.ev.seq !== b.ev.seq) return a.ev.seq - b.ev.seq;
+    return a.index - b.index;
+  });
+
+  const out: T[] = [];
+  let i = 0;
+  while (i < decorated.length) {
+    if (decorated[i]!.ev.seq <= 0) {
+      out.push(decorated[i]!.ev);
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < decorated.length && decorated[j]!.ev.seq > 0) {
+      j++;
+    }
+    const run = decorated.slice(i, j);
+    const sessionOrder = new Map<string, number>();
+    for (const item of run) {
+      const sk = item.ev.sessionId ?? '';
+      if (!sessionOrder.has(sk)) {
+        sessionOrder.set(sk, sessionOrder.size);
+      }
+    }
+    run.sort((a, b) => {
+      const sa = sessionOrder.get(a.ev.sessionId ?? '') ?? 0;
+      const sb = sessionOrder.get(b.ev.sessionId ?? '') ?? 0;
+      if (sa !== sb) return sa - sb;
       if (a.ev.seq !== b.ev.seq) return a.ev.seq - b.ev.seq;
       return a.index - b.index;
-    })
-    .map((x) => x.ev);
+    });
+    for (const item of run) {
+      out.push(item.ev);
+    }
+    i = j;
+  }
+
+  return out;
 }
 
 const FILE_EXT_RE =

@@ -1,8 +1,40 @@
-import type { ToolQuestionItem, ToolTodoItem } from '@cc-agent/protocol';
-import { useEffect, useRef, useState } from 'react';
+import type { ToolTodoItem } from '@cc-agent/protocol';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { MarkdownContent } from '../../../components/ui/MarkdownContent';
 import { Button } from '../../../components/ui/primitives';
 import type { ThreadCheckpointItem } from '../../../lib/api';
+import type { InteractiveQuestionItem } from './structuredTools';
+
+export interface StructuredQuestionAnswerPayload {
+  answers: Record<string, string>;
+  answersById: Record<string, string[]>;
+  answersByIndex: Array<{ index: number; header?: string; question: string; answers: string[] }>;
+  summary: string;
+}
+
+const RECOMMENDED_OPT_RE = /(?:建议|推荐|默认|recommended|default)/i;
+
+function parseResolvedNoteSummary(note?: string | null): string | null {
+  if (!note || !note.trim()) return null;
+  const trimmed = note.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (typeof obj.summary === 'string' && obj.summary.trim()) {
+        return obj.summary.trim();
+      }
+      if (obj.answers && typeof obj.answers === 'object') {
+        const entries = Object.entries(obj.answers as Record<string, unknown>)
+          .map(([k, v]) => `- ${k}: ${String(v ?? '')}`)
+          .filter(Boolean);
+        if (entries.length > 0) return entries.join('\n');
+      }
+    } catch {
+      // fall through to plain text
+    }
+  }
+  return trimmed;
+}
 
 export function TodoCard({ todos }: { todos: ToolTodoItem[] }) {
   const doneCount = todos.filter((t) => t.status === 'completed').length;
@@ -168,12 +200,23 @@ export function QuestionCard({
   questions,
   interactive,
   forceExpand = false,
+  disabledReason,
+  resolvedNote,
   onSendDirect,
+  onSubmitStructured,
+  onSkip,
 }: {
-  questions: ToolQuestionItem[];
+  questions: InteractiveQuestionItem[];
   interactive: boolean;
   forceExpand?: boolean;
+  disabledReason?: string;
+  resolvedNote?: string | null;
   onSendDirect?: (text: string) => Promise<void>;
+  onSubmitStructured?: (
+    payload: StructuredQuestionAnswerPayload,
+    summaryText: string,
+  ) => Promise<void>;
+  onSkip?: () => Promise<void>;
 }) {
   const [selectedByIdx, setSelectedByIdx] = useState<Record<number, string[]>>({});
   const [customByIdx, setCustomByIdx] = useState<Record<number, string>>({});
@@ -190,6 +233,22 @@ export function QuestionCard({
       }
     };
   }, []);
+
+  const recommendedByIdx = useMemo(() => {
+    const map: Record<number, string> = {};
+    questions.forEach((q, qi) => {
+      const rec = q.options.find(
+        (opt) =>
+          RECOMMENDED_OPT_RE.test(opt.label) ||
+          (opt.description ? RECOMMENDED_OPT_RE.test(opt.description) : false),
+      );
+      if (rec) map[qi] = rec.label;
+    });
+    return map;
+  }, [questions]);
+
+  const recommendedCount = Object.keys(recommendedByIdx).length;
+  const resolvedSummary = useMemo(() => parseResolvedNoteSummary(resolvedNote), [resolvedNote]);
 
   const isAnswered = !interactive || submitted;
   const showReceiptBody = forceExpand || receiptOpen;
@@ -213,6 +272,14 @@ export function QuestionCard({
         </button>
         {showReceiptBody && (
           <div className="v3-question-receipt-body">
+            {resolvedSummary && (
+              <pre
+                className="cc-code-block"
+                style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 11.5 }}
+              >
+                {resolvedSummary}
+              </pre>
+            )}
             {questions.map((q, qi) => (
               <div key={qi} className="v3-question-receipt-item">
                 <strong>
@@ -252,29 +319,80 @@ export function QuestionCard({
     }
   }
 
-  function formatAnswers(): string {
+  function applyRecommendedOptions() {
+    setSelectedByIdx((prev) => {
+      const next = { ...prev };
+      for (const [qiStr, label] of Object.entries(recommendedByIdx)) {
+        next[Number(qiStr)] = [label];
+      }
+      return next;
+    });
+  }
+
+  function buildAnswerPayload(): StructuredQuestionAnswerPayload {
+    const answers: Record<string, string> = {};
+    const answersById: Record<string, string[]> = {};
+    const answersByIndex: Array<{
+      index: number;
+      header?: string;
+      question: string;
+      answers: string[];
+    }> = [];
+
     const lines = questions.map((q, qi) => {
       const chosen = [...(selectedByIdx[qi] ?? [])];
       const custom = (customByIdx[qi] ?? '').trim();
       if (custom) chosen.push(custom);
+      if (chosen.length > 0) {
+        answers[q.question] = chosen.join('、');
+        if (q.id) {
+          answersById[q.id] = chosen;
+        }
+      }
+      answersByIndex.push({
+        index: qi,
+        ...(q.header ? { header: q.header } : {}),
+        question: q.question,
+        answers: chosen,
+      });
       const ans = chosen.length > 0 ? chosen.join('、') : '（未选择）';
       const prefix = q.header ? `[${q.header}] ` : '';
       return `- ${prefix}${q.question}: ${ans}`;
     });
-    return `针对你的提问，我的回答：\n${lines.join('\n')}`;
+
+    const summary = `针对你的提问，我的回答：\n${lines.join('\n')}`;
+    return { answers, answersById, answersByIndex, summary };
   }
 
-  const hasAnyAnswer = questions.some((_, qi) => {
+  const answeredCount = questions.reduce((acc, _, qi) => {
     const chosen = selectedByIdx[qi] ?? [];
     const custom = (customByIdx[qi] ?? '').trim();
-    return chosen.length > 0 || custom.length > 0;
-  });
+    return acc + (chosen.length > 0 || custom.length > 0 ? 1 : 0);
+  }, 0);
+  const hasAnyAnswer = answeredCount > 0;
+  const canSubmit = Boolean(onSubmitStructured || onSendDirect) && !disabledReason;
 
   async function handleSubmit() {
-    if (!onSendDirect || !hasAnyAnswer) return;
+    if (!canSubmit || !hasAnyAnswer) return;
+    const payload = buildAnswerPayload();
     setSubmitting(true);
     try {
-      await onSendDirect(formatAnswers());
+      if (onSubmitStructured) {
+        await onSubmitStructured(payload, payload.summary);
+      } else if (onSendDirect) {
+        await onSendDirect(payload.summary);
+      }
+      setSubmitted(true);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleSkip() {
+    if (!onSkip || submitting) return;
+    setSubmitting(true);
+    try {
+      await onSkip();
       setSubmitted(true);
     } finally {
       setSubmitting(false);
@@ -312,7 +430,19 @@ export function QuestionCard({
         <span className="v3-struct-card-title">
           <span aria-hidden="true">?</span> Agent 提问（共 {questions.length} 题）
         </span>
-        <span className="v3-struct-card-meta mono">可按数字键 1–9 快选</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {recommendedCount > 0 && (
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={applyRecommendedOptions}
+              title={`为 ${recommendedCount} 道含建议项的问题一键填入推荐答案`}
+            >
+              一键选建议项（{recommendedCount}）
+            </button>
+          )}
+          <span className="v3-struct-card-meta mono">可按数字键 1–9 快选</span>
+        </div>
       </div>
 
       <div className="v3-question-list">
@@ -381,16 +511,35 @@ export function QuestionCard({
         })}
       </div>
 
-      <div className="v3-question-footer">
-        <Button
-          type="button"
-          size="sm"
-          variant="primary"
-          disabled={submitting || !hasAnyAnswer || !onSendDirect}
-          onClick={() => void handleSubmit()}
-        >
-          {submitting ? '发送中…' : '提交回答'}
-        </Button>
+      <div
+        className="v3-question-footer"
+        style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
+      >
+        <span className="v3-struct-card-meta mono">
+          {disabledReason || `已答 ${answeredCount} / ${questions.length} 题`}
+        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {onSkip && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={submitting}
+              onClick={() => void handleSkip()}
+            >
+              跳过提问
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            disabled={submitting || !hasAnyAnswer || !canSubmit}
+            onClick={() => void handleSubmit()}
+          >
+            {submitting ? '发送中…' : '提交回答'}
+          </Button>
+        </div>
       </div>
     </div>
   );

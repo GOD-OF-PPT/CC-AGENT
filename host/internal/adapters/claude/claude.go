@@ -413,7 +413,7 @@ func (s *claudeSession) handleControlRequest(requestID string, rawReq json.RawMe
 		}
 	}
 
-	sendAllow := func() {
+	sendAllowWith := func(updated any) {
 		_ = s.proc.SendRaw(map[string]any{
 			"type": "control_response",
 			"response": map[string]any{
@@ -421,10 +421,14 @@ func (s *claudeSession) handleControlRequest(requestID string, rawReq json.RawMe
 				"request_id": requestID,
 				"response": map[string]any{
 					"behavior":     "allow",
-					"updatedInput": inputObj,
+					"updatedInput": updated,
 				},
 			},
 		})
+	}
+
+	sendAllow := func() {
+		sendAllowWith(inputObj)
 	}
 
 	sendDeny := func(reason string) {
@@ -448,7 +452,13 @@ func (s *claudeSession) handleControlRequest(requestID string, rawReq json.RawMe
 	level := s.permLevel
 	s.mu.Unlock()
 
-	if s.cb.EvaluatePolicy != nil {
+	isQuestionTool := strings.EqualFold(strings.TrimSpace(req.ToolName), "AskUserQuestion")
+	category := "tool_permission"
+	if isQuestionTool {
+		category = "user_question"
+	}
+
+	if !isQuestionTool && s.cb.EvaluatePolicy != nil {
 		pol := s.cb.EvaluatePolicy(level, s.params.WorktreePath, s.params.SafeCommands, req.ToolName, cmdText, targetPath)
 		switch pol.Action {
 		case "allow":
@@ -466,6 +476,10 @@ func (s *claudeSession) handleControlRequest(requestID string, rawReq json.RawMe
 			sendDeny(pol.Reason)
 			return
 		}
+		if pol.Category == "user_question" {
+			isQuestionTool = true
+			category = "user_question"
+		}
 	}
 
 	if s.cb.RequestApproval == nil {
@@ -473,10 +487,15 @@ func (s *claudeSession) handleControlRequest(requestID string, rawReq json.RawMe
 		return
 	}
 
+	title := fmt.Sprintf("Claude Code 请求调用 %s", req.ToolName)
+	if isQuestionTool {
+		title = "Claude Code 请求你确认问题"
+	}
+
 	res, err := s.cb.RequestApproval(s.ctx, adapters.ApprovalRequest{
 		RPCRequestID: requestID,
-		Category:     "tool_permission",
-		Title:        fmt.Sprintf("Claude Code 请求调用 %s", req.ToolName),
+		Category:     category,
+		Title:        title,
 		CommandText:  redact.String(cmdText),
 		FilePath:     targetPath,
 		RawInput:     inputObj,
@@ -485,7 +504,74 @@ func (s *claudeSession) handleControlRequest(requestID string, rawReq json.RawMe
 		sendDeny(res.Note)
 		return
 	}
+	if isQuestionTool {
+		sendAllowWith(buildClaudeQuestionUpdatedInput(inputObj, res.Note))
+		return
+	}
 	sendAllow()
+}
+
+func buildClaudeQuestionUpdatedInput(inputObj any, note string) any {
+	orig, ok := inputObj.(map[string]any)
+	if !ok || orig == nil {
+		return inputObj
+	}
+	cloned := make(map[string]any, len(orig)+1)
+	for k, v := range orig {
+		cloned[k] = v
+	}
+
+	trimmed := strings.TrimSpace(note)
+	if trimmed == "" {
+		return cloned
+	}
+
+	var structured struct {
+		Answers        map[string]string `json:"answers"`
+		AnswersByIndex []struct {
+			Question string   `json:"question"`
+			Answers  []string `json:"answers"`
+		} `json:"answersByIndex"`
+		Summary string `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &structured); err == nil {
+		ansMap := map[string]string{}
+		for q, a := range structured.Answers {
+			if strings.TrimSpace(q) != "" && strings.TrimSpace(a) != "" {
+				ansMap[q] = a
+			}
+		}
+		for _, item := range structured.AnswersByIndex {
+			if strings.TrimSpace(item.Question) != "" && len(item.Answers) > 0 {
+				if _, exists := ansMap[item.Question]; !exists {
+					ansMap[item.Question] = strings.Join(item.Answers, "、")
+				}
+			}
+		}
+		if len(ansMap) > 0 {
+			cloned["answers"] = ansMap
+			return cloned
+		}
+		if strings.TrimSpace(structured.Summary) != "" {
+			trimmed = strings.TrimSpace(structured.Summary)
+		}
+	}
+
+	// Plain-text fallback: map every question prompt in inputObj["questions"] to the user's answer text.
+	ansMap := map[string]string{}
+	if qs, ok := cloned["questions"].([]any); ok {
+		for _, rawQ := range qs {
+			if qm, ok := rawQ.(map[string]any); ok {
+				if qText, ok := qm["question"].(string); ok && strings.TrimSpace(qText) != "" {
+					ansMap[qText] = trimmed
+				}
+			}
+		}
+	}
+	if len(ansMap) > 0 {
+		cloned["answers"] = ansMap
+	}
+	return cloned
 }
 
 func (s *claudeSession) respawnForModelLocked() error {

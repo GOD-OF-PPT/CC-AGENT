@@ -22,6 +22,32 @@ describe('Stage 2 P0 pure helpers: chronology, file:line parsing & draft isolati
     expect(sorted.map((e) => e.id)).toEqual(['u1', 'a1', 'u2', 'a2']);
   });
 
+  it('preserves monotonic host seq order when streaming deltas have jittered createdAt timestamps', () => {
+    const events = [
+      { id: 'u1', seq: -1700000001000, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:00.000Z' },
+      { id: 'd62', seq: 62, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:01.001Z' },
+      { id: 'd60', seq: 60, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:01.004Z' },
+      { id: 'd65', seq: 65, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:01.002Z' },
+      { id: 'd61', seq: 61, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:01.005Z' },
+      { id: 'd64', seq: 64, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:01.003Z' },
+      { id: 'd63', seq: 63, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:01.006Z' },
+      { id: 'u2', seq: -1700000002000, sessionId: 'ses_1', createdAt: '2026-12-08T12:39:00.000Z' },
+      { id: 'd70', seq: 70, sessionId: 'ses_1', createdAt: '2026-12-08T12:39:01.000Z' },
+    ];
+    const sorted = sortEventsChronologically(events);
+    expect(sorted.map((e) => e.id)).toEqual([
+      'u1',
+      'd60',
+      'd61',
+      'd62',
+      'd63',
+      'd64',
+      'd65',
+      'u2',
+      'd70',
+    ]);
+  });
+
   it('parses :line, :line:col, and #Lline file references while rejecting URLs and non-files', () => {
     expect(parseFileLineRef('src/index.ts:42')).toEqual({ path: 'src/index.ts', line: 42 });
     expect(parseFileLineRef('src/index.ts:42:7')).toEqual({ path: 'src/index.ts', line: 42 });

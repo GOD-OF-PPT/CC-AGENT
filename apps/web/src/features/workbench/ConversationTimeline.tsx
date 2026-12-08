@@ -2,7 +2,6 @@ import type {
   ApprovalDecisionKind,
   CanonicalToolEventPayload,
   HarnessKind,
-  ToolQuestionItem,
   ToolTodoItem,
   WorktreeMode,
 } from '@cc-agent/protocol';
@@ -34,7 +33,12 @@ import {
   TodoCard,
   TurnRollupCard,
 } from './timeline/StructuredCards';
-import { extractStructuredTool } from './timeline/structuredTools';
+import {
+  extractMarkdownQuestions,
+  extractQuestionsFromApproval,
+  extractStructuredTool,
+  type InteractiveQuestionItem,
+} from './timeline/structuredTools';
 import { TextPreviewModal, type TextPreviewTarget } from './timeline/TextPreviewModal';
 import { TimelineFindBar } from './timeline/TimelineFindBar';
 import { parseFileLineRef, sortEventsChronologically } from './timeline/timelineModel';
@@ -137,7 +141,7 @@ export type TimelineBlock =
       type: 'question';
       id: string;
       callId?: string;
-      questions: ToolQuestionItem[];
+      questions: InteractiveQuestionItem[];
       timestamp?: string;
     }
   | {
@@ -614,7 +618,56 @@ export function buildTimelineBlocks(params: {
   }
   const dedupedRaw = dedupedReversed.reverse();
 
-  return coalesceBlocks(dedupedRaw);
+  // Enrich assistant turns:
+  // 1) If a turn has a native `user_question` approval RPC, suppress duplicate tool_call `question` cards in that turn.
+  // 2) If an assistant message contains a structured Markdown questionnaire (e.g. `Q1..Qn` with `A/B` options)
+  //    and the turn has no native question/user_question block, attach an interactive `question` card right below it.
+  const enrichedRaw: RawTimelineEntry[] = [];
+  let turnStart = 0;
+  while (turnStart < dedupedRaw.length) {
+    let turnEnd = turnStart + 1;
+    while (
+      turnEnd < dedupedRaw.length &&
+      !(dedupedRaw[turnEnd]!.type === 'message' && dedupedRaw[turnEnd]!.role === 'user')
+    ) {
+      turnEnd++;
+    }
+    const slice = dedupedRaw.slice(turnStart, turnEnd);
+    const hasApprovalQuestion = slice.some(
+      (e) =>
+        e.type === 'approval' &&
+        (e.approval.category === 'user_question' ||
+          Boolean(extractQuestionsFromApproval(e.approval.rawInputJson))),
+    );
+    const hasAnyNativeQuestion =
+      hasApprovalQuestion || slice.some((e) => e.type === 'question');
+
+    for (const entry of slice) {
+      if (hasApprovalQuestion && entry.type === 'question') {
+        continue;
+      }
+      enrichedRaw.push(entry);
+      if (
+        !hasAnyNativeQuestion &&
+        entry.type === 'message' &&
+        entry.role === 'assistant' &&
+        entry.text
+      ) {
+        const mdQuestions = extractMarkdownQuestions(entry.text);
+        if (mdQuestions && mdQuestions.length > 0) {
+          enrichedRaw.push({
+            type: 'question',
+            id: `mdq-${entry.id}`,
+            questions: mdQuestions,
+            timestamp: entry.timestamp,
+          });
+        }
+      }
+    }
+    turnStart = turnEnd;
+  }
+
+  return coalesceBlocks(enrichedRaw);
 }
 
 /**
@@ -1148,14 +1201,14 @@ export function ConversationTimeline({
   }, [visibleBlocks]);
 
   const interactiveQuestionBlockId = useMemo(() => {
-    if (!taskId) return null;
+    if (!onSendDirect) return null;
     for (let i = visibleBlocks.length - 1; i >= 0; i--) {
       const b = visibleBlocks[i]!;
       if (b.type === 'message' && b.role === 'user') return null;
       if (b.type === 'question') return b.id;
     }
     return null;
-  }, [visibleBlocks, taskId]);
+  }, [visibleBlocks, onSendDirect]);
 
   const scrollBlockToTop = useCallback(
     (blockId: string) => {
@@ -1214,6 +1267,38 @@ export function ConversationTimeline({
 
               if (block.type === 'approval') {
                 const ap = block.approval;
+                const apQuestions = extractQuestionsFromApproval(ap.rawInputJson);
+                if (apQuestions && apQuestions.length > 0) {
+                  return (
+                    <div
+                      key={block.id}
+                      data-block-id={block.id}
+                      className={ap.status === 'pending' ? 'v3-security-surface' : undefined}
+                      data-security-surface={ap.status === 'pending' ? 'true' : undefined}
+                    >
+                      <QuestionCard
+                        questions={apQuestions}
+                        interactive={ap.status === 'pending' && Boolean(onDecideApproval)}
+                        resolvedNote={ap.decisionNote}
+                        forceExpand={findOpen}
+                        onSubmitStructured={
+                          onDecideApproval
+                            ? async (payload) => {
+                                await onDecideApproval(ap.id, 'allow_once', JSON.stringify(payload));
+                              }
+                            : undefined
+                        }
+                        onSkip={
+                          onDecideApproval
+                            ? async () => {
+                                await onDecideApproval(ap.id, 'deny', '用户跳过提问');
+                              }
+                            : undefined
+                        }
+                      />
+                    </div>
+                  );
+                }
                 if (ap.status === 'pending') {
                   return (
                     <div
@@ -1270,11 +1355,15 @@ export function ConversationTimeline({
               }
 
               if (block.type === 'question') {
+                const isActiveQuestion = block.id === interactiveQuestionBlockId;
                 return (
                   <div key={block.id} data-block-id={block.id}>
                     <QuestionCard
                       questions={block.questions}
-                      interactive={block.id === interactiveQuestionBlockId}
+                      interactive={isActiveQuestion}
+                      disabledReason={
+                        isRunning && isActiveQuestion ? '等待模型本轮输出完成后提交…' : undefined
+                      }
                       forceExpand={findOpen}
                       onSendDirect={onSendDirect}
                     />

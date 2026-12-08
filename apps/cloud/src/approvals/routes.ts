@@ -18,7 +18,7 @@ import type { PushService } from '../push/service.js';
 
 const decideSchema = z.object({
   decision: z.enum(APPROVAL_DECISION_KINDS),
-  note: z.string().max(1000).optional(),
+  note: z.string().max(16000).optional(),
 });
 
 export class ApprovalService {
@@ -70,16 +70,23 @@ export class ApprovalService {
         taskId: env.taskId,
         sessionId: env.sessionId,
         status: 'pending',
+        category,
         title,
         commandText,
         filePath,
+        rawInput: p.rawInput ?? {},
         harness,
       }),
     );
 
     await this.push.notifyOwner({
-      title: `待审批：${title}`,
-      body: commandText || filePath || `${harness} 请求执行高危操作`,
+      title: category === 'user_question' ? `待回答：${title}` : `待审批：${title}`,
+      body:
+        commandText ||
+        filePath ||
+        (category === 'user_question'
+          ? `${harness} 需要你确认交互式问题`
+          : `${harness} 请求执行高危操作`),
       url: `/?task=${encodeURIComponent(env.taskId)}&approval=${encodeURIComponent(approvalId)}`,
       tag: `approval-${approvalId}`,
       urgent: true,
@@ -185,6 +192,7 @@ export function createApprovalRoutes(db: AppDb, approvalService: ApprovalService
         title: r.title,
         commandText: r.commandText,
         filePath: r.filePath,
+        rawInputJson: r.rawInputJson,
         status: r.status,
         decisionNote: r.decisionNote,
         requestedAt: r.requestedAt instanceof Date ? r.requestedAt.toISOString() : String(r.requestedAt),

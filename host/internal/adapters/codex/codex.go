@@ -469,6 +469,23 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 }
 
 func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
+	if msg.Method == "item/tool/requestUserInput" {
+		if s.cb.RequestApproval == nil {
+			return map[string]any{"answers": map[string]any{}}, nil
+		}
+		rpcReqID := strings.Trim(string(msg.ID), `"`)
+		res, err := s.cb.RequestApproval(s.ctx, adapters.ApprovalRequest{
+			RPCRequestID: rpcReqID,
+			Category:     "user_question",
+			Title:        "Codex 请求你回答问题",
+			RawInput:     json.RawMessage(msg.Params),
+		})
+		if err != nil || res.Decision != protocol.ApprovalDecisionKindAllowOnce {
+			return map[string]any{"answers": map[string]any{}}, nil
+		}
+		return buildCodexQuestionResponse(msg.Params, res.Note), nil
+	}
+
 	isLegacy := msg.Method == "execCommandApproval" || msg.Method == "applyPatchApproval"
 	acceptVal := "accept"
 	declineVal := "decline"
@@ -547,6 +564,73 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 		return map[string]any{"decision": declineVal}, nil
 	}
 	return map[string]any{"decision": acceptVal}, nil
+}
+
+func buildCodexQuestionResponse(rawParams json.RawMessage, note string) map[string]any {
+	var params struct {
+		Questions []struct {
+			ID       string `json:"id"`
+			Question string `json:"question"`
+		} `json:"questions"`
+	}
+	_ = json.Unmarshal(rawParams, &params)
+
+	answersOut := map[string]any{}
+	trimmed := strings.TrimSpace(note)
+	if trimmed == "" {
+		return map[string]any{"answers": answersOut}
+	}
+
+	var structured struct {
+		Answers        map[string]string   `json:"answers"`
+		AnswersById    map[string][]string `json:"answersById"`
+		AnswersByIndex []struct {
+			Index    int      `json:"index"`
+			Question string   `json:"question"`
+			Answers  []string `json:"answers"`
+		} `json:"answersByIndex"`
+		Summary string `json:"summary"`
+	}
+	parsedJSON := json.Unmarshal([]byte(trimmed), &structured) == nil
+
+	if parsedJSON {
+		idxMap := map[int][]string{}
+		for _, item := range structured.AnswersByIndex {
+			if len(item.Answers) > 0 {
+				idxMap[item.Index] = item.Answers
+			}
+		}
+		for qi, q := range params.Questions {
+			if q.ID == "" {
+				continue
+			}
+			var vals []string
+			if v, ok := structured.AnswersById[q.ID]; ok && len(v) > 0 {
+				vals = v
+			} else if v, ok := idxMap[qi]; ok && len(v) > 0 {
+				vals = v
+			} else if v, ok := structured.Answers[q.Question]; ok && strings.TrimSpace(v) != "" {
+				vals = []string{strings.TrimSpace(v)}
+			}
+			if len(vals) > 0 {
+				answersOut[q.ID] = map[string]any{"answers": vals}
+			}
+		}
+		if len(answersOut) > 0 {
+			return map[string]any{"answers": answersOut}
+		}
+		if strings.TrimSpace(structured.Summary) != "" {
+			trimmed = strings.TrimSpace(structured.Summary)
+		}
+	}
+
+	// Plain-text fallback
+	for _, q := range params.Questions {
+		if q.ID != "" {
+			answersOut[q.ID] = map[string]any{"answers": []string{trimmed}}
+		}
+	}
+	return map[string]any{"answers": answersOut}
 }
 
 func (s *codexSession) handleNotification(msg rpc.RawMessage) {

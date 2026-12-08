@@ -974,23 +974,66 @@ export function WorkbenchPage({
 
   const handleSendDirect = useCallback(
     async (text: string) => {
-      if (!activeTask || !text.trim()) return;
-      setBusy(true);
-      setError(null);
-      try {
-        const dispatchMode = activeTask.status === 'running' ? 'steer' : 'auto';
-        await tasksApi.sendMessage(activeTask.id, text.trim(), undefined, { dispatchMode });
-        showTransientNotice(
-          dispatchMode === 'steer' ? '已作为 Steer 指令发送回答/指令' : '已发送指令',
-        );
-        await onRefreshDetail();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : '发送指令失败');
-      } finally {
-        setBusy(false);
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      if (activeTask) {
+        setBusy(true);
+        setError(null);
+        try {
+          const dispatchMode = activeTask.status === 'running' ? 'steer' : 'auto';
+          await tasksApi.sendMessage(activeTask.id, trimmed, undefined, { dispatchMode });
+          showTransientNotice(
+            dispatchMode === 'steer' ? '已作为 Steer 指令发送回答/指令' : '已发送指令',
+          );
+          await onRefreshDetail();
+        } catch (err) {
+          setError(err instanceof Error ? err.message : '发送指令失败');
+        } finally {
+          setBusy(false);
+        }
+        return;
+      }
+      if (composerMode === 'external' && selectedExternal) {
+        setBusy(true);
+        setError(null);
+        try {
+          const resolvedResumeCatalog = resolveHarnessModels(
+            modelCatalogs,
+            selectedExternal.hostId,
+            selectedExternal.harness,
+            resumeModel,
+          );
+          const shouldSendExplicitModel =
+            resumeModelTouchedRef.current ||
+            Boolean(extPreview?.contextMeta?.detectedModel) ||
+            resolvedResumeCatalog.source === 'live_rpc';
+          await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
+            initialPrompt: trimmed,
+            model: shouldSendExplicitModel ? resumeModel : undefined,
+            effort: resumeEffort,
+            permissionLevel: resumePerm,
+          });
+          showTransientNotice('已发送回答并原地续聊');
+        } catch (err) {
+          setError(err instanceof Error ? err.message : '发送回答失败');
+        } finally {
+          setBusy(false);
+        }
       }
     },
-    [activeTask, onRefreshDetail, showTransientNotice],
+    [
+      activeTask,
+      composerMode,
+      extPreview,
+      modelCatalogs,
+      onRefreshDetail,
+      onTakeoverExternal,
+      resumeEffort,
+      resumeModel,
+      resumePerm,
+      selectedExternal,
+      showTransientNotice,
+    ],
   );
 
   const handleAttachReviewComments = useCallback(
@@ -1588,6 +1631,7 @@ export function WorkbenchPage({
               onZoomImage={handleZoomImage}
               onQuoteText={handleQuoteText}
               onReplyMessage={handleReplyMessage}
+              onSendDirect={handleSendDirect}
               onJumpToBlock={handleJumpToBlock}
               scrollRef={timelineScrollRef}
             />
