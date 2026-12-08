@@ -3,10 +3,17 @@ package adapters
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"cc-agent/host/internal/protocol"
 	"cc-agent/host/internal/redact"
+)
+
+var (
+	jsCmdRe  = regexp.MustCompile(`(?:cmd|command|CommandLine)\s*:\s*["'\x60]([^"'\x60\r\n]{2,200})["'\x60]`)
+	jsPathRe = regexp.MustCompile(`(?:file_path|filePath|path|target_file)\s*:\s*["'\x60]([^"'\x60\r\n]{2,180})["'\x60]`)
+	jsMcpRe  = regexp.MustCompile(`\b(mcp__[a-zA-Z0-9_]+)\b`)
 )
 
 func classifyToolCategory(name string) string {
@@ -104,6 +111,21 @@ func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload
 
 	category := classifyToolCategory(toolName)
 	summary := toolName
+	if cmd == "" {
+		if rawInput := extractMapField(item, "input", "arguments"); rawInput != "" {
+			if m := jsCmdRe.FindStringSubmatch(rawInput); len(m) > 1 {
+				cmd = redact.String(strings.TrimSpace(m[1]))
+			} else if strings.Contains(rawInput, "mcp__codex_app__update_running_summary") {
+				category = "other"
+				summary = "更新运行进度摘要"
+			} else if m := jsMcpRe.FindStringSubmatch(rawInput); len(m) > 1 {
+				category = "mcp"
+				summary = m[1]
+			} else if m := jsPathRe.FindStringSubmatch(rawInput); len(m) > 1 && filePath == "" {
+				filePath = strings.TrimSpace(m[1])
+			}
+		}
+	}
 	if cmd != "" {
 		summary = truncateText(cmd, 140)
 		category = "command"

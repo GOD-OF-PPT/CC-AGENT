@@ -36,3 +36,18 @@ func TestNormalizeClaudeToolUseAndACPToolUpdate(t *testing.T) {
 		t.Fatalf("unexpected acp normalized tool: %+v", acp)
 	}
 }
+
+func TestNormalizeCodexJSExecInput(t *testing.T) {
+	norm, ok := NormalizeCodexItem(json.RawMessage(`{"item":{"id":"call_js_1","type":"customToolCall","name":"exec","input":"await codex.tools.exec_command({ cmd: \"git status -sb\" });"}}`))
+	if !ok {
+		t.Fatalf("expected customToolCall to normalize")
+	}
+	if norm.Category != "command" || norm.Command != "git status -sb" || norm.Summary != "git status -sb" {
+		t.Fatalf("unexpected js exec normalization: %+v", norm)
+	}
+
+	normSummary, ok := NormalizeCodexItem(json.RawMessage(`{"item":{"id":"call_js_2","type":"customToolCall","name":"exec","input":"await mcp__codex_app__update_running_summary({ text: \"checking\" });"}}`))
+	if !ok || normSummary.Summary != "更新运行进度摘要" {
+		t.Fatalf("expected running summary label, got %+v", normSummary)
+	}
+}

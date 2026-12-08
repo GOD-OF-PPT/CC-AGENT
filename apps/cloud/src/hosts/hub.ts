@@ -19,6 +19,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { resolveSessionFromToken, sha256Hex } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
 import { hostEvents, hosts } from '../db/schema.js';
+import { projectEventPayloadForWire } from '../sessions/wireProjection.js';
 
 export const CLOSE_CODE_TOKEN_REVOKED = 4001;
 
@@ -516,7 +517,18 @@ export class HostHub {
           await Promise.resolve(listener(hostId, fullEnv)).catch(() => {});
         }
 
-        this.broadcastToClients(frame);
+        const slimPayload = projectEventPayloadForWire(fullEnv.eventType, seq, fullEnv.payload);
+        const wireFrame: WSFrame =
+          slimPayload === fullEnv.payload
+            ? frame
+            : {
+                ...frame,
+                payload: {
+                  ...fullEnv,
+                  payload: slimPayload,
+                },
+              };
+        this.broadcastToClients(wireFrame);
         return;
       }
 

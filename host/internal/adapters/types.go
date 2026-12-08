@@ -68,12 +68,13 @@ type StartParams struct {
 }
 
 type SessionCallbacks struct {
-	Emit             EventEmitter
-	EvaluatePolicy   PolicyEvaluator
-	RequestApproval  func(ctx context.Context, req ApprovalRequest) (ApprovalResolution, error)
-	OnQuotaUpdate    func(item protocol.QuotaSnapshotItem)
-	OnTurnStarted    func()
-	OnTurnFinished   func()
+	Emit            EventEmitter
+	OnCommandOutput func(delta protocol.CommandOutputDeltaPayload)
+	EvaluatePolicy  PolicyEvaluator
+	RequestApproval func(ctx context.Context, req ApprovalRequest) (ApprovalResolution, error)
+	OnQuotaUpdate   func(item protocol.QuotaSnapshotItem)
+	OnTurnStarted   func()
+	OnTurnFinished  func()
 }
 
 type SessionHandle interface {

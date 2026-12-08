@@ -220,6 +220,61 @@ describe('3-Layer Canonical Transcript Normalizer & Live Model Catalogs', () => 
     expect(dr.messages[1].text).toBe('建议使用 12px 圆角。');
   });
 
+  it('unwraps Codex <codex_delegation>, extracts Codex JS exec commands, and strips Droid untrusted-folder notices (v3)', () => {
+    const codexSubagentJsonl = [
+      JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          output:
+            '<codex_delegation>\n  <source_thread_id>01a253e4-f9b1-74e0-9a7a-f9fcce4b00ce</source_thread_id>\n  <input>这是推栏全量召回第40项的原生实施任务，请检查 worktree 并创建独立分支。</input>\n</codex_delegation>',
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          name: 'exec',
+          call_id: 'call_js_1',
+          input: 'await codex.tools.exec_command({ cmd: "git switch -c codex/tuilan-40" });',
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call_js_1',
+          output:
+            'Script completed\nWall time 1.2 seconds\nOutput:\n\n{"content":[{"type":"text","text":"Running summary updated."}],"isError":false}\n{"chunk_id":"76f1bc","output":"Switched to a new branch \'codex/tuilan-40\'\\r\\n"}',
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [
+            {
+              type: 'input_text',
+              text: 'Skipped AGENTS.md and skills from an untrusted folder: E:\\githome\\tuilan-demo. Reading and editing its files still works.',
+            },
+          ],
+        },
+      }),
+    ].join('\n');
+
+    const parsed = parseExternalTranscript('codex', codexSubagentJsonl);
+    expect(parsed.messages).toHaveLength(2);
+    expect(parsed.messages[0].role).toBe('user');
+    expect(parsed.messages[0].text).toContain('主控委托任务');
+    expect(parsed.messages[0].text).toContain('01a253e4');
+    expect(parsed.messages[0].text).toContain('推栏全量召回第40项');
+    expect(parsed.messages[1].role).toBe('tool');
+    expect(parsed.messages[1].toolMeta?.summary).toBe('git switch -c codex/tuilan-40');
+    expect(parsed.messages[1].toolMeta?.outputPreview).toContain("Switched to a new branch 'codex/tuilan-40'");
+    expect(parsed.messages[1].toolMeta?.outputPreview).not.toContain('Running summary updated.');
+  });
+
   it('parses truncated Codex models_cache.json and config.toml defaults without custom:* models', () => {
     const toml = `
 # Codex user defaults
@@ -374,9 +429,11 @@ model = "gpt-5.6-luna"
         const res = await apiJson<{ items: Array<{ id: string; name: string; version: string; online: boolean; capabilities?: string[] }> }>('/api/hosts');
         return res.data.items.find((h) => h.name === 'v02-Mock-Host' && h.online);
       }, 12_000);
-      expect(hostRow.version).toBe('0.2.0');
+      expect(hostRow.version).toBe('0.3.0');
       expect(hostRow.capabilities).toContain('models.catalog');
       expect(hostRow.capabilities).toContain('external.read');
+      expect(hostRow.capabilities).toContain('command.output.stream');
+      expect(hostRow.capabilities).toContain('harness.capabilities');
 
       // Wait for automatic live models.report or explicit refresh
       const refreshed = await apiJson<{
@@ -527,7 +584,7 @@ model = "gpt-5.6-luna"
       expect(previewRes.data.messages[0]).toMatchObject({ role: 'user', text: '请复查 R3 测试结果' });
       expect(previewRes.data.messages[1]).toMatchObject({ role: 'assistant', text: 'R3 核查通过。' });
       expect(previewRes.data.contextMeta?.hasAgentsMd).toBe(true);
-      expect(TRANSCRIPT_PARSER_VERSION).toBe(2);
+      expect(TRANSCRIPT_PARSER_VERSION).toBe(3);
     }, 20_000);
   });
 });

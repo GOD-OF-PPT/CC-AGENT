@@ -1,6 +1,6 @@
 import type { CanonicalToolEventPayload } from '@cc-agent/protocol';
 
-export const TRANSCRIPT_PARSER_VERSION = 2;
+export const TRANSCRIPT_PARSER_VERSION = 3;
 
 export interface ExternalPreviewImage {
   mimeType: string;
@@ -108,6 +108,86 @@ function cleanTitleCandidate(raw: string): string {
 }
 
 /**
+ * Unwraps Codex multi-agent subagent `<codex_delegation>` envelopes into clean,
+ * human-readable delegated user prompts rather than raw XML tool output capsules.
+ */
+export function extractCodexDelegation(
+  raw: string,
+): { prompt: string; sourceThreadId?: string; formatted: string } | null {
+  if (!raw || !/<codex_delegation\b/i.test(raw)) return null;
+  const blockMatch = raw.match(/<codex_delegation\b[^>]*>([\s\S]*?)(?:<\/codex_delegation>|$)/i);
+  if (!blockMatch) return null;
+  const inner = blockMatch[1];
+  const srcMatch = inner.match(/<source_thread_id>\s*([^<\s]+)\s*<\/source_thread_id>/i);
+  const sourceThreadId = srcMatch?.[1]?.trim() || undefined;
+  const inputMatch = inner.match(/<input>([\s\S]*?)(?:<\/input>|$)/i);
+  const prompt = (inputMatch ? inputMatch[1] : inner.replace(/<source_thread_id>[\s\S]*?<\/source_thread_id>/i, ''))
+    .trim();
+  if (!prompt) return null;
+  const header = sourceThreadId
+    ? `> **主控委托任务** · 源会话 \`${sourceThreadId.slice(0, 8)}\``
+    : '> **主控委托任务**';
+  return {
+    prompt,
+    sourceThreadId,
+    formatted: `${header}\n\n${redactSecrets(prompt)}`,
+  };
+}
+
+/**
+ * Strips Codex JS REPL `exec` stdout wrapper noise and unescapes nested JSON
+ * `{ chunk_id, output }` / `{ status: "fulfilled", value: { output } }` envelopes
+ * into clean human-readable terminal text.
+ */
+export function cleanToolOutputPreview(raw: string): string {
+  if (!raw) return '';
+  let out = raw.replace(/\r\n/g, '\n').trim();
+  // Strip Codex code-mode `exec` header boilerplate
+  out = out.replace(/^Script completed\nWall time [\d.]+ seconds\nOutput:\n*/i, '').trim();
+  // Collapse verbose truncation banner into compact one-liner
+  out = out
+    .replace(/^Warning:\s*truncated output\s*\(original token count:\s*\d+\)\n(?:Total output lines:\s*\d+\n)?/i, '')
+    .trim();
+
+  const lines = out.split('\n');
+  const cleanedLines: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // Skip noisy `Running summary updated.` MCP ack lines
+    if (trimmed.startsWith('{') && trimmed.includes('Running summary updated.')) {
+      continue;
+    }
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (typeof parsed.output === 'string' && parsed.output.trim()) {
+          cleanedLines.push(parsed.output.replace(/\r\n/g, '\n').trim());
+          continue;
+        }
+        if (
+          parsed.value &&
+          typeof parsed.value === 'object' &&
+          typeof (parsed.value as Record<string, unknown>).output === 'string'
+        ) {
+          const valOut = String((parsed.value as Record<string, unknown>).output)
+            .replace(/\r\n/g, '\n')
+            .trim();
+          if (valOut) {
+            cleanedLines.push(valOut);
+            continue;
+          }
+        }
+      } catch {
+        // Keep partial/truncated JSON line as-is
+      }
+    }
+    cleanedLines.push(line);
+  }
+  return cleanedLines.join('\n').trim();
+}
+
+/**
  * Inspects a single text block from a user/assistant content array, extracts non-intrusive
  * workspace context metadata (AGENTS.md, CLAUDE.md, shell, cwd), and strips all underlying
  * LLM bootstrap prompt injection blocks BEFORE blocks are joined.
@@ -119,6 +199,12 @@ export function sanitizeDialogueBlock(
 ): string {
   const trimmed = rawBlock.trim();
   if (!trimmed) return '';
+
+  // Unwrap Codex subagent delegation XML if it arrived inside a dialogue block
+  const delegated = extractCodexDelegation(trimmed);
+  if (delegated) {
+    return delegated.formatted;
+  }
 
   // Extract lightweight header metadata before stripping tags
   if (/#\s*AGENTS\.md instructions\b/i.test(trimmed) || /<INSTRUCTIONS>/i.test(trimmed)) {
@@ -139,9 +225,16 @@ export function sanitizeDialogueBlock(
     }
   }
 
-  // Drop whole-block base system prompt injections
+  // Drop whole-block base system prompt injections & untrusted folder startup notices
   if (/^You are Codex,\s+an agent based on\b/i.test(trimmed)) {
     return '';
+  }
+  if (/^Skipped AGENTS\.md and skills from an untrusted folder:/i.test(trimmed)) {
+    const rest = trimmed
+      .replace(/^Skipped AGENTS\.md and skills from an untrusted folder:[^\n]*(?:\n|$)/i, '')
+      .trim();
+    if (!rest) return '';
+    return sanitizeDialogueBlock(rest, contextMeta, onCwd);
   }
   if (/^#\s*AGENTS\.md instructions\b/i.test(trimmed)) {
     // Strip the AGENTS.md wrapper + instructions block completely
@@ -164,6 +257,7 @@ export function sanitizeDialogueBlock(
 
   // Strip standalone Caveat boilerplate from Claude local commands
   out = out.replace(/^Caveat:\s*The messages below were generated by the user while running local commands\.[^\n]*/i, '');
+  out = out.replace(/^Skipped AGENTS\.md and skills from an untrusted folder:[^\n]*(?:\n|$)/i, '');
   return out.trim();
 }
 
@@ -189,7 +283,28 @@ export function sanitizeCachedMessages(
       continue;
     }
     if (m.role === 'tool') {
-      cleaned.push(m);
+      const rawCandidate = m.toolMeta?.outputPreview || m.text || '';
+      const delegated = extractCodexDelegation(rawCandidate);
+      if (delegated) {
+        cleaned.push({
+          role: 'user',
+          text: delegated.formatted,
+          timestamp: m.timestamp,
+        });
+        continue;
+      }
+      if (m.toolMeta?.outputPreview) {
+        const cleanOut = cleanToolOutputPreview(m.toolMeta.outputPreview);
+        cleaned.push({
+          ...m,
+          toolMeta: {
+            ...m.toolMeta,
+            outputPreview: cleanOut || m.toolMeta.outputPreview,
+          },
+        });
+      } else {
+        cleaned.push(m);
+      }
       continue;
     }
     const nextText = sanitizeDialogueBlock(m.text ?? '', contextMeta);
@@ -238,10 +353,10 @@ function buildToolMeta(
     return undefined;
   };
 
-  const command = pickStr('cmd', 'command', 'CommandLine', 'parsedCmd');
-  const filePath = pickStr('file_path', 'filePath', 'path', 'Path', 'target_file', 'TargetFile');
+  let command = pickStr('cmd', 'command', 'CommandLine', 'parsedCmd');
+  let filePath = pickStr('file_path', 'filePath', 'path', 'Path', 'target_file', 'TargetFile');
   const query = pickStr('query', 'pattern', 'Query', 'q');
-  const category = command ? 'command' : classifyToolCategory(toolName);
+  let category = command ? 'command' : classifyToolCategory(toolName);
 
   let summary = toolName;
   if (command) {
@@ -250,10 +365,43 @@ function buildToolMeta(
     summary = `${toolName} · ${filePath.length > 120 ? `${filePath.slice(0, 120)}…` : filePath}`;
   } else if (query) {
     summary = `${toolName} · ${query.length > 120 ? `${query.slice(0, 120)}…` : query}`;
-  } else if (typeof rawArgs === 'string' && rawArgs.includes('*** Update File:')) {
-    const m = rawArgs.match(/\*\*\* (?:Update|Add|Delete) File:\s*([^\r\n]+)/);
-    if (m?.[1]) {
-      summary = `${toolName} · ${m[1].trim()}`;
+  } else if (typeof rawArgs === 'string' && rawArgs.trim()) {
+    const trimmedArgs = rawArgs.trim();
+    if (trimmedArgs.includes('*** Update File:') || trimmedArgs.includes('*** Add File:') || trimmedArgs.includes('*** Delete File:')) {
+      const m = trimmedArgs.match(/\*\*\* (?:Update|Add|Delete) File:\s*([^\r\n]+)/);
+      if (m?.[1]) {
+        filePath = m[1].trim();
+        category = 'edit';
+        summary = `${toolName} · ${filePath}`;
+      }
+    } else {
+      // Codex JS REPL `exec` code-mode string extraction
+      const cmdMatch = trimmedArgs.match(/(?:cmd|command|CommandLine)\s*:\s*["'`]([^"'`\r\n]{2,200})["'`]/);
+      const pathMatch = trimmedArgs.match(/(?:file_path|filePath|path|target_file)\s*:\s*["'`]([^"'`\r\n]{2,180})["'`]/);
+      const mcpMatch = trimmedArgs.match(/\b(mcp__[a-zA-Z0-9_]+)\b/);
+      if (cmdMatch?.[1]) {
+        command = cmdMatch[1].trim();
+        category = 'command';
+        summary = command.length > 140 ? `${command.slice(0, 140)}…` : command;
+      } else if (/mcp__codex_app__update_running_summary/.test(trimmedArgs)) {
+        category = 'other';
+        summary = '更新运行进度摘要';
+      } else if (mcpMatch?.[1]) {
+        category = 'mcp';
+        summary = mcpMatch[1];
+      } else if (pathMatch?.[1]) {
+        filePath = pathMatch[1].trim();
+        summary = `${toolName} · ${filePath.length > 120 ? `${filePath.slice(0, 120)}…` : filePath}`;
+      } else {
+        const firstLine = trimmedArgs
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.length > 0 && !l.startsWith('//') && !l.startsWith('/*'));
+        if (firstLine && firstLine !== '{' && firstLine !== '}') {
+          const concise = firstLine.length > 110 ? `${firstLine.slice(0, 110)}…` : firstLine;
+          summary = `${toolName} · ${concise}`;
+        }
+      }
     }
   }
 
@@ -356,7 +504,13 @@ function extractContentParts(
       toolCalls.push(buildToolMeta(name, block.input, callId));
     } else if (type === 'tool_result') {
       const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : undefined;
-      const compact = redactSecrets(extractOutputText(block.content).trim());
+      const rawOut = redactSecrets(extractOutputText(block.content).trim());
+      const delegated = extractCodexDelegation(rawOut);
+      if (delegated) {
+        textParts.push(delegated.formatted);
+        continue;
+      }
+      const compact = cleanToolOutputPreview(rawOut);
       if (compact || block.is_error === true) {
         toolResults.push({
           callId,
@@ -563,9 +717,15 @@ export function parseExternalTranscript(harness: string, rawText: string): Parse
         pushToolCall(buildToolMeta(name, rawArgs, callId), ts);
       } else if (pType === 'function_call_output' || pType === 'custom_tool_call_output') {
         const callId = typeof payload.call_id === 'string' ? payload.call_id : undefined;
-        const outStr = redactSecrets(extractOutputText(payload.output).trim());
-        const preview = outStr.length > 600 ? `${outStr.slice(0, 600)}…` : outStr;
-        const isErr = /"exit_code":\s*[1-9]|^Exit code:\s*[1-9]|^Error:/i.test(outStr);
+        const rawOut = redactSecrets(extractOutputText(payload.output).trim());
+        const delegated = extractCodexDelegation(rawOut);
+        if (delegated) {
+          pushDialogue('user', delegated.formatted, ts);
+          return;
+        }
+        const cleaned = cleanToolOutputPreview(rawOut);
+        const preview = cleaned.length > 600 ? `${cleaned.slice(0, 600)}…` : cleaned;
+        const isErr = /"exit_code":\s*[1-9]|^Exit code:\s*[1-9]|^Error:/i.test(rawOut);
         attachToolResult(callId, preview, isErr);
       }
       return;

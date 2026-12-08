@@ -23,6 +23,7 @@ import type { GithubService } from '../github/routes.js';
 import { mountPlanRoutes } from '../mcp/routes.js';
 import type { McpOrchestrationService } from '../mcp/server.js';
 import type { SessionService } from '../sessions/service.js';
+import { buildLazyEventDetail, projectEventPayloadForWire } from '../sessions/wireProjection.js';
 import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engine.js';
 import type { TaskService } from './service.js';
 
@@ -296,7 +297,7 @@ export function createTaskRoutes(
         seq: Number(e.seq),
         sessionId: e.sessionId,
         eventType: e.eventType,
-        payload: e.payloadJson,
+        payload: projectEventPayloadForWire(e.eventType, Number(e.seq), e.payloadJson),
         createdAt: e.createdAt instanceof Date ? e.createdAt.toISOString() : String(e.createdAt),
       })),
       approvals: taskApprovals,
@@ -304,6 +305,25 @@ export function createTaskRoutes(
       artifacts: taskArtifacts,
       switches,
     });
+  });
+
+  router.get('/:id/events/:seq/detail', async (c) => {
+    const id = c.req.param('id');
+    const seqNum = Number(c.req.param('seq'));
+    if (!Number.isFinite(seqNum)) {
+      return c.json({ error: 'Invalid event sequence number' }, 400);
+    }
+
+    const [row] = await db
+      .select()
+      .from(hostEvents)
+      .where(and(eq(hostEvents.taskId, id), eq(hostEvents.seq, seqNum)))
+      .limit(1);
+
+    if (!row) {
+      return c.json({ error: 'Event not found' }, 404);
+    }
+    return c.json(buildLazyEventDetail(row));
   });
 
   router.patch('/:id/lifecycle', async (c) => {

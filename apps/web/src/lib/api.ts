@@ -376,6 +376,20 @@ export interface DiffCommentItem {
   createdAt: string;
 }
 
+export interface LazyEventDetailResponse {
+  id: string;
+  seq: number;
+  sessionId: string | null;
+  eventType: string;
+  toolName?: string;
+  command?: string;
+  filePath?: string;
+  fullOutput: string;
+  totalByteSize: number;
+  truncatedToCap: boolean;
+  createdAt: string;
+}
+
 export interface TaskDetailResponse {
   task: TaskItem;
   sessions: Array<{
@@ -594,6 +608,11 @@ export const tasksApi = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     });
+  },
+  getEventDetail(id: string, seq: number) {
+    return apiFetch<LazyEventDetailResponse>(
+      `/api/threads/${encodeURIComponent(id)}/events/${encodeURIComponent(String(seq))}/detail`,
+    );
   },
   finish(id: string, action: 'commit' | 'merge' | 'discard', commitMessage?: string) {
     return apiFetch<{ ok: true; status: string }>(`/api/tasks/${encodeURIComponent(id)}/finish`, {

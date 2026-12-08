@@ -110,6 +110,30 @@ export function formatModelOptionLabel(entry: ModelCatalogEntry): string {
   return `◎ ${name} (${entry.id})`;
 }
 
+export function extractClientCodexDelegation(
+  raw: string | undefined,
+): { prompt: string; sourceThreadId?: string; formatted: string } | null {
+  if (!raw || !/<codex_delegation\b/i.test(raw)) return null;
+  const blockMatch = raw.match(/<codex_delegation\b[^>]*>([\s\S]*?)(?:<\/codex_delegation>|$)/i);
+  if (!blockMatch) return null;
+  const inner = blockMatch[1];
+  const srcMatch = inner.match(/<source_thread_id>\s*([^<\s]+)\s*<\/source_thread_id>/i);
+  const sourceThreadId = srcMatch?.[1]?.trim() || undefined;
+  const inputMatch = inner.match(/<input>([\s\S]*?)(?:<\/input>|$)/i);
+  const prompt = (
+    inputMatch ? inputMatch[1] : inner.replace(/<source_thread_id>[\s\S]*?<\/source_thread_id>/i, '')
+  ).trim();
+  if (!prompt) return null;
+  const header = sourceThreadId
+    ? `> **主控委托任务** · 源会话 \`${sourceThreadId.slice(0, 8)}\``
+    : '> **主控委托任务**';
+  return {
+    prompt,
+    sourceThreadId,
+    formatted: `${header}\n\n${prompt}`,
+  };
+}
+
 export function isLegacyBootstrapNoise(msg: { role?: string; text?: string; images?: unknown[] }): boolean {
   if (msg.images && msg.images.length > 0) return false;
   if (msg.role === 'system') return true;
@@ -118,6 +142,7 @@ export function isLegacyBootstrapNoise(msg: { role?: string; text?: string; imag
   if (
     /^You are Codex,\s+an agent based on\b/i.test(text) ||
     /^#\s*AGENTS\.md instructions\b/i.test(text) ||
+    /^Skipped AGENTS\.md and skills from an untrusted folder:/i.test(text) ||
     /^<(?:app-context|multi_agent_role|multi_agent_mode|environment_context|codex_apps_client_time_context|codex_internal_context|system-reminder|local-command-caveat|coding_guidelines)\b/i.test(
       text,
     )
@@ -137,7 +162,7 @@ export function normalizeLiveToolEvent(
   eventType: string,
   rawPayload: Record<string, unknown>,
 ): CanonicalToolEventPayload | null {
-  // Already normalized CanonicalToolEventPayload (cc-host v0.2.0+)
+  // Already normalized CanonicalToolEventPayload (cc-host v0.2.0+ / wire-projected v0.7.0)
   if (typeof rawPayload.toolName === 'string' && typeof rawPayload.summary === 'string') {
     return {
       toolName: rawPayload.toolName,
@@ -146,9 +171,23 @@ export function normalizeLiveToolEvent(
       callId: typeof rawPayload.callId === 'string' ? rawPayload.callId : undefined,
       command: typeof rawPayload.command === 'string' ? rawPayload.command : undefined,
       filePath: typeof rawPayload.filePath === 'string' ? rawPayload.filePath : undefined,
-      outputPreview: typeof rawPayload.outputPreview === 'string' ? rawPayload.outputPreview : undefined,
+      outputPreview:
+        typeof rawPayload.outputPreview === 'string'
+          ? rawPayload.outputPreview
+          : typeof rawPayload.preview === 'string'
+            ? rawPayload.preview
+            : undefined,
       exitCode: typeof rawPayload.exitCode === 'number' ? rawPayload.exitCode : undefined,
       isError: Boolean(rawPayload.isError),
+      outputOmitted: Boolean(rawPayload.outputOmitted || rawPayload.omitted),
+      outputByteSize:
+        typeof rawPayload.outputByteSize === 'number'
+          ? rawPayload.outputByteSize
+          : typeof rawPayload.byteSize === 'number'
+            ? rawPayload.byteSize
+            : undefined,
+      detailEventSeq:
+        typeof rawPayload.detailEventSeq === 'number' ? rawPayload.detailEventSeq : undefined,
     };
   }
 

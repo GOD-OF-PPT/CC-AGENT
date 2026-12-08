@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "CC-AGENT Cross-Language Protocol",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "enums": {
     "HarnessKind": [
       "codex",
@@ -109,6 +109,9 @@
       "mcp.call",
       "mcp.response",
       "client.subscribe",
+      "command.output.delta",
+      "command.output.subscribe",
+      "command.output.unsubscribe",
       "host.status",
       "task.updated",
       "approval.updated",
@@ -116,6 +119,16 @@
     ]
   },
   "types": {
+    "HarnessCapabilities": {
+      "description": "Explicit per-harness capabilities declared by cc-host so UI and orchestrator read capabilities instead of harness names.",
+      "fields": [
+        { "name": "nativeResume", "type": "boolean", "required": true },
+        { "name": "activeSteer", "type": "boolean", "required": true },
+        { "name": "conversationRollback", "type": "boolean", "required": true },
+        { "name": "permissionModes", "type": "PermissionLevel[]", "required": true },
+        { "name": "slashDiscovery", "type": "boolean", "required": true }
+      ]
+    },
     "CLIProbeInfo": {
       "description": "Detected local CLI harness metadata and credential presence.",
       "fields": [
@@ -124,7 +137,8 @@
         { "name": "version", "type": "string", "required": false },
         { "name": "binaryPath", "type": "string", "required": false },
         { "name": "credentialDir", "type": "string", "required": false },
-        { "name": "credentialPresent", "type": "boolean", "required": false }
+        { "name": "credentialPresent", "type": "boolean", "required": false },
+        { "name": "capabilities", "type": "HarnessCapabilities", "required": false }
       ]
     },
     "HostMetrics": {
@@ -425,7 +439,30 @@
         { "name": "filePath", "type": "string", "required": false },
         { "name": "outputPreview", "type": "string", "required": false },
         { "name": "exitCode", "type": "integer", "required": false, "pointer": true },
-        { "name": "isError", "type": "boolean", "required": false }
+        { "name": "isError", "type": "boolean", "required": false },
+        { "name": "outputOmitted", "type": "boolean", "required": false },
+        { "name": "outputByteSize", "type": "integer", "required": false },
+        { "name": "detailEventSeq", "type": "integer", "required": false }
+      ]
+    },
+    "CommandOutputDeltaPayload": {
+      "description": "Side-channel coalesced live command output delta bypassing host_events persistence.",
+      "fields": [
+        { "name": "hostId", "type": "string", "required": false },
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "sessionId", "type": "string", "required": true },
+        { "name": "callId", "type": "string", "required": true },
+        { "name": "stream", "type": "string", "required": false },
+        { "name": "chunk", "type": "string", "required": true },
+        { "name": "eof", "type": "boolean", "required": false },
+        { "name": "replay", "type": "boolean", "required": false }
+      ]
+    },
+    "CommandOutputSubscribePayload": {
+      "description": "Web client subscription to live side-channel command output for an expanded tool row.",
+      "fields": [
+        { "name": "taskId", "type": "string", "required": true },
+        { "name": "callId", "type": "string", "required": false }
       ]
     },
     "ModelCatalogEntry": {

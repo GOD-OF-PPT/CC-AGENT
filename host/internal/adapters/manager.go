@@ -41,6 +41,7 @@ type Manager struct {
 	sessions         map[string]*activeSession
 	inhibitor        *power.Inhibitor
 	emit             EventEmitter
+	onCommandOutput  func(delta protocol.CommandOutputDeltaPayload)
 	onQuota          func(item protocol.QuotaSnapshotItem)
 	policyFn         PolicyEvaluator
 	catalogMu        sync.RWMutex
@@ -75,6 +76,12 @@ func (m *Manager) SetPolicyEvaluator(fn PolicyEvaluator) {
 	m.mu.Unlock()
 }
 
+func (m *Manager) SetCommandOutputEmitter(fn func(delta protocol.CommandOutputDeltaPayload)) {
+	m.mu.Lock()
+	m.onCommandOutput = fn
+	m.mu.Unlock()
+}
+
 func (m *Manager) ActiveCount() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -85,6 +92,7 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 	m.mu.RLock()
 	adapter, ok := m.adapters[cmd.Harness]
 	policyFn := m.policyFn
+	onCmdOut := m.onCommandOutput
 	m.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("adapter %q is not registered", cmd.Harness)
@@ -106,8 +114,9 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 	}
 
 	cb := SessionCallbacks{
-		Emit:           m.emit,
-		EvaluatePolicy: policyFn,
+		Emit:            m.emit,
+		OnCommandOutput: onCmdOut,
+		EvaluatePolicy:  policyFn,
 		OnQuotaUpdate: func(item protocol.QuotaSnapshotItem) {
 			if m.onQuota != nil {
 				m.onQuota(item)

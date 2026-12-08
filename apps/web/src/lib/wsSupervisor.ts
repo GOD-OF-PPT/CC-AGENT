@@ -1,4 +1,9 @@
-import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
+import {
+  createWSFrame,
+  type CommandOutputDeltaPayload,
+  type CommandOutputSubscribePayload,
+  type WSFrame,
+} from '@cc-agent/protocol';
 
 export type WsConnectionPhase = 'connecting' | 'connected' | 'probing' | 'reconnecting' | 'offline';
 
@@ -82,6 +87,14 @@ export class WsSupervisor {
   private readonly frameListeners = new Set<FrameListener>();
   private readonly statusListeners = new Set<StatusListener>();
   private readonly phaseListeners = new Set<PhaseListener>();
+  private readonly cmdOutputSubs = new Map<
+    string,
+    {
+      taskId: string;
+      callId: string;
+      listeners: Set<(delta: CommandOutputDeltaPayload) => void>;
+    }
+  >();
 
   private readonly onVisibilityChange = () => {
     if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
@@ -231,6 +244,49 @@ export class WsSupervisor {
     return () => this.phaseListeners.delete(listener);
   }
 
+  /**
+   * Subscribes to ephemeral 100ms-coalesced side-channel stdout/stderr deltas
+   * for a specific running tool row. Auto-resubscribes across WS reconnects.
+   */
+  subscribeCommandOutput(
+    taskId: string,
+    callId: string,
+    listener: (delta: CommandOutputDeltaPayload) => void,
+  ): () => void {
+    const key = `${taskId}::${callId}`;
+    let entry = this.cmdOutputSubs.get(key);
+    const isFirst = !entry;
+    if (!entry) {
+      entry = { taskId, callId, listeners: new Set() };
+      this.cmdOutputSubs.set(key, entry);
+    }
+    entry.listeners.add(listener);
+
+    if (isFirst) {
+      this.send(
+        createWSFrame<CommandOutputSubscribePayload>('command.output.subscribe', {
+          taskId,
+          callId,
+        }),
+      );
+    }
+
+    return () => {
+      const cur = this.cmdOutputSubs.get(key);
+      if (!cur) return;
+      cur.listeners.delete(listener);
+      if (cur.listeners.size === 0) {
+        this.cmdOutputSubs.delete(key);
+        this.send(
+          createWSFrame<CommandOutputSubscribePayload>('command.output.unsubscribe', {
+            taskId,
+            callId,
+          }),
+        );
+      }
+    };
+  }
+
   send(frame: WSFrame): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return false;
@@ -266,6 +322,14 @@ export class WsSupervisor {
       this.attempt = 0;
       this.clearProbeState();
       this.setPhase('connected');
+      for (const sub of this.cmdOutputSubs.values()) {
+        this.send(
+          createWSFrame<CommandOutputSubscribePayload>('command.output.subscribe', {
+            taskId: sub.taskId,
+            callId: sub.callId,
+          }),
+        );
+      }
     };
 
     ws.onmessage = (ev) => {
@@ -282,6 +346,18 @@ export class WsSupervisor {
         this.clearProbeState();
         this.setPhase('connected');
         return;
+      }
+
+      if (frame.type === 'command.output.delta' && frame.payload && typeof frame.payload === 'object') {
+        const delta = frame.payload as CommandOutputDeltaPayload;
+        if (delta.taskId && delta.callId) {
+          const entry = this.cmdOutputSubs.get(`${delta.taskId}::${delta.callId}`);
+          if (entry) {
+            for (const listener of entry.listeners) {
+              listener(delta);
+            }
+          }
+        }
       }
 
       for (const listener of this.frameListeners) {

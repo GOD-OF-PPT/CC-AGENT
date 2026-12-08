@@ -151,19 +151,18 @@ export function createApp(options: CloudAppOptions): Hono {
       options.externalService,
     ),
   );
-  protectedApi.route(
-    '/tasks',
-    createTaskRoutes(
-      options.dbHandle.db,
-      options.taskService,
-      options.sessionService,
-      options.githubService,
-      options.contextService,
-      options.imageService,
-      options.mcpService,
-      options.supervisorEngine,
-    ),
+  const taskRoutes = createTaskRoutes(
+    options.dbHandle.db,
+    options.taskService,
+    options.sessionService,
+    options.githubService,
+    options.contextService,
+    options.imageService,
+    options.mcpService,
+    options.supervisorEngine,
   );
+  protectedApi.route('/tasks', taskRoutes);
+  protectedApi.route('/threads', taskRoutes);
   protectedApi.route('/mcp', createMcpRoutes(options.mcpService));
   protectedApi.route('/github', createGithubRoutes(options.githubService));
   protectedApi.route('/workflows', createWorkflowRoutes(options.dbHandle.db, options.workflowEngine));

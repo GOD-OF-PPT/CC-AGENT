@@ -36,13 +36,15 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.2.0"
+const HostVersion = "0.3.0"
 
 var HostCapabilities = []string{
 	"models.catalog",
 	"external.read",
 	"session.live_settings",
 	"head_tail_read",
+	"command.output.stream",
+	"harness.capabilities",
 }
 
 func main() {
@@ -238,6 +240,21 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 		},
 	)
 	adapterMgr.SetPolicyEvaluator(policy.Evaluate)
+	adapterMgr.SetCommandOutputEmitter(func(delta protocol.CommandOutputDeltaPayload) {
+		if client == nil {
+			return
+		}
+		delta.HostID = cfg.HostID
+		raw, err := json.Marshal(delta)
+		if err != nil {
+			return
+		}
+		_ = client.SendFrame(protocol.WSFrame{
+			Type:    protocol.WSFrameTypeCommandOutputDelta,
+			TS:      time.Now().UTC().Format(time.RFC3339Nano),
+			Payload: raw,
+		})
+	})
 	adapterMgr.Register(codex.New())
 	adapterMgr.Register(claude.New())
 	adapterMgr.Register(droid.New())

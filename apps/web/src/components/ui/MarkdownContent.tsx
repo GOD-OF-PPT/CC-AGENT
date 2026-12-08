@@ -39,16 +39,48 @@ function extractClickableFilePath(codeText: string): string | null {
   return null;
 }
 
+function compactLocalLinkLabel(label: string, rawTarget: string): { display: string; fullPath: string; openPath: string | null } {
+  let cleanTarget = rawTarget.trim();
+  if (cleanTarget.startsWith('file:///')) {
+    cleanTarget = cleanTarget.slice('file:///'.length);
+  }
+  // Normalize Codex Windows `/C:/Users/...` -> `C:/Users/...`
+  if (/^\/[A-Za-z]:[\\/]/.test(cleanTarget)) {
+    cleanTarget = cleanTarget.slice(1);
+  }
+  try {
+    cleanTarget = decodeURIComponent(cleanTarget);
+  } catch {
+    // keep raw if malformed URI escape
+  }
+  const fullPath = cleanTarget;
+  const noAnchor = cleanTarget.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '');
+  const normalizedSlashes = noAnchor.replace(/\\/g, '/').replace(/^\.\//, '');
+  const isAbs = normalizedSlashes.startsWith('/') || /^[A-Za-z]:\//.test(normalizedSlashes);
+  const openPath = !isAbs && normalizedSlashes ? normalizedSlashes : null;
+
+  let display = label.trim() || fullPath;
+  // Shorten ultra-long raw absolute path labels (e.g. C:\Users\KSG\.codex\worktrees\84b6\tuilan-demo)
+  if (display.length > 44 && (/^[\\/]?[A-Za-z]:[\\/]/.test(display) || display.startsWith('/'))) {
+    const parts = display.replace(/\\/g, '/').split('/').filter(Boolean);
+    if (parts.length > 3) {
+      display = `…/${parts.slice(-3).join('/')}`;
+    }
+  }
+  return { display, fullPath, openPath };
+}
+
 function renderInline(
   line: string,
   keyPrefix: string,
   onOpenFilePath?: (filePath: string) => void,
   onZoomImage?: (src: string, alt?: string) => void,
+  depth = 0,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
-  // Tokenize Markdown images (![alt](src)), inline code (`...`), bold (**...**), markdown links ([t](url)), bare URLs
+  // Tokenize Markdown images, inline code, bold, strikethrough, ANY [label](target) link, and bare URLs
   const tokenRe =
-    /(!\[[^\]]*\]\([^)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s)<>]+)/g;
+    /(!\[[^\]]*\]\([^)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\[[^\]\n]+\]\([^)\s]+\)|https?:\/\/[^\s)<>]+)/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -132,25 +164,64 @@ function renderInline(
         }
       }
     } else if (tok.startsWith('**') && tok.endsWith('**')) {
+      const inner = tok.slice(2, -2);
       nodes.push(
         <strong key={`${keyPrefix}-b-${idx++}`} style={{ color: 'var(--ink)', fontWeight: 600 }}>
-          {tok.slice(2, -2)}
+          {depth < 2 ? renderInline(inner, `${keyPrefix}-b-${idx}`, onOpenFilePath, onZoomImage, depth + 1) : inner}
         </strong>,
       );
+    } else if (tok.startsWith('~~') && tok.endsWith('~~')) {
+      const inner = tok.slice(2, -2);
+      nodes.push(
+        <del key={`${keyPrefix}-del-${idx++}`} style={{ opacity: 0.72 }}>
+          {depth < 2 ? renderInline(inner, `${keyPrefix}-del-${idx}`, onOpenFilePath, onZoomImage, depth + 1) : inner}
+        </del>,
+      );
     } else if (tok.startsWith('[')) {
-      const lm = tok.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
+      const lm = tok.match(/^\[([^\]\n]+)\]\(([^)\s]+)\)$/);
       if (lm) {
-        nodes.push(
-          <a
-            key={`${keyPrefix}-la-${idx++}`}
-            href={lm[2]}
-            target="_blank"
-            rel="noreferrer"
-            className="cc-md-link"
-          >
-            {lm[1]}
-          </a>,
-        );
+        const linkLabel = lm[1];
+        const linkTarget = lm[2];
+        if (/^https?:\/\//i.test(linkTarget)) {
+          nodes.push(
+            <a
+              key={`${keyPrefix}-la-${idx++}`}
+              href={linkTarget}
+              target="_blank"
+              rel="noreferrer"
+              className="cc-md-link"
+            >
+              {linkLabel}
+            </a>,
+          );
+        } else {
+          const { display, fullPath, openPath } = compactLocalLinkLabel(linkLabel, linkTarget);
+          const isImgFile = /\.(?:png|jpg|jpeg|gif|webp|svg)$/i.test(fullPath);
+          if (openPath && onOpenFilePath) {
+            nodes.push(
+              <button
+                key={`${keyPrefix}-lf-${idx++}`}
+                type="button"
+                className="cc-md-file-chip mono"
+                title={`点击在右侧预览：${fullPath}`}
+                onClick={() => onOpenFilePath(openPath)}
+              >
+                <span aria-hidden="true">{isImgFile ? '🖼' : '📄'}</span>
+                <span>{display}</span>
+              </button>,
+            );
+          } else {
+            nodes.push(
+              <code
+                key={`${keyPrefix}-lp-${idx++}`}
+                className="cc-md-inline-code cc-md-local-ref"
+                title={fullPath}
+              >
+                {display}
+              </code>,
+            );
+          }
+        }
       }
     } else if (/^https?:\/\//.test(tok)) {
       nodes.push(
@@ -248,7 +319,30 @@ interface ParsedListItem {
 
 function parseTableRow(line: string): string[] {
   const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
-  return trimmed.split('|').map((c) => c.trim());
+  const cells: string[] = [];
+  let cur = '';
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      cur += '|';
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 function isTableSeparator(line: string): boolean {
@@ -333,8 +427,8 @@ export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownC
       continue;
     }
 
-    // Heading
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    // Heading (# through ######)
+    const heading = line.match(/^(#{1,6})\s+(.+)$/);
     if (heading) {
       const level = heading[1].length;
       const content = renderInline(heading[2], `h-${blockIdx}`, onOpenFilePath, onZoomImage);
@@ -342,13 +436,10 @@ export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownC
       blocks.push(
         <div
           key={`h-${blockIdx++}`}
+          className="cc-md-heading"
           style={{
             fontSize: size,
-            fontWeight: 650,
-            color: 'var(--ink)',
-            marginTop: blocks.length > 0 ? 10 : 0,
-            marginBottom: 4,
-            lineHeight: 1.4,
+            marginTop: blocks.length > 0 ? 12 : 0,
           }}
         >
           {content}
@@ -467,7 +558,7 @@ export function MarkdownContent({ text, onOpenFilePath, onZoomImage }: MarkdownC
       i < lines.length &&
       lines[i].trim() &&
       !/^\s*```/.test(lines[i]) &&
-      !/^(#{1,4})\s+/.test(lines[i]) &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
       !/^\s*(?:[-*•◦▪]|\d+\.)\s+/.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&
       !/^(?:生效提示|注意|警告|重要提示)[：:]/.test(lines[i].trim()) &&

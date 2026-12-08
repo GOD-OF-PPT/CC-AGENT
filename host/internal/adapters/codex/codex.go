@@ -544,6 +544,43 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 				"text":  redact.String(d.Delta),
 			})
 		}
+	case "item/commandExecution/outputDelta", "execCommandOutputDelta":
+		if s.cb.OnCommandOutput != nil {
+			var d struct {
+				ItemID string `json:"itemId"`
+				CallID string `json:"callId"`
+				ID     string `json:"id"`
+				Delta  string `json:"delta"`
+				Chunk  string `json:"chunk"`
+				Stream string `json:"stream"`
+			}
+			if json.Unmarshal(msg.Params, &d) == nil {
+				chunk := d.Delta
+				if chunk == "" {
+					chunk = d.Chunk
+				}
+				callID := d.CallID
+				if callID == "" {
+					callID = d.ItemID
+				}
+				if callID == "" {
+					callID = d.ID
+				}
+				if callID != "" && chunk != "" {
+					stream := d.Stream
+					if stream == "" {
+						stream = "stdout"
+					}
+					s.cb.OnCommandOutput(protocol.CommandOutputDeltaPayload{
+						TaskID:    s.params.TaskID,
+						SessionID: s.params.SessionID,
+						CallId:    callID,
+						Stream:    stream,
+						Chunk:     redact.String(chunk),
+					})
+				}
+			}
+		}
 	case "item/started":
 		if norm, ok := adapters.NormalizeCodexItem(msg.Params); ok {
 			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, norm)

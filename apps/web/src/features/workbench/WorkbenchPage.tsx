@@ -1,9 +1,9 @@
-import type {
-  ApprovalDecisionKind,
-  CanonicalToolEventPayload,
-  HarnessKind,
-  PermissionLevel,
-  WorktreeMode,
+import {
+  PERMISSION_LEVELS,
+  type ApprovalDecisionKind,
+  type HarnessKind,
+  type PermissionLevel,
+  type WorktreeMode,
 } from '@cc-agent/protocol';
 import {
   useCallback,
@@ -16,7 +16,6 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from 'react';
-import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import {
   externalApi,
@@ -35,9 +34,7 @@ import {
   EMERGENCY_BASELINES,
   formatModelOptionLabel,
   isLegacyBootstrapNoise,
-  normalizeLiveToolEvent,
   resolveHarnessModels,
-  TOOL_CATEGORY_META,
 } from '../../lib/modelCatalog';
 import {
   clearThreadDraft,
@@ -46,13 +43,39 @@ import {
   type CloudWSClient,
   type WsPhaseSnapshot,
 } from '../../lib/ws';
-import { ApprovalCard } from '../approvals/ApprovalSheet';
+import {
+  buildTimelineBlocks,
+  ConversationTimeline,
+  TIMELINE_VIEW_OPTIONS,
+  type TimelineViewMode,
+} from './ConversationTimeline';
 import { matchExternalToProject, type WorkbenchSelection } from './sessionGrouping';
 import {
   WorkspaceInspectorDock,
   type InspectorTab,
   type InspectorTarget,
 } from './WorkspaceInspectorDock';
+
+const PERM_LABELS: Record<PermissionLevel, string> = {
+  auto_in_worktree: '● worktree 自动',
+  approve_writes: '● 写操作需审批',
+  read_only: '● 只读模式',
+  full_auto: '● 完全放开',
+};
+
+const TIMELINE_VIS_STORAGE_KEY = 'cc_v3_timeline_vis';
+
+function loadStoredTimelineMode(): TimelineViewMode {
+  try {
+    const raw = localStorage.getItem(TIMELINE_VIS_STORAGE_KEY);
+    if (raw === 'showAll' || raw === 'hideSuccessful' || raw === 'hideAll' || raw === 'zen') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'showAll';
+}
 
 const SLASH_COMMANDS: ReadonlyArray<{
   cmd: string;
@@ -115,12 +138,6 @@ interface ComposerAttachment {
   size: number;
   dataBase64: string;
   previewUrl?: string;
-}
-
-interface SavedEventAttachment {
-  name?: string;
-  mimeType?: string;
-  dataUrl?: string;
 }
 
 export interface TakeoverSubmitOptions {
@@ -220,6 +237,7 @@ export function WorkbenchPage({
   const [dragOver, setDragOver] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
+  const [timelineMode, setTimelineMode] = useState<TimelineViewMode>(loadStoredTimelineMode);
   const [requestedPreviewPath, setRequestedPreviewPath] = useState<string | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [switchOpen, setSwitchOpen] = useState(false);
@@ -691,89 +709,14 @@ export function WorkbenchPage({
     }
   }
 
-  // Group contiguous task delta events and pair tool_call + tool_result into structured capsules
-  const taskMessages = useMemo(() => {
-    if (!detail || selection.kind !== 'task') return [];
-    const out: Array<{
-      id: string;
-      role: string;
-      text: string;
-      kind: string;
-      attachments?: SavedEventAttachment[];
-      toolMeta?: CanonicalToolEventPayload;
-    }> = [];
-    const toolIndexByCallId = new Map<string, number>();
-
-    for (const ev of detail.events) {
-      const p = (ev.payload ?? {}) as Record<string, unknown>;
-      if (ev.eventType === 'message') {
-        const role = p.role === 'user' ? 'user' : 'assistant';
-        const text = String(p.text ?? '');
-        const evAtts = Array.isArray(p.attachments)
-          ? (p.attachments as SavedEventAttachment[])
-          : undefined;
-        const last = out[out.length - 1];
-        if (
-          role === 'assistant' &&
-          p.delta &&
-          last &&
-          last.role === 'assistant' &&
-          last.kind === 'message'
-        ) {
-          last.text += text;
-        } else {
-          out.push({ id: ev.id, role, text, kind: 'message', attachments: evAtts });
-        }
-      } else if (ev.eventType === 'reasoning') {
-        const text = String(p.text ?? '');
-        const last = out[out.length - 1];
-        if (last && last.kind === 'reasoning') {
-          last.text += text;
-        } else {
-          out.push({ id: ev.id, role: 'assistant', text, kind: 'reasoning' });
-        }
-      } else if (ev.eventType === 'tool_call' || ev.eventType === 'tool_result') {
-        const norm = normalizeLiveToolEvent(ev.eventType, p);
-        if (!norm) continue;
-        if (norm.callId && toolIndexByCallId.has(norm.callId)) {
-          const idx = toolIndexByCallId.get(norm.callId)!;
-          const existing = out[idx];
-          if (existing?.toolMeta) {
-            existing.toolMeta = {
-              ...existing.toolMeta,
-              ...norm,
-              command: norm.command || existing.toolMeta.command,
-              filePath: norm.filePath || existing.toolMeta.filePath,
-              outputPreview: norm.outputPreview || existing.toolMeta.outputPreview,
-              isError: Boolean(norm.isError || existing.toolMeta.isError),
-            };
-            existing.text = existing.toolMeta.summary;
-            continue;
-          }
-        }
-        const nextIdx = out.length;
-        out.push({
-          id: ev.id,
-          role: 'tool',
-          text: norm.summary,
-          kind: 'tool',
-          toolMeta: norm,
-        });
-        if (norm.callId) {
-          toolIndexByCallId.set(norm.callId, nextIdx);
-        }
-      } else if (ev.eventType === 'error') {
-        const errMsg =
-          typeof p.message === 'string' && p.message.trim()
-            ? p.message
-            : typeof p.error === 'string' && p.error.trim()
-              ? p.error
-              : JSON.stringify(p);
-        out.push({ id: ev.id, role: 'system', text: errMsg, kind: 'error' });
-      }
+  function handleChangeTimelineMode(next: TimelineViewMode) {
+    setTimelineMode(next);
+    try {
+      localStorage.setItem(TIMELINE_VIS_STORAGE_KEY, next);
+    } catch {
+      // ignore
     }
-    return out;
-  }, [detail, selection.kind]);
+  }
 
   // Imported local history preserved above resumed turns after external takeover (filtered free of bootstrap noise)
   const importedHistory = useMemo<ExternalPreviewMessage[]>(() => {
@@ -787,6 +730,25 @@ export function WorkbenchPage({
     if (!extPreview?.messages) return [];
     return extPreview.messages.filter((m) => !isLegacyBootstrapNoise(m));
   }, [extPreview?.messages]);
+
+  const taskTimelineBlocks = useMemo(() => {
+    if (!detail || !activeTask || selection.kind !== 'task') return [];
+    return buildTimelineBlocks({
+      importedHistory,
+      liveEvents: detail.events,
+      harness: activeTask.harness,
+      model: activeTask.model,
+      showHistoryDivider: importedHistory.length > 0 && detail.events.length > 0,
+    });
+  }, [detail, activeTask, selection.kind, importedHistory]);
+
+  const externalTimelineBlocks = useMemo(() => {
+    if (!selectedExternal || selection.kind !== 'external') return [];
+    return buildTimelineBlocks({
+      importedHistory: cleanExternalMessages,
+      harness: selectedExternal.harness,
+    });
+  }, [selectedExternal, selection.kind, cleanExternalMessages]);
 
   const activeHost =
     hosts.find(
@@ -843,6 +805,15 @@ export function WorkbenchPage({
     return currentEffort && !list.includes(currentEffort) ? [currentEffort, ...list] : list;
   }, [resolvedModelCatalog, currentModel, currentEffort]);
 
+  // Capability-driven permission selector ("read capabilities, not harness names")
+  const supportedPermModes = useMemo<PermissionLevel[]>(() => {
+    const cli = activeHost?.clis?.find((c) => c.kind === currentHarness);
+    const caps = cli?.capabilities?.permissionModes;
+    const base: PermissionLevel[] =
+      Array.isArray(caps) && caps.length > 0 ? [...caps] : [...PERMISSION_LEVELS];
+    return base.includes(currentPerm) ? base : [currentPerm, ...base];
+  }, [activeHost, currentHarness, currentPerm]);
+
   // Keep draftModel aligned when live catalogs arrive for the first time
   useEffect(() => {
     if (composerMode === 'new' && resolvedModelCatalog.models.length > 0) {
@@ -856,92 +827,21 @@ export function WorkbenchPage({
   const promptLineCount = useMemo(() => (prompt ? prompt.split('\n').length : 0), [prompt]);
   const isLongPrompt = prompt.length >= 1200 || promptLineCount >= 25;
 
-  function renderToolCapsule(key: string, meta: CanonicalToolEventPayload | undefined, fallbackText: string) {
-    const cat = TOOL_CATEGORY_META[meta?.category ?? 'other'] ?? TOOL_CATEGORY_META.other;
-    const summary = meta?.summary || fallbackText || meta?.toolName || '工具执行';
-    const hasDetails = Boolean(meta?.command || meta?.filePath || meta?.outputPreview || (!meta && fallbackText));
+  function renderTimelineFilterBar() {
     return (
-      <details key={key} className={`cc-tool-capsule ${meta?.isError ? 'is-error' : ''}`}>
-        <summary className="cc-tool-capsule-head">
-          <span className="cc-tool-cat">
-            {cat.icon} {cat.label}
-          </span>
-          <span className="cc-tool-summary mono">{summary}</span>
-          {meta?.isError && <span className="cc-tool-err-tag">失败</span>}
-        </summary>
-        {hasDetails && (
-          <div className="cc-tool-capsule-body">
-            {meta?.command && (
-              <div className="cc-tool-row">
-                <span className="cc-tool-row-label">命令</span>
-                <code className="mono">{meta.command}</code>
-              </div>
-            )}
-            {meta?.filePath && (
-              <div className="cc-tool-row">
-                <span className="cc-tool-row-label">文件</span>
-                <button
-                  type="button"
-                  className="cc-md-file-chip mono"
-                  onClick={() => handleOpenFileFromChat(meta.filePath!)}
-                >
-                  {meta.filePath}
-                </button>
-              </div>
-            )}
-            {(meta?.outputPreview || (!meta && fallbackText)) && (
-              <pre className="mono">{meta?.outputPreview || fallbackText}</pre>
-            )}
-          </div>
-        )}
-      </details>
-    );
-  }
-
-  function renderExternalMsgCard(m: ExternalPreviewMessage, idx: number, harnessLabel: string) {
-    if (isLegacyBootstrapNoise(m)) {
-      return null;
-    }
-    if (m.role === 'tool') {
-      return renderToolCapsule(`extm-${idx}-tool`, m.toolMeta, m.text);
-    }
-    return (
-      <article key={`extm-${idx}-${m.role}`} className={`cc-msg ${m.role === 'user' ? 'user' : 'assistant'}`}>
-        <div className="cc-msg-role">
-          <span>{m.role === 'user' ? '用户' : harnessLabel.toUpperCase()}</span>
-          {m.timestamp && (
-            <span className="mono" style={{ opacity: 0.6 }}>
-              {new Date(m.timestamp).toLocaleTimeString('zh-CN', {
-                hour: '2-digit',
-                minute: '2-digit',
-                hour12: false,
-              })}
-            </span>
-          )}
-        </div>
-        {m.text && (
-          <MarkdownContent
-            text={m.text}
-            onOpenFilePath={handleOpenFileFromChat}
-            onZoomImage={handleZoomImage}
-          />
-        )}
-        {Array.isArray(m.images) && m.images.length > 0 && (
-          <div className="cc-msg-images">
-            {m.images.map((img, ii) => (
-              <button
-                key={ii}
-                type="button"
-                className="cc-msg-img-card"
-                onClick={() => handleZoomImage(img.dataUrl, `历史图片 #${ii + 1}`)}
-                title="点击放大查看图片"
-              >
-                <img src={img.dataUrl} alt={`历史图片 ${ii + 1}`} />
-              </button>
-            ))}
-          </div>
-        )}
-      </article>
+      <div className="v3-segmented v3-vis-seg" role="group" aria-label="对话降噪视图">
+        {TIMELINE_VIEW_OPTIONS.map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            className={timelineMode === opt.id ? 'active' : ''}
+            title={opt.title}
+            onClick={() => handleChangeTimelineMode(opt.id)}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
     );
   }
 
@@ -974,6 +874,7 @@ export function WorkbenchPage({
                 </Badge>
               </div>
               <div className="cc-session-bar-right">
+                {renderTimelineFilterBar()}
                 {(activeTask.worktreePath || activeTaskProject?.repoPath) && (
                   <button
                     type="button"
@@ -994,16 +895,16 @@ export function WorkbenchPage({
                     variant={activeTask.status === 'plan_review' ? 'primary' : 'default'}
                     onClick={onOpenPlanApproval}
                   >
-                    {activeTask.status === 'plan_review' ? '确认经理计划' : '执行计划'}
+                    {activeTask.status === 'plan_review' ? '确认经理计划' : '计划'}
                   </Button>
                 )}
                 {onOpenTimeline && (
                   <Button type="button" size="sm" variant="ghost" onClick={onOpenTimeline}>
-                    时间线 / 监督者
+                    监督
                   </Button>
                 )}
                 <Button type="button" size="sm" variant="ghost" onClick={() => setSwitchOpen((v) => !v)}>
-                  切换执行器
+                  切引擎
                 </Button>
                 <Button
                   type="button"
@@ -1014,7 +915,7 @@ export function WorkbenchPage({
                     setInspectorTab('diff');
                   }}
                 >
-                  Diff 审查
+                  Diff
                 </Button>
                 <Button
                   type="button"
@@ -1022,7 +923,7 @@ export function WorkbenchPage({
                   variant="ghost"
                   onClick={() => setInspectorOpen((v) => !v)}
                 >
-                  {inspectorOpen ? '收起右栏' : '展开右栏'}
+                  {inspectorOpen ? '收起右栏' : '面板'}
                 </Button>
               </div>
             </header>
@@ -1097,89 +998,22 @@ export function WorkbenchPage({
               </div>
             )}
 
-            {/* Task Conversation Feed (preserving imported external history above divider!) */}
-            <div className="cc-feed cc-ide-feed">
-              {importedHistory.length > 0 && (
-                <>
-                  {importedHistory.map((im, idx) => renderExternalMsgCard(im, idx, activeTask.harness))}
-                  <div className="cc-history-divider">
-                    <span>以上为接管前本地历史记录 · 以下为接管后实时对话</span>
-                  </div>
-                </>
-              )}
-
-              {taskMessages.length === 0 && importedHistory.length === 0 ? (
-                <div className="cc-feed-empty">
-                  任务已就绪（<span className="mono">{activeTask.branchName || activeTask.mode}</span>），在下方输入指令即可继续对话。
-                </div>
-              ) : (
-                taskMessages.map((m) =>
-                  m.kind === 'reasoning' ? (
-                    <details key={m.id} className="cc-msg-tool">
-                      <summary>思考过程摘要</summary>
-                      <pre className="mono">{m.text}</pre>
-                    </details>
-                  ) : m.kind === 'tool' ? (
-                    renderToolCapsule(m.id, m.toolMeta, m.text)
-                  ) : m.kind === 'error' ? (
-                    <Banner key={m.id} tone="error">{m.text}</Banner>
-                  ) : (
-                    <article key={m.id} className={`cc-msg ${m.role === 'user' ? 'user' : 'assistant'}`}>
-                      <div className="cc-msg-role">
-                        <span>{m.role === 'user' ? '你' : activeTask.harness.toUpperCase()}</span>
-                        <span className="mono" style={{ opacity: 0.65 }}>{activeTask.model}</span>
-                      </div>
-                      {m.text && (
-                        <MarkdownContent
-                          text={m.text}
-                          onOpenFilePath={handleOpenFileFromChat}
-                          onZoomImage={handleZoomImage}
-                        />
-                      )}
-                      {Array.isArray(m.attachments) && m.attachments.length > 0 && (
-                        <div className="cc-msg-images">
-                          {m.attachments.map((att, ai) =>
-                            att.dataUrl ? (
-                              <button
-                                key={ai}
-                                type="button"
-                                className="cc-msg-img-card"
-                                onClick={() => handleZoomImage(att.dataUrl!, att.name)}
-                                title={`点击放大查看：${att.name || '图片'}`}
-                              >
-                                <img src={att.dataUrl} alt={att.name || 'attachment'} />
-                                <span className="cc-msg-img-name mono">{att.name || 'image'}</span>
-                              </button>
-                            ) : (
-                              <Badge key={ai} tone="blue">
-                                📎 {att.name || 'file'}
-                              </Badge>
-                            ),
-                          )}
-                        </div>
-                      )}
-                    </article>
-                  ),
-                )
-              )}
-
-              {detail.switches.map((sw) => (
-                <div key={sw.id} className="cc-banner cc-banner-info">
-                  已从 <strong>{sw.fromHarness}</strong> 切换至 <strong>{sw.toHarness}</strong>（{sw.reason}）· 沿用同一 worktree
-                </div>
-              ))}
-
-              {detail.approvals.map((ap) => (
-                <div
-                  key={ap.id}
-                  className={ap.status === 'pending' ? 'v3-security-surface' : undefined}
-                  data-security-surface={ap.status === 'pending' ? 'true' : undefined}
-                >
-                  <ApprovalCard approval={ap} onDecide={onDecideApproval} />
-                </div>
-              ))}
-              <div ref={feedEndRef} />
-            </div>
+            {/* Task Conversation Timeline (Semantic Tool Groups + Lazy Detail + 4-Tier Zen) */}
+            <ConversationTimeline
+              blocks={taskTimelineBlocks}
+              viewMode={timelineMode}
+              taskId={activeTask.id}
+              harness={activeTask.harness}
+              isRunning={activeTask.status === 'running'}
+              ws={ws}
+              switches={detail.switches}
+              approvals={detail.approvals}
+              emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}
+              onDecideApproval={onDecideApproval}
+              onOpenFilePath={handleOpenFileFromChat}
+              onZoomImage={handleZoomImage}
+              feedEndRef={feedEndRef}
+            />
           </>
         ) : composerMode === 'external' && selectedExternal ? (
           <>
@@ -1214,6 +1048,7 @@ export function WorkbenchPage({
                   )}
               </div>
               <div className="cc-session-bar-right">
+                {renderTimelineFilterBar()}
                 {((extPreview?.item ?? selectedExternal).cwd || activeExternalProject?.repoPath) && (
                   <button
                     type="button"
@@ -1239,19 +1074,10 @@ export function WorkbenchPage({
                 <Button
                   type="button"
                   size="sm"
-                  variant="primary"
-                  disabled={busy}
-                  onClick={() => void handleResumeExternalWithPrompt()}
-                >
-                  一键接管
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
                   variant="ghost"
                   onClick={() => setInspectorOpen((v) => !v)}
                 >
-                  {inspectorOpen ? '收起右栏' : '展开右栏'}
+                  {inspectorOpen ? '收起右栏' : '面板'}
                 </Button>
               </div>
             </header>
@@ -1262,19 +1088,16 @@ export function WorkbenchPage({
               </div>
             )}
 
-            <div className="cc-feed cc-ide-feed">
-              {extLoading && cleanExternalMessages.length === 0 ? (
-                <div className="cc-feed-empty">正在从宿主机实时解析历史对话记录…</div>
-              ) : cleanExternalMessages.length === 0 ? (
-                <div className="cc-feed-empty">
-                  暂未解析到可读历史消息（可能因本地会话尚无对话或宿主机离线）。你可以直接在下方输入框发送新指令，通过原生 Resume 接管此会话继续执行。
-                </div>
-              ) : (
-                cleanExternalMessages.map((m, idx) =>
-                  renderExternalMsgCard(m, idx, selectedExternal.harness),
-                )
-              )}
-            </div>
+            <ConversationTimeline
+              blocks={externalTimelineBlocks}
+              viewMode={timelineMode}
+              harness={selectedExternal.harness}
+              loading={extLoading}
+              loadingText="正在从宿主机实时解析历史对话记录…"
+              emptyText="暂未解析到可读历史消息（可能因本地会话尚无对话或宿主机离线）。你可以直接在下方输入框发送新指令，通过原生 Resume 原地续聊。"
+              onOpenFilePath={handleOpenFileFromChat}
+              onZoomImage={handleZoomImage}
+            />
           </>
         ) : (
           <>
@@ -1623,7 +1446,7 @@ export function WorkbenchPage({
                 ))}
               </select>
 
-              {/* Live Permission Selector (Works in ALL 3 modes!) */}
+              {/* Live Permission Selector (Capability-driven!) */}
               <select
                 className="cc-inline-select"
                 value={currentPerm}
@@ -1639,10 +1462,11 @@ export function WorkbenchPage({
                   }
                 }}
               >
-                <option value="auto_in_worktree">● worktree 自动</option>
-                <option value="approve_writes">● 写操作需审批</option>
-                <option value="read_only">● 只读模式</option>
-                <option value="full_auto">● 完全放开</option>
+                {supportedPermModes.map((perm) => (
+                  <option key={perm} value={perm}>
+                    {PERM_LABELS[perm] ?? perm}
+                  </option>
+                ))}
               </select>
 
               {composerMode === 'new' && (

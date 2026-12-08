@@ -15,6 +15,7 @@ import { ModelCatalogService } from './models/routes.js';
 import { PtyRelay } from './pty/relay.js';
 import { PushService } from './push/service.js';
 import { QuotaService } from './quotas/routes.js';
+import { CommandOutputHub } from './sessions/commandOutputHub.js';
 import { SessionService } from './sessions/service.js';
 import { SupervisorEngine } from './supervisor/engine.js';
 import { TaskService } from './tasks/service.js';
@@ -64,6 +65,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const hub = new HostHub(dbHandle.db);
   const ptyRelay = new PtyRelay(dbHandle.db, hub);
   ptyRelay.attach();
+  const commandOutputHub = new CommandOutputHub(hub);
   const pushService = new PushService(dbHandle.db);
   const approvalService = new ApprovalService(dbHandle.db, hub, pushService);
   const quotaService = new QuotaService(dbHandle.db, hub, pushService);
@@ -171,6 +173,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     wsUrl,
     bootstrapToken,
     close: async () => {
+      commandOutputHub.close();
       supervisorEngine.stop();
       automationScheduler.stop();
       await hub.closeAll();

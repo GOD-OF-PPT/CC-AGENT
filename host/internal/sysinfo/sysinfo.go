@@ -25,6 +25,57 @@ var defaultCLISpecs = []cliSpec{
 	{kind: protocol.HarnessKindAntigravity, binName: "agy", credRel: ".gemini"},
 }
 
+// CapabilitiesForHarness declares each CLI adapter's genuine runtime capabilities
+// so Cloud orchestrators and Web UI read capabilities instead of hardcoding harness names.
+func CapabilitiesForHarness(kind protocol.HarnessKind) *protocol.HarnessCapabilities {
+	allPerms := []protocol.PermissionLevel{
+		protocol.PermissionLevelReadOnly,
+		protocol.PermissionLevelApproveWrites,
+		protocol.PermissionLevelAutoInWorktree,
+		protocol.PermissionLevelFullAuto,
+	}
+	switch kind {
+	case protocol.HarnessKindCodex:
+		return &protocol.HarnessCapabilities{
+			NativeResume:         true,
+			ActiveSteer:          true,
+			ConversationRollback: true,
+			PermissionModes:      allPerms,
+			SlashDiscovery:       true,
+		}
+	case protocol.HarnessKindClaude:
+		return &protocol.HarnessCapabilities{
+			NativeResume:         true,
+			ActiveSteer:          false,
+			ConversationRollback: false,
+			PermissionModes:      allPerms,
+			SlashDiscovery:       true,
+		}
+	case protocol.HarnessKindDroid:
+		return &protocol.HarnessCapabilities{
+			NativeResume:         true,
+			ActiveSteer:          false,
+			ConversationRollback: false,
+			PermissionModes:      allPerms,
+			SlashDiscovery:       true,
+		}
+	case protocol.HarnessKindAntigravity:
+		return &protocol.HarnessCapabilities{
+			NativeResume:         true,
+			ActiveSteer:          false,
+			ConversationRollback: false,
+			PermissionModes: []protocol.PermissionLevel{
+				protocol.PermissionLevelApproveWrites,
+				protocol.PermissionLevelAutoInWorktree,
+				protocol.PermissionLevelFullAuto,
+			},
+			SlashDiscovery: false,
+		}
+	default:
+		return nil
+	}
+}
+
 // ProbeCLIs checks for installed coding CLI tools and their credential directories
 // without reading or transmitting any secret material.
 func ProbeCLIs() []protocol.CLIProbeInfo {
@@ -33,7 +84,8 @@ func ProbeCLIs() []protocol.CLIProbeInfo {
 
 	for _, spec := range defaultCLISpecs {
 		info := protocol.CLIProbeInfo{
-			Kind: spec.kind,
+			Kind:         spec.kind,
+			Capabilities: CapabilitiesForHarness(spec.kind),
 		}
 		if home != "" && spec.credRel != "" {
 			credDir := filepath.Join(home, spec.credRel)
