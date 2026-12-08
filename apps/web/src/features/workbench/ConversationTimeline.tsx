@@ -626,10 +626,9 @@ export function buildTimelineBlocks(params: {
   let turnStart = 0;
   while (turnStart < dedupedRaw.length) {
     let turnEnd = turnStart + 1;
-    while (
-      turnEnd < dedupedRaw.length &&
-      !(dedupedRaw[turnEnd]!.type === 'message' && dedupedRaw[turnEnd]!.role === 'user')
-    ) {
+    while (turnEnd < dedupedRaw.length) {
+      const nextEntry = dedupedRaw[turnEnd]!;
+      if (nextEntry.type === 'message' && nextEntry.role === 'user') break;
       turnEnd++;
     }
     const slice = dedupedRaw.slice(turnStart, turnEnd);

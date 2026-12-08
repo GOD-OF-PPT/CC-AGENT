@@ -442,6 +442,14 @@ export function WorkbenchPage({
     ? projects.find((p) => p.id === activeTask.projectId) ?? null
     : null;
 
+  // Derived active composer mode (must be declared before callbacks referencing it)
+  const composerMode: 'task' | 'external' | 'new' =
+    selection.kind === 'task' && activeTask
+      ? 'task'
+      : selection.kind === 'external' && selectedExternal
+        ? 'external'
+        : 'new';
+
   // Sync queue tray & checkpoints from task snapshot and live WS frames
   useEffect(() => {
     if (!activeTask) {
@@ -1218,13 +1226,6 @@ export function WorkbenchPage({
     null;
 
   // Derived active composer parameters across all 3 modes
-  const composerMode: 'task' | 'external' | 'new' =
-    selection.kind === 'task' && activeTask
-      ? 'task'
-      : selection.kind === 'external' && selectedExternal
-        ? 'external'
-        : 'new';
-
   const currentHarness: HarnessKind =
     composerMode === 'task' && activeTask
       ? activeTask.harness
