@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { AlertCircleIcon, CloseIcon, PlayIcon, ZapIcon } from '../../../components/ui/icons';
 import type { ThreadQueueItem } from '../../../lib/api';
 
 const COLLAPSE_THRESHOLD = 3;
@@ -33,7 +34,17 @@ export function QueueTray({
   const [expanded, setExpanded] = useState(false);
   const [editDraft, setEditDraft] = useState('');
   const [savingId, setSavingId] = useState<string | null>(null);
+  const [confirmClearArm, setConfirmClearArm] = useState(false);
+  const clearConfirmTimerRef = useRef<number | null>(null);
   const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (clearConfirmTimerRef.current !== null) {
+        window.clearTimeout(clearConfirmTimerRef.current);
+      }
+    };
+  }, []);
 
   const hasPausedQueue = items.some((item) => item.status === 'paused');
 
@@ -82,9 +93,13 @@ export function QueueTray({
     <div className={`v3-queue-tray ${hasPausedQueue ? 'is-paused' : ''}`} aria-label="后续指令排队队列">
       <div className="v3-queue-head">
         <span className="v3-queue-title">
-          {hasPausedQueue
-            ? `⏸ 队列已暂停（共 ${items.length} 条 · 前序回合出错/中断保护）`
-            : `待发送队列 · ${items.length} 条（当前回合结束后自动按序下发 · ⌥↑ 行内编辑末条）`}
+          {hasPausedQueue ? (
+            <>
+              <AlertCircleIcon size={12} /> 队列已暂停（共 {items.length} 条 · 前序回合出错/中断保护）
+            </>
+          ) : (
+            `待发送队列 · ${items.length} 条（当前回合结束后自动按序下发 · ⌥↑ 行内编辑末条）`
+          )}
         </span>
         <div className="v3-queue-head-actions">
           {hasPausedQueue && (
@@ -94,7 +109,7 @@ export function QueueTray({
               disabled={busy}
               onClick={() => void onResume()}
             >
-              ▶ 继续发送
+              <PlayIcon size={10} /> 继续发送
             </button>
           )}
           {items.length >= 2 && (
@@ -110,16 +125,30 @@ export function QueueTray({
           )}
           <button
             type="button"
-            className="cc-mini-btn"
+            className={`cc-mini-btn ${confirmClearArm ? 'v3-inline-confirm-danger' : ''}`}
             disabled={busy}
-            title="清空队列中全部待发指令"
+            title="清空队列中全部待发指令（双击确认，无需弹窗）"
             onClick={() => {
-              if (window.confirm(`确认清空队列中的全部 ${items.length} 条待发指令？`)) {
-                void onClearAll();
+              if (!confirmClearArm) {
+                setConfirmClearArm(true);
+                if (clearConfirmTimerRef.current !== null) {
+                  window.clearTimeout(clearConfirmTimerRef.current);
+                }
+                clearConfirmTimerRef.current = window.setTimeout(() => {
+                  setConfirmClearArm(false);
+                  clearConfirmTimerRef.current = null;
+                }, 3500);
+                return;
               }
+              if (clearConfirmTimerRef.current !== null) {
+                window.clearTimeout(clearConfirmTimerRef.current);
+                clearConfirmTimerRef.current = null;
+              }
+              setConfirmClearArm(false);
+              void onClearAll();
             }}
           >
-            清空队列
+            {confirmClearArm ? `确认清空 (${items.length})？` : '清空队列'}
           </button>
         </div>
       </div>
@@ -212,7 +241,7 @@ export function QueueTray({
                       title="立即插队作为 Steer 纠偏指令发送"
                       onClick={() => void onPromote(item.id)}
                     >
-                      ⚡ 插队 Steer
+                      <ZapIcon size={11} /> 插队 Steer
                     </button>
                     <button
                       type="button"
@@ -222,7 +251,7 @@ export function QueueTray({
                       aria-label={`移除第 ${idx + 1} 条`}
                       onClick={() => void onDelete(item.id)}
                     >
-                      ×
+                      <CloseIcon size={11} />
                     </button>
                   </div>
                 </>

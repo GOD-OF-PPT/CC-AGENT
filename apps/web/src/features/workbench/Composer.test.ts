@@ -125,5 +125,26 @@ describe('M3 Composer helpers: >=32KiB paste attachment, Cmd+S stash & Queue/Ste
         pendingCrossHarness: false,
       }),
     ).toBe('auto');
+
+    // Configurable runningEnterMode = 'steer' swaps plain Enter and Mod+Enter cleanly
+    expect(
+      resolveSubmitDispatchMode({
+        composerMode: 'task',
+        isRunning: true,
+        isModEnter: false,
+        pendingCrossHarness: false,
+        runningEnterMode: 'steer',
+      }),
+    ).toBe('steer');
+
+    expect(
+      resolveSubmitDispatchMode({
+        composerMode: 'task',
+        isRunning: true,
+        isModEnter: true,
+        pendingCrossHarness: false,
+        runningEnterMode: 'steer',
+      }),
+    ).toBe('queue');
   });
 });

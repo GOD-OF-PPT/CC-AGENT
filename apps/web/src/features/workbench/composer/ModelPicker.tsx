@@ -1,7 +1,9 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { HostItem, StoredHarnessCatalogItem } from '../../../lib/api';
+import { CheckIcon, RefreshIcon } from '../../../components/ui/icons';
+import type { HostItem, QuotaStateItem, StoredHarnessCatalogItem } from '../../../lib/api';
 import { formatModelOptionLabel, resolveHarnessModels } from '../../../lib/modelCatalog';
+import { formatQuotaCountdown } from '../RightInspectorDock';
 
 export interface ParallelModelChoice {
   harness: HarnessKind;
@@ -25,6 +27,7 @@ export interface ModelPickerProps {
   composerMode: 'task' | 'external' | 'new';
   activeHost: HostItem | null;
   modelCatalogs: StoredHarnessCatalogItem[];
+  quotas?: QuotaStateItem[];
   modelsRefreshing?: boolean;
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
   effectiveHarness: HarnessKind;
@@ -42,6 +45,7 @@ export function ModelPicker({
   composerMode,
   activeHost,
   modelCatalogs,
+  quotas = [],
   modelsRefreshing = false,
   onRefreshModels,
   effectiveHarness,
@@ -167,6 +171,25 @@ export function ModelPicker({
     onOpenChange(false);
   }
 
+  const getHarnessQuotaMeta = (h: HarnessKind) => {
+    const q = quotas.find((item) => (!activeHost || item.hostId === activeHost.id) && item.harness === h);
+    if (!q) return null;
+    const pct =
+      typeof q.detail?.window5hPercent === 'number'
+        ? Math.round(q.detail.window5hPercent)
+        : typeof q.usedPercent === 'number'
+          ? Math.round(q.usedPercent)
+          : null;
+    const resetText = formatQuotaCountdown(
+      (q.detail?.window5hResetAt as string | undefined) ?? q.resetAt,
+    );
+    const exhausted = q.status === 'exhausted' || (pct !== null && pct >= 100);
+    const warning = !exhausted && (q.status === 'warning' || (pct !== null && pct >= 80));
+    return { q, pct, resetText, exhausted, warning };
+  };
+
+  const browsedQuota = getHarnessQuotaMeta(browsedHarness);
+
   const isMulti = composerMode === 'new' && parallelChoices.length > 1;
   const triggerLabel = isMulti
     ? `并行 ${parallelChoices.length} 个模型`
@@ -207,19 +230,38 @@ export function ModelPicker({
                   ? parallelChoices.filter((c) => c.harness === h).length
                   : 0;
                 const isSelectedRail = browsedHarness === h;
+                const qMeta = getHarnessQuotaMeta(h);
+                const cliInfo = activeHost?.clis?.find((c) => c.kind === h);
+                const notInstalled = Boolean(cliInfo && cliInfo.installed === false);
                 return (
                   <button
                     key={h}
                     type="button"
                     role="tab"
                     aria-selected={isSelectedRail}
-                    className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''}`}
+                    className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''} ${notInstalled ? 'is-missing' : ''}`}
                     onClick={() => setBrowsedHarness(h)}
                   >
-                    <span>{HARNESS_SHORT[h]}</span>
-                    {countInMulti > 0 && (
-                      <span className="v3-model-rail-badge mono">{countInMulti}</span>
-                    )}
+                    <span className="v3-model-rail-name">{HARNESS_SHORT[h]}</span>
+                    <span className="v3-model-rail-tags">
+                      {countInMulti > 0 && (
+                        <span className="v3-model-rail-badge mono">{countInMulti}</span>
+                      )}
+                      {notInstalled ? (
+                        <span className="v3-model-quota-tag muted">未安装</span>
+                      ) : qMeta && (qMeta.exhausted || qMeta.pct !== null) ? (
+                        <span
+                          className={`v3-model-quota-tag mono ${qMeta.exhausted ? 'danger' : qMeta.warning ? 'warn' : ''}`}
+                          title={
+                            qMeta.resetText
+                              ? `5h 配额 ${qMeta.pct ?? 100}% · ${qMeta.resetText} 后重置`
+                              : `5h 配额 ${qMeta.pct ?? 100}%`
+                          }
+                        >
+                          {qMeta.exhausted ? '耗尽' : `${qMeta.pct}%`}
+                        </span>
+                      ) : null}
+                    </span>
                   </button>
                 );
               })}
@@ -266,10 +308,22 @@ export function ModelPicker({
                     aria-label="刷新实时模型列表"
                     onClick={() => void onRefreshModels(activeHost?.id, browsedHarness)}
                   >
-                    {modelsRefreshing ? '…' : '↻'}
+                    <RefreshIcon size={12} className={modelsRefreshing ? 'v3-spin-icon' : ''} />
                   </button>
                 )}
               </div>
+
+              {browsedQuota && (browsedQuota.exhausted || browsedQuota.pct !== null) && (
+                <div
+                  className={`v3-model-quota-strip mono ${browsedQuota.exhausted ? 'danger' : browsedQuota.warning ? 'warn' : ''}`}
+                >
+                  <span>
+                    {HARNESS_SHORT[browsedHarness]} 5h 配额：
+                    {browsedQuota.exhausted ? '已耗尽（建议切换其他引擎）' : `${browsedQuota.pct}%`}
+                  </span>
+                  {browsedQuota.resetText && <span>{browsedQuota.resetText} 后重置</span>}
+                </div>
+              )}
 
               <div className="v3-model-list" role="listbox" aria-label="模型列表">
                 {filteredModels.length === 0 ? (
@@ -296,7 +350,7 @@ export function ModelPicker({
                         onClick={(e) => handlePickRow(m.id, e.shiftKey)}
                       >
                         <span className="v3-model-row-check mono" aria-hidden="true">
-                          {isChecked ? '✓' : ' '}
+                          {isChecked ? <CheckIcon size={12} /> : null}
                         </span>
                         <span className="v3-model-row-label mono">
                           {formatModelOptionLabel(m)}

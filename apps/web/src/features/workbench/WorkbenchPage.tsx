@@ -207,7 +207,7 @@ export function WorkbenchPage({
   externalSessions,
   modelCatalogs = [],
   modelsRefreshing = false,
-  quotas: _quotas = [],
+  quotas = [],
   customTitlesByKey = {},
   droppedFilesRequest = null,
   onConsumeDroppedFiles,
@@ -2184,6 +2184,7 @@ export function WorkbenchPage({
                 : (draftProject?.id ?? null)
           }
           modelCatalogs={modelCatalogs}
+          quotas={quotas}
           modelsRefreshing={modelsRefreshing}
           onRefreshModels={onRefreshModels}
           currentHarness={currentHarness}

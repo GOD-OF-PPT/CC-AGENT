@@ -18,6 +18,18 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from 'react';
+import {
+  AlertCircleIcon,
+  ArchiveIcon,
+  CheckIcon,
+  CloseIcon,
+  FileTextIcon,
+  FolderIcon,
+  MicIcon,
+  PaperclipIcon,
+  RefreshIcon,
+  ZapIcon,
+} from '../../components/ui/icons';
 import { Button } from '../../components/ui/primitives';
 import {
   projectsApi,
@@ -26,6 +38,7 @@ import {
   type ComposerChipItem,
   type FileSearchMatch,
   type HostItem,
+  type QuotaStateItem,
   type SkillCatalogItem,
   type StoredHarnessCatalogItem,
   type TaskDetailResponse,
@@ -56,12 +69,42 @@ import {
   stepHistoryIndex,
 } from './composer/promptHistory';
 import { QueueTray } from './composer/QueueTray';
+import {
+  clearAllThreadStashes,
+  deleteThreadStashById,
+  listThreadStashes,
+  popLatestThreadStash,
+  pushThreadStash,
+  takeThreadStashById,
+  type ThreadStashEntry,
+} from './composer/stashStore';
 import { TextPreviewModal, type TextPreviewTarget } from './timeline/TextPreviewModal';
 
 export const PASTE_ATTACHMENT_BYTE_THRESHOLD = 32 * 1024;
-const STASH_PREFIX = 'cc_stash_v3:';
+const RUNNING_ENTER_MODE_KEY = 'cc_running_enter_v3';
 const TEXT_ATTACHMENT_EXT_RE =
   /\.(?:txt|md|log|json|csv|ts|tsx|js|jsx|mjs|cjs|py|go|rs|yaml|yml|css|html|xml|sql|sh|zsh|bash|ps1|toml|ini|env|diff|patch)$/i;
+
+export type RunningEnterMode = 'queue' | 'steer';
+
+function loadRunningEnterMode(): RunningEnterMode {
+  try {
+    return localStorage.getItem(RUNNING_ENTER_MODE_KEY) === 'steer' ? 'steer' : 'queue';
+  } catch {
+    return 'queue';
+  }
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((ev: { resultIndex: number; results: ArrayLike<{ isFinal?: boolean; 0?: { transcript?: string } }> }) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
 
 export interface ComposerAttachment {
   id: string;
@@ -233,42 +276,22 @@ export function saveThreadStash(
   payload: { prompt: string; chips: ComposerChipItem[] },
 ): void {
   if (!threadKey) return;
-  try {
-    const clean: ThreadStashPayload = {
-      prompt: payload.prompt,
-      chips: payload.chips,
-      savedAt: Date.now(),
-    };
-    localStorage.setItem(`${STASH_PREFIX}${threadKey}`, JSON.stringify(clean));
-  } catch {
-    // ignore storage quota errors
-  }
+  pushThreadStash(threadKey, payload);
 }
 
 export function loadThreadStash(threadKey: string): ThreadStashPayload | null {
   if (!threadKey) return null;
-  try {
-    const raw = localStorage.getItem(`${STASH_PREFIX}${threadKey}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ThreadStashPayload>;
-    if (typeof parsed.prompt !== 'string' && !Array.isArray(parsed.chips)) return null;
-    return {
-      prompt: typeof parsed.prompt === 'string' ? parsed.prompt : '',
-      chips: Array.isArray(parsed.chips) ? parsed.chips : [],
-      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
-    };
-  } catch {
-    return null;
-  }
+  const latest = listThreadStashes(threadKey)[0];
+  if (!latest) return null;
+  return {
+    prompt: latest.prompt,
+    chips: latest.chips,
+    savedAt: latest.savedAt,
+  };
 }
 
 export function clearThreadStash(threadKey: string): void {
-  if (!threadKey) return;
-  try {
-    localStorage.removeItem(`${STASH_PREFIX}${threadKey}`);
-  } catch {
-    // ignore
-  }
+  clearAllThreadStashes(threadKey);
 }
 
 export function resolveSubmitDispatchMode(params: {
@@ -276,9 +299,13 @@ export function resolveSubmitDispatchMode(params: {
   isRunning: boolean;
   isModEnter: boolean;
   pendingCrossHarness: boolean;
+  runningEnterMode?: RunningEnterMode;
 }): 'auto' | 'queue' | 'steer' {
   if (params.composerMode !== 'task' || params.pendingCrossHarness || !params.isRunning) {
     return 'auto';
+  }
+  if (params.runningEnterMode === 'steer') {
+    return params.isModEnter ? 'queue' : 'steer';
   }
   return params.isModEnter ? 'steer' : 'queue';
 }
@@ -320,6 +347,7 @@ export interface ComposerProps {
   activeHost: HostItem | null;
   activeProjectId: string | null;
   modelCatalogs: StoredHarnessCatalogItem[];
+  quotas?: QuotaStateItem[];
   modelsRefreshing?: boolean;
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
   currentHarness: HarnessKind;
@@ -393,6 +421,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     activeHost,
     activeProjectId,
     modelCatalogs,
+    quotas = [],
     modelsRefreshing = false,
     onRefreshModels,
     currentHarness,
@@ -456,15 +485,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [skills, setSkills] = useState<SkillCatalogItem[]>([]);
   const [skillsRefreshing, setSkillsRefreshing] = useState(false);
   const [remoteFileHits, setRemoteFileHits] = useState<FileSearchMatch[] | null>(null);
-  const [stashedDraft, setStashedDraft] = useState<ThreadStashPayload | null>(() =>
-    loadThreadStash(threadKey),
-  );
+  const [stashes, setStashes] = useState<ThreadStashEntry[]>(() => listThreadStashes(threadKey));
+  const [stashMenuOpen, setStashMenuOpen] = useState(false);
+  const [runningEnterMode, setRunningEnterMode] = useState<RunningEnterMode>(loadRunningEnterMode);
+  const [pendingContextConfirm, setPendingContextConfirm] = useState<'compact' | 'clear' | null>(null);
+  const [isDictating, setIsDictating] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [planStripExpanded, setPlanStripExpanded] = useState(false);
   const [textPreview, setTextPreview] = useState<TextPreviewTarget | null>(null);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [barWidth, setBarWidth] = useState<number>(960);
+
+  const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
+  const stashWrapRef = useRef<HTMLDivElement | null>(null);
+  const contextConfirmTimerRef = useRef<number | null>(null);
 
   // Prompt history recall state
   const [historyIdx, setHistoryIdx] = useState<number | null>(null);
@@ -494,12 +529,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const effectiveModel = pendingCrossHarness ? pendingModel : currentModel;
   const effectiveEffort = pendingCrossHarness ? pendingEffort : currentEffort;
 
-  // Reset cross-harness staging, history recall, queue edit & reload stash pill on thread switch
+  // Reset cross-harness staging, history recall, queue edit & reload stash stack on thread switch
   useEffect(() => {
     setPendingHarness(null);
     setPendingModel('');
     setPendingEffort('');
-    setStashedDraft(loadThreadStash(threadKey));
+    setStashes(listThreadStashes(threadKey));
+    setStashMenuOpen(false);
+    setPendingContextConfirm(null);
     setCompactLongText(false);
     setHistoryIdx(null);
     setEditingQueueId(null);
@@ -507,6 +544,40 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setModelPickerOpen(false);
     setOverflowOpen(false);
   }, [threadKey, activeTask?.id, activeTask?.harness]);
+
+  // Cleanup speech recognition & confirm timers on unmount
+  useEffect(() => {
+    return () => {
+      try {
+        speechRecRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      speechRecRef.current = null;
+      if (contextConfirmTimerRef.current !== null) {
+        window.clearTimeout(contextConfirmTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Close multi-slot stash popover on outside click or Escape
+  useEffect(() => {
+    if (!stashMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (stashWrapRef.current && !stashWrapRef.current.contains(e.target as Node)) {
+        setStashMenuOpen(false);
+      }
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setStashMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [stashMenuOpen]);
 
   // Observe Composer bottom bar width for responsive progressive disclosure
   useEffect(() => {
@@ -849,14 +920,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         void onForkSession?.();
       } else if (entry.action === 'compact') {
         stripTrigger();
-        if (window.confirm('确认执行 /compact？将生成 Portable Handoff 摘要并开启压缩后的新上下文。')) {
-          void onResetContext?.('compact');
-        }
+        armContextConfirm('compact');
       } else if (entry.action === 'clear') {
         stripTrigger();
-        if (window.confirm('确认执行 /clear？将开启全新空白模型上下文（历史时间线记录会保留）。')) {
-          void onResetContext?.('clear');
-        }
+        armContextConfirm('clear');
       }
       return;
     }
@@ -989,24 +1056,117 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }
 
+  function armContextConfirm(action: 'compact' | 'clear') {
+    setPendingContextConfirm(action);
+    if (contextConfirmTimerRef.current !== null) {
+      window.clearTimeout(contextConfirmTimerRef.current);
+    }
+    contextConfirmTimerRef.current = window.setTimeout(() => {
+      setPendingContextConfirm(null);
+      contextConfirmTimerRef.current = null;
+    }, 8000);
+  }
+
+  function toggleRunningEnterMode() {
+    setRunningEnterMode((prev) => {
+      const next: RunningEnterMode = prev === 'queue' ? 'steer' : 'queue';
+      try {
+        localStorage.setItem(RUNNING_ENTER_MODE_KEY, next);
+      } catch {
+        // ignore
+      }
+      onNotice(
+        next === 'steer'
+          ? '运行中按 Enter 将立即 Steer 纠偏（⌘Enter 加入排队）'
+          : '运行中按 Enter 将加入排队（⌘Enter 立即 Steer 纠偏）',
+      );
+      return next;
+    });
+  }
+
+  function toggleVoiceDictation() {
+    if (isDictating) {
+      try {
+        speechRecRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      speechRecRef.current = null;
+      setIsDictating(false);
+      return;
+    }
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionLike;
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+    };
+    const SpeechCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechCtor) {
+      onNotice('当前浏览器不支持 Web Speech API 语音听写（推荐使用 Chrome / Edge）');
+      return;
+    }
+    try {
+      const rec = new SpeechCtor();
+      rec.lang = 'zh-CN';
+      rec.continuous = true;
+      rec.interimResults = false;
+      rec.onresult = (ev) => {
+        let added = '';
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const item = ev.results[i];
+          const text = item?.[0]?.transcript?.trim();
+          if (text) added += (added ? ' ' : '') + text;
+        }
+        if (added) {
+          onChangePrompt((prev) => (prev.trim() ? `${prev.trimEnd()} ${added}` : added));
+        }
+      };
+      rec.onerror = (ev) => {
+        setIsDictating(false);
+        speechRecRef.current = null;
+        if (ev?.error && ev.error !== 'no-speech' && ev.error !== 'aborted') {
+          onNotice(`语音听写中断：${ev.error}`);
+        }
+      };
+      rec.onend = () => {
+        setIsDictating(false);
+        speechRecRef.current = null;
+      };
+      speechRecRef.current = rec;
+      rec.start();
+      setIsDictating(true);
+      onNotice('语音听写已开启（再次点击或按 ⌘⇧D 停止）');
+    } catch {
+      setIsDictating(false);
+      speechRecRef.current = null;
+      onNotice('无法启动语音听写，请检查麦克风权限');
+    }
+  }
+
+  function restoreStashEntry(entry: ThreadStashEntry) {
+    onChangePrompt(entry.prompt);
+    onChangeChips(entry.chips);
+    setStashes(listThreadStashes(threadKey));
+    setStashMenuOpen(false);
+    setHistoryIdx(null);
+    onNotice('已恢复暂存草稿');
+    textareaRef.current?.focus();
+  }
+
   function toggleDraftStash() {
     const hasCurrent = Boolean(prompt.trim() || chips.length > 0);
     if (hasCurrent) {
-      saveThreadStash(threadKey, { prompt, chips });
-      setStashedDraft(loadThreadStash(threadKey));
+      const next = pushThreadStash(threadKey, { prompt, chips });
+      setStashes(next);
       onChangePrompt('');
       onChangeChips([]);
       setCompactLongText(false);
       setHistoryIdx(null);
-      onNotice('当前草稿已暂存（按 ⌘S 或点击暂存条随时恢复）');
-    } else if (stashedDraft) {
-      onChangePrompt(stashedDraft.prompt);
-      onChangeChips(stashedDraft.chips);
-      clearThreadStash(threadKey);
-      setStashedDraft(null);
-      setHistoryIdx(null);
-      onNotice('已恢复暂存草稿');
-      textareaRef.current?.focus();
+      onNotice(`当前草稿已压入暂存栈（共 ${next.length} 条 · 按 ⌘S 恢复最近一条）`);
+    } else if (stashes.length > 0) {
+      const popped = popLatestThreadStash(threadKey);
+      if (popped) {
+        restoreStashEntry(popped);
+      }
     }
   }
 
@@ -1018,6 +1178,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         isRunning,
         isModEnter: false,
         pendingCrossHarness,
+        runningEnterMode,
       });
 
     const submittedPrompt = prompt.trim();
@@ -1063,6 +1224,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (mod && e.shiftKey && e.key.toLowerCase() === 'm') {
       e.preventDefault();
       setModelPickerOpen((v) => !v);
+      return;
+    }
+
+    // 1c. Mod+Shift+D: toggle voice dictation
+    if (mod && e.shiftKey && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      toggleVoiceDictation();
       return;
     }
 
@@ -1234,6 +1402,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         isRunning,
         isModEnter,
         pendingCrossHarness,
+        runningEnterMode,
       });
       void dispatchSubmit(dispatchMode);
     }
@@ -1339,7 +1508,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           title="开启计划模式：发送时自动附加只读规划指令约束（按线程记忆）"
           onClick={onTogglePlanMode}
         >
-          {planMode ? '☑ 计划模式' : '☐ 计划'}
+          {planMode ? (
+            <>
+              <CheckIcon size={11} /> 计划模式
+            </>
+          ) : (
+            '计划'
+          )}
         </button>
       )}
     </>
@@ -1381,21 +1556,120 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       </button>
       <button
         type="button"
-        className="cc-mini-btn"
-        title="暂存当前草稿或恢复上次暂存（快捷键 ⌘S / Ctrl+S）"
+        className={`cc-mini-btn v3-mic-btn ${isDictating ? 'recording' : ''}`}
+        aria-pressed={isDictating}
+        title={isDictating ? '点击停止语音听写 (⌘⇧D)' : '语音听写输入 (⌘⇧D)'}
+        aria-label={isDictating ? '停止语音听写' : '开启语音听写'}
         onClick={() => {
-          toggleDraftStash();
+          toggleVoiceDictation();
           setOverflowOpen(false);
         }}
       >
-        {isCompactBar
-          ? '📦'
-          : prompt.trim() || chips.length > 0
-            ? '暂存'
-            : stashedDraft
-              ? '恢复草稿'
-              : '暂存'}
+        <MicIcon size={12} />
+        {isDictating ? ' 录音中' : ''}
       </button>
+      <div className="v3-stash-wrap" ref={stashWrapRef}>
+        <button
+          type="button"
+          className={`cc-mini-btn ${stashes.length > 0 ? 'has-stash' : ''}`}
+          title={
+            prompt.trim() || chips.length > 0
+              ? '压栈暂存当前草稿 (⌘S)'
+              : stashes.length > 0
+                ? `查看或恢复已暂存的 ${stashes.length} 条草稿 (⌘S 恢复最近一条)`
+                : '暂存当前草稿 (⌘S)'
+          }
+          onClick={() => {
+            if (prompt.trim() || chips.length > 0) {
+              toggleDraftStash();
+              setOverflowOpen(false);
+            } else if (stashes.length > 0) {
+              setStashMenuOpen((v) => !v);
+            } else {
+              onNotice('输入框为空，暂无可暂存内容');
+            }
+          }}
+        >
+          <ArchiveIcon size={12} />
+          {!isCompactBar && (
+            <span>
+              {prompt.trim() || chips.length > 0
+                ? '暂存'
+                : stashes.length > 0
+                  ? `暂存 (${stashes.length})`
+                  : '暂存'}
+            </span>
+          )}
+          {isCompactBar && stashes.length > 0 && <span className="mono">{stashes.length}</span>}
+        </button>
+        {stashMenuOpen && stashes.length > 0 && (
+          <div className="v3-stash-popover" role="dialog" aria-label="多槽位草稿暂存栈">
+            <div className="v3-stash-popover-head">
+              <span>暂存草稿栈 ({stashes.length})</span>
+              <button
+                type="button"
+                className="cc-mini-btn"
+                onClick={() => {
+                  clearAllThreadStashes(threadKey);
+                  setStashes([]);
+                  setStashMenuOpen(false);
+                }}
+              >
+                清空全部
+              </button>
+            </div>
+            <div className="v3-stash-popover-list">
+              {stashes.map((entry) => (
+                <div key={entry.id} className="v3-stash-slot-row">
+                  <button
+                    type="button"
+                    className="v3-stash-slot-main"
+                    onClick={() => {
+                      const taken = takeThreadStashById(threadKey, entry.id);
+                      if (taken) restoreStashEntry(taken);
+                    }}
+                  >
+                    <span className="v3-stash-slot-preview">
+                      {entry.prompt.trim().replace(/\s+/g, ' ').slice(0, 56) || '（仅引用 Chips）'}
+                    </span>
+                    <span className="v3-stash-slot-meta mono">
+                      {entry.chips.length > 0 ? `${entry.chips.length} 引用 · ` : ''}
+                      {new Date(entry.savedAt).toLocaleTimeString('zh-CN', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        hour12: false,
+                      })}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="v3-stash-slot-del"
+                    aria-label="删除该暂存草稿"
+                    title="删除此条暂存"
+                    onClick={() => {
+                      const next = deleteThreadStashById(threadKey, entry.id);
+                      setStashes(next);
+                      if (next.length === 0) setStashMenuOpen(false);
+                    }}
+                  >
+                    <CloseIcon size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+      {composerMode === 'task' && (
+        <button
+          type="button"
+          className="cc-mini-btn mono"
+          title="切换运行中默认 Enter 发送策略（排队 vs 立即 Steer）"
+          onClick={toggleRunningEnterMode}
+        >
+          ⏎:{runningEnterMode === 'steer' ? 'Steer' : '排队'}
+        </button>
+      )}
     </>
   );
 
@@ -1420,17 +1694,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         <div className="cc-composer-popover" role="listbox" aria-label="斜杠命令与本地 Skills">
           <div className="cc-popover-head v3-popover-head-bar">
             <span>斜杠命令与本地 Skills ({slashMatches.length}) · Enter / Tab 确认</span>
-            <button
-              type="button"
-              className="cc-mini-btn"
-              disabled={skillsRefreshing}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                void handleRefreshSkills();
-              }}
-            >
-              {skillsRefreshing ? '扫描中…' : '↻ 刷新 Skills'}
-            </button>
+              <button
+                type="button"
+                className="cc-mini-btn"
+                disabled={skillsRefreshing}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  void handleRefreshSkills();
+                }}
+              >
+                <RefreshIcon size={11} className={skillsRefreshing ? 'v3-spin-icon' : ''} />{' '}
+                {skillsRefreshing ? '扫描中…' : '刷新 Skills'}
+              </button>
           </div>
           {slashMatches.map((item, idx) => (
             <button
@@ -1461,17 +1736,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         <div className="cc-composer-popover" role="listbox" aria-label="插入 Skill Chip">
           <div className="cc-popover-head v3-popover-head-bar">
             <span>$ 插入本地 Skill ({dollarSkillMatches.length}) · Enter / Tab 插入 Chip</span>
-            <button
-              type="button"
-              className="cc-mini-btn"
-              disabled={skillsRefreshing}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                void handleRefreshSkills();
-              }}
-            >
-              {skillsRefreshing ? '扫描中…' : '↻ 刷新 Skills'}
-            </button>
+              <button
+                type="button"
+                className="cc-mini-btn"
+                disabled={skillsRefreshing}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  void handleRefreshSkills();
+                }}
+              >
+                <RefreshIcon size={11} className={skillsRefreshing ? 'v3-spin-icon' : ''} />{' '}
+                {skillsRefreshing ? '扫描中…' : '刷新 Skills'}
+              </button>
           </div>
           {dollarSkillMatches.map((item, idx) => (
             <button
@@ -1546,7 +1822,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             >
               <span className="v3-tool-chev">{planStripExpanded ? '▾' : '▸'}</span>
               <span className="v3-composer-plan-label">
-                ☑ 计划 {activeTodos.filter((t) => t.status === 'completed').length}/{activeTodos.length}
+                <CheckIcon size={11} /> 计划 {activeTodos.filter((t) => t.status === 'completed').length}/{activeTodos.length}
               </span>
               {(() => {
                 const active =
@@ -1584,7 +1860,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           aria-label="待审批快捷条"
         >
           <span className="v3-pending-approval-text" title={pendingApprovals[0].title}>
-            ⚠ 待审批 ({pendingApprovals.length})：{pendingApprovals[0].title}
+            <AlertCircleIcon size={13} /> 待审批 ({pendingApprovals.length})：{pendingApprovals[0].title}
           </span>
           <div className="v3-pending-approval-actions">
             {onDecideApproval && (
@@ -1703,27 +1979,69 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         </div>
       )}
 
-      {/* Stashed Draft Indicator Pill (`Cmd+S` restore) */}
-      {stashedDraft && !prompt.trim() && chips.length === 0 && (
+      {/* Non-blocking inline confirmation banner for /compact and /clear */}
+      {pendingContextConfirm && (
+        <div className="v3-context-confirm-bar v3-security-surface" data-security-surface="true" role="status">
+          <span>
+            {pendingContextConfirm === 'compact'
+              ? '确认执行 /compact？将生成 Portable Handoff 摘要并开启压缩后的新上下文。'
+              : '确认执行 /clear？将开启全新空白模型上下文（历史时间线记录会保留）。'}
+          </span>
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                const act = pendingContextConfirm;
+                setPendingContextConfirm(null);
+                void onResetContext?.(act);
+              }}
+            >
+              {pendingContextConfirm === 'compact' ? '确认压缩' : '确认清空'}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => setPendingContextConfirm(null)}
+            >
+              取消
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Multi-slot Stashed Draft Quick-Restore Pill (`Cmd+S` restore) */}
+      {stashes.length > 0 && !prompt.trim() && chips.length === 0 && (
         <div className="v3-stash-pill">
           <span className="v3-stash-label">
-            📦 已暂存草稿（{stashedDraft.prompt.slice(0, 40)}
-            {stashedDraft.prompt.length > 40 ? '…' : ''}
-            {stashedDraft.chips.length > 0 ? ` · ${stashedDraft.chips.length} 引用` : ''}）
+            <ArchiveIcon size={12} /> 已暂存 {stashes.length} 条草稿（最新：{stashes[0]!.prompt.slice(0, 38)}
+            {stashes[0]!.prompt.length > 38 ? '…' : ''}
+            {stashes[0]!.chips.length > 0 ? ` · ${stashes[0]!.chips.length} 引用` : ''}）
           </span>
           <div style={{ display: 'flex', gap: 6 }}>
             <button type="button" className="cc-mini-btn" onClick={toggleDraftStash}>
-              恢复 (⌘S)
+              恢复最新 (⌘S)
             </button>
+            {stashes.length > 1 && (
+              <button
+                type="button"
+                className="cc-mini-btn"
+                onClick={() => setStashMenuOpen((v) => !v)}
+              >
+                全部 ({stashes.length})
+              </button>
+            )}
             <button
               type="button"
               className="cc-mini-btn"
               onClick={() => {
-                clearThreadStash(threadKey);
-                setStashedDraft(null);
+                clearAllThreadStashes(threadKey);
+                setStashes([]);
               }}
             >
-              丢弃
+              清空
             </button>
           </div>
         </div>
@@ -1741,7 +2059,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               chip.kind === 'file'
                 ? '@'
                 : chip.kind === 'folder'
-                  ? '📁'
+                  ? <FolderIcon size={11} />
                   : chip.kind === 'thread'
                     ? '◈'
                     : chip.kind === 'skill'
@@ -1816,7 +2134,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       })
                     }
                   >
-                    <span style={{ fontSize: 13 }}>📄</span>
+                    <FileTextIcon size={13} />
                     <div className="cc-att-meta">
                       <span className="mono cc-att-name">{att.name}</span>
                       <span className="mono cc-att-size">{formatShortBytes(att.size)} · 预览</span>
@@ -1824,7 +2142,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   </button>
                 ) : (
                   <>
-                    <span style={{ fontSize: 14 }}>📎</span>
+                    <PaperclipIcon size={13} />
                     <div className="cc-att-meta">
                       <span className="mono cc-att-name" title={att.name}>
                         {att.name}
@@ -1858,7 +2176,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {/* Plan Mode Active Indicator Strip (Stage 7) */}
       {planMode && (
         <div className="v3-plan-mode-banner" role="status">
-          <span>☑ 计划模式已开启：发送时将自动附加只读调研与分步规划约束</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <CheckIcon size={12} /> 计划模式已开启：发送时将自动附加只读调研与分步规划约束
+          </span>
           {onTogglePlanMode && (
             <button type="button" className="cc-mini-btn" onClick={onTogglePlanMode}>
               关闭
@@ -1870,8 +2190,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {/* Long-Text Paste Indicator Bar (< 32 KiB inline drafts) */}
       {isLongPrompt && (
         <div className="cc-longtext-bar">
-          <span className="mono">
-            📄 长文本草稿 · {promptLineCount} 行 · {prompt.length.toLocaleString()} 字符
+          <span className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <FileTextIcon size={12} /> 长文本草稿 · {promptLineCount} 行 · {prompt.length.toLocaleString()} 字符
           </span>
           <div style={{ display: 'flex', gap: 6 }}>
             <button
@@ -1919,10 +2239,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         onKeyDown={handleComposerKeyDown}
         placeholder={
           isRunning && !pendingCrossHarness
-            ? `AI 正在运行：⏎ 加入排队 · ⌘⏎ Steer 纠偏 · ⌥↑ 行内编辑末条 · @/$ 句中引用 · ↑ 历史指令…`
+            ? runningEnterMode === 'steer'
+              ? `AI 正在运行：⏎ 立即 Steer 纠偏 · ⌘⏎ 加入排队 · ⌥↑ 行内编辑末条 · ⌘⇧D 语音…`
+              : `AI 正在运行：⏎ 加入排队 · ⌘⏎ Steer 纠偏 · ⌥↑ 行内编辑末条 · ⌘⇧D 语音…`
             : composerMode === 'external'
-              ? `向 ${effectiveHarness} 历史会话发送指令（支持 / 命令、$ Skill、@ 句中引用文件与目录、↑ 召回历史）…`
-              : `向 ${effectiveHarness} 发送指令（支持 / 命令、$ Skill、@ 句中引用文件/目录/会话、↑ 历史、⌘S 暂存）…`
+              ? `向 ${effectiveHarness} 历史会话发送指令（支持 / 命令、$ Skill、@ 句中引用文件与目录、↑ 历史、⌘⇧D 语音）…`
+              : `向 ${effectiveHarness} 发送指令（支持 / 命令、$ Skill、@ 句中引用文件/目录/会话、↑ 历史、⌘S 暂存、⌘⇧D 语音）…`
         }
       />
 
@@ -1938,6 +2260,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             composerMode={composerMode}
             activeHost={activeHost}
             modelCatalogs={modelCatalogs}
+            quotas={quotas}
             modelsRefreshing={modelsRefreshing}
             onRefreshModels={onRefreshModels}
             effectiveHarness={effectiveHarness}
@@ -1967,7 +2290,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             aria-label="添加附件"
             onClick={() => fileInputRef.current?.click()}
           >
-            {isCompactBar ? '📎' : '+ 附件'}
+            <PaperclipIcon size={12} />
+            {!isCompactBar && <span>附件</span>}
           </button>
 
           {!toolsInOverflow && inlineToolButtons}
@@ -2022,7 +2346,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           )}
           {!isCompactBar && (
             <span className="mono v3-composer-hint">
-              {isRunning && !pendingCrossHarness ? '⏎ 排队 · ⌘⏎ Steer · ⇧⏎ 换行' : '⏎ 发送 · ⇧⏎ 换行 · ⌘S 暂存'}
+              {isRunning && !pendingCrossHarness
+                ? runningEnterMode === 'steer'
+                  ? '⏎ Steer · ⌘⏎ 排队 · ⇧⏎ 换行'
+                  : '⏎ 排队 · ⌘⏎ Steer · ⇧⏎ 换行'
+                : '⏎ 发送 · ⇧⏎ 换行 · ⌘S 暂存'}
             </span>
           )}
 
@@ -2037,22 +2365,39 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               <Button
                 type="button"
                 size="sm"
-                variant="default"
+                variant={runningEnterMode === 'queue' ? 'primary' : 'default'}
                 disabled={busy || (!prompt.trim() && attachments.length === 0 && chips.length === 0)}
                 onClick={() => void dispatchSubmit('queue')}
-                title="加入排队队列，当前回合结束后自动按序执行 (Enter)"
+                title={
+                  runningEnterMode === 'queue'
+                    ? '加入排队队列，当前回合结束后自动按序执行 (Enter)'
+                    : '加入排队队列，当前回合结束后自动按序执行 (⌘Enter)'
+                }
               >
-                {busy ? '提交中…' : isNarrowBar ? '排队' : '排队 ⏎'}
+                {busy
+                  ? '提交中…'
+                  : isNarrowBar
+                    ? '排队'
+                    : runningEnterMode === 'queue'
+                      ? '排队 ⏎'
+                      : '排队 ⌘⏎'}
               </Button>
               <Button
                 type="button"
                 size="sm"
-                variant="primary"
+                variant={runningEnterMode === 'steer' ? 'primary' : 'default'}
                 disabled={busy || (!prompt.trim() && attachments.length === 0 && chips.length === 0)}
                 onClick={() => void dispatchSubmit('steer')}
-                title="立即插队纠偏（支持原生 activeSteer 或自动中断续聊回退）(⌘⏎)"
+                title={
+                  runningEnterMode === 'steer'
+                    ? '立即插队纠偏 (Enter)'
+                    : '立即插队纠偏 (⌘Enter)'
+                }
               >
-                {isNarrowBar ? '⚡' : '⚡ Steer ⌘⏎'}
+                <ZapIcon size={12} />
+                {!isNarrowBar && (
+                  <span>{runningEnterMode === 'steer' ? ' Steer ⏎' : ' Steer ⌘⏎'}</span>
+                )}
               </Button>
             </>
           ) : composerMode === 'task' ? (

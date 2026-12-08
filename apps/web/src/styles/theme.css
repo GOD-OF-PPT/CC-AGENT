@@ -7473,3 +7473,222 @@ pre,
 .v3-diff-expand-btn:hover {
   background: var(--hover);
 }
+
+/* ==========================================================================
+   Phase 3: Multi-Slot Stash Popover, Quota-Aware ModelPicker, Voice & Confirms
+   ========================================================================== */
+.v3-model-rail-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.v3-model-rail-btn.is-missing {
+  opacity: 0.62;
+}
+
+.v3-model-rail-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.v3-model-quota-tag {
+  font-size: 9.5px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--dim);
+  line-height: 1.2;
+}
+
+.v3-model-quota-tag.warn {
+  border-color: var(--amberline);
+  background: var(--amberwash);
+  color: var(--amber);
+}
+
+.v3-model-quota-tag.danger {
+  border-color: rgba(239, 68, 68, 0.35);
+  background: var(--redwash);
+  color: var(--red);
+}
+
+.v3-model-quota-tag.muted {
+  color: var(--quiet);
+  border-style: dashed;
+}
+
+.v3-model-quota-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  font-size: 10.5px;
+  border-bottom: 1px solid var(--hair);
+  background: var(--well);
+  color: var(--dim);
+}
+
+.v3-model-quota-strip.warn {
+  background: var(--amberwash);
+  color: var(--amber);
+}
+
+.v3-model-quota-strip.danger {
+  background: var(--redwash);
+  color: var(--red);
+}
+
+.v3-stash-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.cc-mini-btn.has-stash {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.v3-stash-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 65;
+  width: min(320px, 84vw);
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-floating, 0 14px 36px rgba(0, 0, 0, 0.36));
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.v3-stash-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 6px;
+  border-bottom: 1px solid var(--hair);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dim);
+}
+
+.v3-stash-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.v3-stash-slot-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 6px;
+  padding: 2px;
+}
+
+.v3-stash-slot-row:hover {
+  background: var(--hover);
+}
+
+.v3-stash-slot-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.v3-stash-slot-preview {
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v3-stash-slot-meta {
+  font-size: 10px;
+  color: var(--quiet);
+}
+
+.v3-stash-slot-del {
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--quiet);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.v3-stash-slot-del:hover {
+  background: var(--redwash);
+  color: var(--red);
+}
+
+.v3-context-confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  color: var(--ink);
+}
+
+.v3-mic-btn.recording {
+  border-color: rgba(239, 68, 68, 0.45) !important;
+  background: var(--redwash) !important;
+  color: var(--red) !important;
+  animation: v3-mic-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes v3-mic-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.65;
+  }
+}
+
+.cc-mini-btn.v3-inline-confirm-danger {
+  border-color: rgba(239, 68, 68, 0.45) !important;
+  background: var(--redwash) !important;
+  color: var(--red) !important;
+  font-weight: 600;
+}
+
+.v3-stash-label,
+.v3-queue-title,
+.v3-pending-approval-text,
+.v3-composer-plan-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
