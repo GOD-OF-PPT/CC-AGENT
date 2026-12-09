@@ -21,8 +21,12 @@ export function formatQuotaCountdown(resetAt?: string | null, nowMs = Date.now()
 
 export interface ResolvedQuotaDisplay {
   quota: QuotaStateItem;
+  displayTargetLabel: string;
+  sourceLabel: string;
+  sampledAtIso: string | null;
   usedPct: number | null;
   remainingPct: number | null;
+  effectiveRemainingPct: number | null;
   exhausted: boolean;
   warning: boolean;
   windowLabel: string;
@@ -33,6 +37,54 @@ export interface ResolvedQuotaDisplay {
   weeklyUsedPct: number | null;
   weeklyRemainingPct: number | null;
   weeklyResetText: string | null;
+}
+
+function resolveDisplayTargetLabel(q: QuotaStateItem): string {
+  const rawKey = (q.modelKey ?? '').trim();
+  const lowKey = rawKey.toLowerCase();
+  if (
+    q.harness === 'codex' &&
+    (!lowKey ||
+      lowKey === 'codex-account' ||
+      lowKey === 'gpt-6.2-sol' ||
+      lowKey === 'codex' ||
+      lowKey === 'account')
+  ) {
+    const planType =
+      typeof q.detail?.planType === 'string' ? q.detail.planType.trim().toLowerCase() : '';
+    switch (planType) {
+      case 'pro':
+        return 'ChatGPT Pro 账户';
+      case 'prolite':
+        return 'ChatGPT Pro Lite 账户';
+      case 'plus':
+        return 'ChatGPT Plus 账户';
+      case 'team':
+        return 'ChatGPT Team 账户';
+      case 'enterprise':
+        return 'ChatGPT Enterprise 账户';
+      default:
+        return 'Codex 账户配额';
+    }
+  }
+  return rawKey || q.harness;
+}
+
+function resolveQuotaSourceLabel(source: string): string {
+  switch ((source ?? '').trim()) {
+    case 'local_transcript':
+      return '本地会话实时同步';
+    case 'active_push':
+      return '会话实时推送';
+    case 'active_rpc':
+      return '主动 RPC 采集';
+    case 'passive_event':
+      return '限流事件感知';
+    case 'manual':
+      return '手动配置';
+    default:
+      return source || '未知来源';
+  }
 }
 
 const HARNESS_DISPLAY_ORDER: Record<HarnessKind, number> = {
@@ -74,26 +126,26 @@ export function resolveQuotaDisplay(
   q: QuotaStateItem,
   nowMs: number = Date.now(),
 ): ResolvedQuotaDisplay {
+  const detailPrimaryUsed =
+    typeof q.detail?.primaryUsedPercent === 'number' && Number.isFinite(q.detail.primaryUsedPercent)
+      ? q.detail.primaryUsedPercent
+      : null;
   const rawUsed =
-    typeof q.detail?.window5hPercent === 'number' && Number.isFinite(q.detail.window5hPercent)
-      ? q.detail.window5hPercent
-      : typeof q.usedPercent === 'number' && Number.isFinite(q.usedPercent)
-        ? q.usedPercent
-        : q.status === 'exhausted'
-          ? 100
-          : null;
+    detailPrimaryUsed !== null
+      ? detailPrimaryUsed
+      : typeof q.detail?.window5hPercent === 'number' && Number.isFinite(q.detail.window5hPercent)
+        ? q.detail.window5hPercent
+        : typeof q.usedPercent === 'number' && Number.isFinite(q.usedPercent)
+          ? q.usedPercent
+          : q.status === 'exhausted'
+            ? 100
+            : null;
 
   const usedPct = rawUsed !== null ? Math.min(100, Math.max(0, Math.round(rawUsed))) : null;
-  const remainingPct =
-    q.status === 'exhausted'
-      ? 0
-      : usedPct !== null
-        ? Math.max(0, 100 - usedPct)
-        : null;
-  const exhausted = q.status === 'exhausted' || (remainingPct !== null && remainingPct <= 0);
-  const warning = !exhausted && (q.status === 'warning' || (remainingPct !== null && remainingPct <= 20));
-
   const resetIso =
+    (typeof q.detail?.primaryResetAt === 'string' && q.detail.primaryResetAt.trim()
+      ? q.detail.primaryResetAt.trim()
+      : null) ??
     (typeof q.detail?.window5hResetAt === 'string' && q.detail.window5hResetAt.trim()
       ? q.detail.window5hResetAt.trim()
       : null) ??
@@ -102,32 +154,72 @@ export function resolveQuotaDisplay(
   const resetText = rawCountdown && rawCountdown !== '即将重置' ? rawCountdown : null;
   const windowLabel = inferWindowLabel(q.detail, resetIso, nowMs);
 
-  const shortBadgeText = exhausted
-    ? '已耗尽'
-    : remainingPct !== null
-      ? `剩余 ${remainingPct}%`
-      : '正常';
-  const barFillPct = exhausted ? 0 : (remainingPct ?? 0);
-
   const weeklyUsedRaw =
-    typeof q.detail?.weeklyPercent === 'number' && Number.isFinite(q.detail.weeklyPercent)
-      ? q.detail.weeklyPercent
-      : null;
+    windowLabel === '周配额'
+      ? null
+      : typeof q.detail?.weeklyPercent === 'number' && Number.isFinite(q.detail.weeklyPercent)
+        ? q.detail.weeklyPercent
+        : typeof q.detail?.secondaryUsedPercent === 'number' && Number.isFinite(q.detail.secondaryUsedPercent)
+          ? q.detail.secondaryUsedPercent
+          : null;
   const weeklyUsedPct =
     weeklyUsedRaw !== null ? Math.min(100, Math.max(0, Math.round(weeklyUsedRaw))) : null;
   const weeklyRemainingPct =
     weeklyUsedPct !== null ? Math.max(0, 100 - weeklyUsedPct) : null;
   const weeklyResetIso =
-    typeof q.detail?.weeklyResetAt === 'string' && q.detail.weeklyResetAt.trim()
-      ? q.detail.weeklyResetAt.trim()
-      : null;
+    windowLabel === '周配额'
+      ? null
+      : (typeof q.detail?.weeklyResetAt === 'string' && q.detail.weeklyResetAt.trim()
+          ? q.detail.weeklyResetAt.trim()
+          : null) ??
+        (typeof q.detail?.secondaryResetAt === 'string' && q.detail.secondaryResetAt.trim()
+          ? q.detail.secondaryResetAt.trim()
+          : null);
   const rawWeeklyCd = formatQuotaCountdown(weeklyResetIso, nowMs);
   const weeklyResetText = rawWeeklyCd && rawWeeklyCd !== '即将重置' ? rawWeeklyCd : null;
 
+  const remainingPct =
+    usedPct !== null
+      ? q.status === 'exhausted' && weeklyRemainingPct === null
+        ? 0
+        : Math.max(0, 100 - usedPct)
+      : q.status === 'exhausted'
+        ? 0
+        : null;
+
+  const effectiveRemainingPct =
+    q.status === 'exhausted'
+      ? 0
+      : remainingPct !== null && weeklyRemainingPct !== null
+        ? Math.min(remainingPct, weeklyRemainingPct)
+        : remainingPct ?? weeklyRemainingPct;
+
+  const exhausted =
+    q.status === 'exhausted' || (effectiveRemainingPct !== null && effectiveRemainingPct <= 0);
+  const warning =
+    !exhausted &&
+    (q.status === 'warning' || (effectiveRemainingPct !== null && effectiveRemainingPct <= 20));
+
+  const shortBadgeText = exhausted
+    ? '已耗尽'
+    : effectiveRemainingPct !== null
+      ? `剩余 ${effectiveRemainingPct}%`
+      : '正常';
+  const barFillPct = exhausted ? 0 : (effectiveRemainingPct ?? 0);
+
+  const sampledAtIso =
+    typeof q.detail?.sampledAt === 'string' && q.detail.sampledAt.trim()
+      ? q.detail.sampledAt.trim()
+      : q.updatedAt || null;
+
   return {
     quota: q,
+    displayTargetLabel: resolveDisplayTargetLabel(q),
+    sourceLabel: resolveQuotaSourceLabel(q.source),
+    sampledAtIso,
     usedPct,
     remainingPct,
+    effectiveRemainingPct,
     exhausted,
     warning,
     windowLabel,
@@ -157,6 +249,7 @@ export function selectHostQuotasByHarness(
       q.status !== 'exhausted' &&
       q.status !== 'warning' &&
       typeof q.usedPercent !== 'number' &&
+      typeof q.detail?.primaryUsedPercent !== 'number' &&
       typeof q.detail?.window5hPercent !== 'number'
     ) {
       continue;
@@ -167,8 +260,8 @@ export function selectHostQuotasByHarness(
       bestByHarness.set(q.harness, disp);
       continue;
     }
-    const curRem = disp.remainingPct ?? 101;
-    const prevRem = prev.remainingPct ?? 101;
+    const curRem = disp.effectiveRemainingPct ?? 101;
+    const prevRem = prev.effectiveRemainingPct ?? 101;
     if (
       (disp.exhausted && !prev.exhausted) ||
       (disp.exhausted === prev.exhausted && curRem < prevRem)
@@ -178,8 +271,8 @@ export function selectHostQuotasByHarness(
   }
   return Array.from(bestByHarness.values()).sort((a, b) => {
     if (a.exhausted !== b.exhausted) return a.exhausted ? -1 : 1;
-    const remA = a.remainingPct ?? 101;
-    const remB = b.remainingPct ?? 101;
+    const remA = a.effectiveRemainingPct ?? 101;
+    const remB = b.effectiveRemainingPct ?? 101;
     if (remA !== remB) return remA - remB;
     return (
       (HARNESS_DISPLAY_ORDER[a.quota.harness] ?? 99) -

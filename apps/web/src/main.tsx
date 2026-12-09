@@ -5,7 +5,20 @@ import { App } from './App';
 
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    navigator.serviceWorker
+      .register('/sw.js', { updateViaCache: 'none' })
+      .then((reg) => {
+        void reg.update().catch(() => {});
+        let lastCheckMs = Date.now();
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState !== 'visible') return;
+          const now = Date.now();
+          if (now - lastCheckMs < 60_000) return;
+          lastCheckMs = now;
+          void reg.update().catch(() => {});
+        });
+      })
+      .catch(() => {});
   });
 }
 

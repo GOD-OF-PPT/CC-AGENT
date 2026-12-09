@@ -117,4 +117,67 @@ describe('quotaDisplay unified remaining-quota presentation', () => {
     expect(selected[0]!.quota.id).toBe('q2');
     expect(selected[0]!.remainingPct).toBe(10);
   });
+
+  it('formats Codex Pro account quota cleanly without fake model key or duplicate weekly sub-row', () => {
+    const proRow: QuotaStateItem = {
+      id: 'qst_pro',
+      hostId: 'h1',
+      harness: 'codex',
+      modelKey: 'codex-account',
+      usedPercent: 81,
+      status: 'warning',
+      resetAt: '2026-12-14T16:03:23Z',
+      source: 'local_transcript',
+      detail: {
+        planType: 'pro',
+        windowDurationMins: 10080,
+        primaryUsedPercent: 81,
+        primaryResetAt: '2026-12-14T16:03:23Z',
+        weeklyPercent: 81,
+        sampledAt: '2026-12-09T08:10:56Z',
+      },
+      updatedAt: '2026-12-09T08:11:00Z',
+    };
+
+    const disp = resolveQuotaDisplay(proRow, nowMs);
+    expect(disp.displayTargetLabel).toBe('ChatGPT Pro 账户');
+    expect(disp.sourceLabel).toBe('本地会话实时同步');
+    expect(disp.sampledAtIso).toBe('2026-12-09T08:10:56Z');
+    expect(disp.windowLabel).toBe('周配额');
+    expect(disp.remainingPct).toBe(19);
+    expect(disp.warning).toBe(true);
+    expect(disp.weeklyRemainingPct).toBeNull();
+  });
+
+  it('reflects the bottleneck window when 5h and weekly windows coexist', () => {
+    const plusRow: QuotaStateItem = {
+      id: 'qst_plus',
+      hostId: 'h1',
+      harness: 'codex',
+      modelKey: 'codex-account',
+      usedPercent: 100,
+      status: 'exhausted',
+      resetAt: '2026-12-09T08:00:00Z',
+      source: 'active_rpc',
+      detail: {
+        planType: 'plus',
+        windowDurationMins: 300,
+        primaryUsedPercent: 20,
+        primaryResetAt: '2026-12-09T08:00:00Z',
+        weeklyPercent: 100,
+        weeklyResetAt: '2026-12-14T16:00:00Z',
+      },
+      updatedAt: '2026-12-09T05:00:00Z',
+    };
+
+    const disp = resolveQuotaDisplay(plusRow, nowMs);
+    expect(disp.displayTargetLabel).toBe('ChatGPT Plus 账户');
+    expect(disp.windowLabel).toBe('5h 配额');
+    expect(disp.remainingPct).toBe(80);
+    expect(disp.weeklyRemainingPct).toBe(0);
+    expect(disp.effectiveRemainingPct).toBe(0);
+    expect(disp.exhausted).toBe(true);
+    expect(disp.shortBadgeText).toBe('已耗尽');
+    expect(disp.barFillPct).toBe(0);
+  });
 });

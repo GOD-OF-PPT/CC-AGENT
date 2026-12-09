@@ -77,16 +77,89 @@ export function isBogusPassiveQuotaDetail(detail: unknown): boolean {
   return false;
 }
 
+export function normalizeQuotaModelKey(harness: string, modelKey: string): string {
+  const trimmed = (modelKey ?? '').trim();
+  if (harness === 'codex') {
+    const low = trimmed.toLowerCase();
+    if (!low || low === 'gpt-6.2-sol' || low === 'codex' || low === 'codex-account' || low === 'account') {
+      return 'codex-account';
+    }
+  }
+  return trimmed || harness;
+}
+
 export class QuotaService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
   private readonly push: PushService;
+  private readonly refreshHooks: Array<() => Promise<void>> = [];
 
   constructor(db: AppDb, hub: HostHub, push: PushService) {
     this.db = db;
     this.hub = hub;
     this.push = push;
     this.hub.setHostFrameHandler((hostId, frame) => this.handleHostFrame(hostId, frame));
+  }
+
+  onRefreshRequest(fn: () => Promise<void>): void {
+    this.refreshHooks.push(fn);
+  }
+
+  async runRefreshHooks(): Promise<void> {
+    await Promise.all(this.refreshHooks.map((fn) => fn().catch(() => {})));
+  }
+
+  async migrateLegacyCodexQuotas(): Promise<number> {
+    const legacyRows = await this.db
+      .select()
+      .from(quotaStates)
+      .where(and(eq(quotaStates.harness, 'codex'), eq(quotaStates.modelKey, 'gpt-6.2-sol')));
+    if (legacyRows.length === 0) return 0;
+
+    let migrated = 0;
+    for (const row of legacyRows) {
+      const [canonical] = await this.db
+        .select()
+        .from(quotaStates)
+        .where(
+          and(
+            eq(quotaStates.hostId, row.hostId),
+            eq(quotaStates.harness, 'codex'),
+            eq(quotaStates.modelKey, 'codex-account'),
+          ),
+        )
+        .limit(1);
+
+      if (canonical) {
+        const legacyMs =
+          row.updatedAt instanceof Date ? row.updatedAt.getTime() : Date.parse(String(row.updatedAt)) || 0;
+        const canonicalMs =
+          canonical.updatedAt instanceof Date
+            ? canonical.updatedAt.getTime()
+            : Date.parse(String(canonical.updatedAt)) || 0;
+        if (legacyMs > canonicalMs) {
+          await this.db
+            .update(quotaStates)
+            .set({
+              usedPercent: row.usedPercent,
+              status: row.status,
+              resetAt: row.resetAt,
+              source: row.source,
+              detailJson: row.detailJson,
+              updatedAt: row.updatedAt,
+            })
+            .where(eq(quotaStates.id, canonical.id));
+        }
+        await this.db.delete(quotaStates).where(eq(quotaStates.id, row.id));
+      } else {
+        await this.db
+          .update(quotaStates)
+          .set({ modelKey: 'codex-account' })
+          .where(eq(quotaStates.id, row.id));
+      }
+      migrated += 1;
+    }
+    return migrated;
   }
 
   async pruneBogusPassiveQuotas(): Promise<number> {
@@ -125,6 +198,7 @@ export class QuotaService {
         .onConflictDoNothing({ target: modelGroups.slug });
     }
     await this.pruneBogusPassiveQuotas().catch(() => {});
+    await this.migrateLegacyCodexQuotas().catch(() => {});
   }
 
   private async handleHostFrame(hostId: string, frame: WSFrame): Promise<void> {
@@ -136,11 +210,32 @@ export class QuotaService {
     }
   }
 
-  async upsertQuota(hostId: string, item: QuotaSnapshotItem): Promise<void> {
-    if (item.source === 'passive_event' && isBogusPassiveQuotaDetail(item.detail)) {
+  async upsertQuota(hostId: string, rawItem: QuotaSnapshotItem): Promise<void> {
+    if (rawItem.source === 'passive_event' && isBogusPassiveQuotaDetail(rawItem.detail)) {
       return;
     }
+    const modelKey = normalizeQuotaModelKey(rawItem.harness, rawItem.modelKey);
     const now = new Date();
+    const rawDetail =
+      rawItem.detail && typeof rawItem.detail === 'object' && !Array.isArray(rawItem.detail)
+        ? { ...(rawItem.detail as Record<string, unknown>) }
+        : {};
+    const parsedIncomingSampleMs =
+      typeof rawDetail.sampledAt === 'string' ? Date.parse(rawDetail.sampledAt) : Number.NaN;
+    const incomingSampledMs = Number.isFinite(parsedIncomingSampleMs)
+      ? parsedIncomingSampleMs
+      : rawItem.source === 'local_transcript'
+        ? 0
+        : now.getTime();
+    if (!rawDetail.sampledAt && incomingSampledMs > 0) {
+      rawDetail.sampledAt = new Date(incomingSampledMs).toISOString();
+    }
+
+    const item: QuotaSnapshotItem = {
+      ...rawItem,
+      modelKey,
+      detail: rawDetail,
+    };
     const resetAt = item.resetAt ? new Date(item.resetAt) : null;
     const validResetAt = resetAt && !Number.isNaN(resetAt.getTime()) ? resetAt : null;
 
@@ -151,10 +246,41 @@ export class QuotaService {
         and(
           eq(quotaStates.hostId, hostId),
           eq(quotaStates.harness, item.harness),
-          eq(quotaStates.modelKey, item.modelKey),
+          eq(quotaStates.modelKey, modelKey),
         ),
       )
       .limit(1);
+
+    if (existing.length > 0 && item.source === 'local_transcript' && incomingSampledMs > 0) {
+      const cur = existing[0];
+      const curDetail =
+        cur.detailJson && typeof cur.detailJson === 'object'
+          ? (cur.detailJson as Record<string, unknown>)
+          : {};
+      const parsedExistingSampleMs =
+        typeof curDetail.sampledAt === 'string' ? Date.parse(curDetail.sampledAt) : Number.NaN;
+      const existingSampledMs = Number.isFinite(parsedExistingSampleMs)
+        ? parsedExistingSampleMs
+        : cur.updatedAt instanceof Date
+          ? cur.updatedAt.getTime()
+          : Date.parse(String(cur.updatedAt)) || 0;
+
+      if (incomingSampledMs < existingSampledMs) {
+        return;
+      }
+      const sameUsed =
+        Math.round((item.usedPercent ?? -1) * 10) === Math.round((cur.usedPercent ?? -1) * 10);
+      const curResetMs = cur.resetAt instanceof Date ? cur.resetAt.getTime() : 0;
+      const nextResetMs = validResetAt ? validResetAt.getTime() : curResetMs;
+      if (
+        incomingSampledMs === existingSampledMs &&
+        sameUsed &&
+        item.status === cur.status &&
+        curResetMs === nextResetMs
+      ) {
+        return;
+      }
+    }
 
     const prevStatus = existing[0]?.status;
 
@@ -166,7 +292,7 @@ export class QuotaService {
           status: item.status,
           resetAt: validResetAt ?? existing[0].resetAt,
           source: item.source,
-          detailJson: (item.detail as Record<string, unknown>) ?? {},
+          detailJson: rawDetail,
           updatedAt: now,
         })
         .where(eq(quotaStates.id, existing[0].id));
@@ -175,12 +301,12 @@ export class QuotaService {
         id: `qst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
         hostId,
         harness: item.harness,
-        modelKey: item.modelKey,
+        modelKey,
         usedPercent: item.usedPercent ?? null,
         status: item.status,
         resetAt: validResetAt,
         source: item.source,
-        detailJson: (item.detail as Record<string, unknown>) ?? {},
+        detailJson: rawDetail,
         updatedAt: now,
       });
     }
@@ -272,6 +398,7 @@ export function createQuotaRoutes(db: AppDb, hub: HostHub, quotaService: QuotaSe
         polled++;
       }
     }
+    await quotaService.runRefreshHooks();
     return c.json({ ok: true, polledHosts: polled });
   });
 

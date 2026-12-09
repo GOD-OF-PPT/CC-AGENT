@@ -1,5 +1,5 @@
-const CACHE_NAME = 'cc-agent-shell-v2';
-const SHELL_URLS = ['/', '/manifest.webmanifest', '/icon.svg'];
+const CACHE_NAME = 'cc-agent-shell-v3';
+const SHELL_URLS = ['/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -17,11 +17,33 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws/')) {
+  if (url.pathname === '/sw.js' || url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws/')) {
+    return;
+  }
+  const isNavigationOrHtml =
+    req.mode === 'navigate' || url.pathname === '/' || url.pathname.endsWith('.html');
+  if (isNavigationOrHtml) {
+    event.respondWith(
+      fetch(new Request(req, { cache: 'no-store' }))
+        .then((res) => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put('/', copy)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() => caches.match(req).then((hit) => hit || caches.match('/'))),
+    );
     return;
   }
   event.respondWith(

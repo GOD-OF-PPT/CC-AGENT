@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
@@ -18,6 +21,7 @@ function extractCookie(setCookieHeader: string | null, name: string): string | n
 describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () => {
   let server: RunningCloudServer;
   let hostWs: WebSocket | null = null;
+  let tmpWebDistDir = '';
   let sessionCookie = '';
   let csrfToken = '';
   let hostId = '';
@@ -54,11 +58,18 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
   }
 
   beforeAll(async () => {
+    tmpWebDistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-agent-webdist-'));
+    fs.mkdirSync(path.join(tmpWebDistDir, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(tmpWebDistDir, 'index.html'), '<!doctype html><html><body>ok</body></html>');
+    fs.writeFileSync(path.join(tmpWebDistDir, 'sw.js'), '// sw');
+    fs.writeFileSync(path.join(tmpWebDistDir, 'assets', 'index-abc123.js'), 'console.log("ok");');
+
     server = await startCloudServer({
       port: 0,
       databaseUrl: 'pglite://memory',
       bootstrapToken: 'test-bootstrap-codex-droid',
       sessionSecret: 'test-secret-codex-droid-0123456789',
+      webDistDir: tmpWebDistDir,
     });
 
     const startRes = await apiJson<{
@@ -290,6 +301,9 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
   afterAll(async () => {
     hostWs?.close();
     await server?.close();
+    if (tmpWebDistDir) {
+      fs.rmSync(tmpWebDistDir, { recursive: true, force: true });
+    }
   });
 
   it('ignores orphan Codex session_index items with empty cwd+filePath and advances updatedAt from transcript', async () => {
@@ -799,5 +813,101 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
     expect((wire[3].payload as { text: string }).text).toBe(
       Array.from({ length: 15 }, (_, i) => `w${i}`).join(''),
     );
+  });
+
+  it('extracts live Codex rate_limits from local JSONL transcripts, normalizes legacy gpt-6.2-sol, and serves strict Cache-Control headers', async () => {
+    // 1. Report legacy gpt-6.2-sol active_push snapshot from 3 hours ago
+    hostWs!.send(
+      JSON.stringify(
+        createWSFrame('quota.report', {
+          items: [
+            {
+              harness: 'codex',
+              modelKey: 'gpt-6.2-sol',
+              usedPercent: 77,
+              status: 'normal',
+              resetAt: '2026-12-14T16:03:23Z',
+              source: 'active_push',
+              detail: {
+                sampledAt: '2026-12-09T04:58:10.000Z',
+                window5hPercent: 77,
+                window5hResetAt: '2026-12-14T16:03:23Z',
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+
+    // 2. Serve a newer Codex JSONL transcript containing token_count rate_limits and trigger /api/quotas/refresh
+    externalReadOverride = (p) => {
+      if (p.harness === 'codex') {
+        return [
+          JSON.stringify({
+            timestamp: '2026-12-09T08:10:56.506Z',
+            type: 'event_msg',
+            payload: {
+              type: 'token_count',
+              rate_limits: {
+                limit_id: 'codex',
+                plan_type: 'pro',
+                primary: {
+                  used_percent: 81.0,
+                  window_minutes: 10080,
+                  resets_at: 1797264203,
+                },
+                secondary: null,
+              },
+            },
+          }),
+        ].join('\n');
+      }
+      return null;
+    };
+
+    try {
+      const refreshRes = await apiJson<{ ok: boolean; polledHosts: number }>('/api/quotas/refresh', {
+        method: 'POST',
+        body: {},
+      });
+      expect(refreshRes.status).toBe(200);
+
+      const quotasRes = await apiJson<{
+        items: Array<{
+          harness: string;
+          modelKey: string;
+          usedPercent: number | null;
+          status: string;
+          source: string;
+          detail?: Record<string, unknown>;
+        }>;
+      }>('/api/quotas');
+      expect(quotasRes.status).toBe(200);
+      const codexRows = quotasRes.data.items.filter((q) => q.harness === 'codex');
+      expect(codexRows).toHaveLength(1);
+      expect(codexRows[0]!.modelKey).toBe('codex-account');
+      expect(codexRows[0]!.usedPercent).toBe(81);
+      expect(codexRows[0]!.status).toBe('warning');
+      expect(codexRows[0]!.source).toBe('local_transcript');
+      expect(codexRows[0]!.detail?.windowDurationMins).toBe(10080);
+      expect(codexRows[0]!.detail?.planType).toBe('pro');
+      expect(codexRows[0]!.detail?.weeklyPercent).toBeUndefined();
+    } finally {
+      externalReadOverride = null;
+    }
+
+    // 3. Verify Cache-Control headers on shell vs immutable hashed assets
+    const htmlRes = await fetch(`${server.url}/`);
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get('cache-control')).toContain('no-store');
+
+    const swRes = await fetch(`${server.url}/sw.js`);
+    expect(swRes.status).toBe(200);
+    expect(swRes.headers.get('cache-control')).toContain('no-store');
+
+    const assetRes = await fetch(`${server.url}/assets/index-abc123.js`);
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers.get('cache-control')).toContain('immutable');
   });
 });

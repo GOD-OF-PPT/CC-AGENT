@@ -1,4 +1,4 @@
-import type { CanonicalToolEventPayload } from '@cc-agent/protocol';
+import type { CanonicalToolEventPayload, QuotaSnapshotItem } from '@cc-agent/protocol';
 
 export const TRANSCRIPT_PARSER_VERSION = 3;
 
@@ -852,10 +852,28 @@ export function parseExternalTranscript(harness: string, rawText: string): Parse
   };
 }
 
+export interface CodexRateLimitWindow {
+  usedPercent: number;
+  windowDurationMins: number | null;
+  resetAtIso: string | null;
+}
+
+export interface ExtractedCodexRateLimits {
+  sampledAtMs: number;
+  limitId: string | null;
+  limitName: string | null;
+  planType: string | null;
+  primary: CodexRateLimitWindow | null;
+  secondary: CodexRateLimitWindow | null;
+  rateLimitReachedType: string | null;
+  spendControlReached: boolean | null;
+}
+
 export interface TranscriptLiveState {
   lastEventAt: Date | null;
   turnInProgress: boolean | null;
   hasDialogueMessages: boolean;
+  codexRateLimits?: ExtractedCodexRateLimits | null;
 }
 
 const CODEX_ACTIVE_TURN_LIVENESS_MS = 30 * 60 * 1000;
@@ -890,6 +908,151 @@ function parseTimestampMs(raw: unknown): number {
   return 0;
 }
 
+function parseCodexRateWindow(raw: unknown): CodexRateLimitWindow | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const rawUsed =
+    typeof obj.used_percent === 'number'
+      ? obj.used_percent
+      : typeof obj.usedPercent === 'number'
+        ? obj.usedPercent
+        : null;
+  if (rawUsed === null || !Number.isFinite(rawUsed)) return null;
+
+  const rawMins =
+    typeof obj.window_minutes === 'number'
+      ? obj.window_minutes
+      : typeof obj.windowDurationMins === 'number'
+        ? obj.windowDurationMins
+        : null;
+  const windowDurationMins =
+    rawMins !== null && Number.isFinite(rawMins) && rawMins > 0 ? Math.round(rawMins) : null;
+
+  const resetMs = parseTimestampMs(obj.resets_at ?? obj.resetsAt);
+  const resetAtIso = resetMs > 0 ? new Date(resetMs).toISOString() : null;
+
+  return {
+    usedPercent: Math.min(100, Math.max(0, Math.round(rawUsed * 10) / 10)),
+    windowDurationMins,
+    resetAtIso,
+  };
+}
+
+function extractCodexRateLimitsFromPayload(
+  payload: Record<string, unknown>,
+  sampledAtMs: number,
+): ExtractedCodexRateLimits | null {
+  const infoObj =
+    payload.info && typeof payload.info === 'object' && !Array.isArray(payload.info)
+      ? (payload.info as Record<string, unknown>)
+      : null;
+  const rlRaw =
+    payload.rate_limits ??
+    payload.rateLimits ??
+    infoObj?.rate_limits ??
+    infoObj?.rateLimits;
+  if (!rlRaw || typeof rlRaw !== 'object' || Array.isArray(rlRaw)) return null;
+  const rl = rlRaw as Record<string, unknown>;
+
+  const primary = parseCodexRateWindow(rl.primary);
+  const secondary = parseCodexRateWindow(rl.secondary);
+  if (!primary && !secondary) return null;
+
+  const pickStr = (a: unknown, b: unknown): string | null => {
+    if (typeof a === 'string' && a.trim()) return a.trim();
+    if (typeof b === 'string' && b.trim()) return b.trim();
+    return null;
+  };
+
+  const spendRaw = rl.spend_control_reached ?? rl.spendControlReached;
+  const spendControlReached = typeof spendRaw === 'boolean' ? spendRaw : null;
+
+  return {
+    sampledAtMs,
+    limitId: pickStr(rl.limit_id, rl.limitId),
+    limitName: pickStr(rl.limit_name, rl.limitName),
+    planType: pickStr(rl.plan_type, rl.planType),
+    primary,
+    secondary,
+    rateLimitReachedType: pickStr(rl.rate_limit_reached_type, rl.rateLimitReachedType),
+    spendControlReached,
+  };
+}
+
+export function codexRateLimitsToQuotaSnapshot(
+  extracted: ExtractedCodexRateLimits,
+  source = 'local_transcript',
+): QuotaSnapshotItem | null {
+  const { primary, secondary } = extracted;
+  if (!primary && !secondary) return null;
+
+  const maxUsed = Math.max(primary?.usedPercent ?? 0, secondary?.usedPercent ?? 0);
+  const roundedUsed = Math.min(100, Math.max(0, Math.round(maxUsed * 10) / 10));
+
+  let status: QuotaSnapshotItem['status'] = 'normal';
+  if (
+    roundedUsed >= 100 ||
+    Boolean(extracted.rateLimitReachedType) ||
+    extracted.spendControlReached === true
+  ) {
+    status = 'exhausted';
+  } else if (roundedUsed >= 80) {
+    status = 'warning';
+  }
+
+  const detail: Record<string, unknown> = {
+    sampledAt: (extracted.sampledAtMs > 0 ? new Date(extracted.sampledAtMs) : new Date()).toISOString(),
+  };
+  if (extracted.planType) detail.planType = extracted.planType;
+  if (extracted.limitId) detail.limitId = extracted.limitId;
+  if (extracted.limitName) detail.limitName = extracted.limitName;
+  if (extracted.rateLimitReachedType) detail.rateLimitReachedType = extracted.rateLimitReachedType;
+  if (extracted.spendControlReached !== null) detail.spendControlReached = extracted.spendControlReached;
+
+  if (primary) {
+    detail.primaryUsedPercent = primary.usedPercent;
+    if (primary.windowDurationMins !== null) {
+      detail.windowDurationMins = primary.windowDurationMins;
+    }
+    if (primary.resetAtIso) {
+      detail.primaryResetAt = primary.resetAtIso;
+    }
+    const isShortOrDualWindow =
+      primary.windowDurationMins === null || primary.windowDurationMins <= 360 || secondary !== null;
+    if (isShortOrDualWindow) {
+      detail.window5hPercent = primary.usedPercent;
+      if (primary.resetAtIso) detail.window5hResetAt = primary.resetAtIso;
+    }
+  }
+
+  if (secondary) {
+    detail.secondaryUsedPercent = secondary.usedPercent;
+    if (secondary.windowDurationMins !== null) {
+      detail.secondaryWindowDurationMins = secondary.windowDurationMins;
+    }
+    if (secondary.resetAtIso) {
+      detail.secondaryResetAt = secondary.resetAtIso;
+    }
+    const isSecondaryWeekly =
+      (secondary.windowDurationMins !== null && secondary.windowDurationMins >= 7200) ||
+      (primary?.windowDurationMins !== null && (primary?.windowDurationMins ?? 0) <= 360);
+    if (isSecondaryWeekly) {
+      detail.weeklyPercent = secondary.usedPercent;
+      if (secondary.resetAtIso) detail.weeklyResetAt = secondary.resetAtIso;
+    }
+  }
+
+  return {
+    harness: 'codex',
+    modelKey: 'codex-account',
+    usedPercent: roundedUsed,
+    status,
+    resetAt: primary?.resetAtIso ?? secondary?.resetAtIso ?? undefined,
+    source,
+    detail,
+  };
+}
+
 /**
  * Inspects a raw local CLI JSONL transcript (full or head+tail chunk) to determine:
  * 1. Exact latest event timestamp (bypasses stale Windows NTFS directory ModTime on open handles)
@@ -905,9 +1068,10 @@ export function inspectTranscriptLiveState(
   let latestEventMs = 0;
   let hasDialogueMessages = false;
 
-  // Codex turn lifecycle tracking
+  // Codex turn lifecycle & live quota tracking
   let codexSeenLifecycle = false;
   let codexInTurn = false;
+  let latestCodexRateLimits: ExtractedCodexRateLimits | null = null;
 
   // Claude / Droid turn lifecycle tracking
   let openToolCalls = 0;
@@ -950,13 +1114,22 @@ export function inspectTranscriptLiveState(
 
     if (harness === 'codex') {
       if (type === 'event_msg' && obj.payload && typeof obj.payload === 'object') {
-        const pt = String((obj.payload as Record<string, unknown>).type ?? '');
+        const payload = obj.payload as Record<string, unknown>;
+        const pt = String(payload.type ?? '');
         if (pt === 'task_started' || pt === 'turn_started') {
           codexSeenLifecycle = true;
           codexInTurn = true;
         } else if (pt === 'task_complete' || pt === 'turn_aborted' || pt === 'turn_complete') {
           codexSeenLifecycle = true;
           codexInTurn = false;
+        } else if (pt === 'token_count') {
+          const extracted = extractCodexRateLimitsFromPayload(payload, lineTs || latestEventMs || 0);
+          if (
+            extracted &&
+            (!latestCodexRateLimits || extracted.sampledAtMs >= latestCodexRateLimits.sampledAtMs)
+          ) {
+            latestCodexRateLimits = extracted;
+          }
         }
       } else if (type === 'response_item' && obj.payload && typeof obj.payload === 'object') {
         const p = obj.payload as Record<string, unknown>;
@@ -1046,5 +1219,6 @@ export function inspectTranscriptLiveState(
     lastEventAt: latestEventMs > 0 ? new Date(latestEventMs) : null,
     turnInProgress,
     hasDialogueMessages,
+    ...(latestCodexRateLimits ? { codexRateLimits: latestCodexRateLimits } : {}),
   };
 }

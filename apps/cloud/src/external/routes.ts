@@ -22,6 +22,7 @@ import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
 import { externalSessions, hostEvents, hosts, modelCatalogs, projects, sessions, tasks } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import type { QuotaService } from '../quotas/routes.js';
 import { classifySessionError, type SessionService } from '../sessions/service.js';
 import {
   resolveCodexWorktreesDir,
@@ -31,6 +32,7 @@ import {
 } from '../lib/workspaceFilePath.js';
 import { readWorkspaceFileWithFallback } from '../skills/routes.js';
 import {
+  codexRateLimitsToQuotaSnapshot,
   inspectTranscriptLiveState,
   isEmptyDroidProbeSession,
   parseExternalTranscript,
@@ -40,6 +42,7 @@ import {
   type ExternalContextMeta,
   type ExternalPreviewImage,
   type ExternalPreviewMessage,
+  type ExtractedCodexRateLimits,
   type ParsedTranscript,
   type TranscriptLiveState,
 } from './transcript.js';
@@ -425,6 +428,7 @@ export class ExternalSessionService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
   private sessionService: SessionService | null = null;
+  private quotaService: QuotaService | null = null;
   private readonly discoveringHosts = new Map<
     string,
     Promise<{ discoveredSessions: number; projectsDiscovered: number }>
@@ -459,6 +463,51 @@ export class ExternalSessionService {
 
   setSessionService(sessionService: SessionService): void {
     this.sessionService = sessionService;
+  }
+
+  setQuotaService(quotaService: QuotaService): void {
+    this.quotaService = quotaService;
+  }
+
+  async refreshCodexQuotasFromHosts(): Promise<void> {
+    if (!this.quotaService) return;
+    const onlineHostIds = this.hub.getOnlineHostIds();
+    for (const hostId of onlineHostIds) {
+      try {
+        const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
+        if (!hostRow || hostRow.revokedAt) continue;
+
+        const recentCodex = await this.db
+          .select()
+          .from(externalSessions)
+          .where(and(eq(externalSessions.hostId, hostId), eq(externalSessions.harness, 'codex')))
+          .orderBy(desc(externalSessions.updatedAtExt))
+          .limit(3);
+        if (recentCodex.length === 0) continue;
+
+        const dirCache = new Map<string, HostFileEntry[]>();
+        let freshest: ExtractedCodexRateLimits | null = null;
+        await runWithConcurrency(recentCodex, 3, async (ext) => {
+          const readRes = await this.readExternalTranscript(ext, hostRow, dirCache, {
+            maxBytes: 131_072,
+            skipSidecar: true,
+          });
+          const rl = readRes?.liveState.codexRateLimits;
+          if (rl && (!freshest || rl.sampledAtMs >= freshest.sampledAtMs)) {
+            freshest = rl;
+          }
+        });
+
+        if (freshest) {
+          const snapshot = codexRateLimitsToQuotaSnapshot(freshest, 'local_transcript');
+          if (snapshot) {
+            await this.quotaService.upsertQuota(hostId, snapshot);
+          }
+        }
+      } catch {
+        // Best-effort refresh from local Codex transcripts
+      }
+    }
   }
 
   private async handleHostFrame(hostId: string, frame: WSFrame): Promise<void> {
@@ -1282,6 +1331,7 @@ export class ExternalSessionService {
 
       const deletedIds = new Set<string>();
       const probeEntries = Array.from(probeSet.values());
+      let freshestCodexRateLimits: ExtractedCodexRateLimits | null = null;
       await runWithConcurrency(probeEntries, 6, async ({ ext, fullPreview }) => {
         if (!this.hub.isHostOnline(hostId)) return;
         const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
@@ -1317,6 +1367,14 @@ export class ExternalSessionService {
           return;
         }
         const { parsed, liveState, size, relPath, filePath } = readRes;
+        if (ext.harness === 'codex' && liveState.codexRateLimits) {
+          if (
+            !freshestCodexRateLimits ||
+            liveState.codexRateLimits.sampledAtMs >= freshestCodexRateLimits.sampledAtMs
+          ) {
+            freshestCodexRateLimits = liveState.codexRateLimits;
+          }
+        }
         const lowerId = ext.externalId.trim().toLowerCase();
         const idxMeta = ext.harness === 'codex' ? directCodex.indexByLowerId.get(lowerId) : undefined;
 
@@ -1417,6 +1475,13 @@ export class ExternalSessionService {
         ext.updatedAtExt = nextUpdatedAtExt;
         ext.activeWriting = nextActiveWriting;
       });
+
+      if (freshestCodexRateLimits && this.quotaService) {
+        const snapshot = codexRateLimitsToQuotaSnapshot(freshestCodexRateLimits, 'local_transcript');
+        if (snapshot) {
+          await this.quotaService.upsertQuota(hostId, snapshot).catch(() => {});
+        }
+      }
 
       const activeExternalRows =
         deletedIds.size > 0

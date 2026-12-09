@@ -201,9 +201,20 @@ export function createApp(options: CloudAppOptions): Hono {
       }
       const ext = path.extname(safeTarget).toLowerCase();
       const body = fs.readFileSync(safeTarget);
+      const isImmutableAsset = rel.startsWith('assets/') && safeTarget === candidate;
+      const headers: Record<string, string> = {
+        'content-type': CONTENT_TYPES[ext] ?? 'application/octet-stream',
+        'cache-control': isImmutableAsset
+          ? 'public, max-age=31536000, immutable'
+          : 'no-cache, no-store, must-revalidate',
+      };
+      if (!isImmutableAsset) {
+        headers.pragma = 'no-cache';
+        headers.expires = '0';
+      }
       return new Response(body, {
         status: 200,
-        headers: { 'content-type': CONTENT_TYPES[ext] ?? 'application/octet-stream' },
+        headers,
       });
     });
   }

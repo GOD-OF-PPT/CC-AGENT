@@ -111,9 +111,19 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                     <div style={{ display: 'grid', gap: 10 }}>
                       {hostQuotas.map((q) => {
                         const disp = resolveQuotaDisplay(q, nowMs);
-                        const color = disp.exhausted
+                        const primaryExhausted =
+                          disp.remainingPct !== null ? disp.remainingPct <= 0 : disp.exhausted;
+                        const primaryWarning =
+                          !primaryExhausted &&
+                          ((disp.remainingPct !== null && disp.remainingPct <= 20) ||
+                            (disp.weeklyRemainingPct === null && disp.warning));
+                        const primaryBarPct =
+                          disp.weeklyRemainingPct !== null
+                            ? (disp.remainingPct ?? 0)
+                            : disp.barFillPct;
+                        const color = primaryExhausted
                           ? 'var(--red)'
-                          : disp.warning
+                          : primaryWarning
                             ? 'var(--amber)'
                             : 'var(--green)';
                         return (
@@ -128,15 +138,17 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                               gap: 6,
                             }}
                           >
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                                 <HarnessBadge kind={q.harness} />
-                                <code style={{ fontSize: 12, color: 'var(--ink)' }}>{q.modelKey}</code>
+                                <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink)' }}>
+                                  {disp.displayTargetLabel}
+                                </span>
                               </div>
                               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                                <Badge tone={disp.exhausted ? 'red' : disp.warning ? 'amber' : 'green'}>
+                                <Badge tone={primaryExhausted ? 'red' : primaryWarning ? 'amber' : 'green'}>
                                   {disp.windowLabel} ·{' '}
-                                  {disp.exhausted
+                                  {primaryExhausted
                                     ? '已耗尽'
                                     : disp.remainingPct !== null
                                       ? `剩余 ${disp.remainingPct}%（已用 ${disp.usedPct}%）`
@@ -164,7 +176,7 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                               </div>
                             </div>
                             <div style={{ height: 6, borderRadius: 99, background: 'var(--raised)', overflow: 'hidden' }}>
-                              <div style={{ width: `${disp.barFillPct}%`, height: '100%', background: color }} />
+                              <div style={{ width: `${primaryBarPct}%`, height: '100%', background: color }} />
                             </div>
                             {disp.weeklyRemainingPct !== null && (
                               <div className="v3-quota-window-row mono">
@@ -173,7 +185,12 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                                   <div
                                     style={{
                                       width: `${disp.weeklyRemainingPct}%`,
-                                      background: disp.weeklyRemainingPct <= 20 ? 'var(--amber)' : 'var(--blue)',
+                                      background:
+                                        disp.weeklyRemainingPct <= 0
+                                          ? 'var(--red)'
+                                          : disp.weeklyRemainingPct <= 20
+                                            ? 'var(--amber)'
+                                            : 'var(--blue)',
                                     }}
                                   />
                                 </div>
@@ -181,9 +198,10 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                               </div>
                             )}
                             <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                              来源：{q.source}
+                              来源：{disp.sourceLabel}
                               {disp.resetText ? ` · 重置倒计时 ${disp.resetText}` : ''}
-                              {q.resetAt ? ` (${new Date(q.resetAt).toLocaleString()})` : ''}
+                              {disp.resetIso ? ` (${new Date(disp.resetIso).toLocaleString()})` : ''}
+                              {disp.sampledAtIso ? ` · 更新于 ${new Date(disp.sampledAtIso).toLocaleTimeString()}` : ''}
                             </div>
                           </div>
                         );

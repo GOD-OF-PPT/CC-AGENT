@@ -83,6 +83,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     void taskService.drainConcurrencyQueue(hostId).catch(() => {});
   });
   externalService.setSessionService(sessionService);
+  externalService.setQuotaService(quotaService);
+  quotaService.onRefreshRequest(() => externalService.refreshCodexQuotasFromHosts());
   await sessionService.reconcileZombieTasks();
   const githubService = new GithubService(dbHandle.db, hub, taskService);
   const contextService = new ContextService(dbHandle.db, hub, taskService, sessionService);

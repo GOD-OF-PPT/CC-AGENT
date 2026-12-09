@@ -289,68 +289,138 @@ func (a *Adapter) PollQuota(ctx context.Context, cwd string) ([]protocol.QuotaSn
 }
 
 func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSnapshotItem {
-	type rateWindow struct {
-		UsedPercent        float64 `json:"usedPercent"`
-		ResetsAt           int64   `json:"resetsAt"`
-		WindowDurationMins int64   `json:"windowDurationMins"`
+	type rawRateWindow struct {
+		UsedPercent        *float64 `json:"usedPercent"`
+		UsedPercentSnake   *float64 `json:"used_percent"`
+		ResetsAt           int64    `json:"resetsAt"`
+		ResetsAtSnake      int64    `json:"resets_at"`
+		WindowDurationMins int64    `json:"windowDurationMins"`
+		WindowMinutesSnake int64    `json:"window_minutes"`
+	}
+	type rateLimitsBlock struct {
+		LimitID                   string         `json:"limitId"`
+		LimitIDSnake              string         `json:"limit_id"`
+		PlanType                  string         `json:"planType"`
+		PlanTypeSnake             string         `json:"plan_type"`
+		RateLimitReachedType      string         `json:"rateLimitReachedType"`
+		RateLimitReachedTypeSnake string         `json:"rate_limit_reached_type"`
+		SpendControlReached       *bool          `json:"spendControlReached"`
+		SpendControlReachedSnake  *bool          `json:"spend_control_reached"`
+		Primary                   *rawRateWindow `json:"primary"`
+		Secondary                 *rawRateWindow `json:"secondary"`
 	}
 	var body struct {
-		RateLimits struct {
-			Primary   rateWindow `json:"primary"`
-			Secondary rateWindow `json:"secondary"`
-		} `json:"rateLimits"`
-		Primary   rateWindow `json:"primary"`
-		Secondary rateWindow `json:"secondary"`
+		RateLimits      *rateLimitsBlock `json:"rateLimits"`
+		RateLimitsSnake *rateLimitsBlock `json:"rate_limits"`
+		rateLimitsBlock
 	}
 	if json.Unmarshal(raw, &body) != nil {
 		return nil
 	}
-	primary := body.RateLimits.Primary
-	secondary := body.RateLimits.Secondary
-	if primary.UsedPercent == 0 && primary.ResetsAt == 0 {
-		primary = body.Primary
+
+	block := body.RateLimits
+	if block == nil {
+		block = body.RateLimitsSnake
 	}
-	if secondary.UsedPercent == 0 && secondary.ResetsAt == 0 {
-		secondary = body.Secondary
+	if block == nil {
+		block = &body.rateLimitsBlock
 	}
-	used := primary.UsedPercent
-	if secondary.UsedPercent > used {
-		used = secondary.UsedPercent
+
+	resolveWin := func(w *rawRateWindow) (ok bool, used float64, resetsAt int64, durMins int64) {
+		if w == nil {
+			return false, 0, 0, 0
+		}
+		if w.UsedPercent != nil {
+			used = *w.UsedPercent
+			ok = true
+		} else if w.UsedPercentSnake != nil {
+			used = *w.UsedPercentSnake
+			ok = true
+		}
+		resetsAt = w.ResetsAt
+		if resetsAt == 0 {
+			resetsAt = w.ResetsAtSnake
+		}
+		durMins = w.WindowDurationMins
+		if durMins == 0 {
+			durMins = w.WindowMinutesSnake
+		}
+		if !ok && resetsAt == 0 && durMins == 0 {
+			return false, 0, 0, 0
+		}
+		return true, used, resetsAt, durMins
 	}
+
+	hasPrimary, primaryUsed, primaryResetUnix, primaryDur := resolveWin(block.Primary)
+	hasSecondary, secondaryUsed, secondaryResetUnix, secondaryDur := resolveWin(block.Secondary)
+	if !hasPrimary && !hasSecondary {
+		return nil
+	}
+
+	used := primaryUsed
+	if !hasPrimary || (hasSecondary && secondaryUsed > used) {
+		used = secondaryUsed
+	}
+
+	planType := strings.TrimSpace(block.PlanType)
+	if planType == "" {
+		planType = strings.TrimSpace(block.PlanTypeSnake)
+	}
+	limitID := strings.TrimSpace(block.LimitID)
+	if limitID == "" {
+		limitID = strings.TrimSpace(block.LimitIDSnake)
+	}
+	reachedType := strings.TrimSpace(block.RateLimitReachedType)
+	if reachedType == "" {
+		reachedType = strings.TrimSpace(block.RateLimitReachedTypeSnake)
+	}
+	spendReached := (block.SpendControlReached != nil && *block.SpendControlReached) ||
+		(block.SpendControlReachedSnake != nil && *block.SpendControlReachedSnake)
+
 	status := protocol.QuotaStatusNormal
-	if used >= 100 {
+	if used >= 100 || reachedType != "" || spendReached {
 		status = protocol.QuotaStatusExhausted
 	} else if used >= 80 {
 		status = protocol.QuotaStatusWarning
 	}
 	primaryResetISO := ""
-	if primary.ResetsAt > 0 {
-		primaryResetISO = time.Unix(primary.ResetsAt, 0).UTC().Format(time.RFC3339)
+	if primaryResetUnix > 0 {
+		primaryResetISO = time.Unix(primaryResetUnix, 0).UTC().Format(time.RFC3339)
 	}
 	secondaryResetISO := ""
-	if secondary.ResetsAt > 0 {
-		secondaryResetISO = time.Unix(secondary.ResetsAt, 0).UTC().Format(time.RFC3339)
+	if secondaryResetUnix > 0 {
+		secondaryResetISO = time.Unix(secondaryResetUnix, 0).UTC().Format(time.RFC3339)
 	}
 	resetISO := primaryResetISO
 	if resetISO == "" {
 		resetISO = secondaryResetISO
 	}
 	detailMap := map[string]any{
-		"window5hPercent": primary.UsedPercent,
+		"window5hPercent":    primaryUsed,
+		"primaryUsedPercent": primaryUsed,
 	}
-	if primary.WindowDurationMins > 0 {
-		detailMap["windowDurationMins"] = primary.WindowDurationMins
+	if planType != "" {
+		detailMap["planType"] = planType
+	}
+	if limitID != "" {
+		detailMap["limitId"] = limitID
+	}
+	if primaryDur > 0 {
+		detailMap["windowDurationMins"] = primaryDur
 	}
 	if primaryResetISO != "" {
 		detailMap["window5hResetAt"] = primaryResetISO
+		detailMap["primaryResetAt"] = primaryResetISO
 	}
-	if secondary.UsedPercent > 0 || secondaryResetISO != "" {
-		detailMap["weeklyPercent"] = secondary.UsedPercent
-		if secondary.WindowDurationMins > 0 {
-			detailMap["secondaryWindowDurationMins"] = secondary.WindowDurationMins
+	if hasSecondary {
+		detailMap["weeklyPercent"] = secondaryUsed
+		detailMap["secondaryUsedPercent"] = secondaryUsed
+		if secondaryDur > 0 {
+			detailMap["secondaryWindowDurationMins"] = secondaryDur
 		}
 		if secondaryResetISO != "" {
 			detailMap["weeklyResetAt"] = secondaryResetISO
+			detailMap["secondaryResetAt"] = secondaryResetISO
 		}
 	}
 	detailRaw, err := json.Marshal(detailMap)
@@ -360,8 +430,8 @@ func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSn
 	return []protocol.QuotaSnapshotItem{
 		{
 			Harness:     protocol.HarnessKindCodex,
-			ModelKey:    "gpt-6.2-sol",
-			UsedPercent: primary.UsedPercent,
+			ModelKey:    "codex-account",
+			UsedPercent: used,
 			Status:      status,
 			ResetAt:     resetISO,
 			Source:      source,

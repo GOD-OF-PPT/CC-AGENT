@@ -19,6 +19,9 @@ func TestParseCodexRateLimitsPrimaryAndWeeklyWindows(t *testing.T) {
 	if len(items) != 1 {
 		t.Fatalf("expected 1 quota item, got %d", len(items))
 	}
+	if items[0].ModelKey != "codex-account" {
+		t.Fatalf("expected modelKey codex-account, got %s", items[0].ModelKey)
+	}
 	if items[0].Status != protocol.QuotaStatusWarning {
 		t.Fatalf("expected warning status at 84.5%%, got %s", items[0].Status)
 	}
@@ -64,5 +67,45 @@ func TestParseCodexRateLimitsWeeklyOnlyPrimary(t *testing.T) {
 	}
 	if detail.Window5hPercent != 77 || detail.WindowDurationMins != 10080 {
 		t.Fatalf("expected 77%% with 10080 mins, got %+v", detail)
+	}
+}
+
+func TestParseCodexRateLimitsSnakeCaseAndPlanType(t *testing.T) {
+	raw := json.RawMessage(`{
+		"rate_limits": {
+			"limit_id": "codex",
+			"plan_type": "pro",
+			"primary": { "used_percent": 15.0, "resets_at": 1796700000, "window_minutes": 300 },
+			"secondary": { "used_percent": 92.5, "resets_at": 1797200000, "window_minutes": 10080 }
+		}
+	}`)
+	items := parseCodexRateLimits(raw, "local_transcript")
+	if len(items) != 1 {
+		t.Fatalf("expected 1 quota item, got %d", len(items))
+	}
+	if items[0].ModelKey != "codex-account" {
+		t.Fatalf("expected codex-account, got %s", items[0].ModelKey)
+	}
+	if items[0].UsedPercent != 92.5 {
+		t.Fatalf("expected max constrained usedPercent 92.5, got %v", items[0].UsedPercent)
+	}
+	if items[0].Status != protocol.QuotaStatusWarning {
+		t.Fatalf("expected warning status at 92.5%%, got %s", items[0].Status)
+	}
+	var detail struct {
+		PlanType           string  `json:"planType"`
+		LimitID            string  `json:"limitId"`
+		PrimaryUsedPercent float64 `json:"primaryUsedPercent"`
+		WeeklyPercent      float64 `json:"weeklyPercent"`
+		WindowDurationMins int64   `json:"windowDurationMins"`
+	}
+	if err := json.Unmarshal(items[0].Detail, &detail); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	if detail.PlanType != "pro" || detail.LimitID != "codex" {
+		t.Fatalf("unexpected plan/limit metadata: %+v", detail)
+	}
+	if detail.PrimaryUsedPercent != 15.0 || detail.WeeklyPercent != 92.5 || detail.WindowDurationMins != 300 {
+		t.Fatalf("unexpected windows: %+v", detail)
 	}
 }
