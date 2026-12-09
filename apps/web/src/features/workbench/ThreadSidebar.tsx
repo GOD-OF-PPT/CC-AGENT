@@ -5,6 +5,7 @@ import {
   CheckIcon,
   ChevronRightIcon,
   ClockIcon,
+  CloseIcon,
   EditPenIcon,
   LayersIcon,
   PinIcon,
@@ -1075,9 +1076,15 @@ export function ThreadSidebar({
           <div className="v3-modal-card" style={{ maxWidth: 460 }}>
             <div className="v3-modal-head">
               <strong style={{ fontSize: 13.5 }}>宿主机资源告警 · {hostPressure.hostName}</strong>
-              <Button size="sm" variant="ghost" onClick={() => setPressureOpen(false)}>
-                关闭
-              </Button>
+              <button
+                type="button"
+                className="v3-modal-close-btn"
+                title="关闭 (Esc)"
+                aria-label="关闭"
+                onClick={() => setPressureOpen(false)}
+              >
+                <CloseIcon size={15} />
+              </button>
             </div>
             <div style={{ padding: 16, display: 'grid', gap: 12 }}>
               <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>

@@ -1,6 +1,7 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useState } from 'react';
 import { tasksApi, type TaskDetailResponse } from '../../lib/api';
+import { CloseIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button } from '../../components/ui/primitives';
 
 interface DesignGalleryViewProps {
@@ -175,9 +176,15 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
                   {previewArt.filePath} · Codex Built-in GPT Image
                 </div>
               </div>
-              <Button type="button" size="sm" variant="ghost" onClick={() => setPreviewId(null)}>
-                关闭
-              </Button>
+              <button
+                type="button"
+                className="v3-modal-close-btn"
+                title="关闭 (Esc)"
+                aria-label="关闭"
+                onClick={() => setPreviewId(null)}
+              >
+                <CloseIcon size={15} />
+              </button>
             </div>
 
             <div

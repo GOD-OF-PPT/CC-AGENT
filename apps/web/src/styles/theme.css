@@ -3533,6 +3533,33 @@ pre,
   flex-shrink: 0;
 }
 
+.v3-modal-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.v3-modal-close-btn:hover {
+  background: var(--hover);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.v3-modal-close-btn:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: 1px;
+}
+
 .v3-settings-layout {
   display: flex;
   min-height: 480px;
@@ -3810,17 +3837,20 @@ pre,
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: nowrap;
   gap: 6px;
-  min-height: 18px;
+  min-height: 20px;
   padding: 0 4px;
+  white-space: nowrap;
 }
 
 @media (hover: hover) {
   .v3-msg-user-foot {
     position: absolute;
-    top: calc(100% + 1px);
+    top: calc(100% + 3px);
     right: 4px;
     z-index: 10;
+    width: max-content;
     height: 20px;
     min-height: 0;
     padding: 0;
@@ -3830,6 +3860,8 @@ pre,
 
 .v3-msg-user-foot .v3-msg-time {
   margin-left: 0;
+  flex-shrink: 0;
+  white-space: nowrap;
   opacity: 0.72;
 }
 
@@ -3840,6 +3872,8 @@ pre,
 
 .v3-msg-user-foot .v3-msg-actions {
   margin-top: 0;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .v3-msg-meta {
@@ -5230,6 +5264,8 @@ pre,
   background: transparent;
   color: var(--quiet);
   font-size: var(--chat-fs-caption);
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }

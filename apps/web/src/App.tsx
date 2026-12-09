@@ -7,6 +7,7 @@ import type {
 } from '@cc-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell } from './components/layout/AppShell';
+import { CloseIcon } from './components/ui/icons';
 import { Button } from './components/ui/primitives';
 import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
 import { AutomationsUsagePage } from './features/automations/AutomationsUsagePage';
@@ -48,6 +49,7 @@ import {
   type WorktreeSetupProgressItem,
 } from './lib/api';
 import {
+  DEFAULT_THEME_MODE,
   getNextThemePreset,
   getThemeColorMeta,
   getThemePresetDefinition,
@@ -135,7 +137,7 @@ function mergeRefreshedTaskDetail(
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('cc_theme') : null;
-    return saved === 'light' ? 'light' : 'dark';
+    return saved === 'dark' ? 'dark' : DEFAULT_THEME_MODE;
   });
   const [themePreset, setThemePreset] = useState<ThemePreset>(() => {
     const saved =
@@ -1484,10 +1486,15 @@ export function App() {
                   </strong>
                 )}
               </div>
-              <Button type="button" size="sm" variant="ghost" onClick={() => setSecondaryView(null)}>
-                <span>关闭</span>
-                <span className="v3-kbd">Esc</span>
-              </Button>
+              <button
+                type="button"
+                className="v3-modal-close-btn"
+                title="关闭 (Esc)"
+                aria-label="关闭"
+                onClick={() => setSecondaryView(null)}
+              >
+                <CloseIcon size={15} />
+              </button>
             </div>
             <div style={{ flex: 1, overflowY: 'auto', padding: '16px 20px 20px' }}>
               {secondaryView === 'board' ? (

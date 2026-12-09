@@ -112,7 +112,7 @@ interface AppShellProps {
 export function AppShell({
   user,
   theme,
-  themePreset = 'classic',
+  themePreset = 'song_zen',
   wsSnapshot,
   hosts,
   projects,

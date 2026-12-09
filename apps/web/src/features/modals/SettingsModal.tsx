@@ -1,6 +1,6 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useState } from 'react';
-import { CheckIcon } from '../../components/ui/icons';
+import { CheckIcon, CloseIcon } from '../../components/ui/icons';
 import { Button } from '../../components/ui/primitives';
 import {
   getThemePresetDefinition,
@@ -64,7 +64,7 @@ export function SettingsModal({
   modelsRefreshing,
   wsSnapshot,
   theme,
-  themePreset = 'classic',
+  themePreset = 'song_zen',
   onProbeWs,
   onForceReconnectWs,
   onRefreshHosts,
@@ -118,9 +118,15 @@ export function SettingsModal({
       <div className="v3-modal-card wide">
         <div className="v3-modal-head">
           <strong style={{ fontSize: 14, color: 'var(--ink)' }}>设置与宿主机控制</strong>
-          <Button type="button" size="sm" variant="ghost" onClick={onClose}>
-            关闭 (Esc)
-          </Button>
+          <button
+            type="button"
+            className="v3-modal-close-btn"
+            title="关闭 (Esc)"
+            aria-label="关闭"
+            onClick={onClose}
+          >
+            <CloseIcon size={15} />
+          </button>
         </div>
 
         <div className="v3-settings-layout">

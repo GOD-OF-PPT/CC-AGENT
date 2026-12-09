@@ -69,7 +69,7 @@ export function TerminalView({
   hosts,
   selectedHostId,
   theme,
-  themePreset = 'classic',
+  themePreset = 'song_zen',
   onSelectHost,
   cwd,
   cwdLabel,

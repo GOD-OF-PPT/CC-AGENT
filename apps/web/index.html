@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#111318" />
+    <meta name="theme-color" content="#faf9f5" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="CC-AGENT" />
@@ -16,15 +16,30 @@
     <script>
       (function () {
         try {
-          var t = localStorage.getItem('cc_theme') === 'light' ? 'light' : 'dark';
-          var p = localStorage.getItem('cc_theme_preset') === 'monochrome' ? 'monochrome' : 'classic';
+          var savedTheme = localStorage.getItem('cc_theme');
+          var t = savedTheme === 'dark' ? 'dark' : 'light';
+          var savedPreset = localStorage.getItem('cc_theme_preset');
+          var p =
+            savedPreset === 'monochrome' || savedPreset === 'classic' || savedPreset === 'song_zen'
+              ? savedPreset
+              : 'song_zen';
           document.documentElement.setAttribute('data-theme', t);
           document.documentElement.setAttribute('data-theme-preset', p);
           var m = document.querySelector('meta[name="theme-color"]');
           if (m) {
             m.setAttribute(
               'content',
-              p === 'monochrome' ? (t === 'light' ? '#ffffff' : '#111111') : t === 'light' ? '#faf6ec' : '#111318'
+              p === 'monochrome'
+                ? t === 'light'
+                  ? '#ffffff'
+                  : '#111111'
+                : p === 'song_zen'
+                  ? t === 'light'
+                    ? '#faf9f5'
+                    : '#111318'
+                  : t === 'light'
+                    ? '#fcf9f2'
+                    : '#111318'
             );
           }
         } catch (e) {}

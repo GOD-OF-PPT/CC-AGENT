@@ -257,7 +257,7 @@ export function RightInspectorDock({
   tasks,
   ws,
   theme,
-  themePreset = 'classic',
+  themePreset = 'song_zen',
   onSelectHost,
   onRefreshDetail,
   onOpenFullDiff,

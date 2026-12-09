@@ -49,8 +49,8 @@ export interface AuthRouterOptions {
 }
 
 const DEFAULT_PREFERENCES = {
-  theme: 'dark',
-  themePreset: 'classic',
+  theme: 'light',
+  themePreset: 'song_zen',
   defaultCloneRootWindows: 'E:/githome',
   defaultCloneRootMac: '/Users/gordon/githome',
   dndEnabled: false,

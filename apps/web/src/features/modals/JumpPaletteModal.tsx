@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CloseIcon,
   CommandIcon,
   FileCodeIcon,
   PlusIcon,
@@ -84,7 +85,7 @@ export function JumpPaletteModal({
   onSetTimelineMode,
   onRefreshModelsAndQuotas,
   onToggleTheme,
-  themePreset = 'classic',
+  themePreset = 'song_zen',
   onToggleThemePreset,
   onSelectThemePreset,
 }: JumpPaletteModalProps) {
@@ -379,7 +380,15 @@ export function JumpPaletteModal({
                   : '搜索会话、工作区文件（支持 path:行号）或命令…'
             }
           />
-          <span className="v3-kbd">ESC</span>
+          <button
+            type="button"
+            className="v3-modal-close-btn"
+            title="关闭 (Esc)"
+            aria-label="关闭"
+            onClick={onClose}
+          >
+            <CloseIcon size={15} />
+          </button>
         </div>
 
         <div className="v3-jump-mode-bar" role="tablist" aria-label="面板筛选模式">

@@ -1,6 +1,6 @@
 import type { ApprovalDecisionKind, HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRightIcon, ShieldIcon } from '../../components/ui/icons';
+import { ChevronRightIcon, CloseIcon, ShieldIcon } from '../../components/ui/icons';
 import { Badge, Button, HarnessBadge } from '../../components/ui/primitives';
 import { QuestionCard } from '../workbench/timeline/StructuredCards';
 import { extractQuestionsFromApproval } from '../workbench/timeline/structuredTools';
@@ -271,9 +271,15 @@ export function ApprovalSheet({
           <strong style={{ color: 'var(--ink)', fontSize: 14.5 }}>
             {approval.category === 'user_question' ? '回答 Agent 提问' : '确认高危操作'}
           </strong>
-          <Button type="button" variant="ghost" size="sm" onClick={onClose}>
-            关闭 <span className="v3-kbd">Esc</span>
-          </Button>
+          <button
+            type="button"
+            className="v3-modal-close-btn"
+            title="关闭 (Esc)"
+            aria-label="关闭"
+            onClick={onClose}
+          >
+            <CloseIcon size={15} />
+          </button>
         </div>
         <ApprovalCard
           approval={approval}

@@ -1,5 +1,6 @@
 import type { HarnessKind, PermissionLevel, WorktreeMode } from '@cc-agent/protocol';
 import { useEffect, useState, type FormEvent } from 'react';
+import { CloseIcon } from '../../components/ui/icons';
 import {
   githubApi,
   projectsApi,
@@ -372,9 +373,15 @@ export function NewTaskModal({
                 : '目标主机当前离线，任务将进入离线排队并在重连后自动派发'}
             </p>
           </div>
-          <Button type="button" variant="ghost" size="sm" onClick={onClose}>
-            关闭
-          </Button>
+          <button
+            type="button"
+            className="v3-modal-close-btn"
+            title="关闭 (Esc)"
+            aria-label="关闭"
+            onClick={onClose}
+          >
+            <CloseIcon size={15} />
+          </button>
         </div>
 
         {error && (

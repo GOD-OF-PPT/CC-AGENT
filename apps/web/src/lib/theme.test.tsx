@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppShell } from '../components/layout/AppShell';
 import { SettingsModal } from '../features/modals/SettingsModal';
 import {
+  DEFAULT_THEME_MODE,
   DEFAULT_THEME_PRESET,
   getDharmaVariant,
   getNextThemePreset,
@@ -26,14 +27,20 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
     document.body.innerHTML = '';
   });
 
-  it('normalizes all 3 independent presets, cycles cleanly, and returns accurate PWA theme-color metadata', () => {
-    expect(DEFAULT_THEME_PRESET).toBe('classic');
+  it('normalizes all 3 independent presets, defaults to Song Zen (light + song_zen), cycles cleanly, and returns accurate PWA theme-color metadata', () => {
+    expect(DEFAULT_THEME_MODE).toBe('light');
+    expect(DEFAULT_THEME_PRESET).toBe('song_zen');
     expect(THEME_PRESETS.map((p) => p.id)).toEqual(['classic', 'song_zen', 'monochrome']);
     expect(normalizeThemePreset('monochrome')).toBe('monochrome');
     expect(normalizeThemePreset('song_zen')).toBe('song_zen');
     expect(normalizeThemePreset('classic')).toBe('classic');
-    expect(normalizeThemePreset('unknown')).toBe('classic');
-    expect(normalizeThemePreset(null)).toBe('classic');
+    expect(normalizeThemePreset('unknown')).toBe('song_zen');
+    expect(normalizeThemePreset(null)).toBe('song_zen');
+
+    const indexHtml = fs.readFileSync(path.resolve(__dirname, '../../index.html'), 'utf8');
+    expect(indexHtml).toContain("var t = savedTheme === 'dark' ? 'dark' : 'light';");
+    expect(indexHtml).toContain(": 'song_zen';");
+    expect(indexHtml).toContain('<meta name="theme-color" content="#faf9f5" />');
 
     expect(getNextThemePreset('classic')).toBe('song_zen');
     expect(getNextThemePreset('song_zen')).toBe('monochrome');
@@ -77,6 +84,11 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
     expect(monoSection).toContain('--primary: #0a0a0a;');
     expect(monoSection).toContain('--primary: #fafafa;');
     expect(monoSection).toContain('background-image: none;');
+
+    // Guard against short user bubble action wrapping/overlap & enforce modal close icon styling
+    expect(css).toMatch(/\.v3-msg-user-foot\s*\{[^}]*width:\s*max-content;/s);
+    expect(css).toMatch(/\.v3-msg-user-foot\s+\.v3-msg-actions\s*\{[^}]*flex-wrap:\s*nowrap;/s);
+    expect(css).toContain('.v3-modal-close-btn');
   });
 
   it('renders all 3 visual theme preset cards in SettingsModal and switches between Scheme A, Scheme B, and Monochrome', () => {
@@ -123,6 +135,12 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
         />,
       );
     });
+
+    const closeBtn = container.querySelector('.v3-modal-head .v3-modal-close-btn') as HTMLButtonElement | null;
+    expect(closeBtn).toBeTruthy();
+    expect(closeBtn?.getAttribute('aria-label')).toBe('关闭');
+    expect(closeBtn?.querySelector('svg')).toBeTruthy();
+    expect(closeBtn?.textContent?.trim()).toBe('');
 
     const cards = Array.from(container.querySelectorAll('.v6-theme-card')) as HTMLButtonElement[];
     expect(cards).toHaveLength(3);

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { FileTextIcon } from '../../../components/ui/icons';
+import { CloseIcon, FileTextIcon } from '../../../components/ui/icons';
 import { Button } from '../../../components/ui/primitives';
 
 export interface TextPreviewTarget {
@@ -62,9 +62,15 @@ export function TextPreviewModal({
             >
               {copied ? '已复制' : '复制全文'}
             </Button>
-            <Button type="button" size="sm" variant="ghost" onClick={onClose}>
-              关闭 (Esc)
-            </Button>
+            <button
+              type="button"
+              className="v3-modal-close-btn"
+              title="关闭 (Esc)"
+              aria-label="关闭"
+              onClick={onClose}
+            >
+              <CloseIcon size={15} />
+            </button>
           </div>
         </div>
         {target.truncated && (

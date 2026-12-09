@@ -15,6 +15,7 @@ import {
 } from 'react';
 import {
   CheckIcon,
+  CloseIcon,
   EditPenIcon,
   FileTextIcon,
   FolderIcon,
@@ -290,7 +291,7 @@ export function WorkbenchPage({
   wsSnapshot,
   onForceReconnectWs,
   theme,
-  themePreset = 'classic',
+  themePreset = 'song_zen',
   onSelectHost,
   onRefreshModels,
   onSelectSession,
@@ -312,9 +313,7 @@ export function WorkbenchPage({
   const [checkpoints, setCheckpoints] = useState<ThreadCheckpointItem[]>([]);
   const [rewindRequestSeq, setRewindRequestSeq] = useState(0);
   const [requestedTurnSeq, setRequestedTurnSeq] = useState<{ turnSeq: number; seq: number } | null>(null);
-  const [inspectorOpen, setInspectorOpen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth > 920 : true,
-  );
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
   const [dockWidth, setDockWidth] = useState<number>(loadSavedDockWidth);
   const [dockWide, setDockWide] = useState(false);
@@ -2865,9 +2864,15 @@ export function WorkbenchPage({
               <span className="mono" style={{ fontSize: 12, color: 'var(--ink)' }}>
                 {lightbox.alt || '图片预览'}
               </span>
-              <Button type="button" size="sm" variant="ghost" onClick={() => setLightbox(null)}>
-                关闭 (Esc)
-              </Button>
+              <button
+                type="button"
+                className="v3-modal-close-btn"
+                title="关闭 (Esc)"
+                aria-label="关闭"
+                onClick={() => setLightbox(null)}
+              >
+                <CloseIcon size={15} />
+              </button>
             </div>
             <img src={lightbox.src} alt={lightbox.alt || 'preview'} className="cc-lightbox-img" />
           </div>

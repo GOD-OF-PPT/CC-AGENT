@@ -1,6 +1,7 @@
 import type { GitDiffFile } from '@cc-agent/protocol';
 import { useEffect, useRef, useState } from 'react';
 import { tasksApi, type DiffCommentItem, type TaskItem } from '../../lib/api';
+import { CloseIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, Card } from '../../components/ui/primitives';
 
 interface DiffReviewViewProps {
@@ -414,9 +415,15 @@ export function DiffReviewView({ task, comments, onRefresh, onBack }: DiffReview
                   {task.branchName || 'HEAD'} → {task.baseBranch}
                 </p>
               </div>
-              <Button type="button" variant="ghost" size="sm" onClick={() => setPrDraftOpen(false)}>
-                关闭
-              </Button>
+              <button
+                type="button"
+                className="v3-modal-close-btn"
+                title="关闭 (Esc)"
+                aria-label="关闭"
+                onClick={() => setPrDraftOpen(false)}
+              >
+                <CloseIcon size={15} />
+              </button>
             </div>
             <label className="cc-field">
               <span className="cc-label">PR 标题</span>

@@ -16,7 +16,8 @@ export interface ThemePresetDefinition {
 }
 
 export const THEME_PRESET_STORAGE_KEY = 'cc_theme_preset';
-export const DEFAULT_THEME_PRESET: ThemePreset = 'classic';
+export const DEFAULT_THEME_MODE: ThemeMode = 'light';
+export const DEFAULT_THEME_PRESET: ThemePreset = 'song_zen';
 
 export const THEME_PRESETS: readonly ThemePresetDefinition[] = [
   {
@@ -59,8 +60,9 @@ export const THEME_PRESETS: readonly ThemePresetDefinition[] = [
 
 export function normalizeThemePreset(value: unknown): ThemePreset {
   if (value === 'monochrome') return 'monochrome';
+  if (value === 'classic') return 'classic';
   if (value === 'song_zen') return 'song_zen';
-  return 'classic';
+  return DEFAULT_THEME_PRESET;
 }
 
 export function getNextThemePreset(current: ThemePreset): ThemePreset {
@@ -78,7 +80,11 @@ export function getDharmaVariant(preset: ThemePreset): DharmaVariant {
 }
 
 export function getThemePresetDefinition(preset: ThemePreset): ThemePresetDefinition {
-  return THEME_PRESETS.find((item) => item.id === preset) ?? THEME_PRESETS[0]!;
+  return (
+    THEME_PRESETS.find((item) => item.id === preset) ??
+    THEME_PRESETS.find((item) => item.id === DEFAULT_THEME_PRESET) ??
+    THEME_PRESETS[0]!
+  );
 }
 
 export function getThemeColorMeta(theme: ThemeMode, preset: ThemePreset): string {
