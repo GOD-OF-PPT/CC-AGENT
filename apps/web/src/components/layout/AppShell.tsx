@@ -529,8 +529,8 @@ export function AppShell({
             type="button"
             className="v4-rail-icon-btn"
             onClick={onToggleTheme}
-            title={theme === 'dark' ? '切换为温润浅色主题' : '切换为曜石深色主题'}
-            aria-label={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+            title={theme === 'dark' ? '切换为宋韵古风主题（明亮）' : '切换为玄漆夜读主题（深色）'}
+            aria-label={theme === 'dark' ? '切换宋韵古风主题' : '切换玄漆深色主题'}
           >
             {theme === 'dark' ? <SunIcon size={13} /> : <MoonIcon size={13} />}
           </button>

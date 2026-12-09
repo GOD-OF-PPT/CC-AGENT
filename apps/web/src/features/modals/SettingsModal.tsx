@@ -349,17 +349,17 @@ export function SettingsModal({
             {tab === 'appearance' && (
               <>
                 <div>
-                  <div className="v3-settings-group-title">外观与快捷键（Monochrome &amp; Quiet）</div>
+                  <div className="v3-settings-group-title">外观与快捷键（宋韵古风 · 玄漆夜读）</div>
                   <div className="v3-settings-group">
                     <div className="v3-settings-row">
                       <div>
-                        <div style={{ fontWeight: 500, color: 'var(--ink)' }}>单色克制主题</div>
+                        <div style={{ fontWeight: 500, color: 'var(--ink)' }}>日夜双境主题</div>
                         <div style={{ fontSize: 12, color: 'var(--quiet)', marginTop: 2 }}>
-                          石墨深色与锌白浅色双主题同级打磨，彩色仅用于状态与 Diff 增删。
+                          宋韵宣纸古风（明亮）与玄漆松烟夜读（深色）双境同级打磨，朱青点睛、久读不倦。
                         </div>
                       </div>
                       <Button type="button" size="sm" onClick={onToggleTheme}>
-                        当前：{theme === 'dark' ? '深色' : '浅色'} · 切换
+                        当前：{theme === 'dark' ? '玄漆深色' : '宋韵古风'} · 切换
                       </Button>
                     </div>
                     <div className="v3-settings-row">

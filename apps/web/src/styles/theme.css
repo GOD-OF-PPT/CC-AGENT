@@ -1,31 +1,31 @@
 /* CC-AGENT v4 Studio Craft Design System — Graphite Precision (Dark) & Warm Editorial Paper (Light) */
 :root {
   color-scheme: dark;
-  --shell-frame: #080a0e;
-  --rail: #0b0e14;
-  --bg: #141923;
-  --surface: #19202c;
-  --raised: #202837;
-  --well: #0b0f16;
-  --composer-bg: #1a212e;
-  --dock-bg: #0d1118;
-  --user-bubble-bg: #1e273a;
-  --user-bubble-border: rgba(110, 123, 242, 0.30);
-  --hover: rgba(255, 255, 255, 0.055);
-  --active: rgba(255, 255, 255, 0.095);
-  --line: rgba(255, 255, 255, 0.096);
-  --hair: rgba(255, 255, 255, 0.062);
-  --line-strong: rgba(255, 255, 255, 0.165);
-  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.075);
+  --shell-frame: #0a0b0e;
+  --rail: #0e1014;
+  --bg: #15181f;
+  --surface: #1b1f28;
+  --raised: #222733;
+  --well: #0b0d12;
+  --composer-bg: #1b202b;
+  --dock-bg: #101318;
+  --user-bubble-bg: #1f2432;
+  --user-bubble-border: rgba(117, 130, 242, 0.30);
+  --hover: rgba(246, 245, 242, 0.055);
+  --active: rgba(246, 245, 242, 0.095);
+  --line: rgba(246, 245, 242, 0.096);
+  --hair: rgba(246, 245, 242, 0.062);
+  --line-strong: rgba(246, 245, 242, 0.165);
+  --specular: inset 0 1px 0 rgba(255, 253, 248, 0.075);
 
-  --ink: #f8fafc;
-  --text: #dce4f0;
-  --dim: #8c9ab0;
-  --quiet: #5e6b80;
+  --ink: #f6f5f2;
+  --text: #dcdad5;
+  --dim: #918e88;
+  --quiet: #63605b;
 
-  --scroll-thumb-rest: rgba(255, 255, 255, 0.10);
-  --scroll-thumb-hover: rgba(255, 255, 255, 0.24);
-  --scroll-thumb-active: rgba(255, 255, 255, 0.38);
+  --scroll-thumb-rest: rgba(246, 245, 242, 0.10);
+  --scroll-thumb-hover: rgba(246, 245, 242, 0.24);
+  --scroll-thumb-active: rgba(246, 245, 242, 0.38);
 
   --accent: #6e7bf2;
   --accent-solid: #5865f2;
@@ -78,6 +78,7 @@
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238592a6' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
 
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-serif: 'Songti SC', 'STSong', 'Noto Serif CJK SC', 'Source Han Serif SC', 'FZShuSong-Z01', 'SimSun', Georgia, serif;
   --font-mono: 'SF Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --radius-sm: 6px;
@@ -96,76 +97,77 @@
 
 [data-theme='light'],
 .light {
+  /* Song Literati Guofeng (宋韵书斋 · 宣纸徽墨 · 朱砂钤印 · 汝窑天青) */
   color-scheme: light;
-  --shell-frame: #ebe5dc;
-  --rail: #ebe5dc;
-  --bg: #ffffff;
-  --surface: #f7f3ec;
-  --raised: #ffffff;
-  --well: #f0ebe1;
-  --composer-bg: #ffffff;
-  --dock-bg: #f3efe7;
-  --user-bubble-bg: #ede5d7;
-  --user-bubble-border: rgba(201, 100, 66, 0.25);
-  --hover: rgba(28, 25, 23, 0.055);
-  --active: rgba(28, 25, 23, 0.09);
-  --line: rgba(28, 25, 23, 0.108);
-  --hair: rgba(28, 25, 23, 0.068);
-  --line-strong: rgba(28, 25, 23, 0.18);
-  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --shell-frame: #e5dec9;
+  --rail: #e5dec9;
+  --bg: #faf6ec;
+  --surface: #f3ecd9;
+  --raised: #fffdf7;
+  --well: #eae2cc;
+  --composer-bg: #fffdf7;
+  --dock-bg: #efe8d5;
+  --user-bubble-bg: #ede3c8;
+  --user-bubble-border: rgba(184, 59, 43, 0.28);
+  --hover: rgba(46, 35, 24, 0.055);
+  --active: rgba(46, 35, 24, 0.092);
+  --line: rgba(46, 35, 24, 0.125);
+  --hair: rgba(46, 35, 24, 0.078);
+  --line-strong: rgba(46, 35, 24, 0.21);
+  --specular: inset 0 1px 0 rgba(255, 253, 248, 0.86);
 
-  --ink: #141210;
-  --text: #262320;
-  --dim: #5c5650;
-  --quiet: #867f78;
+  --ink: #1e1915;
+  --text: #322a24;
+  --dim: #625648;
+  --quiet: #8b7e6d;
 
-  --scroll-thumb-rest: rgba(28, 25, 23, 0.11);
-  --scroll-thumb-hover: rgba(28, 25, 23, 0.26);
-  --scroll-thumb-active: rgba(28, 25, 23, 0.42);
+  --scroll-thumb-rest: rgba(62, 48, 34, 0.13);
+  --scroll-thumb-hover: rgba(62, 48, 34, 0.28);
+  --scroll-thumb-active: rgba(184, 59, 43, 0.48);
 
-  --accent: #c96442;
-  --accent-solid: #c96442;
-  --accent-soft: rgba(201, 100, 66, 0.10);
-  --accent-border: rgba(201, 100, 66, 0.26);
+  --accent: #b83b2b;
+  --accent-solid: #a33224;
+  --accent-soft: rgba(184, 59, 43, 0.10);
+  --accent-border: rgba(184, 59, 43, 0.30);
 
-  --primary: #1c1917;
-  --primary-hover: #292524;
-  --on-primary: #fffdf9;
+  --primary: #b83b2b;
+  --primary-hover: #9e2f21;
+  --on-primary: #fffdf7;
 
-  --blue: #c96442;
-  --bluewash: rgba(201, 100, 66, 0.09);
-  --blueborder: rgba(201, 100, 66, 0.24);
+  --blue: #356a72;
+  --bluewash: rgba(53, 106, 114, 0.10);
+  --blueborder: rgba(53, 106, 114, 0.28);
 
-  --amber: #b45309;
-  --amberwash: rgba(180, 83, 9, 0.10);
-  --amberline: rgba(180, 83, 9, 0.28);
-  --green: #2e7d5b;
-  --greenwash: rgba(46, 125, 91, 0.10);
-  --red: #b91c1c;
-  --redwash: rgba(185, 28, 28, 0.08);
-  --purple: #6d28d9;
-  --offline: #78716c;
+  --amber: #a66316;
+  --amberwash: rgba(166, 99, 22, 0.11);
+  --amberline: rgba(166, 99, 22, 0.30);
+  --green: #2d6b4f;
+  --greenwash: rgba(45, 107, 79, 0.10);
+  --red: #a42424;
+  --redwash: rgba(164, 36, 36, 0.09);
+  --purple: #634078;
+  --offline: #8b7e6d;
 
-  --sec-bg: #faf6ee;
-  --sec-border: rgba(201, 100, 66, 0.28);
-  --sec-header-bg: rgba(201, 100, 66, 0.08);
+  --sec-bg: #f6eedc;
+  --sec-border: rgba(166, 99, 22, 0.36);
+  --sec-header-bg: rgba(166, 99, 22, 0.10);
 
-  --harness-cl-bg: rgba(201, 100, 66, 0.11);
-  --harness-cl-fg: #a4492b;
-  --harness-co-bg: rgba(28, 25, 23, 0.065);
-  --harness-co-fg: #292524;
-  --harness-dr-bg: rgba(180, 83, 9, 0.10);
-  --harness-dr-fg: #92400e;
-  --harness-an-bg: rgba(124, 58, 237, 0.10);
-  --harness-an-fg: #6d28d9;
+  --harness-cl-bg: rgba(181, 70, 46, 0.11);
+  --harness-cl-fg: #a13a24;
+  --harness-co-bg: rgba(45, 89, 115, 0.11);
+  --harness-co-fg: #26516b;
+  --harness-dr-bg: rgba(150, 87, 23, 0.11);
+  --harness-dr-fg: #874b10;
+  --harness-an-bg: rgba(99, 64, 120, 0.11);
+  --harness-an-fg: #5b3870;
 
-  --shadow-xs: 0 1px 2px rgba(28, 25, 23, 0.05);
-  --shadow-sheet: 0 2px 16px rgba(28, 25, 23, 0.045), 0 1px 2px rgba(28, 25, 23, 0.03);
-  --shadow-pod: 0 12px 32px -12px rgba(28, 25, 23, 0.12), 0 2px 6px rgba(28, 25, 23, 0.04);
-  --shadow-floating: 0 18px 42px -10px rgba(28, 25, 23, 0.16), 0 0 0 1px rgba(28, 25, 23, 0.08);
-  --scrim: rgba(28, 25, 23, 0.34);
+  --shadow-xs: 0 1px 2px rgba(58, 44, 28, 0.06);
+  --shadow-sheet: 0 6px 24px -6px rgba(58, 44, 28, 0.10), 0 1px 3px rgba(58, 44, 28, 0.05);
+  --shadow-pod: 0 12px 32px -10px rgba(58, 44, 28, 0.14), 0 2px 6px rgba(58, 44, 28, 0.05);
+  --shadow-floating: 0 18px 42px -10px rgba(58, 44, 28, 0.18), 0 0 0 1px rgba(46, 35, 24, 0.11);
+  --scrim: rgba(30, 25, 21, 0.36);
 
-  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2378716c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23625648' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
 }
 
 *,
@@ -9929,6 +9931,142 @@ select.cc-input.v4-kanban-select {
   border-radius: 12px;
   border-color: var(--line);
   box-shadow: var(--specular), var(--shadow-xs);
+}
+
+/* ---------- E. Guofeng (宋韵书斋 · 宣纸朱砂) Classical Art Direction ---------- */
+[data-theme='light'] .v4-brand-title,
+.light .v4-brand-title,
+[data-theme='light'] .cc-session-title,
+.light .cc-session-title,
+[data-theme='light'] .cc-md-heading.h-lv1,
+.light .cc-md-heading.h-lv1,
+[data-theme='light'] .cc-md-heading.h-lv2,
+.light .cc-md-heading.h-lv2,
+[data-theme='light'] .cc-md-heading.h-lv3,
+.light .cc-md-heading.h-lv3,
+[data-theme='light'] .v4-kanban-title,
+.light .v4-kanban-title,
+[data-theme='light'] .cc-new-hero-card h1,
+.light .cc-new-hero-card h1,
+[data-theme='light'] .cc-new-hero-card h2,
+.light .cc-new-hero-card h2,
+[data-theme='light'] .v3-modal-head h2,
+.light .v3-modal-head h2,
+[data-theme='light'] .v3-modal-head h3,
+.light .v3-modal-head h3 {
+  font-family: var(--font-serif);
+  letter-spacing: 0.018em;
+}
+
+/* Cinnabar square seal-stamp brand emblem (朱文方印) & primary CTA */
+[data-theme='light'] .v4-brand-mark,
+.light .v4-brand-mark {
+  border-radius: 4px;
+  background: #b83b2b;
+  color: #fffdf7;
+  box-shadow:
+    inset 0 0 0 1.5px rgba(255, 250, 240, 0.46),
+    0 1px 3px rgba(140, 36, 22, 0.24);
+}
+
+[data-theme='light'] .cc-btn-primary,
+.light .cc-btn-primary {
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 250, 240, 0.26),
+    0 1px 3px rgba(140, 36, 22, 0.22);
+}
+
+/* Song woodblock double-hairline scroll sheet & distant ink-wash mountain atmosphere */
+[data-theme='light'] .v3-workspace-card,
+.light .v3-workspace-card {
+  border-radius: 11px;
+  border: 1px solid rgba(46, 35, 24, 0.19);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 253, 247, 0.78),
+    0 6px 24px -6px rgba(58, 44, 28, 0.10);
+}
+
+[data-theme='light'] .v3-timeline-scroll,
+.light .v3-timeline-scroll {
+  background-color: var(--bg);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='520' height='210' viewBox='0 0 520 210'%3E%3Cdefs%3E%3ClinearGradient id='m1' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%233d3328' stop-opacity='0.065'/%3E%3Cstop offset='1' stop-color='%233d3328' stop-opacity='0'/%3E%3C/linearGradient%3E%3ClinearGradient id='m2' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23356a72' stop-opacity='0.055'/%3E%3Cstop offset='1' stop-color='%23356a72' stop-opacity='0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='446' cy='48' r='16' fill='%23b83b2b' fill-opacity='0.055'/%3E%3Cpath d='M90 155 Q175 88 245 124 T395 66 Q455 44 520 92 L520 210 L90 210 Z' fill='url(%23m2)'/%3E%3Cpath d='M160 175 Q245 112 315 138 T460 88 Q492 78 520 105 L520 210 L160 210 Z' fill='url(%23m1)'/%3E%3Cpath d='M260 142 Q335 128 415 142 T520 132' fill='none' stroke='%23faf6ec' stroke-width='10' stroke-opacity='0.55' stroke-linecap='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0 top 0;
+  background-size: 520px 210px;
+}
+
+[data-theme='light'] .cc-session-bar,
+.light .cc-session-bar {
+  background: color-mix(in srgb, #faf6ec 90%, #efe8d5 10%);
+  border-bottom: 1px solid rgba(46, 35, 24, 0.13);
+}
+
+/* Ru-Kiln Celadon jade file chips (汝窑天青玉牌 · 朱青相映) */
+[data-theme='light'] .cc-md-file-chip,
+.light .cc-md-file-chip {
+  background: rgba(53, 106, 114, 0.09);
+  border-color: rgba(53, 106, 114, 0.28);
+  color: #28565e;
+}
+
+[data-theme='light'] .cc-md-file-chip:hover,
+.light .cc-md-file-chip:hover {
+  background: rgba(53, 106, 114, 0.16);
+  border-color: #356a72;
+  color: #1d4349;
+}
+
+/* Song scroll chapter rubric on H2 (朱砂卷首竖签 + 朱丝细线) */
+[data-theme='light'] .cc-md-heading.h-lv2,
+.light .cc-md-heading.h-lv2 {
+  position: relative;
+  padding-left: 11px;
+  border-bottom: 1px solid rgba(184, 59, 43, 0.18);
+}
+
+[data-theme='light'] .cc-md-heading.h-lv2::before,
+.light .cc-md-heading.h-lv2::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 1.5px;
+  background: #b83b2b;
+}
+
+[data-theme='light'] .cc-md-quote,
+.light .cc-md-quote {
+  border-left: 2.5px solid rgba(184, 59, 43, 0.45);
+  background: #f3ecd9;
+}
+
+/* Classical marginalia user turn card & cinnabar bookmark selected thread */
+[data-theme='light'] .v3-msg-user,
+.light .v3-msg-user {
+  border-radius: 12px 12px 3px 12px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 253, 247, 0.65),
+    0 1px 3px rgba(58, 44, 28, 0.06);
+}
+
+[data-theme='light'] .v3-thread-row.selected,
+.light .v3-thread-row.selected {
+  border-radius: 7px;
+}
+
+[data-theme='light'] .v3-thread-row.selected::before,
+.light .v3-thread-row.selected::before {
+  width: 3px;
+  border-radius: 1.5px;
+  background: #b83b2b;
+}
+
+[data-theme='light'] .cc-composer-pod,
+.light .cc-composer-pod {
+  border-radius: 13px;
+  border-color: rgba(46, 35, 24, 0.16);
 }
 
 /* ==========================================================================
