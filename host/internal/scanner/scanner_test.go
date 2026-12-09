@@ -209,3 +209,91 @@ func TestScanCodexSkipsOrphansUsesRolloutMtimeAndDiscoversUnindexed(t *testing.T
 		t.Fatalf("unexpected unindexed session metadata: %+v", unindexed)
 	}
 }
+
+func TestScanCodexTurnLifecycleAndSkipsEmptyDroidProbe(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("CC_SCAN_HOME", fakeHome)
+
+	codexDir := filepath.Join(fakeHome, ".codex")
+	sessDir := filepath.Join(codexDir, "sessions", "2026", "12", "09")
+	_ = os.MkdirAll(sessDir, 0o755)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	agedMod := now.Add(-12 * time.Minute)
+	recentEvent := now.Add(-4 * time.Minute)
+	freshMod := now.Add(-5 * time.Second)
+
+	runningID := "01a25900-1111-7222-8333-aaaaaaaaaaaa"
+	finishedID := "01a25900-2222-7222-8333-bbbbbbbbbbbb"
+
+	_ = os.WriteFile(
+		filepath.Join(codexDir, "session_index.jsonl"),
+		[]byte(
+			`{"id":"`+runningID+`","thread_name":"Long Reasoning Turn","updated_at":"`+agedMod.Format(time.RFC3339)+`"}`+"\n"+
+				`{"id":"`+finishedID+`","thread_name":"Just Finished Turn","updated_at":"`+agedMod.Format(time.RFC3339)+`"}`+"\n",
+		),
+		0o644,
+	)
+
+	// Mid-turn Codex session: Windows-like stale ModTime (12m ago), tail event 4m ago with task_started -> ActiveWriting=true
+	runningPath := filepath.Join(sessDir, "rollout-2026-12-09T10-00-00-"+runningID+".jsonl")
+	_ = os.WriteFile(
+		runningPath,
+		[]byte(
+			`{"timestamp":"`+agedMod.Format(time.RFC3339)+`","type":"session_meta","payload":{"cwd":"E:\\githome\\jx3-brain"}}`+"\n"+
+				`{"timestamp":"`+recentEvent.Format(time.RFC3339)+`","type":"event_msg","payload":{"type":"task_started"}}`+"\n",
+		),
+		0o644,
+	)
+	_ = os.Chtimes(runningPath, agedMod, agedMod)
+
+	// Completed Codex session: fresh ModTime (5s ago) but ends with task_complete -> ActiveWriting=false immediately
+	finishedPath := filepath.Join(sessDir, "rollout-2026-12-09T10-10-00-"+finishedID+".jsonl")
+	_ = os.WriteFile(
+		finishedPath,
+		[]byte(
+			`{"timestamp":"`+agedMod.Format(time.RFC3339)+`","type":"session_meta","payload":{"cwd":"E:\\githome\\jx3-brain"}}`+"\n"+
+				`{"timestamp":"`+agedMod.Format(time.RFC3339)+`","type":"event_msg","payload":{"type":"task_started"}}`+"\n"+
+				`{"timestamp":"`+freshMod.Format(time.RFC3339)+`","type":"event_msg","payload":{"type":"task_complete"}}`+"\n",
+		),
+		0o644,
+	)
+	_ = os.Chtimes(finishedPath, freshMod, freshMod)
+
+	// Empty Droid "New Session" probe file -> MUST be skipped
+	droidDir := filepath.Join(fakeHome, ".factory", "sessions", "-E-githome")
+	_ = os.MkdirAll(droidDir, 0o755)
+	_ = os.WriteFile(
+		filepath.Join(droidDir, "empty-probe.jsonl"),
+		[]byte(`{"type":"session_start","title":"New Session","cwd":"E:/githome"}`+"\n"),
+		0o644,
+	)
+
+	items := ScanAll()
+	byID := map[string]protocol.ExternalSessionSummary{}
+	for _, it := range items {
+		byID[it.ExternalId] = it
+	}
+
+	if _, exists := byID["empty-probe"]; exists {
+		t.Fatalf("empty Droid New Session probe should be skipped")
+	}
+	runItem, ok := byID[runningID]
+	if !ok {
+		t.Fatalf("missing running codex session %s", runningID)
+	}
+	if !runItem.ActiveWriting {
+		t.Fatalf("expected mid-turn codex session with task_started to have ActiveWriting=true")
+	}
+	if runItem.UpdatedAt != recentEvent.Format(time.RFC3339) {
+		t.Fatalf("expected UpdatedAt advanced from tail event (%s), got %s", recentEvent.Format(time.RFC3339), runItem.UpdatedAt)
+	}
+
+	finItem, ok := byID[finishedID]
+	if !ok {
+		t.Fatalf("missing finished codex session %s", finishedID)
+	}
+	if finItem.ActiveWriting {
+		t.Fatalf("expected codex session ending in task_complete to have ActiveWriting=false immediately")
+	}
+}

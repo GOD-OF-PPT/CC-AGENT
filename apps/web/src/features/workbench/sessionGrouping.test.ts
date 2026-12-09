@@ -205,15 +205,62 @@ describe('sessionGrouping unified Thread model & Jump Palette ranking', () => {
     expect(buckets.map((b) => b.key)).toEqual([
       'needs_you',
       'pinned',
-      'active',
       'working',
+      'active',
       'snoozed',
       'settled',
     ]);
     expect(buckets[0]!.rows.map((r) => r.id)).toEqual(['t-approve']);
     expect(buckets[1]!.rows.map((r) => r.id)).toEqual(['t-pin-1', 't-pin-2']);
-    expect(buckets[3]!.rows.map((r) => r.id)).toEqual(['t-run']);
+    expect(buckets[2]!.rows.map((r) => r.id)).toEqual(['t-run']);
+    expect(buckets[3]!.rows.map((r) => r.id)).toEqual(['t-idle']);
     expect(buckets[4]!.rows.map((r) => r.id)).toEqual(['t-snoozed']);
+  });
+
+  it('surfaces activeWriting external Codex sessions in working above active and skips empty Droid New Session probes', () => {
+    const exts: ExternalSessionItem[] = [
+      {
+        id: 'ext_codex_live',
+        hostId: 'h_1',
+        harness: 'codex',
+        externalId: 'codex-live-1',
+        title: '剑网3项目大脑跨部门调用需求',
+        cwd: 'E:\\githome\\CC-AGENT',
+        updatedAt: '2026-12-09T02:30:00Z',
+        activeWriting: true,
+        syncedAt: '2026-12-09T02:30:00Z',
+      },
+      {
+        id: 'ext_codex_idle',
+        hostId: 'h_1',
+        harness: 'codex',
+        externalId: 'codex-idle-1',
+        title: '历史空闲会话',
+        cwd: 'E:\\githome\\CC-AGENT',
+        updatedAt: '2026-12-09T01:00:00Z',
+        activeWriting: false,
+        syncedAt: '2026-12-09T02:30:00Z',
+      },
+      {
+        id: 'ext_droid_probe',
+        hostId: 'h_1',
+        harness: 'droid',
+        externalId: 'droid-empty-probe',
+        title: 'New Session',
+        cwd: 'E:/githome',
+        updatedAt: '2026-12-09T02:31:00Z',
+        activeWriting: false,
+        snippet: null,
+        syncedAt: '2026-12-09T02:31:00Z',
+      },
+    ];
+    const unified = buildUnifiedSessions([], exts, PROJECTS);
+    expect(unified.map((u) => u.id)).toEqual(['ext_codex_live', 'ext_codex_idle']);
+    const buckets = partitionLifecycleBuckets(unified, Date.parse('2026-12-09T02:32:00Z'));
+    expect(buckets.map((b) => b.key)).toEqual(['working', 'active']);
+    expect(buckets[0]!.label).toBe('运行中');
+    expect(buckets[0]!.rows.map((r) => r.id)).toEqual(['ext_codex_live']);
+    expect(buckets[1]!.rows.map((r) => r.id)).toEqual(['ext_codex_idle']);
   });
 
   it('auto-wakes snoozed threads on waiting_approval or failed status', () => {

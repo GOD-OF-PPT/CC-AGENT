@@ -458,20 +458,24 @@ pre,
   flex-shrink: 0;
 }
 
-.cc-dot-online {
+.cc-dot-online,
+.cc-dot.online {
   background: var(--green);
   box-shadow: 0 0 0 2px var(--greenwash);
 }
 
-.cc-dot-offline {
+.cc-dot-offline,
+.cc-dot.offline {
   background: var(--offline);
 }
 
-.cc-dot-amber {
+.cc-dot-amber,
+.cc-dot.amber {
   background: var(--amber);
 }
 
-.cc-dot-red {
+.cc-dot-red,
+.cc-dot.red {
   background: var(--red);
 }
 
@@ -3193,13 +3197,21 @@ pre,
   margin-top: 1px;
 }
 
+.v3-thread-glyph .cc-dot-offline,
+.v3-thread-glyph .cc-dot.offline {
+  width: 6px;
+  height: 6px;
+  opacity: 0.42;
+}
+
 .v3-spinner {
-  width: 11px;
-  height: 11px;
+  width: 12px;
+  height: 12px;
   border-radius: 99px;
-  border: 1.5px solid var(--line-strong);
-  border-top-color: var(--dim);
-  animation: v3-spin 0.9s linear infinite;
+  border: 1.6px solid color-mix(in srgb, var(--accent) 24%, var(--line));
+  border-top-color: var(--accent);
+  flex-shrink: 0;
+  animation: v3-spin 0.85s linear infinite;
 }
 
 @keyframes v3-spin {

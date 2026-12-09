@@ -17,7 +17,10 @@ import (
 	"cc-agent/host/internal/redact"
 )
 
-const activeWriteWindow = 60 * time.Second
+const (
+	activeWriteWindow      = 60 * time.Second
+	codexTurnLivenessWindow = 30 * time.Minute
+)
 
 func resolveBaseHome() string {
 	if env := strings.TrimSpace(os.Getenv("CC_SCAN_HOME")); env != "" {
@@ -44,8 +47,8 @@ func ScanAll() []protocol.ExternalSessionSummary {
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].UpdatedAt > out[j].UpdatedAt
 	})
-	if len(out) > 500 {
-		out = out[:500]
+	if len(out) > 1000 {
+		out = out[:1000]
 	}
 	return out
 }
@@ -170,6 +173,7 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 		if hasMeta && !meta.updatedAt.IsZero() && meta.updatedAt.After(upd) {
 			upd = meta.updatedAt
 		}
+		upd, activeWriting := inspectCodexRolloutState(filePath, upd, now)
 		title := ""
 		cwd := ""
 		if hasMeta {
@@ -194,11 +198,107 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 			Title:         redact.String(truncate(title, 120)),
 			Cwd:           cwd,
 			UpdatedAt:     upd.Format(time.RFC3339),
-			ActiveWriting: now.Sub(upd) < activeWriteWindow,
+			ActiveWriting: activeWriting,
 			FilePath:      filePath,
 		})
 	}
 	return out
+}
+
+// inspectCodexRolloutState reads the tail (up to 64KB) of a Codex rollout JSONL file
+// using an open handle (bypassing stale Windows NTFS directory ModTime on active handles)
+// to extract the latest event timestamp and turn lifecycle state (task_started vs task_complete/turn_aborted).
+func inspectCodexRolloutState(filePath string, baseUpd time.Time, now time.Time) (time.Time, bool) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return baseUpd, now.Sub(baseUpd) < activeWriteWindow
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return baseUpd, now.Sub(baseUpd) < activeWriteWindow
+	}
+	upd := baseUpd
+	if mt := st.ModTime().UTC(); mt.After(upd) {
+		upd = mt
+	}
+
+	const tailCap int64 = 64 * 1024
+	size := st.Size()
+	if size > tailCap {
+		_, _ = f.Seek(size-tailCap, io.SeekStart)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, tailCap))
+	if err != nil || len(raw) == 0 {
+		return upd, now.Sub(upd) < activeWriteWindow
+	}
+	text := string(raw)
+	if size > tailCap {
+		if idx := strings.IndexByte(text, '\n'); idx >= 0 && idx+1 < len(text) {
+			text = text[idx+1:]
+		}
+	}
+
+	seenLifecycle := false
+	inTurn := false
+	var lastEventTS time.Time
+
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var row struct {
+			Timestamp string `json:"timestamp"`
+			Type      string `json:"type"`
+			Payload   struct {
+				Type string `json:"type"`
+				Role string `json:"role"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal([]byte(trimmed), &row) != nil {
+			continue
+		}
+		var lineTS time.Time
+		if row.Timestamp != "" {
+			if t, terr := time.Parse(time.RFC3339Nano, row.Timestamp); terr == nil {
+				lineTS = t.UTC()
+			} else if t, terr := time.Parse(time.RFC3339, row.Timestamp); terr == nil {
+				lineTS = t.UTC()
+			}
+			if !lineTS.IsZero() && lineTS.After(lastEventTS) {
+				lastEventTS = lineTS
+			}
+		}
+		switch row.Type {
+		case "event_msg":
+			switch row.Payload.Type {
+			case "task_started", "turn_started":
+				seenLifecycle = true
+				inTurn = true
+			case "task_complete", "turn_aborted", "turn_complete":
+				seenLifecycle = true
+				inTurn = false
+			}
+		case "turn_context":
+			if !inTurn && !lineTS.IsZero() && now.Sub(lineTS) < activeWriteWindow {
+				inTurn = true
+			}
+		case "response_item":
+			if row.Payload.Role == "user" && !inTurn && !lineTS.IsZero() && now.Sub(lineTS) < activeWriteWindow {
+				inTurn = true
+			}
+		}
+	}
+
+	if !lastEventTS.IsZero() && lastEventTS.After(upd) {
+		upd = lastEventTS
+	}
+	if seenLifecycle {
+		return upd, inTurn && now.Sub(upd) < codexTurnLivenessWindow
+	}
+	return upd, now.Sub(upd) < activeWriteWindow
 }
 
 func scanClaude(home string, now time.Time) []protocol.ExternalSessionSummary {
@@ -255,6 +355,9 @@ func scanDroid(home string, now time.Time) []protocol.ExternalSessionSummary {
 		}
 		extID := strings.TrimSuffix(strings.TrimSuffix(d.Name(), ".jsonl"), ".json")
 		title, cwd := peekJSONLTitleAndCwd(p, "Droid Session "+shortID(extID))
+		if isEmptyDroidProbeFile(p, title, info.Size()) {
+			return nil
+		}
 		mod := info.ModTime().UTC()
 		out = append(out, protocol.ExternalSessionSummary{
 			Harness:       protocol.HarnessKindDroid,
@@ -268,6 +371,41 @@ func scanDroid(home string, now time.Time) []protocol.ExternalSessionSummary {
 		return nil
 	})
 	return out
+}
+
+// isEmptyDroidProbeFile filters out empty 0-message "New Session" transcripts created by
+// Factory Droid ACP initialization probes while preserving real Droid chats.
+func isEmptyDroidProbeFile(filePath, title string, size int64) bool {
+	trimmed := strings.TrimSpace(title)
+	isGenericOrNew := strings.EqualFold(trimmed, "New Session") || strings.HasPrefix(trimmed, "Droid Session ")
+	if !isGenericOrNew || size >= 2048 {
+		return false
+	}
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return false
+	}
+	text := string(raw)
+	for _, line := range strings.Split(text, "\n") {
+		lt := strings.TrimSpace(line)
+		if lt == "" {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(lt), &obj) != nil {
+			continue
+		}
+		if t, _ := obj["type"].(string); t == "message" {
+			return false
+		}
+		if _, hasMsg := obj["message"]; hasMsg {
+			return false
+		}
+		if p, _ := obj["prompt"].(string); strings.TrimSpace(p) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func scanAntigravity(home string, now time.Time) []protocol.ExternalSessionSummary {

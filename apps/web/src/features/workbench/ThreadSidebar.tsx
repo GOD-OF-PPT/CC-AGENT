@@ -197,6 +197,14 @@ export function ThreadSidebar({
       if (!q) return true;
       return g.rows.length > 0 || g.name.toLowerCase().includes(q);
     });
+    for (const grp of list) {
+      grp.rows.sort((a, b) => {
+        const aRun = a.status === 'running' || Boolean(a.activeWriting) ? 1 : 0;
+        const bRun = b.status === 'running' || Boolean(b.activeWriting) ? 1 : 0;
+        if (aRun !== bRun) return bRun - aRun;
+        return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+      });
+    }
     const latestMsOf = (rows: UnifiedSessionItem[]) => {
       let max = 0;
       for (const r of rows) {
@@ -342,12 +350,12 @@ export function ThreadSidebar({
       );
     }
     if (item.status === 'failed') {
-      return <span className="cc-dot red" title="失败" />;
+      return <span className="cc-dot cc-dot-red" title="失败" />;
     }
     if (item.status === 'completed' || item.status === 'review') {
-      return <span className="cc-dot online" title="已完成" />;
+      return <span className="cc-dot cc-dot-online" title="已完成" />;
     }
-    return <span className="cc-dot offline" title="空闲" />;
+    return <span className="cc-dot cc-dot-offline" title="空闲" />;
   }
 
   function renderSingleRow(item: UnifiedSessionItem, isChild = false) {
@@ -648,7 +656,7 @@ export function ThreadSidebar({
                 title={`${h.name} (${h.online ? '在线' : '离线'})`}
                 onClick={() => onChangeHostFilter(hostFilterId === h.id ? null : h.id)}
               >
-                <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
+                <span className={`cc-dot ${h.online ? 'cc-dot-online' : 'cc-dot-offline'}`} />
                 <span>{h.name}</span>
               </button>
             ))}
@@ -770,6 +778,9 @@ export function ThreadSidebar({
             const key = `p:${grp.groupId}`;
             const isClosed = Boolean(collapsedSections[key]);
             const nested = nestChildSessions(grp.rows);
+            const runningCount = grp.rows.filter(
+              (r) => r.status === 'running' || Boolean(r.activeWriting),
+            ).length;
             return (
               <div key={key} className="v3-rail-section">
                 <div className="v3-rail-section-bar">
@@ -787,6 +798,13 @@ export function ThreadSidebar({
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {grp.name}
                     </span>
+                    {runningCount > 0 && (
+                      <span
+                        className="v3-spinner"
+                        style={{ width: 10, height: 10 }}
+                        title={`${runningCount} 个会话运行中`}
+                      />
+                    )}
                     <span className="v3-rail-section-count">{grp.rows.length}</span>
                   </button>
                   <button

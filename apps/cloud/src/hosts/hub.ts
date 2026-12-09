@@ -119,6 +119,20 @@ export class HostHub {
     return Boolean(ws && ws.readyState === WebSocket.OPEN);
   }
 
+  getOnlineHostIds(): string[] {
+    const ids: string[] = [];
+    for (const [hostId, ws] of this.hostSockets.entries()) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ids.push(hostId);
+      }
+    }
+    return ids;
+  }
+
+  hasConnectedClients(): boolean {
+    return this.clients.size > 0;
+  }
+
   getHostCapabilities(hostId: string): string[] {
     const set = this.hostCapabilities.get(hostId);
     return set ? Array.from(set) : [];

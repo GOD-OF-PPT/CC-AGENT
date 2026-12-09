@@ -264,9 +264,9 @@ func listModelsFromHelp(ctx context.Context, cwd, bin string) ([]adapters.ModelI
 	return models, nil
 }
 
-// ListModels queries Factory Droid built-in models via stream-jsonrpc (with automatic
-// `droid exec --help` fallback for older CLIs lacking `droid.list_models`) while strictly
-// skipping user custom:* entries (never exposing custom endpoints or API keys).
+// ListModels queries Factory Droid built-in models via `droid exec --help` first
+// (read-only, avoiding creating empty "New Session" probe transcripts in ~/.factory/sessions),
+// falling back to stream-jsonrpc if `--help` yields no models, while strictly skipping user custom:* entries.
 func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelInfo, error) {
 	bin, err := rpc.ResolveBinary("CC_BIN_DROID", "droid")
 	if err != nil {
@@ -275,17 +275,10 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 	pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	rpcModels, rpcErr := a.listModelsViaRPC(pCtx, cwd, bin)
-	if rpcErr == nil && len(rpcModels) > 0 {
-		return rpcModels, nil
-	}
-	if helpModels, helpErr := listModelsFromHelp(ctx, cwd, bin); helpErr == nil && len(helpModels) > 0 {
+	if helpModels, helpErr := listModelsFromHelp(pCtx, cwd, bin); helpErr == nil && len(helpModels) > 0 {
 		return helpModels, nil
 	}
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	return rpcModels, nil
+	return a.listModelsViaRPC(pCtx, cwd, bin)
 }
 
 func (a *Adapter) listModelsViaRPC(pCtx context.Context, cwd, bin string) ([]adapters.ModelInfo, error) {

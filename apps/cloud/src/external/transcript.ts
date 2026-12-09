@@ -851,3 +851,200 @@ export function parseExternalTranscript(harness: string, rawText: string): Parse
     contextMeta,
   };
 }
+
+export interface TranscriptLiveState {
+  lastEventAt: Date | null;
+  turnInProgress: boolean | null;
+  hasDialogueMessages: boolean;
+}
+
+const CODEX_ACTIVE_TURN_LIVENESS_MS = 30 * 60 * 1000;
+const GENERIC_FALLBACK_ACTIVE_WINDOW_MS = 60 * 1000;
+const CLAUDE_DROID_ACTIVE_WINDOW_MS = 75 * 1000;
+const CLAUDE_DROID_TOOL_LIVENESS_MS = 10 * 60 * 1000;
+
+const GENERIC_EXTERNAL_TITLE_RE =
+  /^(?:(?:Claude|Codex|Droid)\s+Session\s+[A-Za-z0-9_-]+|Antigravity\s+Conversation\s+[A-Za-z0-9_-]+)$/i;
+
+export function isEmptyDroidProbeSession(
+  harness: string,
+  title: string | null | undefined,
+  messageCount: number,
+  activeWriting: boolean,
+): boolean {
+  if (harness !== 'droid' || activeWriting || messageCount > 0) return false;
+  const trimmed = (title ?? '').trim();
+  if (!trimmed) return true;
+  if (trimmed.toLowerCase() === 'new session') return true;
+  return GENERIC_EXTERNAL_TITLE_RE.test(trimmed);
+}
+
+function parseTimestampMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw.trim());
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return 0;
+}
+
+/**
+ * Inspects a raw local CLI JSONL transcript (full or head+tail chunk) to determine:
+ * 1. Exact latest event timestamp (bypasses stale Windows NTFS directory ModTime on open handles)
+ * 2. Authoritative turn-in-progress state (Codex `task_started` vs `task_complete`/`turn_aborted`,
+ *    or Claude/Droid pending tool calls / recent non-terminal activity)
+ * 3. Whether any real user/assistant dialogue message is present.
+ */
+export function inspectTranscriptLiveState(
+  harness: string,
+  rawText: string,
+  nowMs = Date.now(),
+): TranscriptLiveState {
+  let latestEventMs = 0;
+  let hasDialogueMessages = false;
+
+  // Codex turn lifecycle tracking
+  let codexSeenLifecycle = false;
+  let codexInTurn = false;
+
+  // Claude / Droid turn lifecycle tracking
+  let openToolCalls = 0;
+  let lastTerminalState: 'unknown' | 'active' | 'done' = 'unknown';
+
+  const recordTs = (obj: Record<string, unknown>) => {
+    const candidates = [obj.timestamp, obj.ts, obj.created_at, obj.time];
+    for (const c of candidates) {
+      const ms = parseTimestampMs(c);
+      if (ms > latestEventMs) latestEventMs = ms;
+    }
+    if (obj.payload && typeof obj.payload === 'object' && !Array.isArray(obj.payload)) {
+      const p = obj.payload as Record<string, unknown>;
+      for (const c of [p.timestamp, p.ts]) {
+        const ms = parseTimestampMs(c);
+        if (ms > latestEventMs) latestEventMs = ms;
+      }
+    }
+  };
+
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const obj = parsed as Record<string, unknown>;
+    recordTs(obj);
+
+    const type = typeof obj.type === 'string' ? obj.type : '';
+    const lineTs =
+      parseTimestampMs(obj.timestamp) ||
+      parseTimestampMs(obj.ts) ||
+      parseTimestampMs(obj.created_at) ||
+      parseTimestampMs(obj.time);
+
+    if (harness === 'codex') {
+      if (type === 'event_msg' && obj.payload && typeof obj.payload === 'object') {
+        const pt = String((obj.payload as Record<string, unknown>).type ?? '');
+        if (pt === 'task_started' || pt === 'turn_started') {
+          codexSeenLifecycle = true;
+          codexInTurn = true;
+        } else if (pt === 'task_complete' || pt === 'turn_aborted' || pt === 'turn_complete') {
+          codexSeenLifecycle = true;
+          codexInTurn = false;
+        }
+      } else if (type === 'response_item' && obj.payload && typeof obj.payload === 'object') {
+        const p = obj.payload as Record<string, unknown>;
+        const role = typeof p.role === 'string' ? p.role : '';
+        if (role === 'user' || role === 'assistant') {
+          hasDialogueMessages = true;
+        }
+        if (role === 'user' && !codexInTurn && lineTs > 0 && nowMs - lineTs < GENERIC_FALLBACK_ACTIVE_WINDOW_MS) {
+          codexInTurn = true;
+        }
+      } else if (type === 'turn_context') {
+        if (!codexInTurn && lineTs > 0 && nowMs - lineTs < GENERIC_FALLBACK_ACTIVE_WINDOW_MS) {
+          codexInTurn = true;
+        }
+      }
+      continue;
+    }
+
+    // Claude / Droid / generic JSONL
+    if (type === 'result' || type === 'turn_complete' || type === 'session_end') {
+      lastTerminalState = 'done';
+      openToolCalls = 0;
+      continue;
+    }
+
+    const msgObj =
+      obj.message && typeof obj.message === 'object' && !Array.isArray(obj.message)
+        ? (obj.message as Record<string, unknown>)
+        : null;
+    const role = typeof msgObj?.role === 'string' ? msgObj.role : typeof obj.role === 'string' ? obj.role : type;
+    if (role === 'user' || role === 'assistant') {
+      const content = msgObj ? msgObj.content : obj.content ?? obj.text ?? obj.prompt;
+      let sawToolUse = false;
+      let sawToolResult = false;
+      let sawText = false;
+      if (typeof content === 'string' && content.trim()) {
+        sawText = true;
+      } else if (Array.isArray(content)) {
+        for (const item of content) {
+          if (!item || typeof item !== 'object') continue;
+          const b = item as Record<string, unknown>;
+          const bt = String(b.type ?? '');
+          if (bt === 'tool_use') {
+            sawToolUse = true;
+            openToolCalls++;
+          } else if (bt === 'tool_result') {
+            sawToolResult = true;
+            openToolCalls = Math.max(0, openToolCalls - 1);
+          } else if (bt === 'text' || bt === 'input_text' || bt === 'output_text') {
+            if (typeof b.text === 'string' && b.text.trim()) sawText = true;
+          }
+        }
+      }
+      if (sawText || sawToolUse || sawToolResult) {
+        hasDialogueMessages = true;
+      }
+      const stopReason = typeof msgObj?.stop_reason === 'string' ? msgObj.stop_reason : '';
+      if (role === 'user') {
+        lastTerminalState = 'active';
+      } else if (role === 'assistant') {
+        if (stopReason === 'end_turn' || (!sawToolUse && openToolCalls === 0 && sawText)) {
+          lastTerminalState = 'done';
+        } else if (sawToolUse) {
+          lastTerminalState = 'active';
+        }
+      }
+    }
+  }
+
+  let turnInProgress: boolean | null = null;
+  if (harness === 'codex') {
+    if (codexSeenLifecycle) {
+      turnInProgress =
+        codexInTurn && (latestEventMs === 0 || nowMs - latestEventMs < CODEX_ACTIVE_TURN_LIVENESS_MS);
+    } else if (latestEventMs > 0) {
+      turnInProgress = nowMs - latestEventMs < GENERIC_FALLBACK_ACTIVE_WINDOW_MS;
+    }
+  } else if (lastTerminalState === 'done') {
+    turnInProgress = false;
+  } else if (latestEventMs > 0) {
+    turnInProgress =
+      nowMs - latestEventMs < CLAUDE_DROID_ACTIVE_WINDOW_MS ||
+      (openToolCalls > 0 && nowMs - latestEventMs < CLAUDE_DROID_TOOL_LIVENESS_MS);
+  }
+
+  return {
+    lastEventAt: latestEventMs > 0 ? new Date(latestEventMs) : null,
+    turnInProgress,
+    hasDialogueMessages,
+  };
+}

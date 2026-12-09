@@ -224,6 +224,15 @@ export function buildUnifiedSessions(
   }
 
   for (const ext of externalSessions) {
+    // Defensively skip empty Droid "New Session" ACP probe transcripts
+    if (
+      ext.harness === 'droid' &&
+      !ext.activeWriting &&
+      !ext.snippet &&
+      ext.title.trim().toLowerCase() === 'new session'
+    ) {
+      continue;
+    }
     // Deduplicate against tasks via either explicit takenOverTaskId OR (hostId, harness, originExternalId)
     if (ext.takenOverTaskId && taskIdSet.has(ext.takenOverTaskId)) {
       continue;
@@ -375,6 +384,8 @@ export function partitionLifecycleBuckets(
     return parseMs(b.updatedAt) - parseMs(a.updatedAt);
   });
 
+  working.sort((a, b) => parseMs(b.updatedAt) - parseMs(a.updatedAt));
+
   active.sort((a, b) => {
     const aPri = a.status === 'failed' ? 0 : a.unread ? 1 : 2;
     const bPri = b.status === 'failed' ? 0 : b.unread ? 1 : 2;
@@ -385,8 +396,8 @@ export function partitionLifecycleBuckets(
   const sections: LifecycleBucket[] = [
     { key: 'needs_you', label: '待你处理', rows: needsYou },
     { key: 'pinned', label: '置顶', rows: pinned },
+    { key: 'working', label: '运行中', rows: working },
     { key: 'active', label: '活跃', rows: active },
-    { key: 'working', label: '后台运行', rows: working },
     { key: 'snoozed', label: '已延后', rows: snoozed },
     { key: 'settled', label: '已结案', rows: settled },
   ];

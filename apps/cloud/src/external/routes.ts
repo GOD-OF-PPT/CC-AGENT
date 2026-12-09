@@ -24,6 +24,8 @@ import { externalSessions, hostEvents, hosts, modelCatalogs, projects, tasks } f
 import type { HostHub } from '../hosts/hub.js';
 import { classifySessionError, type SessionService } from '../sessions/service.js';
 import {
+  inspectTranscriptLiveState,
+  isEmptyDroidProbeSession,
   parseExternalTranscript,
   redactSecrets,
   sanitizeCachedMessages,
@@ -32,9 +34,12 @@ import {
   type ExternalPreviewImage,
   type ExternalPreviewMessage,
   type ParsedTranscript,
+  type TranscriptLiveState,
 } from './transcript.js';
 
 export {
+  inspectTranscriptLiveState,
+  isEmptyDroidProbeSession,
   parseExternalTranscript,
   redactSecrets,
   sanitizeCachedMessages,
@@ -43,6 +48,7 @@ export {
   type ExternalPreviewImage,
   type ExternalPreviewMessage,
   type ParsedTranscript,
+  type TranscriptLiveState,
 };
 
 interface HostFileEntry {
@@ -67,6 +73,126 @@ function isOrphanCodexIndexSummary(
   filePath?: string | null,
 ): boolean {
   return harness === 'codex' && (!cwd || !cwd.trim()) && (!filePath || !filePath.trim());
+}
+
+function isConfirmedEmptyDroidSummary(
+  harness: string,
+  title: string | null | undefined,
+  activeWriting: boolean,
+  summary: Record<string, unknown>,
+): boolean {
+  if (harness !== 'droid' || activeWriting) return false;
+  if (Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION) return false;
+  if (!Array.isArray(summary.lastMessages) || summary.lastMessages.length > 0) return false;
+  return isEmptyDroidProbeSession(harness, title, 0, activeWriting);
+}
+
+interface CodexIndexMeta {
+  id: string;
+  title: string;
+  cwd: string;
+  updatedAtMs: number;
+}
+
+type UpsertExternalItem = ExternalSessionSummary & {
+  authoritativeTitle?: boolean;
+};
+
+const CODEX_ROLLOUT_UUID_RE =
+  /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$/;
+const CODEX_ROLLOUT_TS_RE =
+  /rollout-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-/;
+
+function extractCodexExternalIdFromPath(relPath: string): string {
+  const base = baseNameOfPath(relPath);
+  const m = base.match(CODEX_ROLLOUT_UUID_RE);
+  if (m?.[1]) return m[1].toLowerCase();
+  return base.replace(/\.jsonl$/i, '').trim().toLowerCase();
+}
+
+function extractFallbackRolloutMs(relPath: string): number {
+  const base = baseNameOfPath(relPath);
+  const m = base.match(CODEX_ROLLOUT_TS_RE);
+  if (!m) return 0;
+  // Filename uses host local wall clock; subtract 14h conservative floor so true UTC
+  // timestamps from session_index or JSONL events always win when available.
+  const ms = Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`);
+  return Number.isFinite(ms) ? ms - 14 * 3600 * 1000 : 0;
+}
+
+function isLegacyCodexScannerVersion(version: string | null | undefined): boolean {
+  const m = (version ?? '').trim().match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return true;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (major !== 0) return major < 1;
+  if (minor !== 3) return minor < 3;
+  return patch < 2;
+}
+
+function parseCodexSessionIndexContent(raw: string): Map<string, CodexIndexMeta> {
+  const byLowerId = new Map<string, CodexIndexMeta>();
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const row = JSON.parse(trimmed) as {
+        id?: unknown;
+        thread_id?: unknown;
+        thread_name?: unknown;
+        title?: unknown;
+        cwd?: unknown;
+        updated_at?: unknown;
+      };
+      const id =
+        (typeof row.id === 'string' && row.id.trim()) ||
+        (typeof row.thread_id === 'string' && row.thread_id.trim()) ||
+        '';
+      if (!id) continue;
+      const key = id.toLowerCase();
+      const prev = byLowerId.get(key);
+      const rawTitle =
+        (typeof row.thread_name === 'string' && row.thread_name.trim()) ||
+        (typeof row.title === 'string' && row.title.trim()) ||
+        '';
+      const title = rawTitle || prev?.title || '';
+      const rawCwd = typeof row.cwd === 'string' ? row.cwd.trim() : '';
+      const cwd = rawCwd || prev?.cwd || '';
+      let updatedAtMs = prev?.updatedAtMs ?? 0;
+      if (typeof row.updated_at === 'string' && row.updated_at.trim()) {
+        const ms = Date.parse(row.updated_at.trim());
+        if (Number.isFinite(ms) && ms > updatedAtMs) {
+          updatedAtMs = ms;
+        }
+      }
+      byLowerId.set(key, {
+        id: prev?.id || id,
+        title,
+        cwd,
+        updatedAtMs,
+      });
+    } catch {
+      // ignore malformed or truncated line
+    }
+  }
+  return byLowerId;
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let idx = 0;
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (idx < items.length) {
+      const current = items[idx++];
+      await worker(current);
+    }
+  });
+  await Promise.all(runners);
 }
 
 function latestMessageTimestamp(messages: ExternalPreviewMessage[]): Date | null {
@@ -297,6 +423,7 @@ export class ExternalSessionService {
     Promise<{ discoveredSessions: number; projectsDiscovered: number }>
   >();
   private readonly takeoverLocks = new Map<string, Promise<void>>();
+  private pollTimer: NodeJS.Timeout | null = null;
 
   constructor(db: AppDb, hub: HostHub) {
     this.db = db;
@@ -305,6 +432,22 @@ export class ExternalSessionService {
     this.hub.onHostOnline((hostId) => {
       void this.discoverHostWorkspace(hostId).catch(() => {});
     });
+    if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+      this.pollTimer = setInterval(() => {
+        if (!this.hub.hasConnectedClients()) return;
+        for (const hostId of this.hub.getOnlineHostIds()) {
+          void this.discoverHostWorkspace(hostId, { skipProjects: true }).catch(() => {});
+        }
+      }, 12_000);
+      this.pollTimer.unref?.();
+    }
+  }
+
+  stop(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
   }
 
   setSessionService(sessionService: SessionService): void {
@@ -318,18 +461,87 @@ export class ExternalSessionService {
     await this.upsertItems(hostId, items);
   }
 
-  async upsertItems(hostId: string, items: ExternalSessionSummary[]): Promise<number> {
+  async upsertItems(hostId: string, items: UpsertExternalItem[]): Promise<number> {
+    const { upserted } = await this.upsertItemsWithStats(hostId, items);
+    return upserted;
+  }
+
+  private async upsertItemsWithStats(
+    hostId: string,
+    items: UpsertExternalItem[],
+  ): Promise<{ upserted: number; changed: boolean }> {
     const now = new Date();
-    let upserted = 0;
-    for (const item of items) {
+    const dedupMap = new Map<
+      string,
+      {
+        item: UpsertExternalItem;
+        updatedMs: number;
+      }
+    >();
+
+    for (const raw of items) {
       if (
-        isBogusDroidSettingsSidecar(item.harness, item.externalId) ||
-        isOrphanCodexIndexSummary(item.harness, item.cwd, item.filePath)
+        !raw?.externalId?.trim() ||
+        isBogusDroidSettingsSidecar(raw.harness, raw.externalId) ||
+        isOrphanCodexIndexSummary(raw.harness, raw.cwd, raw.filePath)
       ) {
         continue;
       }
-      const updated = new Date(item.updatedAt);
-      const validUpdated = Number.isNaN(updated.getTime()) ? now : updated;
+      const key = `${raw.harness}::${raw.externalId.trim().toLowerCase()}`;
+      const parsedMs = Date.parse(raw.updatedAt);
+      const updatedMs = Number.isFinite(parsedMs) ? parsedMs : now.getTime();
+      const prev = dedupMap.get(key);
+      if (!prev) {
+        dedupMap.set(key, {
+          item: {
+            ...raw,
+            externalId: raw.externalId.trim(),
+            cwd: raw.cwd?.trim() || '',
+            filePath: raw.filePath?.trim() || '',
+          },
+          updatedMs,
+        });
+        continue;
+      }
+
+      const isNewer = updatedMs >= prev.updatedMs;
+      const incomingAuthTitle = Boolean(raw.authoritativeTitle) && !isGenericExternalTitle(raw.title);
+      const prevAuthTitle = Boolean(prev.item.authoritativeTitle) && !isGenericExternalTitle(prev.item.title);
+      let nextTitle = prev.item.title;
+      if (incomingAuthTitle) {
+        nextTitle = raw.title;
+      } else if (!prevAuthTitle) {
+        if ((isNewer && !isGenericExternalTitle(raw.title)) || (isGenericExternalTitle(prev.item.title) && !isGenericExternalTitle(raw.title))) {
+          nextTitle = raw.title;
+        }
+      }
+      const nextCwd = isNewer
+        ? raw.cwd?.trim() || prev.item.cwd || ''
+        : prev.item.cwd || raw.cwd?.trim() || '';
+      const nextFilePath = isNewer
+        ? raw.filePath?.trim() || prev.item.filePath || ''
+        : prev.item.filePath || raw.filePath?.trim() || '';
+      const nextActiveWriting = isNewer ? Boolean(raw.activeWriting) : Boolean(prev.item.activeWriting);
+
+      dedupMap.set(key, {
+        item: {
+          ...prev.item,
+          ...(isNewer ? { externalId: raw.externalId.trim(), updatedAt: raw.updatedAt } : {}),
+          title: nextTitle,
+          cwd: nextCwd,
+          filePath: nextFilePath,
+          snippet: raw.snippet || prev.item.snippet,
+          activeWriting: nextActiveWriting,
+          authoritativeTitle: prevAuthTitle || incomingAuthTitle,
+        },
+        updatedMs: Math.max(prev.updatedMs, updatedMs),
+      });
+    }
+
+    let upserted = 0;
+    let changed = false;
+    for (const { item, updatedMs } of dedupMap.values()) {
+      const validUpdated = new Date(updatedMs);
 
       const existing = await this.db
         .select()
@@ -345,28 +557,53 @@ export class ExternalSessionService {
 
       if (existing.length > 0) {
         const cur = existing[0];
-        const nextTitle =
-          isGenericExternalTitle(item.title) && !isGenericExternalTitle(cur.title)
-            ? cur.title
-            : item.title;
+        const curUpdatedMs =
+          cur.updatedAtExt instanceof Date ? cur.updatedAtExt.getTime() : Date.parse(String(cur.updatedAtExt)) || 0;
+        const nextUpdated =
+          validUpdated.getTime() > curUpdatedMs
+            ? validUpdated
+            : cur.updatedAtExt instanceof Date
+              ? cur.updatedAtExt
+              : new Date(curUpdatedMs || now.getTime());
+        let nextTitle = cur.title;
+        if (!isGenericExternalTitle(item.title)) {
+          if (item.authoritativeTitle || isGenericExternalTitle(cur.title) || validUpdated.getTime() >= curUpdatedMs) {
+            nextTitle = item.title;
+          }
+        } else if (!cur.title?.trim()) {
+          nextTitle = item.title;
+        }
         const nextCwd = item.cwd?.trim() || cur.cwd || null;
+        const nextActiveWriting =
+          validUpdated.getTime() >= curUpdatedMs ? Boolean(item.activeWriting) : cur.activeWriting;
+        const prevSummary = (cur.summaryJson ?? {}) as Record<string, unknown>;
         const nextSummary: Record<string, unknown> = {
-          ...(cur.summaryJson ?? {}),
+          ...prevSummary,
           ...(item.snippet ? { snippet: item.snippet } : {}),
           ...(item.filePath ? { filePath: item.filePath } : {}),
         };
+        if (
+          nextTitle !== cur.title ||
+          nextCwd !== cur.cwd ||
+          nextActiveWriting !== cur.activeWriting ||
+          nextUpdated.getTime() !== curUpdatedMs ||
+          (item.filePath && item.filePath !== prevSummary.filePath)
+        ) {
+          changed = true;
+        }
         await this.db
           .update(externalSessions)
           .set({
             title: nextTitle,
             cwd: nextCwd,
-            updatedAtExt: validUpdated,
-            activeWriting: Boolean(item.activeWriting),
+            updatedAtExt: nextUpdated,
+            activeWriting: nextActiveWriting,
             summaryJson: nextSummary,
             syncedAt: now,
           })
           .where(eq(externalSessions.id, cur.id));
       } else {
+        changed = true;
         await this.db.insert(externalSessions).values({
           id: `ext_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
           hostId,
@@ -385,14 +622,21 @@ export class ExternalSessionService {
       }
       upserted++;
     }
-    return upserted;
+    return { upserted, changed };
   }
 
   private async readExternalTranscript(
     ext: typeof externalSessions.$inferSelect,
     hostRow: typeof hosts.$inferSelect,
     dirCache?: Map<string, HostFileEntry[]>,
-  ): Promise<{ parsed: ParsedTranscript; relPath?: string; filePath?: string } | null> {
+    opts?: { maxBytes?: number; skipSidecar?: boolean },
+  ): Promise<{
+    parsed: ParsedTranscript;
+    liveState: TranscriptLiveState;
+    size?: number;
+    relPath?: string;
+    filePath?: string;
+  } | null> {
     if (!this.hub.isHostOnline(ext.hostId)) return null;
     const summaryObj = (ext.summaryJson ?? {}) as Record<string, unknown>;
     const knownFilePath =
@@ -414,13 +658,16 @@ export class ExternalSessionService {
             harness: ext.harness as HarnessKind,
             externalId: ext.externalId,
             filePath: knownFilePath,
+            ...(opts?.maxBytes ? { maxBytes: opts.maxBytes } : {}),
           }),
           8_000,
         );
         if (typeof direct?.content === 'string' && direct.content.length > 0) {
           const parsed = parseExternalTranscript(ext.harness, direct.content);
+          const liveState = inspectTranscriptLiveState(ext.harness, direct.content);
           const resolvedPath = direct.path || knownFilePath;
           if (
+            !opts?.skipSidecar &&
             ext.harness === 'droid' &&
             !parsed.contextMeta.detectedModel &&
             resolvedPath &&
@@ -445,6 +692,8 @@ export class ExternalSessionService {
           }
           return {
             parsed,
+            liveState,
+            size: typeof direct.size === 'number' ? direct.size : undefined,
             filePath: resolvedPath,
           };
         }
@@ -469,7 +718,9 @@ export class ExternalSessionService {
       baseDir = joinHostPath(credDir, 'antigravity-cli/conversations', isWin);
     }
 
-    const tryRead = async (relPath: string): Promise<{ parsed: ParsedTranscript; relPath: string } | null> => {
+    const tryRead = async (
+      relPath: string,
+    ): Promise<{ parsed: ParsedTranscript; liveState: TranscriptLiveState; size?: number; relPath: string } | null> => {
       try {
         const res = await this.hub.requestHost<{
           path?: string;
@@ -486,7 +737,9 @@ export class ExternalSessionService {
         );
         if (typeof res?.content === 'string' && res.content.length > 0) {
           const parsed = parseExternalTranscript(ext.harness, res.content);
+          const liveState = inspectTranscriptLiveState(ext.harness, res.content);
           if (
+            !opts?.skipSidecar &&
             ext.harness === 'droid' &&
             !parsed.contextMeta.detectedModel &&
             /\.jsonl$/i.test(relPath)
@@ -509,6 +762,8 @@ export class ExternalSessionService {
           }
           return {
             parsed,
+            liveState,
+            size: typeof res.size === 'number' ? res.size : undefined,
             relPath,
           };
         }
@@ -610,14 +865,179 @@ export class ExternalSessionService {
     return null;
   }
 
+  private async discoverCodexFromHostFiles(
+    hostId: string,
+    hostRow: typeof hosts.$inferSelect,
+  ): Promise<{
+    items: UpsertExternalItem[];
+    indexByLowerId: Map<string, CodexIndexMeta>;
+    sizeByLowerId: Map<string, number>;
+    walkedSessionsDir: boolean;
+  }> {
+    const empty = {
+      items: [] as UpsertExternalItem[],
+      indexByLowerId: new Map<string, CodexIndexMeta>(),
+      sizeByLowerId: new Map<string, number>(),
+      walkedSessionsDir: false,
+    };
+    if (!this.hub.isHostOnline(hostId)) return empty;
+
+    const isWin = hostRow.os.toLowerCase().includes('win');
+    const clisJson = Array.isArray(hostRow.clisJson) ? hostRow.clisJson : [];
+    const codexCredDir = resolveCliCredentialDir('codex', clisJson, isWin);
+    if (!codexCredDir) return empty;
+
+    let topEntries: HostFileEntry[] = [];
+    try {
+      const listed = await this.hub.requestHost<HostFileEntry[]>(
+        hostId,
+        createWSFrame<WorktreeFilesCommand>('git.worktree.files', {
+          worktreePath: codexCredDir,
+        }),
+        2_500,
+      );
+      if (Array.isArray(listed)) topEntries = listed;
+    } catch {
+      return empty;
+    }
+
+    const hasSessionIndex = topEntries.some((e) => !e.isDir && e.path === 'session_index.jsonl');
+    const hasSessionsDir = topEntries.some((e) => e.isDir && e.path === 'sessions');
+    if (!hasSessionIndex && !hasSessionsDir) {
+      return empty;
+    }
+
+    let indexByLowerId = new Map<string, CodexIndexMeta>();
+    if (hasSessionIndex && this.hub.isHostOnline(hostId)) {
+      try {
+        const idxRes = await this.hub.requestHost<{ content?: string }>(
+          hostId,
+          createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+            worktreePath: codexCredDir,
+            relPath: 'session_index.jsonl',
+          }),
+          8_000,
+        );
+        if (typeof idxRes?.content === 'string' && idxRes.content.length > 0) {
+          indexByLowerId = parseCodexSessionIndexContent(idxRes.content);
+        }
+      } catch {
+        // Proceed with rollout directory walk even if session_index.jsonl cannot be read
+      }
+    }
+
+    const sizeByLowerId = new Map<string, number>();
+    const items: UpsertExternalItem[] = [];
+    const seenLowerIds = new Set<string>();
+    let walkedSessionsDir = false;
+
+    if (hasSessionsDir && this.hub.isHostOnline(hostId)) {
+      const sessionsDir = joinHostPath(codexCredDir, 'sessions', isWin);
+      const listSessionsSub = async (subPath?: string): Promise<HostFileEntry[]> => {
+        if (!this.hub.isHostOnline(hostId)) return [];
+        try {
+          const res = await this.hub.requestHost<HostFileEntry[]>(
+            hostId,
+            createWSFrame<WorktreeFilesCommand>('git.worktree.files', {
+              worktreePath: sessionsDir,
+              subPath,
+            }),
+            8_000,
+          );
+          return Array.isArray(res) ? res : [];
+        } catch {
+          return [];
+        }
+      };
+
+      const maxRollouts = 1000;
+      const collectEntries = (entries: HostFileEntry[]) => {
+        for (const entry of entries) {
+          if (items.length >= maxRollouts) break;
+          if (!entry || entry.isDir || !entry.path.toLowerCase().endsWith('.jsonl')) continue;
+          const lowerId = extractCodexExternalIdFromPath(entry.path);
+          if (!lowerId || seenLowerIds.has(lowerId)) continue;
+          seenLowerIds.add(lowerId);
+          sizeByLowerId.set(lowerId, typeof entry.size === 'number' ? entry.size : 0);
+
+          const idxMeta = indexByLowerId.get(lowerId);
+          const externalId = idxMeta?.id || lowerId;
+          const fallbackMs = extractFallbackRolloutMs(entry.path);
+          const updMs = Math.max(idxMeta?.updatedAtMs ?? 0, fallbackMs);
+          const fullFilePath = joinHostPath(sessionsDir, entry.path, isWin);
+          const title = idxMeta?.title || `Codex Session ${externalId.slice(0, 8)}`;
+
+          items.push({
+            harness: 'codex',
+            externalId,
+            title,
+            cwd: idxMeta?.cwd || '',
+            updatedAt: new Date(updMs > 0 ? updMs : Date.now()).toISOString(),
+            activeWriting: false,
+            filePath: fullFilePath,
+            authoritativeTitle: Boolean(idxMeta?.title && !isGenericExternalTitle(idxMeta.title)),
+          });
+        }
+      };
+
+      const rootEntries = await listSessionsSub(undefined);
+      if (rootEntries.length > 0) {
+        walkedSessionsDir = true;
+        if (rootEntries.length < 500) {
+          collectEntries(rootEntries);
+        } else {
+          const years = rootEntries
+            .filter((e) => e.isDir && /^\d{4}$/.test(e.path))
+            .map((e) => e.path)
+            .sort((a, b) => b.localeCompare(a));
+
+          for (const year of years) {
+            if (items.length >= maxRollouts) break;
+            const yearEntries = await listSessionsSub(year);
+            if (yearEntries.length < 500) {
+              collectEntries(yearEntries);
+              continue;
+            }
+            const months = yearEntries
+              .filter((e) => e.isDir && /^\d{4}\/\d{2}$/.test(e.path))
+              .map((e) => e.path)
+              .sort((a, b) => b.localeCompare(a));
+
+            for (const month of months) {
+              if (items.length >= maxRollouts) break;
+              const monthEntries = await listSessionsSub(month);
+              if (monthEntries.length < 500) {
+                collectEntries(monthEntries);
+                continue;
+              }
+              const days = monthEntries
+                .filter((e) => e.isDir && /^\d{4}\/\d{2}\/\d{2}$/.test(e.path))
+                .map((e) => e.path)
+                .sort((a, b) => b.localeCompare(a));
+
+              await runWithConcurrency(days, 6, async (dayPath) => {
+                if (items.length >= maxRollouts) return;
+                const dayEntries = await listSessionsSub(dayPath);
+                collectEntries(dayEntries);
+              });
+            }
+          }
+        }
+      }
+    }
+
+    return { items, indexByLowerId, sizeByLowerId, walkedSessionsDir };
+  }
+
   /**
    * Automatically scans a connected host for:
    * 1. Local external CLI sessions (Claude / Codex / Droid / Antigravity)
    * 2. Local project workspaces under host.cloneRoot AND external session cwds
-   * 3. Real titles + preview snippets for recent external sessions
+   * 3. Real titles + preview snippets + live turn-in-progress status
    */
   async discoverHostWorkspace(
     hostId: string,
+    opts?: { skipProjects?: boolean },
   ): Promise<{ discoveredSessions: number; projectsDiscovered: number }> {
     const inFlight = this.discoveringHosts.get(hostId);
     if (inFlight) {
@@ -626,7 +1046,7 @@ export class ExternalSessionService {
     if (!this.hub.isHostOnline(hostId)) {
       return { discoveredSessions: 0, projectsDiscovered: 0 };
     }
-    const work = this.runDiscoverHostWorkspace(hostId).finally(() => {
+    const work = this.runDiscoverHostWorkspace(hostId, opts).finally(() => {
       this.discoveringHosts.delete(hostId);
     });
     this.discoveringHosts.set(hostId, work);
@@ -635,6 +1055,7 @@ export class ExternalSessionService {
 
   private async runDiscoverHostWorkspace(
     hostId: string,
+    opts?: { skipProjects?: boolean },
   ): Promise<{ discoveredSessions: number; projectsDiscovered: number }> {
     try {
       const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
@@ -647,27 +1068,48 @@ export class ExternalSessionService {
       const homeDir = inferHomeDirFromClis(clisJson, isWin);
       const cloneRoot = hostRow.cloneRoot?.trim() || null;
 
-      // 1. Scan external CLI sessions
+      // 1. Scan external CLI sessions via host RPC AND direct Codex file/index discovery
+      //    (recovers renamed titles, unindexed rollout files, and sessions beyond legacy 200-item caps)
       let discoveredSessions = 0;
+      let stateChanged = false;
       let scanSucceeded = false;
-      let scannedItems: ExternalSessionSummary[] = [];
+      let scannedItems: UpsertExternalItem[] = [];
+      let directCodex: Awaited<ReturnType<ExternalSessionService['discoverCodexFromHostFiles']>> = {
+        items: [],
+        indexByLowerId: new Map(),
+        sizeByLowerId: new Map(),
+        walkedSessionsDir: false,
+      };
+
       if (this.hub.isHostOnline(hostId)) {
-        try {
-          const res = await this.hub.requestHost<{ items?: ExternalSessionSummary[] }>(
-            hostId,
-            createWSFrame('external.scan', {}),
-            10_000,
-          );
-          scannedItems = Array.isArray(res?.items) ? res.items : [];
+        const useDirectCodexWalk = isLegacyCodexScannerVersion(hostRow.version);
+        const [scanRes, codexRes] = await Promise.all([
+          this.hub
+            .requestHost<{ items?: ExternalSessionSummary[] }>(
+              hostId,
+              createWSFrame('external.scan', {}),
+              10_000,
+            )
+            .catch(() => null),
+          useDirectCodexWalk
+            ? this.discoverCodexFromHostFiles(hostId, hostRow).catch(() => directCodex)
+            : Promise.resolve(directCodex),
+        ]);
+        directCodex = codexRes;
+        if (scanRes) {
+          scannedItems = Array.isArray(scanRes.items) ? scanRes.items : [];
           scanSucceeded = true;
-          discoveredSessions = await this.upsertItems(hostId, scannedItems);
-        } catch {
-          // Host may not respond or timed out
+        }
+        const combinedItems: UpsertExternalItem[] = [...scannedItems, ...directCodex.items];
+        if (combinedItems.length > 0) {
+          const upsertStats = await this.upsertItemsWithStats(hostId, combinedItems);
+          discoveredSessions = upsertStats.upserted;
+          if (upsertStats.changed) stateChanged = true;
         }
       }
 
-      // Clean up legacy bogus Droid *.settings sidecars, orphan Codex session_index ghosts
-      // (cwd=null & filePath=null), and deleted/archived local sessions within the scan window.
+      // Clean up legacy bogus Droid *.settings sidecars, orphan Codex session_index ghosts,
+      // confirmed empty 0-message Droid "New Session" probe rows, and archived local sessions.
       const existingHostRows = await this.db
         .select()
         .from(externalSessions)
@@ -689,17 +1131,19 @@ export class ExternalSessionService {
           (typeof (t.sourceRefJson as Record<string, unknown> | undefined)?.externalId === 'string'
             ? String((t.sourceRefJson as Record<string, unknown>).externalId)
             : null);
-        if (extId) takenOverExtKeys.add(`${t.harness}::${extId}`);
+        if (extId) takenOverExtKeys.add(`${t.harness}::${extId.toLowerCase()}`);
       }
 
-      const validScannedItems = scannedItems.filter(
+      const validCombinedItems = [...scannedItems, ...directCodex.items].filter(
         (it) =>
           !isBogusDroidSettingsSidecar(it.harness, it.externalId) &&
           !isOrphanCodexIndexSummary(it.harness, it.cwd, it.filePath),
       );
-      const scannedKeySet = new Set(validScannedItems.map((it) => `${it.harness}::${it.externalId}`));
+      const scannedKeySet = new Set(
+        validCombinedItems.map((it) => `${it.harness}::${it.externalId.trim().toLowerCase()}`),
+      );
       let minScannedMs = Infinity;
-      for (const it of validScannedItems) {
+      for (const it of validCombinedItems) {
         const ms = Date.parse(it.updatedAt);
         if (Number.isFinite(ms) && ms < minScannedMs) {
           minScannedMs = ms;
@@ -711,49 +1155,140 @@ export class ExternalSessionService {
       for (const row of existingHostRows) {
         const rowSummary = (row.summaryJson ?? {}) as Record<string, unknown>;
         const filePathStr = typeof rowSummary.filePath === 'string' ? rowSummary.filePath : '';
+        const lowerRowKey = `${row.harness}::${row.externalId.trim().toLowerCase()}`;
         const isTakenOver =
           Boolean(typeof rowSummary.takenOverTaskId === 'string' && rowSummary.takenOverTaskId.trim()) ||
-          takenOverExtKeys.has(`${row.harness}::${row.externalId}`);
+          takenOverExtKeys.has(lowerRowKey);
 
         if (isBogusDroidSettingsSidecar(row.harness, row.externalId)) {
           await this.db.delete(externalSessions).where(eq(externalSessions.id, row.id));
+          stateChanged = true;
           continue;
         }
         if (!isTakenOver && isOrphanCodexIndexSummary(row.harness, row.cwd, filePathStr)) {
           await this.db.delete(externalSessions).where(eq(externalSessions.id, row.id));
+          stateChanged = true;
+          continue;
+        }
+        if (
+          !isTakenOver &&
+          isConfirmedEmptyDroidSummary(row.harness, row.title, row.activeWriting, rowSummary)
+        ) {
+          await this.db.delete(externalSessions).where(eq(externalSessions.id, row.id));
+          stateChanged = true;
           continue;
         }
         const rowUpdatedMs =
           row.updatedAtExt instanceof Date ? row.updatedAtExt.getTime() : Date.parse(String(row.updatedAtExt)) || 0;
+        const canPruneCodex =
+          row.harness === 'codex' && directCodex.walkedSessionsDir && directCodex.items.length < 1000;
         if (
           !isTakenOver &&
-          scanSucceeded &&
-          scannedItems.length > 0 &&
-          !scannedKeySet.has(`${row.harness}::${row.externalId}`) &&
-          (scannedItems.length < 200 || (minScannedMs > 0 && rowUpdatedMs > minScannedMs))
+          (scanSucceeded || directCodex.walkedSessionsDir) &&
+          scannedKeySet.size > 0 &&
+          !scannedKeySet.has(lowerRowKey) &&
+          (canPruneCodex ||
+            (scanSucceeded && scannedItems.length < 200) ||
+            (minScannedMs > 0 && rowUpdatedMs > minScannedMs))
         ) {
           await this.db.delete(externalSessions).where(eq(externalSessions.id, row.id));
+          stateChanged = true;
           continue;
         }
         keptHostRows.push(row);
       }
 
-      // 2. Enrich generic titles, missing cwds, and stale parserVersion transcripts (up to 40 recent sessions)
+      // 2. Bounded parallel live transcript enrichment & turn-lifecycle status probing
       const hostExternalRows = keptHostRows;
-
       const dirCache = new Map<string, HostFileEntry[]>();
-      const enrichTargets = hostExternalRows.slice(0, 40);
-      for (const ext of enrichTargets) {
-        if (!this.hub.isHostOnline(hostId)) break;
+
+      const probeSet = new Map<
+        string,
+        { ext: (typeof hostExternalRows)[number]; fullPreview: boolean }
+      >();
+      const addProbe = (ext: (typeof hostExternalRows)[number], fullPreview: boolean) => {
+        const prev = probeSet.get(ext.id);
+        if (!prev) {
+          probeSet.set(ext.id, { ext, fullPreview });
+        } else if (fullPreview && !prev.fullPreview) {
+          prev.fullPreview = true;
+        }
+      };
+
+      // Category 1: sessions needing initial title/cwd/preview enrichment (up to 60)
+      let enrichCount = 0;
+      for (const ext of hostExternalRows) {
         const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
         const needsTitle = isGenericExternalTitle(ext.title);
         const needsCwd = !ext.cwd;
         const isStaleParser = Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION;
         const needsPreview =
           isStaleParser || !Array.isArray(summary.lastMessages) || summary.lastMessages.length === 0;
-        if (!needsTitle && !needsCwd && !needsPreview) continue;
+        if (needsTitle || needsCwd || needsPreview) {
+          if (enrichCount < 60) {
+            addProbe(ext, true);
+            enrichCount++;
+          }
+        }
+      }
 
-        const readRes = await this.readExternalTranscript(ext, hostRow, dirCache);
+      // Category 2 & 3: currently activeWriting, or file size / session_index timestamp changed
+      for (const ext of hostExternalRows) {
+        const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+        const lowerId = ext.externalId.trim().toLowerCase();
+        const curUpdatedMs =
+          ext.updatedAtExt instanceof Date ? ext.updatedAtExt.getTime() : Date.parse(String(ext.updatedAtExt)) || 0;
+        const dirSize = ext.harness === 'codex' ? directCodex.sizeByLowerId.get(lowerId) : undefined;
+        const prevSize = typeof summary.lastFileSize === 'number' ? summary.lastFileSize : -1;
+        const idxMeta = ext.harness === 'codex' ? directCodex.indexByLowerId.get(lowerId) : undefined;
+        if (
+          ext.activeWriting ||
+          (dirSize !== undefined && dirSize !== prevSize) ||
+          (idxMeta && idxMeta.updatedAtMs > curUpdatedMs)
+        ) {
+          addProbe(ext, false);
+        }
+      }
+
+      // Category 4: non-worktree Codex sessions (up to 45) — ensures resumed/pinned main-repo
+      // threads on Windows NTFS are checked live even when open write handles lag directory stats
+      let nonWorktreeCodexCount = 0;
+      for (const ext of hostExternalRows) {
+        if (ext.harness !== 'codex') continue;
+        const cwdNorm = ext.cwd ? normalizePathKey(ext.cwd, isWin) : '';
+        if (!cwdNorm || !cwdNorm.includes('/.codex/worktrees/')) {
+          if (nonWorktreeCodexCount < 45) {
+            addProbe(ext, false);
+            nonWorktreeCodexCount++;
+          }
+        }
+      }
+
+      // Category 5: top 25 most recent remaining sessions (covers live worktree runs like 推栏 R6)
+      let recentOtherCount = 0;
+      for (const ext of hostExternalRows) {
+        if (probeSet.has(ext.id)) continue;
+        if (recentOtherCount >= 25) break;
+        addProbe(ext, false);
+        recentOtherCount++;
+      }
+
+      const deletedIds = new Set<string>();
+      const probeEntries = Array.from(probeSet.values());
+      await runWithConcurrency(probeEntries, 6, async ({ ext, fullPreview }) => {
+        if (!this.hub.isHostOnline(hostId)) return;
+        const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+        const needsTitle = isGenericExternalTitle(ext.title);
+        const needsCwd = !ext.cwd;
+        const isStaleParser = Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION;
+        const needsPreview =
+          isStaleParser || !Array.isArray(summary.lastMessages) || summary.lastMessages.length === 0;
+        const wantFull = fullPreview || needsTitle || needsCwd || needsPreview;
+
+        const readRes = await this.readExternalTranscript(ext, hostRow, dirCache, {
+          maxBytes: wantFull ? undefined : 98_304,
+          skipSidecar: !wantFull,
+        });
         if (!readRes) {
           if (isStaleParser && Array.isArray(summary.lastMessages) && summary.lastMessages.length > 0) {
             const cleaned = sanitizeCachedMessages(summary.lastMessages as ExternalPreviewMessage[]);
@@ -772,20 +1307,59 @@ export class ExternalSessionService {
               })
               .where(eq(externalSessions.id, ext.id));
           }
-          continue;
+          return;
         }
-        const { parsed, relPath, filePath } = readRes;
+        const { parsed, liveState, size, relPath, filePath } = readRes;
+        const lowerId = ext.externalId.trim().toLowerCase();
+        const idxMeta = ext.harness === 'codex' ? directCodex.indexByLowerId.get(lowerId) : undefined;
 
-        const nextTitle =
-          needsTitle && parsed.inferredTitle ? parsed.inferredTitle : ext.title;
-        const nextCwd = needsCwd && parsed.inferredCwd ? parsed.inferredCwd : ext.cwd;
-        const cachedMessages = parsed.messages.slice(-30).map((m) => ({
-          role: m.role,
-          text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
-          timestamp: m.timestamp,
-          ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
-          ...(m.toolMeta ? { toolMeta: m.toolMeta } : {}),
-        }));
+        let nextTitle = ext.title;
+        if (idxMeta?.title && !isGenericExternalTitle(idxMeta.title)) {
+          nextTitle = idxMeta.title;
+        } else if (needsTitle && parsed.inferredTitle) {
+          nextTitle = parsed.inferredTitle;
+        }
+        const nextCwd = (needsCwd && parsed.inferredCwd ? parsed.inferredCwd : ext.cwd) || idxMeta?.cwd || null;
+        const nextActiveWriting = liveState.turnInProgress ?? ext.activeWriting;
+
+        // Prune empty 0-message Factory Droid "New Session" probe rows
+        if (
+          wantFull &&
+          isEmptyDroidProbeSession(ext.harness, nextTitle, parsed.messages.length, nextActiveWriting)
+        ) {
+          await this.db.delete(externalSessions).where(eq(externalSessions.id, ext.id));
+          deletedIds.add(ext.id);
+          stateChanged = true;
+          return;
+        }
+
+        const curUpdatedMs =
+          ext.updatedAtExt instanceof Date ? ext.updatedAtExt.getTime() : Date.parse(String(ext.updatedAtExt)) || 0;
+        const lastMsgDate = latestMessageTimestamp(parsed.messages);
+        const bestUpdatedMs = Math.max(
+          curUpdatedMs,
+          idxMeta?.updatedAtMs ?? 0,
+          liveState.lastEventAt?.getTime() ?? 0,
+          lastMsgDate?.getTime() ?? 0,
+        );
+        const nextUpdatedAtExt =
+          bestUpdatedMs > curUpdatedMs ? new Date(bestUpdatedMs) : ext.updatedAtExt;
+
+        const nextFileSize =
+          typeof size === 'number'
+            ? size
+            : directCodex.sizeByLowerId.get(lowerId) ??
+              (typeof summary.lastFileSize === 'number' ? summary.lastFileSize : undefined);
+
+        const cachedMessages = wantFull
+          ? parsed.messages.slice(-30).map((m) => ({
+              role: m.role,
+              text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
+              timestamp: m.timestamp,
+              ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
+              ...(m.toolMeta ? { toolMeta: m.toolMeta } : {}),
+            }))
+          : (summary.lastMessages as unknown[] | undefined);
         const firstUser = parsed.messages.find((m) => m.role === 'user');
         const nextSnippet = firstUser
           ? firstUser.text.replace(/\s+/g, ' ').slice(0, 140)
@@ -793,11 +1367,20 @@ export class ExternalSessionService {
             ? summary.snippet
             : undefined;
 
-        const lastMsgDate = latestMessageTimestamp(parsed.messages);
-        const curUpdatedMs =
-          ext.updatedAtExt instanceof Date ? ext.updatedAtExt.getTime() : Date.parse(String(ext.updatedAtExt)) || 0;
-        const nextUpdatedAtExt =
-          lastMsgDate && lastMsgDate.getTime() > curUpdatedMs ? lastMsgDate : ext.updatedAtExt;
+        const metaChanged =
+          nextTitle !== ext.title ||
+          nextCwd !== ext.cwd ||
+          nextActiveWriting !== ext.activeWriting ||
+          bestUpdatedMs > curUpdatedMs;
+        const sizeChanged =
+          typeof nextFileSize === 'number' && nextFileSize !== summary.lastFileSize;
+
+        if (!wantFull && !metaChanged && !sizeChanged) {
+          return;
+        }
+        if (metaChanged) {
+          stateChanged = true;
+        }
 
         await this.db
           .update(externalSessions)
@@ -805,100 +1388,114 @@ export class ExternalSessionService {
             title: nextTitle,
             cwd: nextCwd,
             updatedAtExt: nextUpdatedAtExt,
+            activeWriting: nextActiveWriting,
             summaryJson: {
               ...summary,
-              parserVersion: TRANSCRIPT_PARSER_VERSION,
-              contextMeta: parsed.contextMeta,
+              ...(wantFull
+                ? {
+                    parserVersion: TRANSCRIPT_PARSER_VERSION,
+                    contextMeta: parsed.contextMeta,
+                    lastMessages: cachedMessages ?? [],
+                  }
+                : {}),
               ...(nextSnippet ? { snippet: nextSnippet } : {}),
               ...(relPath ? { transcriptRelPath: relPath } : {}),
               ...(filePath ? { filePath } : {}),
-              lastMessages: cachedMessages,
+              ...(typeof nextFileSize === 'number' ? { lastFileSize: nextFileSize } : {}),
             },
           })
           .where(eq(externalSessions.id, ext.id));
         ext.title = nextTitle;
         ext.cwd = nextCwd;
         ext.updatedAtExt = nextUpdatedAtExt;
-      }
+        ext.activeWriting = nextActiveWriting;
+      });
 
-      // 3. Collect local project candidates from cloneRoot and external session cwds
-      const candidateMap = new Map<string, { name: string; repoPath: string }>();
-      const addCandidate = (repoPath: string, preferredName?: string) => {
-        if (isExcludedWorkspacePath(repoPath, homeDir, cloneRoot, isWin)) return;
-        const key = normalizePathKey(repoPath, isWin);
-        if (candidateMap.has(key)) return;
-        const name = (preferredName || baseNameOfPath(repoPath)).trim();
-        if (!name || name.startsWith('.') || IGNORED_PROJECT_DIRS.has(name.toLowerCase())) return;
-        candidateMap.set(key, { name: name.slice(0, 120), repoPath: repoPath.trim() });
-      };
-
-      if (cloneRoot && this.hub.isHostOnline(hostId)) {
-        try {
-          const entries = await this.hub.requestHost<HostFileEntry[]>(
-            hostId,
-            createWSFrame<WorktreeFilesCommand>('git.worktree.files', {
-              worktreePath: cloneRoot,
-            }),
-            8_000,
-          );
-          if (Array.isArray(entries)) {
-            const topDirs = new Set<string>();
-            for (const entry of entries) {
-              if (!entry?.path) continue;
-              const normalized = entry.path.replace(/\\/g, '/').replace(/^\/+/, '');
-              const slashIdx = normalized.indexOf('/');
-              if (slashIdx > 0) {
-                topDirs.add(normalized.slice(0, slashIdx));
-              } else if (entry.isDir) {
-                topDirs.add(normalized);
-              }
-            }
-            for (const dirName of topDirs) {
-              if (!dirName || dirName.startsWith('.') || IGNORED_PROJECT_DIRS.has(dirName.toLowerCase())) {
-                continue;
-              }
-              addCandidate(joinHostPath(cloneRoot, dirName, isWin), dirName);
-            }
-          }
-        } catch {
-          // cloneRoot may not exist yet on this host
-        }
-      }
-
-      for (const ext of hostExternalRows) {
-        if (ext.cwd && ext.cwd.trim()) {
-          addCandidate(ext.cwd.trim());
-        }
-      }
-
-      // 4. Deduplicate against existing projects for this host and insert newly discovered ones
-      const existingProjects = await this.db
-        .select()
-        .from(projects)
-        .where(eq(projects.hostId, hostId));
-      const existingKeys = new Set(existingProjects.map((p) => normalizePathKey(p.repoPath, isWin)));
+      const activeExternalRows =
+        deletedIds.size > 0
+          ? hostExternalRows.filter((row) => !deletedIds.has(row.id))
+          : hostExternalRows;
 
       let projectsDiscovered = 0;
-      for (const [key, cand] of candidateMap.entries()) {
-        if (existingKeys.has(key)) continue;
-        existingKeys.add(key);
-        const projId = `prj_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-        await this.db.insert(projects).values({
-          id: projId,
-          hostId,
-          name: cand.name,
-          repoPath: cand.repoPath,
-          defaultBranch: 'main',
-          safeCommandsJson: [],
-        });
-        projectsDiscovered++;
+      if (!opts?.skipProjects) {
+        // 3. Collect local project candidates from cloneRoot and external session cwds
+        const candidateMap = new Map<string, { name: string; repoPath: string }>();
+        const addCandidate = (repoPath: string, preferredName?: string) => {
+          if (isExcludedWorkspacePath(repoPath, homeDir, cloneRoot, isWin)) return;
+          const key = normalizePathKey(repoPath, isWin);
+          if (candidateMap.has(key)) return;
+          const name = (preferredName || baseNameOfPath(repoPath)).trim();
+          if (!name || name.startsWith('.') || IGNORED_PROJECT_DIRS.has(name.toLowerCase())) return;
+          candidateMap.set(key, { name: name.slice(0, 120), repoPath: repoPath.trim() });
+        };
+
+        if (cloneRoot && this.hub.isHostOnline(hostId)) {
+          try {
+            const entries = await this.hub.requestHost<HostFileEntry[]>(
+              hostId,
+              createWSFrame<WorktreeFilesCommand>('git.worktree.files', {
+                worktreePath: cloneRoot,
+              }),
+              8_000,
+            );
+            if (Array.isArray(entries)) {
+              const topDirs = new Set<string>();
+              for (const entry of entries) {
+                if (!entry?.path) continue;
+                const normalized = entry.path.replace(/\\/g, '/').replace(/^\/+/, '');
+                const slashIdx = normalized.indexOf('/');
+                if (slashIdx > 0) {
+                  topDirs.add(normalized.slice(0, slashIdx));
+                } else if (entry.isDir) {
+                  topDirs.add(normalized);
+                }
+              }
+              for (const dirName of topDirs) {
+                if (!dirName || dirName.startsWith('.') || IGNORED_PROJECT_DIRS.has(dirName.toLowerCase())) {
+                  continue;
+                }
+                addCandidate(joinHostPath(cloneRoot, dirName, isWin), dirName);
+              }
+            }
+          } catch {
+            // cloneRoot may not exist yet on this host
+          }
+        }
+
+        for (const ext of activeExternalRows) {
+          if (ext.cwd && ext.cwd.trim()) {
+            addCandidate(ext.cwd.trim());
+          }
+        }
+
+        // 4. Deduplicate against existing projects for this host and insert newly discovered ones
+        const existingProjects = await this.db
+          .select()
+          .from(projects)
+          .where(eq(projects.hostId, hostId));
+        const existingKeys = new Set(existingProjects.map((p) => normalizePathKey(p.repoPath, isWin)));
+
+        for (const [key, cand] of candidateMap.entries()) {
+          if (existingKeys.has(key)) continue;
+          existingKeys.add(key);
+          const projId = `prj_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+          await this.db.insert(projects).values({
+            id: projId,
+            hostId,
+            name: cand.name,
+            repoPath: cand.repoPath,
+            defaultBranch: 'main',
+            safeCommandsJson: [],
+          });
+          projectsDiscovered++;
+        }
       }
 
-      if (discoveredSessions > 0 || projectsDiscovered > 0) {
+      if (stateChanged || projectsDiscovered > 0) {
         this.hub.broadcastToClients(
           createWSFrame('task.updated', {
             hostId,
-            source: 'workspace_discovered',
+            source: opts?.skipProjects ? 'external_sessions_synced' : 'workspace_discovered',
             discoveredSessions,
             projectsDiscovered,
           }),
@@ -978,13 +1575,14 @@ export class ExternalSessionService {
     let currentTitle = ext.title;
     let currentCwd = ext.cwd;
     let currentUpdatedAtExt = ext.updatedAtExt;
+    let currentActiveWriting = ext.activeWriting;
 
     let refreshedFromHost = false;
     if (online && hostRow) {
       const readRes = await this.readExternalTranscript(ext, hostRow);
       if (readRes) {
         refreshedFromHost = true;
-        const { parsed, relPath, filePath } = readRes;
+        const { parsed, liveState, size, relPath, filePath } = readRes;
         messages = parsed.messages;
         contextMeta = parsed.contextMeta;
         const nextTitle =
@@ -997,8 +1595,14 @@ export class ExternalSessionService {
           currentUpdatedAtExt instanceof Date
             ? currentUpdatedAtExt.getTime()
             : Date.parse(String(currentUpdatedAtExt)) || 0;
+        const bestUpdMs = Math.max(
+          curUpdMs,
+          liveState.lastEventAt?.getTime() ?? 0,
+          lastMsgDate?.getTime() ?? 0,
+        );
         const nextUpdatedAtExt =
-          lastMsgDate && lastMsgDate.getTime() > curUpdMs ? lastMsgDate : currentUpdatedAtExt;
+          bestUpdMs > curUpdMs ? new Date(bestUpdMs) : currentUpdatedAtExt;
+        const nextActiveWriting = liveState.turnInProgress ?? ext.activeWriting;
         const cachedMessages = messages.slice(-30).map((m) => ({
           role: m.role,
           text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
@@ -1019,6 +1623,7 @@ export class ExternalSessionService {
             title: nextTitle,
             cwd: nextCwd,
             updatedAtExt: nextUpdatedAtExt,
+            activeWriting: nextActiveWriting,
             summaryJson: {
               ...summary,
               parserVersion: TRANSCRIPT_PARSER_VERSION,
@@ -1026,6 +1631,7 @@ export class ExternalSessionService {
               ...(nextSnippet ? { snippet: nextSnippet } : {}),
               ...(relPath ? { transcriptRelPath: relPath } : {}),
               ...(filePath ? { filePath } : {}),
+              ...(typeof size === 'number' ? { lastFileSize: size } : {}),
               lastMessages: cachedMessages,
             },
           })
@@ -1033,6 +1639,7 @@ export class ExternalSessionService {
         currentTitle = nextTitle;
         currentCwd = nextCwd;
         currentUpdatedAtExt = nextUpdatedAtExt;
+        currentActiveWriting = nextActiveWriting;
       }
     }
 
@@ -1064,7 +1671,7 @@ export class ExternalSessionService {
           currentUpdatedAtExt instanceof Date
             ? currentUpdatedAtExt.toISOString()
             : String(currentUpdatedAtExt),
-        activeWriting: ext.activeWriting,
+        activeWriting: currentActiveWriting,
         takenOverTaskId:
           typeof summary.takenOverTaskId === 'string' ? String(summary.takenOverTaskId) : null,
         snippet: typeof summary.snippet === 'string' ? String(summary.snippet) : null,
@@ -1601,6 +2208,7 @@ export function createExternalSessionRoutes(
       const summary = (r.summaryJson ?? {}) as Record<string, unknown>;
       const filePath = typeof summary.filePath === 'string' ? summary.filePath : '';
       if (isOrphanCodexIndexSummary(r.harness, r.cwd, filePath)) return false;
+      if (isConfirmedEmptyDroidSummary(r.harness, r.title, r.activeWriting, summary)) return false;
       if (hostId && r.hostId !== hostId) return false;
       if (harness && r.harness !== harness) return false;
       if (q) {

@@ -479,4 +479,70 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
       .join('');
     expect(turn1Text).toBe('等 M0 验证完一起改。');
   });
+
+  it('deduplicates duplicate Codex session_index rows keeping newest renamed title, detects live turn state, and prunes empty Droid New Session probes', async () => {
+    const { inspectTranscriptLiveState } = await import('../src/external/transcript.js');
+
+    const nowMs = Date.parse('2026-12-09T02:35:00Z');
+    const liveMidTurn = [
+      JSON.stringify({ timestamp: '2026-12-09T02:16:38Z', type: 'session_meta', payload: { cwd: 'E:\\githome\\tuilan-demo' } }),
+      JSON.stringify({ timestamp: '2026-12-09T02:25:00Z', type: 'event_msg', payload: { type: 'task_started' } }),
+    ].join('\n');
+    const liveState = inspectTranscriptLiveState('codex', liveMidTurn, nowMs);
+    expect(liveState.turnInProgress).toBe(true);
+    expect(liveState.lastEventAt?.toISOString()).toBe('2026-12-09T02:25:00.000Z');
+
+    const completedTurn = [
+      liveMidTurn,
+      JSON.stringify({ timestamp: '2026-12-09T02:34:55Z', type: 'event_msg', payload: { type: 'task_complete' } }),
+    ].join('\n');
+    const doneState = inspectTranscriptLiveState('codex', completedTurn, nowMs);
+    expect(doneState.turnInProgress).toBe(false);
+    expect(doneState.lastEventAt?.toISOString()).toBe('2026-12-09T02:34:55.000Z');
+
+    const staleCrashedTurn = [
+      JSON.stringify({ timestamp: '2026-12-09T01:00:00Z', type: 'event_msg', payload: { type: 'task_started' } }),
+    ].join('\n');
+    expect(inspectTranscriptLiveState('codex', staleCrashedTurn, nowMs).turnInProgress).toBe(false);
+
+    // Simulate cc-host 0.3.1 emitting duplicate session_index rows descending (newer renamed title first, older title second)
+    // plus an empty 0-message Droid "New Session" probe.
+    const dupId = '01a254cc-8572-7ec2-ba78-9c3cbee011a7';
+    scannedExternalItems = [
+      {
+        harness: 'codex',
+        externalId: dupId,
+        title: '剑网3项目大脑跨部门调用需求',
+        cwd: 'E:\\githome\\jx3-brain',
+        filePath:
+          'C:\\Users\\KSG\\.codex\\sessions\\2026\\12\\08\\rollout-2026-12-08T16-36-59-01a254cc-8572-7ec2-ba78-9c3cbee011a7.jsonl',
+        updatedAt: '2026-12-09T02:30:00Z',
+        activeWriting: true,
+      },
+      {
+        harness: 'codex',
+        externalId: dupId,
+        title: '梳理项目大脑跨部门调用需求',
+        cwd: 'E:\\githome\\jx3-brain',
+        filePath:
+          'C:\\Users\\KSG\\.codex\\sessions\\2026\\12\\08\\rollout-2026-12-08T16-36-59-01a254cc-8572-7ec2-ba78-9c3cbee011a7.jsonl',
+        updatedAt: '2026-12-08T08:37:10Z',
+        activeWriting: false,
+      },
+    ];
+
+    const syncRes = await apiJson<{ ok: boolean }>('/api/external-sessions/sync', {
+      method: 'POST',
+      body: { hostId },
+    });
+    expect(syncRes.status).toBe(200);
+
+    const listRes = await apiJson<{ items: Array<{ externalId: string; title: string; updatedAt: string }> }>(
+      '/api/external-sessions',
+    );
+    const hit = listRes.data.items.find((it) => it.externalId === dupId);
+    expect(hit).toBeTruthy();
+    expect(hit!.title).toBe('剑网3项目大脑跨部门调用需求');
+    expect(Date.parse(hit!.updatedAt)).toBeGreaterThanOrEqual(Date.parse('2026-12-09T02:30:00Z'));
+  });
 });

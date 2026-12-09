@@ -178,6 +178,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     bootstrapToken,
     close: async () => {
       commandOutputHub.close();
+      externalService.stop();
       supervisorEngine.stop();
       automationScheduler.stop();
       await hub.closeAll();
