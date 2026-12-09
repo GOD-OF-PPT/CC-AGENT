@@ -295,4 +295,55 @@ describe('sessionGrouping unified Thread model & Jump Palette ranking', () => {
     expect(nested[0]!.children.map((c) => c.id)).toEqual(['t-child-1']);
     expect(nested[1]!.children).toHaveLength(0);
   });
+
+  it('deduplicates multiple resumed TaskItems sharing the same (hostId, harness, externalId) and keeps the canonical row', () => {
+    const base: TaskItem = {
+      id: 't-dup-base',
+      projectId: 'prj_1',
+      hostId: 'h_1',
+      title: '[接管] Read Codex goal objective',
+      description: '',
+      status: 'failed',
+      mode: 'main_dir',
+      branchName: 'main',
+      worktreePath: 'E:\\githome\\CC-AGENT',
+      baseBranch: 'main',
+      harness: 'codex',
+      model: 'gpt-5.3-codex',
+      effort: 'high',
+      permissionLevel: 'auto_in_worktree',
+      queueOrder: 0,
+      queuedOffline: false,
+      source: 'external_takeover',
+      originKind: 'managed',
+      originExternalId: null,
+      sourceRef: { externalId: 'ext-dup-1', externalSessionId: 'ext_row_dup' },
+      lifecycleState: 'active',
+      createdAt: '2026-12-08T01:58:27Z',
+      updatedAt: '2026-12-08T01:58:27Z',
+    };
+    const tasks: TaskItem[] = [
+      { ...base, id: 't-dup-failed-old', status: 'failed', updatedAt: '2026-12-08T01:58:27Z' },
+      { ...base, id: 't-dup-review-winner', status: 'review', originKind: 'external_resumed', originExternalId: 'ext-dup-1', updatedAt: '2026-12-08T01:58:30Z' },
+      { ...base, id: 't-dup-failed-newer', status: 'failed', updatedAt: '2026-12-08T01:58:39Z' },
+    ];
+    const exts: ExternalSessionItem[] = [
+      {
+        id: 'ext_row_dup',
+        hostId: 'h_1',
+        harness: 'codex',
+        externalId: 'ext-dup-1',
+        title: 'Read Codex goal objective',
+        cwd: 'E:\\githome\\CC-AGENT',
+        updatedAt: '2026-12-08T01:55:26Z',
+        activeWriting: false,
+        syncedAt: '2026-12-08T01:55:26Z',
+      },
+    ];
+
+    const unified = buildUnifiedSessions(tasks, exts, PROJECTS);
+    expect(unified).toHaveLength(1);
+    expect(unified[0]!.id).toBe('t-dup-review-winner');
+    expect(unified[0]!.title).toBe('Read Codex goal objective');
+  });
 });

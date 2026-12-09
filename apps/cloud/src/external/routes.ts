@@ -296,6 +296,7 @@ export class ExternalSessionService {
     string,
     Promise<{ discoveredSessions: number; projectsDiscovered: number }>
   >();
+  private readonly takeoverLocks = new Map<string, Promise<void>>();
 
   constructor(db: AppDb, hub: HostHub) {
     this.db = db;
@@ -1232,7 +1233,103 @@ export class ExternalSessionService {
       throw new Error('Target host is offline; cannot take over external session');
     }
 
+    // Serialize concurrent takeover requests for the same (hostId, harness, externalId)
+    const lockKey = `${ext.hostId}::${ext.harness}::${ext.externalId}`;
+    const prevLock = this.takeoverLocks.get(lockKey) ?? Promise.resolve();
+    let releaseLock!: () => void;
+    const currentLock = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const queuedLock = prevLock.then(() => currentLock);
+    this.takeoverLocks.set(lockKey, queuedLock);
+
+    await prevLock;
+    try {
+      return await this.executeTakeover(ext, opts);
+    } finally {
+      releaseLock();
+      if (this.takeoverLocks.get(lockKey) === queuedLock) {
+        this.takeoverLocks.delete(lockKey);
+      }
+    }
+  }
+
+  private async executeTakeover(
+    initialExt: typeof externalSessions.$inferSelect,
+    opts: {
+      force?: boolean;
+      projectId?: string;
+      initialPrompt?: string;
+      model?: string;
+      effort?: string;
+      permissionLevel?: PermissionLevel;
+      attachments?: AttachmentPayload[];
+      actor: string;
+      ip?: string;
+      userAgent?: string;
+    },
+  ): Promise<{ taskId: string; sessionId: string; harness: HarnessKind; externalThreadId: string }> {
+    if (!this.sessionService) {
+      throw new Error('Session service is not attached');
+    }
+    const [freshExt] = await this.db
+      .select()
+      .from(externalSessions)
+      .where(eq(externalSessions.id, initialExt.id))
+      .limit(1);
+    const ext = freshExt ?? initialExt;
     const harness = ext.harness as HarnessKind;
+
+    // Idempotent reuse: check for an existing non-archived task (by originExternalId OR legacy sourceRefJson.externalId)
+    // BEFORE running external.check_lock so concurrent/follow-up calls never duplicate or trip self-lock.
+    const candidateTasks = await this.db
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.hostId, ext.hostId), eq(tasks.harness, harness)))
+      .orderBy(desc(tasks.updatedAt));
+    const existingTask = candidateTasks.find((t) => {
+      if (t.archivedAt) return false;
+      if (t.originExternalId === ext.externalId) return true;
+      const ref = (t.sourceRefJson ?? {}) as Record<string, unknown>;
+      return typeof ref.externalId === 'string' && ref.externalId.trim() === ext.externalId;
+    });
+    if (existingTask) {
+      const updates: Record<string, unknown> = {};
+      if (existingTask.lifecycleState === 'settled') {
+        updates.lifecycleState = 'active';
+      }
+      if (!existingTask.originExternalId || existingTask.originKind !== 'external_resumed') {
+        updates.originKind = 'external_resumed';
+        updates.originExternalId = ext.externalId;
+      }
+      if (Object.keys(updates).length > 0) {
+        updates.updatedAt = new Date();
+        await this.db.update(tasks).set(updates).where(eq(tasks.id, existingTask.id));
+      }
+      const followUp = opts.initialPrompt?.trim();
+      let sessionId = '';
+      if (followUp) {
+        const sent = await this.sessionService.sendMessage(
+          existingTask,
+          followUp,
+          opts.attachments,
+          opts.actor,
+          opts.ip,
+          opts.userAgent,
+        );
+        sessionId = sent.sessionId;
+      } else {
+        const latest = await this.sessionService.getLatestSession(existingTask.id);
+        sessionId = latest?.id ?? '';
+      }
+      return {
+        taskId: existingTask.id,
+        sessionId,
+        harness,
+        externalThreadId: ext.externalId,
+      };
+    }
+
     let liveActive = ext.activeWriting;
     let lockReason = '该外部会话近期有活跃写入，桌面端或本地终端 CLI 可能仍在使用中';
 
@@ -1329,17 +1426,46 @@ export class ExternalSessionService {
     };
     const defaults = defaultModels[harness] ?? defaultModels.codex;
     let resolvedDetectedModel = detectedModel;
-    if (!opts.model?.trim() && resolvedDetectedModel) {
+    let catalogDefaultModel = '';
+    let catalogDefaultEffort = '';
+    if (!opts.model?.trim()) {
       const [catRow] = await this.db
         .select()
         .from(modelCatalogs)
         .where(and(eq(modelCatalogs.hostId, ext.hostId), eq(modelCatalogs.harness, harness)))
         .limit(1);
       const rawCat = Array.isArray(catRow?.modelsJson) ? catRow.modelsJson : [];
-      const knownIds = rawCat
-        .map((m) => (m && typeof m === 'object' && typeof (m as { id?: unknown }).id === 'string' ? String((m as { id: string }).id).trim() : ''))
+      for (const item of rawCat) {
+        if (!item || typeof item !== 'object') continue;
+        const obj = item as Record<string, unknown>;
+        if (obj.__catalogMeta && typeof obj.__catalogMeta === 'object') {
+          const meta = obj.__catalogMeta as Record<string, unknown>;
+          if (typeof meta.defaultModel === 'string' && meta.defaultModel.trim()) {
+            catalogDefaultModel = meta.defaultModel.trim();
+          }
+          if (typeof meta.defaultEffort === 'string' && meta.defaultEffort.trim()) {
+            catalogDefaultEffort = meta.defaultEffort.trim();
+          }
+        }
+      }
+      const entries = rawCat.filter(
+        (m): m is { id: string; isDefault?: boolean } =>
+          Boolean(
+            m &&
+              typeof m === 'object' &&
+              typeof (m as { id?: unknown }).id === 'string' &&
+              String((m as { id: string }).id).trim(),
+          ),
+      );
+      const knownIds = entries
+        .map((m) => m.id.trim())
         .filter((id) => id && id.toLowerCase() !== 'auto');
+      if (!catalogDefaultModel || catalogDefaultModel.toLowerCase() === 'auto') {
+        const defEntry = entries.find((m) => m.isDefault && m.id.trim().toLowerCase() !== 'auto');
+        catalogDefaultModel = defEntry?.id.trim() || knownIds[0] || '';
+      }
       if (
+        resolvedDetectedModel &&
         knownIds.length > 0 &&
         !knownIds.some((id) => id.toLowerCase() === resolvedDetectedModel.toLowerCase())
       ) {
@@ -1349,59 +1475,16 @@ export class ExternalSessionService {
           (detLow.includes('sonnet') && knownIds.find((id) => id.toLowerCase().startsWith('claude-sonnet-'))) ||
           (detLow.includes('fable') && knownIds.find((id) => id.toLowerCase().startsWith('claude-fable-'))) ||
           (detLow.includes('gpt') && knownIds.find((id) => id.toLowerCase().startsWith('gpt-'))) ||
+          catalogDefaultModel ||
           knownIds[0];
       }
     }
-    let chosenModel = opts.model?.trim() || resolvedDetectedModel || defaults.model;
+    let chosenModel = opts.model?.trim() || resolvedDetectedModel || catalogDefaultModel || defaults.model;
     if (harness === 'droid' && chosenModel.toLowerCase() === 'auto') {
-      chosenModel = defaults.model;
+      chosenModel = catalogDefaultModel || defaults.model;
     }
-    const chosenEffort = opts.effort?.trim() || detectedEffort || defaults.effort;
+    const chosenEffort = opts.effort?.trim() || detectedEffort || catalogDefaultEffort || defaults.effort;
     const chosenPermission: PermissionLevel = opts.permissionLevel ?? 'auto_in_worktree';
-
-    // Idempotent reuse: if this external session was already seamlessly resumed into a task, continue on it
-    const existingRows = await this.db
-      .select()
-      .from(tasks)
-      .where(
-        and(
-          eq(tasks.hostId, ext.hostId),
-          eq(tasks.harness, harness),
-          eq(tasks.originExternalId, ext.externalId),
-        ),
-      )
-      .limit(1);
-    const existingTask = existingRows[0];
-    if (existingTask && !existingTask.archivedAt) {
-      if (existingTask.lifecycleState === 'settled') {
-        await this.db
-          .update(tasks)
-          .set({ lifecycleState: 'active', updatedAt: new Date() })
-          .where(eq(tasks.id, existingTask.id));
-      }
-      const followUp = opts.initialPrompt?.trim();
-      let sessionId = '';
-      if (followUp) {
-        const sent = await this.sessionService.sendMessage(
-          existingTask,
-          followUp,
-          opts.attachments,
-          opts.actor,
-          opts.ip,
-          opts.userAgent,
-        );
-        sessionId = sent.sessionId;
-      } else {
-        const latest = await this.sessionService.getLatestSession(existingTask.id);
-        sessionId = latest?.id ?? '';
-      }
-      return {
-        taskId: existingTask.id,
-        sessionId,
-        harness,
-        externalThreadId: ext.externalId,
-      };
-    }
 
     const taskId = `t-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
     const prompt =

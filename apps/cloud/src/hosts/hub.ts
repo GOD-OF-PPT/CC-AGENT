@@ -35,7 +35,10 @@ export interface ClientConnection {
 export type ClientFrameHandler = (client: ClientConnection, frame: WSFrame) => Promise<void> | void;
 export type HostFrameHandler = (hostId: string, frame: WSFrame) => Promise<void> | void;
 export type HostEventListener = (hostId: string, env: SequencedEventEnvelope) => Promise<void> | void;
-export type HostOnlineListener = (hostId: string) => Promise<void> | void;
+export type HostOnlineListener = (
+  hostId: string,
+  meta?: { processRestarted: boolean },
+) => Promise<void> | void;
 export type McpCallHandler = (
   hostId: string,
   cmd: McpToolCallCommand,
@@ -416,6 +419,7 @@ export class HostHub {
           .where(eq(hosts.id, hostId));
 
         const lastAckSeq = Number(existing.lastAckSeq ?? 0);
+        const processRestarted = lastAckSeq > 0 && Number(payload.lastSeq ?? 0) === 0;
         const welcome: CloudWelcomePayload = {
           hostId,
           lastAckSeq,
@@ -438,9 +442,9 @@ export class HostHub {
           }),
         );
 
-        // Notify listeners (e.g., offline queue auto-dispatch)
+        // Notify listeners (e.g., offline queue auto-dispatch, zombie session reconciliation)
         for (const listener of this.hostOnlineListeners) {
-          void Promise.resolve(listener(hostId)).catch(() => {});
+          void Promise.resolve(listener(hostId, { processRestarted })).catch(() => {});
         }
         return;
       }

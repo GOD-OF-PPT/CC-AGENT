@@ -26,7 +26,7 @@ import {
   type WorktreeFileMatch,
   type WriteHandoffCommand,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, gt, inArray, ne } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, ne } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import { buildDynamicPortableHandoff } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
@@ -34,6 +34,7 @@ import { sliceUtf8Bytes } from './wireProjection.js';
 import {
   artifacts,
   executorSwitches,
+  externalSessions,
   hostEvents,
   hosts,
   modelCatalogs,
@@ -249,6 +250,242 @@ export class SessionService {
     this.db = db;
     this.hub = hub;
     this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
+    this.hub.onHostOnline((hostId, meta) => {
+      void this.reconcileZombieTasks(hostId, {
+        hostProcessRestarted: Boolean(meta?.processRestarted),
+      }).catch(() => {});
+    });
+  }
+
+  /**
+   * Reconciles orphaned/zombie sessions and duplicate external takeover tasks:
+   * 1. When cc-host restarts as a fresh OS process (lastSeq=0 while lastAckSeq>0), marks
+   *    orphaned starting/running sessions for that host as interrupted.
+   * 2. Backfills legacy external_takeover rows whose origin_external_id was null.
+   * 3. Prunes dead 0-turn failed external takeover shells and clears stale takenOverTaskId pointers.
+   * 4. Deduplicates multiple surviving resumed tasks sharing the same (hostId, harness, externalId).
+   * 5. Reconciles tasks stuck at status='running' whose sessions have all ended.
+   */
+  async reconcileZombieTasks(
+    hostId?: string,
+    opts?: { hostProcessRestarted?: boolean },
+  ): Promise<{
+    interruptedOrphans: number;
+    prunedZombies: number;
+    dedupedTasks: number;
+    reconciledStatuses: number;
+  }> {
+    const LIVE_SESSION_STATUSES = new Set(['starting', 'running', 'waiting_approval']);
+    let interruptedOrphans = 0;
+
+    if (opts?.hostProcessRestarted && hostId) {
+      const liveRows = await this.db
+        .select({ id: sessions.id })
+        .from(sessions)
+        .where(
+          and(
+            eq(sessions.hostId, hostId),
+            inArray(sessions.status, ['starting', 'running']),
+          ),
+        );
+      if (liveRows.length > 0) {
+        const now = new Date();
+        await this.db
+          .update(sessions)
+          .set({ status: 'interrupted', endedAt: now })
+          .where(
+            inArray(
+              sessions.id,
+              liveRows.map((r) => r.id),
+            ),
+          );
+        interruptedOrphans = liveRows.length;
+      }
+    }
+
+    const taskRows = await this.db
+      .select()
+      .from(tasks)
+      .where(
+        hostId
+          ? and(eq(tasks.hostId, hostId), isNull(tasks.archivedAt))
+          : isNull(tasks.archivedAt),
+      );
+    if (taskRows.length === 0) {
+      return { interruptedOrphans, prunedZombies: 0, dedupedTasks: 0, reconciledStatuses: 0 };
+    }
+
+    const taskIds = taskRows.map((t) => t.id);
+    const sessionRows = await this.db
+      .select()
+      .from(sessions)
+      .where(inArray(sessions.taskId, taskIds));
+    const sessionsByTask = new Map<string, SessionRow[]>();
+    for (const s of sessionRows) {
+      const arr = sessionsByTask.get(s.taskId) ?? [];
+      arr.push(s);
+      sessionsByTask.set(s.taskId, arr);
+    }
+
+    const posEventRows = await this.db
+      .select({ taskId: hostEvents.taskId })
+      .from(hostEvents)
+      .where(and(inArray(hostEvents.taskId, taskIds), gt(hostEvents.seq, 0)));
+    const positiveEventCountByTask = new Map<string, number>();
+    for (const ev of posEventRows) {
+      if (!ev.taskId) continue;
+      positiveEventCountByTask.set(ev.taskId, (positiveEventCountByTask.get(ev.taskId) ?? 0) + 1);
+    }
+
+    const extractExternalId = (t: TaskRow): string => {
+      if (t.originExternalId && t.originExternalId.trim()) return t.originExternalId.trim();
+      const ref = (t.sourceRefJson ?? {}) as Record<string, unknown>;
+      return typeof ref.externalId === 'string' ? ref.externalId.trim() : '';
+    };
+
+    // Backfill legacy takeover provenance (origin_kind / origin_external_id)
+    for (const t of taskRows) {
+      if (t.source !== 'external_takeover') continue;
+      const extId = extractExternalId(t);
+      if (extId && (!t.originExternalId || t.originKind !== 'external_resumed')) {
+        await this.db
+          .update(tasks)
+          .set({ originKind: 'external_resumed', originExternalId: extId })
+          .where(eq(tasks.id, t.id));
+        t.originKind = 'external_resumed';
+        t.originExternalId = extId;
+      }
+    }
+
+    const nowMs = Date.now();
+    const replacementByRemovedTaskId = new Map<string, string | null>();
+    const affectedHostsForExtCleanup = new Set<string>();
+
+    // Prune dead 0-turn failed external takeover shells
+    let prunedZombies = 0;
+    const survivingTasks: TaskRow[] = [];
+    for (const t of taskRows) {
+      const taskSessions = sessionsByTask.get(t.id) ?? [];
+      const hasLiveSession = taskSessions.some((s) => LIVE_SESSION_STATUSES.has(s.status));
+      const posEvents = positiveEventCountByTask.get(t.id) ?? 0;
+      const isExternalTakeover =
+        t.source === 'external_takeover' || t.originKind === 'external_resumed';
+      const createdAtMs =
+        t.createdAt instanceof Date ? t.createdAt.getTime() : Date.parse(String(t.createdAt)) || 0;
+      const allSessionsFailedOrStaleEmpty =
+        taskSessions.length > 0
+          ? taskSessions.every((s) => s.status === 'failed')
+          : nowMs - createdAtMs > 15_000;
+
+      if (isExternalTakeover && !hasLiveSession && posEvents === 0 && allSessionsFailedOrStaleEmpty) {
+        await this.db.delete(hostEvents).where(eq(hostEvents.taskId, t.id));
+        await this.db.delete(tasks).where(eq(tasks.id, t.id));
+        replacementByRemovedTaskId.set(t.id, null);
+        affectedHostsForExtCleanup.add(t.hostId);
+        prunedZombies++;
+        continue;
+      }
+      survivingTasks.push(t);
+    }
+
+    // Deduplicate surviving resumed tasks sharing the same (hostId, harness, externalId)
+    let dedupedTasks = 0;
+    const groupsByExtKey = new Map<string, TaskRow[]>();
+    for (const t of survivingTasks) {
+      const extId = extractExternalId(t);
+      if (!extId) continue;
+      const key = `${t.hostId}::${t.harness}::${extId}`;
+      const arr = groupsByExtKey.get(key) ?? [];
+      arr.push(t);
+      groupsByExtKey.set(key, arr);
+    }
+
+    const droppedTaskIds = new Set<string>();
+    for (const group of groupsByExtKey.values()) {
+      if (group.length <= 1) continue;
+      const sorted = [...group].sort((a, b) => {
+        const aLive = (sessionsByTask.get(a.id) ?? []).some((s) => LIVE_SESSION_STATUSES.has(s.status)) ? 1 : 0;
+        const bLive = (sessionsByTask.get(b.id) ?? []).some((s) => LIVE_SESSION_STATUSES.has(s.status)) ? 1 : 0;
+        if (aLive !== bLive) return bLive - aLive;
+        const aPos = positiveEventCountByTask.get(a.id) ?? 0;
+        const bPos = positiveEventCountByTask.get(b.id) ?? 0;
+        if (aPos !== bPos) return bPos - aPos;
+        const aUpd = a.updatedAt instanceof Date ? a.updatedAt.getTime() : Date.parse(String(a.updatedAt)) || 0;
+        const bUpd = b.updatedAt instanceof Date ? b.updatedAt.getTime() : Date.parse(String(b.updatedAt)) || 0;
+        return bUpd - aUpd;
+      });
+      const winner = sorted[0];
+      for (const loser of sorted.slice(1)) {
+        const loserSessions = sessionsByTask.get(loser.id) ?? [];
+        const loserLive = loserSessions.some((s) => LIVE_SESSION_STATUSES.has(s.status));
+        const loserPos = positiveEventCountByTask.get(loser.id) ?? 0;
+        if (!loserLive && loserPos === 0) {
+          await this.db.delete(hostEvents).where(eq(hostEvents.taskId, loser.id));
+          await this.db.delete(tasks).where(eq(tasks.id, loser.id));
+        } else {
+          const nextStatus = loser.status === 'running' ? 'review' : loser.status;
+          await this.db
+            .update(tasks)
+            .set({ archivedAt: new Date(), status: nextStatus, updatedAt: new Date() })
+            .where(eq(tasks.id, loser.id));
+        }
+        droppedTaskIds.add(loser.id);
+        replacementByRemovedTaskId.set(loser.id, winner.id);
+        affectedHostsForExtCleanup.add(loser.hostId);
+        dedupedTasks++;
+      }
+    }
+
+    if (replacementByRemovedTaskId.size > 0 && affectedHostsForExtCleanup.size > 0) {
+      const extRows = await this.db
+        .select()
+        .from(externalSessions)
+        .where(inArray(externalSessions.hostId, Array.from(affectedHostsForExtCleanup)));
+      for (const ext of extRows) {
+        const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+        const refTaskId = typeof summary.takenOverTaskId === 'string' ? summary.takenOverTaskId : '';
+        if (!refTaskId || !replacementByRemovedTaskId.has(refTaskId)) continue;
+        const replacement = replacementByRemovedTaskId.get(refTaskId);
+        const nextSummary = { ...summary };
+        if (replacement) {
+          nextSummary.takenOverTaskId = replacement;
+        } else {
+          delete nextSummary.takenOverTaskId;
+          delete nextSummary.takenOverAt;
+        }
+        await this.db
+          .update(externalSessions)
+          .set({ summaryJson: nextSummary })
+          .where(eq(externalSessions.id, ext.id));
+      }
+    }
+
+    // Reconcile surviving tasks stuck at 'running' whose sessions have all ended
+    let reconciledStatuses = 0;
+    for (const t of survivingTasks) {
+      if (droppedTaskIds.has(t.id)) continue;
+      if (t.status !== 'running') continue;
+      const taskSessions = sessionsByTask.get(t.id) ?? [];
+      if (taskSessions.length === 0) continue;
+      const hasLiveSession = taskSessions.some((s) => LIVE_SESSION_STATUSES.has(s.status));
+      if (hasLiveSession) continue;
+
+      const sortedSessions = [...taskSessions].sort((a, b) => {
+        const aMs = a.startedAt instanceof Date ? a.startedAt.getTime() : Date.parse(String(a.startedAt)) || 0;
+        const bMs = b.startedAt instanceof Date ? b.startedAt.getTime() : Date.parse(String(b.startedAt)) || 0;
+        return bMs - aMs;
+      });
+      const latest = sortedSessions[0];
+      const nextStatus = latest?.status === 'failed' ? 'failed' : 'review';
+      await this.db
+        .update(tasks)
+        .set({ status: nextStatus, updatedAt: new Date() })
+        .where(eq(tasks.id, t.id));
+      this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: t.id, status: nextStatus }));
+      reconciledStatuses++;
+    }
+
+    return { interruptedOrphans, prunedZombies, dedupedTasks, reconciledStatuses };
   }
 
   onTaskTurnSettled(listener: TaskTurnSettledListener): void {

@@ -283,6 +283,7 @@ export function createTaskRoutes(
 
     const rows = await db.select().from(tasks).orderBy(desc(tasks.updatedAt));
     const filtered = rows.filter((t) => {
+      if (t.archivedAt) return false;
       if (projectId && t.projectId !== projectId) return false;
       if (hostId && t.hostId !== hostId) return false;
       if (harness && t.harness !== harness) return false;

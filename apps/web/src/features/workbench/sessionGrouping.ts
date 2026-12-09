@@ -97,6 +97,41 @@ function parseMs(iso: string | null | undefined): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+function extractTaskExternalId(t: TaskItem): string | null {
+  const fromOrigin = typeof t.originExternalId === 'string' ? t.originExternalId.trim() : '';
+  if (fromOrigin) return fromOrigin;
+  const ref = t.sourceRef as Record<string, unknown> | undefined;
+  const fromRef = typeof ref?.externalId === 'string' ? ref.externalId.trim() : '';
+  return fromRef || null;
+}
+
+function resumedTaskCanonicalScore(t: TaskItem): number {
+  let base = 20;
+  switch (t.status) {
+    case 'waiting_approval':
+    case 'plan_review':
+      base = 50;
+      break;
+    case 'running':
+      base = 45;
+      break;
+    case 'review':
+    case 'completed':
+      base = 40;
+      break;
+    case 'queued':
+      base = 30;
+      break;
+    case 'failed':
+      base = 10;
+      break;
+    case 'cancelled':
+      base = 5;
+      break;
+  }
+  return base + (t.originKind === 'external_resumed' ? 2 : 0);
+}
+
 export function buildUnifiedSessions(
   tasks: TaskItem[],
   externalSessions: ExternalSessionItem[],
@@ -106,6 +141,26 @@ export function buildUnifiedSessions(
   const projectMap = new Map(projects.map((p) => [p.id, p]));
   const taskIdSet = new Set(tasks.map((t) => t.id));
   const resumedExtKeys = new Set<string>();
+  const winnerByExtKey = new Map<string, TaskItem>();
+  for (const t of tasks) {
+    const extId = extractTaskExternalId(t);
+    if (!extId) continue;
+    const extKey = `${t.hostId}::${t.harness}::${extId}`;
+    resumedExtKeys.add(extKey);
+    const prev = winnerByExtKey.get(extKey);
+    if (!prev) {
+      winnerByExtKey.set(extKey, t);
+      continue;
+    }
+    const curScore = resumedTaskCanonicalScore(t);
+    const prevScore = resumedTaskCanonicalScore(prev);
+    if (
+      curScore > prevScore ||
+      (curScore === prevScore && parseMs(t.updatedAt || t.createdAt) > parseMs(prev.updatedAt || prev.createdAt))
+    ) {
+      winnerByExtKey.set(extKey, t);
+    }
+  }
   const pinnedLocalSet = new Set(localMeta?.pinnedKeys ?? []);
   const settledLocalSet = new Set(localMeta?.settledKeys ?? []);
   const visitedMap = localMeta?.visitedAtByKey ?? {};
@@ -114,13 +169,12 @@ export function buildUnifiedSessions(
   const out: UnifiedSessionItem[] = [];
 
   for (const t of tasks) {
-    const extId =
-      t.originExternalId ??
-      (typeof (t.sourceRef as Record<string, unknown> | undefined)?.externalId === 'string'
-        ? String((t.sourceRef as Record<string, unknown>).externalId)
-        : null);
+    const extId = extractTaskExternalId(t);
     if (extId) {
-      resumedExtKeys.add(`${t.hostId}::${t.harness}::${extId}`);
+      const extKey = `${t.hostId}::${t.harness}::${extId}`;
+      if (winnerByExtKey.get(extKey)?.id !== t.id) {
+        continue;
+      }
     }
 
     const proj = projectMap.get(t.projectId) ?? null;
