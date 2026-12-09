@@ -246,6 +246,33 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 	return pickOption(true), nil
 }
 
+func isGenuineRateLimitError(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"rate_limit",
+		"rate limit",
+		"ratelimit",
+		"quota exceeded",
+		"usage limit",
+		"usage_limit",
+		"too many requests",
+		"status 429",
+		"status: 429",
+		"http 429",
+		"code 429",
+		"code: 429",
+		"(429)",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) handleUpdate(msg rpc.RawMessage) {
 	if msg.Method != "session/update" || s.cb.Emit == nil {
 		return
@@ -263,8 +290,7 @@ func (s *Session) handleUpdate(msg rpc.RawMessage) {
 		return
 	}
 
-	lowRaw := strings.ToLower(string(msg.Params))
-	if strings.Contains(lowRaw, "rate_limit") || strings.Contains(lowRaw, "quota exceeded") || strings.Contains(lowRaw, "429") {
+	if p.Update.SessionUpdate == "error" && isGenuineRateLimitError(string(msg.Params)) {
 		if s.cb.OnQuotaUpdate != nil {
 			s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
 				Harness:     s.cfg.Harness,
@@ -410,8 +436,10 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 			"prompt":    blocks,
 		})
 		if err != nil {
-			errLow := strings.ToLower(err.Error())
-			if strings.Contains(errLow, "rate_limit") || strings.Contains(errLow, "quota") || strings.Contains(errLow, "429") {
+			if isGenuineRateLimitError(err.Error()) {
+				detailJSON, _ := json.Marshal(map[string]any{
+					"error": redact.String(err.Error()),
+				})
 				if s.cb.OnQuotaUpdate != nil {
 					s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
 						Harness:     s.cfg.Harness,
@@ -419,6 +447,7 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 						UsedPercent: 100,
 						Status:      protocol.QuotaStatusExhausted,
 						Source:      "passive_event",
+						Detail:      detailJSON,
 					})
 				}
 				if s.cb.Emit != nil {

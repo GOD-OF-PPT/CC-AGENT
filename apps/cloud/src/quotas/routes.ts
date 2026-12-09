@@ -41,6 +41,42 @@ const DEFAULT_GROUPS: Array<{ slug: string; name: string; kind: string; members:
   },
 ];
 
+/**
+ * Detects false-positive passive quota exhaustion reports emitted by legacy cc-host
+ * adapters (e.g. matching "429" inside a hex toolCallId on a normal `tool_call_update`,
+ * or matching "rate_limit" in normal assistant/user message text).
+ */
+export function isBogusPassiveQuotaDetail(detail: unknown): boolean {
+  if (!detail || typeof detail !== 'object') return false;
+  const obj = detail as Record<string, unknown>;
+
+  if (obj.update && typeof obj.update === 'object') {
+    const upd = obj.update as Record<string, unknown>;
+    const kind = typeof upd.sessionUpdate === 'string' ? upd.sessionUpdate.trim() : '';
+    if (kind && kind !== 'error') {
+      return true;
+    }
+  }
+
+  if (typeof obj.type === 'string') {
+    const t = obj.type.trim();
+    if (
+      t === 'assistant' ||
+      t === 'user' ||
+      t === 'system' ||
+      t === 'stream_event' ||
+      t === 'control_request'
+    ) {
+      return true;
+    }
+    if (t === 'result' && obj.is_error === false) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export class QuotaService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
@@ -51,6 +87,28 @@ export class QuotaService {
     this.hub = hub;
     this.push = push;
     this.hub.setHostFrameHandler((hostId, frame) => this.handleHostFrame(hostId, frame));
+  }
+
+  async pruneBogusPassiveQuotas(): Promise<number> {
+    const rows = await this.db
+      .select()
+      .from(quotaStates)
+      .where(eq(quotaStates.source, 'passive_event'));
+    if (rows.length === 0) return 0;
+
+    const nowMs = Date.now();
+    let pruned = 0;
+    for (const row of rows) {
+      const expired =
+        row.resetAt instanceof Date &&
+        !Number.isNaN(row.resetAt.getTime()) &&
+        row.resetAt.getTime() <= nowMs;
+      if (isBogusPassiveQuotaDetail(row.detailJson) || expired) {
+        await this.db.delete(quotaStates).where(eq(quotaStates.id, row.id));
+        pruned += 1;
+      }
+    }
+    return pruned;
   }
 
   async seedDefaults(): Promise<void> {
@@ -66,6 +124,7 @@ export class QuotaService {
         })
         .onConflictDoNothing({ target: modelGroups.slug });
     }
+    await this.pruneBogusPassiveQuotas().catch(() => {});
   }
 
   private async handleHostFrame(hostId: string, frame: WSFrame): Promise<void> {
@@ -78,6 +137,9 @@ export class QuotaService {
   }
 
   async upsertQuota(hostId: string, item: QuotaSnapshotItem): Promise<void> {
+    if (item.source === 'passive_event' && isBogusPassiveQuotaDetail(item.detail)) {
+      return;
+    }
     const now = new Date();
     const resetAt = item.resetAt ? new Date(item.resetAt) : null;
     const validResetAt = resetAt && !Number.isNaN(resetAt.getTime()) ? resetAt : null;
@@ -272,7 +334,7 @@ export function createQuotaRoutes(db: AppDb, hub: HostHub, quotaService: QuotaSe
     return c.json(decision);
   });
 
-  // Update quota state (useful for manual reset or quota testing)
+  // Update or clear quota state (useful for manual reset or quota testing)
   router.put('/state', async (c) => {
     const parsed = upsertQuotaStateSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'Invalid quota state payload' }, 400);
@@ -284,6 +346,13 @@ export function createQuotaRoutes(db: AppDb, hub: HostHub, quotaService: QuotaSe
       resetAt: parsed.data.resetAt,
       source: parsed.data.source,
     });
+    return c.json({ ok: true });
+  });
+
+  router.delete('/state/:id', async (c) => {
+    const id = c.req.param('id');
+    await db.delete(quotaStates).where(eq(quotaStates.id, id));
+    hub.broadcastToClients(createWSFrame('quota.report', { deletedId: id }));
     return c.json({ ok: true });
   });
 

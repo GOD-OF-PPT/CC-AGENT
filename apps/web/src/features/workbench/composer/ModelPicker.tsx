@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckIcon, ChevronDownIcon, RefreshIcon } from '../../../components/ui/icons';
 import type { HostItem, QuotaStateItem, StoredHarnessCatalogItem } from '../../../lib/api';
 import { formatModelOptionLabel, resolveHarnessModels } from '../../../lib/modelCatalog';
-import { formatQuotaCountdown } from '../RightInspectorDock';
+import { selectHostQuotasByHarness, type ResolvedQuotaDisplay } from '../../../lib/quotaDisplay';
 
 export interface ParallelModelChoice {
   harness: HarnessKind;
@@ -171,22 +171,16 @@ export function ModelPicker({
     onOpenChange(false);
   }
 
-  const getHarnessQuotaMeta = (h: HarnessKind) => {
-    const q = quotas.find((item) => (!activeHost || item.hostId === activeHost.id) && item.harness === h);
-    if (!q) return null;
-    const pct =
-      typeof q.detail?.window5hPercent === 'number'
-        ? Math.round(q.detail.window5hPercent)
-        : typeof q.usedPercent === 'number'
-          ? Math.round(q.usedPercent)
-          : null;
-    const resetText = formatQuotaCountdown(
-      (q.detail?.window5hResetAt as string | undefined) ?? q.resetAt,
-    );
-    const exhausted = q.status === 'exhausted' || (pct !== null && pct >= 100);
-    const warning = !exhausted && (q.status === 'warning' || (pct !== null && pct >= 80));
-    return { q, pct, resetText, exhausted, warning };
-  };
+  const quotaByHarness = useMemo(() => {
+    const map = new Map<HarnessKind, ResolvedQuotaDisplay>();
+    for (const disp of selectHostQuotasByHarness(quotas, activeHost?.id)) {
+      map.set(disp.quota.harness, disp);
+    }
+    return map;
+  }, [quotas, activeHost?.id]);
+
+  const getHarnessQuotaMeta = (h: HarnessKind): ResolvedQuotaDisplay | null =>
+    quotaByHarness.get(h) ?? null;
 
   const browsedQuota = getHarnessQuotaMeta(browsedHarness);
 
@@ -249,16 +243,16 @@ export function ModelPicker({
                       )}
                       {notInstalled ? (
                         <span className="v3-model-quota-tag muted">未安装</span>
-                      ) : qMeta && (qMeta.exhausted || qMeta.pct !== null) ? (
+                      ) : qMeta && (qMeta.exhausted || qMeta.remainingPct !== null) ? (
                         <span
                           className={`v3-model-quota-tag mono ${qMeta.exhausted ? 'danger' : qMeta.warning ? 'warn' : ''}`}
                           title={
-                            qMeta.resetText
-                              ? `5h 配额 ${qMeta.pct ?? 100}% · ${qMeta.resetText} 后重置`
-                              : `5h 配额 ${qMeta.pct ?? 100}%`
+                            qMeta.exhausted
+                              ? `${qMeta.windowLabel}：已耗尽${qMeta.resetText ? ` · ${qMeta.resetText} 后重置` : ''}`
+                              : `${qMeta.windowLabel}：剩余 ${qMeta.remainingPct}%（已用 ${qMeta.usedPct}%）${qMeta.resetText ? ` · ${qMeta.resetText} 后重置` : ''}`
                           }
                         >
-                          {qMeta.exhausted ? '耗尽' : `${qMeta.pct}%`}
+                          {qMeta.shortBadgeText}
                         </span>
                       ) : null}
                     </span>
@@ -313,13 +307,15 @@ export function ModelPicker({
                 )}
               </div>
 
-              {browsedQuota && (browsedQuota.exhausted || browsedQuota.pct !== null) && (
+              {browsedQuota && (browsedQuota.exhausted || browsedQuota.remainingPct !== null) && (
                 <div
                   className={`v3-model-quota-strip mono ${browsedQuota.exhausted ? 'danger' : browsedQuota.warning ? 'warn' : ''}`}
                 >
                   <span>
-                    {HARNESS_SHORT[browsedHarness]} 5h 配额：
-                    {browsedQuota.exhausted ? '已耗尽（建议切换其他引擎）' : `${browsedQuota.pct}%`}
+                    {HARNESS_SHORT[browsedHarness]} {browsedQuota.windowLabel}：
+                    {browsedQuota.exhausted
+                      ? '已耗尽（建议切换其他引擎）'
+                      : `剩余 ${browsedQuota.remainingPct}%${browsedQuota.usedPct !== null ? `（已用 ${browsedQuota.usedPct}%）` : ''}`}
                   </span>
                   {browsedQuota.resetText && <span>{browsedQuota.resetText} 后重置</span>}
                 </div>

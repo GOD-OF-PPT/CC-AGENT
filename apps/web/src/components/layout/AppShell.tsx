@@ -6,8 +6,8 @@ import {
   type QuotaStateItem,
   type WorktreeSetupProgressItem,
 } from '../../lib/api';
+import { selectHostQuotasByHarness } from '../../lib/quotaDisplay';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
-import { formatQuotaCountdown } from '../../features/workbench/RightInspectorDock';
 import { ThreadSidebar } from '../../features/workbench/ThreadSidebar';
 import type {
   UnifiedSessionItem,
@@ -219,10 +219,7 @@ export function AppShell({
           : '在线'
         : '宿主机离线';
 
-  const sortedQuotas = [...quotas]
-    .filter((q) => typeof q.usedPercent === 'number')
-    .sort((a, b) => (b.usedPercent ?? 0) - (a.usedPercent ?? 0));
-  const topQuotas = sortedQuotas.slice(0, 3);
+  const topQuotas = selectHostQuotasByHarness(quotas, currentHost?.id, nowMs).slice(0, 3);
 
   const sidebarHeaderSlot = (
     <div className="v4-rail-header">
@@ -399,36 +396,30 @@ export function AppShell({
           type="button"
           className="v4-quota-panel"
           onClick={() => onOpenSettings('quotas')}
-          title="查看实时 5h / 周配额与重置倒计时"
+          title="查看实时剩余配额与重置倒计时"
         >
-          {topQuotas.map((q) => {
-            const pct5h = Math.min(
-              100,
-              Math.max(
-                0,
-                Math.round(
-                  typeof q.detail?.window5hPercent === 'number'
-                    ? q.detail.window5hPercent
-                    : (q.usedPercent ?? 0),
-                ),
-              ),
-            );
-            const cd = formatQuotaCountdown(
-              (q.detail?.window5hResetAt as string | undefined) ?? q.resetAt,
-              nowMs,
-            );
-            const isWarn = pct5h >= 80 || q.status === 'warning' || q.status === 'exhausted';
+          {topQuotas.map((disp) => {
+            const toneCls = disp.exhausted ? 'danger' : disp.warning ? 'warn' : '';
             return (
-              <div key={q.id} className="v4-quota-row">
-                <span className="v4-quota-name">{q.harness}</span>
+              <div
+                key={disp.quota.id}
+                className="v4-quota-row"
+                title={
+                  disp.exhausted
+                    ? `${disp.quota.harness} ${disp.windowLabel}：已耗尽${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}`
+                    : `${disp.quota.harness} ${disp.windowLabel}：剩余 ${disp.remainingPct}%（已用 ${disp.usedPct}%）${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}`
+                }
+              >
+                <span className="v4-quota-name">{disp.quota.harness}</span>
                 <span className="v4-quota-track">
                   <span
-                    className={`v4-quota-fill ${isWarn ? 'warn' : ''}`}
-                    style={{ width: `${pct5h}%` }}
+                    className={`v4-quota-fill ${toneCls}`}
+                    style={{ width: `${disp.barFillPct}%` }}
                   />
                 </span>
-                <span className={`v4-quota-pct mono ${isWarn ? 'warn' : ''}`}>
-                  {pct5h}%{cd ? ` · ${cd}` : ''}
+                <span className={`v4-quota-pct mono ${toneCls}`}>
+                  {disp.shortBadgeText}
+                  {disp.resetText ? ` · ${disp.resetText}` : ''}
                 </span>
               </div>
             );

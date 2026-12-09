@@ -6234,7 +6234,7 @@ pre,
   max-height: 360px;
 }
 .v3-model-rail {
-  width: 108px;
+  width: 126px;
   flex-shrink: 0;
   border-right: 1px solid var(--hair);
   background: var(--well);
@@ -7555,6 +7555,7 @@ pre,
   background: var(--bg);
   color: var(--dim);
   line-height: 1.2;
+  white-space: nowrap;
 }
 
 .v3-model-quota-tag.warn {
@@ -8389,15 +8390,25 @@ body,
   background: var(--amber);
 }
 
+.v4-quota-fill.danger {
+  background: var(--red);
+}
+
 .v4-quota-pct {
   font-size: 10px;
   color: var(--quiet);
   flex-shrink: 0;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
 .v4-quota-pct.warn {
   color: var(--amber);
+  font-weight: 600;
+}
+
+.v4-quota-pct.danger {
+  color: var(--red);
   font-weight: 600;
 }
 

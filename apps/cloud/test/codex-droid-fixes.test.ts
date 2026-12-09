@@ -676,4 +676,74 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
       externalReadOverride = null;
     }
   });
+
+  it('rejects bogus passive_event Droid quota exhaustion triggered by hex toolCallId containing 429 while preserving genuine rate limits', async () => {
+    // 1. Send the exact real-world false-positive frame emitted by legacy cc-host 0.3.1
+    hostWs!.send(
+      JSON.stringify(
+        createWSFrame('quota.report', {
+          items: [
+            {
+              harness: 'droid',
+              modelKey: 'claude-opus-5',
+              usedPercent: 100,
+              status: 'exhausted',
+              source: 'passive_event',
+              detail: {
+                sessionId: '3bf678ba-777c-4f01-abe1-c396730fa903',
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  status: 'completed',
+                  toolCallId: 'chatcmpl-tool-fef534a5902c4b9c8ca5837fa34299f7',
+                  rawOutput: { text: '.\\v2\\index.ts' },
+                },
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+
+    const quotasAfterBogus = await apiJson<{
+      items: Array<{ id: string; harness: string; status: string }>;
+    }>('/api/quotas');
+    expect(quotasAfterBogus.status).toBe(200);
+    expect(quotasAfterBogus.data.items.some((q) => q.harness === 'droid' && q.status === 'exhausted')).toBe(false);
+
+    // 2. Send a genuine passive_event rate-limit error -> must be recorded
+    hostWs!.send(
+      JSON.stringify(
+        createWSFrame('quota.report', {
+          items: [
+            {
+              harness: 'droid',
+              modelKey: 'claude-opus-5',
+              usedPercent: 100,
+              status: 'exhausted',
+              source: 'passive_event',
+              detail: { error: 'HTTP 429 Too Many Requests: quota exceeded' },
+            },
+          ],
+        }),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+
+    const quotasAfterReal = await apiJson<{
+      items: Array<{ id: string; harness: string; status: string }>;
+    }>('/api/quotas');
+    const realRow = quotasAfterReal.data.items.find((q) => q.harness === 'droid' && q.status === 'exhausted');
+    expect(realRow).toBeTruthy();
+
+    // 3. Clean up via DELETE /api/quotas/state/:id
+    const delRes = await apiJson<{ ok: boolean }>(`/api/quotas/state/${realRow!.id}`, {
+      method: 'DELETE',
+    });
+    expect(delRes.status).toBe(200);
+    const quotasAfterDel = await apiJson<{
+      items: Array<{ id: string; harness: string; status: string }>;
+    }>('/api/quotas');
+    expect(quotasAfterDel.data.items.some((q) => q.id === realRow!.id)).toBe(false);
+  });
 });

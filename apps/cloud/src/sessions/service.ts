@@ -39,6 +39,7 @@ import {
   hosts,
   modelCatalogs,
   projects,
+  quotaStates,
   sessions,
   tasks,
   threadCheckpoints,
@@ -2191,13 +2192,41 @@ export class SessionService {
       const statusStr = typeof payload.status === 'string' ? payload.status : undefined;
 
       let sessionRole: string | null = null;
+      let sessionHarness: string | null = null;
       if (env.sessionId) {
         const [sesRow] = await this.db
-          .select({ role: sessions.role })
+          .select({ role: sessions.role, harness: sessions.harness })
           .from(sessions)
           .where(eq(sessions.id, env.sessionId))
           .limit(1);
         sessionRole = sesRow?.role ?? null;
+        sessionHarness = sesRow?.harness ?? null;
+      }
+
+      if (statusStr === 'idle' && payload.turn === 'completed' && sessionHarness) {
+        const staleRows = await this.db
+          .select()
+          .from(quotaStates)
+          .where(
+            and(
+              eq(quotaStates.hostId, hostId),
+              eq(quotaStates.harness, sessionHarness),
+              eq(quotaStates.source, 'passive_event'),
+              eq(quotaStates.status, 'exhausted'),
+            ),
+          );
+        const cutoffMs = Date.now() - 15_000;
+        let cleared = false;
+        for (const row of staleRows) {
+          const updMs = row.updatedAt instanceof Date ? row.updatedAt.getTime() : Date.parse(String(row.updatedAt));
+          if (Number.isFinite(updMs) && updMs < cutoffMs) {
+            await this.db.delete(quotaStates).where(eq(quotaStates.id, row.id));
+            cleared = true;
+          }
+        }
+        if (cleared) {
+          this.hub.broadcastToClients(createWSFrame('quota.report', { hostId, clearedHarness: sessionHarness }));
+        }
       }
 
       if (env.sessionId && (extThread || statusStr)) {

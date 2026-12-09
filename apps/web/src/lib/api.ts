@@ -990,8 +990,10 @@ export interface QuotaStateItem {
   detail?: {
     window5hPercent?: number;
     window5hResetAt?: string;
+    windowDurationMins?: number;
     weeklyPercent?: number;
     weeklyResetAt?: string;
+    secondaryWindowDurationMins?: number;
     [k: string]: unknown;
   };
   updatedAt: string;
@@ -1019,6 +1021,11 @@ export const quotasApi = {
     return apiFetch<{ ok: true }>(`/api/quotas/groups/${encodeURIComponent(slug)}`, {
       method: 'PUT',
       body: JSON.stringify({ members }),
+    });
+  },
+  deleteState(id: string) {
+    return apiFetch<{ ok: true }>(`/api/quotas/state/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     });
   },
 };

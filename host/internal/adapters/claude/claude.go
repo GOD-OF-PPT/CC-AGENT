@@ -309,20 +309,23 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 		}
 	}
 
-	lowRaw := strings.ToLower(string(msg.Raw))
-	if strings.Contains(lowRaw, "rate_limit") || strings.Contains(lowRaw, "overloaded") || strings.Contains(lowRaw, "quota exceeded") {
-		if s.cb.OnQuotaUpdate != nil {
-			s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
-				Harness:     protocol.HarnessKindClaude,
-				ModelKey:    s.model,
-				UsedPercent: 100,
-				Status:      protocol.QuotaStatusExhausted,
-				Source:      "passive_event",
-				Detail:      msg.Raw,
-			})
-		}
-		if s.cb.Emit != nil {
-			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Raw))
+	isErrorEnvelope := env.Type == "error" || env.Type == "rate_limit_event" || (env.Type == "result" && env.IsError)
+	if isErrorEnvelope {
+		lowRaw := strings.ToLower(string(msg.Raw))
+		if strings.Contains(lowRaw, "rate_limit") || strings.Contains(lowRaw, "rate limit") || strings.Contains(lowRaw, "overloaded") || strings.Contains(lowRaw, "quota exceeded") || strings.Contains(lowRaw, "too many requests") || strings.Contains(lowRaw, "(429)") {
+			if s.cb.OnQuotaUpdate != nil {
+				s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
+					Harness:     protocol.HarnessKindClaude,
+					ModelKey:    s.model,
+					UsedPercent: 100,
+					Status:      protocol.QuotaStatusExhausted,
+					Source:      "passive_event",
+					Detail:      msg.Raw,
+				})
+			}
+			if s.cb.Emit != nil {
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Raw))
+			}
 		}
 	}
 

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { quotasApi, type HostItem, type ModelGroupItem, type QuotaStateItem } from '../../lib/api';
 import { RefreshIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
-import { formatQuotaCountdown } from '../workbench/RightInspectorDock';
+import { resolveQuotaDisplay } from '../../lib/quotaDisplay';
 
 export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
   const [items, setItems] = useState<QuotaStateItem[]>([]);
@@ -110,27 +110,12 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                   ) : (
                     <div style={{ display: 'grid', gap: 10 }}>
                       {hostQuotas.map((q) => {
-                        const pct5h =
-                          typeof q.detail?.window5hPercent === 'number'
-                            ? q.detail.window5hPercent
-                            : (q.usedPercent ?? 0);
-                        const pctWeekly =
-                          typeof q.detail?.weeklyPercent === 'number' ? q.detail.weeklyPercent : null;
-                        const reset5h = formatQuotaCountdown(
-                          (q.detail?.window5hResetAt as string | undefined) ?? q.resetAt,
-                          nowMs,
-                        );
-                        const resetWeekly = formatQuotaCountdown(
-                          q.detail?.weeklyResetAt as string | undefined,
-                          nowMs,
-                        );
-                        const isWarn = pct5h >= 80 || (pctWeekly !== null && pctWeekly >= 80) || q.status === 'warning';
-                        const color =
-                          q.status === 'exhausted'
-                            ? 'var(--red)'
-                            : isWarn
-                              ? 'var(--amber)'
-                              : 'var(--green)';
+                        const disp = resolveQuotaDisplay(q, nowMs);
+                        const color = disp.exhausted
+                          ? 'var(--red)'
+                          : disp.warning
+                            ? 'var(--amber)'
+                            : 'var(--green)';
                         return (
                           <div
                             key={q.id}
@@ -138,7 +123,7 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                               padding: 10,
                               borderRadius: 8,
                               background: 'var(--well)',
-                              border: `1px solid ${isWarn ? 'var(--amberline)' : 'var(--hair)'}`,
+                              border: `1px solid ${disp.exhausted ? 'rgba(239, 68, 68, 0.35)' : disp.warning ? 'var(--amberline)' : 'var(--hair)'}`,
                               display: 'grid',
                               gap: 6,
                             }}
@@ -148,31 +133,56 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                                 <HarnessBadge kind={q.harness} />
                                 <code style={{ fontSize: 12, color: 'var(--ink)' }}>{q.modelKey}</code>
                               </div>
-                              <Badge tone={q.status === 'exhausted' ? 'red' : isWarn ? 'amber' : 'green'}>
-                                {q.usedPercent !== null ? `5h ${Math.round(pct5h)}%` : q.status}
-                                {reset5h ? ` · ${reset5h}` : ''}
-                              </Badge>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <Badge tone={disp.exhausted ? 'red' : disp.warning ? 'amber' : 'green'}>
+                                  {disp.windowLabel} ·{' '}
+                                  {disp.exhausted
+                                    ? '已耗尽'
+                                    : disp.remainingPct !== null
+                                      ? `剩余 ${disp.remainingPct}%（已用 ${disp.usedPct}%）`
+                                      : q.status}
+                                  {disp.resetText ? ` · ${disp.resetText}` : ''}
+                                </Badge>
+                                {q.source === 'passive_event' && disp.exhausted && (
+                                  <button
+                                    type="button"
+                                    className="cc-mini-btn"
+                                    title="清除被动限流告警标记"
+                                    onClick={async () => {
+                                      try {
+                                        await quotasApi.deleteState(q.id);
+                                        setNotice(`已清除 ${q.harness} 的被动限流状态`);
+                                        await load();
+                                      } catch (err) {
+                                        setError(err instanceof Error ? err.message : '清除失败');
+                                      }
+                                    }}
+                                  >
+                                    清除标记
+                                  </button>
+                                )}
+                              </div>
                             </div>
                             <div style={{ height: 6, borderRadius: 99, background: 'var(--raised)', overflow: 'hidden' }}>
-                              <div style={{ width: `${Math.min(100, Math.max(0, pct5h))}%`, height: '100%', background: color }} />
+                              <div style={{ width: `${disp.barFillPct}%`, height: '100%', background: color }} />
                             </div>
-                            {pctWeekly !== null && (
+                            {disp.weeklyRemainingPct !== null && (
                               <div className="v3-quota-window-row mono">
-                                <span>周窗口 {Math.round(pctWeekly)}%</span>
+                                <span>周配额 剩余 {disp.weeklyRemainingPct}%（已用 {disp.weeklyUsedPct}%）</span>
                                 <div className="v3-quota-mini-bar">
                                   <div
                                     style={{
-                                      width: `${Math.min(100, Math.max(0, pctWeekly))}%`,
-                                      background: pctWeekly >= 80 ? 'var(--amber)' : 'var(--blue)',
+                                      width: `${disp.weeklyRemainingPct}%`,
+                                      background: disp.weeklyRemainingPct <= 20 ? 'var(--amber)' : 'var(--blue)',
                                     }}
                                   />
                                 </div>
-                                {resetWeekly && <span>重置 {resetWeekly}</span>}
+                                {disp.weeklyResetText && <span>重置 {disp.weeklyResetText}</span>}
                               </div>
                             )}
                             <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
                               来源：{q.source}
-                              {reset5h ? ` · 5h 重置倒计时 ${reset5h}` : ''}
+                              {disp.resetText ? ` · 重置倒计时 ${disp.resetText}` : ''}
                               {q.resetAt ? ` (${new Date(q.resetAt).toLocaleString()})` : ''}
                             </div>
                           </div>

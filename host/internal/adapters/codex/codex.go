@@ -338,11 +338,17 @@ func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSn
 	detailMap := map[string]any{
 		"window5hPercent": primary.UsedPercent,
 	}
+	if primary.WindowDurationMins > 0 {
+		detailMap["windowDurationMins"] = primary.WindowDurationMins
+	}
 	if primaryResetISO != "" {
 		detailMap["window5hResetAt"] = primaryResetISO
 	}
 	if secondary.UsedPercent > 0 || secondaryResetISO != "" {
 		detailMap["weeklyPercent"] = secondary.UsedPercent
+		if secondary.WindowDurationMins > 0 {
+			detailMap["secondaryWindowDurationMins"] = secondary.WindowDurationMins
+		}
 		if secondaryResetISO != "" {
 			detailMap["weeklyResetAt"] = secondaryResetISO
 		}
@@ -799,7 +805,16 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 		})
 	case "error":
 		rawStr := strings.ToLower(string(msg.Params))
-		if strings.Contains(rawStr, "rate") || strings.Contains(rawStr, "quota") || strings.Contains(rawStr, "429") {
+		if strings.Contains(rawStr, "rate_limit") ||
+			strings.Contains(rawStr, "rate limit") ||
+			strings.Contains(rawStr, "ratelimit") ||
+			strings.Contains(rawStr, "quota") ||
+			strings.Contains(rawStr, "usage_limit") ||
+			strings.Contains(rawStr, "usagelimit") ||
+			strings.Contains(rawStr, "too many requests") ||
+			strings.Contains(rawStr, "status 429") ||
+			strings.Contains(rawStr, "http 429") ||
+			strings.Contains(rawStr, "(429)") {
 			if s.cb.OnQuotaUpdate != nil {
 				s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
 					Harness:  protocol.HarnessKindCodex,

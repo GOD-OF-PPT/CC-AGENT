@@ -1,0 +1,120 @@
+import { describe, expect, it } from 'vitest';
+import type { QuotaStateItem } from './api';
+import { resolveQuotaDisplay, selectHostQuotasByHarness } from './quotaDisplay';
+
+describe('quotaDisplay unified remaining-quota presentation', () => {
+  const nowMs = Date.parse('2026-12-09T05:00:00Z');
+
+  it('converts Codex weekly 77% used (5d 11h reset) into 剩余 23% with 周配额 label', () => {
+    const codexRow: QuotaStateItem = {
+      id: 'qst_codex',
+      hostId: 'h1',
+      harness: 'codex',
+      modelKey: 'gpt-6.2-sol',
+      usedPercent: 77,
+      status: 'normal',
+      resetAt: '2026-12-14T16:03:23Z',
+      source: 'active_push',
+      detail: {
+        window5hPercent: 77,
+        window5hResetAt: '2026-12-14T16:03:23Z',
+      },
+      updatedAt: '2026-12-09T04:56:09Z',
+    };
+
+    const disp = resolveQuotaDisplay(codexRow, nowMs);
+    expect(disp.usedPct).toBe(77);
+    expect(disp.remainingPct).toBe(23);
+    expect(disp.exhausted).toBe(false);
+    expect(disp.warning).toBe(false);
+    expect(disp.windowLabel).toBe('周配额');
+    expect(disp.shortBadgeText).toBe('剩余 23%');
+    expect(disp.barFillPct).toBe(23);
+    expect(disp.resetText).toBe('5d 11h');
+  });
+
+  it('renders exhausted quota consistently as 已耗尽 with 0% remaining bar (never 100%)', () => {
+    const exhaustedRow: QuotaStateItem = {
+      id: 'qst_droid',
+      hostId: 'h1',
+      harness: 'droid',
+      modelKey: 'claude-opus-5',
+      usedPercent: 100,
+      status: 'exhausted',
+      resetAt: null,
+      source: 'passive_event',
+      detail: { error: 'HTTP 429 Too Many Requests' },
+      updatedAt: '2026-12-09T03:10:34Z',
+    };
+
+    const disp = resolveQuotaDisplay(exhaustedRow, nowMs);
+    expect(disp.usedPct).toBe(100);
+    expect(disp.remainingPct).toBe(0);
+    expect(disp.exhausted).toBe(true);
+    expect(disp.windowLabel).toBe('配额');
+    expect(disp.shortBadgeText).toBe('已耗尽');
+    expect(disp.barFillPct).toBe(0);
+  });
+
+  it('detects 5h window accurately when windowDurationMins <= 360 or reset is within 5h', () => {
+    const row5h: QuotaStateItem = {
+      id: 'qst_5h',
+      hostId: 'h1',
+      harness: 'codex',
+      modelKey: 'gpt-6.2-sol',
+      usedPercent: 85,
+      status: 'warning',
+      resetAt: '2026-12-09T08:30:00Z',
+      source: 'active_rpc',
+      detail: { windowDurationMins: 300, window5hPercent: 85, window5hResetAt: '2026-12-09T08:30:00Z' },
+      updatedAt: '2026-12-09T05:00:00Z',
+    };
+    const disp = resolveQuotaDisplay(row5h, nowMs);
+    expect(disp.windowLabel).toBe('5h 配额');
+    expect(disp.remainingPct).toBe(15);
+    expect(disp.warning).toBe(true);
+    expect(disp.shortBadgeText).toBe('剩余 15%');
+  });
+
+  it('deduplicates per harness for the active host and keeps most constrained entry', () => {
+    const rows: QuotaStateItem[] = [
+      {
+        id: 'q1',
+        hostId: 'h1',
+        harness: 'codex',
+        modelKey: 'gpt-6.2-sol',
+        usedPercent: 30,
+        status: 'normal',
+        resetAt: null,
+        source: 'active_rpc',
+        updatedAt: '2026-12-09T05:00:00Z',
+      },
+      {
+        id: 'q2',
+        hostId: 'h1',
+        harness: 'codex',
+        modelKey: 'gpt-image',
+        usedPercent: 90,
+        status: 'warning',
+        resetAt: null,
+        source: 'passive_event',
+        updatedAt: '2026-12-09T05:00:00Z',
+      },
+      {
+        id: 'q3',
+        hostId: 'h2',
+        harness: 'claude',
+        modelKey: 'opus',
+        usedPercent: 100,
+        status: 'exhausted',
+        resetAt: null,
+        source: 'passive_event',
+        updatedAt: '2026-12-09T05:00:00Z',
+      },
+    ];
+    const selected = selectHostQuotasByHarness(rows, 'h1', nowMs);
+    expect(selected).toHaveLength(1);
+    expect(selected[0]!.quota.id).toBe('q2');
+    expect(selected[0]!.remainingPct).toBe(10);
+  });
+});
