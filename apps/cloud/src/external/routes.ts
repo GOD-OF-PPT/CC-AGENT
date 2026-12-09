@@ -13,14 +13,14 @@ import {
   type WorktreeReadFileCommand,
   type WSFrame,
 } from '@cc-agent/protocol';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, isNotNull, isNull } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
-import { externalSessions, hostEvents, hosts, modelCatalogs, projects, tasks } from '../db/schema.js';
+import { externalSessions, hostEvents, hosts, modelCatalogs, projects, sessions, tasks } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import { classifySessionError, type SessionService } from '../sessions/service.js';
 import {
@@ -2058,20 +2058,15 @@ export class ExternalSessionService {
     let importedMessages: ExternalPreviewMessage[] = Array.isArray(extSummary.lastMessages)
       ? sanitizeCachedMessages(extSummary.lastMessages as ExternalPreviewMessage[]).messages
       : [];
-    if (
-      (importedMessages.length === 0 ||
-        Number(extSummary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION ||
-        (harness === 'droid' && !detectedModel)) &&
-      hostRow
-    ) {
+    if (hostRow && this.hub.isHostOnline(ext.hostId)) {
       const readRes = await this.readExternalTranscript(ext, hostRow).catch(() => null);
       if (readRes?.parsed.messages.length) {
         importedMessages = readRes.parsed.messages.slice(-30);
       }
-      if (!detectedModel && readRes?.parsed.contextMeta.detectedModel) {
+      if (readRes?.parsed.contextMeta.detectedModel) {
         detectedModel = readRes.parsed.contextMeta.detectedModel.trim();
       }
-      if (!detectedEffort && readRes?.parsed.contextMeta.detectedEffort) {
+      if (readRes?.parsed.contextMeta.detectedEffort) {
         detectedEffort = readRes.parsed.contextMeta.detectedEffort.trim();
       }
     }
@@ -2250,10 +2245,47 @@ export function createExternalSessionRoutes(
     const hostId = c.req.query('hostId')?.trim();
     const harness = c.req.query('harness')?.trim();
 
-    const rows = await db
-      .select()
-      .from(externalSessions)
-      .orderBy(desc(externalSessions.updatedAtExt));
+    const [rows, managedSessionLinks, resumedTaskLinks] = await Promise.all([
+      db
+        .select()
+        .from(externalSessions)
+        .orderBy(desc(externalSessions.updatedAtExt)),
+      db
+        .select({
+          hostId: sessions.hostId,
+          harness: sessions.harness,
+          externalThreadId: sessions.externalThreadId,
+          taskId: sessions.taskId,
+        })
+        .from(sessions)
+        .innerJoin(tasks, eq(sessions.taskId, tasks.id))
+        .where(and(isNotNull(sessions.externalThreadId), isNull(tasks.archivedAt))),
+      db
+        .select({
+          hostId: tasks.hostId,
+          harness: tasks.harness,
+          originExternalId: tasks.originExternalId,
+          taskId: tasks.id,
+        })
+        .from(tasks)
+        .where(and(isNotNull(tasks.originExternalId), isNull(tasks.archivedAt))),
+    ]);
+
+    const managedTaskByExtKey = new Map<string, string>();
+    for (const link of resumedTaskLinks) {
+      if (!link.originExternalId) continue;
+      managedTaskByExtKey.set(
+        `${link.hostId}::${link.harness}::${link.originExternalId.trim().toLowerCase()}`,
+        link.taskId,
+      );
+    }
+    for (const link of managedSessionLinks) {
+      if (!link.externalThreadId) continue;
+      managedTaskByExtKey.set(
+        `${link.hostId}::${link.harness}::${link.externalThreadId.trim().toLowerCase()}`,
+        link.taskId,
+      );
+    }
 
     const filtered = rows.filter((r) => {
       if (isBogusDroidSettingsSidecar(r.harness, r.externalId)) return false;
@@ -2273,6 +2305,14 @@ export function createExternalSessionRoutes(
     return c.json({
       items: filtered.map((r) => {
         const summary = (r.summaryJson ?? {}) as Record<string, unknown>;
+        const summaryTakenOver =
+          typeof summary.takenOverTaskId === 'string' && summary.takenOverTaskId.trim()
+            ? String(summary.takenOverTaskId)
+            : null;
+        const takenOverTaskId =
+          summaryTakenOver ??
+          managedTaskByExtKey.get(`${r.hostId}::${r.harness}::${r.externalId.trim().toLowerCase()}`) ??
+          null;
         return {
           id: r.id,
           hostId: r.hostId,
@@ -2282,8 +2322,7 @@ export function createExternalSessionRoutes(
           cwd: r.cwd,
           updatedAt: r.updatedAtExt instanceof Date ? r.updatedAtExt.toISOString() : String(r.updatedAtExt),
           activeWriting: r.activeWriting,
-          takenOverTaskId:
-            typeof summary.takenOverTaskId === 'string' ? String(summary.takenOverTaskId) : null,
+          takenOverTaskId,
           snippet: typeof summary.snippet === 'string' ? String(summary.snippet) : null,
           syncedAt: r.syncedAt instanceof Date ? r.syncedAt.toISOString() : String(r.syncedAt),
         };

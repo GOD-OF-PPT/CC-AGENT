@@ -57,6 +57,11 @@ import type { TaskService } from '../tasks/service.js';
 const TEXT_ATTACHMENT_EXT_RE = /\.(?:txt|md|log|json|csv|ts|tsx|js|py|go)$/i;
 const MAX_SAVED_TEXT_ATTACHMENT_BYTES = 64 * 1024;
 
+export function isCodexActiveWriterError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  return /already has an active writer/i.test(raw);
+}
+
 export function classifySessionError(err: unknown): {
   status: 400 | 422 | 502 | 503;
   message: string;
@@ -87,6 +92,12 @@ export function classifySessionError(err: unknown): {
     return {
       status: 422,
       message: `宿主机 CLI 未登录或缺少认证凭据：${trimmed}`,
+    };
+  }
+  if (isCodexActiveWriterError(trimmed)) {
+    return {
+      status: 422,
+      message: '原 Codex 会话正被桌面端或其他进程占用写入锁，自动派生续聊失败，请稍后重试。',
     };
   }
   if (
@@ -555,7 +566,11 @@ export class SessionService {
       );
     }
 
-    const requestSessionStart = (chosenModel: string) =>
+    const requestSessionStart = (
+      chosenModel: string,
+      resumeThreadId: string | undefined,
+      wireInitialPrompt: string | undefined,
+    ) =>
       this.hub.requestHost<{
         sessionId: string;
         externalThreadId?: string;
@@ -570,8 +585,8 @@ export class SessionService {
           effort,
           permissionLevel,
           safeCommands: project.safeCommandsJson ?? [],
-          resumeThreadId: opts.resumeThreadId,
-          initialPrompt: prompt || undefined,
+          resumeThreadId,
+          initialPrompt: wireInitialPrompt,
           attachments: opts.attachments,
         }),
         45_000,
@@ -579,31 +594,46 @@ export class SessionService {
 
     try {
       let effectiveModel = model;
+      let effectiveResumeThreadId = opts.resumeThreadId;
       let resp: { sessionId: string; externalThreadId?: string };
       try {
-        resp = await requestSessionStart(effectiveModel);
+        resp = await requestSessionStart(effectiveModel, effectiveResumeThreadId, prompt || undefined);
       } catch (firstErr) {
         const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr ?? '');
-        const fallback =
-          harness === 'droid' ? pickFallbackDroidModelFromError(effectiveModel, errMsg) : null;
-        if (!fallback || fallback.fallbackModel === effectiveModel) {
-          throw firstErr;
-        }
-        // Self-heal model_catalogs with actual supported models reported by this host's droid CLI
-        if (fallback.parsedModels.length > 0) {
-          await this.selfHealDroidModelCatalog(task.hostId, fallback.parsedModels, fallback.fallbackModel).catch(
-            () => {},
+        if (harness === 'codex' && effectiveResumeThreadId && isCodexActiveWriterError(errMsg)) {
+          // Legacy cc-host (<= 0.3.4) or locked desktop Codex thread: seamlessly start a fresh
+          // unlocked Codex thread in the same workspace hydrated with prior conversation context,
+          // while keeping the UI user message bubble clean.
+          const fallbackWirePrompt = await this.buildCodexLockedThreadFallbackPrompt(
+            task,
+            effectiveResumeThreadId,
+            sessionId,
+            prompt || '',
           );
+          effectiveResumeThreadId = undefined;
+          resp = await requestSessionStart(effectiveModel, undefined, fallbackWirePrompt);
+        } else {
+          const fallback =
+            harness === 'droid' ? pickFallbackDroidModelFromError(effectiveModel, errMsg) : null;
+          if (!fallback || fallback.fallbackModel === effectiveModel) {
+            throw firstErr;
+          }
+          // Self-heal model_catalogs with actual supported models reported by this host's droid CLI
+          if (fallback.parsedModels.length > 0) {
+            await this.selfHealDroidModelCatalog(task.hostId, fallback.parsedModels, fallback.fallbackModel).catch(
+              () => {},
+            );
+          }
+          effectiveModel = fallback.fallbackModel;
+          resp = await requestSessionStart(effectiveModel, effectiveResumeThreadId, prompt || undefined);
         }
-        effectiveModel = fallback.fallbackModel;
-        resp = await requestSessionStart(effectiveModel);
       }
 
       await this.db
         .update(sessions)
         .set({
           model: effectiveModel,
-          externalThreadId: resp.externalThreadId || opts.resumeThreadId || null,
+          externalThreadId: resp.externalThreadId || effectiveResumeThreadId || null,
           status: prompt ? 'running' : 'idle',
         })
         .where(eq(sessions.id, sessionId));
@@ -1873,6 +1903,99 @@ export class SessionService {
     });
 
     return forked;
+  }
+
+  private async buildCodexLockedThreadFallbackPrompt(
+    task: TaskRow,
+    lockedThreadId: string,
+    currentSessionId: string,
+    userPrompt: string,
+  ): Promise<string> {
+    const turns: Array<{ role: 'User' | 'Assistant'; text: string }> = [];
+    const stripInlineImages = (raw: string) =>
+      raw
+        .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, '[image-attachment]')
+        .trim();
+
+    const ref = (task.sourceRefJson ?? {}) as {
+      importedMessages?: Array<{ role?: string; text?: string }>;
+    };
+    if (Array.isArray(ref.importedMessages)) {
+      for (const m of ref.importedMessages) {
+        if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+        const clean = stripInlineImages(typeof m.text === 'string' ? m.text : '');
+        if (!clean) continue;
+        turns.push({
+          role: m.role === 'user' ? 'User' : 'Assistant',
+          text: clean.length > 3000 ? `${clean.slice(0, 3000)}…` : clean,
+        });
+      }
+    }
+
+    const priorEvents = await this.db
+      .select()
+      .from(hostEvents)
+      .where(and(eq(hostEvents.taskId, task.id), ne(hostEvents.sessionId, currentSessionId)))
+      .orderBy(asc(hostEvents.createdAt));
+
+    for (const ev of priorEvents) {
+      if (ev.eventType !== 'message') continue;
+      const p = (ev.payloadJson && typeof ev.payloadJson === 'object' ? ev.payloadJson : {}) as Record<
+        string,
+        unknown
+      >;
+      const clean = stripInlineImages(typeof p.text === 'string' ? p.text : '');
+      if (!clean) continue;
+      const who: 'User' | 'Assistant' = p.role === 'user' ? 'User' : 'Assistant';
+      const prev = turns[turns.length - 1];
+      if (who === 'Assistant' && p.delta && prev && prev.role === 'Assistant') {
+        const merged = prev.text + clean;
+        prev.text = merged.length > 3000 ? `${merged.slice(0, 3000)}…` : merged;
+      } else {
+        turns.push({
+          role: who,
+          text: clean.length > 3000 ? `${clean.slice(0, 3000)}…` : clean,
+        });
+      }
+    }
+
+    const maxBytes = 24_000;
+    const selected: Array<{ role: 'User' | 'Assistant'; text: string }> = [];
+    let usedBytes = 0;
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const turn = turns[i]!;
+      const block = `[${turn.role}]:\n${turn.text}`;
+      const blockBytes = Buffer.byteLength(block, 'utf8') + 2;
+      if (selected.length > 0 && usedBytes + blockBytes > maxBytes) {
+        break;
+      }
+      if (blockBytes > maxBytes) {
+        const sliced = sliceUtf8Bytes(turn.text, maxBytes - 64);
+        selected.push({ role: turn.role, text: sliced.text });
+        break;
+      }
+      selected.push(turn);
+      usedBytes += blockBytes;
+    }
+    selected.reverse();
+
+    const cleanRequest = userPrompt.trim();
+    if (selected.length === 0) {
+      return cleanRequest || '请继续执行当前工作区任务。';
+    }
+
+    const historyText = selected.map((t) => `[${t.role}]:\n${t.text}`).join('\n\n');
+    return [
+      `[系统上下文承接：原 Codex 线程 ${lockedThreadId} 当前正被本机另一客户端占用写入锁，已在同一工作目录自动派生新线程继续对话。以下是原会话的上下文记录，请直接无缝承接并响应用户的最新请求，无需提及线程派生。]`,
+      '',
+      '<prior_conversation>',
+      historyText,
+      '</prior_conversation>',
+      '',
+      '<current_user_request>',
+      cleanRequest || '请基于上述上下文简述当前进度并准备继续执行。',
+      '</current_user_request>',
+    ].join('\n');
   }
 
   private async recordUserMessageEvent(

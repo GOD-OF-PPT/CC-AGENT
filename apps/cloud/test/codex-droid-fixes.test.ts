@@ -22,6 +22,7 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
   let hostId = '';
 
   let scannedExternalItems: Array<Record<string, unknown>> = [];
+  let externalReadOverride: ((p: { harness?: string; filePath?: string }) => string | null) | null = null;
   let sessionStartHandler: (payload: Record<string, unknown>) => { ok: boolean; data?: unknown; error?: string } = () => ({
     ok: true,
     data: { externalThreadId: 'thr-default' },
@@ -177,7 +178,24 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
           );
         } else if (frame.type === 'external.read') {
           const p = (frame.payload ?? {}) as { harness?: string; filePath?: string };
-          if (p.filePath?.endsWith('.settings.json')) {
+          const overrideContent = externalReadOverride?.(p);
+          if (overrideContent !== null && overrideContent !== undefined) {
+            hostWs!.send(
+              JSON.stringify(
+                createWSFrame(
+                  'external.report',
+                  {
+                    ok: true,
+                    data: {
+                      path: p.filePath ?? '',
+                      content: overrideContent,
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          } else if (p.filePath?.endsWith('.settings.json')) {
             hostWs!.send(
               JSON.stringify(
                 createWSFrame(
@@ -544,5 +562,118 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
     expect(hit).toBeTruthy();
     expect(hit!.title).toBe('剑网3项目大脑跨部门调用需求');
     expect(Date.parse(hit!.updatedAt)).toBeGreaterThanOrEqual(Date.parse('2026-12-09T02:30:00Z'));
+  });
+
+  it('auto-forks Codex session on active writer lock (legacy cc-host 0.3.1), hydrates prior context cleanly, and deduplicates spawned child thread', async () => {
+    const lockedId = '01a254cc-8572-7ec2-ba78-9c3cbee011a7';
+    const childId = '01a258e0-forked-child-001';
+
+    externalReadOverride = (p) => {
+      if (p.harness !== 'codex') return null;
+      return [
+        JSON.stringify({
+          timestamp: '2026-12-09T02:50:00Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: '排查网关初始化超时问题' }],
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-09T02:52:00Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: '二分诊断已完成，裸 App Server 同样存在初始化超时。' }],
+          },
+        }),
+      ].join('\n');
+    };
+
+    const startPayloads: Array<Record<string, unknown>> = [];
+    sessionStartHandler = (p) => {
+      startPayloads.push(p);
+      if (p.resumeThreadId === lockedId) {
+        return {
+          ok: false,
+          error: `codex thread start/resume: rpc error for thread/resume: {"code":-32600,"message":"thread ${lockedId} already has an active writer"}`,
+        };
+      }
+      return {
+        ok: true,
+        data: { sessionId: String(p.sessionId), externalThreadId: childId },
+      };
+    };
+
+    try {
+      const listBefore = await apiJson<{ items: Array<{ id: string; externalId: string }> }>(
+        '/api/external-sessions',
+      );
+      const lockedExt = listBefore.data.items.find((it) => it.externalId === lockedId)!;
+      expect(lockedExt).toBeTruthy();
+
+      const takeoverRes = await apiJson<{
+        ok: boolean;
+        taskId: string;
+        sessionId: string;
+        externalThreadId: string;
+      }>(`/api/external-sessions/${lockedExt.id}/takeover`, {
+        method: 'POST',
+        body: { initialPrompt: '请继续排查 H2 假设' },
+      });
+
+      expect(takeoverRes.status).toBe(201);
+      expect(takeoverRes.data.externalThreadId).toBe(childId);
+      expect(startPayloads).toHaveLength(2);
+      expect(startPayloads[0]?.resumeThreadId).toBe(lockedId);
+      expect(startPayloads[1]?.resumeThreadId).toBeUndefined();
+      const wirePrompt = String(startPayloads[1]?.initialPrompt ?? '');
+      expect(wirePrompt).toContain('<prior_conversation>');
+      expect(wirePrompt).toContain('二分诊断已完成，裸 App Server 同样存在初始化超时。');
+      expect(wirePrompt).toContain('<current_user_request>\n请继续排查 H2 假设\n</current_user_request>');
+
+      // UI persisted user message event must stay clean (without injected context wrapper)
+      const taskDetail = await apiJson<{
+        task: { id: string; status: string };
+        events: Array<{ eventType: string; payload: Record<string, unknown> }>;
+      }>(`/api/tasks/${takeoverRes.data.taskId}`);
+      expect(taskDetail.status).toBe(200);
+      const userEvents = taskDetail.data.events.filter(
+        (ev) => ev.eventType === 'message' && ev.payload?.role === 'user',
+      );
+      expect(userEvents).toHaveLength(1);
+      expect(userEvents[0]?.payload?.text).toBe('请继续排查 H2 假设');
+
+      // Simulate next 12s external scan discovering the newly spawned child rollout file
+      scannedExternalItems = [
+        ...scannedExternalItems,
+        {
+          harness: 'codex',
+          externalId: childId,
+          title: '系统上下文承接',
+          cwd: 'E:\\githome\\jx3-brain',
+          filePath: `C:\\Users\\KSG\\.codex\\sessions\\2026\\12\\09\\rollout-2026-12-09T11-10-00-${childId}.jsonl`,
+          updatedAt: '2026-12-09T03:10:00Z',
+          activeWriting: false,
+        },
+      ];
+      const resync = await apiJson<{ ok: boolean }>('/api/external-sessions/sync', {
+        method: 'POST',
+        body: { hostId },
+      });
+      expect(resync.status).toBe(200);
+
+      const listAfter = await apiJson<{
+        items: Array<{ externalId: string; takenOverTaskId: string | null }>;
+      }>('/api/external-sessions');
+      const origItem = listAfter.data.items.find((it) => it.externalId === lockedId);
+      const childItem = listAfter.data.items.find((it) => it.externalId === childId);
+      expect(origItem?.takenOverTaskId).toBe(takeoverRes.data.taskId);
+      expect(childItem?.takenOverTaskId).toBe(takeoverRes.data.taskId);
+    } finally {
+      externalReadOverride = null;
+    }
   });
 });

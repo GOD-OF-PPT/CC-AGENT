@@ -377,6 +377,10 @@ type codexSession struct {
 	permLevel protocol.PermissionLevel
 }
 
+func isCodexActiveWriterError(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "already has an active writer")
+}
+
 func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams, cb adapters.SessionCallbacks) (adapters.SessionHandle, error) {
 	bin, err := rpc.ResolveBinary("CC_BIN_CODEX", "codex")
 	if err != nil {
@@ -416,6 +420,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 
 	sandbox, approvalPolicy := mapPermission(params.PermissionLevel)
 	var threadResp rpc.RawMessage
+	forkedFromThreadID := ""
 	if params.ResumeThreadID != "" {
 		threadResp, err = proc.Call(initCtx, "thread/resume", map[string]any{
 			"threadId":       params.ResumeThreadID,
@@ -423,6 +428,17 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 			"approvalPolicy": approvalPolicy,
 			"sandbox":        sandbox,
 		})
+		if isCodexActiveWriterError(err) {
+			forkedFromThreadID = params.ResumeThreadID
+			threadResp, err = proc.Call(initCtx, "thread/fork", map[string]any{
+				"threadId":       params.ResumeThreadID,
+				"cwd":            params.WorktreePath,
+				"approvalPolicy": approvalPolicy,
+				"sandbox":        sandbox,
+				"model":          s.model,
+				"excludeTurns":   true,
+			})
+		}
 	} else {
 		threadResp, err = proc.Call(initCtx, "thread/start", map[string]any{
 			"cwd":            params.WorktreePath,
@@ -447,17 +463,24 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		s.threadID = tsOut.Thread.ID
 	} else if tsOut.ThreadID != "" {
 		s.threadID = tsOut.ThreadID
+	} else if forkedFromThreadID != "" {
+		_ = proc.Close()
+		return nil, fmt.Errorf("codex thread/fork returned empty threadId for %s", params.ResumeThreadID)
 	} else {
 		s.threadID = params.ResumeThreadID
 	}
 
 	if cb.Emit != nil {
-		cb.Emit(params.SessionID, params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+		statusPayload := map[string]any{
 			"status":           "ready",
 			"harness":          "codex",
 			"externalThreadId": s.threadID,
 			"model":            s.model,
-		})
+		}
+		if forkedFromThreadID != "" {
+			statusPayload["forkedFromThreadId"] = forkedFromThreadID
+		}
+		cb.Emit(params.SessionID, params.TaskID, protocol.UnifiedEventTypeStatus, statusPayload)
 	}
 
 	if strings.TrimSpace(params.InitialPrompt) != "" {

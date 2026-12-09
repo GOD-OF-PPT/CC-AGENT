@@ -104,8 +104,25 @@ function runCodex() {
         threadId = `thr_codex_${crypto.randomBytes(4).toString('hex')}`;
         send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId } } });
         break;
-      case 'thread/resume':
-        threadId = msg.params?.threadId || threadId;
+      case 'thread/resume': {
+        const reqTid = String(msg.params?.threadId || '');
+        if (reqTid.startsWith('locked_')) {
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: {
+              code: -32600,
+              message: `thread ${reqTid} already has an active writer`,
+            },
+          });
+          break;
+        }
+        threadId = reqTid || threadId;
+        send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId } } });
+        break;
+      }
+      case 'thread/fork':
+        threadId = `thr_codex_fork_${crypto.randomBytes(4).toString('hex')}`;
         send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId } } });
         break;
       case 'turn/interrupt':
