@@ -183,6 +183,7 @@ export type WorkspaceCommandRequest =
 interface WorkbenchPageProps {
   selection: WorkbenchSelection;
   detail: TaskDetailResponse | null;
+  detailLoading?: boolean;
   hosts: HostItem[];
   projects: ProjectItem[];
   tasks: TaskItem[];
@@ -223,6 +224,7 @@ interface WorkbenchPageProps {
 export function WorkbenchPage({
   selection,
   detail,
+  detailLoading = false,
   hosts,
   projects,
   tasks,
@@ -280,6 +282,14 @@ export function WorkbenchPage({
   const [viewFilterOpen, setViewFilterOpen] = useState(false);
   const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
   const [headerTitleDraft, setHeaderTitleDraft] = useState('');
+  const headerRenameSkipBlurRef = useRef(false);
+  const [optimisticTurn, setOptimisticTurn] = useState<{
+    taskId: string;
+    id: string;
+    text: string;
+    chips?: ComposerChipItem[];
+    timestamp: string;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -323,10 +333,12 @@ export function WorkbenchPage({
   const [resumePerm, setResumePerm] = useState<PermissionLevel>('auto_in_worktree');
   const resumeModelTouchedRef = useRef(false);
 
-  // External session live preview state
+  // External session live preview state (LRU cached + request sequence guarded)
   const [extPreview, setExtPreview] = useState<ExternalSessionPreviewResponse | null>(null);
   const [extLoading, setExtLoading] = useState(false);
   const [extError, setExtError] = useState<string | null>(null);
+  const extPreviewCacheRef = useRef<Map<string, ExternalSessionPreviewResponse>>(new Map());
+  const extReqSeqRef = useRef(0);
 
   const threadDraftKey =
     selection.kind === 'task'
@@ -448,6 +460,7 @@ export function WorkbenchPage({
     };
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         setHeaderMoreOpen(false);
         setViewFilterOpen(false);
       }
@@ -509,7 +522,10 @@ export function WorkbenchPage({
   useEffect(() => {
     if (!lightbox) return;
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') setLightbox(null);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setLightbox(null);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -565,21 +581,44 @@ export function WorkbenchPage({
   }, []);
 
   const loadExternalPreview = useCallback(async (extId: string) => {
-    setExtLoading(true);
+    const reqSeq = ++extReqSeqRef.current;
+    const cached = extPreviewCacheRef.current.get(extId) ?? null;
+    if (cached) {
+      setExtPreview(cached);
+      setExtLoading(false);
+    } else {
+      setExtPreview(null);
+      setExtLoading(true);
+    }
     setExtError(null);
     try {
       const res = await externalApi.preview(extId);
-      setExtPreview(res);
+      const cache = extPreviewCacheRef.current;
+      cache.delete(extId);
+      cache.set(extId, res);
+      if (cache.size > 24) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey) cache.delete(oldestKey);
+      }
+      if (extReqSeqRef.current === reqSeq) {
+        setExtPreview(res);
+      }
     } catch (err) {
-      setExtError(err instanceof Error ? err.message : '无法加载外部会话记录');
+      if (extReqSeqRef.current === reqSeq && !cached) {
+        setExtError(err instanceof Error ? err.message : '无法加载外部会话记录');
+      }
     } finally {
-      setExtLoading(false);
+      if (extReqSeqRef.current === reqSeq) {
+        setExtLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     if (selection.kind !== 'external') {
+      extReqSeqRef.current++;
       setExtPreview(null);
+      setExtLoading(false);
       setExtError(null);
       return;
     }
@@ -842,15 +881,37 @@ export function WorkbenchPage({
       if (!prompt.trim() && attachments.length === 0 && chips.length === 0) return;
       setBusy(true);
       setError(null);
+      const savedPrompt = prompt;
+      const savedChips = [...chips];
+      const savedAttachments = [...attachments];
+      const basePrompt =
+        prompt.trim() || (chips.length > 0 ? '请结合以上引用上下文处理' : '请查看附件图片/文件');
+      const finalSendText = applyPlanPrefix(basePrompt);
+      const apiAtts = stripAttachmentsForApi();
+      const useOptimistic =
+        opts.dispatchMode !== 'queue' &&
+        (!opts.targetHarness || opts.targetHarness === activeTask.harness);
+      const optimisticId = `opt-${Date.now()}`;
+      if (useOptimistic) {
+        setOptimisticTurn({
+          taskId: activeTask.id,
+          id: optimisticId,
+          text: finalSendText,
+          chips: savedChips.length > 0 ? savedChips : undefined,
+          timestamp: new Date().toISOString(),
+        });
+        setPrompt('');
+        clearThreadFullDraft(threadDraftKey);
+        setChips([]);
+        setAttachments([]);
+      }
       try {
-        const basePrompt =
-          prompt.trim() || (chips.length > 0 ? '请结合以上引用上下文处理' : '请查看附件图片/文件');
         const res = await tasksApi.sendMessage(
           activeTask.id,
-          applyPlanPrefix(basePrompt),
-          stripAttachmentsForApi(),
+          finalSendText,
+          apiAtts,
           {
-            chips: chips.length > 0 ? chips : undefined,
+            chips: savedChips.length > 0 ? savedChips : undefined,
             dispatchMode: opts.dispatchMode,
             targetHarness: opts.targetHarness,
             targetModel: opts.targetModel,
@@ -873,7 +934,7 @@ export function WorkbenchPage({
             res.mode === 'native' ? '已发送原生 Steer 纠偏指令' : '已通过中断续聊下发 Steer 纠偏指令',
           );
         }
-        const sentReviewIds = chips
+        const sentReviewIds = savedChips
           .filter((c) => c.kind === 'review_comment' && c.id.startsWith('review::'))
           .map((c) => c.id.slice('review::'.length))
           .filter(Boolean);
@@ -884,15 +945,24 @@ export function WorkbenchPage({
             ),
           );
         }
-        setPrompt('');
-        clearThreadFullDraft(threadDraftKey);
-        setChips([]);
-        setAttachments([]);
+        if (!useOptimistic) {
+          setPrompt('');
+          clearThreadFullDraft(threadDraftKey);
+          setChips([]);
+          setAttachments([]);
+        }
         await onRefreshDetail();
+        setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
         if (res.switched) {
           await onRefreshWorkspace();
         }
       } catch (err) {
+        if (useOptimistic) {
+          setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
+          setPrompt(savedPrompt);
+          setChips(savedChips);
+          setAttachments(savedAttachments);
+        }
         setError(err instanceof Error ? err.message : '发送指令失败');
       } finally {
         setBusy(false);
@@ -1333,7 +1403,7 @@ export function WorkbenchPage({
   const taskTimelineBlocks = useMemo(() => {
     if (!activeTask || selection.kind !== 'task') return [];
     const liveEvents = matchedDetail?.events ?? [];
-    return buildTimelineBlocks({
+    const blocks = buildTimelineBlocks({
       importedHistory,
       liveEvents,
       approvals: matchedDetail?.approvals ?? [],
@@ -1343,7 +1413,28 @@ export function WorkbenchPage({
       model: activeTask.model,
       showHistoryDivider: importedHistory.length > 0 && liveEvents.length > 0,
     });
-  }, [matchedDetail, activeTask, selection.kind, importedHistory, checkpoints]);
+    if (optimisticTurn && optimisticTurn.taskId === activeTask.id) {
+      const optMs = Date.parse(optimisticTurn.timestamp) || 0;
+      const alreadySynced = blocks.some(
+        (b) =>
+          b.type === 'message' &&
+          b.role === 'user' &&
+          b.text.trim() === optimisticTurn.text.trim() &&
+          (Date.parse(b.timestamp ?? '') || 0) >= optMs - 5_000,
+      );
+      if (!alreadySynced) {
+        blocks.push({
+          type: 'message',
+          id: optimisticTurn.id,
+          role: 'user',
+          text: optimisticTurn.text,
+          chips: optimisticTurn.chips,
+          timestamp: optimisticTurn.timestamp,
+        });
+      }
+    }
+    return blocks;
+  }, [matchedDetail, activeTask, selection.kind, importedHistory, checkpoints, optimisticTurn]);
 
   const pendingApprovals = useMemo(
     () => (matchedDetail?.approvals ?? []).filter((a) => a.status === 'pending'),
@@ -1659,6 +1750,10 @@ export function WorkbenchPage({
                     maxLength={160}
                     onChange={(e) => setHeaderTitleDraft(e.target.value)}
                     onBlur={() => {
+                      if (headerRenameSkipBlurRef.current) {
+                        headerRenameSkipBlurRef.current = false;
+                        return;
+                      }
                       const next = headerTitleDraft.trim();
                       setEditingHeaderTitle(false);
                       if (next && next !== activeTask.title) {
@@ -1674,11 +1769,26 @@ export function WorkbenchPage({
                       }
                     }}
                     onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                       if (e.key === 'Enter') {
                         e.preventDefault();
-                        (e.currentTarget as HTMLInputElement).blur();
+                        headerRenameSkipBlurRef.current = true;
+                        const next = headerTitleDraft.trim();
+                        setEditingHeaderTitle(false);
+                        if (next && next !== activeTask.title) {
+                          onRenameSession?.(
+                            {
+                              kind: 'task',
+                              id: activeTask.id,
+                              key: `task:${activeTask.id}`,
+                              title: activeTask.title,
+                            },
+                            next,
+                          );
+                        }
                       } else if (e.key === 'Escape') {
                         e.preventDefault();
+                        headerRenameSkipBlurRef.current = true;
                         setEditingHeaderTitle(false);
                       }
                     }}
@@ -1965,8 +2075,8 @@ export function WorkbenchPage({
                 checkpoints={checkpoints}
                 harness={activeTask.harness}
                 isRunning={activeTask.status === 'running'}
-                loading={!matchedDetail && importedHistory.length === 0}
-                loadingText="正在加载会话详情…"
+                loading={!matchedDetail && (Boolean(detailLoading) || importedHistory.length === 0)}
+                loadingText="正在加载会话记录…"
                 ws={ws}
                 emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}
                 onDecideApproval={onDecideApproval}
@@ -2009,6 +2119,10 @@ export function WorkbenchPage({
                         maxLength={160}
                         onChange={(e) => setHeaderTitleDraft(e.target.value)}
                         onBlur={() => {
+                          if (headerRenameSkipBlurRef.current) {
+                            headerRenameSkipBlurRef.current = false;
+                            return;
+                          }
                           const next = headerTitleDraft.trim();
                           setEditingHeaderTitle(false);
                           if (next && next !== displayTitle) {
@@ -2024,11 +2138,26 @@ export function WorkbenchPage({
                           }
                         }}
                         onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                           if (e.key === 'Enter') {
                             e.preventDefault();
-                            (e.currentTarget as HTMLInputElement).blur();
+                            headerRenameSkipBlurRef.current = true;
+                            const next = headerTitleDraft.trim();
+                            setEditingHeaderTitle(false);
+                            if (next && next !== displayTitle) {
+                              onRenameSession?.(
+                                {
+                                  kind: 'external',
+                                  id: selectedExternal.id,
+                                  key: `ext:${selectedExternal.id}`,
+                                  title: displayTitle,
+                                },
+                                next,
+                              );
+                            }
                           } else if (e.key === 'Escape') {
                             e.preventDefault();
+                            headerRenameSkipBlurRef.current = true;
                             setEditingHeaderTitle(false);
                           }
                         }}

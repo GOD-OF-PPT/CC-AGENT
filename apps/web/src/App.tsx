@@ -102,6 +102,7 @@ export function App() {
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [selection, setSelection] = useState<WorkbenchSelection>({ kind: 'new', projectId: null });
   const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
   const [activeApproval, setActiveApproval] = useState<ApprovalItem | null>(null);
 
   // Local fallbacks for not-yet-resumed external threads (pin/settle/visited/snooze/custom title)
@@ -165,12 +166,32 @@ export function App() {
   selectedTaskIdRef.current = selectedTaskId;
   const taskDetailRef = useRef<TaskDetailResponse | null>(null);
   taskDetailRef.current = taskDetail;
+  const taskDetailCacheRef = useRef<Map<string, TaskDetailResponse>>(new Map());
   const inFlightDetailRef = useRef<{ id: string; promise: Promise<void>; pending: boolean } | null>(null);
   const trailingDetailTimerRef = useRef<number | null>(null);
   const workspaceRefreshTimerRef = useRef<number | null>(null);
+  const externalRefreshTimerRef = useRef<number | null>(null);
+
+  const cacheTaskDetail = useCallback((next: TaskDetailResponse) => {
+    const cache = taskDetailCacheRef.current;
+    cache.delete(next.task.id);
+    cache.set(next.task.id, next);
+    if (cache.size > 16) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey) cache.delete(oldestKey);
+    }
+  }, []);
 
   const updateSelection = useCallback((next: WorkbenchSelection) => {
     selectedTaskIdRef.current = next.kind === 'task' ? next.id : null;
+    if (next.kind === 'task') {
+      const cached = taskDetailCacheRef.current.get(next.id) ?? null;
+      setTaskDetail(cached);
+      setDetailLoading(!cached);
+    } else {
+      setTaskDetail(null);
+      setDetailLoading(false);
+    }
     setSelection(next);
   }, []);
 
@@ -279,7 +300,7 @@ export function App() {
         const fn = undoToast.undo;
         setUndoToast(null);
         fn();
-      } else if (e.key === 'Escape') {
+      } else if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
         setJumpOpen(false);
         setSettingsOpen(false);
         setSecondaryView(null);
@@ -341,6 +362,17 @@ export function App() {
     }, delayMs);
   }, []);
 
+  const scheduleExternalSessionsRefresh = useCallback((delayMs = 350) => {
+    if (externalRefreshTimerRef.current !== null) return;
+    externalRefreshTimerRef.current = window.setTimeout(() => {
+      externalRefreshTimerRef.current = null;
+      void externalApi
+        .list()
+        .then((res) => setExternalSessions(res.items))
+        .catch(() => {});
+    }, delayMs);
+  }, []);
+
   const refreshTaskDetail = useCallback(async (id: string | null) => {
     if (trailingDetailTimerRef.current !== null) {
       window.clearTimeout(trailingDetailTimerRef.current);
@@ -349,11 +381,16 @@ export function App() {
     if (!id) {
       inFlightDetailRef.current = null;
       setTaskDetail(null);
+      setDetailLoading(false);
       return;
     }
     if (inFlightDetailRef.current?.id === id) {
       inFlightDetailRef.current.pending = true;
       return inFlightDetailRef.current.promise;
+    }
+
+    if (!taskDetailCacheRef.current.has(id)) {
+      setDetailLoading(true);
     }
 
     const entry: { id: string; promise: Promise<void>; pending: boolean } = {
@@ -364,12 +401,16 @@ export function App() {
     entry.promise = (async () => {
       try {
         const d = await tasksApi.detail(id);
+        cacheTaskDetail(d);
         if (selectedTaskIdRef.current === id) {
           setTaskDetail(d);
         }
       } catch {
         // ignore transient HTTP error
       } finally {
+        if (selectedTaskIdRef.current === id) {
+          setDetailLoading(false);
+        }
         if (inFlightDetailRef.current === entry) {
           inFlightDetailRef.current = null;
         }
@@ -385,7 +426,7 @@ export function App() {
     })();
     inFlightDetailRef.current = entry;
     return entry.promise;
-  }, []);
+  }, [cacheTaskDetail]);
 
   const scheduleDetailRefresh = useCallback((id: string, delayMs = 600) => {
     if (trailingDetailTimerRef.current !== null) return;
@@ -511,9 +552,30 @@ export function App() {
           .then((qRes) => setQuotas(qRes.items))
           .catch(() => {});
       }
-      if (frame.type === 'task.updated' || frame.type === 'approval.updated') {
+      if (frame.type === 'task.updated') {
+        const p = (frame.payload ?? {}) as {
+          taskId?: string;
+          source?: string;
+          projectsDiscovered?: number;
+        };
+        if (
+          p.source === 'external_sessions_synced' &&
+          !(typeof p.projectsDiscovered === 'number' && p.projectsDiscovered > 0)
+        ) {
+          scheduleExternalSessionsRefresh(350);
+        } else {
+          scheduleWorkspaceRefresh(350);
+          if (selectedTaskIdRef.current && (!p.taskId || p.taskId === selectedTaskIdRef.current)) {
+            void refreshTaskDetailRef.current(selectedTaskIdRef.current);
+          }
+        }
+      }
+      if (frame.type === 'approval.updated') {
+        const p = (frame.payload ?? {}) as { taskId?: string };
         scheduleWorkspaceRefresh(350);
-        if (selectedTaskIdRef.current) void refreshTaskDetailRef.current(selectedTaskIdRef.current);
+        if (selectedTaskIdRef.current && (!p.taskId || p.taskId === selectedTaskIdRef.current)) {
+          void refreshTaskDetailRef.current(selectedTaskIdRef.current);
+        }
       }
       if (frame.type === 'host.event' && frame.payload) {
         const ev = frame.payload as {
@@ -542,6 +604,15 @@ export function App() {
             setTaskDetail((prev) => {
               if (!prev || prev.task.id !== ev.taskId) return prev;
               if (prev.events.some((x) => x.seq === seqVal)) return prev;
+              if (seqVal > 0) {
+                let maxPosSeq = 0;
+                for (const x of prev.events) {
+                  if (x.seq > 0 && (!sessionId || !x.sessionId || x.sessionId === sessionId)) {
+                    if (x.seq > maxPosSeq) maxPosSeq = x.seq;
+                  }
+                }
+                if (seqVal <= maxPosSeq) return prev;
+              }
               const nextEv = {
                 id: `ws_${seqVal}`,
                 seq: seqVal,
@@ -562,7 +633,9 @@ export function App() {
                   nextEvents.splice(tailStart, tail.length, ...tail);
                 }
               }
-              return { ...prev, events: nextEvents };
+              const updatedDetail = { ...prev, events: nextEvents };
+              cacheTaskDetail(updatedDetail);
+              return updatedDetail;
             });
             if (isLifecycleEvent) {
               void refreshTaskDetailRef.current(ev.taskId);
@@ -589,8 +662,18 @@ export function App() {
         window.clearTimeout(workspaceRefreshTimerRef.current);
         workspaceRefreshTimerRef.current = null;
       }
+      if (externalRefreshTimerRef.current !== null) {
+        window.clearTimeout(externalRefreshTimerRef.current);
+        externalRefreshTimerRef.current = null;
+      }
     };
-  }, [userId, scheduleWorkspaceRefresh, scheduleDetailRefresh]);
+  }, [
+    userId,
+    scheduleWorkspaceRefresh,
+    scheduleExternalSessionsRefresh,
+    scheduleDetailRefresh,
+    cacheTaskDetail,
+  ]);
 
   useEffect(() => {
     if (user && selectedTaskId) {
@@ -1049,6 +1132,7 @@ export function App() {
         <WorkbenchPage
           selection={selection}
           detail={taskDetail}
+          detailLoading={detailLoading}
           hosts={hosts}
           projects={projects}
           tasks={tasks}

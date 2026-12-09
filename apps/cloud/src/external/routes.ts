@@ -26,8 +26,10 @@ import { classifySessionError, type SessionService } from '../sessions/service.j
 import {
   resolveCodexWorktreesDir,
   resolveWorkspaceFileTargets,
+  WorkspaceFileNotFoundError,
   WorkspacePathForbiddenError,
 } from '../lib/workspaceFilePath.js';
+import { readWorkspaceFileWithFallback } from '../skills/routes.js';
 import {
   inspectTranscriptLiveState,
   isEmptyDroidProbeSession,
@@ -1827,34 +1829,18 @@ export class ExternalSessionService {
       });
     }
 
-    let lastErr: Error | null = null;
-    for (const attempt of attempts) {
-      try {
-        const res = await this.hub.requestHost<{
-          path: string;
-          content: string;
-          size: number;
-          truncated: boolean;
-          isBase64?: boolean;
-          mimeType?: string;
-        }>(
-          ext.hostId,
-          createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
-            worktreePath: attempt.rootPath,
-            relPath: attempt.relPath,
-          }),
-          15_000,
-        );
-        return {
-          sessionId: ext.id,
-          rootPath: attempt.rootPath,
-          ...res,
-        };
-      } catch (err) {
-        lastErr = err as Error;
-      }
-    }
-    throw lastErr ?? new Error('无法读取该文件内容');
+    const res = await readWorkspaceFileWithFallback({
+      hub: this.hub,
+      hostId: ext.hostId,
+      requestedPath,
+      attempts,
+      allowSearchFallback: !resolved.isAbsolute,
+      isWin,
+    });
+    return {
+      sessionId: ext.id,
+      ...res,
+    };
   }
 
   /**
@@ -2358,6 +2344,9 @@ export function createExternalSessionRoutes(
       if (err instanceof WorkspacePathForbiddenError) {
         return c.json({ error: err.message }, 403);
       }
+      if (err instanceof WorkspaceFileNotFoundError) {
+        return c.json({ error: err.message }, 404);
+      }
       const status = (err as { status?: number }).status === 409 ? 409 : 400;
       return c.json({ error: (err as Error).message }, status);
     }
@@ -2378,6 +2367,9 @@ export function createExternalSessionRoutes(
     } catch (err) {
       if (err instanceof WorkspacePathForbiddenError) {
         return c.json({ error: err.message }, 403);
+      }
+      if (err instanceof WorkspaceFileNotFoundError) {
+        return c.json({ error: err.message }, 404);
       }
       const status = (err as { status?: number }).status === 409 ? 409 : 400;
       return c.json({ error: (err as Error).message }, status);

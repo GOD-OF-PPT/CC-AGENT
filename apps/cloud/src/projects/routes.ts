@@ -24,9 +24,10 @@ import type { HostHub } from '../hosts/hub.js';
 import {
   resolveCodexWorktreesDir,
   resolveWorkspaceFileTargets,
+  WorkspaceFileNotFoundError,
   WorkspacePathForbiddenError,
 } from '../lib/workspaceFilePath.js';
-import { searchHostWorkspaceFiles } from '../skills/routes.js';
+import { readWorkspaceFileWithFallback, searchHostWorkspaceFiles } from '../skills/routes.js';
 
 const createProjectSchema = z.object({
   hostId: z.string().min(1),
@@ -402,37 +403,24 @@ export function createProjectRoutes(
         isWin,
       });
 
-      let lastErr: Error | null = null;
-      for (const attempt of resolved.attempts) {
-        try {
-          const res = await hub.requestHost<{
-            path: string;
-            content: string;
-            size: number;
-            truncated: boolean;
-            isBase64?: boolean;
-            mimeType?: string;
-          }>(
-            project.hostId,
-            createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
-              worktreePath: attempt.rootPath,
-              relPath: attempt.relPath,
-            }),
-            15_000,
-          );
-          return c.json({
-            projectId: project.id,
-            rootPath: attempt.rootPath,
-            ...res,
-          });
-        } catch (err) {
-          lastErr = err as Error;
-        }
-      }
-      throw lastErr ?? new Error('无法读取该文件内容');
+      const res = await readWorkspaceFileWithFallback({
+        hub,
+        hostId: project.hostId,
+        requestedPath: filePath,
+        attempts: resolved.attempts,
+        allowSearchFallback: !resolved.isAbsolute,
+        isWin,
+      });
+      return c.json({
+        projectId: project.id,
+        ...res,
+      });
     } catch (err) {
       if (err instanceof WorkspacePathForbiddenError) {
         return c.json({ error: err.message }, 403);
+      }
+      if (err instanceof WorkspaceFileNotFoundError) {
+        return c.json({ error: err.message }, 404);
       }
       return c.json({ error: (err as Error).message }, 400);
     }

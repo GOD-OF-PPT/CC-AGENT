@@ -356,3 +356,101 @@ export function sortAndFilterTaskEvents<
 
   return out;
 }
+
+export interface WireTaskEvent {
+  id: string;
+  seq: number;
+  sessionId: string | null;
+  eventType: string;
+  payload: unknown;
+  createdAt: string;
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+function hasAttachmentsOrChips(rec: Record<string, unknown>): boolean {
+  return (
+    (Array.isArray(rec.attachments) && rec.attachments.length > 0) ||
+    (Array.isArray(rec.chips) && rec.chips.length > 0)
+  );
+}
+
+/**
+ * Projects and coalesces contiguous token-by-token streaming runs (`reasoning` chunks
+ * and assistant `delta: true` `message` chunks) within the same session & seq sign so
+ * `GET /api/tasks/:id` stays compact (KB instead of multi-MB) without altering timeline
+ * semantics. Preserves `first.id` and advances `seq`/`createdAt` to the run's last event.
+ */
+export function coalesceTaskEventsForWire<
+  T extends {
+    id: string;
+    seq: number | bigint;
+    sessionId: string | null;
+    eventType: string;
+    payloadJson: unknown;
+    createdAt: Date | string;
+  },
+>(orderedEvents: readonly T[]): WireTaskEvent[] {
+  const out: WireTaskEvent[] = [];
+
+  for (const e of orderedEvents) {
+    const seq = Number(e.seq);
+    const createdAt =
+      e.createdAt instanceof Date ? e.createdAt.toISOString() : String(e.createdAt);
+    const payload = projectEventPayloadForWire(e.eventType, seq, e.payloadJson);
+    const prev = out[out.length - 1];
+
+    const sameRunBoundary =
+      Boolean(prev) &&
+      prev!.sessionId === e.sessionId &&
+      ((prev!.seq > 0 && seq > 0) || (prev!.seq <= 0 && seq <= 0));
+
+    if (
+      sameRunBoundary &&
+      e.eventType === 'reasoning' &&
+      prev!.eventType === 'reasoning' &&
+      isPlainRecord(prev!.payload) &&
+      isPlainRecord(payload)
+    ) {
+      const prevText = typeof prev!.payload.text === 'string' ? prev!.payload.text : '';
+      const nextText = typeof payload.text === 'string' ? payload.text : '';
+      prev!.payload = { ...prev!.payload, text: prevText + nextText };
+      prev!.seq = seq;
+      prev!.createdAt = createdAt;
+      continue;
+    }
+
+    if (
+      sameRunBoundary &&
+      e.eventType === 'message' &&
+      prev!.eventType === 'message' &&
+      isPlainRecord(prev!.payload) &&
+      isPlainRecord(payload) &&
+      prev!.payload.role !== 'user' &&
+      payload.role !== 'user' &&
+      Boolean(payload.delta) &&
+      !hasAttachmentsOrChips(prev!.payload) &&
+      !hasAttachmentsOrChips(payload)
+    ) {
+      const prevText = typeof prev!.payload.text === 'string' ? prev!.payload.text : '';
+      const nextText = typeof payload.text === 'string' ? payload.text : '';
+      prev!.payload = { ...prev!.payload, text: prevText + nextText };
+      prev!.seq = seq;
+      prev!.createdAt = createdAt;
+      continue;
+    }
+
+    out.push({
+      id: e.id,
+      seq,
+      sessionId: e.sessionId,
+      eventType: e.eventType,
+      payload,
+      createdAt,
+    });
+  }
+
+  return out;
+}

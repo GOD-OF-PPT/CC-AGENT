@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
+import { coalesceTaskEventsForWire } from '../src/sessions/wireProjection.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
   if (!setCookieHeader) return null;
@@ -745,5 +746,58 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
       items: Array<{ id: string; harness: string; status: string }>;
     }>('/api/quotas');
     expect(quotasAfterDel.data.items.some((q) => q.id === realRow!.id)).toBe(false);
+  });
+
+  it('coalesces contiguous reasoning & assistant delta streaming chunks while preserving tool boundaries and last seq', () => {
+    const baseTs = Date.parse('2026-12-09T06:00:00.000Z');
+    const raw = [
+      {
+        id: 'u1',
+        seq: -1,
+        sessionId: null,
+        eventType: 'message',
+        payloadJson: { role: 'user', text: 'Analyze this' },
+        createdAt: new Date(baseTs),
+      },
+      ...Array.from({ length: 25 }, (_, i) => ({
+        id: `r${i}`,
+        seq: 10 + i,
+        sessionId: 'ses_1',
+        eventType: 'reasoning',
+        payloadJson: { text: `t${i} ` },
+        createdAt: new Date(baseTs + 100 + i * 10),
+      })),
+      {
+        id: 'tc1',
+        seq: 35,
+        sessionId: 'ses_1',
+        eventType: 'tool_call',
+        payloadJson: { toolName: 'Read', callId: 'c1', filePath: 'a.ts' },
+        createdAt: new Date(baseTs + 500),
+      },
+      ...Array.from({ length: 15 }, (_, i) => ({
+        id: `m${i}`,
+        seq: 36 + i,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payloadJson: { role: 'assistant', delta: true, text: `w${i}` },
+        createdAt: new Date(baseTs + 600 + i * 10),
+      })),
+    ];
+
+    const wire = coalesceTaskEventsForWire(raw);
+    expect(wire).toHaveLength(4);
+    expect(wire[0].id).toBe('u1');
+    expect(wire[1].id).toBe('r0');
+    expect(wire[1].seq).toBe(34);
+    expect((wire[1].payload as { text: string }).text).toBe(
+      Array.from({ length: 25 }, (_, i) => `t${i} `).join(''),
+    );
+    expect(wire[2].id).toBe('tc1');
+    expect(wire[3].id).toBe('m0');
+    expect(wire[3].seq).toBe(50);
+    expect((wire[3].payload as { text: string }).text).toBe(
+      Array.from({ length: 15 }, (_, i) => `w${i}`).join(''),
+    );
   });
 });

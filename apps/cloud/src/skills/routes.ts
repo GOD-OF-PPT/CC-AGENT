@@ -17,6 +17,10 @@ import type { AuthEnv } from '../auth/middleware.js';
 import type { AppDb } from '../db/index.js';
 import { hostSkillsCatalog, hosts, projects } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import {
+  WorkspaceFileNotFoundError,
+  type WorkspaceFileAttempt,
+} from '../lib/workspaceFilePath.js';
 
 const BUILTIN_SKILLS: SkillCatalogEntry[] = [
   {
@@ -215,6 +219,148 @@ export async function searchHostWorkspaceFiles(
     return a.path.localeCompare(b.path);
   });
   return ranked.slice(0, boundedLimit);
+}
+
+export interface WorkspaceFileReadResult {
+  rootPath: string;
+  path: string;
+  content: string;
+  size: number;
+  truncated: boolean;
+  isBase64?: boolean;
+  mimeType?: string;
+}
+
+function isLikelyFileNotFoundError(err: unknown): boolean {
+  const msg = String(err instanceof Error ? err.message : err ?? '').toLowerCase();
+  return (
+    msg.includes('no such file') ||
+    msg.includes('cannot find the file') ||
+    msg.includes('cannot find the path') ||
+    msg.includes('does not exist') ||
+    msg.includes('not found') ||
+    msg.includes('enoent')
+  );
+}
+
+/**
+ * Reads a workspace file across ordered `(rootPath, relPath)` attempts.
+ * If direct relative lookup fails (e.g. a bare filename like `gateway.mjs` clicked
+ * in chat that actually lives in a subdirectory), falls back to workspace file search
+ * before returning a clear 404 `WorkspaceFileNotFoundError`.
+ */
+export async function readWorkspaceFileWithFallback(params: {
+  hub: HostHub;
+  hostId: string;
+  requestedPath: string;
+  attempts: WorkspaceFileAttempt[];
+  allowSearchFallback: boolean;
+  isWin: boolean;
+  timeoutMs?: number;
+}): Promise<WorkspaceFileReadResult> {
+  const { hub, hostId, requestedPath, attempts, allowSearchFallback, isWin, timeoutMs = 15_000 } =
+    params;
+
+  let lastErr: Error | null = null;
+  for (const attempt of attempts) {
+    try {
+      const res = await hub.requestHost<{
+        path: string;
+        content: string;
+        size: number;
+        truncated: boolean;
+        isBase64?: boolean;
+        mimeType?: string;
+      }>(
+        hostId,
+        createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+          worktreePath: attempt.rootPath,
+          relPath: attempt.relPath,
+        }),
+        timeoutMs,
+      );
+      return {
+        rootPath: attempt.rootPath,
+        ...res,
+      };
+    } catch (err) {
+      lastErr = err as Error;
+    }
+  }
+
+  if (allowSearchFallback && attempts.length > 0 && hub.isHostOnline(hostId)) {
+    const rawRel = attempts[0]!.relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const baseName = rawRel.slice(rawRel.lastIndexOf('/') + 1);
+    const normRel = isWin ? rawRel.toLowerCase() : rawRel;
+    const normBase = isWin ? baseName.toLowerCase() : baseName;
+
+    if (baseName) {
+      const seenRoots = new Set<string>();
+      for (const attempt of attempts) {
+        const rootKey = isWin ? attempt.rootPath.toLowerCase() : attempt.rootPath;
+        if (seenRoots.has(rootKey)) continue;
+        seenRoots.add(rootKey);
+
+        const matches = await searchHostWorkspaceFiles(hub, hostId, attempt.rootPath, baseName, 30).catch(
+          () => [],
+        );
+        const candidates = matches
+          .filter((m) => !m.isDir && Boolean(m.path))
+          .map((m) => m.path.replace(/\\/g, '/').replace(/^\/+/, ''))
+          .filter((p) => {
+            const cmp = isWin ? p.toLowerCase() : p;
+            if (cmp === normRel || cmp.endsWith(`/${normRel}`)) return true;
+            const candBase = cmp.slice(cmp.lastIndexOf('/') + 1);
+            return candBase === normBase;
+          })
+          .sort((a, b) => {
+            const aCmp = isWin ? a.toLowerCase() : a;
+            const bCmp = isWin ? b.toLowerCase() : b;
+            const aSuffix = aCmp === normRel || aCmp.endsWith(`/${normRel}`) ? 0 : 1;
+            const bSuffix = bCmp === normRel || bCmp.endsWith(`/${normRel}`) ? 0 : 1;
+            if (aSuffix !== bSuffix) return aSuffix - bSuffix;
+            const aDepth = a.split('/').length;
+            const bDepth = b.split('/').length;
+            if (aDepth !== bDepth) return aDepth - bDepth;
+            return a.length - b.length;
+          });
+
+        const bestMatch = candidates[0];
+        if (bestMatch && bestMatch !== attempt.relPath) {
+          try {
+            const res = await hub.requestHost<{
+              path: string;
+              content: string;
+              size: number;
+              truncated: boolean;
+              isBase64?: boolean;
+              mimeType?: string;
+            }>(
+              hostId,
+              createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+                worktreePath: attempt.rootPath,
+                relPath: bestMatch,
+              }),
+              timeoutMs,
+            );
+            return {
+              rootPath: attempt.rootPath,
+              ...res,
+            };
+          } catch (err) {
+            lastErr = err as Error;
+          }
+        }
+      }
+    }
+  }
+
+  if (!lastErr || isLikelyFileNotFoundError(lastErr)) {
+    throw new WorkspaceFileNotFoundError(
+      `未在当前工作区找到文件「${requestedPath}」（可能位于工作区外部或尚未创建）`,
+    );
+  }
+  throw lastErr;
 }
 
 export function parseSkillFrontmatter(

@@ -29,7 +29,7 @@ import {
 } from '../sessions/service.js';
 import {
   buildLazyEventDetail,
-  projectEventPayloadForWire,
+  coalesceTaskEventsForWire,
   sortAndFilterTaskEvents,
 } from '../sessions/wireProjection.js';
 import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engine.js';
@@ -357,14 +357,7 @@ export function createTaskRoutes(
     return c.json({
       task: formatTask(task),
       sessions: taskSessions,
-      events: orderedEvents.map((e) => ({
-        id: e.id,
-        seq: Number(e.seq),
-        sessionId: e.sessionId,
-        eventType: e.eventType,
-        payload: projectEventPayloadForWire(e.eventType, Number(e.seq), e.payloadJson),
-        createdAt: e.createdAt instanceof Date ? e.createdAt.toISOString() : String(e.createdAt),
-      })),
+      events: coalesceTaskEventsForWire(orderedEvents),
       approvals: taskApprovals,
       comments,
       artifacts: taskArtifacts,
@@ -502,7 +495,7 @@ export function createTaskRoutes(
       return c.json(file);
     } catch (err) {
       const code = (err as { status?: number }).status;
-      const status = code === 403 ? 403 : code === 409 ? 409 : 400;
+      const status = code === 403 ? 403 : code === 404 ? 404 : code === 409 ? 409 : 400;
       return c.json({ error: (err as Error).message }, status);
     }
   });

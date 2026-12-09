@@ -272,6 +272,7 @@ export function ModelPicker({
                   placeholder={`搜索 ${HARNESS_SHORT[browsedHarness]} 模型…`}
                   onChange={(e) => setQuery(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'ArrowDown') {
                       e.preventDefault();
                       setHighlightIdx((i) =>

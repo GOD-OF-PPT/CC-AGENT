@@ -114,8 +114,10 @@ export function ThreadSidebar({
     snoozed: true,
   });
   const [expandedChildren, setExpandedChildren] = useState<Record<string, boolean>>({});
+  const [sectionVisibleLimit, setSectionVisibleLimit] = useState<Record<string, number>>({});
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const renameSkipBlurRef = useRef(false);
   const [snoozeMenuKey, setSnoozeMenuKey] = useState<string | null>(null);
   const [dragOverKey, setDragOverKey] = useState<string | null>(null);
   const [showAddProj, setShowAddProj] = useState(false);
@@ -136,7 +138,10 @@ export function ThreadSidebar({
     if (!snoozeMenuKey) return;
     const onDown = () => setSnoozeMenuKey(null);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSnoozeMenuKey(null);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSnoozeMenuKey(null);
+      }
     };
     window.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey);
@@ -289,6 +294,7 @@ export function ThreadSidebar({
 
   function startRename(item: UnifiedSessionItem) {
     if (!onRenameSession) return;
+    renameSkipBlurRef.current = false;
     setRenamingKey(item.key);
     setRenameDraft(item.title);
     window.setTimeout(() => {
@@ -297,7 +303,14 @@ export function ThreadSidebar({
     }, 0);
   }
 
-  function commitRename(item: UnifiedSessionItem) {
+  function commitRename(item: UnifiedSessionItem, fromBlur = false) {
+    if (fromBlur && renameSkipBlurRef.current) {
+      renameSkipBlurRef.current = false;
+      return;
+    }
+    if (!fromBlur) {
+      renameSkipBlurRef.current = true;
+    }
     const trimmed = renameDraft.trim();
     setRenamingKey(null);
     if (trimmed && trimmed !== item.title) {
@@ -440,14 +453,16 @@ export function ThreadSidebar({
                 value={renameDraft}
                 onClick={(e) => e.stopPropagation()}
                 onChange={(e) => setRenameDraft(e.target.value)}
-                onBlur={() => commitRename(item)}
+                onBlur={() => commitRename(item, true)}
                 onKeyDown={(e) => {
                   e.stopPropagation();
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Enter') {
                     e.preventDefault();
-                    commitRename(item);
+                    commitRename(item, false);
                   } else if (e.key === 'Escape') {
                     e.preventDefault();
+                    renameSkipBlurRef.current = true;
                     setRenamingKey(null);
                   }
                 }}
@@ -778,7 +793,12 @@ export function ThreadSidebar({
         </div>
       </div>
 
-      <div className="v3-sidebar-scroll">
+      <div
+        className="v3-sidebar-scroll"
+        onScroll={() => {
+          if (snoozeMenuKey) setSnoozeMenuKey(null);
+        }}
+      >
         {mode === 'lifecycle' ? (
           lifecycleGroups.length === 0 ? (
             <div style={{ padding: '16px 8px', color: 'var(--quiet)', fontSize: 12, display: 'grid', gap: 8 }}>
@@ -835,7 +855,33 @@ export function ThreadSidebar({
                       </button>
                     )}
                   </div>
-                  {!isClosed && nested.slice(0, 60).map(renderNestedNode)}
+                  {!isClosed && (() => {
+                    const baseLimit = sectionVisibleLimit[`lc:${sec.key}`] ?? 60;
+                    const selIdx = nested.findIndex(
+                      (n) => isSelected(n.root) || n.children.some((c) => isSelected(c)),
+                    );
+                    const effLimit = selIdx >= baseLimit ? selIdx + 1 : baseLimit;
+                    const remaining = nested.length - effLimit;
+                    return (
+                      <>
+                        {nested.slice(0, effLimit).map(renderNestedNode)}
+                        {remaining > 0 && (
+                          <button
+                            type="button"
+                            className="v4-sidebar-more-btn"
+                            onClick={() =>
+                              setSectionVisibleLimit((prev) => ({
+                                ...prev,
+                                [`lc:${sec.key}`]: effLimit + 60,
+                              }))
+                            }
+                          >
+                            显示更多会话（剩余 {remaining} 个）
+                          </button>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               );
             })
@@ -920,9 +966,33 @@ export function ThreadSidebar({
                     >
                       发起此项目的首个会话
                     </button>
-                  ) : (
-                    nested.slice(0, 40).map(renderNestedNode)
-                  ))}
+                  ) : (() => {
+                    const baseLimit = sectionVisibleLimit[key] ?? 40;
+                    const selIdx = nested.findIndex(
+                      (n) => isSelected(n.root) || n.children.some((c) => isSelected(c)),
+                    );
+                    const effLimit = selIdx >= baseLimit ? selIdx + 1 : baseLimit;
+                    const remaining = nested.length - effLimit;
+                    return (
+                      <>
+                        {nested.slice(0, effLimit).map(renderNestedNode)}
+                        {remaining > 0 && (
+                          <button
+                            type="button"
+                            className="v4-sidebar-more-btn"
+                            onClick={() =>
+                              setSectionVisibleLimit((prev) => ({
+                                ...prev,
+                                [key]: effLimit + 60,
+                              }))
+                            }
+                          >
+                            显示更多会话（剩余 {remaining} 个）
+                          </button>
+                        )}
+                      </>
+                    );
+                  })())}
               </div>
             );
           })

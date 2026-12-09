@@ -1223,6 +1223,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function handleComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      return;
+    }
     const mod = e.metaKey || e.ctrlKey;
 
     // 1. Mod+Shift+V: arm 1s force-inline paste bypass (do NOT preventDefault so browser pastes)
@@ -1405,7 +1408,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
     // 6. Enter / Mod+Enter submit
     const isModEnter = mod && e.key === 'Enter';
-    const isPlainEnter = e.key === 'Enter' && !e.shiftKey && !mod && !e.nativeEvent.isComposing;
+    const isPlainEnter = e.key === 'Enter' && !e.shiftKey && !mod;
     if (isPlainEnter || isModEnter) {
       e.preventDefault();
       const dispatchMode = resolveSubmitDispatchMode({

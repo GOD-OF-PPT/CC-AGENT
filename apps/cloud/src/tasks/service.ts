@@ -19,6 +19,7 @@ import {
   resolveCodexWorktreesDir,
   resolveWorkspaceFileTargets,
 } from '../lib/workspaceFilePath.js';
+import { readWorkspaceFileWithFallback } from '../skills/routes.js';
 import type { TeamService } from '../teams/routes.js';
 
 export type TaskDispatchedHook = (task: TaskRow, project: ProjectRow) => Promise<void> | void;
@@ -403,32 +404,14 @@ export class TaskService {
       throw new Error('Task worktree is not initialized yet');
     }
 
-    let lastErr: Error | null = null;
-    for (const attempt of resolved.attempts) {
-      try {
-        const res = await this.hub.requestHost<{
-          path: string;
-          content: string;
-          size: number;
-          truncated: boolean;
-          isBase64?: boolean;
-          mimeType?: string;
-        }>(
-          task.hostId,
-          createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
-            worktreePath: attempt.rootPath,
-            relPath: attempt.relPath,
-          }),
-        );
-        return {
-          rootPath: attempt.rootPath,
-          ...res,
-        };
-      } catch (err) {
-        lastErr = err as Error;
-      }
-    }
-    throw lastErr ?? new Error('无法读取该文件内容');
+    return readWorkspaceFileWithFallback({
+      hub: this.hub,
+      hostId: task.hostId,
+      requestedPath,
+      attempts: resolved.attempts,
+      allowSearchFallback: !resolved.isAbsolute,
+      isWin,
+    });
   }
 
   async finishTask(

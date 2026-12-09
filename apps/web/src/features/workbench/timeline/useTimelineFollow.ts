@@ -97,10 +97,29 @@ export function useTimelineFollow(params: {
     }
   }, [blockCount, meaningfulIds, threadKey, scrollToBottomNow]);
 
-  // Listen to scroll events to detach/reattach auto-follow
+  // Listen to scroll + upward wheel/touch gestures to immediately detach auto-follow
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    let touchStartY: number | null = null;
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY < -2) {
+        detachFollow();
+      }
+    };
+    const onTouchStart = (e: TouchEvent) => {
+      touchStartY = e.touches[0]?.clientY ?? null;
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (touchStartY === null) return;
+      const curY = e.touches[0]?.clientY;
+      if (typeof curY === 'number' && curY - touchStartY > 6) {
+        detachFollow();
+      }
+    };
+    const onTouchEnd = () => {
+      touchStartY = null;
+    };
     const onScroll = () => {
       const near = isNearBottom(el);
       if (near !== followingRef.current) {
@@ -115,9 +134,19 @@ export function useTimelineFollow(params: {
         setFirstUnreadBlockId(null);
       }
     };
+    el.addEventListener('wheel', onWheel, { passive: true });
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: true });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
     el.addEventListener('scroll', onScroll, { passive: true });
-    return () => el.removeEventListener('scroll', onScroll);
-  }, [scrollRef, unreadCount]);
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('scroll', onScroll);
+    };
+  }, [scrollRef, unreadCount, detachFollow]);
 
   // Keep pinned to bottom when inner height grows (streaming text / image load)
   useEffect(() => {

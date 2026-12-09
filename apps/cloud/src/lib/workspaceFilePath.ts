@@ -18,6 +18,15 @@ export class WorkspacePathInvalidError extends Error {
   }
 }
 
+export class WorkspaceFileNotFoundError extends Error {
+  readonly status = 404 as const;
+
+  constructor(message = '未在当前工作区找到该文件') {
+    super(message);
+    this.name = 'WorkspaceFileNotFoundError';
+  }
+}
+
 export interface WorkspaceFileAttempt {
   rootPath: string;
   relPath: string;

@@ -292,6 +292,9 @@ export function RightInspectorDock({
     endLine?: number;
   } | null>(null);
   const fileCodePreRef = useRef<HTMLPreElement | null>(null);
+  const dirReqSeqRef = useRef(0);
+  const fileReqSeqRef = useRef(0);
+  const diffReqSeqRef = useRef(0);
 
   // Persistent terminal mount flag (keeps live PTY across tab switches)
   const [terminalMounted, setTerminalMounted] = useState(() => activeTab === 'terminal');
@@ -394,38 +397,48 @@ export function RightInspectorDock({
 
   const loadDirectory = useCallback(
     async (nextSubPath: string) => {
+      const reqSeq = ++dirReqSeqRef.current;
       setFilesLoading(true);
       setFilesError(null);
       try {
         if (target.kind === 'task') {
           if (target.task.worktreePath) {
             const res = await tasksApi.files(target.task.id);
+            if (dirReqSeqRef.current !== reqSeq) return;
             setEntries(Array.isArray(res.items) ? res.items : []);
             setRootPathLabel(target.task.worktreePath);
           } else if (target.project) {
             const res = await projectsApi.files(target.project.id, nextSubPath || undefined);
+            if (dirReqSeqRef.current !== reqSeq) return;
             setEntries(Array.isArray(res.items) ? res.items : []);
             setRootPathLabel(res.repoPath || target.project.repoPath);
           } else {
+            if (dirReqSeqRef.current !== reqSeq) return;
             setEntries([]);
           }
         } else if (target.kind === 'external') {
           const res = await externalApi.files(target.session.id, nextSubPath || undefined);
+          if (dirReqSeqRef.current !== reqSeq) return;
           setEntries(Array.isArray(res.items) ? res.items : []);
           setRootPathLabel(res.rootPath || target.session.cwd || target.project?.repoPath || '');
         } else if (target.project) {
           const res = await projectsApi.files(target.project.id, nextSubPath || undefined);
+          if (dirReqSeqRef.current !== reqSeq) return;
           setEntries(Array.isArray(res.items) ? res.items : []);
           setRootPathLabel(res.repoPath || target.project.repoPath);
         } else {
+          if (dirReqSeqRef.current !== reqSeq) return;
           setEntries([]);
           setRootPathLabel('');
         }
       } catch (err) {
+        if (dirReqSeqRef.current !== reqSeq) return;
         setEntries([]);
         setFilesError(err instanceof Error ? err.message : '无法读取宿主机目录');
       } finally {
-        setFilesLoading(false);
+        if (dirReqSeqRef.current === reqSeq) {
+          setFilesLoading(false);
+        }
       }
     },
     [target],
@@ -433,6 +446,7 @@ export function RightInspectorDock({
 
   const loadFile = useCallback(
     async (relPath: string) => {
+      const reqSeq = ++fileReqSeqRef.current;
       setSelectedFile(relPath);
       setFileLoading(true);
       setFileError(null);
@@ -441,11 +455,13 @@ export function RightInspectorDock({
         if (target.kind === 'task') {
           if (target.task.worktreePath) {
             const res = await tasksApi.readFile(target.task.id, relPath);
+            if (fileReqSeqRef.current !== reqSeq) return;
             if (res.path) setSelectedFile(res.path);
             if (res.rootPath) setRootPathLabel(res.rootPath);
             setFileContent(res);
           } else if (target.project) {
             const res = await projectsApi.readFile(target.project.id, relPath);
+            if (fileReqSeqRef.current !== reqSeq) return;
             if (res.path) setSelectedFile(res.path);
             if (res.rootPath) setRootPathLabel(res.rootPath);
             setFileContent({
@@ -459,6 +475,7 @@ export function RightInspectorDock({
           }
         } else if (target.kind === 'external') {
           const res = await externalApi.readFile(target.session.id, relPath);
+          if (fileReqSeqRef.current !== reqSeq) return;
           if (res.path) setSelectedFile(res.path);
           if (res.rootPath) setRootPathLabel(res.rootPath);
           setFileContent({
@@ -471,6 +488,7 @@ export function RightInspectorDock({
           });
         } else if (target.project) {
           const res = await projectsApi.readFile(target.project.id, relPath);
+          if (fileReqSeqRef.current !== reqSeq) return;
           if (res.path) setSelectedFile(res.path);
           if (res.rootPath) setRootPathLabel(res.rootPath);
           setFileContent({
@@ -483,10 +501,13 @@ export function RightInspectorDock({
           });
         }
       } catch (err) {
+        if (fileReqSeqRef.current !== reqSeq) return;
         setFileContent(null);
         setFileError(err instanceof Error ? err.message : `无法读取文件：${relPath}`);
       } finally {
-        setFileLoading(false);
+        if (fileReqSeqRef.current === reqSeq) {
+          setFileLoading(false);
+        }
       }
     },
     [target],
@@ -494,6 +515,7 @@ export function RightInspectorDock({
 
   const loadDiffNow = useCallback(async () => {
     if (target.kind !== 'task') return;
+    const reqSeq = ++diffReqSeqRef.current;
     setDiffLoading(true);
     setDiffError(null);
     try {
@@ -501,18 +523,25 @@ export function RightInspectorDock({
         diffScope === 'turn' && selectedTurnSeq !== null
           ? await tasksApi.checkpointDiff(target.task.id, selectedTurnSeq, 'turn')
           : await tasksApi.diff(target.task.id);
+      if (diffReqSeqRef.current !== reqSeq) return;
       setDiffFiles(res.files ?? []);
       setDiffStats({ add: res.totalAdditions ?? 0, del: res.totalDeletions ?? 0 });
     } catch (err) {
+      if (diffReqSeqRef.current !== reqSeq) return;
       setDiffFiles([]);
       setDiffError(err instanceof Error ? err.message : '无法加载实时 Git Diff');
     } finally {
-      setDiffLoading(false);
+      if (diffReqSeqRef.current === reqSeq) {
+        setDiffLoading(false);
+      }
     }
   }, [target, diffScope, selectedTurnSeq]);
 
   // Reset & reload directory when target changes
   useEffect(() => {
+    dirReqSeqRef.current++;
+    fileReqSeqRef.current++;
+    diffReqSeqRef.current++;
     setSubPath('');
     setEntries([]);
     setSelectedFile(null);
@@ -1224,8 +1253,24 @@ export function RightInspectorDock({
                     {fileLoading ? (
                       <div style={{ padding: 16, fontSize: 12, color: 'var(--dim)' }}>正在从宿主机读取文件…</div>
                     ) : fileError ? (
-                      <div style={{ padding: 12 }}>
+                      <div style={{ padding: 12, display: 'grid', gap: 8 }}>
                         <Banner tone="error">{fileError}</Banner>
+                        {selectedFile && (
+                          <div>
+                            <button
+                              type="button"
+                              className="cc-mini-btn"
+                              onClick={() => {
+                                const clean = selectedFile.replace(/\\/g, '/');
+                                const base = clean.slice(clean.lastIndexOf('/') + 1);
+                                setTreeOpen(true);
+                                setFileFilter(base);
+                              }}
+                            >
+                              展开目录树搜索「{selectedFile.replace(/\\/g, '/').split('/').pop()}」
+                            </button>
+                          </div>
+                        )}
                       </div>
                     ) : fileContent ? (
                       <>
