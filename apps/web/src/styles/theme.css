@@ -8548,14 +8548,17 @@ body,
   padding-top: 2px;
 }
 
-/* Custom SVG chevron on native <select> — zero browser black ▼ triangles */
-select.cc-inline-select {
-  appearance: none;
-  -webkit-appearance: none;
-  padding-right: 22px;
+/* Custom SVG chevron on native <select> — zero browser black triangles */
+select.cc-inline-select,
+.cc-composer-pod .cc-composer-bar select.cc-inline-select,
+.cc-composer-bar.is-compact select.cc-inline-select {
+  appearance: none !important;
+  -webkit-appearance: none !important;
+  padding-right: 20px !important;
+  max-width: 132px;
   background-image: var(--select-chevron);
   background-repeat: no-repeat;
-  background-position: right 6px center;
+  background-position: right 5px center;
   background-size: 11px;
 }
 
