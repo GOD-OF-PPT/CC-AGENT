@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 /**
  * Curated canonical verses from Kumarajiva's Diamond Sutra (《金刚般若波罗蜜经》· 鸠摩罗什译本).
- * Cycles seamlessly upward like sandalwood incense smoke above the wooden fish on every strike.
+ * Balanced two-clause couplets rise seamlessly like sandalwood incense smoke directly above the wooden fish.
  */
 export const DIAMOND_SUTRA_VERSES: readonly string[] = [
   '凡所有相 · 皆是虚妄',
@@ -10,27 +10,29 @@ export const DIAMOND_SUTRA_VERSES: readonly string[] = [
   '应无所住 · 而生其心',
   '一切有为法 · 如梦幻泡影',
   '如露亦如电 · 应作如是观',
-  '过去心不可得 · 现在心不可得 · 未来心不可得',
+  '过去心不可得 · 现在心不可得',
   '法尚应舍 · 何况非法',
-  '无我相 · 无人相 · 无众生相 · 无寿者相',
+  '无我相无人相 · 无众生寿者相',
   '不取于相 · 如如不动',
   '所谓佛法者 · 即非佛法',
-  '如来者 · 无所从来 · 亦无所去 · 故名如来',
-  '一切贤圣 · 皆以无为法而有差别',
+  '如来无所从来 · 亦无所去',
+  '一切贤圣 · 皆以无为法',
   '信心清净 · 则生实相',
   '是法平等 · 无有高下',
-  '若以色见我 · 以音声求我 · 是人行邪道',
-  '云何为人演说 · 不取于相 · 如如不动',
-  '如来悉知悉见 · 是诸众生得如是无量福德',
+  '若以色见我 · 以音声求我',
+  '云何为人演说 · 如如不动',
+  '离一切诸相 · 即名诸佛',
   '善护念诸菩萨 · 善付嘱诸菩萨',
 ] as const;
 
 export const DHARMA_COLLAPSED_KEY = 'cc_dharma_muyu_collapsed';
 export const DHARMA_SOUND_KEY = 'cc_dharma_muyu_sound';
-const DEFAULT_BEAT_INTERVAL_MS = 3400;
+const DEFAULT_BEAT_INTERVAL_MS = 3200;
+const INITIAL_BEAT_DELAY_MS = 60;
+const STRIKE_POSE_DURATION_MS = 380;
 const MANUAL_DEBOUNCE_MS = 200;
 const MAX_ACTIVE_VERSES = 3;
-const VERSE_LIFETIME_MS = 5400;
+const VERSE_LIFETIME_MS = 5600;
 
 interface FloatingVerseParticle {
   id: number;
@@ -41,7 +43,7 @@ interface FloatingVerseParticle {
 export interface DharmaWoodenFishWidgetProps {
   /** True when center pane is narrow (e.g. Right Inspector Dock open) so widget lifts cleanly above Composer */
   isCompactPane?: boolean;
-  /** Tempo of tranquil auto-strikes in ms (default 3400ms) */
+  /** Tempo of tranquil auto-strikes in ms (default 3200ms) */
   beatIntervalMs?: number;
 }
 
@@ -62,7 +64,7 @@ function playSandalwoodFishTone(): void {
     }
     const now = sharedAudioCtx.currentTime;
 
-    // Warm hollow sandalwood resonance (primary body cavity + brief woody transient)
+    // Warm hollow sandalwood resonance (primary body cavity + crisp woody knock transient)
     const masterGain = sharedAudioCtx.createGain();
     masterGain.gain.setValueAtTime(0.0001, now);
     masterGain.gain.linearRampToValueAtTime(0.068, now + 0.006);
@@ -116,8 +118,8 @@ function writeStoredFlag(key: string, value: boolean): void {
 }
 
 /**
- * Artisan bottom-right Zen novice monk tapping a carved sandalwood wooden fish,
- * emitting cycling Diamond Sutra verses like rising incense smoke.
+ * Song-Dynasty court Gongbi young novice monk tapping a carved red-sandalwood wooden fish,
+ * emitting cycling Diamond Sutra verses rising gracefully like incense smoke directly above the wooden fish.
  */
 export function DharmaWoodenFishWidget({
   isCompactPane = false,
@@ -126,12 +128,14 @@ export function DharmaWoodenFishWidget({
   const [collapsed, setCollapsed] = useState<boolean>(() => readStoredFlag(DHARMA_COLLAPSED_KEY, false));
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readStoredFlag(DHARMA_SOUND_KEY, false));
   const [strikeTick, setStrikeTick] = useState(0);
+  const [isStriking, setIsStriking] = useState(false);
   const [floatingVerses, setFloatingVerses] = useState<FloatingVerseParticle[]>([]);
 
   const verseCursorRef = useRef(0);
   const particleSeqRef = useRef(0);
   const lastManualMsRef = useRef(0);
   const beatTimerRef = useRef<number | null>(null);
+  const strikePoseTimerRef = useRef<number | null>(null);
   const pruneTimersRef = useRef<Map<number, number>>(new Map());
   const soundEnabledRef = useRef(soundEnabled);
   soundEnabledRef.current = soundEnabled;
@@ -143,26 +147,43 @@ export function DharmaWoodenFishWidget({
     }
   }, []);
 
-  const spawnNextVerse = useCallback((playAudio: boolean) => {
-    const idx = verseCursorRef.current % DIAMOND_SUTRA_VERSES.length;
-    verseCursorRef.current = (idx + 1) % DIAMOND_SUTRA_VERSES.length;
-    const text = DIAMOND_SUTRA_VERSES[idx]!;
-    const id = ++particleSeqRef.current;
-    const swayDir: 'left' | 'right' = id % 2 === 0 ? 'right' : 'left';
-
-    setStrikeTick((t) => t + 1);
-    setFloatingVerses((prev) => [...prev, { id, text, swayDir }].slice(-MAX_ACTIVE_VERSES));
-
-    if (playAudio && soundEnabledRef.current) {
-      playSandalwoodFishTone();
+  const clearStrikePoseTimer = useCallback(() => {
+    if (strikePoseTimerRef.current !== null) {
+      window.clearTimeout(strikePoseTimerRef.current);
+      strikePoseTimerRef.current = null;
     }
-
-    const pruneId = window.setTimeout(() => {
-      pruneTimersRef.current.delete(id);
-      setFloatingVerses((prev) => prev.filter((item) => item.id !== id));
-    }, VERSE_LIFETIME_MS);
-    pruneTimersRef.current.set(id, pruneId);
   }, []);
+
+  const spawnNextVerse = useCallback(
+    (playAudio: boolean) => {
+      const idx = verseCursorRef.current % DIAMOND_SUTRA_VERSES.length;
+      verseCursorRef.current = (idx + 1) % DIAMOND_SUTRA_VERSES.length;
+      const text = DIAMOND_SUTRA_VERSES[idx]!;
+      const id = ++particleSeqRef.current;
+      const swayDir: 'left' | 'right' = id % 2 === 0 ? 'right' : 'left';
+
+      setStrikeTick((t) => t + 1);
+      setIsStriking(true);
+      clearStrikePoseTimer();
+      strikePoseTimerRef.current = window.setTimeout(() => {
+        strikePoseTimerRef.current = null;
+        setIsStriking(false);
+      }, STRIKE_POSE_DURATION_MS);
+
+      setFloatingVerses((prev) => [...prev, { id, text, swayDir }].slice(-MAX_ACTIVE_VERSES));
+
+      if (playAudio && soundEnabledRef.current) {
+        playSandalwoodFishTone();
+      }
+
+      const pruneId = window.setTimeout(() => {
+        pruneTimersRef.current.delete(id);
+        setFloatingVerses((prev) => prev.filter((item) => item.id !== id));
+      }, VERSE_LIFETIME_MS);
+      pruneTimersRef.current.set(id, pruneId);
+    },
+    [clearStrikePoseTimer],
+  );
 
   const scheduleNextAutoBeat = useCallback(
     (delayMs: number) => {
@@ -183,11 +204,13 @@ export function DharmaWoodenFishWidget({
   useEffect(() => {
     if (collapsed) {
       clearBeatTimer();
+      clearStrikePoseTimer();
+      setIsStriking(false);
       return;
     }
 
-    // Gentle initial verse shortly after mount so user immediately sees serene chanting
-    scheduleNextAutoBeat(Math.min(1100, beatIntervalMs));
+    // Immediate serene opening strike right after mount so chanting is visible on first paint
+    scheduleNextAutoBeat(Math.min(INITIAL_BEAT_DELAY_MS, beatIntervalMs));
 
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
@@ -202,18 +225,19 @@ export function DharmaWoodenFishWidget({
       document.removeEventListener('visibilitychange', onVisibility);
       clearBeatTimer();
     };
-  }, [beatIntervalMs, clearBeatTimer, collapsed, scheduleNextAutoBeat]);
+  }, [beatIntervalMs, clearBeatTimer, clearStrikePoseTimer, collapsed, scheduleNextAutoBeat]);
 
-  // Cleanup prune timers on unmount
+  // Cleanup prune & pose timers on unmount
   useEffect(() => {
     const timers = pruneTimersRef.current;
     return () => {
+      clearStrikePoseTimer();
       for (const tid of timers.values()) {
         window.clearTimeout(tid);
       }
       timers.clear();
     };
-  }, []);
+  }, [clearStrikePoseTimer]);
 
   const handleManualStrike = useCallback(() => {
     const now = Date.now();
@@ -278,7 +302,7 @@ export function DharmaWoodenFishWidget({
       className={`dharma-muyu-root ${isCompactPane ? 'is-lifted' : ''}`}
       data-testid="dharma-wooden-fish-widget"
     >
-      {/* Rising Incense-Smoke Diamond Sutra Plume (木鱼上方飘《金刚经》经文) */}
+      {/* Rising Calligraphic Diamond Sutra Plume anchored cleanly above the wooden fish crown */}
       <div className="dharma-sutra-plume" aria-hidden="true">
         {floatingVerses.map((v) => (
           <span
@@ -286,12 +310,15 @@ export function DharmaWoodenFishWidget({
             className={`dharma-sutra-verse sway-${v.swayDir}`}
             data-testid="dharma-sutra-verse"
           >
-            {v.text}
+            <span className="dharma-sutra-glyph" aria-hidden="true">
+              ☸
+            </span>
+            <span className="dharma-sutra-text">{v.text}</span>
           </span>
         ))}
       </div>
 
-      {/* Subtle Hover/Focus Micro-Controls (梵音开关 & 敛收微章) */}
+      {/* Discreet Hover/Focus Circular Icon Micro-Controls (no intrusive text pills) */}
       <div className="dharma-muyu-controls">
         <button
           type="button"
@@ -301,7 +328,19 @@ export function DharmaWoodenFishWidget({
           aria-label={soundEnabled ? '关闭木鱼梵音' : '开启木鱼梵音'}
           title={soundEnabled ? '木鱼梵音：已开启（点击静音）' : '木鱼梵音：已静音（点击开启）'}
         >
-          {soundEnabled ? '梵音' : '静音'}
+          {soundEnabled ? (
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+              <path d="M19 5a9.5 9.5 0 0 1 0 14" />
+            </svg>
+          ) : (
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <line x1="22" y1="9" x2="16" y2="15" />
+              <line x1="16" y1="9" x2="22" y2="15" />
+            </svg>
+          )}
         </button>
         <button
           type="button"
@@ -310,226 +349,56 @@ export function DharmaWoodenFishWidget({
           aria-label="收起木鱼诵经"
           title="收起为「叩鱼诵经」微章"
         >
-          敛
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
         </button>
       </div>
 
-      {/* Interactive Novice Monk + Carved Sandalwood Wooden Fish Stage */}
+      {/* Interactive Song-Dynasty Gongbi Novice Monk & Wooden Fish Stage */}
       <button
         type="button"
-        className="dharma-muyu-stage-btn"
+        className={`dharma-muyu-stage-btn ${isStriking ? 'is-striking' : ''}`}
         onClick={handleManualStrike}
         aria-label="敲击木鱼诵读金刚经"
         title="点击叩击木鱼 · 诵读《金刚经》"
       >
-        <svg
-          className="dharma-muyu-svg"
-          viewBox="0 0 132 108"
-          fill="none"
-          xmlns="http://www.w3.org/2000/svg"
-          aria-hidden="true"
-          focusable="false"
-        >
-          <defs>
-            <radialGradient id="dharma-muyu-shadow" cx="50%" cy="50%" r="50%">
-              <stop offset="0%" stopColor="#5e411d" stopOpacity="0.22" />
-              <stop offset="72%" stopColor="#5e411d" stopOpacity="0.06" />
-              <stop offset="100%" stopColor="#5e411d" stopOpacity="0" />
-            </radialGradient>
-            <linearGradient id="dharma-sandalwood" x1="20" y1="48" x2="60" y2="86" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor="#9e6734" />
-              <stop offset="52%" stopColor="#6e401c" />
-              <stop offset="100%" stopColor="#49270f" />
-            </linearGradient>
-            <linearGradient id="dharma-cushion" x1="18" y1="78" x2="64" y2="94" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor="#b94736" />
-              <stop offset="100%" stopColor="#842c20" />
-            </linearGradient>
-            <linearGradient id="dharma-robe" x1="76" y1="44" x2="118" y2="92" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor="#d8bc8e" />
-              <stop offset="58%" stopColor="#b5905a" />
-              <stop offset="100%" stopColor="#8c6838" />
-            </linearGradient>
-            <linearGradient id="dharma-skin" x1="82" y1="16" x2="104" y2="48" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor="#f8e8d2" />
-              <stop offset="100%" stopColor="#e5c8a3" />
-            </linearGradient>
-          </defs>
-
-          {/* Soft Grounding Shadow */}
-          <ellipse cx="68" cy="95" rx="54" ry="8" fill="url(#dharma-muyu-shadow)" />
-
-          {/* Dual Golden Dharma Sound-Wave Ripples (re-triggered via key on every strike) */}
+        <span className="dharma-muyu-stage-art" aria-hidden="true">
+          <img
+            className="dharma-muyu-frame frame-rest"
+            src="/dharma/novice-muyu-rest.v1.webp"
+            alt=""
+            width={560}
+            height={525}
+            decoding="async"
+            draggable={false}
+          />
+          <img
+            className={`dharma-muyu-frame frame-strike ${isStriking ? 'is-visible' : ''}`}
+            src="/dharma/novice-muyu-strike.v1.webp"
+            alt=""
+            width={560}
+            height={525}
+            decoding="async"
+            draggable={false}
+          />
+          {/* Perfectly circular antique-gold lotus resonance rings anchored at exact wooden-fish crown (105, 368) */}
           {strikeTick > 0 && (
-            <g key={`ripples-${strikeTick}`} className="dharma-muyu-ripples">
-              <circle cx="42" cy="54" r="10" className="dharma-ripple-ring r1" />
-              <circle cx="42" cy="54" r="10" className="dharma-ripple-ring r2" />
-            </g>
+            <svg
+              key={`ripples-${strikeTick}`}
+              className="dharma-muyu-ripple-overlay"
+              viewBox="0 0 560 525"
+              fill="none"
+              xmlns="http://www.w3.org/2000/svg"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <circle cx="105" cy="368" r="24" className="dharma-ripple-glow" />
+              <circle cx="105" cy="368" r="28" className="dharma-ripple-ring r1" />
+              <circle cx="105" cy="368" r="28" className="dharma-ripple-ring r2" />
+            </svg>
           )}
-
-          {/* Left: Embroidered Cinnabar-Gold Cushion (朱金锦垫) */}
-          <g className="dharma-muyu-cushion">
-            <path
-              d="M 16 83 C 16 78, 28 76, 42 76 C 56 76, 67 78, 67 83 C 67 89, 56 92, 42 92 C 28 92, 16 89, 16 83 Z"
-              fill="url(#dharma-cushion)"
-              stroke="#5c2419"
-              strokeWidth="1.15"
-            />
-            <path
-              d="M 21 82 C 30 85.5, 54 85.5, 62 82"
-              stroke="#e3bd72"
-              strokeWidth="1"
-              strokeDasharray="2.5 2.5"
-              strokeLinecap="round"
-            />
-            {/* Tiny golden cushion corner tassels */}
-            <circle cx="17" cy="85" r="1.6" fill="#d9ad58" />
-            <circle cx="66" cy="85" r="1.6" fill="#d9ad58" />
-          </g>
-
-          {/* Left: Sculpted Sandalwood Wooden Fish (紫檀雕花木鱼) */}
-          <g
-            key={`muyu-${strikeTick}`}
-            className={`dharma-muyu-body ${strikeTick > 0 ? 'is-striking' : ''}`}
-          >
-            <path
-              d="M 18 69 C 18 55.5, 29.5 47, 43.5 47 C 55.5 47, 64 54.5, 64 66.5 C 64 75.5, 56.5 81.5, 44.5 81.5 L 31.5 81.5 C 23 81.5, 18 76.5, 18 69 Z"
-              fill="url(#dharma-sandalwood)"
-              stroke="#3b200d"
-              strokeWidth="1.25"
-            />
-            {/* Warm polished wood crown specular highlight */}
-            <path
-              d="M 27 54 C 33 50.5, 43 49.5, 51 52.5"
-              stroke="#e8c38c"
-              strokeWidth="1.2"
-              strokeOpacity="0.45"
-              strokeLinecap="round"
-            />
-            {/* Carved acoustic fish-slit & beaded pearl eye (鱼目含珠音槽) */}
-            <path
-              d="M 20.5 68.5 C 29 68.5, 38 66.8, 46.5 63.2"
-              stroke="#2a1507"
-              strokeWidth="2.1"
-              strokeLinecap="round"
-            />
-            <circle cx="49.5" cy="61.5" r="2.7" fill="#2a1507" stroke="#c8944a" strokeWidth="0.8" />
-            <circle cx="49.5" cy="61.5" r="1" fill="#dfb36a" />
-            {/* Carved fish-scale scroll tail motif */}
-            <path
-              d="M 55 56.5 C 58.5 59, 59 64.5, 56 68.5 C 53.5 71.5, 49.5 72.5, 46.5 71.5"
-              stroke="#c9964e"
-              strokeWidth="0.95"
-              strokeOpacity="0.58"
-              strokeLinecap="round"
-            />
-          </g>
-
-          {/* Right: Woven Meditation Mat (蒲团) */}
-          <ellipse
-            cx="96"
-            cy="88.5"
-            rx="27"
-            ry="6.5"
-            fill="#d9c39a"
-            stroke="#785a32"
-            strokeWidth="1.1"
-          />
-          <path
-            d="M 75 88.5 C 84 92, 108 92, 117 88.5"
-            stroke="#947447"
-            strokeWidth="0.8"
-            strokeOpacity="0.6"
-          />
-
-          {/* Right: Seated Novice Monk Torso & Flowing Robe (青衣小沙弥) */}
-          <g className="dharma-monk-body" stroke="#533b20" strokeLinecap="round" strokeLinejoin="round">
-            {/* Cross-legged seated silhouette */}
-            <path
-              d="M 85 48 C 77 52, 72 64, 71 76 C 70 83, 76 88, 86 88.5 L 108 88.5 C 117 88, 121 83, 120 75 C 118 62, 113 52, 104 48 Z"
-              fill="url(#dharma-robe)"
-              strokeWidth="1.25"
-            />
-            {/* Clean linen inner collar (交领素襟) */}
-            <path
-              d="M 88 47.5 L 95 57.5 L 102 47.5"
-              fill="#f1e8d6"
-              stroke="#533b20"
-              strokeWidth="1.1"
-            />
-            {/* Robe diagonal wrap & sleeve folds */}
-            <path d="M 95 57.5 C 91 66, 87 74, 83 84" strokeWidth="1" strokeOpacity="0.72" />
-            <path d="M 103 55 C 107 65, 111 74, 113 84" strokeWidth="0.95" strokeOpacity="0.6" />
-            <path d="M 76 82 C 88 79, 104 79, 115 83" strokeWidth="1" strokeOpacity="0.68" />
-            {/* Left hand resting peacefully with tiny prayer beads (捻珠左手) */}
-            <circle cx="98" cy="76.5" r="3.6" fill="url(#dharma-skin)" strokeWidth="1" />
-            <path
-              d="M 95 79.5 C 93.5 83, 97 86, 100.5 85 C 103.5 84, 103.5 80.5, 101 79"
-              stroke="#6c421e"
-              strokeWidth="1.35"
-              strokeDasharray="1.6 1.8"
-            />
-          </g>
-
-          {/* Articulated Novice Monk Head (micro-bow synced to strike) */}
-          <g
-            key={`head-${strikeTick}`}
-            className={`dharma-monk-head ${strikeTick > 0 ? 'is-striking' : ''}`}
-            stroke="#533b20"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            {/* Ear */}
-            <path d="M 104.5 31.5 C 108 31.5, 109 35.5, 107.2 38.8 C 106 40.8, 104 40.5, 103.5 39" fill="url(#dharma-skin)" strokeWidth="1.05" />
-            {/* Smooth shaved head */}
-            <circle cx="94" cy="33" r="14.2" fill="url(#dharma-skin)" strokeWidth="1.25" />
-            {/* Gentle top highlight */}
-            <path d="M 88 22.8 C 91.5 20.5, 96.5 20.5, 99.5 22.6" stroke="#fff8ec" strokeWidth="1.25" strokeOpacity="0.72" />
-            {/* Subtle three ordination dots */}
-            <circle cx="88.5" cy="25.8" r="0.7" fill="#8b683e" stroke="none" opacity="0.65" />
-            <circle cx="91.2" cy="25" r="0.7" fill="#8b683e" stroke="none" opacity="0.65" />
-            <circle cx="93.9" cy="25.5" r="0.7" fill="#8b683e" stroke="none" opacity="0.65" />
-            {/* Peaceful closed chanting eyes (微闭诵经双目) */}
-            <path d="M 83.2 33.4 C 84.8 35.1, 87.3 35.1, 88.8 33.4" strokeWidth="1.15" />
-            <path d="M 92.6 33.6 C 94.2 35.3, 96.7 35.3, 98.2 33.6" strokeWidth="1.15" />
-            {/* Warm cheek blush */}
-            <ellipse cx="83.6" cy="37.2" rx="2.1" ry="1.1" fill="#d9876c" fillOpacity="0.22" stroke="none" />
-            <ellipse cx="97.4" cy="37.2" rx="2.1" ry="1.1" fill="#d9876c" fillOpacity="0.22" stroke="none" />
-            {/* Serene chanting smile */}
-            <path d="M 88.2 39.2 C 89.8 40.7, 92.2 40.7, 93.6 39.2" strokeWidth="1.05" />
-          </g>
-
-          {/* Articulated Right Arm & Sandalwood Mallet (绕肩支点叩击木鱼槌) */}
-          <g
-            key={`arm-${strikeTick}`}
-            className={`dharma-monk-arm ${strikeTick > 0 ? 'is-striking' : ''}`}
-            stroke="#533b20"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            {/* Bamboo mallet shaft */}
-            <line x1="74" y1="64" x2="43.5" y2="54.5" stroke="#7c5228" strokeWidth="2.1" />
-            {/* Rounded mallet head striking top of wooden fish */}
-            <ellipse
-              cx="42.5"
-              cy="54"
-              rx="4.8"
-              ry="4.2"
-              fill="#864f23"
-              stroke="#3e210d"
-              strokeWidth="1.15"
-            />
-            <circle cx="41.2" cy="52.6" r="1" fill="#e6c085" fillOpacity="0.55" stroke="none" />
-            {/* Flowing monk sleeve */}
-            <path
-              d="M 86 55 C 81 58, 75 61, 71 63.5 C 72 68.5, 76 72, 82 71.5 C 86 69, 89 65, 90 61"
-              fill="url(#dharma-robe)"
-              strokeWidth="1.15"
-            />
-            {/* Hand gripping mallet */}
-            <circle cx="72.5" cy="64.5" r="3.4" fill="url(#dharma-skin)" strokeWidth="1.05" />
-          </g>
-        </svg>
+        </span>
       </button>
     </div>
   );

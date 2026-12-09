@@ -21,7 +21,7 @@ function setVisibilityState(state: 'visible' | 'hidden') {
   document.dispatchEvent(new Event('visibilitychange'));
 }
 
-describe('Dharma Zen Bright Mode (梵境禅光 · 敦煌金泥写经)', () => {
+describe('Dharma Zen Bright Mode (梵境禅光 · 敦煌金泥写经 v2)', () => {
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     localStorage.clear();
@@ -34,7 +34,7 @@ describe('Dharma Zen Bright Mode (梵境禅光 · 敦煌金泥写经)', () => {
     localStorage.clear();
   });
 
-  it('renders non-interactive Tang/Song Baimiao Lotus Buddha backdrop with emphasized hero mode', () => {
+  it('renders non-interactive Dunhuang Baimiao Lotus Buddha WebP artwork with emphasized hero mode', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -47,7 +47,9 @@ describe('Dharma Zen Bright Mode (梵境禅光 · 敦煌金泥写经)', () => {
     expect(el).toBeTruthy();
     expect(el?.getAttribute('aria-hidden')).toBe('true');
     expect(el?.classList.contains('is-emphasized')).toBe(true);
-    expect(el?.querySelector('svg.dharma-buddha-svg')).toBeTruthy();
+    const img = el?.querySelector('img.dharma-buddha-img') as HTMLImageElement | null;
+    expect(img).toBeTruthy();
+    expect(img?.getAttribute('src')).toBe('/dharma/buddha-lotus.v1.webp');
 
     act(() => {
       root.render(<DharmaLotusBuddhaBackdrop emphasized={false} />);
@@ -59,29 +61,41 @@ describe('Dharma Zen Bright Mode (梵境禅光 · 敦煌金泥写经)', () => {
     });
   });
 
-  it('cycles Diamond Sutra verses automatically, supports manual strike, caps DOM nodes <= 3, pauses when hidden, and persists collapse', () => {
+  it('renders dual-frame Song Gongbi monk, cycles Diamond Sutra verses immediately & automatically, caps DOM nodes <= 3, pauses when hidden, and persists collapse', () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
 
     act(() => {
-      root.render(<DharmaWoodenFishWidget beatIntervalMs={3400} />);
+      root.render(<DharmaWoodenFishWidget beatIntervalMs={3200} />);
     });
 
-    // Initial verse spawns at 1100ms
+    const restImg = container.querySelector('img.dharma-muyu-frame.frame-rest');
+    const strikeImg = container.querySelector('img.dharma-muyu-frame.frame-strike');
+    expect(restImg?.getAttribute('src')).toBe('/dharma/novice-muyu-rest.v1.webp');
+    expect(strikeImg?.getAttribute('src')).toBe('/dharma/novice-muyu-strike.v1.webp');
+
+    // Opening verse spawns almost immediately (60ms) and toggles strike frame
     act(() => {
-      vi.advanceTimersByTime(1150);
+      vi.advanceTimersByTime(80);
     });
-    let verses = Array.from(container.querySelectorAll('[data-testid="dharma-sutra-verse"]'));
+    expect(strikeImg?.classList.contains('is-visible')).toBe(true);
+    let verses = Array.from(container.querySelectorAll('[data-testid="dharma-sutra-verse"] .dharma-sutra-text'));
     expect(verses).toHaveLength(1);
     expect(verses[0]?.textContent).toBe(DIAMOND_SUTRA_VERSES[0]);
 
-    // Next auto beat after 3400ms spawns verse #2
+    // Strike pose returns to poised frame cleanly after 380ms
     act(() => {
-      vi.advanceTimersByTime(3400);
+      vi.advanceTimersByTime(400);
     });
-    verses = Array.from(container.querySelectorAll('[data-testid="dharma-sutra-verse"]'));
+    expect(strikeImg?.classList.contains('is-visible')).toBe(false);
+
+    // Next auto beat after remaining beatIntervalMs spawns verse #2
+    act(() => {
+      vi.advanceTimersByTime(2850);
+    });
+    verses = Array.from(container.querySelectorAll('[data-testid="dharma-sutra-verse"] .dharma-sutra-text'));
     expect(verses.map((v) => v.textContent)).toEqual([
       DIAMOND_SUTRA_VERSES[0],
       DIAMOND_SUTRA_VERSES[1],
@@ -96,7 +110,7 @@ describe('Dharma Zen Bright Mode (梵境禅光 · 敦煌金泥写经)', () => {
         stageBtn.click();
       });
     }
-    verses = Array.from(container.querySelectorAll('[data-testid="dharma-sutra-verse"]'));
+    verses = Array.from(container.querySelectorAll('[data-testid="dharma-sutra-verse"] .dharma-sutra-text'));
     expect(verses.length).toBeLessThanOrEqual(3);
     expect(verses[verses.length - 1]?.textContent).toBe(DIAMOND_SUTRA_VERSES[5]);
 
@@ -109,16 +123,17 @@ describe('Dharma Zen Bright Mode (梵境禅光 · 敦煌金泥写经)', () => {
     expect(container.querySelectorAll('[data-testid="dharma-sutra-verse"]').length).toBe(0);
     act(() => {
       setVisibilityState('visible');
-      vi.advanceTimersByTime(3450);
+      vi.advanceTimersByTime(3250);
     });
-    verses = Array.from(container.querySelectorAll('[data-testid="dharma-sutra-verse"]'));
+    verses = Array.from(container.querySelectorAll('[data-testid="dharma-sutra-verse"] .dharma-sutra-text'));
     expect(verses).toHaveLength(1);
     expect(verses[0]?.textContent).not.toBe(countBeforeHide);
 
-    // Sound toggle defaults to muted and persists cleanly
+    // Sound toggle defaults to muted, uses SVG icon button, and persists cleanly
     const soundBtn = container.querySelector('button[aria-label="开启木鱼梵音"]') as HTMLButtonElement;
     expect(soundBtn).toBeTruthy();
     expect(soundBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(soundBtn.querySelector('svg')).toBeTruthy();
     act(() => {
       soundBtn.click();
     });
@@ -126,6 +141,7 @@ describe('Dharma Zen Bright Mode (梵境禅光 · 敦煌金泥写经)', () => {
 
     // Collapse to serene pill & persist in localStorage
     const collapseBtn = container.querySelector('button[aria-label="收起木鱼诵经"]') as HTMLButtonElement;
+    expect(collapseBtn.querySelector('svg')).toBeTruthy();
     act(() => {
       collapseBtn.click();
     });

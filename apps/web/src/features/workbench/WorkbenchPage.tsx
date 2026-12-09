@@ -1935,8 +1935,8 @@ export function WorkbenchPage({
       const next: 'normal' | 'compact' | 'tight' =
         w > 0 && w < 470 ? 'tight' : w > 0 && w < 590 ? 'compact' : 'normal';
       setCenterWidthBand((cur) => (cur === next ? cur : next));
-      // 752px centered composer needs >= 1030px center pane for >= 139px unobstructed right studio margin
-      const shouldLift = w > 0 && w < 1030;
+      // 752px centered composer needs >= 1068px center pane for >= 158px unobstructed right studio margin
+      const shouldLift = w > 0 && w < 1068;
       setDharmaLiftAboveComposer((cur) => (cur === shouldLift ? cur : shouldLift));
     };
     syncBand(el.getBoundingClientRect().width);
