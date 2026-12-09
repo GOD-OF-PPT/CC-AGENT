@@ -361,7 +361,7 @@ export function SettingsModal({
               return (
                 <>
                   <div>
-                    <div className="v3-settings-group-title">视觉主题风格（保留既有主题 · 新增精密单色）</div>
+                    <div className="v3-settings-group-title">视觉主题风格（敦煌金泥 · 宋韵禅院 · 精密单色）</div>
                     <div className="v3-settings-group">
                       <div className="v6-theme-grid" role="radiogroup" aria-label="选择视觉主题风格">
                         {THEME_PRESETS.map((preset) => {

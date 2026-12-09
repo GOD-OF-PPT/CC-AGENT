@@ -88,7 +88,7 @@ const passkeyVerifySchema = z.object({
 
 const preferencesPatchSchema = z.object({
   theme: z.enum(['dark', 'light']).optional(),
-  themePreset: z.enum(['classic', 'monochrome']).optional(),
+  themePreset: z.enum(['classic', 'song_zen', 'monochrome']).optional(),
   defaultCloneRootWindows: z.string().min(1).max(260).optional(),
   defaultCloneRootMac: z.string().min(1).max(260).optional(),
   dndEnabled: z.boolean().optional(),

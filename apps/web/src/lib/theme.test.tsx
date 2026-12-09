@@ -8,13 +8,16 @@ import { AppShell } from '../components/layout/AppShell';
 import { SettingsModal } from '../features/modals/SettingsModal';
 import {
   DEFAULT_THEME_PRESET,
+  getDharmaVariant,
+  getNextThemePreset,
   getThemeColorMeta,
   getThemePresetDefinition,
+  isDharmaLightTheme,
   normalizeThemePreset,
   THEME_PRESETS,
 } from './theme';
 
-describe('themePreset system (classic preserved + monochrome precision added)', () => {
+describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome Precision)', () => {
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   });
@@ -23,21 +26,38 @@ describe('themePreset system (classic preserved + monochrome precision added)', 
     document.body.innerHTML = '';
   });
 
-  it('normalizes presets safely and returns accurate PWA theme-color metadata', () => {
+  it('normalizes all 3 independent presets, cycles cleanly, and returns accurate PWA theme-color metadata', () => {
     expect(DEFAULT_THEME_PRESET).toBe('classic');
-    expect(THEME_PRESETS.map((p) => p.id)).toEqual(['classic', 'monochrome']);
+    expect(THEME_PRESETS.map((p) => p.id)).toEqual(['classic', 'song_zen', 'monochrome']);
     expect(normalizeThemePreset('monochrome')).toBe('monochrome');
+    expect(normalizeThemePreset('song_zen')).toBe('song_zen');
     expect(normalizeThemePreset('classic')).toBe('classic');
     expect(normalizeThemePreset('unknown')).toBe('classic');
     expect(normalizeThemePreset(null)).toBe('classic');
 
-    expect(getThemePresetDefinition('classic').name).toBe('梵境玄漆');
+    expect(getNextThemePreset('classic')).toBe('song_zen');
+    expect(getNextThemePreset('song_zen')).toBe('monochrome');
+    expect(getNextThemePreset('monochrome')).toBe('classic');
+
+    expect(isDharmaLightTheme('light', 'classic')).toBe(true);
+    expect(isDharmaLightTheme('light', 'song_zen')).toBe(true);
+    expect(isDharmaLightTheme('light', 'monochrome')).toBe(false);
+    expect(isDharmaLightTheme('dark', 'classic')).toBe(false);
+    expect(isDharmaLightTheme('dark', 'song_zen')).toBe(false);
+
+    expect(getDharmaVariant('classic')).toBe('dunhuang');
+    expect(getDharmaVariant('song_zen')).toBe('song_zen');
+
+    expect(getThemePresetDefinition('classic').name).toBe('敦煌金泥');
+    expect(getThemePresetDefinition('song_zen').name).toBe('宋韵禅院');
     expect(getThemePresetDefinition('monochrome').name).toBe('精密单色');
 
     expect(getThemeColorMeta('light', 'monochrome')).toBe('#ffffff');
     expect(getThemeColorMeta('dark', 'monochrome')).toBe('#111111');
-    expect(getThemeColorMeta('light', 'classic')).toBe('#fbf7ee');
+    expect(getThemeColorMeta('light', 'classic')).toBe('#fcf9f2');
+    expect(getThemeColorMeta('light', 'song_zen')).toBe('#faf9f5');
     expect(getThemeColorMeta('dark', 'classic')).toBe('#111318');
+    expect(getThemeColorMeta('dark', 'song_zen')).toBe('#111318');
   });
 
   it('isolates Monochrome Precision CSS before Authoritative Mobile Overrides while keeping classic intact', () => {
@@ -59,7 +79,7 @@ describe('themePreset system (classic preserved + monochrome precision added)', 
     expect(monoSection).toContain('background-image: none;');
   });
 
-  it('renders visual theme preset picker in SettingsModal and switches presets cleanly', () => {
+  it('renders all 3 visual theme preset cards in SettingsModal and switches between Scheme A, Scheme B, and Monochrome', () => {
     const onSelectThemePreset = vi.fn();
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -77,7 +97,7 @@ describe('themePreset system (classic preserved + monochrome precision added)', 
             username: 'gordon',
             displayName: 'Gordon',
             preferences: {
-              theme: 'dark',
+              theme: 'light',
               themePreset: 'classic',
               defaultCloneRootWindows: 'E:/githome',
               defaultCloneRootMac: '~/githome',
@@ -91,7 +111,7 @@ describe('themePreset system (classic preserved + monochrome precision added)', 
           modelCatalogs={[]}
           modelsRefreshing={false}
           wsSnapshot={{ connected: true, phase: 'connected', rttMs: 12, attempt: 0, degraded: false }}
-          theme="dark"
+          theme="light"
           themePreset="classic"
           onProbeWs={vi.fn()}
           onForceReconnectWs={vi.fn()}
@@ -105,13 +125,19 @@ describe('themePreset system (classic preserved + monochrome precision added)', 
     });
 
     const cards = Array.from(container.querySelectorAll('.v6-theme-card')) as HTMLButtonElement[];
-    expect(cards).toHaveLength(2);
+    expect(cards).toHaveLength(3);
     expect(cards[0]!.getAttribute('aria-checked')).toBe('true');
-    expect(cards[1]!.getAttribute('aria-checked')).toBe('false');
-    expect(cards[1]!.textContent).toContain('精密单色');
+    expect(cards[0]!.textContent).toContain('敦煌金泥');
+    expect(cards[1]!.textContent).toContain('宋韵禅院');
+    expect(cards[2]!.textContent).toContain('精密单色');
 
     act(() => {
       cards[1]!.click();
+    });
+    expect(onSelectThemePreset).toHaveBeenCalledWith('song_zen');
+
+    act(() => {
+      cards[2]!.click();
     });
     expect(onSelectThemePreset).toHaveBeenCalledWith('monochrome');
 
@@ -120,57 +146,77 @@ describe('themePreset system (classic preserved + monochrome precision added)', 
     });
   });
 
-  it('exposes quick theme-preset switcher button in AppShell sidebar footer', () => {
+  it('exposes quick theme-preset switcher button and 1-click Scheme A/B segmented switcher in AppShell sidebar footer', () => {
     const onToggleThemePreset = vi.fn();
+    const onSelectThemePreset = vi.fn();
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
 
+    const baseProps = {
+      user: {
+        id: 'u1',
+        username: 'gordon',
+        displayName: 'Gordon',
+        preferences: {
+          theme: 'light' as const,
+          themePreset: 'classic' as const,
+          defaultCloneRootWindows: 'E:/githome',
+          defaultCloneRootMac: '~/githome',
+          dndEnabled: false,
+          dndStart: '23:00',
+          dndEnd: '08:00',
+        },
+        createdAt: new Date().toISOString(),
+      },
+      onToggleThemePreset,
+      onSelectThemePreset,
+      wsSnapshot: { connected: true, phase: 'connected' as const, rttMs: 4, attempt: 0, degraded: false },
+      hosts: [],
+      projects: [],
+      unifiedSessions: [],
+      pendingApprovalCount: 0,
+      selectedHostId: null,
+      selection: { kind: 'new' as const, projectId: null },
+      onSelectHost: vi.fn(),
+      onSelectSession: vi.fn(),
+      onTogglePin: vi.fn(),
+      onToggleSettle: vi.fn(),
+      onOpenNewTask: vi.fn(),
+      onOpenSettings: vi.fn(),
+      onOpenJumpPalette: vi.fn(),
+      onOpenSecondaryView: vi.fn(),
+      onProbeOrReconnect: vi.fn(),
+      onToggleTheme: vi.fn(),
+      onLogout: vi.fn(),
+    };
+
+    // In Dharma Light (Scheme A), 1-click Scheme A/B switcher is shown
     act(() => {
       root.render(
-        <AppShell
-          user={{
-            id: 'u1',
-            username: 'gordon',
-            displayName: 'Gordon',
-            preferences: {
-              theme: 'light',
-              themePreset: 'monochrome',
-              defaultCloneRootWindows: 'E:/githome',
-              defaultCloneRootMac: '~/githome',
-              dndEnabled: false,
-              dndStart: '23:00',
-              dndEnd: '08:00',
-            },
-            createdAt: new Date().toISOString(),
-          }}
-          theme="light"
-          themePreset="monochrome"
-          onToggleThemePreset={onToggleThemePreset}
-          wsSnapshot={{ connected: true, phase: 'connected', rttMs: 4, attempt: 0, degraded: false }}
-          hosts={[]}
-          projects={[]}
-          unifiedSessions={[]}
-          pendingApprovalCount={0}
-          selectedHostId={null}
-          selection={{ kind: 'new', projectId: null }}
-          onSelectHost={vi.fn()}
-          onSelectSession={vi.fn()}
-          onTogglePin={vi.fn()}
-          onToggleSettle={vi.fn()}
-          onOpenNewTask={vi.fn()}
-          onOpenSettings={vi.fn()}
-          onOpenJumpPalette={vi.fn()}
-          onOpenSecondaryView={vi.fn()}
-          onProbeOrReconnect={vi.fn()}
-          onToggleTheme={vi.fn()}
-          onLogout={vi.fn()}
-        >
+        <AppShell {...baseProps} theme="light" themePreset="classic">
           <div>workspace</div>
         </AppShell>,
       );
     });
+    const switcher = container.querySelector('[data-testid="dharma-scheme-switcher"]');
+    expect(switcher).toBeTruthy();
+    const schemeBtns = Array.from(switcher!.querySelectorAll('button')) as HTMLButtonElement[];
+    expect(schemeBtns.map((b) => b.textContent)).toEqual(['敦煌金泥', '宋韵禅院']);
+    act(() => {
+      schemeBtns[1]!.click();
+    });
+    expect(onSelectThemePreset).toHaveBeenCalledWith('song_zen');
 
+    // In Monochrome, Scheme A/B switcher is hidden and Precision brand mark renders
+    act(() => {
+      root.render(
+        <AppShell {...baseProps} theme="light" themePreset="monochrome">
+          <div>workspace</div>
+        </AppShell>,
+      );
+    });
+    expect(container.querySelector('[data-testid="dharma-scheme-switcher"]')).toBeNull();
     const presetBtn = container.querySelector('button[aria-label="切换视觉主题风格"]') as HTMLButtonElement;
     expect(presetBtn).toBeTruthy();
     expect(presetBtn.title).toContain('精密单色');
@@ -178,10 +224,7 @@ describe('themePreset system (classic preserved + monochrome precision added)', 
       presetBtn.click();
     });
     expect(onToggleThemePreset).toHaveBeenCalledTimes(1);
-
-    // Brand mark switches to monochrome bracket SVG emblem
-    const brandRect = container.querySelector('.v4-brand-mark svg rect');
-    expect(brandRect).toBeTruthy();
+    expect(container.querySelector('.v4-brand-mark svg rect')).toBeTruthy();
 
     act(() => {
       root.unmount();

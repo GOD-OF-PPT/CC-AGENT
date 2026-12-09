@@ -1,15 +1,23 @@
 /* ==========================================================================
-   「梵境禅光 · 敦煌金泥写经」 Default Classic Bright Mode Theme (v2 Museum Craft)
+   CC-AGENT Buddhist Bright Mode Dual-Theme System (v3 Holistic Craft)
+   - Scheme A (`classic`  — 敦煌金泥经卷 · 盛唐白描藻井风)
+   - Scheme B (`song_zen` — 宋韵禅院素笺 · 南宋水墨极简风)
    Strictly isolated to :root[data-theme='light']:not([data-theme-preset='monochrome'])
    Zero impact on Dark Mode (玄漆夜读) or Monochrome Precision (精密单色).
    ========================================================================== */
 
+/* ==========================================================================
+   1A. Scheme A Tokens: 「敦煌金泥经卷」 (classic + light)
+   ========================================================================== */
 :root[data-theme='light']:not([data-theme-preset='monochrome']) {
   color-scheme: light;
 
-  /* 5-Tier Elevated Dunhuang Sutra & Sandalwood Plane Hierarchy (high architectural separation) */
-  --shell-frame: #dfd1b6;
-  --rail: #dfd1b6;
+  --dharma-font-serif: 'Songti SC', 'STSong', 'Noto Serif SC', 'Kaiti SC', Georgia, serif;
+  --dharma-font-kai: 'Kaiti SC', 'STKaiti', 'Songti SC', 'Noto Serif SC', serif;
+
+  /* 5-Tier Dunhuang Sandalwood & Sutra Ivory Planes */
+  --shell-frame: #dfd1b5;
+  --rail: #dfd1b5;
   --bg: #fcf9f2;
   --surface: #f4ecdc;
   --raised: #fffefb;
@@ -17,43 +25,68 @@
   --composer-bg: #fffefb;
   --dock-bg: #eee4cf;
   --user-bubble-bg: #f1e6ce;
-  --user-bubble-border: rgba(148, 102, 30, 0.30);
+  --user-bubble-border: rgba(154, 107, 33, 0.30);
 
   --hover: rgba(58, 40, 20, 0.062);
   --active: rgba(154, 107, 33, 0.125);
-  --line: rgba(74, 52, 26, 0.16);
-  --hair: rgba(74, 52, 26, 0.095);
-  --line-strong: rgba(74, 52, 26, 0.26);
+  --line: rgba(96, 68, 30, 0.16);
+  --hair: rgba(96, 68, 30, 0.095);
+  --line-strong: rgba(96, 68, 30, 0.26);
   --specular: inset 0 1px 0 rgba(255, 253, 246, 0.96);
 
   /* Deep Song-Soot Ink Ladder (AAA 14.4:1 Primary Text) */
   --ink: #1a140e;
-  --text: #2c231b;
-  --dim: #5e5040;
-  --quiet: #877764;
+  --text: #2d231a;
+  --dim: #5f4f3d;
+  --quiet: #87755f;
 
   --scroll-thumb-rest: rgba(88, 63, 33, 0.15);
   --scroll-thumb-hover: rgba(88, 63, 33, 0.30);
   --scroll-thumb-active: rgba(154, 107, 33, 0.56);
 
-  /* Burnished Antique Temple Bronze-Gold Primary (WCAG AA 4.8:1 with #fffefb) */
-  --accent: #96671e;
+  /* Burnished Antique Temple Bronze-Gold Primary */
+  --accent: #9a6b21;
   --accent-solid: #825717;
-  --accent-soft: rgba(150, 103, 30, 0.115);
-  --accent-border: rgba(150, 103, 30, 0.38);
+  --accent-soft: rgba(154, 107, 33, 0.115);
+  --accent-border: rgba(154, 107, 33, 0.36);
 
-  --primary: #96671e;
+  --primary: #9a6b21;
   --primary-hover: #7d5315;
   --on-primary: #fffefb;
 
-  /* Cinnabar Dharma Seal (selective emblem & warning emphasis) */
+  /* Cinnabar Dharma Seal */
   --dharma-seal: #a8372a;
+  --dharma-seal-border: rgba(168, 55, 42, 0.36);
+  --dharma-seal-tint: rgba(168, 55, 42, 0.068);
+  --dharma-bookmark: linear-gradient(180deg, #bf892e 0%, #a8372a 100%);
+  --dharma-shell-bg: linear-gradient(180deg, #e2d4b8 0%, #d8c8a9 100%);
+  --dharma-sheet-border: 1.5px solid rgba(132, 92, 34, 0.32);
+  --dharma-inner-rule: 0.75px solid rgba(154, 107, 33, 0.22);
+  --dharma-orn-color: #9a6b21;
+  --dharma-orn-opacity: 0.54;
+  --dharma-center-glow: radial-gradient(ellipse 76% 42% at 50% 0%, rgba(236, 212, 160, 0.20), transparent 72%);
+  --dharma-topbar-bg: rgba(252, 249, 242, 0.92);
+  --dharma-topbar-border: rgba(132, 94, 38, 0.20);
+  --dharma-user-grad: linear-gradient(180deg, rgba(245, 236, 220, 0.95) 0%, rgba(238, 225, 199, 0.95) 100%);
+  --dharma-send-grad: linear-gradient(180deg, #a77424 0%, #895b17 100%);
+  --dharma-send-hover: linear-gradient(180deg, #97671d 0%, #7a5013 100%);
+  --dharma-sutra-ink: #7d5012;
+  --dharma-ripple-stroke: #b98224;
+  --dharma-ripple-glow: rgba(212, 158, 58, 0.34);
+  --dharma-buddha-aura: radial-gradient(
+    circle at 50% 46%,
+    rgba(226, 192, 126, 0.22) 0%,
+    rgba(214, 174, 102, 0.08) 48%,
+    transparent 74%
+  );
+  --dharma-buddha-opacity: 0.30;
+  --dharma-buddha-opacity-hero: 0.42;
+  --dharma-buddha-filter: sepia(0.08) saturate(1.06);
 
-  /* Dunhuang Mineral Secondary Palette (Lapis / Malachite / Amber / Sandalwood) */
+  /* Dunhuang Mineral Secondary Palette */
   --blue: #295b69;
   --bluewash: rgba(41, 91, 105, 0.10);
   --blueborder: rgba(41, 91, 105, 0.30);
-
   --amber: #995a12;
   --amberwash: rgba(153, 90, 18, 0.11);
   --amberline: rgba(153, 90, 18, 0.34);
@@ -62,28 +95,25 @@
   --red: #a8372a;
   --redwash: rgba(168, 55, 42, 0.10);
   --purple: #5c406e;
-  --offline: #877764;
+  --offline: #87755f;
 
-  /* SecuritySurface Approval Framing (Amber Incense Parchment) */
   --sec-bg: #f6eedb;
   --sec-border: rgba(153, 90, 18, 0.38);
   --sec-header-bg: rgba(153, 90, 18, 0.105);
 
-  /* Mineral Harness Badges */
   --harness-cl-bg: rgba(168, 55, 42, 0.11);
   --harness-cl-fg: #912c20;
   --harness-co-bg: rgba(41, 91, 105, 0.115);
-  --harness-co-fg: #214c59;
-  --harness-dr-bg: rgba(150, 103, 30, 0.125);
+  --harness-co-fg: #204b58;
+  --harness-dr-bg: rgba(154, 107, 33, 0.13);
   --harness-dr-fg: #7b5114;
   --harness-an-bg: rgba(92, 64, 110, 0.115);
   --harness-an-fg: #513663;
 
-  /* Dual-Layer Warm Sandalwood Optical Shadows */
   --shadow-xs: 0 1px 2px rgba(58, 40, 18, 0.08);
   --shadow-sheet:
     inset 0 1px 0 rgba(255, 253, 246, 0.94),
-    0 12px 34px -10px rgba(58, 40, 18, 0.15),
+    0 14px 36px -12px rgba(58, 40, 18, 0.17),
     0 1px 3px rgba(58, 40, 18, 0.07);
   --shadow-pod:
     inset 0 1px 0 rgba(255, 254, 249, 0.98),
@@ -94,101 +124,281 @@
     0 0 0 1px rgba(74, 52, 26, 0.16);
   --scrim: rgba(26, 20, 14, 0.38);
 
-  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%235e5040' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%235f4f3d' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
 }
 
-/* 1. Warm Aged Sandalwood Studio Shell & Subtle Hemp-Paper Fiber */
+/* ==========================================================================
+   1B. Scheme B Independent Tokens: 「宋韵禅院素笺」 (song_zen + light)
+   ========================================================================== */
+:root[data-theme='light'][data-theme-preset='song_zen'] {
+  --shell-frame: #e5e3da;
+  --rail: #e5e3da;
+  --bg: #faf9f5;
+  --surface: #f1f0e9;
+  --raised: #ffffff;
+  --well: #efeee6;
+  --composer-bg: #ffffff;
+  --dock-bg: #ecebe2;
+  --user-bubble-bg: #f1f0e8;
+  --user-bubble-border: rgba(58, 102, 97, 0.24);
+
+  --hover: rgba(34, 42, 38, 0.055);
+  --active: rgba(58, 102, 97, 0.105);
+  --line: rgba(44, 48, 42, 0.13);
+  --hair: rgba(44, 48, 42, 0.085);
+  --line-strong: rgba(44, 48, 42, 0.22);
+  --specular: inset 0 1px 0 rgba(255, 255, 253, 0.98);
+
+  /* Pine-Soot Charcoal Ink Ladder */
+  --ink: #1a1a17;
+  --text: #2c2d29;
+  --dim: #595b54;
+  --quiet: #83857d;
+
+  --scroll-thumb-rest: rgba(58, 66, 62, 0.14);
+  --scroll-thumb-hover: rgba(58, 66, 62, 0.28);
+  --scroll-thumb-active: rgba(58, 102, 97, 0.52);
+
+  /* Ru-Kiln Celadon Jade Primary */
+  --accent: #3a6661;
+  --accent-solid: #2b4f4b;
+  --accent-soft: rgba(58, 102, 97, 0.10);
+  --accent-border: rgba(58, 102, 97, 0.30);
+
+  --primary: #3a6661;
+  --primary-hover: #2d534f;
+  --on-primary: #ffffff;
+
+  --dharma-seal: #a43b2e;
+  --dharma-seal-border: rgba(164, 59, 46, 0.32);
+  --dharma-seal-tint: rgba(164, 59, 46, 0.058);
+  --dharma-bookmark: linear-gradient(180deg, #3a6661 0%, #264844 100%);
+  --dharma-shell-bg: linear-gradient(180deg, #e7e5dc 0%, #dedcd2 100%);
+  --dharma-sheet-border: 1px solid rgba(44, 48, 42, 0.18);
+  --dharma-inner-rule: 0.75px solid rgba(44, 48, 42, 0.075);
+  --dharma-orn-color: #3a6661;
+  --dharma-orn-opacity: 0.44;
+  --dharma-center-glow: radial-gradient(ellipse 76% 40% at 50% 0%, rgba(206, 214, 206, 0.18), transparent 72%);
+  --dharma-topbar-bg: rgba(250, 249, 245, 0.92);
+  --dharma-topbar-border: rgba(44, 48, 42, 0.15);
+  --dharma-user-grad: linear-gradient(180deg, rgba(242, 241, 234, 0.96) 0%, rgba(235, 233, 224, 0.96) 100%);
+  --dharma-send-grad: linear-gradient(180deg, #43726c 0%, #315753 100%);
+  --dharma-send-hover: linear-gradient(180deg, #38635e 0%, #274844 100%);
+  --dharma-sutra-ink: #38443e;
+  --dharma-ripple-stroke: #3a6661;
+  --dharma-ripple-glow: rgba(58, 102, 97, 0.24);
+  --dharma-buddha-aura: radial-gradient(
+    circle at 50% 48%,
+    rgba(204, 213, 206, 0.24) 0%,
+    transparent 72%
+  );
+  --dharma-buddha-opacity: 0.27;
+  --dharma-buddha-opacity-hero: 0.38;
+  --dharma-buddha-filter: contrast(1.04);
+
+  --blue: #3a6661;
+  --bluewash: rgba(58, 102, 97, 0.095);
+  --blueborder: rgba(58, 102, 97, 0.28);
+  --amber: #7d6237;
+  --amberwash: rgba(125, 98, 55, 0.10);
+  --amberline: rgba(125, 98, 55, 0.30);
+  --green: #356653;
+  --greenwash: rgba(53, 102, 83, 0.10);
+  --red: #a43b2e;
+  --redwash: rgba(164, 59, 46, 0.095);
+  --purple: #594b6b;
+  --offline: #83857d;
+
+  --sec-bg: #f3f1e8;
+  --sec-border: rgba(125, 98, 55, 0.34);
+  --sec-header-bg: rgba(125, 98, 55, 0.095);
+
+  --harness-cl-bg: rgba(164, 59, 46, 0.095);
+  --harness-cl-fg: #8c2e23;
+  --harness-co-bg: rgba(58, 102, 97, 0.10);
+  --harness-co-fg: #274c48;
+  --harness-dr-bg: rgba(122, 99, 66, 0.115);
+  --harness-dr-fg: #665133;
+  --harness-an-bg: rgba(89, 75, 107, 0.105);
+  --harness-an-fg: #4b3e5c;
+
+  --shadow-xs: 0 1px 2px rgba(26, 28, 24, 0.06);
+  --shadow-sheet:
+    inset 0 1px 0 rgba(255, 255, 253, 0.96),
+    0 12px 32px -12px rgba(26, 28, 24, 0.13),
+    0 1px 3px rgba(26, 28, 24, 0.06);
+  --shadow-pod:
+    inset 0 1px 0 rgba(255, 255, 255, 0.98),
+    0 12px 32px -12px rgba(26, 28, 24, 0.14),
+    0 2px 6px rgba(26, 28, 24, 0.06);
+  --shadow-floating:
+    0 18px 44px -12px rgba(26, 28, 24, 0.18),
+    0 0 0 1px rgba(44, 48, 42, 0.14);
+  --scrim: rgba(24, 26, 24, 0.34);
+
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23595b54' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+}
+
+/* ==========================================================================
+   2. Holistic Classical Sutra Chrome, Brand Seal, Typography & Quick Switcher
+   ========================================================================== */
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-shell {
   background-color: var(--shell-frame);
   background-image:
-    linear-gradient(180deg, #e5d8bf 0%, #dcd0b4 100%),
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='0.024'/%3E%3C/svg%3E");
+    var(--dharma-shell-bg),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.80' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='0.024'/%3E%3C/svg%3E");
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-rail {
   background: transparent;
 }
 
-/* 2. Cinnabar Dharma Wheel Seal Brand Emblem (朱砂八辐法轮印) */
+/* Cinnabar Dharma Wheel Seal Brand Emblem */
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v4-brand-mark {
   border-radius: 5px;
-  background: linear-gradient(145deg, #b83d2e 0%, #942b1f 100%);
+  background: linear-gradient(145deg, #b83d2e 0%, #922a1e 100%);
   color: #fff9ec;
   box-shadow:
-    inset 0 0 0 1.25px rgba(248, 224, 174, 0.62),
-    0 2px 7px rgba(130, 35, 22, 0.28);
+    inset 0 0 0 1.2px rgba(248, 224, 174, 0.62),
+    0 2px 7px rgba(130, 35, 22, 0.26);
+}
+
+.v4-brand-title-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.15;
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .v4-brand-title {
+  font-family: var(--dharma-font-serif);
+  letter-spacing: 0.06em;
+  font-weight: 600;
+}
+
+.dharma-brand-subtitle {
+  font-family: var(--dharma-font-serif);
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  color: var(--quiet);
+  margin-top: 1px;
+}
+
+/* Sidebar 1-Click Scheme A (敦煌金泥) <-> Scheme B (宋韵禅院) Segmented Pill */
+.dharma-rail-scheme-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  margin: 0 2px 6px;
+  border-radius: 6px;
+  background: rgba(255, 254, 250, 0.44);
+  border: 1px solid var(--line);
+}
+
+.dharma-scheme-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim);
+  font-family: var(--dharma-font-serif);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.dharma-scheme-btn:hover:not(.active) {
+  background: rgba(255, 254, 250, 0.56);
+  color: var(--ink);
+}
+
+.dharma-scheme-btn.active {
+  background: var(--raised);
+  color: var(--ink);
+  font-weight: 600;
+  border-color: var(--accent-border);
+  box-shadow: 0 1px 4px rgba(48, 34, 16, 0.10);
+}
+
+/* Song-Serif Section Headings & Session Titles */
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .v4-group-title,
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-group-hd-title {
+  font-family: var(--dharma-font-serif);
+  letter-spacing: 0.10em;
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-session-title,
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-heading.h-lv1,
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-heading.h-lv2,
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-heading.h-lv3 {
+  font-family: var(--dharma-font-serif);
+  letter-spacing: 0.03em;
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-btn-primary {
-  background: linear-gradient(180deg, #a77424 0%, #8d5e19 100%);
-  border-color: rgba(108, 70, 16, 0.62);
+  background: var(--dharma-send-grad);
+  border-color: var(--accent-border);
   color: var(--on-primary);
   box-shadow:
-    inset 0 1px 0 rgba(255, 248, 224, 0.38),
-    0 2px 6px rgba(102, 66, 16, 0.24);
+    inset 0 1px 0 rgba(255, 250, 232, 0.34),
+    0 2px 6px rgba(64, 46, 18, 0.20);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-btn-primary:hover:not(:disabled) {
-  background: linear-gradient(180deg, #97671d 0%, #7a5013 100%);
-  border-color: rgba(94, 60, 12, 0.72);
+  background: var(--dharma-send-hover);
 }
 
-/* 3. Elevated Sidebar Session Cards & Tactile Distinction */
+/* Ivory Sutra Slip Selected Sidebar Row (牙白经签) */
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-thread-row.selected {
-  background: #fffefb;
+  background: var(--raised);
   box-shadow:
-    inset 0 0 0 1px rgba(150, 103, 30, 0.20),
-    0 2px 8px -2px rgba(62, 42, 18, 0.12);
+    inset 0 0 0 1px var(--accent-border),
+    0 3px 10px -3px rgba(54, 38, 18, 0.13);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-thread-row.selected::before {
   width: 3px;
-  border-radius: 1.5px;
-  background: linear-gradient(180deg, #be872e 0%, #a23a29 100%);
+  border-radius: 0 2px 2px 0;
+  background: var(--dharma-bookmark);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-thread-row:hover:not(.selected) {
-  background: rgba(255, 253, 247, 0.56);
+  background: rgba(255, 254, 250, 0.58);
 }
 
-:root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-rail-foot,
-:root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-rail-top {
-  border-color: rgba(92, 66, 32, 0.16);
-}
-
-/* 4. Double-Rimmed Sutra Scroll Mounting Sheet & Luminous Workspace Canvas */
+/* ==========================================================================
+   3. Sutra Scroll Mounting Sheet, Transparent Timeline, Commentary & Desk
+   ========================================================================== */
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-workspace-card {
-  border-radius: 12px;
-  border: 1px solid rgba(104, 74, 34, 0.25);
+  border-radius: 10px;
+  border: var(--dharma-sheet-border);
   background: var(--bg);
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 254, 249, 0.96),
-    inset 0 0 0 2px rgba(176, 134, 64, 0.10),
-    0 14px 36px -12px rgba(58, 40, 18, 0.16),
-    0 1px 3px rgba(58, 40, 18, 0.07);
+  box-shadow: var(--shadow-sheet);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane {
-  background:
-    radial-gradient(ellipse 76% 42% at 50% 0%, rgba(236, 212, 160, 0.20), transparent 72%),
-    var(--bg);
+  background: var(--dharma-center-glow), var(--bg);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .cc-session-bar {
   position: relative;
   z-index: 16;
-  background: rgba(252, 249, 242, 0.90);
+  background: var(--dharma-topbar-bg);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  border-bottom: 1px solid rgba(132, 94, 38, 0.18);
-  box-shadow: 0 1px 0 rgba(255, 254, 248, 0.72);
+  border-bottom: 1px solid var(--dharma-topbar-border);
+  box-shadow: 0 1px 0 rgba(255, 254, 249, 0.72);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .v3-timeline-wrap,
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .cc-new-hero,
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .cc-feed {
   position: relative;
-  z-index: 1;
+  z-index: 2;
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-timeline-scroll {
@@ -206,79 +416,89 @@
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-ide-composer {
-  background: linear-gradient(to top, rgba(252, 249, 242, 0.96) 66%, rgba(252, 249, 242, 0));
+  background: linear-gradient(to top, var(--bg) 62%, transparent);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-composer-pod {
-  border-radius: 13px;
-  background: rgba(255, 254, 251, 0.96);
+  border-radius: 10px;
+  background: var(--composer-bg);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(146, 102, 32, 0.28);
+  border: 1px solid var(--accent-border);
   box-shadow:
-    inset 0 0 0 1px rgba(255, 254, 249, 0.95),
+    inset 0 0 0 1px rgba(255, 254, 250, 0.94),
     var(--shadow-pod);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-composer-pod:focus-within {
-  border-color: rgba(150, 103, 30, 0.56);
-  box-shadow:
-    0 0 0 3px rgba(150, 103, 30, 0.14),
-    var(--shadow-pod);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-pod);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-new-hero-card {
-  background: rgba(255, 254, 250, 0.84);
+  background: rgba(255, 254, 250, 0.86);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  border: 1px solid rgba(150, 103, 30, 0.24);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 254, 249, 0.95),
-    0 14px 36px -12px rgba(58, 40, 18, 0.15);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--shadow-sheet);
 }
 
-/* 5. Gilded Sutra Typography, Carved Code Wells & Silk User Bubbles */
+/* Gilded / Celadon Margin Commentary User Bubble (洒金眉批笺) */
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-msg-user {
-  border-radius: 12px 12px 3px 12px;
-  background: linear-gradient(180deg, rgba(244, 235, 218, 0.94) 0%, rgba(237, 224, 198, 0.94) 100%);
-  border: 1px solid rgba(148, 102, 30, 0.28);
+  position: relative;
+  border-radius: 8px 8px 2px 8px;
+  background: var(--dharma-user-grad);
+  border: 1px solid var(--user-bubble-border);
   box-shadow:
-    inset 0 1px 0 rgba(255, 253, 245, 0.78),
-    0 2px 7px rgba(62, 42, 18, 0.065);
+    inset 0 1px 0 rgba(255, 253, 246, 0.76),
+    0 3px 9px -3px rgba(54, 38, 18, 0.08);
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-msg-user::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--accent);
+  opacity: 0.72;
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-code-block,
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-code-block {
-  background: rgba(240, 231, 212, 0.92);
-  border-color: rgba(116, 82, 32, 0.20);
-  box-shadow: inset 0 1px 0 rgba(255, 252, 244, 0.65);
+  background: var(--well);
+  border-color: var(--line-strong);
+  box-shadow: inset 0 1px 0 rgba(255, 253, 246, 0.60);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-quote {
-  border-left: 2.5px solid rgba(150, 103, 30, 0.60);
-  background: rgba(244, 236, 220, 0.82);
+  border-left: 2.5px solid var(--accent);
+  background: var(--surface);
+  font-family: var(--dharma-font-serif);
+  letter-spacing: 0.04em;
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-file-chip {
-  background: rgba(41, 91, 105, 0.09);
-  border-color: rgba(41, 91, 105, 0.28);
-  color: #214c59;
+  background: var(--bluewash);
+  border-color: var(--blueborder);
+  color: var(--harness-co-fg);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-file-chip:hover {
-  background: rgba(41, 91, 105, 0.16);
-  border-color: #295b69;
-  color: #173842;
+  background: var(--active);
+  border-color: var(--blue);
+  color: var(--ink);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-history-bar.is-done::before,
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-history-bar.is-done::after {
-  background: linear-gradient(90deg, transparent, rgba(150, 103, 30, 0.38), transparent);
+  background: linear-gradient(90deg, transparent, var(--accent-border), transparent);
 }
 
 /* ==========================================================================
-   6. Translucent Seated Buddha on Three-Tier Lotus Throne (Dunhuang Baimiao WebP)
-      (盛唐敦煌白描泥金佛陀端坐莲台 · 护眼留白融合)
+   4. Integrated Sutra Mounting Frame + Translucent Seated Buddha Backdrop
    ========================================================================== */
 .dharma-buddha-backdrop {
   position: absolute;
@@ -290,64 +510,97 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px 16px 76px;
+  padding: 28px 18px 80px;
   transition: opacity 420ms ease;
 }
+
+.dharma-sutra-inner-frame {
+  position: absolute;
+  inset: 7px;
+  border-radius: 6px;
+  border: var(--dharma-inner-rule);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.dharma-corner-orn {
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  color: var(--dharma-orn-color);
+  opacity: var(--dharma-orn-opacity);
+  pointer-events: none;
+  z-index: 4;
+}
+
+.dharma-corner-orn svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.dharma-corner-orn.tl { top: 10px; left: 10px; }
+.dharma-corner-orn.tr { top: 10px; right: 10px; transform: scaleX(-1); }
+.dharma-corner-orn.bl { bottom: 10px; left: 10px; transform: scaleY(-1); }
+.dharma-corner-orn.br { bottom: 10px; right: 10px; transform: scale(-1, -1); }
 
 .dharma-buddha-aureole {
   position: absolute;
   width: min(560px, 72vmin);
   height: min(560px, 72vmin);
   border-radius: 50%;
-  background: radial-gradient(
-    circle at 50% 46%,
-    rgba(226, 192, 126, 0.20) 0%,
-    rgba(214, 174, 102, 0.08) 48%,
-    transparent 74%
-  );
+  background: var(--dharma-buddha-aura);
   transform: translateY(-18px);
+}
+
+.dharma-buddha-mandala-ring {
+  position: absolute;
+  width: min(456px, 60vmin);
+  height: min(456px, 60vmin);
+  border-radius: 50%;
+  border: 1px dashed rgba(154, 107, 33, 0.15);
+  transform: translateY(-24px);
 }
 
 .dharma-buddha-img {
   position: relative;
   z-index: 1;
-  height: min(74%, 520px);
+  height: min(74%, 530px);
   width: auto;
   max-width: 78%;
   object-fit: contain;
-  opacity: 0.30;
-  filter: sepia(0.08) saturate(1.06);
+  opacity: var(--dharma-buddha-opacity);
+  filter: var(--dharma-buddha-filter);
   transform: translate3d(0, 0, 0);
   transition: opacity 420ms ease;
   -webkit-mask-image: linear-gradient(
     180deg,
     rgba(0, 0, 0, 0.94) 0%,
-    rgba(0, 0, 0, 1) 72%,
-    rgba(0, 0, 0, 0.72) 94%,
+    rgba(0, 0, 0, 1) 70%,
+    rgba(0, 0, 0, 0.62) 93%,
     transparent 100%
   );
   mask-image: linear-gradient(
     180deg,
     rgba(0, 0, 0, 0.94) 0%,
-    rgba(0, 0, 0, 1) 72%,
-    rgba(0, 0, 0, 0.72) 94%,
+    rgba(0, 0, 0, 1) 70%,
+    rgba(0, 0, 0, 0.62) 93%,
     transparent 100%
   );
 }
 
 .dharma-buddha-backdrop.is-emphasized .dharma-buddha-img {
-  opacity: 0.42;
+  opacity: var(--dharma-buddha-opacity-hero);
 }
 
 /* ==========================================================================
-   7. Bottom-Right Song Gongbi Novice Monk Tapping Wooden Fish + Diamond Sutra
-      (右下角宋代工笔小沙弥叩木鱼 · 香云飘《金刚经》循环)
+   5. Bottom-Right Novice Monk + Vertical Complete 32-Chapter Diamond Sutra
    ========================================================================== */
 .dharma-muyu-root {
   position: absolute;
-  right: 18px;
-  bottom: 12px;
-  z-index: 14;
+  right: 22px;
+  bottom: 16px;
+  z-index: 15;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -360,131 +613,199 @@
     opacity 200ms ease;
 }
 
+.dharma-muyu-root.is-reader-open {
+  z-index: 32;
+}
+
 .dharma-muyu-root.is-lifted {
-  right: 12px;
+  right: 16px;
   bottom: calc(var(--dharma-composer-h, 124px) + 10px);
   transform: scale(0.86);
   transform-origin: bottom right;
 }
 
-/* Floating Calligraphic Diamond Sutra Plume:
-   - Wide desktop (!is-lifted): rises cleanly inside the right studio margin above the vignette (zero Composer overlap)
-   - Lifted desktop (is-lifted): rises directly above the wooden-fish crown into open space left of monk */
+/* Vertical Right-to-Left Calligraphic Sutra Sky (竖排右起《金刚经》香云走廊) */
 .dharma-sutra-plume {
   position: absolute;
-  right: 4px;
-  bottom: 124px;
-  width: 188px;
-  height: 146px;
+  right: 2px;
+  bottom: 162px;
+  width: 148px;
+  height: 296px;
   pointer-events: none;
   overflow: visible;
   display: flex;
+  flex-direction: row-reverse;
   align-items: flex-end;
-  justify-content: flex-end;
+  justify-content: flex-start;
+  gap: 8px;
+  transition: opacity 160ms ease;
 }
 
+.dharma-muyu-root.is-reader-open .dharma-sutra-plume {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* On narrow/docked desktop (is-lifted), keep a single slender vertical sutra column hugging the far right edge so code blocks stay 100% unobstructed */
 .dharma-muyu-root.is-lifted .dharma-sutra-plume {
-  right: 74px;
-  bottom: 50px;
+  right: 0;
+  bottom: 144px;
+  width: 68px;
+  height: 184px;
+  gap: 5px;
+}
+
+.dharma-muyu-root.is-lifted .dharma-incense-smoke,
+.dharma-muyu-root.is-lifted .dharma-sutra-verse.rank-1,
+.dharma-muyu-root.is-lifted .dharma-sutra-verse.rank-2 {
+  display: none;
+}
+
+.dharma-muyu-root.is-lifted .dharma-sutra-verse {
+  font-size: 11.5px;
+  letter-spacing: 0.14em;
+  max-height: 168px;
+  padding: 4px 2px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+}
+
+.dharma-incense-smoke {
+  position: absolute;
+  left: 6px;
+  bottom: -14px;
+  width: 68px;
+  height: 250px;
+  pointer-events: none;
+  opacity: 0.56;
+}
+
+.dharma-chapter-seal {
+  pointer-events: auto;
+  appearance: none;
+  writing-mode: vertical-rl;
+  align-self: flex-start;
+  margin-top: 8px;
+  padding: 6px 4px;
+  border-radius: 3px;
+  border: 1px solid var(--dharma-seal-border);
+  background: var(--dharma-seal-tint);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  color: var(--dharma-seal);
+  font-family: var(--dharma-font-serif);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  line-height: 1.25;
+  cursor: pointer;
+  box-shadow: 0 2px 7px rgba(124, 38, 26, 0.08);
+  transition: background 140ms ease, transform 140ms ease, border-color 140ms ease;
+}
+
+.dharma-chapter-seal:hover {
+  background: rgba(168, 55, 42, 0.13);
+  border-color: var(--dharma-seal);
+  transform: translateY(-1px);
+}
+
+.dharma-sutra-columns {
+  position: relative;
+  flex: 1;
+  height: 100%;
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: flex-end;
+  justify-content: flex-start;
+  gap: 10px;
+  pointer-events: none;
 }
 
 .dharma-sutra-verse {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: linear-gradient(
-    90deg,
-    rgba(252, 249, 242, 0.0) 0%,
-    rgba(252, 249, 242, 0.78) 14%,
-    rgba(252, 249, 242, 0.78) 86%,
-    rgba(252, 249, 242, 0.0) 100%
-  );
-  font-family: 'Songti SC', 'STSong', 'Kaiti SC', 'Noto Serif SC', Georgia, serif;
-  font-size: 12.5px;
-  font-weight: 600;
-  letter-spacing: 0.09em;
+  writing-mode: vertical-rl;
+  font-family: var(--dharma-font-kai);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.20em;
   line-height: 1.45;
-  color: #7d5012;
+  color: var(--dharma-sutra-ink);
   white-space: nowrap;
+  max-height: 250px;
   text-shadow:
-    0 0 12px rgba(252, 249, 242, 1),
-    0 1px 3px rgba(252, 249, 242, 0.96);
+    0 0 10px var(--bg),
+    0 0 4px var(--bg);
   will-change: transform, opacity;
   pointer-events: none;
 }
 
-.dharma-sutra-glyph {
-  font-size: 10px;
-  color: #b57d24;
-  opacity: 0.85;
-  line-height: 1;
+.dharma-sutra-verse.rank-1 {
+  margin-bottom: 20px;
+}
+
+.dharma-sutra-verse.rank-2 {
+  margin-bottom: 42px;
 }
 
 .dharma-sutra-verse.sway-left {
-  animation: dharma-sutra-float-left 5.6s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+  animation: dharma-vsutra-float-left 6.2s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
 }
 
 .dharma-sutra-verse.sway-right {
-  animation: dharma-sutra-float-right 5.6s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+  animation: dharma-vsutra-float-right 6.2s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
 }
 
-@keyframes dharma-sutra-float-left {
+@keyframes dharma-vsutra-float-left {
   0% {
     opacity: 0;
-    transform: translate3d(0, 8px, 0) scale(0.92);
+    transform: translate3d(0, 14px, 0) scale(0.95);
   }
   12% {
     opacity: 0.96;
-    transform: translate3d(-4px, -16px, 0) scale(1);
+    transform: translate3d(-2px, -6px, 0) scale(1);
   }
-  52% {
-    opacity: 0.88;
-    transform: translate3d(5px, -62px, 0) scale(1);
+  56% {
+    opacity: 0.84;
+    transform: translate3d(3px, -34px, 0) scale(1);
   }
-  82% {
-    opacity: 0.44;
-    transform: translate3d(-4px, -98px, 0) scale(0.985);
+  84% {
+    opacity: 0.38;
+    transform: translate3d(-2px, -60px, 0) scale(0.985);
   }
   100% {
     opacity: 0;
-    transform: translate3d(-7px, -124px, 0) scale(0.96);
+    transform: translate3d(-4px, -78px, 0) scale(0.96);
   }
 }
 
-@keyframes dharma-sutra-float-right {
+@keyframes dharma-vsutra-float-right {
   0% {
     opacity: 0;
-    transform: translate3d(0, 8px, 0) scale(0.92);
+    transform: translate3d(0, 14px, 0) scale(0.95);
   }
   12% {
     opacity: 0.96;
-    transform: translate3d(4px, -16px, 0) scale(1);
+    transform: translate3d(2px, -6px, 0) scale(1);
   }
-  52% {
-    opacity: 0.88;
-    transform: translate3d(-5px, -62px, 0) scale(1);
+  56% {
+    opacity: 0.84;
+    transform: translate3d(-3px, -34px, 0) scale(1);
   }
-  82% {
-    opacity: 0.44;
-    transform: translate3d(4px, -98px, 0) scale(0.985);
+  84% {
+    opacity: 0.38;
+    transform: translate3d(2px, -60px, 0) scale(0.985);
   }
   100% {
     opacity: 0;
-    transform: translate3d(7px, -124px, 0) scale(0.96);
+    transform: translate3d(4px, -78px, 0) scale(0.96);
   }
 }
 
-/* Discreet Circular Hover/Focus Icon Micro-Controls */
+/* Discreet Hover/Focus Circular Icon Micro-Controls */
 .dharma-muyu-controls {
   position: absolute;
-  top: -4px;
+  bottom: 130px;
   right: 0;
-  z-index: 4;
+  z-index: 6;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -495,7 +816,8 @@
 }
 
 .dharma-muyu-root:hover .dharma-muyu-controls,
-.dharma-muyu-root:focus-within .dharma-muyu-controls {
+.dharma-muyu-root:focus-within .dharma-muyu-controls,
+.dharma-muyu-root.is-reader-open .dharma-muyu-controls {
   opacity: 1;
   transform: translateY(0);
   pointer-events: auto;
@@ -507,52 +829,49 @@
   height: 22px;
   padding: 0;
   border-radius: 999px;
-  border: 1px solid rgba(150, 103, 30, 0.28);
-  background: rgba(255, 254, 249, 0.92);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
-  color: #6b4c1f;
+  border: 1px solid var(--accent-border);
+  background: var(--raised);
+  color: var(--dim);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  box-shadow: 0 2px 6px rgba(58, 40, 18, 0.10);
+  box-shadow: 0 2px 6px rgba(48, 34, 18, 0.10);
   transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease;
 }
 
 .dharma-muyu-ctrl-btn:hover {
-  background: #fffefb;
-  border-color: rgba(150, 103, 30, 0.56);
-  color: #4f3410;
+  border-color: var(--accent);
+  color: var(--ink);
   transform: translateY(-1px);
 }
 
 .dharma-muyu-ctrl-btn.is-on {
-  background: rgba(150, 103, 30, 0.16);
-  border-color: rgba(150, 103, 30, 0.54);
-  color: #7d5012;
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-solid);
 }
 
-/* Interactive Song Gongbi Monk + Carved Wooden Fish Stage Button */
+/* Interactive Dual-Frame Novice Monk & Carved Wooden Fish Stage */
 .dharma-muyu-stage-btn {
   appearance: none;
   border: 0;
   background: transparent;
   padding: 0;
   margin: 0;
-  width: 136px;
-  height: 128px;
+  width: 140px;
+  height: 132px;
   display: inline-flex;
   align-items: flex-end;
   justify-content: center;
   cursor: pointer;
   pointer-events: auto;
-  border-radius: 12px;
+  border-radius: 10px;
   transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), filter 180ms ease;
 }
 
 .dharma-muyu-stage-btn:hover {
-  filter: drop-shadow(0 5px 12px rgba(108, 74, 26, 0.20));
+  filter: drop-shadow(0 5px 12px rgba(74, 52, 24, 0.20));
 }
 
 .dharma-muyu-stage-btn:active {
@@ -560,7 +879,7 @@
 }
 
 .dharma-muyu-stage-btn:focus-visible {
-  outline: 2px solid rgba(150, 103, 30, 0.54);
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
@@ -571,7 +890,7 @@
   height: 100%;
   transform-origin: 50% 88%;
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-  filter: drop-shadow(0 4px 8px rgba(74, 50, 22, 0.14));
+  filter: drop-shadow(0 4px 8px rgba(58, 42, 22, 0.14));
 }
 
 .dharma-muyu-stage-btn.is-striking .dharma-muyu-stage-art {
@@ -600,7 +919,7 @@
   opacity: 1;
 }
 
-/* Golden Lotus Resonance Ripple Overlay (exact 560x525 registration with wooden-fish crown) */
+/* Lotus Resonance Ripple Overlay */
 .dharma-muyu-ripple-overlay {
   position: absolute;
   inset: 0;
@@ -611,16 +930,15 @@
 }
 
 .dharma-ripple-glow {
-  fill: rgba(212, 158, 58, 0.34);
+  fill: var(--dharma-ripple-glow);
   transform-box: view-box;
-  transform-origin: 105px 368px;
   opacity: 0;
   animation: dharma-crown-glow 560ms ease-out forwards;
 }
 
 @keyframes dharma-crown-glow {
   0% {
-    opacity: 0.75;
+    opacity: 0.78;
     transform: scale(0.4);
   }
   100% {
@@ -631,10 +949,9 @@
 
 .dharma-ripple-ring {
   fill: none;
-  stroke: #b98224;
+  stroke: var(--dharma-ripple-stroke);
   stroke-width: 5.5;
   transform-box: view-box;
-  transform-origin: 105px 368px;
   opacity: 0;
 }
 
@@ -658,6 +975,226 @@
   }
 }
 
+/* Discreet Progress Caption Pill */
+.dharma-sutra-progress-pill {
+  pointer-events: auto;
+  appearance: none;
+  margin-top: 2px;
+  padding: 2px 7px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  background: rgba(255, 254, 250, 0.78);
+  color: var(--quiet);
+  font-family: var(--dharma-font-serif);
+  font-size: 9.5px;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+
+.dharma-sutra-progress-pill:hover {
+  color: var(--ink);
+  border-color: var(--accent-border);
+  background: var(--raised);
+}
+
+/* ==========================================================================
+   6. Interactive 「经卷浮笺」 Complete 32-Chapter Sutra Scroll Reader Popover
+   ========================================================================== */
+.dharma-sutra-popover {
+  pointer-events: auto;
+  position: absolute;
+  right: 0;
+  bottom: 162px;
+  width: 392px;
+  max-width: calc(100vw - 36px);
+  background: var(--raised);
+  border: 1px solid var(--accent-border);
+  border-radius: 9px;
+  padding: 13px 14px 12px;
+  box-shadow: var(--shadow-floating);
+  z-index: 40;
+  color: var(--text);
+  animation: dharma-pop-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes dharma-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dharma-sp-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.dharma-sp-title {
+  font-family: var(--dharma-font-serif);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--ink);
+}
+
+.dharma-sp-sub {
+  font-size: 10.5px;
+  color: var(--quiet);
+  margin-top: 2px;
+}
+
+.dharma-sp-close {
+  appearance: none;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--dim);
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 1;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.dharma-sp-close:hover {
+  color: var(--ink);
+  border-color: var(--accent-border);
+}
+
+.dharma-sp-progress-bar {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--well);
+  overflow: hidden;
+  margin-bottom: 9px;
+}
+
+.dharma-sp-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 260ms ease;
+}
+
+.dharma-sp-passage {
+  max-height: 138px;
+  overflow-y: auto;
+  padding: 9px 11px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  font-family: var(--dharma-font-serif);
+  font-size: 12.5px;
+  line-height: 1.85;
+  color: var(--dim);
+  margin-bottom: 9px;
+  user-select: text;
+}
+
+.dharma-sp-hl {
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-weight: 600;
+  padding: 1px 3px;
+  border-radius: 3px;
+  border-bottom: 1.5px solid var(--accent);
+}
+
+.dharma-sp-grid-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 10.5px;
+  color: var(--quiet);
+  margin-bottom: 5px;
+}
+
+.dharma-sp-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--accent-solid);
+}
+
+.dharma-sp-ch-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.dharma-sp-ch-btn {
+  appearance: none;
+  padding: 3px 0;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--dim);
+  font-family: var(--dharma-font-serif);
+  font-size: 10px;
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.dharma-sp-ch-btn:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+.dharma-sp-ch-btn.is-done {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-solid);
+}
+
+.dharma-sp-ch-btn.is-now {
+  background: var(--dharma-seal);
+  border-color: var(--dharma-seal);
+  color: #fff9ee;
+  font-weight: 600;
+}
+
+.dharma-sp-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.dharma-sp-chip {
+  appearance: none;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--dim);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.dharma-sp-chip:hover {
+  background: var(--raised);
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+.dharma-sp-chip.is-on,
+.dharma-sp-chip.is-theme-toggle {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-solid);
+  font-weight: 500;
+}
+
 /* Collapsed Serene Pill (收起态「叩鱼诵经」微章) */
 .dharma-muyu-pill {
   pointer-events: auto;
@@ -666,41 +1203,43 @@
   align-items: center;
   gap: 5px;
   height: 28px;
-  padding: 0 10px;
+  padding: 0 11px;
   border-radius: 999px;
-  border: 1px solid rgba(150, 103, 30, 0.32);
-  background: rgba(255, 254, 249, 0.92);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  color: #784f14;
-  font-family: var(--font-sans);
+  border: 1px solid var(--accent-border);
+  background: var(--raised);
+  color: var(--accent-solid);
+  font-family: var(--dharma-font-serif);
   font-size: 11px;
   font-weight: 500;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.04em;
   cursor: pointer;
-  box-shadow: 0 4px 14px -4px rgba(58, 40, 18, 0.16);
+  box-shadow: 0 4px 14px -4px rgba(48, 34, 18, 0.16);
   transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
 }
 
 .dharma-muyu-pill:hover {
-  background: #fffefb;
-  border-color: rgba(150, 103, 30, 0.58);
+  border-color: var(--accent);
   transform: translateY(-1px);
 }
 
+.dharma-pill-glyph {
+  font-size: 12px;
+  color: var(--dharma-seal);
+}
+
 /* ==========================================================================
-   8. Responsive & Mobile Safari Collision-Avoidance Rules
+   7. Responsive & iPhone Safari (390x844) Zero-Collision Rules
    ========================================================================== */
 @media (max-width: 1140px) {
   .dharma-muyu-root:not(.is-collapsed) {
-    right: 12px;
+    right: 14px;
     bottom: calc(var(--dharma-composer-h, 124px) + 10px);
     transform: scale(0.86);
     transform-origin: bottom right;
   }
 
   .dharma-muyu-root.is-collapsed {
-    right: 12px;
+    right: 14px;
     bottom: calc(var(--dharma-composer-h, 124px) + 10px);
   }
 }
@@ -719,18 +1258,32 @@
 }
 
 @media (max-width: 640px) {
+  .dharma-sutra-inner-frame {
+    inset: 4px;
+  }
+
+  .dharma-corner-orn {
+    width: 12px;
+    height: 12px;
+  }
+
+  .dharma-corner-orn.tl { top: 6px; left: 6px; }
+  .dharma-corner-orn.tr { top: 6px; right: 6px; }
+  .dharma-corner-orn.bl { bottom: 6px; left: 6px; }
+  .dharma-corner-orn.br { bottom: 6px; right: 6px; }
+
   .dharma-buddha-backdrop {
     padding: 18px 12px 92px;
   }
 
   .dharma-buddha-img {
-    height: min(64%, 380px);
+    height: min(62%, 370px);
     max-width: 72vw;
-    opacity: 0.27;
+    opacity: 0.25;
   }
 
   .dharma-buddha-backdrop.is-emphasized .dharma-buddha-img {
-    opacity: 0.36;
+    opacity: 0.35;
   }
 
   .dharma-muyu-root {
@@ -740,28 +1293,117 @@
   }
 
   .dharma-muyu-stage-btn {
-    width: 84px;
-    height: 79px;
+    width: 80px;
+    height: 76px;
     min-width: 44px;
     min-height: 44px;
   }
 
-  .dharma-sutra-plume {
-    right: 46px;
-    bottom: 34px;
-    width: 176px;
-    height: 102px;
+  .dharma-muyu-root .dharma-sutra-plume,
+  .dharma-muyu-root.is-lifted .dharma-sutra-plume {
+    right: 0;
+    bottom: 80px;
+    width: auto;
+    height: auto;
+    flex-direction: column-reverse;
+    align-items: flex-end;
+    gap: 5px;
   }
 
-  .dharma-sutra-verse {
+  .dharma-muyu-root .dharma-incense-smoke,
+  .dharma-muyu-root.is-lifted .dharma-incense-smoke {
+    display: none;
+  }
+
+  .dharma-muyu-root .dharma-chapter-seal,
+  .dharma-muyu-root.is-lifted .dharma-chapter-seal {
+    writing-mode: horizontal-tb;
+    white-space: nowrap;
+    flex-shrink: 0;
+    margin-top: 0;
+    font-size: 9.5px;
+    padding: 2px 7px;
+    letter-spacing: 0.06em;
+    background: color-mix(in srgb, var(--raised) 96%, transparent);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+  }
+
+  .dharma-muyu-root .dharma-sutra-columns,
+  .dharma-muyu-root.is-lifted .dharma-sutra-columns {
+    width: auto;
+    height: 26px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: flex-end;
+  }
+
+  .dharma-muyu-root .dharma-sutra-verse,
+  .dharma-muyu-root.is-lifted .dharma-sutra-verse {
+    writing-mode: horizontal-tb;
     font-size: 11px;
-    letter-spacing: 0.05em;
-    padding: 1px 6px;
+    letter-spacing: 0.06em;
+    max-height: none;
+    max-width: 216px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg) 96%, transparent);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    border: 1px solid var(--line);
+    box-shadow: 0 2px 8px rgba(48, 34, 18, 0.10);
+  }
+
+  /* Keep mobile view serene & unobstructed: show only the single active chanting clause above wooden fish */
+  .dharma-muyu-root .dharma-sutra-verse.rank-1,
+  .dharma-muyu-root .dharma-sutra-verse.rank-2,
+  .dharma-muyu-root.is-lifted .dharma-sutra-verse.rank-1,
+  .dharma-muyu-root.is-lifted .dharma-sutra-verse.rank-2 {
+    display: none;
+  }
+
+  .dharma-sutra-verse.sway-left,
+  .dharma-sutra-verse.sway-right {
+    animation: dharma-mobile-sutra-float 5.6s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+  }
+
+  @keyframes dharma-mobile-sutra-float {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 6px, 0) scale(0.96);
+    }
+    14% {
+      opacity: 0.96;
+      transform: translate3d(0, -4px, 0) scale(1);
+    }
+    72% {
+      opacity: 0.88;
+      transform: translate3d(0, -18px, 0) scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(0, -28px, 0) scale(0.98);
+    }
+  }
+
+  .dharma-sutra-progress-pill {
+    display: none;
   }
 
   .dharma-muyu-controls {
-    top: -12px;
+    bottom: 76px;
     right: 0;
+  }
+
+  .dharma-sutra-popover {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: calc(var(--dharma-composer-h, 108px) + 14px);
+    width: auto;
+    max-width: none;
   }
 }
 
@@ -779,22 +1421,22 @@
 
   .dharma-sutra-verse.sway-left,
   .dharma-sutra-verse.sway-right {
-    animation: dharma-sutra-reduced 5.2s ease forwards;
+    animation: dharma-vsutra-reduced 5.8s ease forwards;
   }
 
-  @keyframes dharma-sutra-reduced {
+  @keyframes dharma-vsutra-reduced {
     0% {
       opacity: 0;
-      transform: translate3d(0, -18px, 0);
+      transform: translate3d(0, -10px, 0);
     }
     18%,
     78% {
       opacity: 0.90;
-      transform: translate3d(0, -24px, 0);
+      transform: translate3d(0, -14px, 0);
     }
     100% {
       opacity: 0;
-      transform: translate3d(0, -28px, 0);
+      transform: translate3d(0, -18px, 0);
     }
   }
 }

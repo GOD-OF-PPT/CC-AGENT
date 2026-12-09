@@ -30,7 +30,11 @@ import {
 import { DharmaLotusBuddhaBackdrop } from '../../components/dharma/DharmaLotusBuddhaBackdrop';
 import { DharmaWoodenFishWidget } from '../../components/dharma/DharmaWoodenFishWidget';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
-import type { ThemePreset } from '../../lib/theme';
+import {
+  getDharmaVariant,
+  isDharmaLightTheme,
+  type ThemePreset,
+} from '../../lib/theme';
 import {
   externalApi,
   projectsApi,
@@ -247,6 +251,7 @@ interface WorkbenchPageProps {
   onForceReconnectWs?: () => void;
   theme: 'dark' | 'light';
   themePreset?: ThemePreset;
+  onSelectThemePreset?: (preset: ThemePreset) => void;
   onSelectHost: (hostId: string) => void;
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
   onSelectSession: (next: WorkbenchSelection) => void;
@@ -287,6 +292,7 @@ export function WorkbenchPage({
   onForceReconnectWs,
   theme,
   themePreset = 'classic',
+  onSelectThemePreset,
   onSelectHost,
   onRefreshModels,
   onSelectSession,
@@ -347,7 +353,8 @@ export function WorkbenchPage({
   const [dharmaLiftAboveComposer, setDharmaLiftAboveComposer] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 1300 : false,
   );
-  const isDharmaLight = theme === 'light' && themePreset === 'classic';
+  const isDharmaLight = isDharmaLightTheme(theme, themePreset);
+  const dharmaVariant = getDharmaVariant(themePreset);
 
   const centerPaneRef = useRef<HTMLElement | null>(null);
   const composerAreaRef = useRef<HTMLDivElement | null>(null);
@@ -1935,8 +1942,8 @@ export function WorkbenchPage({
       const next: 'normal' | 'compact' | 'tight' =
         w > 0 && w < 470 ? 'tight' : w > 0 && w < 590 ? 'compact' : 'normal';
       setCenterWidthBand((cur) => (cur === next ? cur : next));
-      // 752px centered composer needs >= 1068px center pane for >= 158px unobstructed right studio margin
-      const shouldLift = w > 0 && w < 1068;
+      // 752px centered composer needs >= 1080px center pane for >= 164px unobstructed right sutra corridor
+      const shouldLift = w > 0 && w < 1080;
       setDharmaLiftAboveComposer((cur) => (cur === shouldLift ? cur : shouldLift));
     };
     syncBand(el.getBoundingClientRect().width);
@@ -1986,7 +1993,9 @@ export function WorkbenchPage({
         ref={centerPaneRef}
         className={`cc-center-pane${centerWidthBand !== 'normal' ? ' is-pane-compact' : ''}${centerWidthBand === 'tight' ? ' is-pane-tight' : ''}`}
       >
-        {isDharmaLight && <DharmaLotusBuddhaBackdrop emphasized={composerMode === 'new'} />}
+        {isDharmaLight && (
+          <DharmaLotusBuddhaBackdrop variant={dharmaVariant} emphasized={composerMode === 'new'} />
+        )}
         {wsSnapshot?.degraded && (
           <div className="v3-net-banner offline" role="status" aria-live="polite">
             <span>与云端连接中断，正在自动重连（草稿已落盘保护）</span>
@@ -2789,7 +2798,18 @@ export function WorkbenchPage({
           onNotice={showTransientNotice}
         />
         </div>
-        {isDharmaLight && <DharmaWoodenFishWidget isCompactPane={dharmaLiftAboveComposer} />}
+        {isDharmaLight && (
+          <DharmaWoodenFishWidget
+            variant={dharmaVariant}
+            isCompactPane={dharmaLiftAboveComposer}
+            onSwitchDharmaVariant={
+              onSelectThemePreset
+                ? (nextVariant) =>
+                    onSelectThemePreset(nextVariant === 'song_zen' ? 'song_zen' : 'classic')
+                : undefined
+            }
+          />
+        )}
       </section>
 
       {/* Mobile Slide-Over Backdrop Scrim for Right Inspector Dock */}

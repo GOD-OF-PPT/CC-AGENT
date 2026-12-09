@@ -48,6 +48,7 @@ import {
   type WorktreeSetupProgressItem,
 } from './lib/api';
 import {
+  getNextThemePreset,
   getThemeColorMeta,
   getThemePresetDefinition,
   normalizeThemePreset,
@@ -1174,7 +1175,7 @@ export function App() {
   }
 
   function toggleThemePreset() {
-    selectThemePreset(themePreset === 'monochrome' ? 'classic' : 'monochrome');
+    selectThemePreset(getNextThemePreset(themePreset));
   }
 
   async function handleLogout() {
@@ -1232,6 +1233,7 @@ export function App() {
         theme={theme}
         themePreset={themePreset}
         onToggleThemePreset={toggleThemePreset}
+        onSelectThemePreset={selectThemePreset}
         wsSnapshot={wsSnapshot}
         hosts={hosts}
         projects={projects}
@@ -1312,6 +1314,7 @@ export function App() {
           onForceReconnectWs={() => wsRef.current?.forceReconnect()}
           theme={theme}
           themePreset={themePreset}
+          onSelectThemePreset={selectThemePreset}
           onSelectHost={setSelectedHostId}
           onRefreshModels={handleRefreshModels}
           onSelectSession={handleSelectSession}

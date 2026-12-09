@@ -6,7 +6,11 @@ import {
   SearchIcon,
 } from '../../components/ui/icons';
 import { projectsApi, tasksApi, type FileSearchMatch } from '../../lib/api';
-import { getThemePresetDefinition, type ThemePreset } from '../../lib/theme';
+import {
+  getNextThemePreset,
+  getThemePresetDefinition,
+  type ThemePreset,
+} from '../../lib/theme';
 import {
   formatShortTime,
   rankThreadsForJumpPalette,
@@ -203,10 +207,7 @@ export function JumpPaletteModal({
             {
               kind: 'action' as const,
               key: 'act:theme-preset-toggle',
-              label:
-                themePreset === 'monochrome'
-                  ? '切换视觉风格为：宋韵玄漆（经典）'
-                  : '切换视觉风格为：精密单色 (Monochrome Precision)',
+              label: `切换下一视觉风格：${getThemePresetDefinition(getNextThemePreset(themePreset)).name}`,
               hint: `当前：${getThemePresetDefinition(themePreset).name}`,
               run: onToggleThemePreset,
             },
@@ -216,17 +217,24 @@ export function JumpPaletteModal({
         ? [
             {
               kind: 'action' as const,
-              key: 'act:theme-preset-monochrome',
-              label: '使用「精密单色」视觉主题 (Monochrome Precision)',
-              hint: themePreset === 'monochrome' ? '当前使用中' : '新主题',
-              run: () => onSelectThemePreset('monochrome'),
+              key: 'act:theme-preset-classic',
+              label: '使用「敦煌金泥（方案 A）」佛法主题 (Dunhuang Gilded Sutra)',
+              hint: themePreset === 'classic' ? '当前使用中' : '方案 A',
+              run: () => onSelectThemePreset('classic'),
             },
             {
               kind: 'action' as const,
-              key: 'act:theme-preset-classic',
-              label: '使用「宋韵玄漆」经典视觉主题',
-              hint: themePreset === 'classic' ? '当前使用中' : '经典',
-              run: () => onSelectThemePreset('classic'),
+              key: 'act:theme-preset-song-zen',
+              label: '使用「宋韵禅院（方案 B）」水墨佛法主题 (Song Zen Ink)',
+              hint: themePreset === 'song_zen' ? '当前使用中' : '方案 B',
+              run: () => onSelectThemePreset('song_zen'),
+            },
+            {
+              kind: 'action' as const,
+              key: 'act:theme-preset-monochrome',
+              label: '使用「精密单色」视觉主题 (Monochrome Precision)',
+              hint: themePreset === 'monochrome' ? '当前使用中' : '极简单色',
+              run: () => onSelectThemePreset('monochrome'),
             },
           ]
         : []),

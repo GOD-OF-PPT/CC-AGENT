@@ -7,7 +7,12 @@ import {
   type WorktreeSetupProgressItem,
 } from '../../lib/api';
 import { selectHostQuotasByHarness } from '../../lib/quotaDisplay';
-import { getThemePresetDefinition, type ThemePreset } from '../../lib/theme';
+import {
+  getNextThemePreset,
+  getThemePresetDefinition,
+  isDharmaLightTheme,
+  type ThemePreset,
+} from '../../lib/theme';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
 import { ThreadSidebar } from '../../features/workbench/ThreadSidebar';
 import type {
@@ -99,6 +104,7 @@ interface AppShellProps {
   onJumpToPendingApproval?: () => void;
   onToggleTheme: () => void;
   onToggleThemePreset?: () => void;
+  onSelectThemePreset?: (preset: ThemePreset) => void;
   onLogout: () => void;
   children: ReactNode;
 }
@@ -140,6 +146,7 @@ export function AppShell({
   onJumpToPendingApproval,
   onToggleTheme,
   onToggleThemePreset,
+  onSelectThemePreset,
   onLogout,
   children,
 }: AppShellProps) {
@@ -286,13 +293,20 @@ export function AppShell({
           <span className="v4-brand-mark">
             {themePreset === 'monochrome' ? (
               <PrecisionBrandIcon size={13} />
-            ) : theme === 'light' ? (
+            ) : isDharmaLightTheme(theme, themePreset) ? (
               <DharmaWheelSealIcon size={14} />
             ) : (
               <CodeBracketsIcon size={13} />
             )}
           </span>
-          <span className="v4-brand-title">CC-AGENT</span>
+          <span className="v4-brand-title-wrap">
+            <span className="v4-brand-title">CC-AGENT</span>
+            {isDharmaLightTheme(theme, themePreset) && (
+              <span className="dharma-brand-subtitle">
+                {themePreset === 'song_zen' ? '宋韵禅院 · 水墨素笺' : '敦煌金泥 · 梵境写经'}
+              </span>
+            )}
+          </span>
         </button>
         <div className="v4-brand-actions">
           <button
@@ -533,6 +547,34 @@ export function AppShell({
         </button>
       </div>
 
+      {isDharmaLightTheme(theme, themePreset) && onSelectThemePreset && (
+        <div
+          className="dharma-rail-scheme-switch"
+          role="group"
+          aria-label="切换佛法明亮主题方案"
+          data-testid="dharma-scheme-switcher"
+        >
+          <button
+            type="button"
+            className={`dharma-scheme-btn ${themePreset === 'classic' ? 'active' : ''}`}
+            aria-pressed={themePreset === 'classic'}
+            onClick={() => onSelectThemePreset('classic')}
+            title="方案 A：敦煌金泥经卷（盛唐白描莲台 × 宋代工笔叩木鱼）"
+          >
+            敦煌金泥
+          </button>
+          <button
+            type="button"
+            className={`dharma-scheme-btn ${themePreset === 'song_zen' ? 'active' : ''}`}
+            aria-pressed={themePreset === 'song_zen'}
+            onClick={() => onSelectThemePreset('song_zen')}
+            title="方案 B：宋韵禅院素笺（南宋圆相水墨 × 青瓷莲炉叩木鱼）"
+          >
+            宋韵禅院
+          </button>
+        </div>
+      )}
+
       <div className="v4-rail-util-row">
         <span className="v4-user-chip" title={`当前登录：${user.displayName}`}>
           <span className="v4-user-dot">{(user.displayName || user.username || 'U').slice(0, 1).toUpperCase()}</span>
@@ -544,11 +586,7 @@ export function AppShell({
               type="button"
               className="v4-rail-icon-btn"
               onClick={onToggleThemePreset}
-              title={
-                themePreset === 'monochrome'
-                  ? '当前风格：精密单色 · 点击切换为梵境玄漆'
-                  : '当前风格：梵境玄漆 · 点击切换为精密单色'
-              }
+              title={`当前风格：${getThemePresetDefinition(themePreset).name} · 点击切换为${getThemePresetDefinition(getNextThemePreset(themePreset)).name}`}
               aria-label="切换视觉主题风格"
             >
               <ContrastIcon size={13} />
