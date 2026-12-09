@@ -890,7 +890,10 @@ export function ProjectDetailView({
           </div>
 
           {/* Right: Read-Only File Viewer */}
-          <div className="cc-card" style={{ padding: 14, display: 'grid', gap: 10, minHeight: 360 }}>
+          <div
+            className="cc-card"
+            style={{ padding: 14, display: 'grid', gap: 10, minHeight: 360, alignContent: 'start' }}
+          >
             {selectedFilePath ? (
               <>
                 <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, borderBottom: '1px solid var(--hair)', paddingBottom: 8 }}>

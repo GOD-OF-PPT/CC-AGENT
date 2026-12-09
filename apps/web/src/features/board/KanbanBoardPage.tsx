@@ -1,12 +1,16 @@
 import { useMemo, useState } from 'react';
-import type { HostItem, ProjectItem, StandardRole, TaskItem } from '../../lib/api';
+import { PlusIcon } from '../../components/ui/icons';
 import { Badge, Button, HarnessBadge } from '../../components/ui/primitives';
+import type { HostItem, ProjectItem, StandardRole, TaskItem } from '../../lib/api';
+import type { UnifiedSessionItem } from '../workbench/sessionGrouping';
 
 interface KanbanBoardPageProps {
   hosts: HostItem[];
   projects: ProjectItem[];
   tasks: TaskItem[];
+  unifiedSessions?: UnifiedSessionItem[];
   onOpenTask: (taskId: string) => void;
+  onOpenExternal?: (extId: string) => void;
   onOpenNewTask: () => void;
 }
 
@@ -39,12 +43,16 @@ export function KanbanBoardPage({
   hosts,
   projects,
   tasks,
+  unifiedSessions = [],
   onOpenTask,
+  onOpenExternal,
   onOpenNewTask,
 }: KanbanBoardPageProps) {
   const [projectFilter, setProjectFilter] = useState('');
   const [hostFilter, setHostFilter] = useState('');
   const [roleFilter, setRoleFilter] = useState('');
+  const [hideEmptyCols, setHideEmptyCols] = useState(false);
+  const [includeLocalExternal, setIncludeLocalExternal] = useState(false);
 
   const filteredTasks = useMemo(() => {
     return tasks.filter((t) => {
@@ -54,6 +62,15 @@ export function KanbanBoardPage({
       return true;
     });
   }, [tasks, projectFilter, hostFilter, roleFilter]);
+
+  const externalOnlyItems = useMemo(() => {
+    return unifiedSessions.filter((u) => {
+      if (u.kind !== 'external') return false;
+      if (projectFilter && u.projectId !== projectFilter) return false;
+      if (hostFilter && u.hostId !== hostFilter) return false;
+      return true;
+    });
+  }, [unifiedSessions, projectFilter, hostFilter]);
 
   const subtaskCountByParent = useMemo(() => {
     const map = new Map<string, number>();
@@ -71,20 +88,40 @@ export function KanbanBoardPage({
     return map;
   }, [projects]);
 
+  const columnsWithItems = useMemo(() => {
+    return KANBAN_COLUMNS.map((col) => {
+      const colTasks = filteredTasks.filter((t) => col.match(t.status));
+      const colExternal =
+        includeLocalExternal && !roleFilter
+          ? externalOnlyItems.filter((ext) =>
+              col.key === 'running'
+                ? Boolean(ext.activeWriting)
+                : col.key === 'completed'
+                  ? !ext.activeWriting
+                  : false,
+            )
+          : [];
+      return { col, colTasks, colExternal, totalCount: colTasks.length + colExternal.length };
+    });
+  }, [filteredTasks, externalOnlyItems, includeLocalExternal, roleFilter]);
+
+  const visibleColumns = hideEmptyCols
+    ? columnsWithItems.filter((c) => c.totalCount > 0)
+    : columnsWithItems;
+
   return (
-    <div style={{ display: 'grid', gap: 14 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-        <div>
-          <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>并行任务看板</h1>
-          <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
-            7 列全生命周期状态流转 · 每个任务独立 Git worktree 并发运行 · 支持按项目 / 主机 / 角色筛选
+    <div className="v4-kanban-shell">
+      <div className="v4-kanban-topbar">
+        <div className="v4-kanban-heading">
+          <h1 className="v4-kanban-title">并行任务看板</h1>
+          <p className="v4-kanban-sub">
+            7 列全生命周期状态流转 · 每个托管任务独立 Git Worktree 并发运行
           </p>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+        <div className="v4-kanban-filters">
           <select
             aria-label="按项目筛选"
-            className="cc-input"
-            style={{ width: 150, height: 32 }}
+            className="cc-input v4-kanban-select"
             value={projectFilter}
             onChange={(e) => setProjectFilter(e.target.value)}
           >
@@ -97,8 +134,7 @@ export function KanbanBoardPage({
           </select>
           <select
             aria-label="按主机筛选"
-            className="cc-input"
-            style={{ width: 140, height: 32 }}
+            className="cc-input v4-kanban-select"
             value={hostFilter}
             onChange={(e) => setHostFilter(e.target.value)}
           >
@@ -113,8 +149,7 @@ export function KanbanBoardPage({
           </select>
           <select
             aria-label="按角色筛选"
-            className="cc-input"
-            style={{ width: 130, height: 32 }}
+            className="cc-input v4-kanban-select"
             value={roleFilter}
             onChange={(e) => setRoleFilter(e.target.value)}
           >
@@ -125,97 +160,121 @@ export function KanbanBoardPage({
               </option>
             ))}
           </select>
+          {externalOnlyItems.length > 0 && onOpenExternal && (
+            <button
+              type="button"
+              className={`v4-kanban-filter-chip ${includeLocalExternal ? 'active' : ''}`}
+              aria-pressed={includeLocalExternal}
+              title="在看板中一并显示宿主机未接管的本地 CLI 历史会话"
+              onClick={() => setIncludeLocalExternal((v) => !v)}
+            >
+              含本地会话 ({externalOnlyItems.length})
+            </button>
+          )}
+          <button
+            type="button"
+            className={`v4-kanban-filter-chip ${hideEmptyCols ? 'active' : ''}`}
+            aria-pressed={hideEmptyCols}
+            title="隐藏当前没有任务的空列"
+            onClick={() => setHideEmptyCols((v) => !v)}
+          >
+            隐藏空列
+          </button>
           <Button type="button" variant="primary" size="sm" onClick={onOpenNewTask}>
-            + 新建任务
+            <PlusIcon size={12} /> 新建任务
           </Button>
         </div>
       </div>
 
       <div className="cc-kanban-grid" data-testid="kanban-board">
-        {KANBAN_COLUMNS.map((col) => {
-          const colTasks = filteredTasks.filter((t) => col.match(t.status));
-          return (
-            <section key={col.key} className="cc-kanban-col" data-testid={`kanban-col-${col.key}`}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '2px 2px 6px', borderBottom: '1px solid var(--hair)' }}>
-                <Badge tone={col.tone}>{col.label}</Badge>
-                <span className="mono" style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                  {colTasks.length}
-                </span>
+        {(visibleColumns.length > 0 ? visibleColumns : columnsWithItems).map(
+          ({ col, colTasks, colExternal, totalCount }) => (
+            <section
+              key={col.key}
+              className={`cc-kanban-col ${totalCount === 0 ? 'is-empty' : 'has-items'}`}
+              data-testid={`kanban-col-${col.key}`}
+            >
+              <div className="v4-kanban-col-head">
+                <span className={`v4-kanban-dot tone-${col.tone}`} />
+                <span className="v4-kanban-col-title">{col.label}</span>
+                <span className="v4-kanban-col-count mono">{totalCount}</span>
               </div>
 
-              {colTasks.length === 0 ? (
-                <div style={{ fontSize: 11.5, color: 'var(--quiet)', padding: '12px 4px', textAlign: 'center' }}>
-                  暂无任务
-                </div>
-              ) : (
-                colTasks.map((t) => {
-                  const roleInfo = t.role ? ROLE_META[t.role] : null;
-                  const childCount = subtaskCountByParent.get(t.id) ?? 0;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      className="cc-kanban-card"
-                      onClick={() => onOpenTask(t.id)}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        {roleInfo && (
-                          <span
-                            className="cc-role-avatar"
-                            title={roleInfo.label}
-                            style={{ background: roleInfo.bg, color: roleInfo.fg }}
-                          >
-                            {roleInfo.short}
-                          </span>
-                        )}
-                        <strong
-                          style={{
-                            fontSize: 12.5,
-                            color: 'var(--ink)',
-                            lineHeight: 1.35,
-                            flex: 1,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            display: '-webkit-box',
-                            WebkitLineClamp: 2,
-                            WebkitBoxOrient: 'vertical',
-                          }}
+              <div className="v4-kanban-col-list">
+                {totalCount === 0 ? (
+                  <div className="v4-kanban-empty">暂无任务</div>
+                ) : (
+                  <>
+                    {colTasks.map((t) => {
+                      const roleInfo = t.role ? ROLE_META[t.role] : null;
+                      const childCount = subtaskCountByParent.get(t.id) ?? 0;
+                      const displayTitle = t.title.replace(/^\[接管\]\s*/, '');
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          className="cc-kanban-card"
+                          onClick={() => onOpenTask(t.id)}
                         >
-                          {t.title}
-                        </strong>
-                      </div>
+                          <div className="v4-kanban-card-top">
+                            {roleInfo && (
+                              <span
+                                className="cc-role-avatar"
+                                title={roleInfo.label}
+                                style={{ background: roleInfo.bg, color: roleInfo.fg }}
+                              >
+                                {roleInfo.short}
+                              </span>
+                            )}
+                            <strong className="v4-kanban-card-title">{displayTitle}</strong>
+                          </div>
 
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                        <HarnessBadge kind={t.harness} />
-                        {t.teamTemplateId && <Badge tone="purple">团队</Badge>}
-                        {t.queuedOffline && <Badge tone="amber">离线排队</Badge>}
-                        {childCount > 0 && <Badge tone="blue">{childCount} 子任务</Badge>}
-                        {t.parentTaskId && <Badge>子任务</Badge>}
-                      </div>
+                          <div className="v4-kanban-card-tags">
+                            <HarnessBadge kind={t.harness} />
+                            {t.teamTemplateId && <Badge tone="purple">团队</Badge>}
+                            {t.queuedOffline && <Badge tone="amber">离线排队</Badge>}
+                            {childCount > 0 && <Badge tone="blue">{childCount} 子任务</Badge>}
+                            {t.parentTaskId && <Badge>子任务</Badge>}
+                          </div>
 
-                      <div
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          fontSize: 11,
-                          color: 'var(--quiet)',
-                        }}
+                          <div className="v4-kanban-card-foot">
+                            <span className="v4-kanban-card-proj">
+                              {projectNameById.get(t.projectId) || t.projectId}
+                            </span>
+                            <span className="v4-kanban-card-branch mono">
+                              {t.branchName || t.model || t.id}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+
+                    {colExternal.slice(0, 30).map((ext) => (
+                      <button
+                        key={ext.key}
+                        type="button"
+                        className="cc-kanban-card is-external"
+                        onClick={() => onOpenExternal?.(ext.id)}
                       >
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 110 }}>
-                          {projectNameById.get(t.projectId) || t.projectId}
-                        </span>
-                        <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 95 }}>
-                          {t.branchName || t.model || t.id}
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })
-              )}
+                        <div className="v4-kanban-card-top">
+                          <strong className="v4-kanban-card-title">{ext.title}</strong>
+                        </div>
+                        <div className="v4-kanban-card-tags">
+                          <HarnessBadge kind={ext.harness} />
+                          <span className="v3-origin-tag">本地续聊</span>
+                        </div>
+                        <div className="v4-kanban-card-foot">
+                          <span className="v4-kanban-card-proj">{ext.projectLabel}</span>
+                          <span className="v4-kanban-card-branch mono">{ext.subtitle}</span>
+                        </div>
+                      </button>
+                    ))}
+                  </>
+                )}
+              </div>
             </section>
-          );
-        })}
+          ),
+        )}
       </div>
     </div>
   );

@@ -1153,25 +1153,16 @@ export function App() {
           <div className="v3-modal-card xl">
             <div className="v3-modal-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
-                  {secondaryView === 'diff'
-                    ? '完整 Diff 审查与 PR'
-                    : secondaryView === 'plan'
-                      ? '经理执行计划'
-                      : secondaryView === 'timeline'
-                        ? '任务时间线与监督者'
-                        : '任务看板 · 自动化 · 工作流'}
-                </strong>
-                {(secondaryView === 'board' ||
-                  secondaryView === 'automations' ||
-                  secondaryView === 'workflows') && (
-                  <div className="v3-segmented">
+                {secondaryView === 'board' ||
+                secondaryView === 'automations' ||
+                secondaryView === 'workflows' ? (
+                  <div className="v3-segmented" role="tablist" aria-label="工作台视图">
                     <button
                       type="button"
                       className={secondaryView === 'board' ? 'active' : ''}
                       onClick={() => setSecondaryView('board')}
                     >
-                      7 列任务看板
+                      任务看板
                     </button>
                     <button
                       type="button"
@@ -1188,20 +1179,34 @@ export function App() {
                       多步骤工作流
                     </button>
                   </div>
+                ) : (
+                  <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
+                    {secondaryView === 'diff'
+                      ? '完整 Diff 审查与 PR'
+                      : secondaryView === 'plan'
+                        ? '经理执行计划'
+                        : '任务时间线与监督者'}
+                  </strong>
                 )}
               </div>
               <Button type="button" size="sm" variant="ghost" onClick={() => setSecondaryView(null)}>
-                关闭 (Esc)
+                <span>关闭</span>
+                <span className="v3-kbd">Esc</span>
               </Button>
             </div>
-            <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+            <div style={{ flex: 1, overflowY: 'auto', padding: '16px 20px 20px' }}>
               {secondaryView === 'board' ? (
                 <KanbanBoardPage
                   hosts={hosts}
                   projects={projects}
                   tasks={tasks}
+                  unifiedSessions={unifiedSessions}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
+                    setSecondaryView(null);
+                  }}
+                  onOpenExternal={(extId) => {
+                    handleSelectSession({ kind: 'external', id: extId });
                     setSecondaryView(null);
                   }}
                   onOpenNewTask={() => {
