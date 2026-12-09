@@ -9856,6 +9856,81 @@ select.cc-input.v4-kanban-select {
   box-shadow: var(--shadow-xs);
 }
 
+/* ---------- D. v5 Editorial Studio Precision Micro-Craft ---------- */
+/* 1. De-box sidebar sub-row metadata (eliminates 500+ repetitive micro-rectangles) */
+.v3-thread-sub {
+  gap: 6px;
+  font-size: 10.5px;
+}
+
+.v3-thread-sub .cc-htag {
+  padding: 0.5px 4.5px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+
+.v3-thread-row.is-idle:not(:hover) .cc-htag {
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  color: var(--dim);
+}
+
+.v3-thread-sub .v3-origin-tag {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  height: auto;
+  font-size: 10px;
+  color: var(--quiet);
+}
+
+.v3-thread-sub .v3-origin-tag::before {
+  content: '· ';
+  opacity: 0.7;
+}
+
+/* 2. Swiss-Timetable borderless tabular Tool Trace Spine */
+.v3-tool-group-head {
+  border-radius: 7px;
+  padding: 4.5px 8px;
+}
+
+.v3-tool-group-count {
+  padding: 0.5px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 5.5%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+.v3-tool-row .v3-tool-kind:not(.err) {
+  border-color: transparent;
+  background: transparent;
+  padding: 0;
+  min-width: 32px;
+  color: var(--quiet);
+  font-weight: 600;
+  font-size: 10.5px;
+}
+
+/* 3. Tactile Composer Focus Halo & Secondary Card Elevation */
+.cc-composer-pod:focus-within {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-pod);
+}
+
+.cc-composer-pod .cc-composer-bar {
+  border-top: 1px solid var(--hair);
+  padding-top: 6px;
+  margin-top: 4px;
+}
+
+.cc-card {
+  border-radius: 12px;
+  border-color: var(--line);
+  box-shadow: var(--specular), var(--shadow-xs);
+}
+
 /* ==========================================================================
    Authoritative Mobile & iPhone Safari Responsive Overrides (MUST STAY LAST)
    Guarantees GPU off-canvas sidebar drawer, slide-over right inspector sheet,
