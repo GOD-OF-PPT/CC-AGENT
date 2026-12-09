@@ -1,4 +1,5 @@
 import { Fragment, useState, type ReactNode } from 'react';
+import '../../styles/timeline-typography.css';
 import { parseFileLineRef, type ParsedFileLineRef } from '../../features/workbench/timeline/timelineModel';
 import { CodeHighlight } from './CodeHighlight';
 import {
@@ -398,7 +399,7 @@ function CodeBlock({
           ) : (
             <span className="mono">{lang || 'code'}</span>
           )}
-          <span className="mono" style={{ opacity: 0.6 }}>
+          <span className="cc-md-code-lines">
             {codeLines.length} 行
           </span>
         </div>
@@ -821,10 +822,10 @@ export function MarkdownContent({
                 >
                   {it.checked ? <CheckIcon size={10} /> : null}
                 </span>
+              ) : it.ordered ? (
+                <span className="cc-md-marker ordered">{it.marker}</span>
               ) : (
-                <span className={`cc-md-marker ${it.ordered ? 'ordered mono' : ''}`}>
-                  {it.marker}
-                </span>
+                <span className={`cc-md-marker bullet lv-${it.indent}`} aria-hidden="true" />
               )}
               <div className="cc-md-nested-body">
                 <span>{renderInline(it.text, `${keyBase}-${li}`, onOpenFilePath, onZoomImage)}</span>

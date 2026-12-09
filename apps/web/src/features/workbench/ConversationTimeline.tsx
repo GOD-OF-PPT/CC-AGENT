@@ -1096,7 +1096,10 @@ function ToolStepRow({
         <span className={`v3-tool-kind ${item.isError ? 'err' : ''}`}>
           {cat.label}
         </span>
-        <span className="v3-tool-summary mono" title={summary}>
+        <span
+          className={`v3-tool-summary ${/^[\x20-\x7E]+$/.test(summary) ? 'mono' : ''}`}
+          title={summary}
+        >
           {summary}
         </span>
         {((meta?.additions ?? 0) > 0 || (meta?.deletions ?? 0) > 0) && (
@@ -1239,7 +1242,7 @@ function SemanticToolGroup({
       >
         <ChevronRightIcon size={12} className={`v3-chev-svg ${isOpen ? 'open' : ''}`} />
         <span className="v3-tool-group-title">{naturalSentence}</span>
-        <span className="v3-tool-group-count mono">· {block.items.length} 步</span>
+        <span className="v3-tool-group-count">· {block.items.length} 步</span>
         <span className="v3-tool-group-right">
           {(groupDiffStats.add > 0 || groupDiffStats.del > 0) && (
             <span className="v3-diff-stat mono">

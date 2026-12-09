@@ -26,10 +26,15 @@ describe('MarkdownContent P1 GFM & code toolbar enhancements', () => {
     );
     // Only ONE .cc-md-nested-list wrapper containing both 1. and 2.
     expect((html.match(/cc-md-nested-list/g) ?? []).length).toBe(1);
+    expect(html).toContain('class="cc-md-marker ordered">1.<');
     expect(html).toContain('1.');
     expect(html).toContain('2.');
     expect(html).toContain('pnpm install');
     expect(html).toContain('终端');
+
+    const bulletHtml = renderToStaticMarkup(<MarkdownContent text={'- 第一项\n  - 子项'} />);
+    expect(bulletHtml).toContain('class="cc-md-marker bullet lv-0"');
+    expect(bulletHtml).toContain('class="cc-md-marker bullet lv-1"');
   });
 
   it('renders GFM task checkboxes, italics, <details>, and links with nested brackets/parentheses', () => {
