@@ -51,7 +51,7 @@ export function KanbanBoardPage({
   const [projectFilter, setProjectFilter] = useState('');
   const [hostFilter, setHostFilter] = useState('');
   const [roleFilter, setRoleFilter] = useState('');
-  const [hideEmptyCols, setHideEmptyCols] = useState(false);
+  const [hideEmptyCols, setHideEmptyCols] = useState(true);
   const [includeLocalExternal, setIncludeLocalExternal] = useState(false);
 
   const filteredTasks = useMemo(() => {
@@ -108,6 +108,7 @@ export function KanbanBoardPage({
   const visibleColumns = hideEmptyCols
     ? columnsWithItems.filter((c) => c.totalCount > 0)
     : columnsWithItems;
+  const hiddenColCount = columnsWithItems.length - visibleColumns.length;
 
   return (
     <div className="v4-kanban-shell">
@@ -178,7 +179,7 @@ export function KanbanBoardPage({
             title="隐藏当前没有任务的空列"
             onClick={() => setHideEmptyCols((v) => !v)}
           >
-            隐藏空列
+            隐藏空列{hideEmptyCols && hiddenColCount > 0 ? ` (${hiddenColCount})` : ''}
           </button>
           <Button type="button" variant="primary" size="sm" onClick={onOpenNewTask}>
             <PlusIcon size={12} /> 新建任务
@@ -186,8 +187,34 @@ export function KanbanBoardPage({
         </div>
       </div>
 
-      <div className="cc-kanban-grid" data-testid="kanban-board">
-        {(visibleColumns.length > 0 ? visibleColumns : columnsWithItems).map(
+      <div
+        className={`cc-kanban-grid ${visibleColumns.length > 0 && visibleColumns.length <= 3 ? 'is-compact-lanes' : ''}`}
+        data-testid="kanban-board"
+      >
+        {hideEmptyCols && visibleColumns.length === 0 ? (
+          <div className="v4-kanban-all-empty">
+            <div>当前筛选条件下暂无活跃或托管任务</div>
+            <div className="v4-kanban-all-empty-actions">
+              {externalOnlyItems.length > 0 && onOpenExternal && !includeLocalExternal && (
+                <button
+                  type="button"
+                  className="v4-kanban-filter-chip"
+                  onClick={() => setIncludeLocalExternal(true)}
+                >
+                  显示本地会话 ({externalOnlyItems.length})
+                </button>
+              )}
+              <button
+                type="button"
+                className="v4-kanban-filter-chip"
+                onClick={() => setHideEmptyCols(false)}
+              >
+                显示全部 7 列
+              </button>
+            </div>
+          </div>
+        ) : (
+          visibleColumns.map(
           ({ col, colTasks, colExternal, totalCount }) => (
             <section
               key={col.key}
@@ -273,7 +300,7 @@ export function KanbanBoardPage({
                 )}
               </div>
             </section>
-          ),
+          ))
         )}
       </div>
     </div>

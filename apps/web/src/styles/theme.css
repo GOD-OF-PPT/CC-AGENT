@@ -8939,6 +8939,32 @@ select.cc-input.v4-kanban-select {
   background: color-mix(in srgb, var(--surface) 58%, transparent);
 }
 
+.cc-kanban-grid.is-compact-lanes .cc-kanban-col.has-items {
+  flex: 1 1 280px;
+  max-width: 360px;
+}
+
+.v4-kanban-all-empty {
+  width: 100%;
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--line);
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+  color: var(--quiet);
+  font-size: 13px;
+}
+
+.v4-kanban-all-empty-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .v4-kanban-col-head {
   height: 28px;
   flex-shrink: 0;
