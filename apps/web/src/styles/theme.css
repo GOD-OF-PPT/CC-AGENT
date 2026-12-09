@@ -1,4 +1,49 @@
-/* CC-AGENT v4 Studio Craft Design System — Graphite Precision (Dark) & Warm Editorial Paper (Light) */
+/* CC-AGENT v5 Studio Craft Design System — Scheme A Typography (Geist + Geist Mono) */
+@font-face {
+  font-family: 'Geist';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('/fonts/geist-latin-ext.v1.woff2') format('woff2-variations');
+  unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF;
+}
+
+@font-face {
+  font-family: 'Geist';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('/fonts/geist-latin.v1.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+
+@font-face {
+  font-family: 'Geist Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('/fonts/geist-mono-symbols2.v1.woff2') format('woff2-variations');
+  unicode-range: U+2000-2001,U+2004-2008,U+200A,U+23B8-23BD,U+2500-259F;
+}
+
+@font-face {
+  font-family: 'Geist Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('/fonts/geist-mono-latin-ext.v1.woff2') format('woff2-variations');
+  unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF;
+}
+
+@font-face {
+  font-family: 'Geist Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('/fonts/geist-mono-latin.v1.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+
 :root {
   color-scheme: dark;
   --shell-frame: #0a0b0e;
@@ -77,9 +122,8 @@
 
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238592a6' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
 
-  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
-  --font-serif: 'Songti SC', 'STSong', 'Noto Serif CJK SC', 'Source Han Serif SC', 'FZShuSong-Z01', 'SimSun', Georgia, serif;
-  --font-mono: 'SF Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'Geist Mono', ui-monospace, 'SFMono-Regular', 'SF Mono', 'Cascadia Code', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', monospace;
 
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -88,8 +132,8 @@
   --appbar-h: 44px;
   --sidebar-w: 268px;
 
-  /* 4-Step Editorial Typography Scale */
-  --chat-fs-body: 13.75px;
+  /* 4-Step Editorial Typography Scale (Crisp Integer Pixel Grid) */
+  --chat-fs-body: 13px;
   --chat-fs-meta: 12px;
   --chat-fs-caption: 11px;
   --chat-fs-badge: 10px;
@@ -195,6 +239,11 @@ code,
 pre,
 .mono {
   font-family: var(--font-mono);
+  font-variant-ligatures: none;
+}
+
+.mono {
+  font-variant-numeric: tabular-nums;
 }
 
 /* Primitives */
@@ -9655,8 +9704,8 @@ select.cc-input.v4-kanban-select {
   padding: 2px 5px;
   color: var(--dim);
   font-size: 11px;
-  font-weight: 650;
-  letter-spacing: 0.035em;
+  font-weight: 600;
+  letter-spacing: 0.02em;
 }
 
 .v3-rail-section-count {
@@ -9679,7 +9728,7 @@ select.cc-input.v4-kanban-select {
 
 .v3-thread-row.is-idle .v3-thread-title {
   color: var(--text);
-  font-weight: 460;
+  font-weight: 400;
 }
 
 .v3-thread-row.is-idle .v3-thread-sub {
@@ -9692,7 +9741,7 @@ select.cc-input.v4-kanban-select {
 
 .v3-thread-row.is-running .v3-thread-title {
   color: var(--ink);
-  font-weight: 600;
+  font-weight: 550;
 }
 
 .v3-thread-row.is-attention {
@@ -9702,7 +9751,7 @@ select.cc-input.v4-kanban-select {
 
 .v3-thread-row.is-attention .v3-thread-title {
   color: var(--ink);
-  font-weight: 620;
+  font-weight: 600;
 }
 
 .v3-thread-row.selected {
@@ -9724,7 +9773,7 @@ select.cc-input.v4-kanban-select {
 
 .v3-thread-row.selected .v3-thread-title {
   color: var(--ink);
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .v3-thread-row.selected .v3-thread-sub {
@@ -9746,8 +9795,8 @@ select.cc-input.v4-kanban-select {
 }
 
 .cc-session-title {
-  font-size: 14.5px;
-  font-weight: 650;
+  font-size: 14px;
+  font-weight: 600;
   color: var(--ink);
   letter-spacing: -0.018em;
 }
@@ -9777,7 +9826,8 @@ select.cc-input.v4-kanban-select {
 
 .v3-msg-user .cc-md {
   color: var(--ink);
-  font-weight: 480;
+  font-size: 13px;
+  font-weight: 450;
 }
 
 .v3-block-slot.slot-process + .v3-block-slot.slot-process {
@@ -9791,20 +9841,20 @@ select.cc-input.v4-kanban-select {
 }
 
 .v3-block-slot.slot-process .v3-msg-assistant.is-commentary .cc-md {
-  font-size: 12.75px;
+  font-size: 12px;
   line-height: 1.56;
   color: var(--dim);
 }
 
 .v3-block-slot.slot-deliverable .v3-msg-assistant:not(.is-commentary) > [data-msg-body] > .cc-md {
-  font-size: 14px;
-  line-height: 1.7;
+  font-size: 13px;
+  line-height: 1.68;
   color: var(--text);
 }
 
-/* Editorial Markdown Internal Hierarchy */
+/* Editorial Markdown Internal Hierarchy (Scheme A Integer Pixel Grid & Restrained Weights) */
 .cc-md strong {
-  font-weight: 650;
+  font-weight: 600;
   color: var(--ink);
 }
 
@@ -9812,9 +9862,9 @@ select.cc-input.v4-kanban-select {
   margin-top: 16px;
   margin-bottom: 2px;
   color: var(--ink);
-  font-weight: 660;
+  font-weight: 600;
   line-height: 1.38;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.018em;
 }
 
 .cc-md-heading.is-first {
@@ -9822,34 +9872,35 @@ select.cc-input.v4-kanban-select {
 }
 
 .cc-md-heading.h-lv1 {
-  font-size: 18px;
-  font-weight: 700;
+  font-size: 16px;
+  font-weight: 600;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--line);
 }
 
 .cc-md-heading.h-lv2 {
-  font-size: 15.75px;
-  font-weight: 660;
+  font-size: 14px;
+  font-weight: 600;
   padding-bottom: 4px;
   border-bottom: 1px solid var(--hair);
 }
 
 .cc-md-heading.h-lv3 {
-  font-size: 14.25px;
-  font-weight: 650;
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .cc-md-heading.h-lv4 {
-  font-size: 13.5px;
-  font-weight: 620;
+  font-size: 12px;
+  font-weight: 600;
   color: var(--text);
 }
 
 .cc-md-table th {
   background: var(--surface);
   color: var(--ink);
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   border-bottom: 1px solid var(--line-strong);
 }
 
@@ -9862,15 +9913,18 @@ select.cc-input.v4-kanban-select {
 /* 1. De-box sidebar sub-row metadata (eliminates 500+ repetitive micro-rectangles) */
 .v3-thread-sub {
   gap: 6px;
-  font-size: 10.5px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .v3-thread-sub .cc-htag {
+  font-family: var(--font-sans);
   padding: 0.5px 4.5px;
   border-radius: 4px;
-  font-size: 9px;
-  font-weight: 650;
-  letter-spacing: 0.04em;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
 }
 
 .v3-thread-row.is-idle:not(:hover) .cc-htag {
@@ -9911,8 +9965,8 @@ select.cc-input.v4-kanban-select {
   padding: 0;
   min-width: 32px;
   color: var(--quiet);
-  font-weight: 600;
-  font-size: 10.5px;
+  font-weight: 500;
+  font-size: 11px;
 }
 
 /* 3. Tactile Composer Focus Halo & Secondary Card Elevation */
@@ -9933,29 +9987,34 @@ select.cc-input.v4-kanban-select {
   box-shadow: var(--specular), var(--shadow-xs);
 }
 
-/* ---------- E. Guofeng (宋韵书斋 · 宣纸朱砂) Classical Art Direction ---------- */
-[data-theme='light'] .v4-brand-title,
-.light .v4-brand-title,
-[data-theme='light'] .cc-session-title,
-.light .cc-session-title,
-[data-theme='light'] .cc-md-heading.h-lv1,
-.light .cc-md-heading.h-lv1,
-[data-theme='light'] .cc-md-heading.h-lv2,
-.light .cc-md-heading.h-lv2,
-[data-theme='light'] .cc-md-heading.h-lv3,
-.light .cc-md-heading.h-lv3,
-[data-theme='light'] .v4-kanban-title,
-.light .v4-kanban-title,
-[data-theme='light'] .cc-new-hero-card h1,
-.light .cc-new-hero-card h1,
-[data-theme='light'] .cc-new-hero-card h2,
-.light .cc-new-hero-card h2,
-[data-theme='light'] .v3-modal-head h2,
-.light .v3-modal-head h2,
-[data-theme='light'] .v3-modal-head h3,
-.light .v3-modal-head h3 {
-  font-family: var(--font-serif);
-  letter-spacing: 0.018em;
+/* ---------- E. Guofeng (宋韵书斋 · 宣纸朱砂) Classical Art Direction & Scheme A Precision Typography ---------- */
+.v4-brand-title,
+.cc-session-title,
+.v4-kanban-title,
+.v3-modal-head h2,
+.v3-modal-head h3,
+.cc-new-hero-card h1,
+.cc-new-hero-card h2 {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  letter-spacing: -0.018em;
+}
+
+.v3-thread-title {
+  font-size: 12px;
+}
+
+.v3-tool-row {
+  font-size: 12px;
+}
+
+.cc-md pre,
+.cc-code-block,
+.cc-diff-table,
+.v3-tool-pre {
+  font-size: 12px;
+  font-variant-ligatures: none;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Cinnabar square seal-stamp brand emblem (朱文方印) & primary CTA */

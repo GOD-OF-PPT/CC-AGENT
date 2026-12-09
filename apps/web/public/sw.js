@@ -1,5 +1,10 @@
-const CACHE_NAME = 'cc-agent-shell-v3';
-const SHELL_URLS = ['/manifest.webmanifest', '/icon.svg'];
+const CACHE_NAME = 'cc-agent-shell-v4';
+const SHELL_URLS = [
+  '/manifest.webmanifest',
+  '/icon.svg',
+  '/fonts/geist-latin.v1.woff2',
+  '/fonts/geist-mono-latin.v1.woff2',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

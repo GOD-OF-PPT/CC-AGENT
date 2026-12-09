@@ -78,6 +78,9 @@ const CONTENT_TYPES: Record<string, string> = {
   '.png': 'image/png',
   '.ico': 'image/x-icon',
   '.map': 'application/json',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
 };
 
 export function createApp(options: CloudAppOptions): Hono {
@@ -201,7 +204,8 @@ export function createApp(options: CloudAppOptions): Hono {
       }
       const ext = path.extname(safeTarget).toLowerCase();
       const body = fs.readFileSync(safeTarget);
-      const isImmutableAsset = rel.startsWith('assets/') && safeTarget === candidate;
+      const isImmutableAsset =
+        (rel.startsWith('assets/') || rel.startsWith('fonts/')) && safeTarget === candidate;
       const headers: Record<string, string> = {
         'content-type': CONTENT_TYPES[ext] ?? 'application/octet-stream',
         'cache-control': isImmutableAsset

@@ -125,6 +125,14 @@ describe('iPhone Safari & mobile responsive layout', () => {
     expect(css.slice(hierarchyIdx, mobileIdx)).toContain('::-webkit-scrollbar-button');
     expect(css.slice(hierarchyIdx, mobileIdx)).toContain('scrollbar-gutter: stable;');
     expect(css.slice(hierarchyIdx, mobileIdx)).toContain('.v3-thread-row.selected::before');
+
+    // Verify Scheme A self-hosted Geist + Geist Mono typography and zero legacy SimSun/Songti serif
+    expect(css).toContain("font-family: 'Geist'");
+    expect(css).toContain("font-family: 'Geist Mono'");
+    expect(css).toContain("--font-sans: 'Geist'");
+    expect(css).toContain("--font-mono: 'Geist Mono'");
+    expect(css).not.toContain('SimSun');
+    expect(css).not.toContain('Songti SC');
   });
 
   it('consolidates ⌘J jump trigger inside sidebar search box and applies running/idle/selected state classes', () => {

@@ -191,21 +191,22 @@ export function TerminalView({
     if (!containerRef.current) return;
     const term = new Terminal({
       cursorBlink: true,
-      fontSize: 12.5,
-      fontFamily: "var(--font-mono), 'JetBrains Mono', ui-monospace, monospace",
+      fontSize: 12,
+      fontFamily:
+        "'Geist Mono', ui-monospace, 'SFMono-Regular', 'SF Mono', 'Cascadia Code', Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei UI', monospace",
       theme:
         theme === 'light'
           ? {
-              background: '#f5f7fa',
-              foreground: '#172233',
-              cursor: '#255ccc',
-              selectionBackground: '#b7cbf4',
+              background: '#eae2cc',
+              foreground: '#1e1915',
+              cursor: '#b83b2b',
+              selectionBackground: 'rgba(184, 59, 43, 0.20)',
             }
           : {
-              background: '#101318',
-              foreground: '#eef1f7',
-              cursor: '#8ab3ff',
-              selectionBackground: '#233552',
+              background: '#0b0d12',
+              foreground: '#dcdad5',
+              cursor: '#6e7bf2',
+              selectionBackground: 'rgba(110, 123, 242, 0.28)',
             },
     });
     const fitAddon = new FitAddon();
