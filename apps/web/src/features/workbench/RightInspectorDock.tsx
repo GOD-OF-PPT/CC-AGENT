@@ -938,9 +938,13 @@ export function RightInspectorDock({
     e.preventDefault();
     const startX = e.clientX;
     const startW = dockWidth;
+    const workspaceEl = e.currentTarget.closest('.cc-ide-workspace');
+    const maxAllowed = workspaceEl
+      ? Math.max(300, Math.min(780, workspaceEl.clientWidth - 420))
+      : 780;
     const onMove = (mv: MouseEvent) => {
       const delta = startX - mv.clientX;
-      const next = Math.max(320, Math.min(780, Math.round(startW + delta)));
+      const next = Math.max(300, Math.min(maxAllowed, Math.round(startW + delta)));
       onChangeDockWidth(next);
     };
     const onUp = () => {

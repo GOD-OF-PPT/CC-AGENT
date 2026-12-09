@@ -284,7 +284,9 @@ export function WorkbenchPage({
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
+  const [centerWidthBand, setCenterWidthBand] = useState<'normal' | 'compact' | 'tight'>('normal');
 
+  const centerPaneRef = useRef<HTMLElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const composerApiRef = useRef<ComposerHandle | null>(null);
@@ -1597,10 +1599,29 @@ export function WorkbenchPage({
     );
   }
 
+  useEffect(() => {
+    const el = centerPaneRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const syncBand = (w: number) => {
+      const next: 'normal' | 'compact' | 'tight' =
+        w > 0 && w < 470 ? 'tight' : w > 0 && w < 590 ? 'compact' : 'normal';
+      setCenterWidthBand((cur) => (cur === next ? cur : next));
+    };
+    syncBand(el.getBoundingClientRect().width);
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect) syncBand(rect.width);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const workspaceStyle = useMemo<CSSProperties | undefined>(() => {
     if (!inspectorOpen) return undefined;
     return {
-      '--cc-dock-w': dockWide ? 'min(50vw, 840px)' : `${dockWidth}px`,
+      '--cc-dock-w': dockWide
+        ? 'clamp(300px, 50%, min(840px, calc(100% - 420px)))'
+        : `clamp(300px, ${dockWidth}px, calc(100% - 420px))`,
     } as CSSProperties;
   }, [inspectorOpen, dockWide, dockWidth]);
 
@@ -1610,7 +1631,10 @@ export function WorkbenchPage({
       style={workspaceStyle}
     >
       {/* CENTER COLUMN: Unified Session Header + Rich Markdown Feed + Full Bottom Composer */}
-      <section className="cc-center-pane">
+      <section
+        ref={centerPaneRef}
+        className={`cc-center-pane${centerWidthBand !== 'normal' ? ' is-pane-compact' : ''}${centerWidthBand === 'tight' ? ' is-pane-tight' : ''}`}
+      >
         {composerMode === 'task' && activeTask ? (
           <>
             <header className="cc-session-bar">
