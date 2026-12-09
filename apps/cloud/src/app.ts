@@ -81,6 +81,7 @@ const CONTENT_TYPES: Record<string, string> = {
   '.webp': 'image/webp',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.mp3': 'audio/mpeg',
   '.ico': 'image/x-icon',
   '.map': 'application/json',
   '.woff2': 'font/woff2',
@@ -223,6 +224,29 @@ export function createApp(options: CloudAppOptions): Hono {
       if (!isImmutableAsset) {
         headers.pragma = 'no-cache';
         headers.expires = '0';
+      }
+      if (ext === '.mp3') {
+        headers['accept-ranges'] = 'bytes';
+        const rangeHeader = c.req.header('range');
+        if (rangeHeader) {
+          const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+          if (match) {
+            const total = body.byteLength;
+            const start = match[1] ? Number.parseInt(match[1], 10) : Math.max(0, total - Number.parseInt(match[2] || '0', 10));
+            const end = match[2] ? Math.min(total - 1, Number.parseInt(match[2], 10)) : total - 1;
+            if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < total) {
+              const slice = body.subarray(start, end + 1);
+              headers['content-range'] = `bytes ${start}-${end}/${total}`;
+              headers['content-length'] = String(slice.byteLength);
+              return new Response(new Uint8Array(slice), { status: 206, headers });
+            }
+            return new Response(null, {
+              status: 416,
+              headers: { 'content-range': `bytes */${total}` },
+            });
+          }
+        }
+        headers['content-length'] = String(body.byteLength);
       }
       return new Response(body, {
         status: 200,

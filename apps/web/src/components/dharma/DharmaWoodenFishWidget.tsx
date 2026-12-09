@@ -14,6 +14,7 @@ import {
   DHARMA_VOICE_OPTIONS,
   DharmaChantVoicePlayer,
   getDharmaVoiceOption,
+  isStudioChapterVoice,
   normalizeDharmaVoiceId,
   type DharmaVoiceEngineState,
   type DharmaVoiceId,
@@ -219,7 +220,7 @@ function readStoredVoiceId(): DharmaVoiceId {
   try {
     return normalizeDharmaVoiceId(localStorage.getItem(DHARMA_VOICE_ID_KEY));
   } catch {
-    return 'yunyang';
+    return 'wenrou';
   }
 }
 
@@ -477,14 +478,8 @@ export function DharmaWoodenFishWidget({
     [clearBeatTimer],
   );
 
-  const spawnClauseAt = useCallback(
-    (
-      clauseIndex: number,
-      opts: { playWoodfish: boolean; speakVoice: boolean; scheduleFollowup: boolean },
-    ) => {
-      clearBeatTimer();
-      const gen = ++chantCycleGenRef.current;
-
+  const emitClauseVisualBeat = useCallback(
+    (clauseIndex: number, playWoodfish: boolean) => {
       const clause = getDiamondSutraClause(clauseIndex);
       const nextIdx = (clause.globalIndex + 1) % DIAMOND_SUTRA_CLAUSES.length;
       nextCursorRef.current = nextIdx;
@@ -509,7 +504,7 @@ export function DharmaWoodenFishWidget({
         ),
       );
 
-      if (opts.playWoodfish && soundEnabledRef.current) {
+      if (playWoodfish && soundEnabledRef.current) {
         playSandalwoodFishTone();
       }
 
@@ -519,12 +514,96 @@ export function DharmaWoodenFishWidget({
       }, VERSE_LIFETIME_MS);
       pruneTimersRef.current.set(id, pruneId);
 
-      // Co-paced Voice Chanting: wait until the spoken clause finishes + calm breathing pause before next beat
+      return { clause, nextIdx };
+    },
+    [clearStrikePoseTimer],
+  );
+
+  const spawnClauseAt = useCallback(
+    (
+      clauseIndex: number,
+      opts: { playWoodfish: boolean; speakVoice: boolean; scheduleFollowup: boolean },
+    ) => {
+      clearBeatTimer();
+      const gen = ++chantCycleGenRef.current;
+
+      const { clause, nextIdx } = emitClauseVisualBeat(clauseIndex, opts.playWoodfish);
+
+      // Voice Chanting Mode
       if (opts.speakVoice && voiceEnabledRef.current && !collapsedRef.current) {
         const player = voicePlayerRef.current;
         if (player) {
           const curVoice = voiceIdRef.current;
           const curTempo = tempoModeRef.current;
+
+          // Mode A (Default `wenrou` · MiniMax 温柔学姐): Continuous chapter MP3 with silence-snapped clause sync
+          if (isStudioChapterVoice(curVoice)) {
+            const chapter = getDiamondSutraChapter(clause.chapterIndex);
+            const localClauseIdx = Math.max(0, clause.globalIndex - chapter.startGlobalClauseIndex);
+            setIsSpeaking(true);
+
+            void player.playStudioChapter({
+              chapterIndex: chapter.index,
+              startLocalClauseIndex: localClauseIdx,
+              tempo: curTempo,
+              onEngineResolved: (engine) => {
+                if (gen !== chantCycleGenRef.current) return;
+                setVoiceEngineState(engine);
+                if (engine === 'blocked') {
+                  setIsSpeaking(false);
+                  if (opts.scheduleFollowup) {
+                    scheduleTimedAutoBeat(effectiveBeatMsRef.current);
+                  }
+                }
+              },
+              onClauseEnter: (nextLocalIdx) => {
+                if (gen !== chantCycleGenRef.current || collapsedRef.current) return;
+                const targetGlobalIdx = chapter.startGlobalClauseIndex + nextLocalIdx;
+                emitClauseVisualBeat(targetGlobalIdx, true);
+              },
+              onChapterEnded: () => {
+                if (gen !== chantCycleGenRef.current) return;
+                setIsSpeaking(false);
+                if (collapsedRef.current) return;
+                if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+                if (!opts.scheduleFollowup) return;
+                const nextChapter = getDiamondSutraChapter((chapter.index % 32) + 1);
+                nextCursorRef.current = nextChapter.startGlobalClauseIndex;
+                const interChapterPause =
+                  beatOverrideMsRef.current !== undefined
+                    ? Math.min(beatOverrideMsRef.current, VOICE_PAUSE_NORMAL_MS)
+                    : tempoModeRef.current === 'serene'
+                      ? VOICE_PAUSE_SERENE_MS
+                      : 800;
+                scheduleTimedAutoBeat(interChapterPause);
+              },
+              onErrorOrFallback: () => {
+                if (gen !== chantCycleGenRef.current) return;
+                // Seamless fallback to server neural TTS / browser Web Speech if static MP3 fails
+                const spokenText = getClauseSpokenText(clause);
+                void player
+                  .speak(spokenText, curVoice, curTempo, (engine) => {
+                    if (gen === chantCycleGenRef.current) {
+                      setVoiceEngineState(engine);
+                    }
+                  })
+                  .then((res) => {
+                    if (gen !== chantCycleGenRef.current) return;
+                    setIsSpeaking(false);
+                    if (res.cancelled || collapsedRef.current || !opts.scheduleFollowup) return;
+                    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+                    scheduleTimedAutoBeat(
+                      res.engine === 'blocked' || !res.completed
+                        ? effectiveBeatMsRef.current
+                        : VOICE_PAUSE_NORMAL_MS,
+                    );
+                  });
+              },
+            });
+            return;
+          }
+
+          // Mode B (Secondary voices `yunyang`/`yunxi`/`xiaoxiao`): Co-paced server neural TTS per clause
           const spokenText = getClauseSpokenText(clause);
           const nextClause = getDiamondSutraClause(nextIdx);
           player.prefetch(getClauseSpokenText(nextClause), curVoice, curTempo);
@@ -565,7 +644,7 @@ export function DharmaWoodenFishWidget({
         scheduleTimedAutoBeat(effectiveBeatMsRef.current);
       }
     },
-    [clearBeatTimer, clearStrikePoseTimer, scheduleTimedAutoBeat, stopVoicePlayback],
+    [clearBeatTimer, emitClauseVisualBeat, scheduleTimedAutoBeat, stopVoicePlayback],
   );
 
   spawnClauseRef.current = spawnClauseAt;
@@ -828,6 +907,7 @@ export function DharmaWoodenFishWidget({
     setTempoMode((prev) => {
       const next = prev === 'normal' ? 'serene' : 'normal';
       tempoModeRef.current = next;
+      voicePlayerRef.current?.setPlaybackTempo(next);
       try {
         localStorage.setItem(DHARMA_TEMPO_KEY, next);
       } catch {
@@ -847,7 +927,7 @@ export function DharmaWoodenFishWidget({
   );
 
   const voiceStatusHint = !voiceEnabled
-    ? '语音诵读：已关闭（点击开启神经语音按句诵读）'
+    ? `语音诵读：已关闭（点击开启 ${activeVoiceOption.label} 诵读）`
     : voiceEngineState === 'blocked'
       ? `语音诵读（${activeVoiceOption.label}）：点击任意处唤醒播音`
       : voiceEngineState === 'web_speech'

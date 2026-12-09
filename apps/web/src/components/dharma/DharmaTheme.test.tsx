@@ -17,6 +17,7 @@ import {
   DharmaWoodenFishWidget,
 } from './DharmaWoodenFishWidget';
 import { getDiamondSutraChapter } from './diamondSutraFullText';
+import { DIAMOND_SUTRA_CHAPTER_AUDIO } from './diamondSutraAudioManifest';
 
 function setVisibilityState(state: 'visible' | 'hidden') {
   Object.defineProperty(document, 'visibilityState', {
@@ -344,15 +345,30 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
     });
   });
 
-  it('co-paces server neural TTS per clause with prefetch, voice switching, and automatic Web Speech fallback on 503', async () => {
+  it('plays MiniMax Gentle Senior (温柔学姐) 32-chapter studio audio synced to pauses, and supports secondary neural/Web Speech fallback', async () => {
     vi.useFakeTimers();
 
-    // Mock HTMLAudioElement with controllable ended event
+    // Verify all 32 chapter audio assets exist on disk and align 1:1 with chapter clause counts
+    expect(DIAMOND_SUTRA_CHAPTER_AUDIO).toHaveLength(32);
+    for (const track of DIAMOND_SUTRA_CHAPTER_AUDIO) {
+      const ch = getDiamondSutraChapter(track.chapterIndex);
+      const nextChStart =
+        track.chapterIndex < 32
+          ? getDiamondSutraChapter(track.chapterIndex + 1).startGlobalClauseIndex
+          : DIAMOND_SUTRA_VERSES.length;
+      const expectedClauseCount = nextChStart - ch.startGlobalClauseIndex;
+      expect(track.clauseStarts).toHaveLength(expectedClauseCount);
+      const diskFile = path.resolve(__dirname, '../../../public', track.src.replace(/^\/+/, ''));
+      expect(fs.existsSync(diskFile)).toBe(true);
+    }
+
+    // Mock HTMLAudioElement with controllable timeupdate & ended events
     const audioListeners: Record<string, Array<() => void>> = {};
     const mockAudio = {
       preload: 'auto',
       src: '',
       volume: 1,
+      playbackRate: 1,
       currentTime: 0,
       setAttribute: vi.fn(),
       pause: vi.fn(),
@@ -383,7 +399,7 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         fetchedUrls.push(url);
-        if (failServer) {
+        if (failServer && url.includes('/api/dharma/tts')) {
           return new Response(JSON.stringify({ error: 'unavailable', fallback: 'web_speech' }), {
             status: 503,
             headers: { 'content-type': 'application/json' },
@@ -436,7 +452,7 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
       }
     };
 
-    // Enable voice chanting via hover control button
+    // Enable voice chanting via hover control button -> defaults to MiniMax 温柔学姐 (`ch01.v1.mp3`) + prefetches `ch02.v1.mp3`
     const voiceBtn = container.querySelector('[data-testid="dharma-voice-toggle-btn"]') as HTMLButtonElement;
     expect(voiceBtn.getAttribute('aria-pressed')).toBe('false');
     await act(async () => {
@@ -446,28 +462,31 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
 
     expect(localStorage.getItem(DHARMA_VOICE_ENABLED_KEY)).toBe('1');
     expect(voiceBtn.getAttribute('aria-pressed')).toBe('true');
-    // Both clause 0 (active) and clause 1 (lookahead prefetch) are fetched from /api/dharma/tts
-    expect(fetchedUrls.some((u) => u.includes('/api/dharma/tts?') && u.includes('voice=yunyang'))).toBe(true);
-    expect(fetchedUrls.length).toBeGreaterThanOrEqual(2);
+    expect(fetchedUrls).toContain('/dharma/audio/ch01.v1.mp3');
+    expect(fetchedUrls).toContain('/dharma/audio/ch02.v1.mp3');
+    expect(mockAudio.playbackRate).toBe(1);
     expect(audioListeners.ended?.length).toBe(1);
-
-    // While clause 0 audio is still playing, advancing 3.5s must NOT interrupt it early
-    await act(async () => {
-      vi.advanceTimersByTime(3500);
-      await flushAsync();
-    });
     expect(container.querySelectorAll('[data-testid="dharma-sutra-verse"]').length).toBe(1);
 
-    // When neural audio finishes (`ended`), widget waits calm pause and advances to clause 1
+    // Advancing audio.currentTime past clause #2's snapped timestamp triggers synced floating verse #2
+    const ch1Starts = DIAMOND_SUTRA_CHAPTER_AUDIO[0]!.clauseStarts;
+    await act(async () => {
+      mockAudio.currentTime = ch1Starts[1]! + 0.1;
+      (audioListeners.timeupdate ?? []).forEach((fn) => fn());
+      await flushAsync();
+    });
+    expect(container.querySelectorAll('[data-testid="dharma-sutra-verse"]').length).toBe(2);
+
+    // When Chapter 1 MP3 ends, smoothly transitions to Chapter 2 (`ch02.v1.mp3`)
     await act(async () => {
       const ended = [...(audioListeners.ended ?? [])];
       audioListeners.ended = [];
       ended.forEach((fn) => fn());
       await flushAsync();
-      vi.advanceTimersByTime(700);
+      vi.advanceTimersByTime(850);
       await flushAsync();
     });
-    expect(container.querySelectorAll('[data-testid="dharma-sutra-verse"]').length).toBe(2);
+    expect(container.querySelector('[data-testid="dharma-chapter-seal"]')?.textContent).toContain('第二分');
 
     // Switch voice timbre to 晓晓 inside 「经卷浮笺」 with server 503 -> seamless Web Speech fallback
     failServer = true;
@@ -476,13 +495,13 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
       sealBtn.click();
     });
     const voiceButtons = Array.from(container.querySelectorAll('.dharma-sp-voice-btn')) as HTMLButtonElement[];
-    expect(voiceButtons.map((b) => b.textContent)).toEqual(['云扬', '云希', '晓晓']);
+    expect(voiceButtons.map((b) => b.textContent)).toEqual(['温柔学姐', '云扬', '云希', '晓晓']);
     await act(async () => {
-      voiceButtons[2]!.click();
+      voiceButtons[3]!.click();
       await flushAsync();
     });
     expect(localStorage.getItem(DHARMA_VOICE_ID_KEY)).toBe('xiaoxiao');
-    expect(fetchedUrls.some((u) => u.includes('voice=xiaoxiao'))).toBe(true);
+    expect(fetchedUrls.some((u) => u.includes('/api/dharma/tts?') && u.includes('voice=xiaoxiao'))).toBe(true);
     expect(spokenUtterances.length).toBeGreaterThanOrEqual(1);
 
     act(() => {
