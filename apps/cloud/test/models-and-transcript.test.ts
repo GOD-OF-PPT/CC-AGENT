@@ -275,6 +275,204 @@ describe('3-Layer Canonical Transcript Normalizer & Live Model Catalogs', () => 
     expect(parsed.messages[1].toolMeta?.outputPreview).not.toContain('Running summary updated.');
   });
 
+  it('parses authoritative Codex item_completed trace (running summary phase, wait_threads, PowerShell commands) and skips V8 exec/wait carriers (v4)', () => {
+    const codexAppJsonl = [
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-09T10:00:00Z',
+        payload: {
+          type: 'item_completed',
+          item: {
+            type: 'AgentMessage',
+            id: 'msg_1',
+            content: [{ type: 'Text', text: '可以。第 47 项现有工作继续推进。' }],
+          },
+        },
+      }),
+      // V8 JS exec carrier + wait continuations that should be skipped when item_completed is present
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-12-09T10:00:02Z',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_v8_1',
+          name: 'exec',
+          input: 'await tools.mcp__codex_app__update_running_summary({labels:["给出可落地的提速方案","给出可落地的提速方案"]}); await tools.mcp__codex_app__wait_threads({targets:[]});',
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-09T10:00:03Z',
+        payload: {
+          type: 'item_completed',
+          item: {
+            type: 'McpToolCall',
+            id: 'exec-summary-1',
+            server: 'codex_app',
+            tool: 'update_running_summary',
+            arguments: { labels: ['给出可落地的提速方案', '给出可落地的提速方案'] },
+            status: 'completed',
+          },
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-12-09T10:00:04Z',
+        payload: {
+          type: 'function_call',
+          call_id: 'call_wait_1',
+          name: 'wait',
+          arguments: '{"cell_id":"1014","yield_time_ms":55000}',
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-12-09T10:00:05Z',
+        payload: {
+          type: 'function_call_output',
+          call_id: 'call_wait_1',
+          output: 'Script yielded after 55s',
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-09T10:00:06Z',
+        payload: {
+          type: 'item_completed',
+          item: {
+            type: 'McpToolCall',
+            id: 'exec-wt-1',
+            server: 'codex_app',
+            tool: 'wait_threads',
+            arguments: { targets: [{ threadId: 't1', hostId: 'local' }], timeoutMs: 55000 },
+            status: 'completed',
+            result: { content: [{ type: 'text', text: '{"timedOut":true}' }], isError: false },
+          },
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-09T10:00:08Z',
+        payload: {
+          type: 'item_completed',
+          item: {
+            type: 'CommandExecution',
+            id: 'exec-cmd-1',
+            command: [
+              'powershell.exe',
+              '-NoProfile',
+              '-Command',
+              "$p='C:/Users/KSG/.codex/recall-materials/tuilan-app-full-recall-20261127/47-clubs-esports-teams'; Get-ChildItem $p",
+            ],
+            aggregated_output: 'report.md',
+            exit_code: 0,
+            status: 'completed',
+          },
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-09T10:00:10Z',
+        payload: {
+          type: 'item_completed',
+          item: {
+            type: 'CommandExecution',
+            id: 'exec-cmd-2',
+            command: [
+              'powershell.exe',
+              '-Command',
+              "$ErrorActionPreference='Stop'\n$r='C:/Users/KSG/.codex/recall-materials/tuilan-app-full-recall-20261127'",
+            ],
+            aggregated_output: '',
+            exit_code: 0,
+            status: 'completed',
+          },
+        },
+      }),
+    ].join('\n');
+
+    const parsed = parseExternalTranscript('codex', codexAppJsonl);
+    expect(parsed.messages).toHaveLength(5);
+    expect(parsed.messages[0]).toMatchObject({ role: 'assistant', text: '可以。第 47 项现有工作继续推进。' });
+    expect(parsed.messages[1].toolMeta).toMatchObject({
+      toolName: 'update_running_summary',
+      category: 'phase',
+      summary: '给出可落地的提速方案',
+    });
+    expect(parsed.messages[2].toolMeta).toMatchObject({
+      category: 'wait',
+      summary: '已等待聊天',
+    });
+    expect(parsed.messages[2].toolMeta?.outputPreview).toBeUndefined();
+    expect(parsed.messages[3].toolMeta).toMatchObject({
+      category: 'command',
+      summary: "$p='C:/Users/KSG/.codex/recall-materials/tuilan-app-full-recall-20261127/47-clubs-esports-teams'; Get-ChildItem $p",
+    });
+    expect(parsed.messages[4].toolMeta).toMatchObject({
+      category: 'command',
+      summary: "$ErrorActionPreference='Stop' $r='C:/Users/KSG/.codex/recall-materials/tuilan-app-full-recall-20261127'",
+    });
+  });
+
+  it('extracts full PowerShell commands with inner single quotes and humanizes wait/wait_threads in response_item-only fallback', () => {
+    const fallbackJsonl = [
+      JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'reasoning',
+          id: 'rs_1',
+          summary: [{ type: 'summary_text', text: '**给出可落地的提速方案**' }],
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_wt',
+          name: 'exec',
+          input: 'await tools.mcp__codex_app__wait_threads({ targets: [] });',
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'function_call',
+          call_id: 'call_w1',
+          name: 'wait',
+          arguments: '{"cell_id":"1014","yield_time_ms":55000}',
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_ps',
+          name: 'exec',
+          input: `await tools.exec_command({ cmd: "$p='C:/Users/KSG/.codex/recall-materials/47-clubs'; Get-ChildItem $p" });`,
+        },
+      }),
+    ].join('\n');
+
+    const parsed = parseExternalTranscript('codex', fallbackJsonl);
+    expect(parsed.messages).toHaveLength(4);
+    expect(parsed.messages[0].toolMeta).toMatchObject({
+      category: 'phase_fallback',
+      summary: '给出可落地的提速方案',
+    });
+    expect(parsed.messages[1].toolMeta).toMatchObject({
+      category: 'wait',
+      summary: '已等待聊天',
+    });
+    expect(parsed.messages[2].toolMeta).toMatchObject({
+      category: 'wait',
+      summary: '已等待聊天',
+    });
+    expect(parsed.messages[3].toolMeta).toMatchObject({
+      category: 'command',
+      summary: "$p='C:/Users/KSG/.codex/recall-materials/47-clubs'; Get-ChildItem $p",
+    });
+  });
+
   it('parses truncated Codex models_cache.json and config.toml defaults without custom:* models', () => {
     const toml = `
 # Codex user defaults
@@ -587,7 +785,7 @@ model = "gpt-5.6-luna"
       expect(previewRes.data.messages[0]).toMatchObject({ role: 'user', text: '请复查 R3 测试结果' });
       expect(previewRes.data.messages[1]).toMatchObject({ role: 'assistant', text: 'R3 核查通过。' });
       expect(previewRes.data.contextMeta?.hasAgentsMd).toBe(true);
-      expect(TRANSCRIPT_PARSER_VERSION).toBe(3);
+      expect(TRANSCRIPT_PARSER_VERSION).toBe(4);
     }, 20_000);
   });
 });

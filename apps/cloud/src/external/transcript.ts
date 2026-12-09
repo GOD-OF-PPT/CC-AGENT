@@ -1,6 +1,6 @@
 import type { CanonicalToolEventPayload, QuotaSnapshotItem } from '@cc-agent/protocol';
 
-export const TRANSCRIPT_PARSER_VERSION = 3;
+export const TRANSCRIPT_PARSER_VERSION = 4;
 
 export interface ExternalPreviewImage {
   mimeType: string;
@@ -9,7 +9,7 @@ export interface ExternalPreviewImage {
 
 export interface ExternalPreviewMessage {
   id?: string;
-  role: 'user' | 'assistant' | 'tool' | 'system';
+  role: 'user' | 'assistant' | 'tool' | 'system' | 'reasoning';
   text: string;
   timestamp?: string;
   images?: ExternalPreviewImage[];
@@ -283,6 +283,10 @@ export function sanitizeCachedMessages(
       sanitizeDialogueBlock(m.text ?? '', contextMeta);
       continue;
     }
+    if (m.role === 'reasoning') {
+      if ((m.text ?? '').trim()) cleaned.push(m);
+      continue;
+    }
     if (m.role === 'tool') {
       const rawCandidate = m.toolMeta?.outputPreview || m.text || '';
       const delegated = extractCodexDelegation(rawCandidate);
@@ -326,6 +330,391 @@ function classifyToolCategory(name: string): CanonicalToolEventPayload['category
   return 'other';
 }
 
+function scanJsStringLiteral(
+  src: string,
+  quoteIndex: number,
+  maxChars = 8000,
+): { value: string; endIndex: number } | null {
+  const quote = src[quoteIndex];
+  if (quote !== '"' && quote !== "'" && quote !== '`') return null;
+  let out = '';
+  const limit = Math.min(src.length, quoteIndex + 1 + maxChars);
+  for (let i = quoteIndex + 1; i < limit; i++) {
+    const ch = src[i]!;
+    if (ch === '\\' && i + 1 < limit) {
+      const next = src[i + 1]!;
+      if (next === 'n') out += '\n';
+      else if (next === 'r') out += '';
+      else if (next === 't') out += '\t';
+      else out += next;
+      i++;
+      continue;
+    }
+    if (ch === quote) {
+      return { value: out, endIndex: i };
+    }
+    out += ch;
+  }
+  return null;
+}
+
+function extractJsQuotedProp(src: string, keys: string[]): string | undefined {
+  if (!src || keys.length === 0) return undefined;
+  const keyPattern = keys.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const re = new RegExp(`(?:^|[{,\\s(])["']?(?:${keyPattern})["']?\\s*:\\s*(['"\`])`, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    const quoteIdx = m.index + m[0].length - 1;
+    const scanned = scanJsStringLiteral(src, quoteIdx);
+    if (scanned && scanned.value.trim()) {
+      return scanned.value.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractJsStringArrayFirstTwo(src: string, key: string): [string?, string?] {
+  if (!src) return [undefined, undefined];
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?:^|[{,\\s(])["']?${escaped}["']?\\s*:\\s*\\[`, 'g');
+  const m = re.exec(src);
+  if (!m) return [undefined, undefined];
+  const found: string[] = [];
+  let i = m.index + m[0].length;
+  const limit = Math.min(src.length, i + 1000);
+  while (i < limit && found.length < 2) {
+    const ch = src[i]!;
+    if (ch === ']') break;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const scanned = scanJsStringLiteral(src, i, 300);
+      if (!scanned) break;
+      if (scanned.value.trim()) found.push(scanned.value.trim());
+      i = scanned.endIndex + 1;
+      continue;
+    }
+    i++;
+  }
+  return [found[0], found[1]];
+}
+
+function collapseSingleLineCommand(cmd: string, maxLen = 140): string {
+  const single = cmd.replace(/\r?\n\s*/g, ' ').replace(/\s+/g, ' ').trim();
+  return single.length > maxLen ? `${single.slice(0, maxLen)}…` : single;
+}
+
+function stripFileUri(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^file:\/\/\/[A-Za-z]:/i.test(trimmed)) return trimmed.slice('file:///'.length);
+  if (/^file:\/\//i.test(trimmed)) return trimmed.slice('file://'.length);
+  return trimmed;
+}
+
+function compactPathBasename(rawPath: string): string {
+  const norm = stripFileUri(rawPath).replace(/\\/g, '/');
+  const parts = norm.split('/').filter(Boolean);
+  return parts[parts.length - 1] || norm;
+}
+
+function countDiffTextStats(diffText: string): { additions: number; deletions: number } {
+  let additions = 0;
+  let deletions = 0;
+  for (const line of diffText.replace(/\r\n/g, '\n').split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++')) additions++;
+    else if (line.startsWith('-') && !line.startsWith('---')) deletions++;
+  }
+  return { additions, deletions };
+}
+
+function unwrapShellCommand(
+  rawCmd: unknown,
+  parsedCmd?: unknown,
+): { command: string; category: CanonicalToolEventPayload['category']; filePath?: string; query?: string } {
+  let command = '';
+  let category: CanonicalToolEventPayload['category'] = 'command';
+  let filePath: string | undefined;
+  let query: string | undefined;
+
+  const inspectParsedList = (entries: unknown[]) => {
+    const cmds: string[] = [];
+    for (const entry of entries) {
+      if (typeof entry === 'string' && entry.trim()) {
+        cmds.push(entry.trim());
+        continue;
+      }
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const o = entry as Record<string, unknown>;
+      if (typeof o.cmd === 'string' && o.cmd.trim()) cmds.push(o.cmd.trim());
+    }
+    if (cmds.length > 0) command = cmds.join(' && ');
+    if (entries.length === 1 && entries[0] && typeof entries[0] === 'object' && !Array.isArray(entries[0])) {
+      const first = entries[0] as Record<string, unknown>;
+      const pt = typeof first.type === 'string' ? first.type.toLowerCase() : '';
+      if (pt === 'read' || pt === 'list_files') {
+        category = 'read';
+        if (typeof first.path === 'string' && first.path.trim()) filePath = stripFileUri(first.path);
+      } else if (pt === 'search') {
+        category = 'search';
+        if (typeof first.query === 'string' && first.query.trim()) query = first.query.trim();
+        if (typeof first.path === 'string' && first.path.trim()) filePath = stripFileUri(first.path);
+      }
+    }
+  };
+
+  if (Array.isArray(parsedCmd)) {
+    inspectParsedList(parsedCmd);
+  } else if (parsedCmd && typeof parsedCmd === 'object') {
+    inspectParsedList([parsedCmd]);
+  } else if (typeof parsedCmd === 'string' && parsedCmd.trim()) {
+    command = parsedCmd.trim();
+  }
+
+  if (!command) {
+    if (Array.isArray(rawCmd)) {
+      const parts = rawCmd.map((x) => String(x ?? '')).filter((s) => s.length > 0);
+      if (parts.length >= 3) {
+        const bin = parts[0]!.toLowerCase();
+        const isShell = /(?:^|[/\\])(?:sh|bash|zsh|fish|pwsh|powershell|cmd)(?:\.exe)?$/.test(bin);
+        if (isShell) {
+          for (let i = 1; i < parts.length - 1; i++) {
+            const flag = parts[i]!.toLowerCase();
+            if (flag === '-c' || flag === '-lc' || flag === '-ic' || flag === '-command' || flag === '/c' || flag === '/k') {
+              command = parts.slice(i + 1).join(' ').trim();
+              break;
+            }
+          }
+        }
+      }
+      if (!command) command = parts.join(' ').trim();
+    } else if (typeof rawCmd === 'string') {
+      command = rawCmd.trim();
+    }
+  }
+
+  return { command, category, filePath, query };
+}
+
+function extractRunningSummaryLabels(
+  obj: Record<string, unknown>,
+  rawArgs?: string,
+): { activeLabel: string; completedLabel: string } | null {
+  if (Array.isArray(obj.labels)) {
+    const labels = obj.labels
+      .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      .map((s) => s.trim());
+    if (labels.length > 0) {
+      return { activeLabel: labels[0]!, completedLabel: labels[1] || labels[0]! };
+    }
+  }
+  for (const key of ['summary', 'text', 'label'] as const) {
+    const v = obj[key];
+    if (typeof v === 'string' && v.trim()) {
+      const clean = v.trim();
+      return { activeLabel: clean, completedLabel: clean };
+    }
+  }
+  if (typeof rawArgs === 'string' && rawArgs.includes('update_running_summary')) {
+    const idx = rawArgs.indexOf('update_running_summary');
+    const slice = rawArgs.slice(idx, idx + 600);
+    const [first, second] = extractJsStringArrayFirstTwo(slice, 'labels');
+    if (first) {
+      return { activeLabel: first, completedLabel: second || first };
+    }
+    const single = extractJsQuotedProp(slice, ['summary', 'text', 'label']);
+    if (single) {
+      return { activeLabel: single, completedLabel: single };
+    }
+  }
+  return null;
+}
+
+function pickShortReadableTarget(obj: Record<string, unknown>): string | undefined {
+  for (const key of ['target', 'agent', 'agent_name', 'task_name', 'title', 'name']) {
+    const v = obj[key];
+    if (typeof v === 'string' && v.trim()) {
+      const cleaned = v.trim().replace(/^\/root\//, '');
+      if (cleaned.length > 0 && cleaned.length <= 60 && !/^[0-9a-f-]{24,}$/i.test(cleaned)) {
+        return cleaned;
+      }
+    }
+  }
+  return undefined;
+}
+
+function humanizeCodexTool(
+  rawName: string,
+  obj: Record<string, unknown>,
+  rawArgs?: string,
+  callId?: string,
+): CanonicalToolEventPayload | null {
+  const low = rawName.trim().toLowerCase();
+  const shortName = low
+    .replace(/^mcp__codex_app__/, '')
+    .replace(/^codex_app[.:/]/, '');
+
+  const withCallId = callId ? { callId } : {};
+
+  if (shortName === 'update_running_summary') {
+    const labels = extractRunningSummaryLabels(obj, rawArgs);
+    const active = labels?.activeLabel ? redactSecrets(labels.activeLabel) : '';
+    const completed = labels?.completedLabel ? redactSecrets(labels.completedLabel) : '';
+    return {
+      toolName: 'update_running_summary',
+      category: 'phase',
+      summary: active,
+      ...(completed && completed !== active ? { outputPreview: completed } : {}),
+      ...withCallId,
+    };
+  }
+
+  if (
+    shortName === 'wait_threads' ||
+    shortName === 'wait_agent' ||
+    (shortName === 'wait' &&
+      ('cell_id' in obj ||
+        'yield_time_ms' in obj ||
+        'session_id' in obj ||
+        (typeof rawArgs === 'string' && /["']?(?:cell_id|yield_time_ms|session_id)["']?\s*:/.test(rawArgs))))
+  ) {
+    return {
+      toolName: rawName,
+      category: 'wait',
+      summary: '已等待聊天',
+      ...withCallId,
+    };
+  }
+
+  if (shortName === 'write_stdin') {
+    const chars = obj.chars;
+    if (chars === '' || chars === undefined) {
+      return {
+        toolName: rawName,
+        category: 'wait',
+        summary: '已等待终端输出',
+        ...withCallId,
+      };
+    }
+  }
+
+  if (shortName === 'sleep') {
+    return {
+      toolName: rawName,
+      category: 'wait',
+      summary: '已等待',
+      ...withCallId,
+    };
+  }
+
+  if (
+    shortName === 'send_message_to_thread' ||
+    shortName === 'send_message' ||
+    shortName === 'followup_task' ||
+    shortName === 'send_input'
+  ) {
+    const target = pickShortReadableTarget(obj);
+    return {
+      toolName: rawName,
+      category: 'collab',
+      summary: target ? `已向子会话发送消息 · ${target}` : '已向子会话发送消息',
+      ...withCallId,
+    };
+  }
+
+  if (shortName === 'spawn_agent' || shortName === 'create_thread') {
+    const label = pickShortReadableTarget(obj);
+    return {
+      toolName: rawName,
+      category: 'collab',
+      summary: label ? `已创建子会话 · ${label}` : '已创建子会话',
+      ...withCallId,
+    };
+  }
+
+  if (shortName === 'interrupt_agent') {
+    const target = pickShortReadableTarget(obj);
+    return {
+      toolName: rawName,
+      category: 'collab',
+      summary: target ? `已中断子会话 · ${target}` : '已中断子会话',
+      ...withCallId,
+    };
+  }
+
+  if (shortName === 'close_agent') {
+    return { toolName: rawName, category: 'collab', summary: '已关闭子会话', ...withCallId };
+  }
+
+  if (shortName === 'read_thread') {
+    return { toolName: rawName, category: 'read', summary: '已读取子会话', ...withCallId };
+  }
+
+  if (shortName === 'list_threads' || shortName === 'list_archived_threads' || shortName === 'list_agents') {
+    return { toolName: rawName, category: 'read', summary: '已查看会话列表', ...withCallId };
+  }
+
+  if (shortName === 'handoff_thread' || shortName === 'get_handoff_status') {
+    return { toolName: rawName, category: 'collab', summary: '已请求会话交接', ...withCallId };
+  }
+
+  if (shortName === 'set_thread_archived') {
+    return { toolName: rawName, category: 'other', summary: '已归档会话', ...withCallId };
+  }
+
+  if (shortName === 'set_thread_title') {
+    const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim().slice(0, 60) : '';
+    return {
+      toolName: rawName,
+      category: 'other',
+      summary: title ? `已重命名会话 · ${title}` : '已重命名会话',
+      ...withCallId,
+    };
+  }
+
+  if (shortName === 'list_projects') {
+    return { toolName: rawName, category: 'read', summary: '已查看项目列表', ...withCallId };
+  }
+
+  if (shortName === 'open_in_codex' || shortName === 'open_page') {
+    const targetObj =
+      obj.target && typeof obj.target === 'object' && !Array.isArray(obj.target)
+        ? (obj.target as Record<string, unknown>)
+        : null;
+    const rawFp =
+      (targetObj && typeof targetObj.path === 'string' && targetObj.path.trim()) ||
+      (typeof obj.path === 'string' && obj.path.trim()) ||
+      (typeof obj.file_path === 'string' && obj.file_path.trim()) ||
+      '';
+    const fp = rawFp ? stripFileUri(rawFp) : undefined;
+    return {
+      toolName: rawName,
+      category: 'read',
+      summary: fp ? `已打开 · ${compactPathBasename(fp)}` : '已打开文件',
+      ...(fp ? { filePath: fp } : {}),
+      ...withCallId,
+    };
+  }
+
+  if (shortName === 'create_worktree') {
+    return { toolName: rawName, category: 'other', summary: '已创建工作树', ...withCallId };
+  }
+  if (shortName === 'get_worktree_creation_status') {
+    return { toolName: rawName, category: 'other', summary: '已检查工作树状态', ...withCallId };
+  }
+  if (shortName === 'archive_worktree') {
+    return { toolName: rawName, category: 'other', summary: '已归档工作树', ...withCallId };
+  }
+
+  if (shortName === 'js' && typeof obj.title === 'string' && obj.title.trim()) {
+    return {
+      toolName: rawName,
+      category: 'command',
+      summary: redactSecrets(obj.title.trim().slice(0, 120)),
+      ...withCallId,
+    };
+  }
+
+  return null;
+}
+
 function buildToolMeta(
   toolName: string,
   rawArgs: unknown,
@@ -339,11 +728,19 @@ function buildToolMeta(
         obj = parsed as Record<string, unknown>;
       }
     } catch {
-      // e.g. apply_patch raw text input
+      // e.g. apply_patch or JS exec raw text input
     }
   } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
     obj = rawArgs as Record<string, unknown>;
   }
+
+  const humanized = humanizeCodexTool(
+    toolName,
+    obj,
+    typeof rawArgs === 'string' ? rawArgs : undefined,
+    callId,
+  );
+  if (humanized) return humanized;
 
   const pickStr = (...keys: string[]): string | undefined => {
     for (const k of keys) {
@@ -356,13 +753,14 @@ function buildToolMeta(
 
   let command = pickStr('cmd', 'command', 'CommandLine', 'parsedCmd');
   let filePath = pickStr('file_path', 'filePath', 'path', 'Path', 'target_file', 'TargetFile');
-  const query = pickStr('query', 'pattern', 'Query', 'q');
+  const query = pickStr('query', 'pattern', 'Query', 'q', 'question', 'feature_name');
   let category = command ? 'command' : classifyToolCategory(toolName);
 
   let summary = toolName;
   if (command) {
-    summary = command.length > 140 ? `${command.slice(0, 140)}…` : command;
+    summary = collapseSingleLineCommand(command, 140);
   } else if (filePath) {
+    filePath = stripFileUri(filePath);
     summary = `${toolName} · ${filePath.length > 120 ? `${filePath.slice(0, 120)}…` : filePath}`;
   } else if (query) {
     summary = `${toolName} · ${query.length > 120 ? `${query.slice(0, 120)}…` : query}`;
@@ -376,22 +774,33 @@ function buildToolMeta(
         summary = `${toolName} · ${filePath}`;
       }
     } else {
-      // Codex JS REPL `exec` code-mode string extraction
-      const cmdMatch = trimmedArgs.match(/(?:cmd|command|CommandLine)\s*:\s*["'`]([^"'`\r\n]{2,200})["'`]/);
-      const pathMatch = trimmedArgs.match(/(?:file_path|filePath|path|target_file)\s*:\s*["'`]([^"'`\r\n]{2,180})["'`]/);
-      const mcpMatch = trimmedArgs.match(/\b(mcp__[a-zA-Z0-9_]+)\b/);
-      if (cmdMatch?.[1]) {
-        command = cmdMatch[1].trim();
+      // Codex JS REPL `exec` code-mode quote-aware extraction
+      const extractedCmd = extractJsQuotedProp(trimmedArgs, ['cmd', 'command', 'CommandLine']);
+      const extractedPath = extractJsQuotedProp(trimmedArgs, ['file_path', 'filePath', 'path', 'target_file']);
+      const allMcpMatches = Array.from(trimmedArgs.matchAll(/\b(mcp__[a-zA-Z0-9_]+)\b/g)).map((m) => m[1]!);
+      const nonSummaryMcp = allMcpMatches.find((m) => m !== 'mcp__codex_app__update_running_summary');
+
+      if (extractedCmd) {
+        command = extractedCmd;
         category = 'command';
-        summary = command.length > 140 ? `${command.slice(0, 140)}…` : command;
-      } else if (/mcp__codex_app__update_running_summary/.test(trimmedArgs)) {
-        category = 'other';
-        summary = '更新运行进度摘要';
-      } else if (mcpMatch?.[1]) {
+        summary = collapseSingleLineCommand(command, 140);
+      } else if (nonSummaryMcp) {
+        const humMcp = humanizeCodexTool(nonSummaryMcp, obj, trimmedArgs, callId);
+        if (humMcp) return humMcp;
         category = 'mcp';
-        summary = mcpMatch[1];
-      } else if (pathMatch?.[1]) {
-        filePath = pathMatch[1].trim();
+        summary = nonSummaryMcp;
+      } else if (/mcp__codex_app__update_running_summary/.test(trimmedArgs)) {
+        const humPhase = humanizeCodexTool('mcp__codex_app__update_running_summary', obj, trimmedArgs, callId);
+        if (humPhase) return humPhase;
+      } else if (/\bwrite_stdin\s*\(/.test(trimmedArgs) && /chars\s*:\s*["']{2}/.test(trimmedArgs)) {
+        return {
+          toolName,
+          category: 'wait',
+          summary: '已等待终端输出',
+          ...(callId ? { callId } : {}),
+        };
+      } else if (extractedPath) {
+        filePath = stripFileUri(extractedPath);
         summary = `${toolName} · ${filePath.length > 120 ? `${filePath.slice(0, 120)}…` : filePath}`;
       } else {
         const firstLine = trimmedArgs
@@ -411,7 +820,7 @@ function buildToolMeta(
     category,
     summary: redactSecrets(summary),
     ...(callId ? { callId } : {}),
-    ...(command ? { command: redactSecrets(command.slice(0, 400)) } : {}),
+    ...(command ? { command: redactSecrets(command.slice(0, 600)) } : {}),
     ...(filePath ? { filePath } : {}),
   };
 }
@@ -469,8 +878,9 @@ function extractContentParts(
     if (!item || typeof item !== 'object') continue;
     const block = item as Record<string, unknown>;
     const type = typeof block.type === 'string' ? block.type : '';
+    const typeLow = type.toLowerCase();
 
-    if (type === 'text' || type === 'input_text' || type === 'output_text') {
+    if (typeLow === 'text' || typeLow === 'input_text' || typeLow === 'output_text') {
       const rawText =
         typeof block.text === 'string'
           ? block.text
@@ -544,9 +954,11 @@ export function parseExternalTranscript(
 ): ParsedTranscript {
   const messages: ExternalPreviewMessage[] = [];
   const toolIndexByCallId = new Map<string, number>();
+  const seenReasoningIds = new Set<string>();
   const contextMeta: ExternalContextMeta = {};
   let inferredTitle: string | undefined;
   let inferredCwd: string | undefined;
+  let hasCodexItemCompleted = false;
 
   const setCwd = (cand: string) => {
     if (!inferredCwd && cand.trim()) inferredCwd = cand.trim();
@@ -588,6 +1000,47 @@ export function parseExternalTranscript(
   };
 
   const pushToolCall = (meta: CanonicalToolEventPayload, timestamp?: string) => {
+    // Drop empty phase markers (e.g. update_running_summary with no extractable label)
+    if ((meta.category === 'phase' || meta.category === 'phase_fallback') && !meta.summary.trim()) {
+      return;
+    }
+    if (meta.callId && toolIndexByCallId.has(meta.callId)) {
+      const idx = toolIndexByCallId.get(meta.callId)!;
+      const target = messages[idx];
+      if (target?.toolMeta) {
+        const prevMeta = target.toolMeta;
+        const nextSummary =
+          meta.summary && meta.summary !== meta.toolName
+            ? meta.summary
+            : prevMeta.summary || meta.summary;
+        const merged: CanonicalToolEventPayload = {
+          ...prevMeta,
+          ...meta,
+          toolName:
+            prevMeta.toolName && prevMeta.toolName !== 'tool_result'
+              ? prevMeta.toolName
+              : meta.toolName,
+          category:
+            meta.category && meta.category !== 'other'
+              ? meta.category
+              : prevMeta.category,
+          summary: nextSummary,
+          command: meta.command || prevMeta.command,
+          filePath: meta.filePath || prevMeta.filePath,
+          outputPreview:
+            meta.category === 'wait' && !meta.isError
+              ? undefined
+              : meta.outputPreview || prevMeta.outputPreview,
+          isError: Boolean(meta.isError || prevMeta.isError),
+          additions: meta.additions ?? prevMeta.additions,
+          deletions: meta.deletions ?? prevMeta.deletions,
+        };
+        target.toolMeta = merged;
+        target.text = merged.summary;
+        if (timestamp && !target.timestamp) target.timestamp = timestamp;
+      }
+      return;
+    }
     const idx = messages.length;
     messages.push({
       role: 'tool',
@@ -605,12 +1058,17 @@ export function parseExternalTranscript(
       const idx = toolIndexByCallId.get(callId)!;
       const target = messages[idx];
       if (target?.toolMeta) {
+        const isQuietWait = target.toolMeta.category === 'wait' && !isError;
         target.toolMeta = {
           ...target.toolMeta,
-          outputPreview: outputPreview || target.toolMeta.outputPreview,
+          outputPreview: isQuietWait ? undefined : outputPreview || target.toolMeta.outputPreview,
           ...(isError ? { isError: true } : {}),
         };
       }
+      return;
+    }
+    // When item_completed is present, unmatched response_item outputs belong to skipped exec/wait V8 carriers
+    if (hasCodexItemCompleted) {
       return;
     }
     // Only emit standalone tool result if it has no matching call and carries concise non-empty info
@@ -627,6 +1085,346 @@ export function parseExternalTranscript(
           ...(isError ? { isError: true } : {}),
         },
       });
+    }
+  };
+
+  const handleCodexReasoningSummary = (rawTexts: string[], id?: string, timestamp?: string) => {
+    if (id) {
+      if (seenReasoningIds.has(id)) return;
+      seenReasoningIds.add(id);
+    }
+    const joined = rawTexts
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join('\n\n')
+      .trim();
+    if (!joined) return;
+    const redacted = redactSecrets(joined);
+    const lines = redacted
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const firstLine = lines[0] ?? '';
+    const boldMatch = redacted.match(/^\*\*([^*\n]{2,100})\*\*$/);
+    const isHeadlineOnly = Boolean(boldMatch) || (lines.length === 1 && firstLine.length <= 100);
+
+    if (isHeadlineOnly) {
+      const headline = (boldMatch?.[1] ?? firstLine.replace(/^\*\*|\*\*$/g, '').replace(/^[#>*\-\s]+/, '')).trim();
+      if (!headline) return;
+      // Ignore generic placeholder reasoning summaries
+      if (/^(?:waiting for response body|thinking\.{0,3}|思考中\.{0,3})$/i.test(headline)) return;
+      // Avoid repeating identical adjacent phase_fallback
+      const prev = messages[messages.length - 1];
+      if (prev?.role === 'tool' && prev.toolMeta?.category === 'phase_fallback' && prev.toolMeta.summary === headline) {
+        return;
+      }
+      pushToolCall(
+        {
+          toolName: 'reasoning_summary',
+          category: 'phase_fallback',
+          summary: headline,
+        },
+        timestamp,
+      );
+      return;
+    }
+
+    // Deduplicate identical recent multi-paragraph reasoning
+    for (let i = messages.length - 1; i >= Math.max(0, messages.length - 3); i--) {
+      const prev = messages[i];
+      if (prev.role === 'reasoning' && prev.text === redacted) return;
+    }
+    messages.push({
+      role: 'reasoning',
+      text: redacted.length > 16_000 ? `${redacted.slice(0, 16_000)}\n…(已截断)` : redacted,
+      timestamp,
+    });
+  };
+
+  const processCodexCompletedItem = (item: Record<string, unknown>, timestamp?: string) => {
+    const itemType = typeof item.type === 'string' ? item.type : '';
+    const itemId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : undefined;
+
+    if (itemType === 'UserMessage') {
+      const { text, images } = extractContentParts(item.content, contextMeta, setCwd);
+      if (text || images.length > 0) pushDialogue('user', text, timestamp, images);
+      return;
+    }
+
+    if (itemType === 'AgentMessage') {
+      // Async question delivery mirrors request_user_input_async function_call
+      if (item.delivery === 'async' && Array.isArray(item.questions) && itemId && toolIndexByCallId.has(itemId)) {
+        return;
+      }
+      const { text, images } = extractContentParts(item.content, contextMeta, setCwd);
+      if (text || images.length > 0) pushDialogue('assistant', text, timestamp, images);
+      return;
+    }
+
+    if (itemType === 'Reasoning') {
+      const texts: string[] = [];
+      if (Array.isArray(item.summary_text)) {
+        for (const s of item.summary_text) {
+          if (typeof s === 'string' && s.trim()) texts.push(s.trim());
+        }
+      }
+      if (texts.length === 0 && typeof item.text === 'string' && item.text.trim()) {
+        texts.push(item.text.trim());
+      }
+      handleCodexReasoningSummary(texts, itemId, timestamp);
+      return;
+    }
+
+    if (itemType === 'CommandExecution') {
+      const unwrapped = unwrapShellCommand(item.command, item.parsed_cmd ?? item.parsedCmd);
+      const rawOut = redactSecrets(
+        extractOutputText(item.aggregated_output ?? item.aggregatedOutput ?? item.output ?? '').trim(),
+      );
+      const cleanedOut = cleanToolOutputPreview(rawOut);
+      const exitCode =
+        typeof item.exit_code === 'number'
+          ? item.exit_code
+          : typeof item.exitCode === 'number'
+            ? item.exitCode
+            : undefined;
+      const status = typeof item.status === 'string' ? item.status.toLowerCase() : '';
+      const isErr = status === 'failed' || status === 'error' || status === 'declined' || (exitCode !== undefined && exitCode !== 0);
+
+      let summary = unwrapped.command ? collapseSingleLineCommand(unwrapped.command, 140) : '执行命令';
+      if (unwrapped.category === 'read' && unwrapped.filePath && !unwrapped.command) {
+        summary = `读取 · ${unwrapped.filePath}`;
+      } else if (unwrapped.category === 'search' && unwrapped.query && !unwrapped.command) {
+        summary = `搜索 · ${unwrapped.query}`;
+      }
+
+      pushToolCall(
+        {
+          toolName: 'exec_command',
+          category: unwrapped.category,
+          summary: redactSecrets(summary),
+          ...(itemId ? { callId: itemId } : {}),
+          ...(unwrapped.command ? { command: redactSecrets(unwrapped.command.slice(0, 600)) } : {}),
+          ...(unwrapped.filePath ? { filePath: unwrapped.filePath } : {}),
+          ...(cleanedOut ? { outputPreview: cleanedOut.length > 600 ? `${cleanedOut.slice(0, 600)}…` : cleanedOut } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(isErr ? { isError: true } : {}),
+        },
+        timestamp,
+      );
+      return;
+    }
+
+    if (itemType === 'FileChange') {
+      const rawChanges = item.changes;
+      let additions = 0;
+      let deletions = 0;
+      const paths: string[] = [];
+      const diffParts: string[] = [];
+
+      if (rawChanges && typeof rawChanges === 'object' && !Array.isArray(rawChanges)) {
+        for (const [rawPath, rawEntry] of Object.entries(rawChanges as Record<string, unknown>)) {
+          const fp = stripFileUri(rawPath);
+          if (fp) paths.push(fp);
+          if (rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry)) {
+            const entry = rawEntry as Record<string, unknown>;
+            const diffStr =
+              typeof entry.unified_diff === 'string'
+                ? entry.unified_diff
+                : typeof entry.diff === 'string'
+                  ? entry.diff
+                  : typeof entry.patch === 'string'
+                    ? entry.patch
+                    : '';
+            if (diffStr) {
+              const st = countDiffTextStats(diffStr);
+              additions += st.additions;
+              deletions += st.deletions;
+              if (diffParts.length < 2) diffParts.push(diffStr);
+            } else if (entry.type === 'add' && typeof entry.content === 'string') {
+              const lineCount = entry.content.split(/\r?\n/).length;
+              additions += lineCount;
+            }
+          }
+        }
+      } else if (Array.isArray(rawChanges)) {
+        for (const rawEntry of rawChanges) {
+          if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
+          const entry = rawEntry as Record<string, unknown>;
+          const rawPath =
+            typeof entry.path === 'string'
+              ? entry.path
+              : typeof entry.filePath === 'string'
+                ? entry.filePath
+                : typeof entry.file_path === 'string'
+                  ? entry.file_path
+                  : '';
+          if (rawPath) paths.push(stripFileUri(rawPath));
+          const diffStr =
+            typeof entry.unified_diff === 'string'
+              ? entry.unified_diff
+              : typeof entry.diff === 'string'
+                ? entry.diff
+                : typeof entry.patch === 'string'
+                  ? entry.patch
+                  : '';
+          if (diffStr) {
+            const st = countDiffTextStats(diffStr);
+            additions += st.additions;
+            deletions += st.deletions;
+            if (diffParts.length < 2) diffParts.push(diffStr);
+          }
+        }
+      }
+
+      const primaryPath = paths[0];
+      const status = typeof item.status === 'string' ? item.status.toLowerCase() : '';
+      const isErr = status === 'failed' || status === 'error' || status === 'declined';
+      const summary =
+        paths.length > 1
+          ? `修改 ${paths.length} 个文件 · ${compactPathBasename(primaryPath!)}`
+          : primaryPath
+            ? compactPathBasename(primaryPath)
+            : '修改文件';
+      const diffPreview = diffParts.join('\n').trim();
+      pushToolCall(
+        {
+          toolName: 'apply_patch',
+          category: 'edit',
+          summary: redactSecrets(summary),
+          ...(itemId ? { callId: itemId } : {}),
+          ...(primaryPath ? { filePath: primaryPath } : {}),
+          ...(diffPreview ? { outputPreview: redactSecrets(diffPreview.slice(0, 800)) } : {}),
+          ...(additions > 0 ? { additions } : {}),
+          ...(deletions > 0 ? { deletions } : {}),
+          ...(isErr ? { isError: true } : {}),
+        },
+        timestamp,
+      );
+      return;
+    }
+
+    if (itemType === 'McpToolCall') {
+      const server = typeof item.server === 'string' ? item.server.trim() : '';
+      const tool = typeof item.tool === 'string' ? item.tool.trim() : '';
+      const fullName = server === 'codex_app' && tool ? `mcp__codex_app__${tool}` : tool || server || 'mcp_tool';
+      const argsObj =
+        item.arguments && typeof item.arguments === 'object' && !Array.isArray(item.arguments)
+          ? (item.arguments as Record<string, unknown>)
+          : {};
+      const meta = buildToolMeta(fullName, argsObj, itemId);
+      const status = typeof item.status === 'string' ? item.status.toLowerCase() : '';
+      const resObj =
+        item.result && typeof item.result === 'object' && !Array.isArray(item.result)
+          ? (item.result as Record<string, unknown>)
+          : null;
+      const isErr = status === 'failed' || status === 'error' || resObj?.isError === true;
+
+      if (meta.category === 'phase') {
+        pushToolCall(meta, timestamp);
+        return;
+      }
+
+      if (meta.category === 'wait' && !isErr) {
+        pushToolCall(meta, timestamp);
+        return;
+      }
+
+      const rawOut = resObj ? redactSecrets(extractOutputText(resObj.content ?? resObj).trim()) : '';
+      const cleanedOut = cleanToolOutputPreview(rawOut);
+      pushToolCall(
+        {
+          ...meta,
+          ...(cleanedOut ? { outputPreview: cleanedOut.length > 600 ? `${cleanedOut.slice(0, 600)}…` : cleanedOut } : {}),
+          ...(isErr ? { isError: true } : {}),
+        },
+        timestamp,
+      );
+      return;
+    }
+
+    if (itemType === 'SubAgentActivity') {
+      const rawAgentPath = typeof item.agent_path === 'string' ? item.agent_path.trim() : '';
+      const agentName = rawAgentPath ? compactPathBasename(rawAgentPath) : '';
+      const kind = typeof item.kind === 'string' ? item.kind.toLowerCase() : '';
+      let summary = '子会话协同';
+      if (kind === 'started' || kind === 'spawned') {
+        summary = agentName ? `已创建子会话 · ${agentName}` : '已创建子会话';
+      } else if (kind === 'completed' || kind === 'finished') {
+        summary = agentName ? `子会话已完成 · ${agentName}` : '子会话已完成';
+      } else if (agentName) {
+        summary = `子会话协同 · ${agentName}`;
+      }
+      pushToolCall(
+        {
+          toolName: 'subagent_activity',
+          category: 'collab',
+          summary,
+          ...(itemId ? { callId: itemId } : {}),
+        },
+        timestamp,
+      );
+      return;
+    }
+
+    if (itemType === 'ImageView') {
+      const rawPath = typeof item.path === 'string' ? item.path.trim() : '';
+      const fp = rawPath ? stripFileUri(rawPath) : undefined;
+      pushToolCall(
+        {
+          toolName: 'view_image',
+          category: 'read',
+          summary: fp ? `查看图片 · ${compactPathBasename(fp)}` : '查看图片',
+          ...(itemId ? { callId: itemId } : {}),
+          ...(fp ? { filePath: fp } : {}),
+        },
+        timestamp,
+      );
+      return;
+    }
+
+    if (itemType === 'Extension') {
+      const kind = typeof item.kind === 'string' ? item.kind.toLowerCase() : '';
+      if (kind === 'web.search' || kind.includes('search')) {
+        const actionObj =
+          item.action && typeof item.action === 'object' && !Array.isArray(item.action)
+            ? (item.action as Record<string, unknown>)
+            : null;
+        const queryStr =
+          (typeof item.query === 'string' && item.query.trim()) ||
+          (actionObj && typeof actionObj.url === 'string' && actionObj.url.trim()) ||
+          '网页搜索';
+        pushToolCall(
+          {
+            toolName: 'web_search',
+            category: 'web',
+            summary: redactSecrets(queryStr.slice(0, 140)),
+            ...(itemId ? { callId: itemId } : {}),
+          },
+          timestamp,
+        );
+      }
+      return;
+    }
+
+    if (itemType === 'ContextCompaction') {
+      pushToolCall(
+        {
+          toolName: 'context_compaction',
+          category: 'other',
+          summary: '已压缩上下文',
+          ...(itemId ? { callId: itemId } : {}),
+        },
+        timestamp,
+      );
+      return;
+    }
+
+    if (itemType === 'FunctionCallOutput') {
+      const rawOut = redactSecrets(extractOutputText(item.output).trim());
+      const delegated = extractCodexDelegation(rawOut);
+      if (delegated) {
+        pushDialogue('user', delegated.formatted, timestamp);
+      }
     }
   };
 
@@ -723,10 +1521,46 @@ export function parseExternalTranscript(
           for (const tc of toolCalls) pushToolCall(tc, ts);
           for (const tr of toolResults) attachToolResult(tr.callId, tr.outputPreview, tr.isError);
         }
+      } else if (pType === 'reasoning') {
+        const rId = typeof payload.id === 'string' && payload.id.trim() ? payload.id.trim() : undefined;
+        const texts: string[] = [];
+        if (Array.isArray(payload.summary)) {
+          for (const entry of payload.summary) {
+            if (typeof entry === 'string' && entry.trim()) {
+              texts.push(entry.trim());
+            } else if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>).text === 'string') {
+              const t = String((entry as Record<string, unknown>).text).trim();
+              if (t) texts.push(t);
+            }
+          }
+        }
+        if (texts.length === 0 && typeof payload.text === 'string' && payload.text.trim()) {
+          texts.push(payload.text.trim());
+        }
+        handleCodexReasoningSummary(texts, rId, ts);
       } else if (pType === 'function_call' || pType === 'custom_tool_call') {
         const name = typeof payload.name === 'string' ? payload.name : 'tool';
+        const lowName = name.trim().toLowerCase();
+        // When Codex App emits authoritative item_completed records, skip internal V8 REPL carrier frames
+        if (hasCodexItemCompleted && (lowName === 'exec' || lowName === 'wait')) {
+          return;
+        }
         const callId = typeof payload.call_id === 'string' ? payload.call_id : undefined;
         const rawArgs = payload.arguments ?? payload.input;
+        // Fallback path: if a JS exec script calls update_running_summary AND another tool, emit phase first
+        if (
+          lowName === 'exec' &&
+          typeof rawArgs === 'string' &&
+          rawArgs.includes('update_running_summary')
+        ) {
+          const phaseMeta = humanizeCodexTool('mcp__codex_app__update_running_summary', {}, rawArgs);
+          const primaryMeta = buildToolMeta(name, rawArgs, callId);
+          if (phaseMeta && phaseMeta.summary && primaryMeta.category !== 'phase') {
+            pushToolCall(phaseMeta, ts);
+          }
+          pushToolCall(primaryMeta, ts);
+          return;
+        }
         pushToolCall(buildToolMeta(name, rawArgs, callId), ts);
       } else if (pType === 'function_call_output' || pType === 'custom_tool_call_output') {
         const callId = typeof payload.call_id === 'string' ? payload.call_id : undefined;
@@ -744,7 +1578,7 @@ export function parseExternalTranscript(
       return;
     }
 
-    // Codex event_msg (pure dialogue turns)
+    // Codex event_msg (dialogue turns, reasoning, and authoritative item_completed events)
     if (type === 'event_msg' && obj.payload && typeof obj.payload === 'object') {
       const payload = obj.payload as Record<string, unknown>;
       const pType = typeof payload.type === 'string' ? payload.type : '';
@@ -754,6 +1588,16 @@ export function parseExternalTranscript(
       } else if (pType === 'agent_message' && typeof payload.message === 'string') {
         const clean = sanitizeDialogueBlock(payload.message, contextMeta, setCwd);
         if (clean) pushDialogue('assistant', clean, ts);
+      } else if (pType === 'agent_reasoning') {
+        const rText =
+          typeof payload.text === 'string'
+            ? payload.text
+            : typeof payload.message === 'string'
+              ? payload.message
+              : '';
+        if (rText.trim()) handleCodexReasoningSummary([rText], undefined, ts);
+      } else if (pType === 'item_completed' && payload.item && typeof payload.item === 'object' && !Array.isArray(payload.item)) {
+        processCodexCompletedItem(payload.item as Record<string, unknown>, ts);
       }
       return;
     }
@@ -857,17 +1701,33 @@ export function parseExternalTranscript(
     }
   }
 
+  const records: Record<string, unknown>[] = [];
   for (const line of rawText.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
       const obj = JSON.parse(trimmed) as unknown;
       if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-        processRecord(obj as Record<string, unknown>);
+        const rec = obj as Record<string, unknown>;
+        records.push(rec);
+        if (
+          !hasCodexItemCompleted &&
+          rec.type === 'event_msg' &&
+          rec.payload &&
+          typeof rec.payload === 'object' &&
+          !Array.isArray(rec.payload) &&
+          (rec.payload as Record<string, unknown>).type === 'item_completed'
+        ) {
+          hasCodexItemCompleted = true;
+        }
       }
     } catch {
       // Ignore malformed/partial lines (e.g., if truncated)
     }
+  }
+
+  for (const rec of records) {
+    processRecord(rec);
   }
 
   void harness;

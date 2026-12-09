@@ -237,12 +237,25 @@
 
 /* 5. Historical Tool Groups, Reasoning Rows & Timeline Cards */
 .v3-tool-group-head {
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.45;
+  gap: 7px;
+}
+
+.v3-tool-group-head > .v3-tool-icon {
+  color: var(--quiet);
+  flex-shrink: 0;
 }
 
 .v3-tool-group-title {
   font-weight: 450;
+  color: var(--dim);
+}
+
+.v3-tool-group-head .v3-group-chev {
+  color: var(--quiet);
+  opacity: 0.72;
+  flex-shrink: 0;
 }
 
 .v3-tool-group-count {
@@ -257,19 +270,33 @@
 
 .v3-tool-row,
 .v3-reasoning-headline {
-  font-size: 12px;
-  line-height: 1.45;
+  font-size: 12.5px;
+  line-height: 1.5;
+  gap: 8px;
+}
+
+.v3-tool-row:disabled {
+  cursor: default;
+  opacity: 1;
+}
+
+.v3-tool-row:disabled:hover {
+  background: transparent;
+}
+
+.v3-tool-item.is-wait .v3-tool-summary {
+  color: var(--quiet);
 }
 
 .v3-tool-summary {
   font-family: var(--font-sans);
-  font-size: 12px;
+  font-size: 12.5px;
   font-variant-numeric: tabular-nums;
 }
 
 .v3-tool-summary.mono {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .v3-reasoning-pre {

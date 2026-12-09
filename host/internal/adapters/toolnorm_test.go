@@ -46,9 +46,28 @@ func TestNormalizeCodexJSExecInput(t *testing.T) {
 		t.Fatalf("unexpected js exec normalization: %+v", norm)
 	}
 
+	normPs, ok := NormalizeCodexItem(json.RawMessage(`{"item":{"id":"call_js_ps","type":"customToolCall","name":"exec","input":"await tools.exec_command({ cmd: \"$p='C:/Users/KSG/.codex/recall'; Get-Item $p\" });"}}`))
+	if !ok {
+		t.Fatalf("expected PowerShell customToolCall to normalize")
+	}
+	wantPs := "$p='C:/Users/KSG/.codex/recall'; Get-Item $p"
+	if normPs.Category != "command" || normPs.Command != wantPs || normPs.Summary != wantPs {
+		t.Fatalf("expected full PowerShell command without inner-quote truncation, got %+v", normPs)
+	}
+
 	normSummary, ok := NormalizeCodexItem(json.RawMessage(`{"item":{"id":"call_js_2","type":"customToolCall","name":"exec","input":"await mcp__codex_app__update_running_summary({ text: \"checking\" });"}}`))
-	if !ok || normSummary.Summary != "更新运行进度摘要" {
-		t.Fatalf("expected running summary label, got %+v", normSummary)
+	if !ok || normSummary.Category != "phase" || normSummary.Summary != "checking" {
+		t.Fatalf("expected phase running summary label 'checking', got %+v", normSummary)
+	}
+
+	normWaitThreads, ok := NormalizeCodexItem(json.RawMessage(`{"item":{"id":"call_js_3","type":"customToolCall","name":"exec","input":"await tools.mcp__codex_app__wait_threads({ targets: [] });"}}`))
+	if !ok || normWaitThreads.Category != "wait" || normWaitThreads.Summary != "已等待聊天" {
+		t.Fatalf("expected humanized wait_threads, got %+v", normWaitThreads)
+	}
+
+	normWaitCell, ok := NormalizeCodexItem(json.RawMessage(`{"item":{"id":"call_wait_1","type":"functionCall","name":"wait","arguments":"{\"cell_id\":\"1014\",\"yield_time_ms\":55000}"}}`))
+	if !ok || normWaitCell.Category != "wait" || normWaitCell.Summary != "已等待聊天" {
+		t.Fatalf("expected humanized wait cell_id, got %+v", normWaitCell)
 	}
 }
 

@@ -36,7 +36,6 @@ import {
   extractClientCodexDelegation,
   isLegacyBootstrapNoise,
   normalizeLiveToolEvent,
-  TOOL_CATEGORY_META,
 } from '../../lib/modelCatalog';
 import type { CloudWSClient } from '../../lib/ws';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
@@ -126,6 +125,8 @@ export type TimelineBlock =
       categoryCounts: Record<string, number>;
       errorCount: number;
       hasError: boolean;
+      phaseTitle?: string;
+      phaseCompletedTitle?: string;
     }
   | {
       type: 'error';
@@ -186,9 +187,31 @@ function formatByteSize(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function ClockTraceIcon({ size = 13, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="9" />
+      <polyline points="12 7 12 12 15.5 14" />
+    </svg>
+  );
+}
+
 function ToolCategoryIcon({ kind, category }: { kind: 'tool' | 'reasoning'; category?: string }) {
   if (kind === 'reasoning') return <BrainIcon size={13} className="v3-tool-icon" />;
   const cat = (category ?? 'other').toLowerCase();
+  if (cat === 'wait') return <ClockTraceIcon size={13} className="v3-tool-icon" />;
+  if (cat === 'collab') return <LayersIcon size={13} className="v3-tool-icon" />;
   if (cat === 'read') return <FileTextIcon size={13} className="v3-tool-icon" />;
   if (cat === 'edit' || cat === 'write') return <FilePenIcon size={13} className="v3-tool-icon" />;
   if (cat === 'command' || cat === 'exec') return <TerminalIcon size={13} className="v3-tool-icon" />;
@@ -223,6 +246,7 @@ function coalesceBlocks(raw: RawTimelineEntry[]): TimelineBlock[] {
   const out: TimelineBlock[] = [];
   let pendingTools: TimelineToolEntry[] = [];
   let pendingReasonings: TimelineToolEntry[] = [];
+  let activePhase: { title: string; completedTitle?: string; explicit: boolean } | null = null;
 
   const flushReasonings = () => {
     if (pendingReasonings.length === 0) return;
@@ -245,8 +269,11 @@ function coalesceBlocks(raw: RawTimelineEntry[]): TimelineBlock[] {
   };
 
   const flushTools = () => {
-    if (pendingTools.length === 0) return;
-    if (pendingTools.length === 1) {
+    if (pendingTools.length === 0) {
+      activePhase = null;
+      return;
+    }
+    if (pendingTools.length === 1 && !activePhase?.explicit) {
       out.push({
         type: 'tool_single',
         id: `ts-${pendingTools[0]!.id}`,
@@ -267,14 +294,35 @@ function coalesceBlocks(raw: RawTimelineEntry[]): TimelineBlock[] {
         categoryCounts,
         errorCount,
         hasError: errorCount > 0,
+        ...(activePhase?.title
+          ? {
+              phaseTitle: activePhase.title,
+              phaseCompletedTitle: activePhase.completedTitle || activePhase.title,
+            }
+          : {}),
       });
     }
     pendingTools = [];
+    activePhase = null;
   };
 
   for (const entry of raw) {
     if (entry.type === 'tool_raw') {
-      if (entry.item.kind === 'reasoning') {
+      const toolCat = entry.item.toolMeta?.category;
+      if (toolCat === 'phase') {
+        flushReasonings();
+        flushTools();
+        const title = (entry.item.toolMeta?.summary || entry.item.text || '').trim();
+        const completed = (entry.item.toolMeta?.outputPreview || title).trim();
+        if (title) {
+          activePhase = { title, completedTitle: completed || title, explicit: true };
+        }
+      } else if (toolCat === 'phase_fallback') {
+        const title = (entry.item.toolMeta?.summary || entry.item.text || '').trim();
+        if (title && !activePhase?.explicit) {
+          activePhase = { title, completedTitle: title, explicit: false };
+        }
+      } else if (entry.item.kind === 'reasoning') {
         flushTools();
         pendingReasonings.push(entry.item);
       } else {
@@ -284,6 +332,7 @@ function coalesceBlocks(raw: RawTimelineEntry[]): TimelineBlock[] {
     } else {
       flushReasonings();
       flushTools();
+      activePhase = null;
       out.push(entry);
     }
   }
@@ -962,10 +1011,6 @@ function ToolStepRow({
   const [diffCopied, setDiffCopied] = useState(false);
 
   const meta = item.toolMeta;
-  const cat =
-    item.kind === 'reasoning'
-      ? { label: '思考', icon: '◌' }
-      : (TOOL_CATEGORY_META[meta?.category ?? 'other'] ?? TOOL_CATEGORY_META.other);
   const reasoningDuration =
     item.kind === 'reasoning'
       ? formatDurationBetween(item.timestamp, item.endTimestamp)
@@ -976,6 +1021,12 @@ function ToolStepRow({
     item.kind === 'reasoning'
       ? reasoningHeadline || '思考过程'
       : meta?.summary || item.text || meta?.toolName || '工具执行';
+  const isQuietWait = meta?.category === 'wait' && !item.isError;
+  const isCodeSummary =
+    meta?.category === 'command' ||
+    meta?.category === 'exec' ||
+    Boolean(meta?.command) ||
+    (meta?.category !== 'wait' && meta?.category !== 'collab' && /^[\x20-\x7E…]+$/.test(summary));
   const detailSeq = meta?.detailEventSeq ?? item.eventSeq;
   const needsLazyFetch = Boolean(isExpanded && meta?.outputOmitted && taskId && detailSeq !== undefined && !lazyDetail);
 
@@ -1017,15 +1068,17 @@ function ToolStepRow({
     return unsub;
   }, [isExpanded, isRunning, ws, taskId, meta?.callId]);
 
-  const hasBody = Boolean(
-    item.kind === 'reasoning' ||
-      meta?.command ||
-      meta?.filePath ||
-      meta?.outputPreview ||
-      meta?.outputOmitted ||
-      liveStreamText ||
-      lazyDetail,
-  );
+  const hasBody =
+    !isQuietWait &&
+    Boolean(
+      item.kind === 'reasoning' ||
+        meta?.command ||
+        meta?.filePath ||
+        meta?.outputPreview ||
+        meta?.outputOmitted ||
+        liveStreamText ||
+        lazyDetail,
+    );
 
   const displayedOutput =
     item.kind === 'reasoning'
@@ -1085,20 +1138,17 @@ function ToolStepRow({
   }
 
   return (
-    <div className={`v3-tool-item ${item.isError ? 'is-error' : ''}`}>
+    <div className={`v3-tool-item ${item.isError ? 'is-error' : ''} ${isQuietWait ? 'is-wait' : ''}`}>
       <button
         type="button"
         className="v3-tool-row"
         disabled={!hasBody}
         onClick={handleToggle}
-        aria-expanded={isExpanded}
+        aria-expanded={hasBody ? isExpanded : undefined}
       >
         <ToolCategoryIcon kind={item.kind} category={meta?.category} />
-        <span className={`v3-tool-kind ${item.isError ? 'err' : ''}`}>
-          {cat.label}
-        </span>
         <span
-          className={`v3-tool-summary ${/^[\x20-\x7E]+$/.test(summary) ? 'mono' : ''}`}
+          className={`v3-tool-summary ${isCodeSummary ? 'mono' : ''}`}
           title={summary}
         >
           {summary}
@@ -1216,10 +1266,26 @@ function SemanticToolGroup({
 }) {
   const [open, setOpen] = useState(block.hasError);
   const isOpen = forceExpand || open;
+  const phaseHeadline = block.phaseTitle
+    ? isLiveTrailing && isRunning
+      ? block.phaseTitle
+      : block.phaseCompletedTitle || block.phaseTitle
+    : null;
   const naturalSentence = useMemo(
     () => buildNaturalToolGroupSentence(block.items, { live: isLiveTrailing }),
     [block.items, isLiveTrailing],
   );
+  const primaryCategory = useMemo(() => {
+    const c = block.categoryCounts;
+    if (c.command) return 'command';
+    if (c.edit || c.write) return 'edit';
+    if (c.read) return 'read';
+    if (c.search) return 'search';
+    if (c.web) return 'web';
+    if (c.wait) return 'wait';
+    if (c.collab) return 'collab';
+    return block.items[0]?.toolMeta?.category;
+  }, [block.categoryCounts, block.items]);
   const groupDiffStats = useMemo(() => {
     let add = 0;
     let del = 0;
@@ -1241,9 +1307,10 @@ function SemanticToolGroup({
         }}
         aria-expanded={isOpen}
       >
-        <ChevronRightIcon size={12} className={`v3-chev-svg ${isOpen ? 'open' : ''}`} />
-        <span className="v3-tool-group-title">{naturalSentence}</span>
-        <span className="v3-tool-group-count">· {block.items.length} 步</span>
+        <ToolCategoryIcon kind="tool" category={primaryCategory} />
+        <span className="v3-tool-group-title">{phaseHeadline || naturalSentence}</span>
+        {!phaseHeadline && <span className="v3-tool-group-count">· {block.items.length} 步</span>}
+        <ChevronRightIcon size={12} className={`v3-chev-svg v3-group-chev ${isOpen ? 'open' : ''}`} />
         <span className="v3-tool-group-right">
           {(groupDiffStats.add > 0 || groupDiffStats.del > 0) && (
             <span className="v3-diff-stat mono">
@@ -1858,6 +1925,7 @@ export function ConversationTimeline({
       } else if (b.type === 'tool_single' && b.item.kind === 'reasoning' && b.item.text) {
         lastReasoning = b.item.text;
       } else if (b.type === 'tool_group') {
+        if (b.phaseTitle) lastReasoning = b.phaseTitle;
         for (const it of b.items) {
           if (it.kind === 'reasoning' && it.text) lastReasoning = it.text;
         }

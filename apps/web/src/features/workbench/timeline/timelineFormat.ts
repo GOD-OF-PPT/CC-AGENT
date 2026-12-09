@@ -95,6 +95,8 @@ export function buildNaturalToolGroupSentence(
       return `${opts.live ? '正在检索' : '检索'} ${target}`;
     }
     if (cat === 'web') return `${opts.live ? '正在搜索网页' : '搜索网页'} ${target}`;
+    if (cat === 'wait') return opts.live ? '正在等待聊天…' : (meta?.summary || '已等待聊天');
+    if (cat === 'collab') return meta?.summary || (opts.live ? '正在协同子会话…' : '已协同子会话');
     return target;
   }
 
@@ -105,6 +107,8 @@ export function buildNaturalToolGroupSentence(
   let commandCount = 0;
   let searchCount = 0;
   let webCount = 0;
+  let waitCount = 0;
+  let collabCount = 0;
   let otherCount = 0;
 
   for (const item of toolItems) {
@@ -123,6 +127,10 @@ export function buildNaturalToolGroupSentence(
       searchCount++;
     } else if (cat === 'web') {
       webCount++;
+    } else if (cat === 'wait') {
+      waitCount++;
+    } else if (cat === 'collab') {
+      collabCount++;
     } else {
       otherCount++;
     }
@@ -130,6 +138,19 @@ export function buildNaturalToolGroupSentence(
 
   const readTotal = readFiles.size + readFallback;
   const editTotal = editFiles.size + editFallback;
+  if (
+    waitCount > 0 &&
+    readTotal === 0 &&
+    editTotal === 0 &&
+    searchCount === 0 &&
+    commandCount === 0 &&
+    webCount === 0 &&
+    collabCount === 0 &&
+    otherCount === 0
+  ) {
+    return opts.live ? '正在等待聊天…' : '已等待聊天';
+  }
+
   const clauses: string[] = [];
 
   if (readTotal > 0) clauses.push(`读取 ${readTotal} 个文件`);
@@ -137,6 +158,8 @@ export function buildNaturalToolGroupSentence(
   if (searchCount > 0) clauses.push(`检索 ${searchCount} 次`);
   if (commandCount > 0) clauses.push(`执行 ${commandCount} 条命令`);
   if (webCount > 0) clauses.push(`网页搜索 ${webCount} 次`);
+  if (collabCount > 0) clauses.push(`协同子会话 ${collabCount} 次`);
+  if (waitCount > 0) clauses.push(`等待聊天 ${waitCount} 次`);
   if (otherCount > 0) clauses.push(`调用 ${otherCount} 个工具`);
 
   if (clauses.length === 0) {

@@ -62,10 +62,318 @@ func countDiffLineStats(diff string) (additions int64, deletions int64) {
 }
 
 var (
-	jsCmdRe  = regexp.MustCompile(`(?:cmd|command|CommandLine)\s*:\s*["'\x60]([^"'\x60\r\n]{2,200})["'\x60]`)
-	jsPathRe = regexp.MustCompile(`(?:file_path|filePath|path|target_file)\s*:\s*["'\x60]([^"'\x60\r\n]{2,180})["'\x60]`)
-	jsMcpRe  = regexp.MustCompile(`\b(mcp__[a-zA-Z0-9_]+)\b`)
+	jsMcpRe   = regexp.MustCompile(`\b(mcp__[a-zA-Z0-9_]+)\b`)
+	jsPropKey = regexp.MustCompile(`(?:^|[{,\s(])["']?([a-zA-Z0-9_]+)["']?\s*:\s*`)
 )
+
+func scanJSStringLiteral(src string, quoteIdx int, maxChars int) (string, int, bool) {
+	if quoteIdx < 0 || quoteIdx >= len(src) {
+		return "", quoteIdx, false
+	}
+	quote := src[quoteIdx]
+	if quote != '"' && quote != '\'' && quote != '`' {
+		return "", quoteIdx, false
+	}
+	var b strings.Builder
+	limit := len(src)
+	if quoteIdx+1+maxChars < limit {
+		limit = quoteIdx + 1 + maxChars
+	}
+	for i := quoteIdx + 1; i < limit; i++ {
+		ch := src[i]
+		if ch == '\\' && i+1 < limit {
+			next := src[i+1]
+			switch next {
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				// drop CR
+			case 't':
+				b.WriteByte('\t')
+			default:
+				b.WriteByte(next)
+			}
+			i++
+			continue
+		}
+		if ch == quote {
+			return b.String(), i, true
+		}
+		b.WriteByte(ch)
+	}
+	return "", quoteIdx, false
+}
+
+func extractJSQuotedProp(src string, keys ...string) string {
+	if src == "" || len(keys) == 0 {
+		return ""
+	}
+	keySet := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		keySet[k] = struct{}{}
+	}
+	matches := jsPropKey.FindAllStringSubmatchIndex(src, -1)
+	for _, loc := range matches {
+		if len(loc) < 4 {
+			continue
+		}
+		key := src[loc[2]:loc[3]]
+		if _, ok := keySet[key]; !ok {
+			continue
+		}
+		valStart := loc[1]
+		if valStart >= len(src) {
+			continue
+		}
+		if val, _, ok := scanJSStringLiteral(src, valStart, 8000); ok {
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func extractJSStringArrayFirstTwo(src string, key string) (string, string) {
+	if src == "" || key == "" {
+		return "", ""
+	}
+	matches := jsPropKey.FindAllStringSubmatchIndex(src, -1)
+	for _, loc := range matches {
+		if len(loc) < 4 || src[loc[2]:loc[3]] != key {
+			continue
+		}
+		i := loc[1]
+		if i >= len(src) || src[i] != '[' {
+			continue
+		}
+		i++
+		var found []string
+		limit := len(src)
+		if i+1000 < limit {
+			limit = i + 1000
+		}
+		for i < limit && len(found) < 2 {
+			ch := src[i]
+			if ch == ']' {
+				break
+			}
+			if ch == '"' || ch == '\'' || ch == '`' {
+				val, endIdx, ok := scanJSStringLiteral(src, i, 300)
+				if !ok {
+					break
+				}
+				if trimmed := strings.TrimSpace(val); trimmed != "" {
+					found = append(found, trimmed)
+				}
+				i = endIdx + 1
+				continue
+			}
+			i++
+		}
+		if len(found) == 1 {
+			return found[0], ""
+		}
+		if len(found) >= 2 {
+			return found[0], found[1]
+		}
+	}
+	return "", ""
+}
+
+func collapseSingleLineCommand(cmd string, maxRunes int) string {
+	fields := strings.Fields(strings.ReplaceAll(cmd, "\r\n", "\n"))
+	single := strings.Join(fields, " ")
+	return truncateText(single, maxRunes)
+}
+
+func unwrapCodexCommand(item map[string]any) string {
+	if rawParsed, ok := item["parsed_cmd"]; ok {
+		if s := unwrapParsedCmd(rawParsed); s != "" {
+			return s
+		}
+	}
+	if rawParsed, ok := item["parsedCmd"]; ok {
+		if s := unwrapParsedCmd(rawParsed); s != "" {
+			return s
+		}
+	}
+	if rawCmd, ok := item["command"]; ok {
+		switch v := rawCmd.(type) {
+		case string:
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		case []any:
+			parts := make([]string, 0, len(v))
+			for _, elem := range v {
+				s := fmt.Sprintf("%v", elem)
+				if s != "" {
+					parts = append(parts, s)
+				}
+			}
+			if len(parts) >= 3 && isShellBinary(parts[0]) {
+				for i := 1; i < len(parts)-1; i++ {
+					flag := strings.ToLower(parts[i])
+					if flag == "-c" || flag == "-lc" || flag == "-ic" || flag == "-command" || flag == "/c" || flag == "/k" {
+						return strings.TrimSpace(strings.Join(parts[i+1:], " "))
+					}
+				}
+			}
+			if len(parts) > 0 {
+				return strings.TrimSpace(strings.Join(parts, " "))
+			}
+		}
+	}
+	return extractMapField(item, "cmd")
+}
+
+func isShellBinary(bin string) bool {
+	low := strings.ToLower(strings.TrimSpace(bin))
+	low = strings.TrimSuffix(low, ".exe")
+	if idx := strings.LastIndexAny(low, `/\`); idx >= 0 {
+		low = low[idx+1:]
+	}
+	switch low {
+	case "sh", "bash", "zsh", "fish", "pwsh", "powershell", "cmd":
+		return true
+	default:
+		return false
+	}
+}
+
+func unwrapParsedCmd(raw any) string {
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		return strings.TrimSpace(extractMapField(v, "cmd", "command"))
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, elem := range v {
+			switch item := elem.(type) {
+			case string:
+				if t := strings.TrimSpace(item); t != "" {
+					parts = append(parts, t)
+				}
+			case map[string]any:
+				if t := strings.TrimSpace(extractMapField(item, "cmd", "command")); t != "" {
+					parts = append(parts, t)
+				}
+			}
+		}
+		return strings.Join(parts, " && ")
+	default:
+		return ""
+	}
+}
+
+func humanizeCodexToolName(rawName string, argsMap map[string]any, rawInput string) (category, summary, outputPreview string, ok bool) {
+	low := strings.ToLower(strings.TrimSpace(rawName))
+	shortName := strings.TrimPrefix(low, "mcp__codex_app__")
+	shortName = strings.TrimPrefix(shortName, "codex_app.")
+	shortName = strings.TrimPrefix(shortName, "codex_app:")
+
+	switch shortName {
+	case "update_running_summary":
+		var active, completed string
+		if argsMap != nil {
+			if rawLabels, exists := argsMap["labels"].([]any); exists {
+				var strs []string
+				for _, l := range rawLabels {
+					if s, ok := l.(string); ok && strings.TrimSpace(s) != "" {
+						strs = append(strs, strings.TrimSpace(s))
+					}
+				}
+				if len(strs) > 0 {
+					active = strs[0]
+					if len(strs) > 1 {
+						completed = strs[1]
+					}
+				}
+			}
+			if active == "" {
+				active = extractMapField(argsMap, "summary", "text", "label")
+			}
+		}
+		if active == "" && strings.Contains(rawInput, "update_running_summary") {
+			idx := strings.Index(rawInput, "update_running_summary")
+			slice := rawInput[idx:]
+			if len(slice) > 600 {
+				slice = slice[:600]
+			}
+			active, completed = extractJSStringArrayFirstTwo(slice, "labels")
+			if active == "" {
+				active = extractJSQuotedProp(slice, "summary", "text", "label")
+			}
+		}
+		if active == "" {
+			active = "更新运行进度摘要"
+		}
+		outPrev := ""
+		if completed != "" && completed != active {
+			outPrev = redact.String(completed)
+		}
+		return "phase", redact.String(active), outPrev, true
+
+	case "wait_threads", "wait_agent":
+		return "wait", "已等待聊天", "", true
+
+	case "wait":
+		hasCell := false
+		if argsMap != nil {
+			if _, ok1 := argsMap["cell_id"]; ok1 {
+				hasCell = true
+			}
+			if _, ok2 := argsMap["yield_time_ms"]; ok2 {
+				hasCell = true
+			}
+			if _, ok3 := argsMap["session_id"]; ok3 {
+				hasCell = true
+			}
+		}
+		if hasCell || strings.Contains(rawInput, "cell_id") || strings.Contains(rawInput, "yield_time_ms") {
+			return "wait", "已等待聊天", "", true
+		}
+
+	case "sleep":
+		return "wait", "已等待", "", true
+
+	case "send_message_to_thread", "send_message", "followup_task", "send_input":
+		target := ""
+		if argsMap != nil {
+			target = extractMapField(argsMap, "target", "agent", "task_name", "name")
+		}
+		if target != "" && len(target) <= 60 && !strings.Contains(target, " ") {
+			return "collab", "已向子会话发送消息 · " + strings.TrimPrefix(target, "/root/"), "", true
+		}
+		return "collab", "已向子会话发送消息", "", true
+
+	case "spawn_agent", "create_thread":
+		label := ""
+		if argsMap != nil {
+			label = extractMapField(argsMap, "task_name", "title", "name")
+		}
+		if label != "" {
+			return "collab", "已创建子会话 · " + truncateText(label, 60), "", true
+		}
+		return "collab", "已创建子会话", "", true
+
+	case "interrupt_agent":
+		return "collab", "已中断子会话", "", true
+	case "close_agent":
+		return "collab", "已关闭子会话", "", true
+	case "read_thread":
+		return "read", "已读取子会话", "", true
+	case "list_threads", "list_archived_threads", "list_agents":
+		return "read", "已查看会话列表", "", true
+	case "handoff_thread", "get_handoff_status":
+		return "collab", "已请求会话交接", "", true
+	case "list_projects":
+		return "read", "已查看项目列表", "", true
+	}
+	return "", "", "", false
+}
 
 func classifyToolCategory(name string) string {
 	low := strings.ToLower(strings.TrimSpace(name))
@@ -91,10 +399,11 @@ func classifyToolCategory(name string) string {
 
 func truncateText(s string, max int) string {
 	s = strings.TrimSpace(s)
-	if len(s) <= max {
+	runes := []rune(s)
+	if len(runes) <= max {
 		return s
 	}
-	return s[:max] + "…"
+	return string(runes[:max]) + "…"
 }
 
 func extractMapField(m map[string]any, keys ...string) string {
@@ -143,12 +452,15 @@ func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload
 	if toolName == "" {
 		toolName = itemType
 	}
-	cmd := redact.String(extractMapField(item, "command", "parsedCmd", "cmd"))
+	cmd := redact.String(unwrapCodexCommand(item))
 	filePath := extractMapField(item, "filePath", "file_path", "path")
-	output := redact.String(extractMapField(item, "aggregatedOutput", "output", "stdout", "result", "text"))
+	output := redact.String(extractMapField(item, "aggregatedOutput", "aggregated_output", "output", "stdout", "result", "text"))
 
 	var exitCode *int64
 	if rawExit, ok := item["exitCode"].(float64); ok {
+		v := int64(rawExit)
+		exitCode = &v
+	} else if rawExit, ok := item["exit_code"].(float64); ok {
 		v := int64(rawExit)
 		exitCode = &v
 	}
@@ -160,20 +472,59 @@ func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload
 		isErr = true
 	}
 
+	rawInput := extractMapField(item, "input", "arguments")
+	var argsMap map[string]any
+	if rawArgsMap, ok := item["arguments"].(map[string]any); ok {
+		argsMap = rawArgsMap
+	} else if rawInput != "" && strings.HasPrefix(strings.TrimSpace(rawInput), "{") {
+		_ = json.Unmarshal([]byte(rawInput), &argsMap)
+	}
+
 	category := classifyToolCategory(toolName)
 	summary := toolName
-	if cmd == "" {
-		if rawInput := extractMapField(item, "input", "arguments"); rawInput != "" {
-			if m := jsCmdRe.FindStringSubmatch(rawInput); len(m) > 1 {
-				cmd = redact.String(strings.TrimSpace(m[1]))
+	if hCat, hSum, hOut, hOk := humanizeCodexToolName(toolName, argsMap, rawInput); hOk {
+		category = hCat
+		summary = hSum
+		if hCat == "phase" && hOut != "" {
+			output = hOut
+		} else if hCat == "wait" && !isErr {
+			output = ""
+		}
+	} else if cmd == "" && rawInput != "" {
+		if extractedCmd := extractJSQuotedProp(rawInput, "cmd", "command", "CommandLine"); extractedCmd != "" {
+			cmd = redact.String(extractedCmd)
+		} else {
+			mcpMatches := jsMcpRe.FindAllStringSubmatch(rawInput, -1)
+			var primaryMcp string
+			for _, m := range mcpMatches {
+				if len(m) > 1 && m[1] != "mcp__codex_app__update_running_summary" {
+					primaryMcp = m[1]
+					break
+				}
+			}
+			if primaryMcp != "" {
+				if hCat, hSum, hOut, hOk := humanizeCodexToolName(primaryMcp, argsMap, rawInput); hOk {
+					category = hCat
+					summary = hSum
+					if hCat == "wait" && !isErr {
+						output = ""
+					} else if hOut != "" {
+						output = hOut
+					}
+				} else {
+					category = "mcp"
+					summary = primaryMcp
+				}
 			} else if strings.Contains(rawInput, "mcp__codex_app__update_running_summary") {
-				category = "other"
-				summary = "更新运行进度摘要"
-			} else if m := jsMcpRe.FindStringSubmatch(rawInput); len(m) > 1 {
-				category = "mcp"
-				summary = m[1]
-			} else if m := jsPathRe.FindStringSubmatch(rawInput); len(m) > 1 && filePath == "" {
-				filePath = strings.TrimSpace(m[1])
+				if hCat, hSum, hOut, hOk := humanizeCodexToolName("mcp__codex_app__update_running_summary", argsMap, rawInput); hOk {
+					category = hCat
+					summary = hSum
+					if hOut != "" {
+						output = hOut
+					}
+				}
+			} else if extractedPath := extractJSQuotedProp(rawInput, "file_path", "filePath", "path", "target_file"); extractedPath != "" && filePath == "" {
+				filePath = extractedPath
 			}
 		}
 	}
@@ -192,30 +543,51 @@ func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload
 						filePath = p
 					}
 				}
-				if diffStr := extractMapField(cm, "diff", "patch"); diffStr != "" {
+				if diffStr := extractMapField(cm, "unified_diff", "diff", "patch"); diffStr != "" {
 					a, d := countDiffLineStats(diffStr)
 					additions += a
 					deletions += d
 				}
 			}
+		} else if rawChangesMap, ok := item["changes"].(map[string]any); ok {
+			for p, rawEntry := range rawChangesMap {
+				if filePath == "" && strings.TrimSpace(p) != "" {
+					filePath = strings.TrimSpace(p)
+				}
+				if cm, ok := rawEntry.(map[string]any); ok {
+					if diffStr := extractMapField(cm, "unified_diff", "diff", "patch"); diffStr != "" {
+						a, d := countDiffLineStats(diffStr)
+						additions += a
+						deletions += d
+					} else if strings.ToLower(extractMapField(cm, "type")) == "add" {
+						if c := extractMapField(cm, "content"); c != "" {
+							additions += countTextLines(c)
+						}
+					}
+				}
+			}
 		}
 		if additions == 0 && deletions == 0 {
-			if diffStr := extractMapField(item, "diff", "patch"); diffStr != "" {
+			if diffStr := extractMapField(item, "unified_diff", "diff", "patch"); diffStr != "" {
 				additions, deletions = countDiffLineStats(diffStr)
 			}
 		}
 	}
 
 	if cmd != "" {
-		summary = truncateText(cmd, 140)
+		summary = collapseSingleLineCommand(cmd, 140)
 		category = "command"
-	} else if filePath != "" {
+	} else if filePath != "" && category != "phase" && category != "wait" {
 		summary = truncateText(filePath, 140)
 	} else if lowType == "imagegeneration" || lowType == "image_generation" {
 		summary = "生成图像产物"
 		if p := extractMapField(item, "savedPath"); p != "" {
 			filePath = p
 		}
+	}
+
+	if category == "wait" && !isErr {
+		output = ""
 	}
 
 	return protocol.CanonicalToolEventPayload{

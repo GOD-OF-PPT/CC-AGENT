@@ -80,6 +80,18 @@ describe('timelineFormat helpers (P0/P1)', () => {
       { live: true },
     );
     expect(live).toBe('正在读取 1 个文件并执行 1 条命令…');
+
+    const waitOnly = buildNaturalToolGroupSentence([
+      { kind: 'tool', text: '已等待聊天', toolMeta: { toolName: 'wait_threads', category: 'wait', summary: '已等待聊天' } },
+      { kind: 'tool', text: '已等待聊天', toolMeta: { toolName: 'wait_threads', category: 'wait', summary: '已等待聊天' } },
+    ]);
+    expect(waitOnly).toBe('已等待聊天');
+
+    const waitAndCmd = buildNaturalToolGroupSentence([
+      { kind: 'tool', text: '已等待聊天', toolMeta: { toolName: 'wait_threads', category: 'wait', summary: '已等待聊天' } },
+      { kind: 'tool', text: 'ls', toolMeta: { toolName: 'exec_command', category: 'command', summary: 'ls' } },
+    ]);
+    expect(waitAndCmd).toBe('已执行 1 条命令并等待聊天 1 次');
   });
 
   it('extracts unified diff and JSON edit hunks for inline rendering', () => {

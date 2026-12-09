@@ -518,4 +518,63 @@ describe('ConversationTimeline semantic tool grouping & 4-tier Zen filtering', (
       'hist-m-ext:0:11',
     ]);
   });
+
+  it('attaches Codex update_running_summary phase and phase_fallback headlines onto tool_group without emitting meta steps or splitting stretches', () => {
+    const blocks = buildTimelineBlocks({
+      harness: 'codex',
+      importedHistory: [
+        { id: 'm1', role: 'assistant', text: '可以。第 47 项现有工作继续推进。' },
+        {
+          id: 'p1',
+          role: 'tool',
+          text: '给出可落地的提速方案',
+          toolMeta: {
+            toolName: 'update_running_summary',
+            category: 'phase',
+            summary: '给出可落地的提速方案',
+            outputPreview: '给出可落地的提速方案',
+          },
+        },
+        {
+          id: 'w1',
+          role: 'tool',
+          text: '已等待聊天',
+          toolMeta: { toolName: 'mcp__codex_app__wait_threads', category: 'wait', summary: '已等待聊天' },
+        },
+        {
+          id: 'pf1',
+          role: 'tool',
+          text: '中间小标题',
+          toolMeta: { toolName: 'reasoning_summary', category: 'phase_fallback', summary: '中间小标题' },
+        },
+        {
+          id: 'c1',
+          role: 'tool',
+          text: "$p='C:/Users/KSG/.codex/recall-materials/47-clubs'",
+          toolMeta: {
+            toolName: 'exec_command',
+            category: 'command',
+            summary: "$p='C:/Users/KSG/.codex/recall-materials/47-clubs'",
+            command: "$p='C:/Users/KSG/.codex/recall-materials/47-clubs'",
+          },
+        },
+      ],
+    });
+
+    expect(blocks.map((b) => b.type)).toEqual(['message', 'tool_group']);
+    const group = blocks[1];
+    expect(group).toMatchObject({
+      type: 'tool_group',
+      phaseTitle: '给出可落地的提速方案',
+      phaseCompletedTitle: '给出可落地的提速方案',
+      categoryCounts: { wait: 1, command: 1 },
+    });
+    if (group?.type === 'tool_group') {
+      expect(group.items).toHaveLength(2);
+      expect(group.items.map((it) => it.toolMeta?.summary)).toEqual([
+        '已等待聊天',
+        "$p='C:/Users/KSG/.codex/recall-materials/47-clubs'",
+      ]);
+    }
+  });
 });

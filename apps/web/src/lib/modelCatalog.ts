@@ -25,6 +25,8 @@ export const TOOL_CATEGORY_META: Record<string, { label: string; icon: string }>
   read: { label: '读取', icon: '' },
   edit: { label: '修改', icon: '' },
   search: { label: '搜索', icon: '' },
+  wait: { label: '等待', icon: '' },
+  collab: { label: '协同', icon: '' },
   plan: { label: '计划', icon: '' },
   question: { label: '提问', icon: '' },
   mcp: { label: 'MCP', icon: '' },
