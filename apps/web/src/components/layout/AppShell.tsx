@@ -135,6 +135,9 @@ export function AppShell({
   onLogout,
   children,
 }: AppShellProps) {
+  const [isMobileViewport, setIsMobileViewport] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth <= 860,
+  );
   const [internalCollapsed, setInternalCollapsed] = useState(
     () => typeof window !== 'undefined' && window.innerWidth <= 860,
   );
@@ -143,6 +146,27 @@ export function AppShell({
     if (onToggleSidebarCollapsed) onToggleSidebarCollapsed();
     else setInternalCollapsed((v) => !v);
   };
+  const closeMobileSidebarIfOpen = () => {
+    if ((isMobileViewport || (typeof window !== 'undefined' && window.innerWidth <= 860)) && !sidebarCollapsed) {
+      toggleSidebar();
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const update = () => setIsMobileViewport(window.innerWidth <= 860);
+    update();
+    if (typeof window.matchMedia === 'function') {
+      const mq = window.matchMedia('(max-width: 860px)');
+      const onChange = (e: MediaQueryListEvent) => setIsMobileViewport(e.matches);
+      if (typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', onChange);
+        return () => mq.removeEventListener('change', onChange);
+      }
+    }
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(loadSavedSidebarWidth);
   const [hostFilterId, setHostFilterId] = useState<string | null>(null);
@@ -224,7 +248,10 @@ export function AppShell({
         <button
           type="button"
           className="v4-brand-btn"
-          onClick={() => onSelectSession({ kind: 'new', projectId: null })}
+          onClick={() => {
+            onSelectSession({ kind: 'new', projectId: null });
+            closeMobileSidebarIfOpen();
+          }}
           title="CC-AGENT 主工作台"
         >
           <span className="v4-brand-mark">
@@ -236,7 +263,10 @@ export function AppShell({
           <button
             type="button"
             className="v4-rail-icon-btn"
-            onClick={onOpenNewTask}
+            onClick={() => {
+              closeMobileSidebarIfOpen();
+              onOpenNewTask();
+            }}
             title="新建会话"
             aria-label="新建会话"
           >
@@ -361,7 +391,10 @@ export function AppShell({
       <button
         type="button"
         className="v4-rail-jump"
-        onClick={onOpenJumpPalette}
+        onClick={() => {
+          closeMobileSidebarIfOpen();
+          onOpenJumpPalette();
+        }}
         title="快速跳转会话、工作区文件 (⌘P) 或命令 (⌘J / ⌘K)"
       >
         <span className="v4-rail-jump-left">
@@ -379,7 +412,10 @@ export function AppShell({
         <button
           type="button"
           className="v4-approval-banner"
-          onClick={() => onJumpToPendingApproval?.()}
+          onClick={() => {
+            closeMobileSidebarIfOpen();
+            onJumpToPendingApproval?.();
+          }}
           title="跳转到待审批会话"
         >
           <AlertCircleIcon size={13} />
@@ -392,7 +428,10 @@ export function AppShell({
         <button
           type="button"
           className="v4-quota-panel"
-          onClick={() => onOpenSettings('quotas')}
+          onClick={() => {
+            closeMobileSidebarIfOpen();
+            onOpenSettings('quotas');
+          }}
           title="查看实时剩余配额与重置倒计时"
         >
           {topQuotas.map((disp) => {
@@ -428,7 +467,10 @@ export function AppShell({
         <button
           type="button"
           className="v4-rail-nav-btn"
-          onClick={() => onOpenSecondaryView('board')}
+          onClick={() => {
+            closeMobileSidebarIfOpen();
+            onOpenSecondaryView('board');
+          }}
           title="7 列任务看板"
         >
           <KanbanIcon size={13} />
@@ -437,7 +479,10 @@ export function AppShell({
         <button
           type="button"
           className="v4-rail-nav-btn"
-          onClick={() => onOpenSecondaryView('workflows')}
+          onClick={() => {
+            closeMobileSidebarIfOpen();
+            onOpenSecondaryView('workflows');
+          }}
           title="多步骤工作流"
         >
           <WorkflowIcon size={13} />
@@ -446,7 +491,10 @@ export function AppShell({
         <button
           type="button"
           className="v4-rail-nav-btn"
-          onClick={() => onOpenSecondaryView('automations')}
+          onClick={() => {
+            closeMobileSidebarIfOpen();
+            onOpenSecondaryView('automations');
+          }}
           title="定时自动化与用量"
         >
           <ClockIcon size={13} />
@@ -455,7 +503,10 @@ export function AppShell({
         <button
           type="button"
           className="v4-rail-nav-btn"
-          onClick={() => onOpenSettings('hosts')}
+          onClick={() => {
+            closeMobileSidebarIfOpen();
+            onOpenSettings('hosts');
+          }}
           title="设置 (⌘,)"
         >
           <SettingsIcon size={13} />
@@ -516,7 +567,7 @@ export function AppShell({
           </button>
           <button
             type="button"
-            className="v4-rail-icon-btn"
+            className="v4-rail-icon-btn v4-rail-jump-quick"
             title="快速跳转会话、文件或命令 (⌘J)"
             aria-label="快速跳转"
             onClick={onOpenJumpPalette}
@@ -538,10 +589,17 @@ export function AppShell({
       )}
 
       <div className="v3-body">
+        {isMobileViewport && !sidebarCollapsed && (
+          <div
+            className="v4-mobile-drawer-scrim"
+            aria-hidden="true"
+            onClick={toggleSidebar}
+          />
+        )}
         <ThreadSidebar
           collapsed={sidebarCollapsed}
-          width={sidebarWidth}
-          onWidthChange={handleSidebarWidthChange}
+          width={isMobileViewport ? undefined : sidebarWidth}
+          onWidthChange={isMobileViewport ? undefined : handleSidebarWidthChange}
           onCollapse={() => {
             if (!sidebarCollapsed) toggleSidebar();
           }}

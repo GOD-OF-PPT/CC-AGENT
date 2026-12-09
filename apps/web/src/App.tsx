@@ -122,7 +122,9 @@ export function App() {
   );
 
   // Modals & Toasts
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth <= 860,
+  );
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [newTaskDefaultProjectId, setNewTaskDefaultProjectId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -269,6 +271,22 @@ export function App() {
       // ignore
     }
   }, [theme]);
+
+  // Auto-collapse sidebar drawer when viewport crosses into mobile width (<= 860px)
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 860px)');
+    const onChange = (e: MediaQueryListEvent) => {
+      if (e.matches) {
+        setSidebarCollapsed(true);
+      }
+    };
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    return undefined;
+  }, []);
 
   // F6 / Shift+F6 four-region workspace focus ring (sidebar -> timeline -> composer -> inspector)
   useWorkspaceFocusCycle(Boolean(user));

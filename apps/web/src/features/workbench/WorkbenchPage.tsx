@@ -294,7 +294,12 @@ export function WorkbenchPage({
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
-  const [centerWidthBand, setCenterWidthBand] = useState<'normal' | 'compact' | 'tight'>('normal');
+  const [centerWidthBand, setCenterWidthBand] = useState<'normal' | 'compact' | 'tight'>(() => {
+    if (typeof window === 'undefined') return 'normal';
+    if (window.innerWidth <= 560) return 'tight';
+    if (window.innerWidth <= 760) return 'compact';
+    return 'normal';
+  });
 
   const centerPaneRef = useRef<HTMLElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
@@ -381,6 +386,9 @@ export function WorkbenchPage({
     setHeaderMoreOpen(false);
     setViewFilterOpen(false);
     setEditingHeaderTitle(false);
+    if (typeof window !== 'undefined' && window.innerWidth <= 920) {
+      setInspectorOpen(false);
+    }
 
     let cancelled = false;
     void loadThreadAttachments(threadDraftKey).then((atts) => {
@@ -2517,6 +2525,15 @@ export function WorkbenchPage({
         />
         </div>
       </section>
+
+      {/* Mobile Slide-Over Backdrop Scrim for Right Inspector Dock */}
+      {inspectorOpen && (
+        <div
+          className="v4-mobile-dock-scrim"
+          aria-hidden="true"
+          onClick={() => setInspectorOpen(false)}
+        />
+      )}
 
       {/* RIGHT COLUMN: Contextual Multi-Tab Inspector Dock (stays mounted so live PTY survives collapse) */}
       <WorkspaceInspectorDock

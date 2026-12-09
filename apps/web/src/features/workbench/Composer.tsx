@@ -496,7 +496,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [textPreview, setTextPreview] = useState<TextPreviewTarget | null>(null);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [overflowOpen, setOverflowOpen] = useState(false);
-  const [barWidth, setBarWidth] = useState<number>(960);
+  const [barWidth, setBarWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? Math.max(280, Math.min(960, window.innerWidth - 28)) : 960,
+  );
 
   const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
   const stashWrapRef = useRef<HTMLDivElement | null>(null);
@@ -2257,13 +2259,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         onPaste={handlePaste}
         onKeyDown={handleComposerKeyDown}
         placeholder={
-          isRunning && !pendingCrossHarness
-            ? runningEnterMode === 'steer'
-              ? `AI 正在运行：⏎ 立即 Steer 纠偏 · ⌘⏎ 加入排队 · ⌥↑ 行内编辑末条 · ⌘⇧D 语音…`
-              : `AI 正在运行：⏎ 加入排队 · ⌘⏎ Steer 纠偏 · ⌥↑ 行内编辑末条 · ⌘⇧D 语音…`
-            : composerMode === 'external'
-              ? `向 ${effectiveHarness} 历史会话发送指令（支持 / 命令、$ Skill、@ 句中引用文件与目录、↑ 历史、⌘⇧D 语音）…`
-              : `向 ${effectiveHarness} 发送指令（支持 / 命令、$ Skill、@ 句中引用文件/目录/会话、↑ 历史、⌘S 暂存、⌘⇧D 语音）…`
+          isNarrowBar
+            ? isRunning && !pendingCrossHarness
+              ? 'AI 正在运行：输入排队或纠偏指令…'
+              : composerMode === 'external'
+                ? `向 ${effectiveHarness} 历史会话发送指令（支持 / 与 @）…`
+                : `向 ${effectiveHarness} 发送指令（支持 / 命令与 @ 引用）…`
+            : isRunning && !pendingCrossHarness
+              ? runningEnterMode === 'steer'
+                ? `AI 正在运行：⏎ 立即 Steer 纠偏 · ⌘⏎ 加入排队 · ⌥↑ 行内编辑末条 · ⌘⇧D 语音…`
+                : `AI 正在运行：⏎ 加入排队 · ⌘⏎ Steer 纠偏 · ⌥↑ 行内编辑末条 · ⌘⇧D 语音…`
+              : composerMode === 'external'
+                ? `向 ${effectiveHarness} 历史会话发送指令（支持 / 命令、$ Skill、@ 句中引用文件与目录、↑ 历史、⌘⇧D 语音）…`
+                : `向 ${effectiveHarness} 发送指令（支持 / 命令、$ Skill、@ 句中引用文件/目录/会话、↑ 历史、⌘S 暂存、⌘⇧D 语音）…`
         }
       />
 
