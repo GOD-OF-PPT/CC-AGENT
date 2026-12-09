@@ -45,28 +45,74 @@ function extractClickableFileRef(codeText: string): ParsedFileLineRef | null {
   return parseFileLineRef(codeText);
 }
 
+const NON_FILE_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+function isPathOrCodeLabel(display: string): boolean {
+  const trimmed = display.trim();
+  if (!trimmed) return true;
+  if (/[\\/]/.test(trimmed)) return true;
+  if (/\s/.test(trimmed)) return false;
+  return /^[\x21-\x7E]+$/.test(trimmed);
+}
+
 function compactLocalLinkLabel(
   label: string,
   rawTarget: string,
-): { display: string; fullPath: string; openPath: string | null; openLine?: number } {
-  let cleanTarget = rawTarget.trim();
-  if (cleanTarget.startsWith('file:///')) {
-    cleanTarget = cleanTarget.slice('file:///'.length);
+): { display: string; fullPath: string; openPath: string | null; openLine?: number; isCodeLabel: boolean } {
+  const trimmedTarget = rawTarget.trim();
+  const rawLabel = label.trim();
+  let cleanTarget = trimmedTarget;
+
+  // Reject bare in-page anchors and non-file URI schemes (mailto:, javascript:, data:, vscode:, etc.)
+  if (
+    !cleanTarget ||
+    cleanTarget.startsWith('#') ||
+    (NON_FILE_SCHEME_RE.test(cleanTarget) &&
+      !/^file:\/\//i.test(cleanTarget) &&
+      !/^[A-Za-z]:[\\/]/.test(cleanTarget))
+  ) {
+    const display = rawLabel || cleanTarget;
+    return {
+      display,
+      fullPath: cleanTarget,
+      openPath: null,
+      isCodeLabel: isPathOrCodeLabel(display),
+    };
   }
+
+  if (/^file:\/\//i.test(cleanTarget)) {
+    if (/^file:\/\/localhost(?=\/|[A-Za-z]:)/i.test(cleanTarget)) {
+      cleanTarget = cleanTarget.replace(/^file:\/\/localhost/i, '');
+    } else if (/^file:\/\/(?=\/|[A-Za-z]:)/i.test(cleanTarget)) {
+      cleanTarget = cleanTarget.replace(/^file:\/\//i, '');
+    } else {
+      const display = rawLabel || cleanTarget;
+      return {
+        display,
+        fullPath: cleanTarget,
+        openPath: null,
+        isCodeLabel: isPathOrCodeLabel(display),
+      };
+    }
+  }
+
   // Normalize Codex Windows `/C:/Users/...` -> `C:/Users/...`
-  if (/^\/[A-Za-z]:[\\/]/.test(cleanTarget)) {
-    cleanTarget = cleanTarget.slice(1);
+  if (/^\/+[A-Za-z]:[\\/]/.test(cleanTarget)) {
+    cleanTarget = cleanTarget.replace(/^\/+/, '');
   }
   try {
     cleanTarget = decodeURIComponent(cleanTarget);
   } catch {
     // keep raw if malformed URI escape
   }
+  if (/^\/+[A-Za-z]:[\\/]/.test(cleanTarget)) {
+    cleanTarget = cleanTarget.replace(/^\/+/, '');
+  }
   const fullPath = cleanTarget;
 
   let openLine: number | undefined;
   let noAnchor = cleanTarget;
-  const hashMatch = noAnchor.match(/#L(\d+)(?:-L?\d+)?$/i);
+  const hashMatch = noAnchor.match(/#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i);
   if (hashMatch) {
     const ln = Number(hashMatch[1]);
     if (Number.isFinite(ln) && ln > 0) openLine = ln;
@@ -80,11 +126,19 @@ function compactLocalLinkLabel(
     }
   }
 
+  const isExplicitDir = /[\\/]$/.test(noAnchor);
   const normalizedSlashes = noAnchor.replace(/\\/g, '/').replace(/^\.\//, '');
-  const isAbs = normalizedSlashes.startsWith('/') || /^[A-Za-z]:\//.test(normalizedSlashes);
-  const openPath = !isAbs && normalizedSlashes ? normalizedSlashes : null;
+  const isInvalidRootOrUnc =
+    isExplicitDir ||
+    !normalizedSlashes ||
+    normalizedSlashes === '.' ||
+    normalizedSlashes === '..' ||
+    normalizedSlashes === '/' ||
+    normalizedSlashes.startsWith('//') ||
+    /^[A-Za-z]:\/?$/.test(normalizedSlashes);
+  const openPath = isInvalidRootOrUnc ? null : normalizedSlashes;
 
-  let display = label.trim() || fullPath;
+  let display = rawLabel || fullPath;
   // Shorten ultra-long raw absolute path labels (e.g. C:\Users\KSG\.codex\worktrees\84b6\tuilan-demo)
   if (display.length > 44 && (/^[\\/]?[A-Za-z]:[\\/]/.test(display) || display.startsWith('/'))) {
     const parts = display.replace(/\\/g, '/').split('/').filter(Boolean);
@@ -92,7 +146,7 @@ function compactLocalLinkLabel(
       display = `…/${parts.slice(-3).join('/')}`;
     }
   }
-  return { display, fullPath, openPath, openLine };
+  return { display, fullPath, openPath, openLine, isCodeLabel: isPathOrCodeLabel(display) };
 }
 
 function renderInline(
@@ -134,19 +188,31 @@ function renderInline(
             </button>,
           );
         } else {
-          const clean = src.replace(/^\.[\\/]/, '').replace(/\\/g, '/');
-          nodes.push(
-            <button
-              key={`${keyPrefix}-imgchip-${idx++}`}
-              type="button"
-              className="cc-md-file-chip mono"
-              onClick={() => onOpenFilePath?.(clean)}
-              title={`点击在右侧预览图片：${clean}`}
-            >
-              <ImageIcon size={12} />
-              <span>{alt || clean}</span>
-            </button>,
-          );
+          const { display, fullPath, openPath, isCodeLabel } = compactLocalLinkLabel(alt || src, src);
+          if (openPath && onOpenFilePath) {
+            nodes.push(
+              <button
+                key={`${keyPrefix}-imgchip-${idx++}`}
+                type="button"
+                className={`cc-md-file-chip${isCodeLabel ? ' mono' : ''}`}
+                onClick={() => onOpenFilePath(openPath)}
+                title={`点击在右侧预览图片：${fullPath}`}
+              >
+                <ImageIcon size={12} />
+                <span>{display}</span>
+              </button>,
+            );
+          } else {
+            nodes.push(
+              <code
+                key={`${keyPrefix}-imgref-${idx++}`}
+                className="cc-md-inline-code cc-md-local-ref"
+                title={fullPath}
+              >
+                {display}
+              </code>,
+            );
+          }
         }
       }
     } else if (tok.startsWith('`') && tok.endsWith('`')) {
@@ -228,14 +294,14 @@ function renderInline(
           );
         } else {
           const plainLabel = linkLabel.replace(/^`(.+)`$/, '$1');
-          const { display, fullPath, openPath, openLine } = compactLocalLinkLabel(plainLabel, linkTarget);
-          const isImgFile = /\.(?:png|jpg|jpeg|gif|webp|svg)$/i.test(fullPath);
+          const { display, fullPath, openPath, openLine, isCodeLabel } = compactLocalLinkLabel(plainLabel, linkTarget);
+          const isImgFile = /\.(?:png|jpg|jpeg|gif|webp|svg)$/i.test(openPath ?? fullPath);
           if (openPath && onOpenFilePath) {
             nodes.push(
               <button
                 key={`${keyPrefix}-lf-${idx++}`}
                 type="button"
-                className="cc-md-file-chip mono"
+                className={`cc-md-file-chip${isCodeLabel ? ' mono' : ''}`}
                 title={`点击在右侧预览：${fullPath}${openLine ? ` (第 ${openLine} 行)` : ''}`}
                 onClick={() => onOpenFilePath(openPath, openLine)}
               >

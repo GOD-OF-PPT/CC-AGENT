@@ -24,6 +24,11 @@ import { externalSessions, hostEvents, hosts, modelCatalogs, projects, tasks } f
 import type { HostHub } from '../hosts/hub.js';
 import { classifySessionError, type SessionService } from '../sessions/service.js';
 import {
+  resolveCodexWorktreesDir,
+  resolveWorkspaceFileTargets,
+  WorkspacePathForbiddenError,
+} from '../lib/workspaceFilePath.js';
+import {
   inspectTranscriptLiveState,
   isEmptyDroidProbeSession,
   parseExternalTranscript,
@@ -1684,7 +1689,12 @@ export class ExternalSessionService {
     };
   }
 
-  private async resolveCandidateRoots(ext: typeof externalSessions.$inferSelect): Promise<string[]> {
+  private async resolveFilePreviewRoots(ext: typeof externalSessions.$inferSelect): Promise<{
+    relativeRoots: string[];
+    allowedAbsoluteRoots: string[];
+    matchedProjectRepoPath: string | null;
+    isWin: boolean;
+  }> {
     const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, ext.hostId)).limit(1);
     const isWin = hostRow?.os?.toLowerCase().includes('win') ?? false;
     const hostProjects = await this.db
@@ -1693,19 +1703,37 @@ export class ExternalSessionService {
       .where(eq(projects.hostId, ext.hostId));
     const matchedProject = matchProjectForCwd(ext.cwd, hostProjects, isWin);
 
-    const roots: string[] = [];
+    const relativeRoots: string[] = [];
     const seen = new Set<string>();
-    const pushRoot = (candidate: string | null | undefined) => {
+    const pushUnique = (target: string[], seenSet: Set<string>, candidate: string | null | undefined) => {
       if (!candidate || !candidate.trim()) return;
       const key = normalizePathKey(candidate, isWin);
-      if (seen.has(key)) return;
-      seen.add(key);
-      roots.push(candidate.trim());
+      if (seenSet.has(key)) return;
+      seenSet.add(key);
+      target.push(candidate.trim());
     };
-    pushRoot(ext.cwd);
-    pushRoot(matchedProject?.repoPath);
-    pushRoot(hostRow?.cloneRoot);
-    return roots;
+    pushUnique(relativeRoots, seen, ext.cwd);
+    pushUnique(relativeRoots, seen, matchedProject?.repoPath);
+    pushUnique(relativeRoots, seen, hostRow?.cloneRoot);
+
+    const allowedAbsoluteRoots: string[] = [];
+    const absSeen = new Set<string>(seen);
+    for (const p of hostProjects) {
+      pushUnique(allowedAbsoluteRoots, absSeen, p.repoPath);
+    }
+    pushUnique(allowedAbsoluteRoots, absSeen, resolveCodexWorktreesDir(hostRow?.clisJson, isWin));
+
+    return {
+      relativeRoots,
+      allowedAbsoluteRoots,
+      matchedProjectRepoPath: matchedProject?.repoPath ?? null,
+      isWin,
+    };
+  }
+
+  private async resolveCandidateRoots(ext: typeof externalSessions.$inferSelect): Promise<string[]> {
+    const { relativeRoots } = await this.resolveFilePreviewRoots(ext);
+    return relativeRoots;
   }
 
   async listSessionFiles(
@@ -1753,7 +1781,7 @@ export class ExternalSessionService {
 
   async readSessionFile(
     externalSessionId: string,
-    relPath: string,
+    requestedPath: string,
   ): Promise<{
     sessionId: string;
     rootPath: string;
@@ -1774,9 +1802,33 @@ export class ExternalSessionService {
       throw Object.assign(new Error('宿主机当前离线，无法预览文件内容'), { status: 409 });
     }
 
-    const roots = await this.resolveCandidateRoots(ext);
+    const { relativeRoots, allowedAbsoluteRoots, matchedProjectRepoPath, isWin } =
+      await this.resolveFilePreviewRoots(ext);
+    const resolved = resolveWorkspaceFileTargets(requestedPath, {
+      relativeRoots,
+      allowedAbsoluteRoots,
+      isWin,
+    });
+
+    const attempts = [...resolved.attempts];
+    // If an absolute link pointed into a pruned session cwd/worktree, also fall back
+    // to the matched project's main repo with the validated relative path.
+    if (
+      resolved.isAbsolute &&
+      attempts.length > 0 &&
+      ext.cwd &&
+      matchedProjectRepoPath &&
+      normalizePathKey(attempts[0].rootPath, isWin) === normalizePathKey(ext.cwd, isWin) &&
+      normalizePathKey(matchedProjectRepoPath, isWin) !== normalizePathKey(ext.cwd, isWin)
+    ) {
+      attempts.push({
+        rootPath: matchedProjectRepoPath,
+        relPath: attempts[0].relPath,
+      });
+    }
+
     let lastErr: Error | null = null;
-    for (const rootPath of roots) {
+    for (const attempt of attempts) {
       try {
         const res = await this.hub.requestHost<{
           path: string;
@@ -1788,14 +1840,14 @@ export class ExternalSessionService {
         }>(
           ext.hostId,
           createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
-            worktreePath: rootPath,
-            relPath,
+            worktreePath: attempt.rootPath,
+            relPath: attempt.relPath,
           }),
           15_000,
         );
         return {
           sessionId: ext.id,
-          rootPath,
+          rootPath: attempt.rootPath,
           ...res,
         };
       } catch (err) {
@@ -2264,6 +2316,9 @@ export function createExternalSessionRoutes(
       }
       return c.json(res);
     } catch (err) {
+      if (err instanceof WorkspacePathForbiddenError) {
+        return c.json({ error: err.message }, 403);
+      }
       const status = (err as { status?: number }).status === 409 ? 409 : 400;
       return c.json({ error: (err as Error).message }, status);
     }
@@ -2282,6 +2337,9 @@ export function createExternalSessionRoutes(
       }
       return c.json(res);
     } catch (err) {
+      if (err instanceof WorkspacePathForbiddenError) {
+        return c.json({ error: err.message }, 403);
+      }
       const status = (err as { status?: number }).status === 409 ? 409 : 400;
       return c.json({ error: (err as Error).message }, status);
     }

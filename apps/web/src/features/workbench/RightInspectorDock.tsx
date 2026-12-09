@@ -441,9 +441,13 @@ export function RightInspectorDock({
         if (target.kind === 'task') {
           if (target.task.worktreePath) {
             const res = await tasksApi.readFile(target.task.id, relPath);
+            if (res.path) setSelectedFile(res.path);
+            if (res.rootPath) setRootPathLabel(res.rootPath);
             setFileContent(res);
           } else if (target.project) {
             const res = await projectsApi.readFile(target.project.id, relPath);
+            if (res.path) setSelectedFile(res.path);
+            if (res.rootPath) setRootPathLabel(res.rootPath);
             setFileContent({
               path: res.path,
               content: res.content,
@@ -455,6 +459,8 @@ export function RightInspectorDock({
           }
         } else if (target.kind === 'external') {
           const res = await externalApi.readFile(target.session.id, relPath);
+          if (res.path) setSelectedFile(res.path);
+          if (res.rootPath) setRootPathLabel(res.rootPath);
           setFileContent({
             path: res.path,
             content: res.content,
@@ -465,6 +471,8 @@ export function RightInspectorDock({
           });
         } else if (target.project) {
           const res = await projectsApi.readFile(target.project.id, relPath);
+          if (res.path) setSelectedFile(res.path);
+          if (res.rootPath) setRootPathLabel(res.rootPath);
           setFileContent({
             path: res.path,
             content: res.content,
@@ -549,6 +557,7 @@ export function RightInspectorDock({
   useEffect(() => {
     if (!requestedPreview?.path) return;
     onTabChange('files');
+    setTreeOpen(false);
     if (requestedPreview.line && requestedPreview.line > 0) {
       setRenderMd(false);
       setPendingScrollLine(requestedPreview.line);

@@ -56,7 +56,29 @@ describe('Stage 2 P0 pure helpers: chronology, file:line parsing & draft isolati
       line: 120,
     });
     expect(parseFileLineRef('README.md')).toEqual({ path: 'README.md' });
+    expect(
+      parseFileLineRef(
+        'E:/githome/jx3-brain/var/diagnostics/initialize-diagnosis-20261209-105241.txt',
+      ),
+    ).toEqual({
+      path: 'E:/githome/jx3-brain/var/diagnostics/initialize-diagnosis-20261209-105241.txt',
+    });
+    expect(
+      parseFileLineRef('file:///Users/gordon/githome/CC-AGENT/apps/web/src/App.tsx#L42C3'),
+    ).toEqual({
+      path: '/Users/gordon/githome/CC-AGENT/apps/web/src/App.tsx',
+      line: 42,
+    });
+    expect(
+      parseFileLineRef('/Users/gordon/githome/CC-AGENT/apps/web/src/App.tsx:18:4'),
+    ).toEqual({
+      path: '/Users/gordon/githome/CC-AGENT/apps/web/src/App.tsx',
+      line: 18,
+    });
     expect(parseFileLineRef('https://example.com/a.ts:10')).toBeNull();
+    expect(parseFileLineRef('mailto:dev@example.com')).toBeNull();
+    expect(parseFileLineRef('/api/health')).toBeNull();
+    expect(parseFileLineRef('//evil-host/share/report.txt')).toBeNull();
     expect(parseFileLineRef('--flag-not-a-file')).toBeNull();
   });
 

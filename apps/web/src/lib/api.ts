@@ -510,6 +510,7 @@ export const projectsApi = {
   readFile(id: string, filePath: string) {
     return apiFetch<{
       projectId: string;
+      rootPath?: string;
       path: string;
       content: string;
       size: number;
@@ -703,6 +704,7 @@ export const tasksApi = {
   },
   readFile(id: string, filePath: string) {
     return apiFetch<{
+      rootPath?: string;
       path: string;
       content: string;
       size: number;

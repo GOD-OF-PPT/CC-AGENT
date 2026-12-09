@@ -21,6 +21,11 @@ import type { AppDb } from '../db/index.js';
 import { hosts, projects, tasks } from '../db/schema.js';
 import type { ExternalSessionService } from '../external/routes.js';
 import type { HostHub } from '../hosts/hub.js';
+import {
+  resolveCodexWorktreesDir,
+  resolveWorkspaceFileTargets,
+  WorkspacePathForbiddenError,
+} from '../lib/workspaceFilePath.js';
 import { searchHostWorkspaceFiles } from '../skills/routes.js';
 
 const createProjectSchema = z.object({
@@ -377,26 +382,58 @@ export function createProjectRoutes(
       return c.json({ error: '宿主机当前离线，无法预览文件内容' }, 409);
     }
     try {
-      const res = await hub.requestHost<{
-        path: string;
-        content: string;
-        size: number;
-        truncated: boolean;
-        isBase64?: boolean;
-        mimeType?: string;
-      }>(
-        project.hostId,
-        createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
-          worktreePath: project.repoPath,
-          relPath: filePath,
-        }),
-        15_000,
-      );
-      return c.json({
-        projectId: project.id,
-        ...res,
+      const [hostRow] = await db
+        .select()
+        .from(hosts)
+        .where(eq(hosts.id, project.hostId))
+        .limit(1);
+      const isWin = hostRow?.os?.toLowerCase().includes('win') ?? false;
+      const hostProjects = await db
+        .select()
+        .from(projects)
+        .where(eq(projects.hostId, project.hostId));
+      const resolved = resolveWorkspaceFileTargets(filePath, {
+        relativeRoots: [project.repoPath],
+        allowedAbsoluteRoots: [
+          ...hostProjects.map((p) => p.repoPath),
+          hostRow?.cloneRoot,
+          resolveCodexWorktreesDir(hostRow?.clisJson, isWin),
+        ],
+        isWin,
       });
+
+      let lastErr: Error | null = null;
+      for (const attempt of resolved.attempts) {
+        try {
+          const res = await hub.requestHost<{
+            path: string;
+            content: string;
+            size: number;
+            truncated: boolean;
+            isBase64?: boolean;
+            mimeType?: string;
+          }>(
+            project.hostId,
+            createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+              worktreePath: attempt.rootPath,
+              relPath: attempt.relPath,
+            }),
+            15_000,
+          );
+          return c.json({
+            projectId: project.id,
+            rootPath: attempt.rootPath,
+            ...res,
+          });
+        } catch (err) {
+          lastErr = err as Error;
+        }
+      }
+      throw lastErr ?? new Error('无法读取该文件内容');
     } catch (err) {
+      if (err instanceof WorkspacePathForbiddenError) {
+        return c.json({ error: err.message }, 403);
+      }
       return c.json({ error: (err as Error).message }, 400);
     }
   });

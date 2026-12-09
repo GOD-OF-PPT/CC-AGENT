@@ -50,4 +50,23 @@ describe('MarkdownContent P1 GFM & code toolbar enhancements', () => {
     expect(html).toContain('<details class="cc-md-details">');
     expect(html).toContain('<summary>展开日志</summary>');
   });
+
+  it('renders absolute Windows/file:///POSIX Markdown file links as clickable chips while keeping non-file schemes inert', () => {
+    const md = `[完整诊断报告](E:/githome/jx3-brain/var/diagnostics/initialize-diagnosis-20261209-105241.txt)，以及 [App.tsx](file:///Users/gordon/githome/CC-AGENT/apps/web/src/App.tsx#L42C3) 和 [邮箱](mailto:dev@example.com) / [锚点](#summary)`;
+    const html = renderToStaticMarkup(
+      <MarkdownContent text={md} onOpenFilePath={() => {}} />,
+    );
+    // Prose file label renders as clickable button without mono class
+    expect(html).toContain(
+      'class="cc-md-file-chip" title="点击在右侧预览：E:/githome/jx3-brain/var/diagnostics/initialize-diagnosis-20261209-105241.txt"',
+    );
+    expect(html).toContain('<span>完整诊断报告</span>');
+    // Code filename label renders as clickable mono button with line hint
+    expect(html).toContain(
+      'class="cc-md-file-chip mono" title="点击在右侧预览：/Users/gordon/githome/CC-AGENT/apps/web/src/App.tsx#L42C3 (第 42 行)"',
+    );
+    // Non-file schemes & bare anchors remain non-clickable local-ref code pills
+    expect(html).toContain('class="cc-md-inline-code cc-md-local-ref" title="mailto:dev@example.com"');
+    expect(html).toContain('class="cc-md-inline-code cc-md-local-ref" title="#summary"');
+  });
 });

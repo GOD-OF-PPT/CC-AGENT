@@ -501,7 +501,9 @@ export function createTaskRoutes(
       const file = await taskService.readFile(task, relPath);
       return c.json(file);
     } catch (err) {
-      return c.json({ error: (err as Error).message }, 400);
+      const code = (err as { status?: number }).status;
+      const status = code === 403 ? 403 : code === 409 ? 409 : 400;
+      return c.json({ error: (err as Error).message }, status);
     }
   });
 

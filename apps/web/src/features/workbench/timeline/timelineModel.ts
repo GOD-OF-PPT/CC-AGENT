@@ -65,7 +65,7 @@ export function sortEventsChronologically<
 }
 
 const FILE_EXT_RE =
-  /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|go|py|ps1|sh|bash|zsh|yml|yaml|toml|css|scss|html|sql|rs|java|kt|swift|c|cpp|h|hpp|env|lock|txt|log|xml|vue|svelte|png|jpg|jpeg|gif|webp|svg|dockerfile)$/i;
+  /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|go|py|ps1|sh|bash|zsh|yml|yaml|toml|css|scss|html|sql|rs|java|kt|swift|c|cpp|h|hpp|env|lock|txt|log|csv|ini|conf|cfg|out|err|xml|vue|svelte|png|jpg|jpeg|gif|webp|svg|dockerfile)$/i;
 
 const KNOWN_FILENAMES = new Set([
   'readme',
@@ -87,17 +87,33 @@ export interface ParsedFileLineRef {
 }
 
 /**
- * Parses relative file references with optional `:line`, `:line:col`, or `#Lline(-Lend)` suffixes.
+ * Parses relative or absolute workspace file references with optional
+ * `:line`, `:line:col`, or `#Lline(Ccol)(-Lend)` suffixes.
  */
 export function parseFileLineRef(raw: string): ParsedFileLineRef | null {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 220 || /\s/.test(trimmed)) return null;
-  if (/^https?:\/\//i.test(trimmed)) return null;
+  if (!trimmed || trimmed.length > 320 || /\s/.test(trimmed)) return null;
+  if (
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) &&
+    !/^file:\/\//i.test(trimmed) &&
+    !/^[A-Za-z]:[\\/]/.test(trimmed)
+  ) {
+    return null;
+  }
 
   let pathPart = trimmed;
-  let line: number | undefined;
+  if (/^file:\/\//i.test(pathPart)) {
+    if (/^file:\/\/localhost(?=\/|[A-Za-z]:)/i.test(pathPart)) {
+      pathPart = pathPart.replace(/^file:\/\/localhost/i, '');
+    } else if (/^file:\/\/(?=\/|[A-Za-z]:)/i.test(pathPart)) {
+      pathPart = pathPart.replace(/^file:\/\//i, '');
+    } else {
+      return null;
+    }
+  }
 
-  const hashMatch = pathPart.match(/#L(\d+)(?:-L?\d+)?$/i);
+  let line: number | undefined;
+  const hashMatch = pathPart.match(/#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i);
   if (hashMatch) {
     const parsedLine = Number(hashMatch[1]);
     if (Number.isFinite(parsedLine) && parsedLine > 0) line = parsedLine;
@@ -111,8 +127,19 @@ export function parseFileLineRef(raw: string): ParsedFileLineRef | null {
     }
   }
 
-  const cleaned = pathPart.replace(/^\.[\\/]/, '').replace(/\\/g, '/');
-  if (!cleaned || cleaned.startsWith('/') || /^[a-zA-Z]:/.test(cleaned) || cleaned.startsWith('-')) {
+  let cleaned = pathPart.replace(/\\/g, '/');
+  if (/^\/+[A-Za-z]:\//.test(cleaned)) {
+    cleaned = cleaned.replace(/^\/+/, '');
+  }
+  cleaned = cleaned.replace(/^\.\//, '');
+
+  if (!cleaned || cleaned.startsWith('-') || cleaned.startsWith('//')) {
+    return null;
+  }
+
+  const isWinAbs = /^[A-Za-z]:\/.+/.test(cleaned);
+  const isPosixAbs = /^\/(?:[^/\s]+\/)+[^/\s]+$/.test(cleaned);
+  if ((cleaned.startsWith('/') && !isPosixAbs) || (/^[A-Za-z]:/.test(cleaned) && !isWinAbs)) {
     return null;
   }
 

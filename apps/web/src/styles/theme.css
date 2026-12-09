@@ -1779,29 +1779,40 @@ pre,
 .cc-md-file-chip {
   display: inline-flex;
   align-items: center;
-  vertical-align: -1px;
-  gap: 4px;
+  gap: 5px;
   max-width: 100%;
   min-width: 0;
-  padding: 1px 6px;
-  margin: 0 1px;
-  border-radius: 5px;
-  border: 1px solid var(--blueborder);
-  background: var(--bluewash);
-  color: var(--ink);
-  font-size: 11.5px;
+  padding: 1.5px 7px;
+  margin: 0 2px;
+  border-radius: 6px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 500;
   line-height: 1.4;
   text-align: left;
   white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;
   cursor: pointer;
-  vertical-align: baseline;
+  vertical-align: -1px;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.cc-md-file-chip.mono {
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.cc-md-file-chip svg {
+  flex-shrink: 0;
+  opacity: 0.9;
 }
 
 .cc-md-file-chip:hover {
-  background: var(--active);
-  border-color: var(--line-strong);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: var(--accent);
 }
 
 .cc-md-codewrap {

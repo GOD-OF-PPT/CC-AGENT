@@ -15,6 +15,10 @@ import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
 import { hosts, projects, tasks, type ProjectRow, type TaskRow } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import {
+  resolveCodexWorktreesDir,
+  resolveWorkspaceFileTargets,
+} from '../lib/workspaceFilePath.js';
 import type { TeamService } from '../teams/routes.js';
 
 export type TaskDispatchedHook = (task: TaskRow, project: ProjectRow) => Promise<void> | void;
@@ -366,24 +370,65 @@ export class TaskService {
     );
   }
 
-  async readFile(task: TaskRow, relPath: string) {
-    if (!task.worktreePath) {
+  async readFile(task: TaskRow, requestedPath: string) {
+    const [hostRow] = await this.db
+      .select()
+      .from(hosts)
+      .where(eq(hosts.id, task.hostId))
+      .limit(1);
+    const isWin = hostRow?.os?.toLowerCase().includes('win') ?? false;
+    const hostProjects = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.hostId, task.hostId));
+    const taskProject = hostProjects.find((p) => p.id === task.projectId);
+
+    const relativeRoots = [task.worktreePath, taskProject?.repoPath];
+    const allowedAbsoluteRoots = [
+      ...hostProjects.map((p) => p.repoPath),
+      hostRow?.cloneRoot,
+      resolveCodexWorktreesDir(hostRow?.clisJson, isWin),
+    ];
+
+    if (!task.worktreePath && !taskProject?.repoPath) {
       throw new Error('Task worktree is not initialized yet');
     }
-    return this.hub.requestHost<{
-      path: string;
-      content: string;
-      size: number;
-      truncated: boolean;
-      isBase64?: boolean;
-      mimeType?: string;
-    }>(
-      task.hostId,
-      createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
-        worktreePath: task.worktreePath,
-        relPath,
-      }),
-    );
+
+    const resolved = resolveWorkspaceFileTargets(requestedPath, {
+      relativeRoots,
+      allowedAbsoluteRoots,
+      isWin,
+    });
+    if (resolved.attempts.length === 0) {
+      throw new Error('Task worktree is not initialized yet');
+    }
+
+    let lastErr: Error | null = null;
+    for (const attempt of resolved.attempts) {
+      try {
+        const res = await this.hub.requestHost<{
+          path: string;
+          content: string;
+          size: number;
+          truncated: boolean;
+          isBase64?: boolean;
+          mimeType?: string;
+        }>(
+          task.hostId,
+          createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+            worktreePath: attempt.rootPath,
+            relPath: attempt.relPath,
+          }),
+        );
+        return {
+          rootPath: attempt.rootPath,
+          ...res,
+        };
+      } catch (err) {
+        lastErr = err as Error;
+      }
+    }
+    throw lastErr ?? new Error('无法读取该文件内容');
   }
 
   async finishTask(
