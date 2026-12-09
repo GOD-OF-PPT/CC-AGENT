@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { ExternalSessionItem, ProjectItem, TaskItem } from '../../lib/api';
 import {
   buildUnifiedSessions,
+  countSessionsByHarness,
+  formatSessionCountBadge,
   matchExternalToProject,
   nestChildSessions,
   partitionLifecycleBuckets,
@@ -392,5 +394,35 @@ describe('sessionGrouping unified Thread model & Jump Palette ranking', () => {
     expect(unified).toHaveLength(1);
     expect(unified[0]!.id).toBe('t-dup-review-winner');
     expect(unified[0]!.title).toBe('Read Codex goal objective');
+  });
+
+  it('formats harness session count badges with 99+ cap and tallies counts by harness', () => {
+    expect(formatSessionCountBadge(0)).toBe('0');
+    expect(formatSessionCountBadge(-5)).toBe('0');
+    expect(formatSessionCountBadge(1)).toBe('1');
+    expect(formatSessionCountBadge(99)).toBe('99');
+    expect(formatSessionCountBadge(100)).toBe('99+');
+    expect(formatSessionCountBadge(245)).toBe('99+');
+
+    const mockItems = [
+      ...Array.from({ length: 105 }, () => ({ harness: 'codex' as const })),
+      ...Array.from({ length: 12 }, () => ({ harness: 'droid' as const })),
+      ...Array.from({ length: 4 }, () => ({ harness: 'claude' as const })),
+      ...Array.from({ length: 2 }, () => ({ harness: 'antigravity' as const })),
+    ];
+    const counts = countSessionsByHarness(mockItems);
+    expect(counts.total).toBe(123);
+    expect(counts.byHarness).toEqual({
+      codex: 105,
+      droid: 12,
+      claude: 4,
+      antigravity: 2,
+      pty: 0,
+    });
+    expect(formatSessionCountBadge(counts.total)).toBe('99+');
+    expect(formatSessionCountBadge(counts.byHarness.codex)).toBe('99+');
+    expect(formatSessionCountBadge(counts.byHarness.droid)).toBe('12');
+    expect(formatSessionCountBadge(counts.byHarness.claude)).toBe('4');
+    expect(formatSessionCountBadge(counts.byHarness.antigravity)).toBe('2');
   });
 });

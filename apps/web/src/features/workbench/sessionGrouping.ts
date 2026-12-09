@@ -432,6 +432,43 @@ export function nestChildSessions(rows: readonly UnifiedSessionItem[]): NestedSe
   return topLevel;
 }
 
+export const SIDEBAR_HARNESS_OPTIONS: ReadonlyArray<{
+  harness: HarnessKind;
+  label: string;
+  cls: string;
+  alwaysShow: boolean;
+}> = [
+  { harness: 'codex', label: 'Codex', cls: 'co', alwaysShow: true },
+  { harness: 'droid', label: 'Droid', cls: 'dr', alwaysShow: true },
+  { harness: 'claude', label: 'Claude Code', cls: 'cl', alwaysShow: true },
+  { harness: 'antigravity', label: 'Antigravity', cls: 'an', alwaysShow: true },
+  { harness: 'pty', label: 'PTY', cls: 'co', alwaysShow: false },
+];
+
+export function formatSessionCountBadge(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return '0';
+  const n = Math.floor(count);
+  return n > 99 ? '99+' : String(n);
+}
+
+export function countSessionsByHarness(
+  items: ReadonlyArray<{ harness: HarnessKind }>,
+): { total: number; byHarness: Record<HarnessKind, number> } {
+  const byHarness: Record<HarnessKind, number> = {
+    codex: 0,
+    droid: 0,
+    claude: 0,
+    antigravity: 0,
+    pty: 0,
+  };
+  for (const item of items) {
+    if (item.harness in byHarness) {
+      byHarness[item.harness] += 1;
+    }
+  }
+  return { total: items.length, byHarness };
+}
+
 export function formatShortTime(iso: string | null | undefined): string {
   if (!iso) return '';
   const d = new Date(iso);

@@ -21,9 +21,12 @@ import {
   type WorktreeSetupProgressItem,
 } from '../../lib/api';
 import {
+  countSessionsByHarness,
+  formatSessionCountBadge,
   formatShortTime,
   nestChildSessions,
   partitionLifecycleBuckets,
+  SIDEBAR_HARNESS_OPTIONS,
   type NestedSessionNode,
   type UnifiedSessionItem,
   type WorkbenchSelection,
@@ -105,6 +108,7 @@ export function ThreadSidebar({
 }: ThreadSidebarProps) {
   const [mode, setMode] = useState<'lifecycle' | 'project'>('lifecycle');
   const [query, setQuery] = useState('');
+  const [harnessFilter, setHarnessFilter] = useState<HarnessKind | null>(null);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({
     settled: true,
     snoozed: true,
@@ -144,7 +148,7 @@ export function ThreadSidebar({
 
   const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
 
-  const filtered = useMemo(() => {
+  const baseFiltered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return unifiedSessions.filter((item) => {
       if (hostFilterId && item.hostId !== hostFilterId) return false;
@@ -153,6 +157,16 @@ export function ThreadSidebar({
       return hay.includes(q);
     });
   }, [unifiedSessions, hostFilterId, query]);
+
+  const harnessCounts = useMemo(
+    () => countSessionsByHarness(baseFiltered),
+    [baseFiltered],
+  );
+
+  const filtered = useMemo(() => {
+    if (!harnessFilter) return baseFiltered;
+    return baseFiltered.filter((item) => item.harness === harnessFilter);
+  }, [baseFiltered, harnessFilter]);
 
   const lifecycleGroups = useMemo(
     () => partitionLifecycleBuckets(filtered, nowMs),
@@ -194,6 +208,7 @@ export function ThreadSidebar({
     }
 
     const list = Array.from(map.values()).filter((g) => {
+      if (harnessFilter && g.rows.length === 0) return false;
       if (!q) return true;
       return g.rows.length > 0 || g.name.toLowerCase().includes(q);
     });
@@ -229,7 +244,7 @@ export function ThreadSidebar({
       return a.name.localeCompare(b.name);
     });
     return list;
-  }, [projects, filtered, hostFilterId, query]);
+  }, [projects, filtered, hostFilterId, query, harnessFilter]);
 
   // Host resource pressure check (>= 88% RAM or < 10 GiB free disk)
   const hostPressure = useMemo(() => {
@@ -692,6 +707,44 @@ export function ThreadSidebar({
           </form>
         )}
 
+        <div className="v4-harness-filter" role="group" aria-label="按 Harness 筛选会话">
+          <button
+            type="button"
+            className={`v4-harness-chip ${harnessFilter === null ? 'active' : ''}`}
+            aria-pressed={harnessFilter === null}
+            title={`全部会话（共 ${harnessCounts.total} 个）`}
+            onClick={() => setHarnessFilter(null)}
+          >
+            <span>全部</span>
+            <span className="v4-harness-count mono">
+              {formatSessionCountBadge(harnessCounts.total)}
+            </span>
+          </button>
+          {SIDEBAR_HARNESS_OPTIONS.filter(
+            (opt) =>
+              opt.alwaysShow ||
+              harnessCounts.byHarness[opt.harness] > 0 ||
+              harnessFilter === opt.harness,
+          ).map((opt) => {
+            const rawCount = harnessCounts.byHarness[opt.harness] ?? 0;
+            const isActive = harnessFilter === opt.harness;
+            return (
+              <button
+                key={opt.harness}
+                type="button"
+                className={`v4-harness-chip h-${opt.cls} ${isActive ? 'active' : ''} ${rawCount === 0 && !isActive ? 'is-zero' : ''}`}
+                aria-pressed={isActive}
+                title={`${opt.label}（共 ${rawCount} 个会话）`}
+                onClick={() => setHarnessFilter((cur) => (cur === opt.harness ? null : opt.harness))}
+              >
+                <span className={`v4-harness-dot ${opt.cls}`} aria-hidden="true" />
+                <span>{opt.label}</span>
+                <span className="v4-harness-count mono">{formatSessionCountBadge(rawCount)}</span>
+              </button>
+            );
+          })}
+        </div>
+
         <div className="v3-seg-row">
           <div className="v3-segmented" role="tablist">
             <button
@@ -728,8 +781,26 @@ export function ThreadSidebar({
       <div className="v3-sidebar-scroll">
         {mode === 'lifecycle' ? (
           lifecycleGroups.length === 0 ? (
-            <div style={{ padding: '16px 8px', color: 'var(--quiet)', fontSize: 12 }}>
-              暂无匹配会话。点击右上角「+ 新建会话」或点击「同步」扫描宿主机。
+            <div style={{ padding: '16px 8px', color: 'var(--quiet)', fontSize: 12, display: 'grid', gap: 8 }}>
+              <span>
+                {harnessFilter || query.trim()
+                  ? '当前筛选条件下暂无匹配会话。'
+                  : '暂无匹配会话。点击右上角「+ 新建会话」或点击「同步」扫描宿主机。'}
+              </span>
+              {(harnessFilter || query.trim()) && (
+                <div>
+                  <button
+                    type="button"
+                    className="v4-harness-clear-btn"
+                    onClick={() => {
+                      setHarnessFilter(null);
+                      setQuery('');
+                    }}
+                  >
+                    清除筛选
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             lifecycleGroups.map((sec) => {
@@ -770,8 +841,26 @@ export function ThreadSidebar({
             })
           )
         ) : projectGroups.length === 0 ? (
-          <div style={{ padding: '16px 8px', color: 'var(--quiet)', fontSize: 12 }}>
-            暂无项目。点击上方「+」登记目录或点击「同步」。
+          <div style={{ padding: '16px 8px', color: 'var(--quiet)', fontSize: 12, display: 'grid', gap: 8 }}>
+            <span>
+              {harnessFilter || query.trim()
+                ? '当前筛选条件下暂无匹配项目会话。'
+                : '暂无项目。点击上方「+」登记目录或点击「同步」。'}
+            </span>
+            {(harnessFilter || query.trim()) && (
+              <div>
+                <button
+                  type="button"
+                  className="v4-harness-clear-btn"
+                  onClick={() => {
+                    setHarnessFilter(null);
+                    setQuery('');
+                  }}
+                >
+                  清除筛选
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           projectGroups.map((grp) => {
