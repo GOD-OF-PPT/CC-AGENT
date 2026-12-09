@@ -27,6 +27,8 @@ import {
   SlidersIcon,
   TerminalIcon,
 } from '../../components/ui/icons';
+import { DharmaLotusBuddhaBackdrop } from '../../components/dharma/DharmaLotusBuddhaBackdrop';
+import { DharmaWoodenFishWidget } from '../../components/dharma/DharmaWoodenFishWidget';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import type { ThemePreset } from '../../lib/theme';
 import {
@@ -342,7 +344,13 @@ export function WorkbenchPage({
     return 'normal';
   });
 
+  const [dharmaLiftAboveComposer, setDharmaLiftAboveComposer] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1300 : false,
+  );
+  const isDharmaLight = theme === 'light' && themePreset === 'classic';
+
   const centerPaneRef = useRef<HTMLElement | null>(null);
+  const composerAreaRef = useRef<HTMLDivElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const composerApiRef = useRef<ComposerHandle | null>(null);
@@ -1927,6 +1935,9 @@ export function WorkbenchPage({
       const next: 'normal' | 'compact' | 'tight' =
         w > 0 && w < 470 ? 'tight' : w > 0 && w < 590 ? 'compact' : 'normal';
       setCenterWidthBand((cur) => (cur === next ? cur : next));
+      // 752px centered composer needs >= 1030px center pane for >= 139px unobstructed right studio margin
+      const shouldLift = w > 0 && w < 1030;
+      setDharmaLiftAboveComposer((cur) => (cur === shouldLift ? cur : shouldLift));
     };
     syncBand(el.getBoundingClientRect().width);
     const ro = new ResizeObserver((entries) => {
@@ -1936,6 +1947,25 @@ export function WorkbenchPage({
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  // Measure live composer area height for pixel-accurate lifted Dharma wooden fish placement
+  useEffect(() => {
+    const paneEl = centerPaneRef.current;
+    const compEl = composerAreaRef.current;
+    if (!isDharmaLight || !paneEl || !compEl) return;
+    const syncComposerH = () => {
+      const h = Math.round(compEl.getBoundingClientRect().height);
+      if (h > 0) paneEl.style.setProperty('--dharma-composer-h', `${h}px`);
+    };
+    syncComposerH();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncComposerH);
+    ro.observe(compEl);
+    return () => {
+      ro.disconnect();
+      paneEl.style.removeProperty('--dharma-composer-h');
+    };
+  }, [isDharmaLight]);
 
   const workspaceStyle = useMemo<CSSProperties | undefined>(() => {
     if (!inspectorOpen) return undefined;
@@ -1956,6 +1986,7 @@ export function WorkbenchPage({
         ref={centerPaneRef}
         className={`cc-center-pane${centerWidthBand !== 'normal' ? ' is-pane-compact' : ''}${centerWidthBand === 'tight' ? ' is-pane-tight' : ''}`}
       >
+        {isDharmaLight && <DharmaLotusBuddhaBackdrop emphasized={composerMode === 'new'} />}
         {wsSnapshot?.degraded && (
           <div className="v3-net-banner offline" role="status" aria-live="polite">
             <span>与云端连接中断，正在自动重连（草稿已落盘保护）</span>
@@ -2639,7 +2670,7 @@ export function WorkbenchPage({
         )}
 
         {/* UNIFIED M3 HIGH-PRODUCTIVITY COMPOSER (Queue/Steer, @/$/Skills, Chips, Stash & Handoff) */}
-        <div className="v3-composer-area" data-workspace-area="composer">
+        <div ref={composerAreaRef} className="v3-composer-area" data-workspace-area="composer">
         <Composer
           ref={composerApiRef}
           composerMode={composerMode}
@@ -2758,6 +2789,7 @@ export function WorkbenchPage({
           onNotice={showTransientNotice}
         />
         </div>
+        {isDharmaLight && <DharmaWoodenFishWidget isCompactPane={dharmaLiftAboveComposer} />}
       </section>
 
       {/* Mobile Slide-Over Backdrop Scrim for Right Inspector Dock */}

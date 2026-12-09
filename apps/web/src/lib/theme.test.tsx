@@ -31,12 +31,12 @@ describe('themePreset system (classic preserved + monochrome precision added)', 
     expect(normalizeThemePreset('unknown')).toBe('classic');
     expect(normalizeThemePreset(null)).toBe('classic');
 
-    expect(getThemePresetDefinition('classic').name).toBe('宋韵玄漆');
+    expect(getThemePresetDefinition('classic').name).toBe('梵境玄漆');
     expect(getThemePresetDefinition('monochrome').name).toBe('精密单色');
 
     expect(getThemeColorMeta('light', 'monochrome')).toBe('#ffffff');
     expect(getThemeColorMeta('dark', 'monochrome')).toBe('#111111');
-    expect(getThemeColorMeta('light', 'classic')).toBe('#faf6ec');
+    expect(getThemeColorMeta('light', 'classic')).toBe('#fbf7ee');
     expect(getThemeColorMeta('dark', 'classic')).toBe('#111318');
   });
 

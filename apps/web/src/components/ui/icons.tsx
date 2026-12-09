@@ -500,3 +500,34 @@ export function ContrastIcon(props: IconProps) {
     </Icon>
   );
 }
+
+/** Eight-spoked Dharma Wheel lotus emblem (八辐法轮印) for Classic Dharma Light mode */
+export function DharmaWheelSealIcon({ size = 14, ...props }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      data-icon="dharma-wheel-seal"
+      {...props}
+    >
+      <circle cx="12" cy="12" r="7.4" />
+      <circle cx="12" cy="12" r="2.2" />
+      <line x1="12" y1="2.4" x2="12" y2="9.8" />
+      <line x1="12" y1="14.2" x2="12" y2="21.6" />
+      <line x1="2.4" y1="12" x2="9.8" y2="12" />
+      <line x1="14.2" y1="12" x2="21.6" y2="12" />
+      <line x1="5.2" y1="5.2" x2="10.4" y2="10.4" />
+      <line x1="13.6" y1="13.6" x2="18.8" y2="18.8" />
+      <line x1="18.8" y1="5.2" x2="13.6" y2="10.4" />
+      <line x1="10.4" y1="13.6" x2="5.2" y2="18.8" />
+      <circle cx="12" cy="12" r="0.8" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}

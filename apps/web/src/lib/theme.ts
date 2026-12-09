@@ -20,13 +20,13 @@ export const DEFAULT_THEME_PRESET: ThemePreset = 'classic';
 export const THEME_PRESETS: readonly ThemePresetDefinition[] = [
   {
     id: 'classic',
-    name: '宋韵玄漆',
-    englishName: 'Classic Studio',
-    tagline: '宋韵宣纸古风（明亮）× 玄漆松烟夜读（深色），保留既有双境设计。',
-    darkLabel: '玄漆深色',
-    lightLabel: '宋韵古风',
+    name: '梵境玄漆',
+    englishName: 'Dharma & Lacquer',
+    tagline: '敦煌金泥写经与白描莲台禅境（明亮）× 玄漆松烟夜读（深色）。',
+    darkLabel: '玄漆夜读',
+    lightLabel: '梵境禅光',
     swatches: {
-      light: ['#e5dec9', '#faf6ec', '#b83b2b', '#356a72'],
+      light: ['#e6dec8', '#fbf7ee', '#9a6b21', '#2e5f6d'],
       dark: ['#0e1014', '#15181f', '#5865f2', '#f6f5f2'],
     },
   },
@@ -56,5 +56,5 @@ export function getThemeColorMeta(theme: ThemeMode, preset: ThemePreset): string
   if (preset === 'monochrome') {
     return theme === 'light' ? '#ffffff' : '#111111';
   }
-  return theme === 'light' ? '#faf6ec' : '#111318';
+  return theme === 'light' ? '#fbf7ee' : '#111318';
 }

@@ -21,6 +21,7 @@ import {
   ClockIcon,
   CodeBracketsIcon,
   ContrastIcon,
+  DharmaWheelSealIcon,
   KanbanIcon,
   LogoutIcon,
   MoonIcon,
@@ -285,6 +286,8 @@ export function AppShell({
           <span className="v4-brand-mark">
             {themePreset === 'monochrome' ? (
               <PrecisionBrandIcon size={13} />
+            ) : theme === 'light' ? (
+              <DharmaWheelSealIcon size={14} />
             ) : (
               <CodeBracketsIcon size={13} />
             )}
@@ -543,8 +546,8 @@ export function AppShell({
               onClick={onToggleThemePreset}
               title={
                 themePreset === 'monochrome'
-                  ? '当前风格：精密单色 · 点击切换为宋韵玄漆'
-                  : '当前风格：宋韵玄漆 · 点击切换为精密单色'
+                  ? '当前风格：精密单色 · 点击切换为梵境玄漆'
+                  : '当前风格：梵境玄漆 · 点击切换为精密单色'
               }
               aria-label="切换视觉主题风格"
             >

@@ -1,0 +1,739 @@
+/* ==========================================================================
+   「梵境禅光 · 敦煌金泥写经」 Default Classic Bright Mode Theme
+   Strictly isolated to :root[data-theme='light']:not([data-theme-preset='monochrome'])
+   Zero impact on Dark Mode (玄漆夜读) or Monochrome Precision (精密单色).
+   ========================================================================== */
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) {
+  color-scheme: light;
+
+  /* 5-Layer Dunhuang Sutra Hemp-Paper & Sandalwood Plane Hierarchy */
+  --shell-frame: #e6dec8;
+  --rail: #e6dec8;
+  --bg: #fbf7ee;
+  --surface: #f3ecdc;
+  --raised: #fffdf8;
+  --well: #ebe3d0;
+  --composer-bg: #fffdf9;
+  --dock-bg: #eee6d3;
+  --user-bubble-bg: #efe5cc;
+  --user-bubble-border: rgba(154, 107, 33, 0.28);
+
+  --hover: rgba(54, 39, 22, 0.052);
+  --active: rgba(154, 107, 33, 0.105);
+  --line: rgba(68, 48, 26, 0.13);
+  --hair: rgba(68, 48, 26, 0.08);
+  --line-strong: rgba(68, 48, 26, 0.22);
+  --specular: inset 0 1px 0 rgba(255, 252, 242, 0.92);
+
+  /* Song-Soot High-Contrast Ink Ladder (AAA 13.8:1 Primary Text) */
+  --ink: #1d1712;
+  --text: #30271f;
+  --dim: #615344;
+  --quiet: #8a7b69;
+
+  --scroll-thumb-rest: rgba(88, 63, 33, 0.14);
+  --scroll-thumb-hover: rgba(88, 63, 33, 0.28);
+  --scroll-thumb-active: rgba(154, 107, 33, 0.52);
+
+  /* Burnished Antique Temple Bronze-Gold Primary (WCAG AA 4.7:1 with #fffdf8) */
+  --accent: #9a6b21;
+  --accent-solid: #875c1a;
+  --accent-soft: rgba(154, 107, 33, 0.105);
+  --accent-border: rgba(154, 107, 33, 0.34);
+
+  --primary: #9a6b21;
+  --primary-hover: #825818;
+  --on-primary: #fffdf8;
+
+  /* Cinnabar Dharma Seal (selective emblem & warning emphasis) */
+  --dharma-seal: #a8382b;
+
+  /* Dunhuang Mineral Secondary Palette (Lapis / Malachite / Amber / Sandalwood) */
+  --blue: #2e5f6d;
+  --bluewash: rgba(46, 95, 109, 0.095);
+  --blueborder: rgba(46, 95, 109, 0.28);
+
+  --amber: #9c5d14;
+  --amberwash: rgba(156, 93, 20, 0.105);
+  --amberline: rgba(156, 93, 20, 0.32);
+  --green: #2f684e;
+  --greenwash: rgba(47, 104, 78, 0.10);
+  --red: #a8382b;
+  --redwash: rgba(168, 56, 43, 0.095);
+  --purple: #5e4370;
+  --offline: #8a7b69;
+
+  /* SecuritySurface Approval Framing (Amber Incense Parchment) */
+  --sec-bg: #f6eedc;
+  --sec-border: rgba(156, 93, 20, 0.36);
+  --sec-header-bg: rgba(156, 93, 20, 0.095);
+
+  /* Mineral Harness Badges */
+  --harness-cl-bg: rgba(168, 56, 43, 0.105);
+  --harness-cl-fg: #932e22;
+  --harness-co-bg: rgba(46, 95, 109, 0.11);
+  --harness-co-fg: #244f5c;
+  --harness-dr-bg: rgba(154, 107, 33, 0.12);
+  --harness-dr-fg: #7f5516;
+  --harness-an-bg: rgba(94, 67, 112, 0.11);
+  --harness-an-fg: #543966;
+
+  /* Dual-Layer Warm Sandalwood Optical Shadows */
+  --shadow-xs: 0 1px 2px rgba(66, 46, 22, 0.065);
+  --shadow-sheet:
+    inset 0 1px 0 rgba(255, 252, 242, 0.88),
+    0 8px 28px -8px rgba(66, 46, 22, 0.11),
+    0 1px 2px rgba(66, 46, 22, 0.05);
+  --shadow-pod:
+    inset 0 1px 0 rgba(255, 252, 244, 0.94),
+    0 12px 32px -10px rgba(66, 46, 22, 0.14),
+    0 2px 6px rgba(66, 46, 22, 0.05);
+  --shadow-floating:
+    0 18px 44px -10px rgba(66, 46, 22, 0.18),
+    0 0 0 1px rgba(68, 48, 26, 0.12);
+  --scrim: rgba(29, 23, 18, 0.36);
+
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23615344' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+}
+
+/* 1. Tactile Aged Mulberry Hemp-Paper Grain (Zero Network Requests, Subtle Micro-Fiber) */
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-shell {
+  background-color: var(--shell-frame);
+  background-image:
+    radial-gradient(ellipse 90% 60% at 50% 0%, rgba(255, 251, 238, 0.42), transparent 72%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='0.022'/%3E%3C/svg%3E");
+}
+
+/* 2. Cinnabar Dharma Wheel Seal Brand Emblem (朱砂八辐法轮印) */
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .v4-brand-mark {
+  border-radius: 5px;
+  background: linear-gradient(145deg, #b63d2f 0%, #962c20 100%);
+  color: #fff8ea;
+  box-shadow:
+    inset 0 0 0 1.25px rgba(247, 223, 174, 0.56),
+    0 2px 6px rgba(132, 36, 24, 0.24);
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-btn-primary {
+  background: linear-gradient(180deg, #a87627 0%, #91631d 100%);
+  border-color: rgba(114, 75, 18, 0.55);
+  color: var(--on-primary);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 246, 220, 0.34),
+    0 2px 5px rgba(108, 72, 18, 0.22);
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-btn-primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #986920 0%, #7f5516 100%);
+  border-color: rgba(98, 63, 14, 0.65);
+}
+
+/* 3. Sutra Scroll Mounting Frame & Clear Transparent Timeline Feed Over Seated Buddha */
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-workspace-card {
+  border-radius: 12px;
+  border: 1px solid rgba(94, 68, 34, 0.20);
+  background: var(--bg);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 253, 246, 0.88),
+    0 10px 30px -10px rgba(66, 46, 22, 0.12),
+    0 1px 3px rgba(66, 46, 22, 0.05);
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane {
+  background:
+    radial-gradient(ellipse 75% 45% at 50% 0%, rgba(236, 214, 166, 0.18), transparent 72%),
+    var(--bg);
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .cc-session-bar {
+  position: relative;
+  z-index: 16;
+  background: rgba(251, 247, 238, 0.86);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border-bottom: 1px solid rgba(120, 88, 42, 0.15);
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .v3-timeline-wrap,
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .cc-new-hero,
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .cc-feed {
+  position: relative;
+  z-index: 1;
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-timeline-scroll {
+  background-color: transparent !important;
+  background-image: none !important;
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .v3-composer-area {
+  position: relative;
+  z-index: 10;
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .v3-composer-area:has(.v3-model-popover, .cc-composer-popover, .v3-overflow-popover) {
+  z-index: 26;
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-ide-composer {
+  background: linear-gradient(to top, rgba(251, 247, 238, 0.94) 68%, rgba(251, 247, 238, 0));
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-composer-pod {
+  border-radius: 13px;
+  background: rgba(255, 253, 249, 0.94);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(154, 107, 33, 0.24);
+  box-shadow: var(--shadow-pod);
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-composer-pod:focus-within {
+  border-color: rgba(154, 107, 33, 0.50);
+  box-shadow: 0 0 0 3px rgba(154, 107, 33, 0.13), var(--shadow-pod);
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-new-hero-card {
+  background: rgba(255, 253, 248, 0.80);
+  backdrop-filter: blur(7px);
+  -webkit-backdrop-filter: blur(7px);
+  border: 1px solid rgba(154, 107, 33, 0.20);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 253, 246, 0.92),
+    0 12px 34px -12px rgba(66, 46, 22, 0.12);
+}
+
+/* 4. Burnished Gold-Leaf Micro-Typography Accents (泥金竖签 · 石青玉牌 · 经卷气泡) */
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-thread-row.selected::before {
+  width: 3px;
+  border-radius: 1.5px;
+  background: linear-gradient(180deg, #b8842d 0%, #94651c 100%);
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-msg-user {
+  border-radius: 12px 12px 3px 12px;
+  background: rgba(239, 229, 204, 0.90);
+  border: 1px solid rgba(154, 107, 33, 0.24);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 252, 242, 0.72),
+    0 2px 6px rgba(66, 46, 22, 0.055);
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-quote {
+  border-left: 2.5px solid rgba(154, 107, 33, 0.56);
+  background: rgba(243, 236, 220, 0.76);
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-file-chip {
+  background: rgba(46, 95, 109, 0.085);
+  border-color: rgba(46, 95, 109, 0.26);
+  color: #24505d;
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-file-chip:hover {
+  background: rgba(46, 95, 109, 0.15);
+  border-color: #2e5f6d;
+  color: #193b45;
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-history-bar.is-done::before,
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-history-bar.is-done::after {
+  background: linear-gradient(90deg, transparent, rgba(154, 107, 33, 0.34), transparent);
+}
+
+/* ==========================================================================
+   5. Translucent Seated Buddha on Three-Tier Lotus Pedestal Backdrop
+      (盛唐敦煌白描泥金佛陀坐莲台背景层 · 护眼留白遮罩)
+   ========================================================================== */
+.dharma-buddha-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-bottom: 52px;
+  opacity: 0.76;
+  transition: opacity 420ms ease;
+  -webkit-mask-image: radial-gradient(
+    ellipse 70% 70% at 50% 48%,
+    rgba(0, 0, 0, 0.88) 0%,
+    rgba(0, 0, 0, 0.96) 56%,
+    transparent 100%
+  );
+  mask-image: radial-gradient(
+    ellipse 70% 70% at 50% 48%,
+    rgba(0, 0, 0, 0.88) 0%,
+    rgba(0, 0, 0, 0.96) 56%,
+    transparent 100%
+  );
+}
+
+.dharma-buddha-backdrop.is-emphasized {
+  opacity: 1;
+}
+
+.dharma-buddha-svg {
+  width: min(468px, 60vmin, 86%);
+  height: auto;
+  max-height: 82%;
+  opacity: 0.24;
+  transform: translate3d(0, 0, 0);
+  will-change: opacity;
+}
+
+.dharma-buddha-backdrop.is-emphasized .dharma-buddha-svg {
+  opacity: 0.31;
+}
+
+/* ==========================================================================
+   6. Bottom-Right Novice Monk Tapping Sandalwood Wooden Fish + Diamond Sutra
+      (右下角青衣小沙弥叩紫檀木鱼 · 香云飘《金刚经》循环)
+   ========================================================================== */
+.dharma-muyu-root {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  z-index: 14;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  pointer-events: none;
+  user-select: none;
+  transition:
+    bottom 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    right 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease;
+}
+
+.dharma-muyu-root.is-lifted {
+  right: 12px;
+  bottom: calc(var(--dharma-composer-h, 124px) + 10px);
+  transform: scale(0.88);
+  transform-origin: bottom right;
+}
+
+/* Floating Incense-Smoke Diamond Sutra Plume (木鱼上方飘《金刚经》) */
+.dharma-sutra-plume {
+  position: absolute;
+  right: 12px;
+  bottom: 82px;
+  width: 248px;
+  height: 138px;
+  pointer-events: none;
+  overflow: visible;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+}
+
+.dharma-sutra-verse {
+  position: absolute;
+  right: 4px;
+  bottom: 0;
+  max-width: 240px;
+  text-align: right;
+  font-family: 'Songti SC', 'STSong', 'Noto Serif SC', 'Kaiti SC', var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  line-height: 1.45;
+  color: #7a5216;
+  white-space: nowrap;
+  text-shadow:
+    0 0 10px rgba(251, 247, 238, 0.98),
+    0 1px 4px rgba(251, 247, 238, 0.95);
+  will-change: transform, opacity;
+  pointer-events: none;
+}
+
+.dharma-sutra-verse.sway-left {
+  animation: dharma-sutra-float-left 5.4s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+}
+
+.dharma-sutra-verse.sway-right {
+  animation: dharma-sutra-float-right 5.4s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+}
+
+@keyframes dharma-sutra-float-left {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.92);
+  }
+  14% {
+    opacity: 0.92;
+    transform: translate3d(-4px, -16px, 0) scale(1);
+  }
+  52% {
+    opacity: 0.84;
+    transform: translate3d(5px, -54px, 0) scale(1);
+  }
+  82% {
+    opacity: 0.42;
+    transform: translate3d(-3px, -86px, 0) scale(0.985);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-6px, -108px, 0) scale(0.96);
+  }
+}
+
+@keyframes dharma-sutra-float-right {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.92);
+  }
+  14% {
+    opacity: 0.92;
+    transform: translate3d(4px, -16px, 0) scale(1);
+  }
+  52% {
+    opacity: 0.84;
+    transform: translate3d(-5px, -54px, 0) scale(1);
+  }
+  82% {
+    opacity: 0.42;
+    transform: translate3d(3px, -86px, 0) scale(0.985);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(6px, -108px, 0) scale(0.96);
+  }
+}
+
+/* Hover/Focus Micro-Controls */
+.dharma-muyu-controls {
+  position: absolute;
+  top: -18px;
+  right: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  transform: translateY(3px);
+  pointer-events: none;
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+
+.dharma-muyu-root:hover .dharma-muyu-controls,
+.dharma-muyu-root:focus-within .dharma-muyu-controls {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.dharma-muyu-ctrl-btn {
+  appearance: none;
+  border: 1px solid rgba(154, 107, 33, 0.28);
+  background: rgba(255, 253, 247, 0.92);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  color: #6b4d22;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 999px;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(66, 46, 22, 0.08);
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.dharma-muyu-ctrl-btn:hover {
+  background: #fffdf8;
+  border-color: rgba(154, 107, 33, 0.52);
+  color: #4f3512;
+}
+
+.dharma-muyu-ctrl-btn.is-on {
+  background: rgba(154, 107, 33, 0.14);
+  border-color: rgba(154, 107, 33, 0.52);
+  color: #7a5216;
+}
+
+/* Interactive Monk + Wooden Fish Stage Button */
+.dharma-muyu-stage-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  width: 108px;
+  height: 88px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  border-radius: 12px;
+  transition: transform 140ms ease, filter 160ms ease;
+}
+
+.dharma-muyu-stage-btn:hover {
+  filter: drop-shadow(0 3px 8px rgba(132, 92, 32, 0.18));
+}
+
+.dharma-muyu-stage-btn:active {
+  transform: scale(0.97);
+}
+
+.dharma-muyu-stage-btn:focus-visible {
+  outline: 2px solid rgba(154, 107, 33, 0.52);
+  outline-offset: 2px;
+}
+
+.dharma-muyu-svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+/* Articulated Strike Keyframes (Mallet Down-Stroke, Head Bow, Fish Rebound, Ripples) */
+.dharma-monk-arm {
+  transform-box: view-box;
+  transform-origin: 85px 61px;
+}
+
+.dharma-monk-arm.is-striking {
+  animation: dharma-arm-strike 560ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes dharma-arm-strike {
+  0% {
+    transform: rotate(0deg);
+  }
+  20% {
+    transform: rotate(15deg);
+  }
+  42% {
+    transform: rotate(-7.5deg);
+  }
+  64% {
+    transform: rotate(2.5deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+.dharma-monk-head {
+  transform-box: view-box;
+  transform-origin: 94px 46px;
+}
+
+.dharma-monk-head.is-striking {
+  animation: dharma-head-nod 640ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes dharma-head-nod {
+  0% {
+    transform: rotate(0deg);
+  }
+  44% {
+    transform: rotate(-3.2deg) translateY(0.6px);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+.dharma-muyu-body {
+  transform-box: view-box;
+  transform-origin: 42px 76px;
+}
+
+.dharma-muyu-body.is-striking {
+  animation: dharma-muyu-bounce 420ms cubic-bezier(0.22, 1, 0.36, 1) 160ms;
+}
+
+@keyframes dharma-muyu-bounce {
+  0% {
+    transform: scale(1, 1);
+  }
+  28% {
+    transform: scale(1.035, 0.945);
+  }
+  65% {
+    transform: scale(0.99, 1.015);
+  }
+  100% {
+    transform: scale(1, 1);
+  }
+}
+
+.dharma-ripple-ring {
+  fill: none;
+  stroke: #b9862d;
+  stroke-width: 1.25;
+  transform-box: view-box;
+  transform-origin: 42px 54px;
+  opacity: 0;
+}
+
+.dharma-ripple-ring.r1 {
+  animation: dharma-ripple-expand 920ms cubic-bezier(0.16, 1, 0.3, 1) 170ms forwards;
+}
+
+.dharma-ripple-ring.r2 {
+  stroke-width: 0.95;
+  animation: dharma-ripple-expand 1120ms cubic-bezier(0.16, 1, 0.3, 1) 300ms forwards;
+}
+
+@keyframes dharma-ripple-expand {
+  0% {
+    opacity: 0.68;
+    transform: scale(0.35);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.15);
+  }
+}
+
+/* Collapsed Serene Pill (收起态「叩鱼诵经」微章) */
+.dharma-muyu-pill {
+  pointer-events: auto;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(154, 107, 33, 0.30);
+  background: rgba(255, 253, 247, 0.90);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #785216;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  box-shadow: 0 4px 14px -4px rgba(66, 46, 22, 0.14);
+  transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+
+.dharma-muyu-pill:hover {
+  background: #fffdf8;
+  border-color: rgba(154, 107, 33, 0.56);
+  transform: translateY(-1px);
+}
+
+/* ==========================================================================
+   7. Responsive & Mobile Safari Collision-Avoidance Rules
+   ========================================================================== */
+@media (max-width: 1120px) {
+  .dharma-muyu-root:not(.is-collapsed) {
+    right: 12px;
+    bottom: calc(var(--dharma-composer-h, 124px) + 10px);
+    transform: scale(0.88);
+    transform-origin: bottom right;
+  }
+
+  .dharma-muyu-root.is-collapsed {
+    right: 12px;
+    bottom: calc(var(--dharma-composer-h, 124px) + 10px);
+  }
+}
+
+@media (max-width: 860px) {
+  /* Auto-retreat cleanly when iOS / mobile virtual keyboard opens via composer focus */
+  .cc-center-pane:has(.cc-composer-input:focus) .dharma-muyu-root {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(8px) scale(0.8);
+  }
+
+  .cc-center-pane:has(.cc-composer-input:focus) .dharma-buddha-backdrop {
+    opacity: 0.36;
+  }
+}
+
+@media (max-width: 640px) {
+  .dharma-buddha-backdrop {
+    padding-bottom: 64px;
+    opacity: 0.66;
+  }
+
+  .dharma-buddha-backdrop.is-emphasized {
+    opacity: 0.88;
+  }
+
+  .dharma-buddha-svg {
+    width: min(268px, 68vw);
+    opacity: 0.21;
+  }
+
+  .dharma-muyu-root {
+    right: 8px;
+    bottom: calc(var(--dharma-composer-h, 108px) + 8px);
+    transform: none !important;
+  }
+
+  .dharma-muyu-stage-btn {
+    width: 66px;
+    height: 54px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .dharma-sutra-plume {
+    right: 4px;
+    bottom: 54px;
+    width: 172px;
+    height: 92px;
+  }
+
+  .dharma-sutra-verse {
+    max-width: 168px;
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    white-space: normal;
+    text-wrap: balance;
+  }
+
+  /* Make collapse/sound controls reachable on touch when active */
+  .dharma-muyu-controls {
+    top: -16px;
+    right: 0;
+  }
+}
+
+/* Reduced Motion Accessibility */
+@media (prefers-reduced-motion: reduce) {
+  .dharma-monk-arm.is-striking,
+  .dharma-monk-head.is-striking,
+  .dharma-muyu-body.is-striking,
+  .dharma-ripple-ring.r1,
+  .dharma-ripple-ring.r2 {
+    animation: none !important;
+  }
+
+  .dharma-sutra-verse.sway-left,
+  .dharma-sutra-verse.sway-right {
+    animation: dharma-sutra-reduced 5.2s ease forwards;
+  }
+
+  @keyframes dharma-sutra-reduced {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, -18px, 0);
+    }
+    18%,
+    78% {
+      opacity: 0.88;
+      transform: translate3d(0, -24px, 0);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(0, -28px, 0);
+    }
+  }
+}
