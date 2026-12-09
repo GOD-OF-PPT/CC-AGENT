@@ -1,27 +1,31 @@
 /* CC-AGENT v4 Studio Craft Design System — Graphite Precision (Dark) & Warm Editorial Paper (Light) */
 :root {
   color-scheme: dark;
-  --shell-frame: #0a0c10;
-  --rail: #0e1117;
-  --bg: #12161e;
-  --surface: #171c26;
-  --raised: #1d2330;
-  --well: #0b0e14;
-  --composer-bg: #171c26;
-  --dock-bg: #0f131a;
-  --user-bubble-bg: #1a202c;
-  --user-bubble-border: rgba(255, 255, 255, 0.08);
-  --hover: rgba(255, 255, 255, 0.048);
-  --active: rgba(255, 255, 255, 0.082);
-  --line: rgba(255, 255, 255, 0.072);
-  --hair: rgba(255, 255, 255, 0.048);
-  --line-strong: rgba(255, 255, 255, 0.13);
-  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.065);
+  --shell-frame: #080a0e;
+  --rail: #0b0e14;
+  --bg: #141923;
+  --surface: #19202c;
+  --raised: #202837;
+  --well: #0b0f16;
+  --composer-bg: #1a212e;
+  --dock-bg: #0d1118;
+  --user-bubble-bg: #1e273a;
+  --user-bubble-border: rgba(110, 123, 242, 0.30);
+  --hover: rgba(255, 255, 255, 0.055);
+  --active: rgba(255, 255, 255, 0.095);
+  --line: rgba(255, 255, 255, 0.096);
+  --hair: rgba(255, 255, 255, 0.062);
+  --line-strong: rgba(255, 255, 255, 0.165);
+  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.075);
 
-  --ink: #f1f5f9;
-  --text: #cbd5e1;
-  --dim: #8592a6;
-  --quiet: #5b677d;
+  --ink: #f8fafc;
+  --text: #dce4f0;
+  --dim: #8c9ab0;
+  --quiet: #5e6b80;
+
+  --scroll-thumb-rest: rgba(255, 255, 255, 0.10);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.24);
+  --scroll-thumb-active: rgba(255, 255, 255, 0.38);
 
   --accent: #6e7bf2;
   --accent-solid: #5865f2;
@@ -93,27 +97,31 @@
 [data-theme='light'],
 .light {
   color-scheme: light;
-  --shell-frame: #f2efe9;
-  --rail: #f2efe9;
-  --bg: #fffdf9;
-  --surface: #f8f5ef;
+  --shell-frame: #ebe5dc;
+  --rail: #ebe5dc;
+  --bg: #ffffff;
+  --surface: #f7f3ec;
   --raised: #ffffff;
-  --well: #f3efe7;
+  --well: #f0ebe1;
   --composer-bg: #ffffff;
-  --dock-bg: #fcf9f4;
-  --user-bubble-bg: #f4efe6;
-  --user-bubble-border: rgba(28, 25, 23, 0.065);
-  --hover: rgba(28, 25, 23, 0.048);
-  --active: rgba(28, 25, 23, 0.075);
-  --line: rgba(28, 25, 23, 0.078);
-  --hair: rgba(28, 25, 23, 0.05);
-  --line-strong: rgba(28, 25, 23, 0.14);
-  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --dock-bg: #f3efe7;
+  --user-bubble-bg: #ede5d7;
+  --user-bubble-border: rgba(201, 100, 66, 0.25);
+  --hover: rgba(28, 25, 23, 0.055);
+  --active: rgba(28, 25, 23, 0.09);
+  --line: rgba(28, 25, 23, 0.108);
+  --hair: rgba(28, 25, 23, 0.068);
+  --line-strong: rgba(28, 25, 23, 0.18);
+  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.88);
 
-  --ink: #1c1917;
-  --text: #292524;
-  --dim: #57534e;
-  --quiet: #78716c;
+  --ink: #141210;
+  --text: #262320;
+  --dim: #5c5650;
+  --quiet: #867f78;
+
+  --scroll-thumb-rest: rgba(28, 25, 23, 0.11);
+  --scroll-thumb-hover: rgba(28, 25, 23, 0.26);
+  --scroll-thumb-active: rgba(28, 25, 23, 0.42);
 
   --accent: #c96442;
   --accent-solid: #c96442;
@@ -9313,6 +9321,539 @@ select.cc-input.v4-kanban-select {
   background: var(--hover);
   color: var(--ink);
   border-color: var(--line-strong);
+}
+
+/* ==========================================================================
+   v4.2 High-Density Visual Hierarchy & Trackless Optical Scrollbar System
+   1. 4-Layer Trackless Auto-Hide Scrollbars (zero Win32 grey tracks/arrows)
+   2. 3-Pane Spatial Depth & Anchored Frosted Headers
+   3. High-Density Sidebar Scanability (Sticky Groups + Running/Selected Pop)
+   4. Timeline Gestalt Turn Rhythm & Editorial Markdown Heading Scale
+   ========================================================================== */
+
+/* ---------- A. Trackless Optical Scrollbar System ---------- */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+  background: transparent;
+}
+
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+  transition: background-color 160ms ease;
+}
+
+*:hover,
+*.is-scrolling {
+  scrollbar-color: var(--scroll-thumb-hover) transparent;
+}
+
+*:hover::-webkit-scrollbar-thumb,
+*.is-scrolling::-webkit-scrollbar-thumb {
+  background-color: var(--scroll-thumb-hover);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scroll-thumb-active);
+}
+
+/* Tier 1 — Primary Focal Canvas (6px optical capsule, stable gutter, zero layout jump) */
+.v3-timeline-scroll,
+.cc-main,
+.v3-modal-card {
+  scrollbar-gutter: stable;
+  scrollbar-color: var(--scroll-thumb-rest) transparent;
+}
+
+.v3-timeline-scroll::-webkit-scrollbar,
+.cc-main::-webkit-scrollbar,
+.v3-modal-card::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.v3-timeline-scroll::-webkit-scrollbar-thumb,
+.cc-main::-webkit-scrollbar-thumb,
+.v3-modal-card::-webkit-scrollbar-thumb {
+  background-color: var(--scroll-thumb-rest);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.v3-timeline-scroll:hover::-webkit-scrollbar-thumb,
+.v3-timeline-scroll.is-scrolling::-webkit-scrollbar-thumb,
+.cc-main:hover::-webkit-scrollbar-thumb,
+.cc-main.is-scrolling::-webkit-scrollbar-thumb,
+.v3-modal-card:hover::-webkit-scrollbar-thumb,
+.v3-modal-card.is-scrolling::-webkit-scrollbar-thumb {
+  background-color: var(--scroll-thumb-hover);
+}
+
+.v3-timeline-scroll::-webkit-scrollbar-thumb:hover,
+.cc-main::-webkit-scrollbar-thumb:hover,
+.v3-modal-card::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scroll-thumb-active);
+}
+
+/* Tier 2 — Sidebars & Auxiliary Lists (3.5px ultra-fine filament, invisible at rest) */
+.v3-sidebar-scroll,
+.cc-dock-scroll,
+.v3-model-list,
+.v3-model-rail,
+.cc-kanban-col,
+.v3-header-popover-list,
+.v3-rewind-list,
+.v3-composer-plan-list {
+  scrollbar-color: transparent transparent;
+}
+
+.v3-sidebar-scroll::-webkit-scrollbar,
+.cc-dock-scroll::-webkit-scrollbar,
+.v3-model-list::-webkit-scrollbar,
+.v3-model-rail::-webkit-scrollbar,
+.cc-kanban-col::-webkit-scrollbar,
+.v3-header-popover-list::-webkit-scrollbar,
+.v3-rewind-list::-webkit-scrollbar,
+.v3-composer-plan-list::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.v3-sidebar-scroll::-webkit-scrollbar-thumb,
+.cc-dock-scroll::-webkit-scrollbar-thumb,
+.v3-model-list::-webkit-scrollbar-thumb,
+.v3-model-rail::-webkit-scrollbar-thumb,
+.cc-kanban-col::-webkit-scrollbar-thumb,
+.v3-header-popover-list::-webkit-scrollbar-thumb,
+.v3-rewind-list::-webkit-scrollbar-thumb,
+.v3-composer-plan-list::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border: 1.75px solid transparent;
+  background-clip: content-box;
+}
+
+.v3-sidebar-scroll:hover,
+.v3-sidebar-scroll.is-scrolling,
+.cc-dock-scroll:hover,
+.cc-dock-scroll.is-scrolling,
+.v3-model-list:hover,
+.v3-model-list.is-scrolling,
+.v3-model-rail:hover,
+.v3-model-rail.is-scrolling,
+.cc-kanban-col:hover,
+.cc-kanban-col.is-scrolling,
+.v3-header-popover-list:hover,
+.v3-header-popover-list.is-scrolling {
+  scrollbar-color: var(--scroll-thumb-hover) transparent;
+}
+
+.v3-sidebar-scroll:hover::-webkit-scrollbar-thumb,
+.v3-sidebar-scroll.is-scrolling::-webkit-scrollbar-thumb,
+.cc-dock-scroll:hover::-webkit-scrollbar-thumb,
+.cc-dock-scroll.is-scrolling::-webkit-scrollbar-thumb,
+.v3-model-list:hover::-webkit-scrollbar-thumb,
+.v3-model-list.is-scrolling::-webkit-scrollbar-thumb,
+.v3-model-rail:hover::-webkit-scrollbar-thumb,
+.v3-model-rail.is-scrolling::-webkit-scrollbar-thumb,
+.cc-kanban-col:hover::-webkit-scrollbar-thumb,
+.cc-kanban-col.is-scrolling::-webkit-scrollbar-thumb,
+.v3-header-popover-list:hover::-webkit-scrollbar-thumb,
+.v3-header-popover-list.is-scrolling::-webkit-scrollbar-thumb {
+  background-color: var(--scroll-thumb-hover);
+}
+
+/* Tier 3 — Code Blocks, Tables & Inline Diffs (micro-scrollbar, revealed only on block hover) */
+.cc-md-pre::-webkit-scrollbar,
+.cc-code-block::-webkit-scrollbar,
+.cc-md-table-wrap::-webkit-scrollbar,
+.cc-diff-table::-webkit-scrollbar,
+.v3-inline-diff-lines::-webkit-scrollbar,
+.v3-tool-pre::-webkit-scrollbar,
+.v3-error-card-pre::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.cc-md-pre::-webkit-scrollbar-thumb,
+.cc-code-block::-webkit-scrollbar-thumb,
+.cc-md-table-wrap::-webkit-scrollbar-thumb,
+.cc-diff-table::-webkit-scrollbar-thumb,
+.v3-inline-diff-lines::-webkit-scrollbar-thumb,
+.v3-tool-pre::-webkit-scrollbar-thumb,
+.v3-error-card-pre::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border: 1.5px solid transparent;
+  background-clip: content-box;
+}
+
+.cc-md-pre:hover::-webkit-scrollbar-thumb,
+.cc-md-pre.is-scrolling::-webkit-scrollbar-thumb,
+.cc-code-block:hover::-webkit-scrollbar-thumb,
+.cc-code-block.is-scrolling::-webkit-scrollbar-thumb,
+.cc-md-table-wrap:hover::-webkit-scrollbar-thumb,
+.cc-md-table-wrap.is-scrolling::-webkit-scrollbar-thumb,
+.cc-diff-table:hover::-webkit-scrollbar-thumb,
+.cc-diff-table.is-scrolling::-webkit-scrollbar-thumb,
+.v3-inline-diff-lines:hover::-webkit-scrollbar-thumb,
+.v3-inline-diff-lines.is-scrolling::-webkit-scrollbar-thumb,
+.v3-tool-pre:hover::-webkit-scrollbar-thumb,
+.v3-tool-pre.is-scrolling::-webkit-scrollbar-thumb,
+.v3-error-card-pre:hover::-webkit-scrollbar-thumb,
+.v3-error-card-pre.is-scrolling::-webkit-scrollbar-thumb {
+  background-color: var(--scroll-thumb-hover);
+}
+
+/* Tier 0 — Zero-Chrome Horizontal Chip & Tab Rails (all viewports) */
+.v4-harness-filter,
+.cc-dock-tabs,
+.v3-sidebar-host-filter,
+.v3-composer-chips {
+  scrollbar-width: none !important;
+}
+
+.v4-harness-filter::-webkit-scrollbar,
+.cc-dock-tabs::-webkit-scrollbar,
+.v3-sidebar-host-filter::-webkit-scrollbar,
+.v3-composer-chips::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
+/* ---------- B. Sidebar High-Density Hierarchy & Scanability ---------- */
+.v4-rail-header {
+  gap: 6px;
+  padding: 2px 2px 2px;
+}
+
+.v3-search-box {
+  height: 30px;
+  padding: 0 6px 0 8px;
+  border: 1px solid var(--hair);
+  background: color-mix(in srgb, var(--raised) 72%, transparent);
+}
+
+.v3-search-box:focus-within {
+  background: var(--raised);
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.v4-search-clear-btn {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--quiet);
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.v4-search-clear-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.v4-search-jump-kbd {
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--quiet);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.v4-search-jump-kbd:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+  background: var(--raised);
+}
+
+/* Compact single-row horizontal harness facet strip */
+.v4-harness-filter {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 1px 0 2px;
+  gap: 4px;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+}
+
+.v4-harness-chip {
+  flex-shrink: 0;
+  height: 23px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  background: color-mix(in srgb, var(--ink) 4.5%, transparent);
+}
+
+.v4-harness-chip.active {
+  background: var(--raised);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-xs);
+}
+
+/* Sticky section headers for 200+ session orientation */
+.v3-rail-section {
+  margin-bottom: 12px;
+}
+
+.v3-rail-section-bar {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 2px 5px;
+  margin-bottom: 4px;
+  background: color-mix(in srgb, var(--rail) 92%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--hair);
+}
+
+.v3-rail-section-head {
+  padding: 2px 5px;
+  color: var(--dim);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.035em;
+}
+
+.v3-rail-section-count {
+  padding: 0.5px 5.5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  color: var(--dim);
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 1;
+}
+
+/* Strong state hierarchy across idle / running / attention / selected rows */
+.v3-thread-row {
+  padding: 7px 9px 7px 10px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease;
+}
+
+.v3-thread-row.is-idle .v3-thread-title {
+  color: var(--text);
+  font-weight: 460;
+}
+
+.v3-thread-row.is-idle .v3-thread-sub {
+  opacity: 0.78;
+}
+
+.v3-thread-row.is-running {
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+.v3-thread-row.is-running .v3-thread-title {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.v3-thread-row.is-attention {
+  background: color-mix(in srgb, var(--amber) 9%, transparent);
+  border-color: color-mix(in srgb, var(--amber) 24%, transparent);
+}
+
+.v3-thread-row.is-attention .v3-thread-title {
+  color: var(--ink);
+  font-weight: 620;
+}
+
+.v3-thread-row.selected {
+  background: var(--raised);
+  border-color: var(--line-strong);
+  box-shadow: var(--specular), var(--shadow-xs);
+}
+
+.v3-thread-row.selected::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 99px;
+  background: var(--accent);
+}
+
+.v3-thread-row.selected .v3-thread-title {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.v3-thread-row.selected .v3-thread-sub {
+  opacity: 0.95;
+}
+
+/* ---------- C. 3-Pane Depth, Frosted Headers & Timeline Gestalt Rhythm ---------- */
+.v3-workspace-card {
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  box-shadow: var(--shadow-sheet);
+}
+
+.cc-session-bar {
+  background: color-mix(in srgb, var(--bg) 90%, var(--surface) 10%);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--line);
+}
+
+.cc-session-title {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--ink);
+  letter-spacing: -0.018em;
+}
+
+.cc-right-dock {
+  background: var(--dock-bg);
+  border-left: 1px solid var(--line);
+}
+
+.cc-dock-tabs {
+  background: color-mix(in srgb, var(--dock-bg) 92%, var(--surface) 8%);
+  border-bottom: 1px solid var(--line);
+}
+
+/* Timeline 3-Tier Rhythm: User Turn Anchor -> Tight Process Spine -> Authoritative Deliverable */
+.v3-block-slot + .v3-block-slot.slot-user {
+  margin-top: 10px;
+  padding-top: 18px;
+  border-top: 1px solid var(--hair);
+}
+
+.v3-msg-user {
+  background: var(--user-bubble-bg);
+  border: 1px solid var(--user-bubble-border);
+  box-shadow: var(--shadow-xs);
+}
+
+.v3-msg-user .cc-md {
+  color: var(--ink);
+  font-weight: 480;
+}
+
+.v3-block-slot.slot-process + .v3-block-slot.slot-process {
+  margin-top: -10px;
+}
+
+.v3-block-slot.slot-process .v3-msg-assistant.is-commentary {
+  padding: 2px 0 2px 12px;
+  border-left: 2px solid var(--line);
+  margin-left: 4px;
+}
+
+.v3-block-slot.slot-process .v3-msg-assistant.is-commentary .cc-md {
+  font-size: 12.75px;
+  line-height: 1.56;
+  color: var(--dim);
+}
+
+.v3-block-slot.slot-deliverable .v3-msg-assistant:not(.is-commentary) > [data-msg-body] > .cc-md {
+  font-size: 14px;
+  line-height: 1.7;
+  color: var(--text);
+}
+
+/* Editorial Markdown Internal Hierarchy */
+.cc-md strong {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.cc-md-heading {
+  margin-top: 16px;
+  margin-bottom: 2px;
+  color: var(--ink);
+  font-weight: 660;
+  line-height: 1.38;
+  letter-spacing: -0.015em;
+}
+
+.cc-md-heading.is-first {
+  margin-top: 0;
+}
+
+.cc-md-heading.h-lv1 {
+  font-size: 18px;
+  font-weight: 700;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.cc-md-heading.h-lv2 {
+  font-size: 15.75px;
+  font-weight: 660;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--hair);
+}
+
+.cc-md-heading.h-lv3 {
+  font-size: 14.25px;
+  font-weight: 650;
+}
+
+.cc-md-heading.h-lv4 {
+  font-size: 13.5px;
+  font-weight: 620;
+  color: var(--text);
+}
+
+.cc-md-table th {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 650;
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.cc-md-codewrap {
+  border-color: var(--line);
+  box-shadow: var(--shadow-xs);
 }
 
 /* ==========================================================================

@@ -193,6 +193,27 @@ export function AppShell({
     return () => window.removeEventListener('keydown', onKey);
   }, [controlledCollapsed, onToggleSidebarCollapsed]);
 
+  // Passive capture-phase scroll tracker for auto-hiding optical scrollbars (zero React re-renders)
+  useEffect(() => {
+    const timers = new WeakMap<HTMLElement, number>();
+    const onScroll = (e: Event) => {
+      const target = e.target;
+      if (!(target instanceof HTMLElement)) return;
+      target.classList.add('is-scrolling');
+      const prev = timers.get(target);
+      if (prev !== undefined) window.clearTimeout(prev);
+      const next = window.setTimeout(() => {
+        target.classList.remove('is-scrolling');
+        timers.delete(target);
+      }, 900);
+      timers.set(target, next);
+    };
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    return () => {
+      document.removeEventListener('scroll', onScroll, { capture: true });
+    };
+  }, []);
+
   // Close header popovers on outside click / Escape
   useEffect(() => {
     if (!hostMenuOpen) return;
@@ -387,22 +408,6 @@ export function AppShell({
           </div>
         )}
       </div>
-
-      <button
-        type="button"
-        className="v4-rail-jump"
-        onClick={() => {
-          closeMobileSidebarIfOpen();
-          onOpenJumpPalette();
-        }}
-        title="快速跳转会话、工作区文件 (⌘P) 或命令 (⌘J / ⌘K)"
-      >
-        <span className="v4-rail-jump-left">
-          <SearchIcon size={12} />
-          <span>跳转会话、文件或命令…</span>
-        </span>
-        <span className="v3-kbd">⌘J</span>
-      </button>
     </div>
   );
 
@@ -625,6 +630,10 @@ export function AppShell({
           onRestartThread={onRestartThread}
           onDiscoverProjects={onDiscoverProjects}
           onProjectCreated={onProjectCreated}
+          onOpenJumpPalette={() => {
+            closeMobileSidebarIfOpen();
+            onOpenJumpPalette();
+          }}
           onCloseMobileDrawer={() => {
             if (typeof window !== 'undefined' && window.innerWidth <= 860 && !sidebarCollapsed) {
               toggleSidebar();

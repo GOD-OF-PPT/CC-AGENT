@@ -2087,8 +2087,29 @@ export function ConversationTimeline({
               );
               };
 
+              const slotRole =
+                block.type === 'message' && block.role === 'user'
+                  ? block.isDelegated &&
+                    !block.chips?.length &&
+                    !block.images?.length &&
+                    !block.attachments?.length
+                    ? 'slot-process'
+                    : 'slot-user'
+                  : block.type === 'tool_group' ||
+                      block.type === 'tool_single' ||
+                      (block.type === 'message' && block.phase === 'commentary') ||
+                      (block.type === 'approval' && block.approval.status !== 'pending')
+                    ? 'slot-process'
+                    : block.type === 'plan' ||
+                        block.type === 'question' ||
+                        block.type === 'todo' ||
+                        block.type === 'turn_rollup' ||
+                        (block.type === 'approval' && block.approval.status === 'pending')
+                      ? 'slot-focal'
+                      : 'slot-deliverable';
+
               return (
-                <div key={block.id} className="v3-block-slot">
+                <div key={block.id} className={`v3-block-slot ${slotRole}`}>
                   {unreadSeparator}
                   {renderBlock()}
                 </div>

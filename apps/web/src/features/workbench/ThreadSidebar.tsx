@@ -65,6 +65,7 @@ export interface ThreadSidebarProps {
   onRestartThread?: (item: UnifiedSessionItem) => void;
   onDiscoverProjects?: () => void;
   onProjectCreated?: (project: ProjectItem) => void;
+  onOpenJumpPalette?: () => void;
   onCloseMobileDrawer?: () => void;
   headerSlot?: ReactNode;
   footerSlot?: ReactNode;
@@ -102,6 +103,7 @@ export function ThreadSidebar({
   onRestartThread,
   onDiscoverProjects,
   onProjectCreated,
+  onOpenJumpPalette,
   onCloseMobileDrawer,
   headerSlot,
   footerSlot,
@@ -397,13 +399,19 @@ export function ThreadSidebar({
       item.kind === 'task' && (item.status === 'failed' || item.status === 'cancelled');
     const isRenaming = renamingKey === item.key;
     const isDragTarget = dragOverKey === item.key;
+    const isRunningRow = item.status === 'running' || Boolean(item.activeWriting);
+    const isAttentionRow =
+      item.status === 'waiting_approval' ||
+      item.status === 'failed' ||
+      Boolean(wtProg?.requiresApproval);
+    const isIdleRow = !isRunningRow && !isAttentionRow && !item.unread && !selected;
 
     return (
       <div
         key={item.key}
         role="button"
         tabIndex={0}
-        className={`v3-thread-row ${selected ? 'selected' : ''} ${item.unread ? 'unread' : ''} ${isSettled ? 'receded' : ''} ${isChild ? 'is-child' : ''} ${isDragTarget ? 'drag-file-target' : ''}`}
+        className={`v3-thread-row ${selected ? 'selected' : ''} ${item.unread ? 'unread' : ''} ${isRunningRow ? 'is-running' : ''} ${isAttentionRow ? 'is-attention' : ''} ${isIdleRow ? 'is-idle' : ''} ${isSettled ? 'receded' : ''} ${isChild ? 'is-child' : ''} ${isDragTarget ? 'drag-file-target' : ''}`}
         onClick={() => {
           if (!isRenaming) handleSelect(item);
         }}
@@ -657,6 +665,28 @@ export function ThreadSidebar({
               onChange={(e) => setQuery(e.target.value)}
               placeholder="筛选会话、项目或分支…"
             />
+            {query.trim().length > 0 && (
+              <button
+                type="button"
+                className="v4-search-clear-btn"
+                title="清空筛选"
+                aria-label="清空筛选"
+                onClick={() => setQuery('')}
+              >
+                ×
+              </button>
+            )}
+            {onOpenJumpPalette && (
+              <button
+                type="button"
+                className="v4-search-jump-kbd"
+                onClick={onOpenJumpPalette}
+                title="全局快速跳转会话、工作区文件 (⌘P) 或命令 (⌘J)"
+                aria-label="快速跳转会话、文件或命令"
+              >
+                ⌘J
+              </button>
+            )}
           </div>
           <button
             type="button"
@@ -722,7 +752,16 @@ export function ThreadSidebar({
           </form>
         )}
 
-        <div className="v4-harness-filter" role="group" aria-label="按 Harness 筛选会话">
+        <div
+          className="v4-harness-filter"
+          role="group"
+          aria-label="按 Harness 筛选会话"
+          onWheel={(e) => {
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.currentTarget.scrollWidth > e.currentTarget.clientWidth) {
+              e.currentTarget.scrollLeft += e.deltaY;
+            }
+          }}
+        >
           <button
             type="button"
             className={`v4-harness-chip ${harnessFilter === null ? 'active' : ''}`}
