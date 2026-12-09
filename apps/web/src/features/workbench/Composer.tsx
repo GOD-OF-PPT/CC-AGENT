@@ -22,6 +22,7 @@ import {
   AlertCircleIcon,
   ArchiveIcon,
   CheckIcon,
+  ChevronRightIcon,
   CloseIcon,
   FileTextIcon,
   FolderIcon,
@@ -137,10 +138,10 @@ const HARNESS_DISPLAY: Record<HarnessKind, string> = {
 };
 
 const PERM_LABELS: Record<PermissionLevel, string> = {
-  auto_in_worktree: '● worktree 自动',
-  approve_writes: '● 写操作需审批',
-  read_only: '● 只读模式',
-  full_auto: '● 完全放开',
+  auto_in_worktree: 'Worktree 自动',
+  approve_writes: '写操作需审批',
+  read_only: '只读模式',
+  full_auto: '完全放开',
 };
 
 interface WorkbenchSlashAction {
@@ -544,6 +545,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setModelPickerOpen(false);
     setOverflowOpen(false);
   }, [threadKey, activeTask?.id, activeTask?.harness]);
+
+  // Auto-grow borderless textarea cleanly (no native resize grabber)
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const maxH = compactLongText ? 76 : 200;
+    const nextH = Math.min(maxH, Math.max(42, el.scrollHeight));
+    el.style.height = `${nextH}px`;
+  }, [prompt, compactLongText]);
 
   // Cleanup speech recognition & confirm timers on unmount
   useEffect(() => {
@@ -1809,6 +1820,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         </div>
       )}
 
+      {/* Integrated Top Lips docked seamlessly above Composer Pod */}
+      <div className="cc-composer-lips">
       {/* Current Plan / Todo Progress Strip above Composer (Stage 6) */}
       {composerMode === 'task' &&
         activeTodos.length > 0 &&
@@ -1820,7 +1833,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               aria-expanded={planStripExpanded}
               onClick={() => setPlanStripExpanded((v) => !v)}
             >
-              <span className="v3-tool-chev">{planStripExpanded ? '▾' : '▸'}</span>
+              <ChevronRightIcon size={11} className={`v3-chev-svg ${planStripExpanded ? 'open' : ''}`} />
               <span className="v3-composer-plan-label">
                 <CheckIcon size={11} /> 计划 {activeTodos.filter((t) => t.status === 'completed').length}/{activeTodos.length}
               </span>
@@ -2046,8 +2059,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           </div>
         </div>
       )}
+      </div>
 
-      {/* Structured Context Chips Strip (`@file`, `📁 folder`, `@会话`, `❝ 引用`, `↩ 回复`, `/skill`) */}
+      {/* Unified Seamless Floating Composer Pod */}
+      <div className="cc-composer-pod">
+      {/* Structured Context Chips Strip (`@file`, `folder`, `@会话`, `引用`, `回复`, `/skill`) */}
       {chips.length > 0 && (
         <div className="v3-chip-strip" aria-label="已附加结构化上下文引用">
           {chips.map((chip) => {
@@ -2438,6 +2454,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             </Button>
           )}
         </div>
+      </div>
       </div>
 
       {/* Pending Text Attachment Preview Modal */}

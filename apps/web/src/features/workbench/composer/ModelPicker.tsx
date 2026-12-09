@@ -1,6 +1,6 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckIcon, RefreshIcon } from '../../../components/ui/icons';
+import { CheckIcon, ChevronDownIcon, RefreshIcon } from '../../../components/ui/icons';
 import type { HostItem, QuotaStateItem, StoredHarnessCatalogItem } from '../../../lib/api';
 import { formatModelOptionLabel, resolveHarnessModels } from '../../../lib/modelCatalog';
 import { formatQuotaCountdown } from '../RightInspectorDock';
@@ -212,7 +212,7 @@ export function ModelPicker({
       >
         <span className="v3-model-trigger-text">{triggerLabel}</span>
         <span className="v3-model-trigger-caret" aria-hidden="true">
-          ▾
+          <ChevronDownIcon size={11} />
         </span>
       </button>
 

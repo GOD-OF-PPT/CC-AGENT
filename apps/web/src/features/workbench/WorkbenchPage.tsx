@@ -14,6 +14,7 @@ import {
   type CSSProperties,
 } from 'react';
 import {
+  CheckIcon,
   EditPenIcon,
   FileTextIcon,
   FolderIcon,
@@ -23,6 +24,7 @@ import {
   PanelRightIcon,
   RefreshIcon,
   RewindIcon,
+  SlidersIcon,
   TerminalIcon,
 } from '../../components/ui/icons';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
@@ -80,6 +82,17 @@ import {
 } from './WorkspaceInspectorDock';
 
 const DOCK_WIDTH_STORAGE_KEY = 'cc_dock_w_v3';
+
+const TASK_STATUS_LABEL: Record<string, string> = {
+  running: '执行中',
+  waiting_approval: '待审批',
+  plan_review: '待确认计划',
+  review: '待审阅',
+  completed: '已完成',
+  failed: '失败',
+  queued: '排队中',
+  cancelled: '已取消',
+};
 
 function loadSavedDockWidth(): number {
   try {
@@ -264,6 +277,7 @@ export function WorkbenchPage({
   const [requestedPreview, setRequestedPreview] = useState<{ path: string; line?: number } | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
+  const [viewFilterOpen, setViewFilterOpen] = useState(false);
   const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
   const [headerTitleDraft, setHeaderTitleDraft] = useState('');
   const [busy, setBusy] = useState(false);
@@ -276,6 +290,7 @@ export function WorkbenchPage({
   const composerApiRef = useRef<ComposerHandle | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const headerMoreRef = useRef<HTMLDivElement | null>(null);
+  const viewFilterRef = useRef<HTMLDivElement | null>(null);
 
   const showTransientNotice = useCallback((msg: string | null) => {
     if (noticeTimerRef.current !== null) {
@@ -350,6 +365,7 @@ export function WorkbenchPage({
     setAttachments([]);
     setAttachmentsOwnerKey(null);
     setHeaderMoreOpen(false);
+    setViewFilterOpen(false);
     setEditingHeaderTitle(false);
 
     let cancelled = false;
@@ -417,16 +433,22 @@ export function WorkbenchPage({
     onConsumeWorkspaceCommand?.();
   }, [workspaceCommandRequest, threadDraftKey, draftOwnerKey, onConsumeWorkspaceCommand]);
 
-  // Close session header overflow menu on outside click or Escape
+  // Close session header popovers on outside click or Escape
   useEffect(() => {
-    if (!headerMoreOpen) return;
+    if (!headerMoreOpen && !viewFilterOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (headerMoreRef.current && !headerMoreRef.current.contains(e.target as Node)) {
+      if (headerMoreOpen && headerMoreRef.current && !headerMoreRef.current.contains(e.target as Node)) {
         setHeaderMoreOpen(false);
+      }
+      if (viewFilterOpen && viewFilterRef.current && !viewFilterRef.current.contains(e.target as Node)) {
+        setViewFilterOpen(false);
       }
     };
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') setHeaderMoreOpen(false);
+      if (e.key === 'Escape') {
+        setHeaderMoreOpen(false);
+        setViewFilterOpen(false);
+      }
     };
     window.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onKey);
@@ -434,7 +456,7 @@ export function WorkbenchPage({
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKey);
     };
-  }, [headerMoreOpen]);
+  }, [headerMoreOpen, viewFilterOpen]);
 
   const selectedExternal = useMemo(
     () =>
@@ -846,7 +868,7 @@ export function WorkbenchPage({
           showTransientNotice('指令已加入排队队列，当前回合结束后将自动下发');
         } else if (opts.dispatchMode === 'steer' || res.steered) {
           showTransientNotice(
-            res.mode === 'native' ? '⚡ 已发送原生 Steer 纠偏指令' : '⚡ 已通过中断续聊下发 Steer 纠偏指令',
+            res.mode === 'native' ? '已发送原生 Steer 纠偏指令' : '已通过中断续聊下发 Steer 纠偏指令',
           );
         }
         const sentReviewIds = chips
@@ -1247,7 +1269,7 @@ export function WorkbenchPage({
       const res = await tasksApi.promoteQueueItem(activeTask.id, itemId);
       setQueueItems(res.items);
       showTransientNotice(
-        res.mode === 'native' ? '⚡ 已将排队项提升为原生 Steer 纠偏' : '⚡ 已通过中断续聊插队执行该指令',
+        res.mode === 'native' ? '已将排队项提升为原生 Steer 纠偏' : '已通过中断续聊插队执行该指令',
       );
       await onRefreshDetail();
     } catch (err) {
@@ -1516,51 +1538,62 @@ export function WorkbenchPage({
   }, [composerMode, resolvedModelCatalog.defaultModel, resolvedModelCatalog.defaultEffort, resolvedModelCatalog.models.length]);
 
   function renderTimelineFilterBar() {
+    const activeOpt =
+      TIMELINE_VIEW_OPTIONS.find((opt) => opt.id === timelineMode) ?? TIMELINE_VIEW_OPTIONS[0]!;
+    const isFiltered = timelineMode !== 'showAll';
     return (
-      <div className="v3-segmented v3-vis-seg" role="group" aria-label="对话降噪视图">
-        {TIMELINE_VIEW_OPTIONS.map((opt) => (
-          <button
-            key={opt.id}
-            type="button"
-            className={timelineMode === opt.id ? 'active' : ''}
-            title={opt.title}
-            onClick={() => handleChangeTimelineMode(opt.id)}
-          >
-            {opt.label}
-          </button>
-        ))}
+      <div className="v3-session-more-wrap" ref={viewFilterRef}>
+        <button
+          type="button"
+          className={`v4-header-ghost-btn ${isFiltered || viewFilterOpen ? 'active' : ''}`}
+          aria-haspopup="menu"
+          aria-expanded={viewFilterOpen}
+          title={`对话降噪视图：${activeOpt.label}（${activeOpt.title}）`}
+          onClick={() => {
+            setViewFilterOpen((v) => !v);
+            setHeaderMoreOpen(false);
+          }}
+        >
+          <SlidersIcon size={13} />
+          <span>{isFiltered ? activeOpt.label : '视图'}</span>
+        </button>
+        {viewFilterOpen && (
+          <div className="v3-session-more-menu v4-view-filter-menu" role="menu" aria-label="对话降噪视图">
+            {TIMELINE_VIEW_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={timelineMode === opt.id}
+                className={`v3-session-more-item ${timelineMode === opt.id ? 'active' : ''}`}
+                title={opt.title}
+                onClick={() => {
+                  handleChangeTimelineMode(opt.id);
+                  setViewFilterOpen(false);
+                }}
+              >
+                <span style={{ flex: 1 }}>{opt.label}</span>
+                {timelineMode === opt.id && <CheckIcon size={12} style={{ color: 'var(--accent)' }} />}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     );
   }
 
   function renderDockSegTrigger() {
     return (
-      <div className="v3-segmented v3-session-dock-seg" role="group" aria-label="右侧工作区面板">
-        <button
-          type="button"
-          className={inspectorOpen && inspectorTab === 'files' ? 'active' : ''}
-          title="工作区文件预览（再次点击收起，⌘\\ 切换）"
-          onClick={() => toggleInspectorTab('files')}
-        >
-          文件
-        </button>
-        <button
-          type="button"
-          className={inspectorOpen && inspectorTab === 'diff' ? 'active' : ''}
-          title="Git Diff 变更与检查点（再次点击收起，⌘\\ 切换）"
-          onClick={() => toggleInspectorTab('diff')}
-        >
-          Diff
-        </button>
-        <button
-          type="button"
-          className={inspectorOpen && inspectorTab === 'terminal' ? 'active' : ''}
-          title="宿主机实时终端（再次点击收起，⌘\\ 切换）"
-          onClick={() => toggleInspectorTab('terminal')}
-        >
-          终端
-        </button>
-      </div>
+      <button
+        type="button"
+        className={`v4-header-ghost-btn ${inspectorOpen ? 'active' : ''}`}
+        title={inspectorOpen ? '收起右侧检视面板 (⌘\\)' : '展开右侧检视面板（Diff / 文件 / 终端，⌘\\）'}
+        aria-pressed={inspectorOpen}
+        onClick={() => setInspectorOpen((v) => !v)}
+      >
+        <PanelRightIcon size={13} />
+        <span>检视面板</span>
+      </button>
     );
   }
 
@@ -1678,23 +1711,40 @@ export function WorkbenchPage({
                     </button>
                   );
                 })()}
-                <Badge
-                  tone={
+                <span
+                  className={`v4-status-inline tone-${
                     activeTask.status === 'waiting_approval' || activeTask.status === 'plan_review'
                       ? 'amber'
                       : activeTask.status === 'running'
-                        ? 'blue'
+                        ? 'accent'
                         : activeTask.status === 'completed'
                           ? 'green'
                           : activeTask.status === 'failed'
                             ? 'red'
-                            : 'default'
-                  }
+                            : 'muted'
+                  }`}
+                  title={`状态：${activeTask.status}`}
                 >
-                  {activeTask.status}
-                </Badge>
+                  <span className="v4-status-dot" />
+                  <span>{TASK_STATUS_LABEL[activeTask.status] ?? activeTask.status}</span>
+                </span>
               </div>
               <div className="cc-session-bar-right">
+                {checkpoints.length > 0 && (
+                  <button
+                    type="button"
+                    className="v4-header-ghost-btn mono"
+                    title="打开检查点与原子回退 (Rewind)"
+                    onClick={() => {
+                      setInspectorOpen(true);
+                      setInspectorTab('diff');
+                      setRewindRequestSeq((n) => n + 1);
+                    }}
+                  >
+                    <RewindIcon size={12} />
+                    <span>CP-{checkpoints.length}</span>
+                  </button>
+                )}
                 {renderTimelineFilterBar()}
                 {onOpenPlanApproval && activeTask.status === 'plan_review' && (
                   <Button type="button" size="sm" variant="primary" onClick={onOpenPlanApproval}>

@@ -221,7 +221,7 @@ export function App() {
     if (attentionCount > 0) {
       document.title = `[? 待处理 ${attentionCount}] ${shortTitle} — CC-AGENT`;
     } else if (runningCount > 0) {
-      document.title = `[● 运行中] ${shortTitle} — CC-AGENT`;
+      document.title = `[运行中] ${shortTitle} — CC-AGENT`;
     } else {
       document.title = `${shortTitle} — CC-AGENT`;
     }

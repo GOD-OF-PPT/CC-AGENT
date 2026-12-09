@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { FileTextIcon, FolderIcon } from '../../components/ui/icons';
 import { Banner, Badge, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import {
   externalApi,
@@ -863,6 +864,9 @@ export function ProjectDetailView({
                         className="mono"
                         title={entry.path}
                         style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
                           fontSize: 12,
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
@@ -870,8 +874,8 @@ export function ProjectDetailView({
                           color: entry.isDir ? 'var(--blue)' : 'var(--ink)',
                         }}
                       >
-                        {entry.isDir ? '📁 ' : '📄 '}
-                        {displayName}
+                        {entry.isDir ? <FolderIcon size={12} /> : <FileTextIcon size={12} />}
+                        <span>{displayName}</span>
                       </span>
                       {!entry.isDir && (
                         <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)', flexShrink: 0 }}>
@@ -1173,6 +1177,9 @@ export function ExternalSessionPreviewView({
                       className="mono"
                       onClick={() => onOpenProject(preview.projectId!)}
                       style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
                         background: 'var(--bluewash)',
                         border: '1px solid var(--blueborder)',
                         color: 'var(--blue)',
@@ -1182,7 +1189,8 @@ export function ExternalSessionPreviewView({
                         cursor: 'pointer',
                       }}
                     >
-                      📁 {item.cwd} →
+                      <FolderIcon size={12} />
+                      <span>{item.cwd} →</span>
                     </button>
                   ) : (
                     <span className="mono">{item.cwd}</span>

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { highlightCodeHtml } from '../../components/ui/CodeHighlight';
 import {
   CheckIcon,
+  ChevronRightIcon,
   CloseIcon,
   ColumnsIcon,
   FileCodeIcon,
@@ -1036,7 +1037,8 @@ export function RightInspectorDock({
               className="cc-mini-btn"
               onClick={() => setTreeOpen((v) => !v)}
             >
-              {treeOpen ? '◂ 收起目录' : '▸ 展开目录'}
+              <ChevronRightIcon size={11} className={`v3-chev-svg ${treeOpen ? 'open' : ''}`} />
+              <span>{treeOpen ? '收起目录' : '展开目录'}</span>
             </button>
             <span className="mono cc-dock-path" title={rootPathLabel || defaultRootLabel}>
               {rootPathLabel || defaultRootLabel || '未绑定项目目录'}
@@ -1614,7 +1616,7 @@ export function RightInspectorDock({
                                 setRewindRestoreFiles(false);
                               }}
                             >
-                              ⏪ 回退
+                              <RewindIcon size={11} /> 回退
                             </button>
                           </div>
                         </div>
@@ -1761,7 +1763,7 @@ export function RightInspectorDock({
                             }
                             title={f.path}
                           >
-                            <span className="v3-diff-file-chevron">{isCollapsed ? '▸' : '▾'}</span>
+                            <ChevronRightIcon size={12} className={`v3-chev-svg ${!isCollapsed ? 'open' : ''}`} />
                             <span className="v3-diff-file-path">{f.path}</span>
                           </button>
                           <div className="v3-diff-file-meta">

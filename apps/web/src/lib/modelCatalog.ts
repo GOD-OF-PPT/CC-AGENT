@@ -21,14 +21,14 @@ export const EFFORT_LABELS: Record<string, string> = {
 };
 
 export const TOOL_CATEGORY_META: Record<string, { label: string; icon: string }> = {
-  command: { label: '命令', icon: '⚡' },
-  read: { label: '读取', icon: '📄' },
-  edit: { label: '修改', icon: '✏️' },
-  search: { label: '搜索', icon: '🔎' },
-  plan: { label: '计划', icon: '☑' },
-  question: { label: '提问', icon: '?' },
-  mcp: { label: 'MCP', icon: '🔌' },
-  other: { label: '工具', icon: '⚙' },
+  command: { label: '命令', icon: '' },
+  read: { label: '读取', icon: '' },
+  edit: { label: '修改', icon: '' },
+  search: { label: '搜索', icon: '' },
+  plan: { label: '计划', icon: '' },
+  question: { label: '提问', icon: '' },
+  mcp: { label: 'MCP', icon: '' },
+  other: { label: '工具', icon: '' },
 };
 
 export interface ResolvedHarnessModels {

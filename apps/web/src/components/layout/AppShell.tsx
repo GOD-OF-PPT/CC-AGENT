@@ -16,16 +16,22 @@ import type {
 import {
   AlertCircleIcon,
   CheckIcon,
-  ChevronRightIcon,
+  ChevronDownIcon,
+  ClockIcon,
+  CodeBracketsIcon,
+  KanbanIcon,
   LogoutIcon,
+  MoonIcon,
   PlusIcon,
   RefreshIcon,
   SearchIcon,
   ServerIcon,
   SettingsIcon,
   SidebarIcon,
+  SunIcon,
+  WorkflowIcon,
 } from '../ui/icons';
-import { Button, ThemeToggle } from '../ui/primitives';
+import { Button } from '../ui/primitives';
 
 export type NavTab =
   | 'workbench'
@@ -141,10 +147,8 @@ export function AppShell({
   const [sidebarWidth, setSidebarWidth] = useState<number>(loadSavedSidebarWidth);
   const [hostFilterId, setHostFilterId] = useState<string | null>(null);
   const [hostMenuOpen, setHostMenuOpen] = useState(false);
-  const [viewsMenuOpen, setViewsMenuOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const hostMenuRef = useRef<HTMLDivElement | null>(null);
-  const viewsMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -167,19 +171,15 @@ export function AppShell({
 
   // Close header popovers on outside click / Escape
   useEffect(() => {
-    if (!hostMenuOpen && !viewsMenuOpen) return;
+    if (!hostMenuOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (hostMenuOpen && hostMenuRef.current && !hostMenuRef.current.contains(e.target as Node)) {
+      if (hostMenuRef.current && !hostMenuRef.current.contains(e.target as Node)) {
         setHostMenuOpen(false);
-      }
-      if (viewsMenuOpen && viewsMenuRef.current && !viewsMenuRef.current.contains(e.target as Node)) {
-        setViewsMenuOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setHostMenuOpen(false);
-        setViewsMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', onDown);
@@ -188,7 +188,7 @@ export function AppShell({
       document.removeEventListener('mousedown', onDown);
       window.removeEventListener('keydown', onKey);
     };
-  }, [hostMenuOpen, viewsMenuOpen]);
+  }, [hostMenuOpen]);
 
   function handleSidebarWidthChange(nextW: number) {
     setSidebarWidth(nextW);
@@ -222,281 +222,332 @@ export function AppShell({
   const sortedQuotas = [...quotas]
     .filter((q) => typeof q.usedPercent === 'number')
     .sort((a, b) => (b.usedPercent ?? 0) - (a.usedPercent ?? 0));
-  const topQuotas = sortedQuotas.slice(0, 2);
-  const hiddenQuotaCount = Math.max(0, sortedQuotas.length - topQuotas.length);
+  const topQuotas = sortedQuotas.slice(0, 3);
 
-  return (
-    <div className="v3-shell">
-      <header className="v3-header">
-        <div className="v3-header-left">
+  const sidebarHeaderSlot = (
+    <div className="v4-rail-header">
+      <div className="v4-brand-row">
+        <button
+          type="button"
+          className="v4-brand-btn"
+          onClick={() => onSelectSession({ kind: 'new', projectId: null })}
+          title="CC-AGENT 主工作台"
+        >
+          <span className="v4-brand-mark">
+            <CodeBracketsIcon size={13} />
+          </span>
+          <span className="v4-brand-title">CC-AGENT</span>
+        </button>
+        <div className="v4-brand-actions">
           <button
             type="button"
-            className="v3-pill"
-            style={{ width: 28, padding: 0, justifyContent: 'center' }}
-            title="展开/收起左侧会话轨 (⌘B)"
-            aria-label="展开或收起左侧会话轨"
+            className="v4-rail-icon-btn"
+            onClick={onOpenNewTask}
+            title="新建会话"
+            aria-label="新建会话"
+          >
+            <PlusIcon size={14} />
+          </button>
+          <button
+            type="button"
+            className="v4-rail-icon-btn"
+            onClick={toggleSidebar}
+            title="收起左侧会话轨 (⌘B)"
+            aria-label="收起左侧会话轨"
+          >
+            <SidebarIcon size={14} />
+          </button>
+        </div>
+      </div>
+
+      <div ref={hostMenuRef} className="v3-header-popover-wrap">
+        <button
+          type="button"
+          className={`v4-host-pill ${isDegraded ? 'offline' : isProbing ? 'warning' : ''}`}
+          aria-haspopup="dialog"
+          aria-expanded={hostMenuOpen}
+          onClick={() => {
+            if (isDegraded) {
+              onProbeOrReconnect();
+            } else {
+              setHostMenuOpen((v) => !v);
+            }
+          }}
+          title={isDegraded ? '点击立即重置退避并重连' : '查看在线宿主机状态、延迟并快速切换'}
+        >
+          <span className="v4-host-pill-left">
+            <span
+              className={`cc-dot ${
+                isDegraded ? 'red' : isProbing ? 'amber' : currentHost?.online ? 'online' : 'offline'
+              }`}
+            />
+            <span className="v4-host-name">{currentHost ? currentHost.name : '未配对主机'}</span>
+          </span>
+          <span className="v4-host-pill-right mono">
+            <span>{hostStatusLabel}</span>
+            <ChevronDownIcon size={11} />
+          </span>
+        </button>
+
+        {hostMenuOpen && (
+          <div className="v3-header-popover v4-rail-popover" role="dialog" aria-label="宿主机状态与切换">
+            <div className="v3-header-popover-head">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <ServerIcon size={12} /> 宿主机 ({activeHosts.filter((h) => h.online).length}/{activeHosts.length} 在线)
+              </span>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  onClick={() => {
+                    if (onProbeWs) onProbeWs();
+                    else onProbeOrReconnect();
+                  }}
+                >
+                  <RefreshIcon size={10} /> 探活
+                </button>
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  onClick={() => {
+                    setHostMenuOpen(false);
+                    onOpenSettings('hosts');
+                  }}
+                >
+                  管理…
+                </button>
+              </div>
+            </div>
+            <div className="v3-header-popover-list">
+              {activeHosts.length === 0 ? (
+                <div style={{ padding: 10, fontSize: 12, color: 'var(--quiet)' }}>
+                  暂无已配对宿主机，点击右上角「管理…」生成配对码。
+                </div>
+              ) : (
+                activeHosts.map((h) => {
+                  const isCur = h.id === currentHost?.id;
+                  const memPct =
+                    h.metrics?.memTotalBytes && h.metrics?.memUsedBytes
+                      ? Math.round((h.metrics.memUsedBytes / h.metrics.memTotalBytes) * 100)
+                      : null;
+                  const installedClis = (h.clis ?? []).filter((c) => c.installed).map((c) => c.kind);
+                  return (
+                    <button
+                      key={h.id}
+                      type="button"
+                      className={`v3-header-popover-row ${isCur ? 'active' : ''}`}
+                      onClick={() => {
+                        onSelectHost(h.id);
+                        setHostMenuOpen(false);
+                      }}
+                    >
+                      <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <strong style={{ fontSize: 12, color: 'var(--ink)' }}>{h.name}</strong>
+                          <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                            {h.os}/{h.arch} · v{h.version}
+                          </span>
+                        </div>
+                        <div className="mono" style={{ fontSize: 10.5, color: 'var(--dim)', marginTop: 2 }}>
+                          {memPct !== null ? `RAM ${memPct}% · ` : ''}
+                          {installedClis.length > 0 ? installedClis.join(' / ') : h.online ? '在线' : '离线'}
+                        </div>
+                      </div>
+                      {isCur && <CheckIcon size={12} style={{ color: 'var(--ink)', flexShrink: 0 }} />}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <button
+        type="button"
+        className="v4-rail-jump"
+        onClick={onOpenJumpPalette}
+        title="快速跳转会话、工作区文件 (⌘P) 或命令 (⌘J / ⌘K)"
+      >
+        <span className="v4-rail-jump-left">
+          <SearchIcon size={12} />
+          <span>跳转会话、文件或命令…</span>
+        </span>
+        <span className="v3-kbd">⌘J</span>
+      </button>
+    </div>
+  );
+
+  const sidebarFooterSlot = (
+    <div className="v4-rail-footer">
+      {pendingApprovalCount > 0 && (
+        <button
+          type="button"
+          className="v4-approval-banner"
+          onClick={() => onJumpToPendingApproval?.()}
+          title="跳转到待审批会话"
+        >
+          <AlertCircleIcon size={13} />
+          <span>待审批 {pendingApprovalCount} 项</span>
+          <span className="v4-approval-go">前往处理</span>
+        </button>
+      )}
+
+      {topQuotas.length > 0 && (
+        <button
+          type="button"
+          className="v4-quota-panel"
+          onClick={() => onOpenSettings('quotas')}
+          title="查看实时 5h / 周配额与重置倒计时"
+        >
+          {topQuotas.map((q) => {
+            const pct5h = Math.min(
+              100,
+              Math.max(
+                0,
+                Math.round(
+                  typeof q.detail?.window5hPercent === 'number'
+                    ? q.detail.window5hPercent
+                    : (q.usedPercent ?? 0),
+                ),
+              ),
+            );
+            const cd = formatQuotaCountdown(
+              (q.detail?.window5hResetAt as string | undefined) ?? q.resetAt,
+              nowMs,
+            );
+            const isWarn = pct5h >= 80 || q.status === 'warning' || q.status === 'exhausted';
+            return (
+              <div key={q.id} className="v4-quota-row">
+                <span className="v4-quota-name">{q.harness}</span>
+                <span className="v4-quota-track">
+                  <span
+                    className={`v4-quota-fill ${isWarn ? 'warn' : ''}`}
+                    style={{ width: `${pct5h}%` }}
+                  />
+                </span>
+                <span className={`v4-quota-pct mono ${isWarn ? 'warn' : ''}`}>
+                  {pct5h}%{cd ? ` · ${cd}` : ''}
+                </span>
+              </div>
+            );
+          })}
+        </button>
+      )}
+
+      <div className="v4-rail-nav-grid">
+        <button
+          type="button"
+          className="v4-rail-nav-btn"
+          onClick={() => onOpenSecondaryView('board')}
+          title="7 列任务看板"
+        >
+          <KanbanIcon size={13} />
+          <span>看板</span>
+        </button>
+        <button
+          type="button"
+          className="v4-rail-nav-btn"
+          onClick={() => onOpenSecondaryView('workflows')}
+          title="多步骤工作流"
+        >
+          <WorkflowIcon size={13} />
+          <span>工作流</span>
+        </button>
+        <button
+          type="button"
+          className="v4-rail-nav-btn"
+          onClick={() => onOpenSecondaryView('automations')}
+          title="定时自动化与用量"
+        >
+          <ClockIcon size={13} />
+          <span>自动化</span>
+        </button>
+        <button
+          type="button"
+          className="v4-rail-nav-btn"
+          onClick={() => onOpenSettings('hosts')}
+          title="设置 (⌘,)"
+        >
+          <SettingsIcon size={13} />
+          <span>设置</span>
+        </button>
+      </div>
+
+      <div className="v4-rail-util-row">
+        <span className="v4-user-chip" title={`当前登录：${user.displayName}`}>
+          <span className="v4-user-dot">{(user.displayName || user.username || 'U').slice(0, 1).toUpperCase()}</span>
+          <span className="v4-user-name">{user.displayName || user.username}</span>
+        </span>
+        <div className="v4-rail-util-actions">
+          <button
+            type="button"
+            className="v4-rail-icon-btn"
+            onClick={onToggleTheme}
+            title={theme === 'dark' ? '切换为温润浅色主题' : '切换为曜石深色主题'}
+            aria-label={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+          >
+            {theme === 'dark' ? <SunIcon size={13} /> : <MoonIcon size={13} />}
+          </button>
+          <button
+            type="button"
+            className="v4-rail-icon-btn"
+            onClick={onLogout}
+            title={`退出 (${user.displayName})`}
+            aria-label="退出登录"
+          >
+            <LogoutIcon size={13} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className={`v3-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}>
+      {sidebarCollapsed && (
+        <div className="v4-collapsed-rail-bar" role="toolbar" aria-label="展开侧栏与快捷操作">
+          <button
+            type="button"
+            className="v4-rail-icon-btn"
+            title="展开左侧会话轨 (⌘B)"
+            aria-label="展开左侧会话轨"
             onClick={toggleSidebar}
           >
             <SidebarIcon size={14} />
           </button>
-
           <button
             type="button"
-            className="v3-brand"
-            onClick={() => onSelectSession({ kind: 'new', projectId: null })}
-            title="CC-AGENT 主工作台"
+            className="v4-rail-icon-btn"
+            title="新建会话"
+            aria-label="新建会话"
+            onClick={onOpenNewTask}
           >
-            <span className="v3-brand-badge">CC</span>
-            <span className="v3-brand-text">CC-AGENT</span>
+            <PlusIcon size={14} />
           </button>
-
-          {/* Host Health & Switcher Popover */}
-          <div ref={hostMenuRef} className="v3-header-popover-wrap">
-            <button
-              type="button"
-              className={`v3-pill v3-header-host-pill ${isDegraded ? 'offline' : isProbing ? 'warning' : ''}`}
-              aria-haspopup="dialog"
-              aria-expanded={hostMenuOpen}
-              onClick={() => {
-                if (isDegraded) {
-                  onProbeOrReconnect();
-                } else {
-                  setHostMenuOpen((v) => !v);
-                  setViewsMenuOpen(false);
-                }
-              }}
-              title={isDegraded ? '点击立即重置退避并重连' : '查看在线宿主机状态、延迟并快速切换'}
-            >
-              <span
-                className={`cc-dot ${
-                  isDegraded ? 'red' : isProbing ? 'amber' : currentHost?.online ? 'online' : 'offline'
-                }`}
-              />
-              <span className="mono" style={{ fontSize: 11 }}>
-                {currentHost ? currentHost.name : '未配对主机'}
-              </span>
-              <span>{hostStatusLabel}</span>
-            </button>
-
-            {hostMenuOpen && (
-              <div className="v3-header-popover" role="dialog" aria-label="宿主机状态与切换">
-                <div className="v3-header-popover-head">
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                    <ServerIcon size={12} /> 宿主机 ({activeHosts.filter((h) => h.online).length}/{activeHosts.length} 在线)
-                  </span>
-                  <div style={{ display: 'flex', gap: 4 }}>
-                    <button
-                      type="button"
-                      className="cc-mini-btn"
-                      onClick={() => {
-                        if (onProbeWs) onProbeWs();
-                        else onProbeOrReconnect();
-                      }}
-                    >
-                      <RefreshIcon size={10} /> 探活
-                    </button>
-                    <button
-                      type="button"
-                      className="cc-mini-btn"
-                      onClick={() => {
-                        setHostMenuOpen(false);
-                        onOpenSettings('hosts');
-                      }}
-                    >
-                      管理…
-                    </button>
-                  </div>
-                </div>
-                <div className="v3-header-popover-list">
-                  {activeHosts.length === 0 ? (
-                    <div style={{ padding: 10, fontSize: 12, color: 'var(--quiet)' }}>
-                      暂无已配对宿主机，点击右上角「管理…」生成配对码。
-                    </div>
-                  ) : (
-                    activeHosts.map((h) => {
-                      const isCur = h.id === currentHost?.id;
-                      const memPct =
-                        h.metrics?.memTotalBytes && h.metrics?.memUsedBytes
-                          ? Math.round((h.metrics.memUsedBytes / h.metrics.memTotalBytes) * 100)
-                          : null;
-                      const installedClis = (h.clis ?? []).filter((c) => c.installed).map((c) => c.kind);
-                      return (
-                        <button
-                          key={h.id}
-                          type="button"
-                          className={`v3-header-popover-row ${isCur ? 'active' : ''}`}
-                          onClick={() => {
-                            onSelectHost(h.id);
-                            setHostMenuOpen(false);
-                          }}
-                        >
-                          <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
-                          <div style={{ flex: 1, minWidth: 0 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <strong style={{ fontSize: 12, color: 'var(--ink)' }}>{h.name}</strong>
-                              <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
-                                {h.os}/{h.arch} · v{h.version}
-                              </span>
-                            </div>
-                            <div className="mono" style={{ fontSize: 10.5, color: 'var(--dim)', marginTop: 2 }}>
-                              {memPct !== null ? `RAM ${memPct}% · ` : ''}
-                              {installedClis.length > 0 ? installedClis.join(' / ') : h.online ? '在线' : '离线'}
-                            </div>
-                          </div>
-                          {isCur && <CheckIcon size={12} style={{ color: 'var(--ink)', flexShrink: 0 }} />}
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {topQuotas.length > 0 && (
-            <button
-              type="button"
-              className={`v3-pill v3-header-quota-pill ${topQuotas.some((q) => (q.usedPercent ?? 0) >= 80 || q.status === 'warning' || q.status === 'exhausted') ? 'warning' : ''}`}
-              onClick={() => onOpenSettings('quotas')}
-              title="查看实时 5h / 周配额与重置倒计时"
-            >
-              {topQuotas.map((q, idx) => {
-                const pct5h =
-                  typeof q.detail?.window5hPercent === 'number'
-                    ? q.detail.window5hPercent
-                    : (q.usedPercent ?? 0);
-                const cd = formatQuotaCountdown(
-                  (q.detail?.window5hResetAt as string | undefined) ?? q.resetAt,
-                  nowMs,
-                );
-                return (
-                  <span key={q.id} className="v3-quota-countdown">
-                    {idx > 0 && <span style={{ opacity: 0.35 }}>|</span>}
-                    <span>{q.harness}</span>
-                    <strong style={{ color: pct5h >= 80 ? 'var(--amber)' : 'var(--ink)' }}>
-                      {Math.round(pct5h)}%
-                    </strong>
-                    {cd && <span className="mono v3-quota-cd-tag">{cd}</span>}
-                  </span>
-                );
-              })}
-              {hiddenQuotaCount > 0 && (
-                <span className="mono v3-quota-cd-tag">+{hiddenQuotaCount}</span>
-              )}
-            </button>
-          )}
-
+          <button
+            type="button"
+            className="v4-rail-icon-btn"
+            title="快速跳转会话、文件或命令 (⌘J)"
+            aria-label="快速跳转"
+            onClick={onOpenJumpPalette}
+          >
+            <SearchIcon size={13} />
+          </button>
           {pendingApprovalCount > 0 && (
             <button
               type="button"
-              className="v3-pill warning"
+              className="v4-rail-icon-btn warning"
+              title={`待审批 ${pendingApprovalCount} 项`}
+              aria-label={`待审批 ${pendingApprovalCount} 项`}
               onClick={() => onJumpToPendingApproval?.()}
-              title="跳转到待审批会话"
             >
-              <AlertCircleIcon size={12} />
-              <span>待审批 {pendingApprovalCount}</span>
+              <AlertCircleIcon size={13} />
             </button>
           )}
         </div>
-
-        <div className="v3-header-right">
-          <button
-            type="button"
-            className="v3-jump-trigger"
-            onClick={onOpenJumpPalette}
-            title="快速跳转会话、工作区文件 (⌘P) 或命令 (⌘J / ⌘K)"
-          >
-            <SearchIcon size={12} />
-            <span>跳转会话 / 文件 / 命令…</span>
-            <span className="v3-kbd">⌘J</span>
-          </button>
-
-          {/* Secondary Views Quick Popover */}
-          <div ref={viewsMenuRef} className="v3-header-popover-wrap v3-header-board-btn">
-            <button
-              type="button"
-              className="v3-pill"
-              aria-haspopup="menu"
-              aria-expanded={viewsMenuOpen}
-              onClick={() => {
-                setViewsMenuOpen((v) => !v);
-                setHostMenuOpen(false);
-              }}
-              title="打开 7 列任务看板、定时自动化或工作流"
-            >
-              <span>视图</span>
-              <ChevronRightIcon size={11} className={`v3-chev-svg ${viewsMenuOpen ? 'open' : ''}`} />
-            </button>
-            {viewsMenuOpen && (
-              <div className="v3-header-popover narrow" role="menu">
-                <button
-                  type="button"
-                  className="v3-header-popover-row"
-                  onClick={() => {
-                    setViewsMenuOpen(false);
-                    onOpenSecondaryView('board');
-                  }}
-                >
-                  <span>7 列任务看板</span>
-                </button>
-                <button
-                  type="button"
-                  className="v3-header-popover-row"
-                  onClick={() => {
-                    setViewsMenuOpen(false);
-                    onOpenSecondaryView('automations');
-                  }}
-                >
-                  <span>定时自动化与用量</span>
-                </button>
-                <button
-                  type="button"
-                  className="v3-header-popover-row"
-                  onClick={() => {
-                    setViewsMenuOpen(false);
-                    onOpenSecondaryView('workflows');
-                  }}
-                >
-                  <span>多步骤工作流</span>
-                </button>
-              </div>
-            )}
-          </div>
-
-          <button
-            type="button"
-            className="v3-pill v3-header-settings-btn"
-            onClick={() => onOpenSettings('hosts')}
-            title="独立设置弹窗 (⌘,)"
-          >
-            <SettingsIcon size={13} />
-            <span>设置</span>
-            <span className="v3-kbd">⌘,</span>
-          </button>
-
-          <ThemeToggle theme={theme} onToggle={onToggleTheme} />
-
-          <Button
-            type="button"
-            variant="primary"
-            size="sm"
-            className="v3-header-new-btn"
-            onClick={onOpenNewTask}
-          >
-            <PlusIcon size={12} /> 新建会话
-          </Button>
-
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={onLogout}
-            title={`退出 (${user.displayName})`}
-          >
-            <LogoutIcon size={14} />
-          </Button>
-        </div>
-      </header>
+      )}
 
       <div className="v3-body">
         <ThreadSidebar
@@ -506,6 +557,8 @@ export function AppShell({
           onCollapse={() => {
             if (!sidebarCollapsed) toggleSidebar();
           }}
+          headerSlot={sidebarHeaderSlot}
+          footerSlot={sidebarFooterSlot}
           hosts={hosts}
           currentHost={currentHost}
           hostFilterId={hostFilterId}

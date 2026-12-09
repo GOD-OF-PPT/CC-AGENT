@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   AlertCircleIcon,
   CheckIcon,
@@ -63,6 +63,8 @@ export interface ThreadSidebarProps {
   onDiscoverProjects?: () => void;
   onProjectCreated?: (project: ProjectItem) => void;
   onCloseMobileDrawer?: () => void;
+  headerSlot?: ReactNode;
+  footerSlot?: ReactNode;
 }
 
 function nextMorning9AmMs(): number {
@@ -98,6 +100,8 @@ export function ThreadSidebar({
   onDiscoverProjects,
   onProjectCreated,
   onCloseMobileDrawer,
+  headerSlot,
+  footerSlot,
 }: ThreadSidebarProps) {
   const [mode, setMode] = useState<'lifecycle' | 'project'>('lifecycle');
   const [query, setQuery] = useState('');
@@ -605,6 +609,7 @@ export function ThreadSidebar({
       style={!collapsed && width ? { width } : undefined}
       aria-label="会话列表"
     >
+      {headerSlot && <div className="v4-sidebar-header-slot">{headerSlot}</div>}
       <div className="v3-sidebar-controls">
         <div style={{ display: 'flex', gap: 5 }}>
           <div className="v3-search-box" style={{ flex: 1 }}>
@@ -830,6 +835,8 @@ export function ThreadSidebar({
           <span style={{ textDecoration: 'underline', fontSize: 11 }}>详情</span>
         </button>
       )}
+
+      {footerSlot && <div className="v4-sidebar-footer-slot">{footerSlot}</div>}
 
       {!collapsed && onWidthChange && (
         <div

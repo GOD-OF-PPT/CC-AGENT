@@ -390,8 +390,7 @@ export function NewTaskModal({
               <select className="cc-input" value={hostId} onChange={(e) => setHostId(e.target.value)}>
                 {activeHosts.map((h) => (
                   <option key={h.id} value={h.id}>
-                    {h.online ? '● ' : '○ '}
-                    {h.name} ({h.os})
+                    {h.name} ({h.os}) · {h.online ? '在线' : '离线'}
                   </option>
                 ))}
               </select>

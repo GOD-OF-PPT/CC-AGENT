@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { FileTextIcon } from '../../../components/ui/icons';
 import { Button } from '../../../components/ui/primitives';
 
 export interface TextPreviewTarget {
@@ -40,8 +41,13 @@ export function TextPreviewModal({
     >
       <div className="v3-text-modal" onClick={(e) => e.stopPropagation()}>
         <div className="v3-text-modal-head">
-          <span className="mono v3-text-modal-title" title={target.name}>
-            📄 {target.name}
+          <span
+            className="mono v3-text-modal-title"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            title={target.name}
+          >
+            <FileTextIcon size={13} />
+            <span>{target.name}</span>
           </span>
           <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
             <Button

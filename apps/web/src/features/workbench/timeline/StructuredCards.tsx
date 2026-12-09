@@ -275,7 +275,7 @@ export function QuestionCard({
           onClick={() => setReceiptOpen((v) => !v)}
           aria-expanded={showReceiptBody}
         >
-          <span className="v3-tool-chev">{showReceiptBody ? '▾' : '▸'}</span>
+          <ChevronRightIcon size={11} className={`v3-chev-svg ${showReceiptBody ? 'open' : ''}`} />
           <span className="v3-approval-receipt-status ok">✓ 已回答</span>
           <span className="v3-approval-receipt-title">
             {questions[0]?.header ? `${questions[0].header} · ` : ''}
