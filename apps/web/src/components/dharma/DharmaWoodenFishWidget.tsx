@@ -1,5 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import type { DharmaVariant } from '../../lib/theme';
+import {
+  DHARMA_VOICE_ENABLED_KEY,
+  DHARMA_VOICE_ID_KEY,
+  DHARMA_VOICE_OPTIONS,
+  DharmaChantVoicePlayer,
+  getDharmaVoiceOption,
+  normalizeDharmaVoiceId,
+  type DharmaVoiceEngineState,
+  type DharmaVoiceId,
+} from './dharmaChantVoice';
 import {
   DIAMOND_SUTRA_CHAPTERS,
   DIAMOND_SUTRA_CLAUSES,
@@ -8,6 +26,7 @@ import {
   DIAMOND_SUTRA_TRANSLATOR,
   getDiamondSutraChapter,
   getDiamondSutraClause,
+  type DiamondSutraClause,
 } from './diamondSutraFullText';
 
 /** Exported complete clause list (all 32 chapters of Kumarajiva's Diamond Sutra) */
@@ -17,20 +36,43 @@ export const DHARMA_COLLAPSED_KEY = 'cc_dharma_muyu_collapsed';
 export const DHARMA_SOUND_KEY = 'cc_dharma_muyu_sound';
 export const DHARMA_CURSOR_KEY = 'cc_dharma_sutra_cursor';
 export const DHARMA_TEMPO_KEY = 'cc_dharma_muyu_tempo';
+export const DHARMA_OFFSET_KEY = 'cc_dharma_muyu_offset_v1';
+export { DHARMA_VOICE_ENABLED_KEY, DHARMA_VOICE_ID_KEY };
 
 const DEFAULT_BEAT_INTERVAL_MS = 3200;
 const SERENE_BEAT_INTERVAL_MS = 4200;
+const VOICE_PAUSE_NORMAL_MS = 650;
+const VOICE_PAUSE_SERENE_MS = 1150;
 const INITIAL_BEAT_DELAY_MS = 60;
 const STRIKE_POSE_DURATION_MS = 380;
 const MANUAL_DEBOUNCE_MS = 200;
 const MAX_ACTIVE_VERSES = 3;
 const VERSE_LIFETIME_MS = 6200;
+const DRAG_THRESHOLD_PX = 6;
 
 interface FloatingVerseParticle {
   id: number;
   text: string;
   chapterIndex: number;
   swayDir: 'left' | 'right';
+}
+
+interface DragOffset {
+  dx: number;
+  dy: number;
+}
+
+interface ActiveDragSession {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  originDx: number;
+  originDy: number;
+  minDx: number;
+  maxDx: number;
+  minDy: number;
+  maxDy: number;
+  moved: boolean;
 }
 
 interface VariantArtworkSpec {
@@ -173,10 +215,87 @@ function readStoredTempo(): 'normal' | 'serene' {
   }
 }
 
+function readStoredVoiceId(): DharmaVoiceId {
+  try {
+    return normalizeDharmaVoiceId(localStorage.getItem(DHARMA_VOICE_ID_KEY));
+  } catch {
+    return 'yunyang';
+  }
+}
+
+function readStoredOffset(): DragOffset {
+  try {
+    const raw = localStorage.getItem(DHARMA_OFFSET_KEY);
+    if (!raw) return { dx: 0, dy: 0 };
+    const parsed = JSON.parse(raw) as Partial<DragOffset>;
+    const dx = typeof parsed.dx === 'number' && Number.isFinite(parsed.dx) ? Math.round(parsed.dx) : 0;
+    const dy = typeof parsed.dy === 'number' && Number.isFinite(parsed.dy) ? Math.round(parsed.dy) : 0;
+    return { dx, dy };
+  } catch {
+    return { dx: 0, dy: 0 };
+  }
+}
+
+function writeStoredOffset(offset: DragOffset): void {
+  try {
+    if (Math.abs(offset.dx) <= 1 && Math.abs(offset.dy) <= 1) {
+      localStorage.removeItem(DHARMA_OFFSET_KEY);
+    } else {
+      localStorage.setItem(
+        DHARMA_OFFSET_KEY,
+        JSON.stringify({ dx: Math.round(offset.dx), dy: Math.round(offset.dy) }),
+      );
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clamp(val: number, min: number, max: number): number {
+  const lo = Math.min(min, max);
+  const hi = Math.max(min, max);
+  return Math.min(hi, Math.max(lo, val));
+}
+
+function getClauseSpokenText(clause: DiamondSutraClause): string {
+  const chapter = getDiamondSutraChapter(clause.chapterIndex);
+  const exact = chapter.fullText.slice(clause.startOffset, clause.endOffset).trim();
+  return exact || clause.displayText.replace(/\s*·\s*/g, '，');
+}
+
+function computeDragBounds(
+  rootEl: HTMLElement,
+  currentOffset: DragOffset,
+): { minDx: number; maxDx: number; minDy: number; maxDy: number } | null {
+  const parentEl = (rootEl.offsetParent as HTMLElement | null) ?? rootEl.parentElement;
+  if (!parentEl) return null;
+  const parentRect = parentEl.getBoundingClientRect();
+  const rootRect = rootEl.getBoundingClientRect();
+  if (parentRect.width <= 0 || parentRect.height <= 0 || rootRect.width <= 0 || rootRect.height <= 0) {
+    return null;
+  }
+  const natLeft = rootRect.left - parentRect.left - currentOffset.dx;
+  const natTop = rootRect.top - parentRect.top - currentOffset.dy;
+  const natRight = rootRect.right - parentRect.left - currentOffset.dx;
+  const natBottom = rootRect.bottom - parentRect.top - currentOffset.dy;
+
+  const padX = 8;
+  const padTop = 52;
+  const padBottom = 6;
+
+  return {
+    minDx: Math.round(padX - natLeft),
+    maxDx: Math.round(parentRect.width - padX - natRight),
+    minDy: Math.round(padTop - natTop),
+    maxDy: Math.round(parentRect.height - padBottom - natBottom),
+  };
+}
+
 /**
- * Integrated bottom-right Zen chanting vignette (Scheme A Dunhuang Gongbi / Scheme B Song Zen Ink)
+ * Integrated Zen chanting vignette (Scheme A Dunhuang Gongbi / Scheme B Song Zen Ink)
  * tapping a carved wooden fish and chanting the COMPLETE 32-chapter Kumarajiva Diamond Sutra (5,175 chars)
- * in vertical right-to-left calligraphy with cinnabar chapter seal & interactive Sutra Scroll Reader popover.
+ * with free drag positioning, server neural TTS (with automatic Web Speech fallback) co-paced per clause,
+ * vertical right-to-left calligraphy, cinnabar chapter seal & interactive Sutra Scroll Reader popover.
  */
 export function DharmaWoodenFishWidget({
   variant = 'dunhuang',
@@ -187,31 +306,69 @@ export function DharmaWoodenFishWidget({
 
   const [collapsed, setCollapsed] = useState<boolean>(() => readStoredFlag(DHARMA_COLLAPSED_KEY, false));
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readStoredFlag(DHARMA_SOUND_KEY, false));
+  const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => readStoredFlag(DHARMA_VOICE_ENABLED_KEY, false));
+  const [voiceId, setVoiceId] = useState<DharmaVoiceId>(readStoredVoiceId);
+  const [voiceEngineState, setVoiceEngineState] = useState<DharmaVoiceEngineState>('idle');
+  const [isSpeaking, setIsSpeaking] = useState(false);
   const [tempoMode, setTempoMode] = useState<'normal' | 'serene'>(readStoredTempo);
   const [readerOpen, setReaderOpen] = useState(false);
   const [strikeTick, setStrikeTick] = useState(0);
   const [isStriking, setIsStriking] = useState(false);
   const [activeClauseIdx, setActiveClauseIdx] = useState<number>(readStoredCursor);
   const [floatingVerses, setFloatingVerses] = useState<FloatingVerseParticle[]>([]);
+  const [dragOffset, setDragOffset] = useState<DragOffset>(readStoredOffset);
+  const [isDragging, setIsDragging] = useState(false);
+  const [popoverAlign, setPopoverAlign] = useState<{ alignLeft: boolean; openDown: boolean }>({
+    alignLeft: false,
+    openDown: false,
+  });
 
   const effectiveBeatMs =
     beatIntervalMs ?? (tempoMode === 'serene' ? SERENE_BEAT_INTERVAL_MS : DEFAULT_BEAT_INTERVAL_MS);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const voicePlayerRef = useRef<DharmaChantVoicePlayer | null>(null);
+  if (!voicePlayerRef.current) {
+    voicePlayerRef.current = new DharmaChantVoicePlayer();
+  }
+
   const nextCursorRef = useRef<number>(readStoredCursor());
+  const activeClauseIdxRef = useRef<number>(activeClauseIdx);
+  activeClauseIdxRef.current = activeClauseIdx;
   const particleSeqRef = useRef(0);
+  const chantCycleGenRef = useRef(0);
   const lastManualMsRef = useRef(0);
   const beatTimerRef = useRef<number | null>(null);
   const strikePoseTimerRef = useRef<number | null>(null);
   const pruneTimersRef = useRef<Map<number, number>>(new Map());
+  const dragSessionRef = useRef<ActiveDragSession | null>(null);
+  const suppressNextClickRef = useRef(false);
+
+  const collapsedRef = useRef(collapsed);
+  collapsedRef.current = collapsed;
   const soundEnabledRef = useRef(soundEnabled);
   soundEnabledRef.current = soundEnabled;
+  const voiceEnabledRef = useRef(voiceEnabled);
+  voiceEnabledRef.current = voiceEnabled;
+  const voiceIdRef = useRef(voiceId);
+  voiceIdRef.current = voiceId;
+  const tempoModeRef = useRef(tempoMode);
+  tempoModeRef.current = tempoMode;
+  const effectiveBeatMsRef = useRef(effectiveBeatMs);
+  effectiveBeatMsRef.current = effectiveBeatMs;
+  const beatOverrideMsRef = useRef(beatIntervalMs);
+  beatOverrideMsRef.current = beatIntervalMs;
+  const dragOffsetRef = useRef(dragOffset);
+  dragOffsetRef.current = dragOffset;
+
+  const isMoved = Math.abs(dragOffset.dx) > 2 || Math.abs(dragOffset.dy) > 2;
 
   const activeClause = useMemo(() => getDiamondSutraClause(activeClauseIdx), [activeClauseIdx]);
   const activeChapter = useMemo(
     () => getDiamondSutraChapter(activeClause.chapterIndex),
     [activeClause.chapterIndex],
   );
+  const activeVoiceOption = useMemo(() => getDharmaVoiceOption(voiceId), [voiceId]);
 
   const clearBeatTimer = useCallback(() => {
     if (beatTimerRef.current !== null) {
@@ -227,11 +384,111 @@ export function DharmaWoodenFishWidget({
     }
   }, []);
 
+  const stopVoicePlayback = useCallback(() => {
+    voicePlayerRef.current?.stop();
+    setIsSpeaking(false);
+  }, []);
+
+  const syncPopoverPlacement = useCallback(() => {
+    const rootEl = rootRef.current;
+    const parentEl = (rootEl?.offsetParent as HTMLElement | null) ?? rootEl?.parentElement;
+    if (!rootEl || !parentEl) return;
+    const pRect = parentEl.getBoundingClientRect();
+    const rRect = rootEl.getBoundingClientRect();
+    if (pRect.width <= 0 || pRect.height <= 0) return;
+    const spaceLeft = rRect.right - pRect.left;
+    const spaceRight = pRect.right - rRect.left;
+    const spaceAbove = rRect.top - pRect.top;
+    const spaceBelow = pRect.bottom - rRect.bottom;
+    const alignLeft = spaceLeft < 404 && spaceRight > spaceLeft;
+    const openDown = spaceAbove < 350 && spaceBelow > 220;
+    setPopoverAlign((prev) =>
+      prev.alignLeft === alignLeft && prev.openDown === openDown ? prev : { alignLeft, openDown },
+    );
+  }, []);
+
+  // Re-clamp dragged offset cleanly whenever container/window resizes or layout lifts/collapses
+  useEffect(() => {
+    const rootEl = rootRef.current;
+    const parentEl = (rootEl?.offsetParent as HTMLElement | null) ?? rootEl?.parentElement;
+    if (!rootEl || !parentEl) return;
+
+    const clampNow = () => {
+      const cur = dragOffsetRef.current;
+      if (cur.dx === 0 && cur.dy === 0) return;
+      const bounds = computeDragBounds(rootEl, cur);
+      if (!bounds) return;
+      const nextDx = clamp(cur.dx, bounds.minDx, bounds.maxDx);
+      const nextDy = clamp(cur.dy, bounds.minDy, bounds.maxDy);
+      if (nextDx !== cur.dx || nextDy !== cur.dy) {
+        const next = { dx: nextDx, dy: nextDy };
+        dragOffsetRef.current = next;
+        setDragOffset(next);
+        writeStoredOffset(next);
+      }
+    };
+
+    const rafId = window.requestAnimationFrame(clampNow);
+    const onResize = () => clampNow();
+    window.addEventListener('resize', onResize);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => clampNow());
+      ro.observe(parentEl);
+    }
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', onResize);
+      ro?.disconnect();
+    };
+  }, [collapsed, isCompactPane]);
+
+  useEffect(() => {
+    if (readerOpen) {
+      syncPopoverPlacement();
+    }
+  }, [readerOpen, dragOffset, isCompactPane, syncPopoverPlacement]);
+
+  const spawnClauseRef = useRef<
+    (
+      clauseIndex: number,
+      opts: { playWoodfish: boolean; speakVoice: boolean; scheduleFollowup: boolean },
+    ) => void
+  >(() => {});
+
+  const scheduleTimedAutoBeat = useCallback(
+    (delayMs: number) => {
+      clearBeatTimer();
+      if (collapsedRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      beatTimerRef.current = window.setTimeout(() => {
+        beatTimerRef.current = null;
+        if (collapsedRef.current) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        spawnClauseRef.current(nextCursorRef.current, {
+          playWoodfish: true,
+          speakVoice: voiceEnabledRef.current,
+          scheduleFollowup: true,
+        });
+      }, delayMs);
+    },
+    [clearBeatTimer],
+  );
+
   const spawnClauseAt = useCallback(
-    (clauseIndex: number, playAudio: boolean) => {
+    (
+      clauseIndex: number,
+      opts: { playWoodfish: boolean; speakVoice: boolean; scheduleFollowup: boolean },
+    ) => {
+      clearBeatTimer();
+      const gen = ++chantCycleGenRef.current;
+
       const clause = getDiamondSutraClause(clauseIndex);
       const nextIdx = (clause.globalIndex + 1) % DIAMOND_SUTRA_CLAUSES.length;
       nextCursorRef.current = nextIdx;
+      activeClauseIdxRef.current = clause.globalIndex;
       setActiveClauseIdx(clause.globalIndex);
       writeStoredCursor(clause.globalIndex);
 
@@ -252,7 +509,7 @@ export function DharmaWoodenFishWidget({
         ),
       );
 
-      if (playAudio && soundEnabledRef.current) {
+      if (opts.playWoodfish && soundEnabledRef.current) {
         playSandalwoodFishTone();
       }
 
@@ -261,57 +518,89 @@ export function DharmaWoodenFishWidget({
         setFloatingVerses((prev) => prev.filter((item) => item.id !== id));
       }, VERSE_LIFETIME_MS);
       pruneTimersRef.current.set(id, pruneId);
+
+      // Co-paced Voice Chanting: wait until the spoken clause finishes + calm breathing pause before next beat
+      if (opts.speakVoice && voiceEnabledRef.current && !collapsedRef.current) {
+        const player = voicePlayerRef.current;
+        if (player) {
+          const curVoice = voiceIdRef.current;
+          const curTempo = tempoModeRef.current;
+          const spokenText = getClauseSpokenText(clause);
+          const nextClause = getDiamondSutraClause(nextIdx);
+          player.prefetch(getClauseSpokenText(nextClause), curVoice, curTempo);
+          setIsSpeaking(true);
+
+          void player
+            .speak(spokenText, curVoice, curTempo, (engine) => {
+              if (gen === chantCycleGenRef.current) {
+                setVoiceEngineState(engine);
+              }
+            })
+            .then((res) => {
+              if (gen !== chantCycleGenRef.current) return;
+              setIsSpeaking(false);
+              if (res.cancelled || collapsedRef.current) return;
+              if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+              if (!opts.scheduleFollowup) return;
+
+              if (res.engine === 'blocked' || !res.completed) {
+                scheduleTimedAutoBeat(effectiveBeatMsRef.current);
+              } else {
+                const serenePause =
+                  beatOverrideMsRef.current !== undefined
+                    ? Math.min(beatOverrideMsRef.current, VOICE_PAUSE_NORMAL_MS)
+                    : tempoModeRef.current === 'serene'
+                      ? VOICE_PAUSE_SERENE_MS
+                      : VOICE_PAUSE_NORMAL_MS;
+                scheduleTimedAutoBeat(serenePause);
+              }
+            });
+          return;
+        }
+      }
+
+      // Silent/woodfish-only fixed rhythm
+      stopVoicePlayback();
+      if (opts.scheduleFollowup) {
+        scheduleTimedAutoBeat(effectiveBeatMsRef.current);
+      }
     },
-    [clearStrikePoseTimer],
+    [clearBeatTimer, clearStrikePoseTimer, scheduleTimedAutoBeat, stopVoicePlayback],
   );
 
-  const spawnNextVerse = useCallback(
-    (playAudio: boolean) => {
-      spawnClauseAt(nextCursorRef.current, playAudio);
-    },
-    [spawnClauseAt],
-  );
-
-  const scheduleNextAutoBeat = useCallback(
-    (delayMs: number) => {
-      clearBeatTimer();
-      if (collapsed) return;
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      beatTimerRef.current = window.setTimeout(() => {
-        beatTimerRef.current = null;
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-        spawnNextVerse(true);
-        scheduleNextAutoBeat(effectiveBeatMs);
-      }, delayMs);
-    },
-    [clearBeatTimer, collapsed, effectiveBeatMs, spawnNextVerse],
-  );
+  spawnClauseRef.current = spawnClauseAt;
 
   // Auto-beat loop + visibilitychange pause/resume guard
   useEffect(() => {
     if (collapsed) {
+      chantCycleGenRef.current += 1;
       clearBeatTimer();
       clearStrikePoseTimer();
+      stopVoicePlayback();
       setIsStriking(false);
       return;
     }
 
-    scheduleNextAutoBeat(Math.min(INITIAL_BEAT_DELAY_MS, effectiveBeatMs));
+    scheduleTimedAutoBeat(Math.min(INITIAL_BEAT_DELAY_MS, effectiveBeatMs));
 
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
+        chantCycleGenRef.current += 1;
         clearBeatTimer();
-      } else {
-        scheduleNextAutoBeat(effectiveBeatMs);
+        stopVoicePlayback();
+      } else if (!collapsedRef.current) {
+        scheduleTimedAutoBeat(voiceEnabledRef.current ? 300 : effectiveBeatMsRef.current);
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
+      chantCycleGenRef.current += 1;
       clearBeatTimer();
+      stopVoicePlayback();
     };
-  }, [clearBeatTimer, clearStrikePoseTimer, collapsed, effectiveBeatMs, scheduleNextAutoBeat]);
+  }, [clearBeatTimer, clearStrikePoseTimer, collapsed, effectiveBeatMs, scheduleTimedAutoBeat, stopVoicePlayback]);
 
   // Close Sutra Scroll Reader popover on outside click or Escape
   useEffect(() => {
@@ -334,44 +623,152 @@ export function DharmaWoodenFishWidget({
     };
   }, [readerOpen]);
 
-  // Cleanup prune & pose timers on unmount
+  // Cleanup prune, pose timers & audio blob cache on unmount
   useEffect(() => {
     const timers = pruneTimersRef.current;
+    const player = voicePlayerRef.current;
     return () => {
+      chantCycleGenRef.current += 1;
       clearStrikePoseTimer();
       for (const tid of timers.values()) {
         window.clearTimeout(tid);
       }
       timers.clear();
+      player?.dispose();
     };
   }, [clearStrikePoseTimer]);
 
+  // Pointer-event Free Drag handlers (works on desktop mouse + iPhone touch, click-vs-drag safe)
+  const handleDragPointerDown = useCallback((e: ReactPointerEvent<HTMLElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const rootEl = rootRef.current;
+    if (!rootEl) return;
+    const cur = dragOffsetRef.current;
+    const bounds = computeDragBounds(rootEl, cur) ?? {
+      minDx: -2000,
+      maxDx: 2000,
+      minDy: -2000,
+      maxDy: 2000,
+    };
+    dragSessionRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originDx: cur.dx,
+      originDy: cur.dy,
+      minDx: bounds.minDx,
+      maxDx: bounds.maxDx,
+      minDy: bounds.minDy,
+      maxDy: bounds.maxDy,
+      moved: false,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic events without active pointer
+    }
+  }, []);
+
+  const handleDragPointerMove = useCallback((e: ReactPointerEvent<HTMLElement>) => {
+    const session = dragSessionRef.current;
+    if (!session || session.pointerId !== e.pointerId) return;
+    const deltaX = e.clientX - session.startX;
+    const deltaY = e.clientY - session.startY;
+    if (!session.moved) {
+      if (Math.hypot(deltaX, deltaY) < DRAG_THRESHOLD_PX) return;
+      session.moved = true;
+      setIsDragging(true);
+    }
+    const nextDx = clamp(Math.round(session.originDx + deltaX), session.minDx, session.maxDx);
+    const nextDy = clamp(Math.round(session.originDy + deltaY), session.minDy, session.maxDy);
+    const next = { dx: nextDx, dy: nextDy };
+    dragOffsetRef.current = next;
+    setDragOffset(next);
+  }, []);
+
+  const finishDragSession = useCallback((e: ReactPointerEvent<HTMLElement>) => {
+    const session = dragSessionRef.current;
+    if (!session || session.pointerId !== e.pointerId) return;
+    dragSessionRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    if (session.moved) {
+      suppressNextClickRef.current = true;
+      setIsDragging(false);
+      writeStoredOffset(dragOffsetRef.current);
+      window.setTimeout(() => {
+        suppressNextClickRef.current = false;
+      }, 40);
+    }
+  }, []);
+
+  const handleResetPosition = useCallback(() => {
+    const zero = { dx: 0, dy: 0 };
+    dragOffsetRef.current = zero;
+    setDragOffset(zero);
+    writeStoredOffset(zero);
+  }, []);
+
   const handleManualStrike = useCallback(() => {
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
     const now = Date.now();
     if (now - lastManualMsRef.current < MANUAL_DEBOUNCE_MS) return;
     lastManualMsRef.current = now;
-    spawnNextVerse(true);
-    scheduleNextAutoBeat(effectiveBeatMs);
-  }, [effectiveBeatMs, scheduleNextAutoBeat, spawnNextVerse]);
+    if (voiceEnabledRef.current) {
+      voicePlayerRef.current?.unlock();
+    }
+    spawnClauseAt(nextCursorRef.current, {
+      playWoodfish: true,
+      speakVoice: voiceEnabledRef.current,
+      scheduleFollowup: true,
+    });
+  }, [spawnClauseAt]);
 
   const handleJumpToChapter = useCallback(
     (chapterIndex: number) => {
+      if (voiceEnabledRef.current) {
+        voicePlayerRef.current?.unlock();
+      }
       const ch = getDiamondSutraChapter(chapterIndex);
-      spawnClauseAt(ch.startGlobalClauseIndex, false);
-      scheduleNextAutoBeat(effectiveBeatMs);
+      spawnClauseAt(ch.startGlobalClauseIndex, {
+        playWoodfish: false,
+        speakVoice: voiceEnabledRef.current,
+        scheduleFollowup: true,
+      });
     },
-    [effectiveBeatMs, scheduleNextAutoBeat, spawnClauseAt],
+    [spawnClauseAt],
   );
 
-  const handleToggleCollapsed = useCallback((next: boolean) => {
-    setCollapsed(next);
-    if (next) setReaderOpen(false);
-    writeStoredFlag(DHARMA_COLLAPSED_KEY, next);
-  }, []);
+  const handleToggleCollapsed = useCallback(
+    (next: boolean) => {
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
+      setCollapsed(next);
+      if (next) {
+        setReaderOpen(false);
+        stopVoicePlayback();
+      } else if (voiceEnabledRef.current) {
+        voicePlayerRef.current?.unlock();
+      }
+      writeStoredFlag(DHARMA_COLLAPSED_KEY, next);
+    },
+    [stopVoicePlayback],
+  );
 
   const handleToggleSound = useCallback(() => {
     setSoundEnabled((prev) => {
       const next = !prev;
+      soundEnabledRef.current = next;
       writeStoredFlag(DHARMA_SOUND_KEY, next);
       if (next) {
         playSandalwoodFishTone();
@@ -380,9 +777,57 @@ export function DharmaWoodenFishWidget({
     });
   }, []);
 
+  const handleToggleVoice = useCallback(() => {
+    const next = !voiceEnabledRef.current;
+    voiceEnabledRef.current = next;
+    setVoiceEnabled(next);
+    writeStoredFlag(DHARMA_VOICE_ENABLED_KEY, next);
+
+    if (next) {
+      voicePlayerRef.current?.unlock();
+      setVoiceEngineState('idle');
+      if (!collapsedRef.current) {
+        spawnClauseAt(activeClauseIdxRef.current, {
+          playWoodfish: soundEnabledRef.current,
+          speakVoice: true,
+          scheduleFollowup: true,
+        });
+      }
+    } else {
+      chantCycleGenRef.current += 1;
+      stopVoicePlayback();
+      setVoiceEngineState('idle');
+      if (!collapsedRef.current) {
+        scheduleTimedAutoBeat(effectiveBeatMsRef.current);
+      }
+    }
+  }, [scheduleTimedAutoBeat, spawnClauseAt, stopVoicePlayback]);
+
+  const handleSelectVoiceId = useCallback(
+    (nextId: DharmaVoiceId) => {
+      voiceIdRef.current = nextId;
+      setVoiceId(nextId);
+      try {
+        localStorage.setItem(DHARMA_VOICE_ID_KEY, nextId);
+      } catch {
+        // ignore
+      }
+      if (voiceEnabledRef.current && !collapsedRef.current) {
+        voicePlayerRef.current?.unlock();
+        spawnClauseAt(activeClauseIdxRef.current, {
+          playWoodfish: false,
+          speakVoice: true,
+          scheduleFollowup: true,
+        });
+      }
+    },
+    [spawnClauseAt],
+  );
+
   const handleToggleTempo = useCallback(() => {
     setTempoMode((prev) => {
       const next = prev === 'normal' ? 'serene' : 'normal';
+      tempoModeRef.current = next;
       try {
         localStorage.setItem(DHARMA_TEMPO_KEY, next);
       } catch {
@@ -392,20 +837,42 @@ export function DharmaWoodenFishWidget({
     });
   }, []);
 
+  const rootStyle = useMemo(
+    () =>
+      ({
+        '--dharma-drag-x': `${dragOffset.dx}px`,
+        '--dharma-drag-y': `${dragOffset.dy}px`,
+      }) as CSSProperties,
+    [dragOffset.dx, dragOffset.dy],
+  );
+
+  const voiceStatusHint = !voiceEnabled
+    ? '语音诵读：已关闭（点击开启神经语音按句诵读）'
+    : voiceEngineState === 'blocked'
+      ? `语音诵读（${activeVoiceOption.label}）：点击任意处唤醒播音`
+      : voiceEngineState === 'web_speech'
+        ? `语音诵读（浏览器语音回退中 · 点击关闭）`
+        : `语音诵读：${activeVoiceOption.label}（${activeVoiceOption.subtitle} · 点击关闭）`;
+
   if (collapsed) {
     return (
       <div
         ref={rootRef}
-        className={`dharma-muyu-root is-collapsed is-variant-${variant} ${isCompactPane ? 'is-lifted' : ''}`}
+        style={rootStyle}
+        className={`dharma-muyu-root is-collapsed is-variant-${variant} ${isCompactPane ? 'is-lifted' : ''} ${isDragging ? 'is-dragging' : ''} ${isMoved ? 'is-moved' : ''}`}
         data-testid="dharma-wooden-fish-collapsed"
         data-dharma-variant={variant}
       >
         <button
           type="button"
           className="dharma-muyu-pill"
+          onPointerDown={handleDragPointerDown}
+          onPointerMove={handleDragPointerMove}
+          onPointerUp={finishDragSession}
+          onPointerCancel={finishDragSession}
           onClick={() => handleToggleCollapsed(false)}
           aria-label="展开木鱼诵经"
-          title={`展开小沙弥叩木鱼诵完整三十二分《金刚经》（当前：${activeChapter.numLabel} · ${activeChapter.title}）`}
+          title={`点击展开，按住可拖动位置（当前：${activeChapter.numLabel} · ${activeChapter.title}）`}
         >
           <span className="dharma-pill-glyph" aria-hidden="true">
             ☸
@@ -425,14 +892,16 @@ export function DharmaWoodenFishWidget({
   return (
     <div
       ref={rootRef}
-      className={`dharma-muyu-root is-variant-${variant} ${isCompactPane ? 'is-lifted' : ''} ${readerOpen ? 'is-reader-open' : ''}`}
+      style={rootStyle}
+      className={`dharma-muyu-root is-variant-${variant} ${isCompactPane ? 'is-lifted' : ''} ${readerOpen ? 'is-reader-open' : ''} ${isDragging ? 'is-dragging' : ''} ${isMoved ? 'is-moved' : ''} ${isSpeaking ? 'is-speaking' : ''}`}
       data-testid="dharma-wooden-fish-widget"
       data-dharma-variant={variant}
+      data-dharma-voice={voiceEnabled ? 'on' : 'off'}
     >
       {/* Interactive 「经卷浮笺」 Complete 32-Chapter Sutra Scroll Reader Popover */}
       {readerOpen && (
         <div
-          className="dharma-sutra-popover"
+          className={`dharma-sutra-popover ${popoverAlign.alignLeft ? 'is-popover-align-left' : ''} ${popoverAlign.openDown ? 'is-popover-open-down' : ''}`}
           role="dialog"
           aria-label="金刚经经卷浮笺"
           data-testid="dharma-sutra-popover"
@@ -497,16 +966,55 @@ export function DharmaWoodenFishWidget({
             })}
           </div>
 
+          {/* Curated Neural Voice Timbre Picker */}
+          <div className="dharma-sp-voice-row" role="group" aria-label="诵读音色选择">
+            <span className="dharma-sp-voice-label">
+              诵读音色
+              {voiceEnabled && voiceEngineState === 'web_speech' && (
+                <em className="dharma-sp-engine-tag">浏览器回退</em>
+              )}
+              {voiceEnabled && voiceEngineState === 'blocked' && (
+                <em className="dharma-sp-engine-tag">待点击唤醒</em>
+              )}
+            </span>
+            <div className="dharma-sp-voice-pills">
+              {DHARMA_VOICE_OPTIONS.map((opt) => {
+                const selected = opt.id === voiceId;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`dharma-sp-voice-btn ${selected ? 'is-selected' : ''}`}
+                    aria-pressed={selected}
+                    onClick={() => handleSelectVoiceId(opt.id)}
+                    title={`${opt.label} · ${opt.subtitle}`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="dharma-sp-footer">
+            <button
+              type="button"
+              className={`dharma-sp-chip ${voiceEnabled ? 'is-on' : ''}`}
+              onClick={handleToggleVoice}
+              aria-pressed={voiceEnabled}
+              data-testid="dharma-popover-voice-toggle"
+            >
+              {voiceEnabled ? `语音：${activeVoiceOption.label}` : '语音：关'}
+            </button>
             <button
               type="button"
               className={`dharma-sp-chip ${soundEnabled ? 'is-on' : ''}`}
               onClick={handleToggleSound}
             >
-              {soundEnabled ? '梵音：开' : '梵音：静音'}
+              {soundEnabled ? '木鱼：开' : '木鱼：静音'}
             </button>
             <button type="button" className="dharma-sp-chip" onClick={handleToggleTempo}>
-              {tempoMode === 'serene' ? '节拍：静心 4.2s' : '节拍：常规 3.2s'}
+              {tempoMode === 'serene' ? '节拍：静心' : '节拍：常规'}
             </button>
             <button
               type="button"
@@ -515,6 +1023,16 @@ export function DharmaWoodenFishWidget({
             >
               重头起诵
             </button>
+            {isMoved && (
+              <button
+                type="button"
+                className="dharma-sp-chip"
+                onClick={handleResetPosition}
+                data-testid="dharma-popover-reset-pos"
+              >
+                位置归位
+              </button>
+            )}
             <button
               type="button"
               className="dharma-sp-chip"
@@ -558,7 +1076,7 @@ export function DharmaWoodenFishWidget({
           onClick={() => setReaderOpen((v) => !v)}
           aria-expanded={readerOpen}
           aria-label={`展开金刚经经卷浮笺：${activeChapter.numLabel} ${activeChapter.title}`}
-          title="点击展开「经卷浮笺」阅读完整三十二分《金刚经》或跳转分品"
+          title="点击展开「经卷浮笺」阅读完整三十二分《金刚经》、选音色或跳转分品"
           data-testid="dharma-chapter-seal"
         >
           {activeChapter.numLabel} · {activeChapter.title}
@@ -582,6 +1100,31 @@ export function DharmaWoodenFishWidget({
 
       {/* Discreet Hover/Focus Circular Icon Micro-Controls */}
       <div className="dharma-muyu-controls">
+        {isMoved && (
+          <button
+            type="button"
+            className="dharma-muyu-ctrl-btn"
+            onClick={handleResetPosition}
+            aria-label="诵经模块归位"
+            title="恢复默认右下角位置"
+            data-testid="dharma-reset-pos-btn"
+          >
+            <svg
+              width="11"
+              height="11"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <polyline points="1 4 1 10 7 10" />
+              <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
+            </svg>
+          </button>
+        )}
         <button
           type="button"
           className={`dharma-muyu-ctrl-btn ${readerOpen ? 'is-on' : ''}`}
@@ -604,6 +1147,49 @@ export function DharmaWoodenFishWidget({
             <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
             <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
           </svg>
+        </button>
+        <button
+          type="button"
+          className={`dharma-muyu-ctrl-btn ${voiceEnabled ? 'is-on' : ''} ${isSpeaking ? 'is-pulsing' : ''}`}
+          onClick={handleToggleVoice}
+          aria-pressed={voiceEnabled}
+          aria-label={voiceEnabled ? '关闭语音诵读' : '开启语音诵读'}
+          title={voiceStatusHint}
+          data-testid="dharma-voice-toggle-btn"
+        >
+          {voiceEnabled ? (
+            <svg
+              width="11"
+              height="11"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z" />
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+              <line x1="12" y1="19" x2="12" y2="22" />
+            </svg>
+          ) : (
+            <svg
+              width="11"
+              height="11"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z" />
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+              <line x1="2" y1="2" x2="22" y2="22" />
+            </svg>
+          )}
         </button>
         <button
           type="button"
@@ -670,13 +1256,17 @@ export function DharmaWoodenFishWidget({
         </button>
       </div>
 
-      {/* Interactive Pixel-Locked Dual-Frame Novice Monk + Wooden Fish Stage */}
+      {/* Interactive Pixel-Locked Dual-Frame Novice Monk + Wooden Fish Stage (Click to strike, Drag to move) */}
       <button
         type="button"
         className={`dharma-muyu-stage-btn ${isStriking ? 'is-striking' : ''}`}
+        onPointerDown={handleDragPointerDown}
+        onPointerMove={handleDragPointerMove}
+        onPointerUp={finishDragSession}
+        onPointerCancel={finishDragSession}
         onClick={handleManualStrike}
         aria-label="敲击木鱼诵读金刚经"
-        title={`点击叩击木鱼 · 诵读《金刚经》（${activeChapter.numLabel} ${activeChapter.title}）`}
+        title={`点击叩木鱼诵经 · 按住可拖动摆放（${activeChapter.numLabel} ${activeChapter.title}）`}
       >
         <span className="dharma-muyu-stage-art" aria-hidden="true">
           <img
@@ -733,13 +1323,24 @@ export function DharmaWoodenFishWidget({
         </span>
       </button>
 
-      {/* Discreet Sutra Progress Caption (clickable to open Sutra Scroll Reader) */}
+      {/* Discreet Sutra Progress Caption (clickable to open Sutra Scroll Reader, draggable to move) */}
       <button
         type="button"
         className="dharma-sutra-progress-pill"
-        onClick={() => setReaderOpen((v) => !v)}
-        title="点击查看完整三十二分《金刚经》经卷浮笺"
+        onPointerDown={handleDragPointerDown}
+        onPointerMove={handleDragPointerMove}
+        onPointerUp={finishDragSession}
+        onPointerCancel={finishDragSession}
+        onClick={() => {
+          if (suppressNextClickRef.current) {
+            suppressNextClickRef.current = false;
+            return;
+          }
+          setReaderOpen((v) => !v);
+        }}
+        title="点击展开经卷浮笺 · 按住可拖动诵经模块"
       >
+        {voiceEnabled && <span className={`dharma-voice-dot ${isSpeaking ? 'is-live' : ''}`} aria-hidden="true" />}
         第 {activeChapter.index} / 32 分 · {activeClause.cumulativeChars.toLocaleString()} /{' '}
         {DIAMOND_SUTRA_TOTAL_CHARS.toLocaleString()} 字
       </button>

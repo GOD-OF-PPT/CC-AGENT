@@ -558,8 +558,8 @@
    ========================================================================== */
 .dharma-muyu-root {
   position: absolute;
-  right: 18px;
-  bottom: 4px;
+  right: calc(18px - var(--dharma-drag-x, 0px));
+  bottom: calc(4px - var(--dharma-drag-y, 0px));
   z-index: 15;
   display: flex;
   flex-direction: column;
@@ -573,19 +573,34 @@
     opacity 200ms ease;
 }
 
+.dharma-muyu-root.is-dragging {
+  z-index: 42;
+  transition: none !important;
+}
+
+.dharma-muyu-root.is-dragging .dharma-muyu-stage-art {
+  filter: drop-shadow(0 10px 18px rgba(58, 42, 22, 0.28));
+  transform: scale(1.03);
+}
+
+.dharma-muyu-root.is-dragging .dharma-muyu-controls {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
 .dharma-muyu-root.is-reader-open {
   z-index: 32;
 }
 
 .dharma-muyu-root.is-lifted {
-  right: 14px;
-  bottom: calc(var(--dharma-composer-h, 124px) - 5px);
+  right: calc(14px - var(--dharma-drag-x, 0px));
+  bottom: calc(var(--dharma-composer-h, 124px) - 5px - var(--dharma-drag-y, 0px));
   transform: scale(0.84);
   transform-origin: bottom right;
 }
 
 .dharma-muyu-root.is-lifted.is-collapsed {
-  bottom: calc(var(--dharma-composer-h, 124px) - 2px);
+  bottom: calc(var(--dharma-composer-h, 124px) - 2px - var(--dharma-drag-y, 0px));
   transform: none;
 }
 
@@ -822,6 +837,20 @@
   color: var(--accent-solid);
 }
 
+.dharma-muyu-ctrl-btn.is-pulsing {
+  animation: dharma-voice-btn-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes dharma-voice-btn-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(154, 107, 33, 0.32);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(154, 107, 33, 0);
+  }
+}
+
 /* Interactive Dual-Frame Novice Monk & Carved Wooden Fish Stage */
 .dharma-muyu-stage-btn {
   appearance: none;
@@ -834,10 +863,17 @@
   display: inline-flex;
   align-items: flex-end;
   justify-content: center;
-  cursor: pointer;
+  cursor: grab;
+  touch-action: none;
   pointer-events: auto;
   border-radius: 10px;
   transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), filter 180ms ease;
+}
+
+.dharma-muyu-root.is-dragging .dharma-muyu-stage-btn,
+.dharma-muyu-root.is-dragging .dharma-sutra-progress-pill,
+.dharma-muyu-root.is-dragging .dharma-muyu-pill {
+  cursor: grabbing;
 }
 
 .dharma-muyu-stage-btn:hover {
@@ -949,6 +985,9 @@
 .dharma-sutra-progress-pill {
   pointer-events: auto;
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   margin-top: 0;
   padding: 1.5px 6px;
   border-radius: 3px;
@@ -958,8 +997,24 @@
   font-family: var(--dharma-font-serif);
   font-size: 9.5px;
   letter-spacing: 0.05em;
-  cursor: pointer;
+  cursor: grab;
+  touch-action: none;
   transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+
+.dharma-voice-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+
+.dharma-voice-dot.is-live {
+  opacity: 1;
+  background: var(--dharma-seal);
+  box-shadow: 0 0 0 2px rgba(168, 55, 42, 0.22);
 }
 
 .dharma-sutra-progress-pill:hover {
@@ -986,6 +1041,16 @@
   z-index: 40;
   color: var(--text);
   animation: dharma-pop-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dharma-sutra-popover.is-popover-align-left {
+  left: 0;
+  right: auto;
+}
+
+.dharma-sutra-popover.is-popover-open-down {
+  top: calc(100% + 8px);
+  bottom: auto;
 }
 
 @keyframes dharma-pop-in {
@@ -1131,6 +1196,66 @@
   font-weight: 600;
 }
 
+.dharma-sp-voice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--line);
+}
+
+.dharma-sp-voice-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--quiet);
+  white-space: nowrap;
+}
+
+.dharma-sp-engine-tag {
+  font-style: normal;
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-solid);
+  border: 1px solid var(--accent-border);
+}
+
+.dharma-sp-voice-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dharma-sp-voice-btn {
+  appearance: none;
+  padding: 2.5px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--dim);
+  font-family: var(--dharma-font-serif);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.dharma-sp-voice-btn:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+.dharma-sp-voice-btn.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-solid);
+  font-weight: 600;
+}
+
 .dharma-sp-footer {
   display: flex;
   flex-wrap: wrap;
@@ -1182,7 +1307,8 @@
   font-size: 11px;
   font-weight: 500;
   letter-spacing: 0.04em;
-  cursor: pointer;
+  cursor: grab;
+  touch-action: none;
   box-shadow: 0 4px 14px -4px rgba(48, 34, 18, 0.16);
   transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
 }
@@ -1202,15 +1328,15 @@
    ========================================================================== */
 @media (max-width: 1140px) {
   .dharma-muyu-root:not(.is-collapsed) {
-    right: 14px;
-    bottom: calc(var(--dharma-composer-h, 124px) - 5px);
+    right: calc(14px - var(--dharma-drag-x, 0px));
+    bottom: calc(var(--dharma-composer-h, 124px) - 5px - var(--dharma-drag-y, 0px));
     transform: scale(0.84);
     transform-origin: bottom right;
   }
 
   .dharma-muyu-root.is-collapsed {
-    right: 14px;
-    bottom: calc(var(--dharma-composer-h, 124px) - 2px);
+    right: calc(14px - var(--dharma-drag-x, 0px));
+    bottom: calc(var(--dharma-composer-h, 124px) - 2px - var(--dharma-drag-y, 0px));
   }
 }
 
@@ -1257,13 +1383,13 @@
   }
 
   .dharma-muyu-root {
-    right: 8px;
-    bottom: calc(var(--dharma-composer-h, 108px) - 5px);
+    right: calc(8px - var(--dharma-drag-x, 0px));
+    bottom: calc(var(--dharma-composer-h, 108px) - 5px - var(--dharma-drag-y, 0px));
     transform: none !important;
   }
 
   .dharma-muyu-root.is-collapsed {
-    bottom: calc(var(--dharma-composer-h, 108px) - 2px);
+    bottom: calc(var(--dharma-composer-h, 108px) - 2px - var(--dharma-drag-y, 0px));
   }
 
   .dharma-muyu-stage-btn {
@@ -1373,8 +1499,11 @@
     right: 0;
   }
 
-  .dharma-sutra-popover {
+  .dharma-sutra-popover,
+  .dharma-sutra-popover.is-popover-align-left,
+  .dharma-sutra-popover.is-popover-open-down {
     position: fixed;
+    top: auto;
     left: 12px;
     right: 12px;
     bottom: calc(var(--dharma-composer-h, 108px) + 4px);

@@ -15,6 +15,7 @@ import { createAuthRoutes } from './auth/routes.js';
 import type { ImageCapabilityService } from './capabilities/image.js';
 import type { ContextService } from './context/service.js';
 import type { DbHandle } from './db/index.js';
+import { createDharmaTtsRoutes, type DharmaTtsRouteOptions } from './dharma/tts.js';
 import { createExternalSessionRoutes, type ExternalSessionService } from './external/routes.js';
 import { createGithubRoutes, type GithubService } from './github/routes.js';
 import type { HostHub } from './hosts/hub.js';
@@ -60,6 +61,7 @@ export interface CloudAppOptions {
   rateLimitMax?: number;
   webDistDir?: string;
   hostBinariesDir?: string;
+  dharmaTts?: DharmaTtsRouteOptions;
 }
 
 const ALLOWED_HOST_BINARIES = new Set([
@@ -188,6 +190,7 @@ export function createApp(options: CloudAppOptions): Hono {
     protectedApi.route('/skills', createSkillsRoutes(options.dbHandle.db, options.hub, options.skillsService));
   }
   protectedApi.route('/external-sessions', createExternalSessionRoutes(options.dbHandle.db, options.externalService));
+  protectedApi.route('/dharma', createDharmaTtsRoutes(options.dharmaTts));
   app.route('/api', protectedApi);
 
   // Serve built PWA static assets if WEB_DIST_DIR exists (production VPS / single container)

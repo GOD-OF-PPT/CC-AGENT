@@ -9,7 +9,10 @@ import { DharmaLotusBuddhaBackdrop } from './DharmaLotusBuddhaBackdrop';
 import {
   DHARMA_COLLAPSED_KEY,
   DHARMA_CURSOR_KEY,
+  DHARMA_OFFSET_KEY,
   DHARMA_SOUND_KEY,
+  DHARMA_VOICE_ENABLED_KEY,
+  DHARMA_VOICE_ID_KEY,
   DIAMOND_SUTRA_VERSES,
   DharmaWoodenFishWidget,
 } from './DharmaWoodenFishWidget';
@@ -32,6 +35,8 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     document.body.innerHTML = '';
     localStorage.clear();
   });
@@ -278,6 +283,207 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
     });
     expect(container.querySelector('.v4-brand-mark [data-icon="dharma-wheel-seal"]')).toBeNull();
     expect(container.querySelector('.v4-brand-mark svg rect')).toBeTruthy();
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('supports free pointer dragging with click-vs-drag guard, persistence, and one-click reset', () => {
+    vi.useFakeTimers();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<DharmaWoodenFishWidget variant="dunhuang" beatIntervalMs={3200} />);
+    });
+
+    const widget = container.querySelector('[data-testid="dharma-wooden-fish-widget"]') as HTMLDivElement;
+    const stageBtn = container.querySelector('.dharma-muyu-stage-btn') as HTMLButtonElement;
+    expect(widget.style.getPropertyValue('--dharma-drag-x')).toBe('0px');
+    expect(widget.style.getPropertyValue('--dharma-drag-y')).toBe('0px');
+    expect(container.querySelector('[data-testid="dharma-reset-pos-btn"]')).toBeNull();
+
+    // Pointer drag >= 6px moves the widget, persists offset, and suppresses accidental strike click
+    const PointerCtor = typeof PointerEvent !== 'undefined' ? PointerEvent : MouseEvent;
+    act(() => {
+      stageBtn.dispatchEvent(
+        new PointerCtor('pointerdown', { bubbles: true, button: 0, clientX: 800, clientY: 700, pointerId: 1 } as PointerEventInit),
+      );
+      stageBtn.dispatchEvent(
+        new PointerCtor('pointermove', { bubbles: true, clientX: 660, clientY: 580, pointerId: 1 } as PointerEventInit),
+      );
+      stageBtn.dispatchEvent(
+        new PointerCtor('pointerup', { bubbles: true, clientX: 660, clientY: 580, pointerId: 1 } as PointerEventInit),
+      );
+    });
+
+    expect(widget.style.getPropertyValue('--dharma-drag-x')).toBe('-140px');
+    expect(widget.style.getPropertyValue('--dharma-drag-y')).toBe('-120px');
+    expect(localStorage.getItem(DHARMA_OFFSET_KEY)).toBe(JSON.stringify({ dx: -140, dy: -120 }));
+
+    // Synthetic click immediately following drag must NOT spawn an accidental strike
+    act(() => {
+      stageBtn.click();
+    });
+    expect(container.querySelectorAll('[data-testid="dharma-sutra-verse"]').length).toBe(0);
+
+    // Reset button appears and returns widget to home position
+    const resetBtn = container.querySelector('[data-testid="dharma-reset-pos-btn"]') as HTMLButtonElement;
+    expect(resetBtn).toBeTruthy();
+    act(() => {
+      resetBtn.click();
+    });
+    expect(widget.style.getPropertyValue('--dharma-drag-x')).toBe('0px');
+    expect(widget.style.getPropertyValue('--dharma-drag-y')).toBe('0px');
+    expect(localStorage.getItem(DHARMA_OFFSET_KEY)).toBeNull();
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('co-paces server neural TTS per clause with prefetch, voice switching, and automatic Web Speech fallback on 503', async () => {
+    vi.useFakeTimers();
+
+    // Mock HTMLAudioElement with controllable ended event
+    const audioListeners: Record<string, Array<() => void>> = {};
+    const mockAudio = {
+      preload: 'auto',
+      src: '',
+      volume: 1,
+      currentTime: 0,
+      setAttribute: vi.fn(),
+      pause: vi.fn(),
+      play: vi.fn(() => Promise.resolve()),
+      addEventListener: vi.fn((ev: string, fn: () => void) => {
+        (audioListeners[ev] ??= []).push(fn);
+      }),
+      removeEventListener: vi.fn((ev: string, fn: () => void) => {
+        audioListeners[ev] = (audioListeners[ev] ?? []).filter((f) => f !== fn);
+      }),
+    };
+    vi.stubGlobal('Audio', vi.fn(() => mockAudio));
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => 'blob:mock-dharma-audio'),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+
+    const fetchedUrls: string[] = [];
+    let failServer = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        fetchedUrls.push(url);
+        if (failServer) {
+          return new Response(JSON.stringify({ error: 'unavailable', fallback: 'web_speech' }), {
+            status: 503,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(new Uint8Array(128).fill(0x33), {
+          status: 200,
+          headers: { 'content-type': 'audio/mpeg' },
+        });
+      }),
+    );
+
+    const spokenUtterances: Array<{ text: string; onend: (() => void) | null }> = [];
+    class MockUtterance {
+      text: string;
+      lang = '';
+      rate = 1;
+      pitch = 1;
+      volume = 1;
+      voice: unknown = null;
+      onend: (() => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      constructor(text: string) {
+        this.text = text;
+      }
+    }
+    vi.stubGlobal('SpeechSynthesisUtterance', MockUtterance);
+    Object.defineProperty(window, 'speechSynthesis', {
+      configurable: true,
+      value: {
+        getVoices: vi.fn(() => []),
+        cancel: vi.fn(),
+        speak: vi.fn((u: MockUtterance) => {
+          spokenUtterances.push(u);
+        }),
+      },
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<DharmaWoodenFishWidget variant="dunhuang" beatIntervalMs={3200} />);
+    });
+
+    const flushAsync = async () => {
+      for (let i = 0; i < 8; i++) {
+        await Promise.resolve();
+      }
+    };
+
+    // Enable voice chanting via hover control button
+    const voiceBtn = container.querySelector('[data-testid="dharma-voice-toggle-btn"]') as HTMLButtonElement;
+    expect(voiceBtn.getAttribute('aria-pressed')).toBe('false');
+    await act(async () => {
+      voiceBtn.click();
+      await flushAsync();
+    });
+
+    expect(localStorage.getItem(DHARMA_VOICE_ENABLED_KEY)).toBe('1');
+    expect(voiceBtn.getAttribute('aria-pressed')).toBe('true');
+    // Both clause 0 (active) and clause 1 (lookahead prefetch) are fetched from /api/dharma/tts
+    expect(fetchedUrls.some((u) => u.includes('/api/dharma/tts?') && u.includes('voice=yunyang'))).toBe(true);
+    expect(fetchedUrls.length).toBeGreaterThanOrEqual(2);
+    expect(audioListeners.ended?.length).toBe(1);
+
+    // While clause 0 audio is still playing, advancing 3.5s must NOT interrupt it early
+    await act(async () => {
+      vi.advanceTimersByTime(3500);
+      await flushAsync();
+    });
+    expect(container.querySelectorAll('[data-testid="dharma-sutra-verse"]').length).toBe(1);
+
+    // When neural audio finishes (`ended`), widget waits calm pause and advances to clause 1
+    await act(async () => {
+      const ended = [...(audioListeners.ended ?? [])];
+      audioListeners.ended = [];
+      ended.forEach((fn) => fn());
+      await flushAsync();
+      vi.advanceTimersByTime(700);
+      await flushAsync();
+    });
+    expect(container.querySelectorAll('[data-testid="dharma-sutra-verse"]').length).toBe(2);
+
+    // Switch voice timbre to 晓晓 inside 「经卷浮笺」 with server 503 -> seamless Web Speech fallback
+    failServer = true;
+    const sealBtn = container.querySelector('[data-testid="dharma-chapter-seal"]') as HTMLButtonElement;
+    act(() => {
+      sealBtn.click();
+    });
+    const voiceButtons = Array.from(container.querySelectorAll('.dharma-sp-voice-btn')) as HTMLButtonElement[];
+    expect(voiceButtons.map((b) => b.textContent)).toEqual(['云扬', '云希', '晓晓']);
+    await act(async () => {
+      voiceButtons[2]!.click();
+      await flushAsync();
+    });
+    expect(localStorage.getItem(DHARMA_VOICE_ID_KEY)).toBe('xiaoxiao');
+    expect(fetchedUrls.some((u) => u.includes('voice=xiaoxiao'))).toBe(true);
+    expect(spokenUtterances.length).toBeGreaterThanOrEqual(1);
 
     act(() => {
       root.unmount();
