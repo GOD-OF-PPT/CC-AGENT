@@ -1459,7 +1459,7 @@ pre,
   gap: 10px;
   min-width: 0;
   position: relative;
-  z-index: 15;
+  z-index: 30;
   overflow: visible;
 }
 
@@ -3398,28 +3398,38 @@ pre,
   box-shadow: var(--shadow-xs);
 }
 
-/* Network Self-Healing Status Banner */
+/* Network Self-Healing Status Pill (overlay — zero layout shift) */
 .v3-net-banner {
-  padding: 6px 14px;
-  border-bottom: 1px solid var(--line);
+  position: absolute;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  width: max-content;
+  max-width: calc(100% - 28px);
+  padding: 5px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   font-size: 12px;
-  flex-shrink: 0;
+  box-shadow: var(--shadow-md);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
 }
 
 .v3-net-banner.probing {
   background: var(--amberwash);
   color: var(--amber);
-  border-bottom-color: var(--amberline);
+  border-color: var(--amberline);
 }
 
 .v3-net-banner.offline {
-  background: var(--redwash);
+  background: var(--surface);
   color: var(--red);
-  border-bottom-color: rgba(239, 68, 68, 0.34);
+  border-color: rgba(239, 68, 68, 0.36);
 }
 
 /* Orca-style Independent Modals (Jump Palette, SettingsModal, Secondary Kanban) */

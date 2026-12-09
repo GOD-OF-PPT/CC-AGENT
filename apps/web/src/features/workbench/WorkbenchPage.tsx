@@ -1635,6 +1635,17 @@ export function WorkbenchPage({
         ref={centerPaneRef}
         className={`cc-center-pane${centerWidthBand !== 'normal' ? ' is-pane-compact' : ''}${centerWidthBand === 'tight' ? ' is-pane-tight' : ''}`}
       >
+        {wsSnapshot?.degraded && (
+          <div className="v3-net-banner offline" role="status" aria-live="polite">
+            <span>与云端连接中断，正在自动重连（草稿已落盘保护）</span>
+            {onForceReconnectWs && (
+              <Button type="button" size="sm" variant="ghost" onClick={onForceReconnectWs}>
+                立即重连
+              </Button>
+            )}
+          </div>
+        )}
+
         {composerMode === 'task' && activeTask ? (
           <>
             <header className="cc-session-bar">
@@ -1887,21 +1898,6 @@ export function WorkbenchPage({
                 </div>
               </div>
             </header>
-
-            {wsSnapshot && (wsSnapshot.phase === 'probing' || wsSnapshot.phase === 'reconnecting' || wsSnapshot.phase === 'offline') && (
-              <div className={`v3-net-banner ${wsSnapshot.phase === 'probing' ? 'probing' : 'offline'}`}>
-                <span>
-                  {wsSnapshot.phase === 'probing'
-                    ? '切回前台探活中（notifyForeground ≤8s），不中断当前输入'
-                    : '与云端连接暂时中断：当前输入草稿已落盘保护，恢复后自动同步'}
-                </span>
-                {onForceReconnectWs && (
-                  <Button type="button" size="sm" variant="ghost" onClick={onForceReconnectWs}>
-                    立即重连
-                  </Button>
-                )}
-              </div>
-            )}
 
             {activeTask && worktreeProgressByTask[activeTask.id]?.requiresApproval && (
               <div className="v3-setup-gate-banner v3-security-surface" data-security-surface="true">
@@ -2234,21 +2230,6 @@ export function WorkbenchPage({
                 {renderDockSegTrigger()}
               </div>
             </header>
-
-            {wsSnapshot && (wsSnapshot.phase === 'probing' || wsSnapshot.phase === 'reconnecting' || wsSnapshot.phase === 'offline') && (
-              <div className={`v3-net-banner ${wsSnapshot.phase === 'probing' ? 'probing' : 'offline'}`}>
-                <span>
-                  {wsSnapshot.phase === 'probing'
-                    ? '切回前台探活中（notifyForeground ≤8s），不中断当前输入'
-                    : '与云端连接暂时中断：当前输入草稿已落盘保护，恢复后自动同步'}
-                </span>
-                {onForceReconnectWs && (
-                  <Button type="button" size="sm" variant="ghost" onClick={onForceReconnectWs}>
-                    立即重连
-                  </Button>
-                )}
-              </div>
-            )}
 
             {error && (
               <div style={{ padding: '8px 16px 0' }}>

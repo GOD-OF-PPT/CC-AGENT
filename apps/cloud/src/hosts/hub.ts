@@ -83,9 +83,37 @@ export class HostHub {
   private readonly hostFrameHandlers: HostFrameHandler[] = [];
   private readonly clientFrameHandlers: ClientFrameHandler[] = [];
   private onMcpCall: McpCallHandler | null = null;
+  private readonly pingTimer: ReturnType<typeof setInterval>;
 
   constructor(db: AppDb) {
     this.db = db;
+    // RFC 6455 control-frame ping every 25s keeps Cloudflare (100s idle timeout)
+    // and NAT tables alive even when background browser tabs throttle JS timers.
+    this.pingTimer = setInterval(() => {
+      this.pingOpenSockets();
+    }, 25_000);
+    this.pingTimer.unref?.();
+  }
+
+  private pingOpenSockets(): void {
+    for (const client of this.clients.values()) {
+      if (client.ws.readyState === WebSocket.OPEN && typeof client.ws.ping === 'function') {
+        try {
+          client.ws.ping();
+        } catch {
+          // ignore transient socket error
+        }
+      }
+    }
+    for (const ws of this.hostSockets.values()) {
+      if (ws.readyState === WebSocket.OPEN && typeof ws.ping === 'function') {
+        try {
+          ws.ping();
+        } catch {
+          // ignore transient socket error
+        }
+      }
+    }
   }
 
   setClientFrameHandler(handler: ClientFrameHandler): void {
@@ -240,6 +268,7 @@ export class HostHub {
   }
 
   async closeAll(): Promise<void> {
+    clearInterval(this.pingTimer);
     for (const pending of this.pendingRpcs.values()) {
       clearTimeout(pending.timer);
       pending.reject(new Error('server shutting down'));

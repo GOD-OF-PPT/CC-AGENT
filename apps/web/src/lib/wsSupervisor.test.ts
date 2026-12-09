@@ -119,4 +119,72 @@ describe('WsSupervisor foreground recovery & draft protection', () => {
     clearThreadDraft('task:t-1');
     expect(loadThreadDraft('task:t-1')).toBe('');
   });
+
+  it('runs periodic keepalive silently without leaving connected phase or setting degraded', () => {
+    const phases: string[] = [];
+    const sup = new WsSupervisor({
+      url: 'ws://localhost/ws/client',
+      keepaliveIntervalMs: 30_000,
+      probeTimeoutMs: 8_000,
+      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+    });
+    sup.onPhaseChange((s) => phases.push(s.phase));
+
+    sup.connect();
+    const sock = FakeWebSocket.instances[0];
+    sock.open();
+    phases.length = 0;
+
+    vi.advanceTimersByTime(30_000);
+    expect(sock.sent).toHaveLength(1);
+    expect(sup.getSnapshot().phase).toBe('connected');
+    expect(sup.getSnapshot().degraded).toBe(false);
+    expect(phases).not.toContain('probing');
+
+    const probe = JSON.parse(sock.sent[0]) as { id: string };
+    vi.advanceTimersByTime(42);
+    sock.receive({ type: 'cloud.ack', id: probe.id, ts: new Date().toISOString() });
+    expect(sup.getSnapshot().phase).toBe('connected');
+    expect(sup.getSnapshot().degraded).toBe(false);
+    expect(sup.getSnapshot().rttMs).toBeGreaterThanOrEqual(40);
+    sup.disconnect();
+  });
+
+  it('suppresses degraded UI state during brief reconnects and raises it only after grace window', () => {
+    const sup = new WsSupervisor({
+      url: 'ws://localhost/ws/client',
+      keepaliveIntervalMs: 0,
+      degradedGraceMs: 4_000,
+      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+    });
+
+    sup.connect();
+    FakeWebSocket.instances[0].open();
+    expect(sup.getSnapshot().degraded).toBe(false);
+
+    // Brief drop heals on fast first retry (~300-450ms) -> never degrades UI
+    FakeWebSocket.instances[0].close();
+    expect(sup.getSnapshot().phase).toBe('reconnecting');
+    expect(sup.getSnapshot().degraded).toBe(false);
+
+    vi.advanceTimersByTime(500);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    FakeWebSocket.instances[1].open();
+    expect(sup.getSnapshot().phase).toBe('connected');
+    expect(sup.getSnapshot().degraded).toBe(false);
+
+    // Sustained outage > 4s -> marks degraded, then clears immediately once reconnected
+    FakeWebSocket.instances[1].close();
+    vi.advanceTimersByTime(3_900);
+    expect(sup.getSnapshot().degraded).toBe(false);
+
+    vi.advanceTimersByTime(200);
+    expect(sup.getSnapshot().degraded).toBe(true);
+
+    const latest = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+    latest.open();
+    expect(sup.getSnapshot().phase).toBe('connected');
+    expect(sup.getSnapshot().degraded).toBe(false);
+    sup.disconnect();
+  });
 });

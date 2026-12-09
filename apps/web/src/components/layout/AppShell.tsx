@@ -206,18 +206,15 @@ export function AppShell({
     activeHosts[0] ??
     null;
 
-  const isDegraded = wsSnapshot.phase === 'reconnecting' || wsSnapshot.phase === 'offline';
-  const isProbing = wsSnapshot.phase === 'probing' || wsSnapshot.phase === 'connecting';
+  const isDegraded = Boolean(wsSnapshot.degraded);
 
   const hostStatusLabel = isDegraded
-    ? '离线 · 点击重连'
-    : isProbing
-      ? '探活中…'
-      : currentHost?.online
-        ? wsSnapshot.rttMs !== null
-          ? `在线 · ${wsSnapshot.rttMs}ms`
-          : '在线'
-        : '宿主机离线';
+    ? '连接中断 · 点击重连'
+    : currentHost?.online
+      ? wsSnapshot.rttMs !== null
+        ? `在线 · ${wsSnapshot.rttMs}ms`
+        : '在线'
+      : '宿主机离线';
 
   const topQuotas = selectHostQuotasByHarness(quotas, currentHost?.id, nowMs).slice(0, 3);
 
@@ -260,7 +257,7 @@ export function AppShell({
       <div ref={hostMenuRef} className="v3-header-popover-wrap">
         <button
           type="button"
-          className={`v4-host-pill ${isDegraded ? 'offline' : isProbing ? 'warning' : ''}`}
+          className={`v4-host-pill ${isDegraded ? 'offline' : ''}`}
           aria-haspopup="dialog"
           aria-expanded={hostMenuOpen}
           onClick={() => {
@@ -275,7 +272,7 @@ export function AppShell({
           <span className="v4-host-pill-left">
             <span
               className={`cc-dot ${
-                isDegraded ? 'red' : isProbing ? 'amber' : currentHost?.online ? 'online' : 'offline'
+                isDegraded ? 'red' : currentHost?.online ? 'online' : 'offline'
               }`}
             />
             <span className="v4-host-name">{currentHost ? currentHost.name : '未配对主机'}</span>

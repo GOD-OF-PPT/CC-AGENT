@@ -152,9 +152,10 @@ export function App() {
   // Single global WsSupervisor state (never torn down on thread selection!)
   const [wsSnapshot, setWsSnapshot] = useState<WsPhaseSnapshot>({
     connected: false,
-    phase: 'offline',
+    phase: 'connecting',
     rttMs: null,
     attempt: 0,
+    degraded: false,
   });
   const wsRef = useRef<WsSupervisor | null>(null);
   const hasAutoSelectedRef = useRef(false);
@@ -426,7 +427,25 @@ export function App() {
     void refreshWorkspaceRef.current();
     const ws = new WsSupervisor();
     wsRef.current = ws;
-    const unsubPhase = ws.onPhaseChange(setWsSnapshot);
+    let wasDisconnectedAfterConnect = false;
+    let hasConnectedOnce = false;
+    const unsubPhase = ws.onPhaseChange((snap) => {
+      setWsSnapshot(snap);
+      if (snap.phase === 'reconnecting' || snap.phase === 'offline') {
+        if (hasConnectedOnce) {
+          wasDisconnectedAfterConnect = true;
+        }
+      } else if (snap.phase === 'connected') {
+        if (hasConnectedOnce && wasDisconnectedAfterConnect) {
+          wasDisconnectedAfterConnect = false;
+          scheduleWorkspaceRefresh(250);
+          if (selectedTaskIdRef.current) {
+            scheduleDetailRefresh(selectedTaskIdRef.current, 250);
+          }
+        }
+        hasConnectedOnce = true;
+      }
+    });
     const unsubFrame = ws.onFrame((frame) => {
       if (frame.type === 'host.status' && frame.payload) {
         const ev = frame.payload as HostStatusEvent;
