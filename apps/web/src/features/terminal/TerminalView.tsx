@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { FolderIcon, PlayIcon, RefreshIcon, TerminalIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, StatusDot } from '../../components/ui/primitives';
 import type { HostItem } from '../../lib/api';
+import type { ThemePreset } from '../../lib/theme';
 import type { CloudWSClient } from '../../lib/ws';
 
 export interface TerminalViewProps {
@@ -13,6 +14,7 @@ export interface TerminalViewProps {
   hosts: HostItem[];
   selectedHostId: string | null;
   theme: 'dark' | 'light';
+  themePreset?: ThemePreset;
   onSelectHost: (hostId: string) => void;
   /** Exact session worktree / repository directory for pty.open */
   cwd?: string | null;
@@ -67,6 +69,7 @@ export function TerminalView({
   hosts,
   selectedHostId,
   theme,
+  themePreset = 'classic',
   onSelectHost,
   cwd,
   cwdLabel,
@@ -195,19 +198,33 @@ export function TerminalView({
       fontFamily:
         "'Geist Mono', ui-monospace, 'SFMono-Regular', 'SF Mono', 'Cascadia Code', Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei UI', monospace",
       theme:
-        theme === 'light'
-          ? {
-              background: '#eae2cc',
-              foreground: '#1e1915',
-              cursor: '#b83b2b',
-              selectionBackground: 'rgba(184, 59, 43, 0.20)',
-            }
-          : {
-              background: '#0b0d12',
-              foreground: '#dcdad5',
-              cursor: '#6e7bf2',
-              selectionBackground: 'rgba(110, 123, 242, 0.28)',
-            },
+        themePreset === 'monochrome'
+          ? theme === 'light'
+            ? {
+                background: '#f7f7f8',
+                foreground: '#0a0a0a',
+                cursor: '#0a0a0a',
+                selectionBackground: 'rgba(10, 10, 10, 0.14)',
+              }
+            : {
+                background: '#0a0a0a',
+                foreground: '#e4e4e7',
+                cursor: '#fafafa',
+                selectionBackground: 'rgba(250, 250, 250, 0.18)',
+              }
+          : theme === 'light'
+            ? {
+                background: '#eae2cc',
+                foreground: '#1e1915',
+                cursor: '#b83b2b',
+                selectionBackground: 'rgba(184, 59, 43, 0.20)',
+              }
+            : {
+                background: '#0b0d12',
+                foreground: '#dcdad5',
+                cursor: '#6e7bf2',
+                selectionBackground: 'rgba(110, 123, 242, 0.28)',
+              },
     });
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
@@ -263,7 +280,7 @@ export function TerminalView({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [theme, targetHostId]);
+  }, [theme, themePreset, targetHostId]);
 
   useEffect(() => {
     if (!ws) return;
@@ -474,7 +491,14 @@ export function TerminalView({
         ref={containerRef}
         className="v3-terminal-stage"
         style={{
-          background: theme === 'light' ? '#f5f7fa' : '#101318',
+          background:
+            themePreset === 'monochrome'
+              ? theme === 'light'
+                ? '#f7f7f8'
+                : '#0a0a0a'
+              : theme === 'light'
+                ? '#eae2cc'
+                : '#0b0d12',
         }}
       />
 

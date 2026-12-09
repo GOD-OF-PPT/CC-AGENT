@@ -20,6 +20,8 @@ import type {
   WorktreeSetupProgressEvent,
 } from '@cc-agent/protocol';
 
+import type { ThemePreset } from './theme';
+
 export type ComposerChipItem = ComposerChipPayload;
 export type ThreadQueueItem = ThreadQueueItemPayload;
 export type SkillCatalogItem = SkillCatalogEntry;
@@ -31,6 +33,7 @@ export type GitBranchListItem = GitBranchItem;
 
 export interface UserPreferences {
   theme: 'dark' | 'light';
+  themePreset?: ThemePreset;
   defaultCloneRootWindows: string;
   defaultCloneRootMac: string;
   dndEnabled: boolean;

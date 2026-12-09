@@ -13,6 +13,23 @@
     <link rel="preload" href="/fonts/geist-latin.v1.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/geist-mono-latin.v1.woff2" as="font" type="font/woff2" crossorigin />
     <title>CC-AGENT — AI Coding Console</title>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('cc_theme') === 'light' ? 'light' : 'dark';
+          var p = localStorage.getItem('cc_theme_preset') === 'monochrome' ? 'monochrome' : 'classic';
+          document.documentElement.setAttribute('data-theme', t);
+          document.documentElement.setAttribute('data-theme-preset', p);
+          var m = document.querySelector('meta[name="theme-color"]');
+          if (m) {
+            m.setAttribute(
+              'content',
+              p === 'monochrome' ? (t === 'light' ? '#ffffff' : '#111111') : t === 'light' ? '#faf6ec' : '#111318'
+            );
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

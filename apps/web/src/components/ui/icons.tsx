@@ -469,3 +469,34 @@ export function SlidersIcon(props: IconProps) {
     </Icon>
   );
 }
+
+export function PrecisionBrandIcon({ size = 14, ...props }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      {...props}
+    >
+      <path
+        d="M6.5 3H3.25V13H6.5M9.5 3H12.75V13H9.5"
+        stroke="currentColor"
+        strokeWidth={1.85}
+        strokeLinecap="square"
+      />
+      <rect x="7" y="7" width="2" height="2" fill="currentColor" />
+    </svg>
+  );
+}
+
+export function ContrastIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="3" y="3" width="18" height="18" rx="3" />
+      <path d="M12 3v18" />
+      <path d="M12 3h6a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3h-6V3z" fill="currentColor" stroke="none" />
+    </Icon>
+  );
+}

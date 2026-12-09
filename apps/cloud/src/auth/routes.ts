@@ -50,6 +50,7 @@ export interface AuthRouterOptions {
 
 const DEFAULT_PREFERENCES = {
   theme: 'dark',
+  themePreset: 'classic',
   defaultCloneRootWindows: 'E:/githome',
   defaultCloneRootMac: '/Users/gordon/githome',
   dndEnabled: false,
@@ -87,6 +88,7 @@ const passkeyVerifySchema = z.object({
 
 const preferencesPatchSchema = z.object({
   theme: z.enum(['dark', 'light']).optional(),
+  themePreset: z.enum(['classic', 'monochrome']).optional(),
   defaultCloneRootWindows: z.string().min(1).max(260).optional(),
   defaultCloneRootMac: z.string().min(1).max(260).optional(),
   dndEnabled: z.boolean().optional(),

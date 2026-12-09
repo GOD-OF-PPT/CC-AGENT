@@ -46,6 +46,13 @@ import {
   type TaskItem,
   type WorktreeSetupProgressItem,
 } from './lib/api';
+import {
+  getThemeColorMeta,
+  getThemePresetDefinition,
+  normalizeThemePreset,
+  THEME_PRESET_STORAGE_KEY,
+  type ThemePreset,
+} from './lib/theme';
 import { WsSupervisor, type WsPhaseSnapshot } from './lib/wsSupervisor';
 
 type SecondaryModalView = 'board' | 'automations' | 'workflows' | 'plan' | 'timeline' | 'diff' | null;
@@ -84,6 +91,11 @@ export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('cc_theme') : null;
     return saved === 'light' ? 'light' : 'dark';
+  });
+  const [themePreset, setThemePreset] = useState<ThemePreset>(() => {
+    const saved =
+      typeof localStorage !== 'undefined' ? localStorage.getItem(THEME_PRESET_STORAGE_KEY) : null;
+    return normalizeThemePreset(saved);
   });
   const [loading, setLoading] = useState(true);
   const [bootstrapped, setBootstrapped] = useState(false);
@@ -265,12 +277,18 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
+    document.documentElement.setAttribute('data-theme-preset', themePreset);
+    const metaThemeColor = document.querySelector('meta[name="theme-color"]');
+    if (metaThemeColor) {
+      metaThemeColor.setAttribute('content', getThemeColorMeta(theme, themePreset));
+    }
     try {
       localStorage.setItem('cc_theme', theme);
+      localStorage.setItem(THEME_PRESET_STORAGE_KEY, themePreset);
     } catch {
       // ignore
     }
-  }, [theme]);
+  }, [theme, themePreset]);
 
   // Auto-collapse sidebar drawer when viewport crosses into mobile width (<= 860px)
   useEffect(() => {
@@ -469,6 +487,9 @@ export function App() {
         setUser(res.user);
         if (res.user?.preferences?.theme) {
           setTheme(res.user.preferences.theme);
+        }
+        if (res.user?.preferences?.themePreset) {
+          setThemePreset(normalizeThemePreset(res.user.preferences.themePreset));
         }
       })
       .catch(() => {})
@@ -1048,7 +1069,26 @@ export function App() {
   function toggleTheme() {
     const next = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
-    if (user) authApi.updatePreferences({ theme: next }).catch(() => {});
+    if (user) {
+      setUser((prev) => (prev ? { ...prev, preferences: { ...prev.preferences, theme: next } } : prev));
+      authApi.updatePreferences({ theme: next }).catch(() => {});
+    }
+  }
+
+  function selectThemePreset(next: ThemePreset) {
+    setThemePreset(next);
+    const def = getThemePresetDefinition(next);
+    showToast(`已切换视觉风格：${def.name}（${theme === 'dark' ? def.darkLabel : def.lightLabel}）`);
+    if (user) {
+      setUser((prev) =>
+        prev ? { ...prev, preferences: { ...prev.preferences, themePreset: next } } : prev,
+      );
+      authApi.updatePreferences({ themePreset: next }).catch(() => {});
+    }
+  }
+
+  function toggleThemePreset() {
+    selectThemePreset(themePreset === 'monochrome' ? 'classic' : 'monochrome');
   }
 
   async function handleLogout() {
@@ -1086,6 +1126,12 @@ export function App() {
         onAuthenticated={(u) => {
           setBootstrapped(true);
           setUser(u);
+          if (u.preferences?.theme) {
+            setTheme(u.preferences.theme);
+          }
+          if (u.preferences?.themePreset) {
+            setThemePreset(normalizeThemePreset(u.preferences.themePreset));
+          }
         }}
       />
     );
@@ -1098,6 +1144,8 @@ export function App() {
       <AppShell
         user={user}
         theme={theme}
+        themePreset={themePreset}
+        onToggleThemePreset={toggleThemePreset}
         wsSnapshot={wsSnapshot}
         hosts={hosts}
         projects={projects}
@@ -1177,6 +1225,7 @@ export function App() {
           wsSnapshot={wsSnapshot}
           onForceReconnectWs={() => wsRef.current?.forceReconnect()}
           theme={theme}
+          themePreset={themePreset}
           onSelectHost={setSelectedHostId}
           onRefreshModels={handleRefreshModels}
           onSelectSession={handleSelectSession}
@@ -1232,6 +1281,9 @@ export function App() {
           showToast('已触发宿主机模型与额度实时刷新');
         }}
         onToggleTheme={toggleTheme}
+        themePreset={themePreset}
+        onToggleThemePreset={toggleThemePreset}
+        onSelectThemePreset={selectThemePreset}
       />
 
       {/* Independent Orca-style Settings Modal (⌘,) */}
@@ -1247,6 +1299,8 @@ export function App() {
         modelsRefreshing={modelsRefreshing}
         wsSnapshot={wsSnapshot}
         theme={theme}
+        themePreset={themePreset}
+        onSelectThemePreset={selectThemePreset}
         onProbeWs={() => {
           const ok = wsRef.current?.probeNow();
           showToast(ok ? '已发起 WS 即刻探活…' : '当前未连接，正在尝试重连');

@@ -6,6 +6,7 @@ import {
   SearchIcon,
 } from '../../components/ui/icons';
 import { projectsApi, tasksApi, type FileSearchMatch } from '../../lib/api';
+import { getThemePresetDefinition, type ThemePreset } from '../../lib/theme';
 import {
   formatShortTime,
   rankThreadsForJumpPalette,
@@ -34,6 +35,9 @@ export interface JumpPaletteModalProps {
   onSetTimelineMode?: (mode: 'showAll' | 'zen') => void;
   onRefreshModelsAndQuotas?: () => void;
   onToggleTheme: () => void;
+  themePreset?: ThemePreset;
+  onToggleThemePreset?: () => void;
+  onSelectThemePreset?: (preset: ThemePreset) => void;
 }
 
 export function parsePaletteFileQuery(raw: string): { pathQuery: string; line?: number } {
@@ -76,6 +80,9 @@ export function JumpPaletteModal({
   onSetTimelineMode,
   onRefreshModelsAndQuotas,
   onToggleTheme,
+  themePreset = 'classic',
+  onToggleThemePreset,
+  onSelectThemePreset,
 }: JumpPaletteModalProps) {
   const [mode, setMode] = useState<JumpPaletteMode>(initialMode);
   const [query, setQuery] = useState('');
@@ -190,7 +197,39 @@ export function JumpPaletteModal({
       { kind: 'action', key: 'act:auto', label: '打开定时自动化与用量', hint: '二级视图', run: () => onOpenSecondaryView('automations') },
       { kind: 'action', key: 'act:wf', label: '打开多步骤工作流', hint: '二级视图', run: () => onOpenSecondaryView('workflows') },
       { kind: 'action', key: 'act:settings', label: '打开设置与宿主机弹窗', hint: '⌘,', run: onOpenSettings },
-      { kind: 'action', key: 'act:theme', label: '切换深色 / 浅色单色主题', hint: '外观', run: onToggleTheme },
+      { kind: 'action', key: 'act:theme', label: '切换深色 / 浅色明暗模式', hint: '外观', run: onToggleTheme },
+      ...(onToggleThemePreset
+        ? [
+            {
+              kind: 'action' as const,
+              key: 'act:theme-preset-toggle',
+              label:
+                themePreset === 'monochrome'
+                  ? '切换视觉风格为：宋韵玄漆（经典）'
+                  : '切换视觉风格为：精密单色 (Monochrome Precision)',
+              hint: `当前：${getThemePresetDefinition(themePreset).name}`,
+              run: onToggleThemePreset,
+            },
+          ]
+        : []),
+      ...(onSelectThemePreset
+        ? [
+            {
+              kind: 'action' as const,
+              key: 'act:theme-preset-monochrome',
+              label: '使用「精密单色」视觉主题 (Monochrome Precision)',
+              hint: themePreset === 'monochrome' ? '当前使用中' : '新主题',
+              run: () => onSelectThemePreset('monochrome'),
+            },
+            {
+              kind: 'action' as const,
+              key: 'act:theme-preset-classic',
+              label: '使用「宋韵玄漆」经典视觉主题',
+              hint: themePreset === 'classic' ? '当前使用中' : '经典',
+              run: () => onSelectThemePreset('classic'),
+            },
+          ]
+        : []),
     ];
 
     const matchedActions: JumpEntry[] =
@@ -232,6 +271,9 @@ export function JumpPaletteModal({
     onOpenSecondaryView,
     onOpenSettings,
     onToggleTheme,
+    themePreset,
+    onToggleThemePreset,
+    onSelectThemePreset,
     onStartSessionWithPrompt,
   ]);
 

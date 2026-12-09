@@ -27,6 +27,7 @@ import {
   type TaskItem,
   type ThreadCheckpointItem,
 } from '../../lib/api';
+import type { ThemePreset } from '../../lib/theme';
 import type { CloudWSClient } from '../../lib/ws';
 import { DesignGalleryView } from '../artifacts/DesignGalleryView';
 import { TerminalView } from '../terminal/TerminalView';
@@ -206,6 +207,7 @@ export interface RightInspectorDockProps {
   tasks: TaskItem[];
   ws: CloudWSClient | null;
   theme: 'dark' | 'light';
+  themePreset?: ThemePreset;
   onSelectHost: (hostId: string) => void;
   onRefreshDetail: () => Promise<void>;
   onOpenFullDiff: () => void;
@@ -255,6 +257,7 @@ export function RightInspectorDock({
   tasks,
   ws,
   theme,
+  themePreset = 'classic',
   onSelectHost,
   onRefreshDetail,
   onOpenFullDiff,
@@ -2341,6 +2344,7 @@ export function RightInspectorDock({
             hosts={hosts}
             selectedHostId={targetHost?.id ?? selectedHostId}
             theme={theme}
+            themePreset={themePreset}
             onSelectHost={onSelectHost}
             cwd={terminalCwd}
             cwdLabel={terminalCwdLabel}

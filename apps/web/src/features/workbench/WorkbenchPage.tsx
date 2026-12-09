@@ -28,6 +28,7 @@ import {
   TerminalIcon,
 } from '../../components/ui/icons';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
+import type { ThemePreset } from '../../lib/theme';
 import {
   externalApi,
   projectsApi,
@@ -207,6 +208,7 @@ interface WorkbenchPageProps {
   wsSnapshot?: WsPhaseSnapshot;
   onForceReconnectWs?: () => void;
   theme: 'dark' | 'light';
+  themePreset?: ThemePreset;
   onSelectHost: (hostId: string) => void;
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
   onSelectSession: (next: WorkbenchSelection) => void;
@@ -245,6 +247,7 @@ export function WorkbenchPage({
   wsSnapshot,
   onForceReconnectWs,
   theme,
+  themePreset = 'classic',
   onSelectHost,
   onRefreshModels,
   onSelectSession,
@@ -2563,6 +2566,7 @@ export function WorkbenchPage({
         tasks={tasks}
         ws={ws}
         theme={theme}
+        themePreset={themePreset}
         onSelectHost={onSelectHost}
         onRefreshDetail={onRefreshDetail}
         onOpenFullDiff={onOpenDiffReview}

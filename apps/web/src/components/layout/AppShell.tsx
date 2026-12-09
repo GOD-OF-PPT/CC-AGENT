@@ -7,6 +7,7 @@ import {
   type WorktreeSetupProgressItem,
 } from '../../lib/api';
 import { selectHostQuotasByHarness } from '../../lib/quotaDisplay';
+import { getThemePresetDefinition, type ThemePreset } from '../../lib/theme';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
 import { ThreadSidebar } from '../../features/workbench/ThreadSidebar';
 import type {
@@ -19,10 +20,12 @@ import {
   ChevronDownIcon,
   ClockIcon,
   CodeBracketsIcon,
+  ContrastIcon,
   KanbanIcon,
   LogoutIcon,
   MoonIcon,
   PlusIcon,
+  PrecisionBrandIcon,
   RefreshIcon,
   SearchIcon,
   ServerIcon,
@@ -61,6 +64,7 @@ function loadSavedSidebarWidth(): number {
 interface AppShellProps {
   user: AuthUser;
   theme: 'dark' | 'light';
+  themePreset?: ThemePreset;
   wsSnapshot: WsPhaseSnapshot;
   hosts: HostItem[];
   projects: ProjectItem[];
@@ -93,6 +97,7 @@ interface AppShellProps {
   onProbeOrReconnect: () => void;
   onJumpToPendingApproval?: () => void;
   onToggleTheme: () => void;
+  onToggleThemePreset?: () => void;
   onLogout: () => void;
   children: ReactNode;
 }
@@ -100,6 +105,7 @@ interface AppShellProps {
 export function AppShell({
   user,
   theme,
+  themePreset = 'classic',
   wsSnapshot,
   hosts,
   projects,
@@ -132,6 +138,7 @@ export function AppShell({
   onProbeOrReconnect,
   onJumpToPendingApproval,
   onToggleTheme,
+  onToggleThemePreset,
   onLogout,
   children,
 }: AppShellProps) {
@@ -276,7 +283,11 @@ export function AppShell({
           title="CC-AGENT 主工作台"
         >
           <span className="v4-brand-mark">
-            <CodeBracketsIcon size={13} />
+            {themePreset === 'monochrome' ? (
+              <PrecisionBrandIcon size={13} />
+            ) : (
+              <CodeBracketsIcon size={13} />
+            )}
           </span>
           <span className="v4-brand-title">CC-AGENT</span>
         </button>
@@ -525,12 +536,35 @@ export function AppShell({
           <span className="v4-user-name">{user.displayName || user.username}</span>
         </span>
         <div className="v4-rail-util-actions">
+          {onToggleThemePreset && (
+            <button
+              type="button"
+              className="v4-rail-icon-btn"
+              onClick={onToggleThemePreset}
+              title={
+                themePreset === 'monochrome'
+                  ? '当前风格：精密单色 · 点击切换为宋韵玄漆'
+                  : '当前风格：宋韵玄漆 · 点击切换为精密单色'
+              }
+              aria-label="切换视觉主题风格"
+            >
+              <ContrastIcon size={13} />
+            </button>
+          )}
           <button
             type="button"
             className="v4-rail-icon-btn"
             onClick={onToggleTheme}
-            title={theme === 'dark' ? '切换为宋韵古风主题（明亮）' : '切换为玄漆夜读主题（深色）'}
-            aria-label={theme === 'dark' ? '切换宋韵古风主题' : '切换玄漆深色主题'}
+            title={
+              theme === 'dark'
+                ? `切换为${getThemePresetDefinition(themePreset).lightLabel}（明亮）`
+                : `切换为${getThemePresetDefinition(themePreset).darkLabel}（深色）`
+            }
+            aria-label={
+              theme === 'dark'
+                ? `切换${getThemePresetDefinition(themePreset).lightLabel}`
+                : `切换${getThemePresetDefinition(themePreset).darkLabel}`
+            }
           >
             {theme === 'dark' ? <SunIcon size={13} /> : <MoonIcon size={13} />}
           </button>

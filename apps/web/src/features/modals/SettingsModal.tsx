@@ -1,6 +1,12 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useState } from 'react';
+import { CheckIcon } from '../../components/ui/icons';
 import { Button } from '../../components/ui/primitives';
+import {
+  getThemePresetDefinition,
+  THEME_PRESETS,
+  type ThemePreset,
+} from '../../lib/theme';
 import {
   projectsApi,
   type AuthUser,
@@ -28,12 +34,14 @@ export interface SettingsModalProps {
   modelsRefreshing: boolean;
   wsSnapshot: WsPhaseSnapshot;
   theme: 'dark' | 'light';
+  themePreset?: ThemePreset;
   onProbeWs: () => void;
   onForceReconnectWs: () => void;
   onRefreshHosts: () => Promise<void>;
   onRefreshModels: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
   onUserUpdated: (user: AuthUser) => void;
   onToggleTheme: () => void;
+  onSelectThemePreset?: (preset: ThemePreset) => void;
 }
 
 const PHASE_LABEL: Record<WsPhaseSnapshot['phase'], string> = {
@@ -56,12 +64,14 @@ export function SettingsModal({
   modelsRefreshing,
   wsSnapshot,
   theme,
+  themePreset = 'classic',
   onProbeWs,
   onForceReconnectWs,
   onRefreshHosts,
   onRefreshModels,
   onUserUpdated,
   onToggleTheme,
+  onSelectThemePreset,
 }: SettingsModalProps) {
   const [wtProjId, setWtProjId] = useState<string>('');
   const [wtConfig, setWtConfig] = useState<WorktreeConfigInspectionItem | null>(null);
@@ -346,48 +356,97 @@ export function SettingsModal({
               />
             )}
 
-            {tab === 'appearance' && (
-              <>
-                <div>
-                  <div className="v3-settings-group-title">外观与快捷键（宋韵古风 · 玄漆夜读）</div>
-                  <div className="v3-settings-group">
-                    <div className="v3-settings-row">
-                      <div>
-                        <div style={{ fontWeight: 500, color: 'var(--ink)' }}>日夜双境主题</div>
-                        <div style={{ fontSize: 12, color: 'var(--quiet)', marginTop: 2 }}>
-                          宋韵宣纸古风（明亮）与玄漆松烟夜读（深色）双境同级打磨，朱青点睛、久读不倦。
+            {tab === 'appearance' && (() => {
+              const activePresetDef = getThemePresetDefinition(themePreset);
+              return (
+                <>
+                  <div>
+                    <div className="v3-settings-group-title">视觉主题风格（保留既有主题 · 新增精密单色）</div>
+                    <div className="v3-settings-group">
+                      <div className="v6-theme-grid" role="radiogroup" aria-label="选择视觉主题风格">
+                        {THEME_PRESETS.map((preset) => {
+                          const isActive = preset.id === themePreset;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={isActive}
+                              className={`v6-theme-card ${isActive ? 'active' : ''}`}
+                              onClick={() => onSelectThemePreset?.(preset.id)}
+                            >
+                              <div className="v6-theme-card-top">
+                                <div>
+                                  <div className="v6-theme-card-name">{preset.name}</div>
+                                  <div className="v6-theme-card-en">{preset.englishName}</div>
+                                </div>
+                                {isActive && (
+                                  <span className="v6-theme-active-badge">
+                                    <CheckIcon size={12} /> 使用中
+                                  </span>
+                                )}
+                              </div>
+                              <div className="v6-theme-card-desc">{preset.tagline}</div>
+                              <div className="v6-theme-swatches-pair">
+                                <span className="v6-theme-swatch-group">
+                                  <span>浅</span>
+                                  <span className="v6-theme-swatch-bar" aria-hidden="true">
+                                    {preset.swatches.light.map((hex) => (
+                                      <span key={hex} style={{ background: hex }} />
+                                    ))}
+                                  </span>
+                                </span>
+                                <span className="v6-theme-swatch-group">
+                                  <span>深</span>
+                                  <span className="v6-theme-swatch-bar" aria-hidden="true">
+                                    {preset.swatches.dark.map((hex) => (
+                                      <span key={hex} style={{ background: hex }} />
+                                    ))}
+                                  </span>
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="v3-settings-row">
+                        <div>
+                          <div style={{ fontWeight: 500, color: 'var(--ink)' }}>日夜明暗模式</div>
+                          <div style={{ fontSize: 12, color: 'var(--quiet)', marginTop: 2 }}>
+                            当前主题「{activePresetDef.name}」支持浅色（{activePresetDef.lightLabel}）与深色（{activePresetDef.darkLabel}）双境切换。
+                          </div>
                         </div>
+                        <Button type="button" size="sm" onClick={onToggleTheme}>
+                          当前：{theme === 'dark' ? activePresetDef.darkLabel : activePresetDef.lightLabel} · 切换
+                        </Button>
                       </div>
-                      <Button type="button" size="sm" onClick={onToggleTheme}>
-                        当前：{theme === 'dark' ? '玄漆深色' : '宋韵古风'} · 切换
-                      </Button>
-                    </div>
-                    <div className="v3-settings-row">
-                      <div>
-                        <div style={{ fontWeight: 500, color: 'var(--ink)' }}>全局跳转与搜索</div>
-                        <div style={{ fontSize: 12, color: 'var(--quiet)' }}>冻结优先序，支持 ⌘1–6 秒切会话</div>
+                      <div className="v3-settings-row">
+                        <div>
+                          <div style={{ fontWeight: 500, color: 'var(--ink)' }}>全局跳转与搜索</div>
+                          <div style={{ fontSize: 12, color: 'var(--quiet)' }}>冻结优先序，支持 ⌘1–6 秒切会话</div>
+                        </div>
+                        <span className="v3-kbd">⌘J / ⌘K</span>
                       </div>
-                      <span className="v3-kbd">⌘J / ⌘K</span>
-                    </div>
-                    <div className="v3-settings-row">
-                      <div>
-                        <div style={{ fontWeight: 500, color: 'var(--ink)' }}>独立设置弹窗</div>
-                        <div style={{ fontSize: 12, color: 'var(--quiet)' }}>任意页面呼出设置与宿主机控制</div>
+                      <div className="v3-settings-row">
+                        <div>
+                          <div style={{ fontWeight: 500, color: 'var(--ink)' }}>独立设置弹窗</div>
+                          <div style={{ fontSize: 12, color: 'var(--quiet)' }}>任意页面呼出设置与宿主机控制</div>
+                        </div>
+                        <span className="v3-kbd">⌘,</span>
                       </div>
-                      <span className="v3-kbd">⌘,</span>
-                    </div>
-                    <div className="v3-settings-row">
-                      <div>
-                        <div style={{ fontWeight: 500, color: 'var(--ink)' }}>撤销结案 / 置顶</div>
-                        <div style={{ fontSize: 12, color: 'var(--quiet)' }}>操作后 5 秒内一键撤回</div>
+                      <div className="v3-settings-row">
+                        <div>
+                          <div style={{ fontWeight: 500, color: 'var(--ink)' }}>撤销结案 / 置顶</div>
+                          <div style={{ fontSize: 12, color: 'var(--quiet)' }}>操作后 5 秒内一键撤回</div>
+                        </div>
+                        <span className="v3-kbd">⌘Z</span>
                       </div>
-                      <span className="v3-kbd">⌘Z</span>
                     </div>
                   </div>
-                </div>
-                <AddToHomeScreenGuide />
-              </>
-            )}
+                  <AddToHomeScreenGuide />
+                </>
+              );
+            })()}
           </div>
         </div>
       </div>
