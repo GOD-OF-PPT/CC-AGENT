@@ -1197,7 +1197,7 @@ export function ExternalSessionPreviewView({
                 <HarnessBadge kind={item.harness} />
                 <h2 className="cc-card-title" style={{ margin: 0 }}>{item.title}</h2>
                 <Badge tone="default">只读预览</Badge>
-                {item.activeWriting && <Badge tone="amber">活跃写入中</Badge>}
+                {item.activeWriting && preview?.online !== false && <Badge tone="amber">活跃写入中</Badge>}
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, marginTop: 4, fontSize: 12, color: 'var(--dim)' }}>
                 <span className="mono">ID: {item.externalId}</span>
@@ -1248,7 +1248,7 @@ export function ExternalSessionPreviewView({
           </div>
         </div>
 
-        {item.activeWriting && (
+        {item.activeWriting && preview?.online !== false && (
           <Banner tone="info">
             该会话最近 60 秒内在宿主机有活跃写入，当前处于只读预览模式。如需接管，建议先在本地 CLI 结束当前轮次，或在接管弹窗中确认强制接管。
           </Banner>

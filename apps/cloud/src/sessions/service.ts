@@ -253,20 +253,144 @@ export type TaskTurnSettledListener = (info: {
   status: 'idle' | 'failed';
 }) => Promise<void> | void;
 
+export interface SessionServiceOptions {
+  offlineTaskGraceMs?: number;
+}
+
 export class SessionService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
   private readonly turnSettledListeners: TaskTurnSettledListener[] = [];
+  private readonly offlineTaskGraceMs: number;
+  private readonly offlineReconcileTimers = new Map<string, NodeJS.Timeout>();
 
-  constructor(db: AppDb, hub: HostHub) {
+  constructor(db: AppDb, hub: HostHub, options: SessionServiceOptions = {}) {
     this.db = db;
     this.hub = hub;
+    this.offlineTaskGraceMs = options.offlineTaskGraceMs ?? 60_000;
     this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
     this.hub.onHostOnline((hostId, meta) => {
+      this.cancelOfflineHostReconcile(hostId);
       void this.reconcileZombieTasks(hostId, {
         hostProcessRestarted: Boolean(meta?.processRestarted),
       }).catch(() => {});
     });
+    this.hub.onHostOffline((hostId, meta) => {
+      if (meta.reason === 'token_revoked' || meta.reason === 'token_rotated') {
+        this.cancelOfflineHostReconcile(hostId);
+        void this.reconcileOfflineHostTasks(hostId, meta.reason).catch(() => {});
+      } else {
+        this.scheduleOfflineHostReconcile(hostId, meta.reason);
+      }
+    });
+  }
+
+  stop(): void {
+    for (const timer of this.offlineReconcileTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.offlineReconcileTimers.clear();
+  }
+
+  private cancelOfflineHostReconcile(hostId: string): void {
+    const timer = this.offlineReconcileTimers.get(hostId);
+    if (timer) {
+      clearTimeout(timer);
+      this.offlineReconcileTimers.delete(hostId);
+    }
+  }
+
+  private scheduleOfflineHostReconcile(hostId: string, reason: string): void {
+    this.cancelOfflineHostReconcile(hostId);
+    const delayMs = Math.max(0, this.offlineTaskGraceMs);
+    const timer = setTimeout(() => {
+      this.offlineReconcileTimers.delete(hostId);
+      if (this.hub.isHostOnline(hostId)) return;
+      void this.reconcileOfflineHostTasks(hostId, reason).catch(() => {});
+    }, delayMs);
+    timer.unref?.();
+    this.offlineReconcileTimers.set(hostId, timer);
+  }
+
+  async scheduleStartupOfflineReconcile(): Promise<void> {
+    const [runningTaskRows, liveSessionRows] = await Promise.all([
+      this.db
+        .select({ hostId: tasks.hostId })
+        .from(tasks)
+        .where(and(eq(tasks.status, 'running'), isNull(tasks.archivedAt))),
+      this.db
+        .select({ hostId: sessions.hostId })
+        .from(sessions)
+        .where(inArray(sessions.status, ['starting', 'running'])),
+    ]);
+    const hostIds = new Set<string>();
+    for (const r of runningTaskRows) hostIds.add(r.hostId);
+    for (const r of liveSessionRows) hostIds.add(r.hostId);
+    for (const hostId of hostIds) {
+      if (!this.hub.isHostOnline(hostId)) {
+        this.scheduleOfflineHostReconcile(hostId, 'startup_host_offline');
+      }
+    }
+  }
+
+  async reconcileOfflineHostTasks(
+    hostId: string,
+    reason = 'host_offline',
+  ): Promise<{ interruptedSessions: number; reconciledTasks: number }> {
+    if (this.hub.isHostOnline(hostId)) {
+      return { interruptedSessions: 0, reconciledTasks: 0 };
+    }
+    const now = new Date();
+    const liveSessions = await this.db
+      .select({ id: sessions.id, taskId: sessions.taskId })
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.hostId, hostId),
+          inArray(sessions.status, ['starting', 'running']),
+        ),
+      );
+    if (liveSessions.length > 0) {
+      await this.db
+        .update(sessions)
+        .set({ status: 'interrupted', endedAt: now })
+        .where(
+          inArray(
+            sessions.id,
+            liveSessions.map((s) => s.id),
+          ),
+        );
+    }
+
+    const runningTasks = await this.db
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(
+        and(
+          eq(tasks.hostId, hostId),
+          eq(tasks.status, 'running'),
+          isNull(tasks.archivedAt),
+        ),
+      );
+    for (const t of runningTasks) {
+      await this.db
+        .update(tasks)
+        .set({ status: 'review', updatedAt: now })
+        .where(eq(tasks.id, t.id));
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', {
+          taskId: t.id,
+          hostId,
+          status: 'review',
+          reason,
+        }),
+      );
+    }
+
+    return {
+      interruptedSessions: liveSessions.length,
+      reconciledTasks: runningTasks.length,
+    };
   }
 
   /**

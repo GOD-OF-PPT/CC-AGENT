@@ -425,4 +425,45 @@ describe('sessionGrouping unified Thread model & Jump Palette ranking', () => {
     expect(formatSessionCountBadge(counts.byHarness.claude)).toBe('4');
     expect(formatSessionCountBadge(counts.byHarness.antigravity)).toBe('2');
   });
+
+  it('clears activeWriting and moves external sessions out of working when their host is offline', () => {
+    const exts: ExternalSessionItem[] = [
+      {
+        id: 'ext_offline_host',
+        hostId: 'h_1',
+        harness: 'codex',
+        externalId: 'codex-offline-1',
+        title: '推栏 48｜独立验收',
+        cwd: 'E:\\githome\\CC-AGENT',
+        updatedAt: '2026-12-09T14:29:09Z',
+        activeWriting: true,
+        syncedAt: '2026-12-09T14:29:16Z',
+      },
+      {
+        id: 'ext_online_host',
+        hostId: 'h_2',
+        harness: 'codex',
+        externalId: 'codex-online-1',
+        title: 'Online Host Session',
+        cwd: 'E:\\githome\\other',
+        updatedAt: '2026-12-09T14:29:10Z',
+        activeWriting: true,
+        syncedAt: '2026-12-09T14:29:16Z',
+      },
+    ];
+
+    const unified = buildUnifiedSessions([], exts, PROJECTS, {
+      offlineHostIds: new Set(['h_1']),
+    });
+    const offlineRow = unified.find((u) => u.id === 'ext_offline_host');
+    const onlineRow = unified.find((u) => u.id === 'ext_online_host');
+    expect(offlineRow?.activeWriting).toBe(false);
+    expect(onlineRow?.activeWriting).toBe(true);
+
+    const buckets = partitionLifecycleBuckets(unified);
+    const working = buckets.find((b) => b.key === 'working');
+    const active = buckets.find((b) => b.key === 'active');
+    expect(working?.rows.map((r) => r.id)).toEqual(['ext_online_host']);
+    expect(active?.rows.map((r) => r.id)).toEqual(['ext_offline_host']);
+  });
 });

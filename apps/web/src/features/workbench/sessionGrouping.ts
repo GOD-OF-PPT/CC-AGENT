@@ -38,6 +38,7 @@ export interface LocalThreadMeta {
   visitedAtByKey?: Readonly<Record<string, number>>;
   snoozedUntilByKey?: Readonly<Record<string, number>>;
   customTitlesByKey?: Readonly<Record<string, string>>;
+  offlineHostIds?: ReadonlySet<string>;
 }
 
 export function normalizeComparePath(raw: string | null | undefined): string {
@@ -166,6 +167,7 @@ export function buildUnifiedSessions(
   const visitedMap = localMeta?.visitedAtByKey ?? {};
   const snoozedMap = localMeta?.snoozedUntilByKey ?? {};
   const customTitleMap = localMeta?.customTitlesByKey ?? {};
+  const offlineHostIds = localMeta?.offlineHostIds;
   const out: UnifiedSessionItem[] = [];
 
   for (const t of tasks) {
@@ -267,7 +269,7 @@ export function buildUnifiedSessions(
       pinOrder: null,
       unread,
       originKind: 'external_local',
-      activeWriting: ext.activeWriting,
+      activeWriting: offlineHostIds?.has(ext.hostId) ? false : ext.activeWriting,
       isWorktree,
       parentTaskId: null,
       role: null,

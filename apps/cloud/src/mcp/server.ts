@@ -411,7 +411,7 @@ export class McpOrchestrationService {
               name: h.name,
               os: h.os,
               arch: h.arch,
-              online: this.deps.hub.isHostOnline(h.id) || h.online,
+              online: !h.revokedAt && this.deps.hub.isHostOnline(h.id),
               maxConcurrentTasks: h.maxConcurrentTasks ?? null,
               clis: h.clisJson,
             })),

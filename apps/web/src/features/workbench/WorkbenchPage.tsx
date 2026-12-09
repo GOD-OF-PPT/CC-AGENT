@@ -2380,6 +2380,8 @@ export function WorkbenchPage({
           <>
             {(() => {
               const extItem = extPreview?.item ?? selectedExternal;
+              const extHost = hosts.find((h) => h.id === extItem.hostId) ?? null;
+              const extHostOnline = extHost ? extHost.online : true;
               const displayTitle = customTitlesByKey[`ext:${selectedExternal.id}`] ?? extItem.title;
               return (
                 <header className="cc-session-bar">
@@ -2480,7 +2482,7 @@ export function WorkbenchPage({
                       </button>
                     )}
                     <Badge tone="default">本地续聊</Badge>
-                    {extItem.activeWriting && <Badge tone="amber">活跃写入中</Badge>}
+                    {extItem.activeWriting && extHostOnline && <Badge tone="amber">活跃写入中</Badge>}
                   </div>
                   <div className="cc-session-bar-right">
                     {renderTimelineFilterBar()}

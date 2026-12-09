@@ -9,7 +9,7 @@ import { ContextService } from './context/service.js';
 import { createDb, type DbHandle } from './db/index.js';
 import { ExternalSessionService } from './external/routes.js';
 import { GithubService } from './github/routes.js';
-import { HostHub } from './hosts/hub.js';
+import { HostHub, type HostHubOptions } from './hosts/hub.js';
 import { McpOrchestrationService } from './mcp/server.js';
 import { ModelCatalogService } from './models/routes.js';
 import { PtyRelay } from './pty/relay.js';
@@ -33,6 +33,8 @@ export interface CloudServerOptions {
   publicOrigin?: string;
   rateLimitMax?: number;
   webDistDir?: string;
+  hubOptions?: HostHubOptions;
+  offlineTaskGraceMs?: number;
 }
 
 export interface RunningCloudServer {
@@ -63,7 +65,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     process.env.SESSION_SECRET?.trim() ??
     crypto.randomBytes(32).toString('hex');
 
-  const hub = new HostHub(dbHandle.db);
+  const hub = new HostHub(dbHandle.db, options.hubOptions);
+  await hub.resetAllHostsOfflineOnStartup();
   const ptyRelay = new PtyRelay(dbHandle.db, hub);
   ptyRelay.attach();
   const commandOutputHub = new CommandOutputHub(hub);
@@ -74,11 +77,14 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const modelService = new ModelCatalogService(dbHandle.db, hub);
   const skillsService = new SkillsCatalogService(dbHandle.db, hub);
   const externalService = new ExternalSessionService(dbHandle.db, hub);
+  await externalService.clearAllStaleActiveWritingOnStartup();
   const teamService = new TeamService(dbHandle.db);
   await teamService.seedDefaults();
   const taskService = new TaskService(dbHandle.db, hub);
   taskService.setTeamService(teamService);
-  const sessionService = new SessionService(dbHandle.db, hub);
+  const sessionService = new SessionService(dbHandle.db, hub, {
+    offlineTaskGraceMs: options.offlineTaskGraceMs,
+  });
   sessionService.onTaskTurnSettled(({ hostId }) => {
     void taskService.drainConcurrencyQueue(hostId).catch(() => {});
   });
@@ -86,6 +92,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   externalService.setQuotaService(quotaService);
   quotaService.onRefreshRequest(() => externalService.refreshCodexQuotasFromHosts());
   await sessionService.reconcileZombieTasks();
+  await sessionService.scheduleStartupOfflineReconcile();
   const githubService = new GithubService(dbHandle.db, hub, taskService);
   const contextService = new ContextService(dbHandle.db, hub, taskService, sessionService);
   const imageService = new ImageCapabilityService(dbHandle.db, hub, sessionService, contextService);
@@ -181,6 +188,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     close: async () => {
       commandOutputHub.close();
       externalService.stop();
+      sessionService.stop();
       supervisorEngine.stop();
       automationScheduler.stop();
       await hub.closeAll();

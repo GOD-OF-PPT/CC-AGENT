@@ -254,6 +254,19 @@ export function App() {
     setSelection(next);
   }, []);
 
+  const offlineHostIds = useMemo(
+    () => new Set(hosts.filter((h) => !h.online).map((h) => h.id)),
+    [hosts],
+  );
+  const hostOnlineByIdRef = useRef<Map<string, boolean>>(new Map());
+  useEffect(() => {
+    const next = new Map<string, boolean>();
+    for (const h of hosts) {
+      next.set(h.id, h.online);
+    }
+    hostOnlineByIdRef.current = next;
+  }, [hosts]);
+
   const unifiedSessions = useMemo(
     () =>
       buildUnifiedSessions(tasks, externalSessions, projects, {
@@ -262,6 +275,7 @@ export function App() {
         visitedAtByKey,
         snoozedUntilByKey,
         customTitlesByKey,
+        offlineHostIds,
       }),
     [
       tasks,
@@ -272,6 +286,7 @@ export function App() {
       visitedAtByKey,
       snoozedUntilByKey,
       customTitlesByKey,
+      offlineHostIds,
     ],
   );
 
@@ -616,6 +631,8 @@ export function App() {
     const unsubFrame = ws.onFrame((frame) => {
       if (frame.type === 'host.status' && frame.payload) {
         const ev = frame.payload as HostStatusEvent;
+        const prevOnline = hostOnlineByIdRef.current.get(ev.hostId);
+        hostOnlineByIdRef.current.set(ev.hostId, ev.online);
         setHosts((prev) =>
           prev.some((h) => h.id === ev.hostId)
             ? prev.map((h) =>
@@ -633,6 +650,20 @@ export function App() {
               )
             : prev,
         );
+        if (!ev.online) {
+          setExternalSessions((prev) =>
+            prev.some((ext) => ext.hostId === ev.hostId && ext.activeWriting)
+              ? prev.map((ext) =>
+                  ext.hostId === ev.hostId && ext.activeWriting
+                    ? { ...ext, activeWriting: false }
+                    : ext,
+                )
+              : prev,
+          );
+        }
+        if (prevOnline !== undefined && prevOnline !== ev.online) {
+          scheduleWorkspaceRefresh(400);
+        }
       }
       if (frame.type === 'models.report' && frame.payload) {
         const rep = frame.payload as ModelsReportPayload;

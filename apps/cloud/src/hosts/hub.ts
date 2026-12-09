@@ -39,12 +39,23 @@ export type HostOnlineListener = (
   hostId: string,
   meta?: { processRestarted: boolean },
 ) => Promise<void> | void;
+export type HostOfflineListener = (
+  hostId: string,
+  meta: { reason: string; lastSeenAt: Date },
+) => Promise<void> | void;
 export type McpCallHandler = (
   hostId: string,
   cmd: McpToolCallCommand,
 ) => Promise<McpToolResultPayload>;
 
+export interface HostHubOptions {
+  pingIntervalMs?: number;
+  hostLivenessTimeoutMs?: number;
+  clientLivenessTimeoutMs?: number;
+}
+
 interface PendingRpc {
+  hostId: string;
   resolve: (frame: WSFrame) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
@@ -75,42 +86,188 @@ export class HostHub {
   private readonly hostWss = new WebSocketServer({ noServer: true });
   private readonly clientWss = new WebSocketServer({ noServer: true });
   private readonly hostSockets = new Map<string, WebSocket>();
+  private readonly hostNames = new Map<string, string>();
   private readonly hostCapabilities = new Map<string, Set<string>>();
+  private readonly hostLastAliveAt = new Map<string, number>();
+  private readonly hostStatusChains = new Map<string, Promise<void>>();
   private readonly clients = new Map<string, ClientConnection>();
+  private readonly clientLastAliveAt = new Map<string, number>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly hostEventListeners: HostEventListener[] = [];
   private readonly hostOnlineListeners: HostOnlineListener[] = [];
+  private readonly hostOfflineListeners: HostOfflineListener[] = [];
   private readonly hostFrameHandlers: HostFrameHandler[] = [];
   private readonly clientFrameHandlers: ClientFrameHandler[] = [];
   private onMcpCall: McpCallHandler | null = null;
   private readonly pingTimer: ReturnType<typeof setInterval>;
+  private readonly hostLivenessTimeoutMs: number;
+  private readonly clientLivenessTimeoutMs: number;
 
-  constructor(db: AppDb) {
+  constructor(db: AppDb, options: HostHubOptions = {}) {
     this.db = db;
+    const pingIntervalMs = options.pingIntervalMs ?? 25_000;
+    this.hostLivenessTimeoutMs = options.hostLivenessTimeoutMs ?? 75_000;
+    this.clientLivenessTimeoutMs = options.clientLivenessTimeoutMs ?? 90_000;
     // RFC 6455 control-frame ping every 25s keeps Cloudflare (100s idle timeout)
-    // and NAT tables alive even when background browser tabs throttle JS timers.
+    // and NAT tables alive, while terminating half-open dead sockets whose peer
+    // stops answering pong/frames past the liveness window.
     this.pingTimer = setInterval(() => {
       this.pingOpenSockets();
-    }, 25_000);
+    }, pingIntervalMs);
     this.pingTimer.unref?.();
   }
 
+  private enqueueHostDbWrite(hostId: string, fn: () => Promise<void>): Promise<void> {
+    const prev = this.hostStatusChains.get(hostId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(fn)
+      .catch(() => {});
+    this.hostStatusChains.set(hostId, next);
+    void next.finally(() => {
+      if (this.hostStatusChains.get(hostId) === next) {
+        this.hostStatusChains.delete(hostId);
+      }
+    });
+    return next;
+  }
+
+  private isCurrentHostSocket(hostId: string, ws: WebSocket): boolean {
+    return this.hostSockets.get(hostId) === ws && ws.readyState === WebSocket.OPEN;
+  }
+
+  private rejectPendingRpcsForHost(hostId: string, reason: string): void {
+    for (const [id, pending] of Array.from(this.pendingRpcs.entries())) {
+      if (pending.hostId !== hostId) continue;
+      this.pendingRpcs.delete(id);
+      clearTimeout(pending.timer);
+      pending.reject(new Error(`Host ${hostId} disconnected (${reason})`));
+    }
+  }
+
+  private finalizeHostDisconnect(
+    hostId: string,
+    ws: WebSocket | null,
+    reason: string,
+  ): Promise<void> {
+    if (ws !== null && this.hostSockets.get(hostId) !== ws) {
+      return Promise.resolve();
+    }
+    if (ws === null && !this.hostSockets.has(hostId)) {
+      const now = new Date();
+      const dbWrite = this.enqueueHostDbWrite(hostId, async () => {
+        if (this.isHostOnline(hostId)) return;
+        await this.db
+          .update(hosts)
+          .set({ online: false, lastSeenAt: now })
+          .where(eq(hosts.id, hostId));
+      });
+      this.broadcastToClients(
+        createWSFrame<HostStatusEvent>('host.status', {
+          hostId,
+          name: this.hostNames.get(hostId) || hostId,
+          online: false,
+          lastSeenAt: now.toISOString(),
+        }),
+      );
+      for (const listener of this.hostOfflineListeners) {
+        void Promise.resolve(listener(hostId, { reason, lastSeenAt: now })).catch(() => {});
+      }
+      return dbWrite;
+    }
+
+    const hostName = this.hostNames.get(hostId) || hostId;
+    this.hostSockets.delete(hostId);
+    this.hostCapabilities.delete(hostId);
+    this.hostLastAliveAt.delete(hostId);
+    this.rejectPendingRpcsForHost(hostId, reason);
+
+    const now = new Date();
+    const dbWrite = this.enqueueHostDbWrite(hostId, async () => {
+      if (this.isHostOnline(hostId)) return;
+      await this.db
+        .update(hosts)
+        .set({ online: false, lastSeenAt: now })
+        .where(eq(hosts.id, hostId));
+    });
+
+    this.broadcastToClients(
+      createWSFrame<HostStatusEvent>('host.status', {
+        hostId,
+        name: hostName,
+        online: false,
+        lastSeenAt: now.toISOString(),
+      }),
+    );
+
+    for (const listener of this.hostOfflineListeners) {
+      void Promise.resolve(listener(hostId, { reason, lastSeenAt: now })).catch(() => {});
+    }
+
+    return dbWrite;
+  }
+
+  async resetAllHostsOfflineOnStartup(): Promise<void> {
+    await this.db.update(hosts).set({ online: false }).where(eq(hosts.online, true));
+  }
+
   private pingOpenSockets(): void {
-    for (const client of this.clients.values()) {
-      if (client.ws.readyState === WebSocket.OPEN && typeof client.ws.ping === 'function') {
+    const now = Date.now();
+    for (const [clientId, client] of Array.from(this.clients.entries())) {
+      const lastAlive = this.clientLastAliveAt.get(clientId) ?? now;
+      if (
+        client.ws.readyState !== WebSocket.OPEN ||
+        now - lastAlive > this.clientLivenessTimeoutMs
+      ) {
+        this.clients.delete(clientId);
+        this.clientLastAliveAt.delete(clientId);
+        try {
+          client.ws.terminate();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      if (typeof client.ws.ping === 'function') {
         try {
           client.ws.ping();
         } catch {
-          // ignore transient socket error
+          this.clients.delete(clientId);
+          this.clientLastAliveAt.delete(clientId);
+          try {
+            client.ws.terminate();
+          } catch {
+            // ignore
+          }
         }
       }
     }
-    for (const ws of this.hostSockets.values()) {
-      if (ws.readyState === WebSocket.OPEN && typeof ws.ping === 'function') {
+
+    for (const [hostId, ws] of Array.from(this.hostSockets.entries())) {
+      const lastAlive = this.hostLastAliveAt.get(hostId) ?? now;
+      if (ws.readyState !== WebSocket.OPEN) {
+        void this.finalizeHostDisconnect(hostId, ws, 'socket_not_open');
+        continue;
+      }
+      if (now - lastAlive > this.hostLivenessTimeoutMs) {
+        void this.finalizeHostDisconnect(hostId, ws, 'liveness_timeout');
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      if (typeof ws.ping === 'function') {
         try {
           ws.ping();
         } catch {
-          // ignore transient socket error
+          void this.finalizeHostDisconnect(hostId, ws, 'ping_error');
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
         }
       }
     }
@@ -134,6 +291,10 @@ export class HostHub {
 
   onHostOnline(listener: HostOnlineListener): void {
     this.hostOnlineListeners.push(listener);
+  }
+
+  onHostOffline(listener: HostOfflineListener): void {
+    this.hostOfflineListeners.push(listener);
   }
 
   attach(server: http.Server): void {
@@ -194,6 +355,7 @@ export class HostHub {
       }, timeoutMs);
 
       this.pendingRpcs.set(id, {
+        hostId,
         resolve: (respFrame) => {
           clearTimeout(timer);
           const payload = (respFrame.payload ?? {}) as Partial<GitResponsePayload>;
@@ -237,8 +399,8 @@ export class HostHub {
   }
 
   async disconnectHost(hostId: string, reason = 'token_revoked'): Promise<void> {
-    const ws = this.hostSockets.get(hostId);
-    this.hostSockets.delete(hostId);
+    const ws = this.hostSockets.get(hostId) ?? null;
+    const finalized = this.finalizeHostDisconnect(hostId, ws, reason);
     if (ws) {
       try {
         ws.close(CLOSE_CODE_TOKEN_REVOKED, reason);
@@ -246,18 +408,7 @@ export class HostHub {
         ws.terminate();
       }
     }
-    await this.db
-      .update(hosts)
-      .set({ online: false, lastSeenAt: new Date() })
-      .where(eq(hosts.id, hostId));
-    this.broadcastToClients(
-      createWSFrame<HostStatusEvent>('host.status', {
-        hostId,
-        name: hostId,
-        online: false,
-        lastSeenAt: new Date().toISOString(),
-      }),
-    );
+    await finalized;
   }
 
   dropHostConnectionForReconnect(hostId: string): boolean {
@@ -282,6 +433,8 @@ export class HostHub {
       }
     }
     this.hostSockets.clear();
+    this.hostCapabilities.clear();
+    this.hostLastAliveAt.clear();
     for (const c of this.clients.values()) {
       try {
         c.ws.close(1001, 'server_shutdown');
@@ -290,6 +443,7 @@ export class HostHub {
       }
     }
     this.clients.clear();
+    this.clientLastAliveAt.clear();
     await Promise.all([
       new Promise<void>((resolve) => this.hostWss.close(() => resolve())),
       new Promise<void>((resolve) => this.clientWss.close(() => resolve())),
@@ -351,12 +505,27 @@ export class HostHub {
           userAgent: req.headers['user-agent'] ?? '',
         };
         this.clients.set(id, conn);
+        this.clientLastAliveAt.set(id, Date.now());
 
+        ws.on('pong', () => {
+          this.clientLastAliveAt.set(id, Date.now());
+        });
         ws.on('message', (data) => {
+          this.clientLastAliveAt.set(id, Date.now());
           void this.handleClientMessage(conn, data.toString());
+        });
+        ws.on('error', () => {
+          this.clients.delete(id);
+          this.clientLastAliveAt.delete(id);
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
         });
         ws.on('close', () => {
           this.clients.delete(id);
+          this.clientLastAliveAt.delete(id);
         });
       });
       return;
@@ -375,34 +544,41 @@ export class HostHub {
       }
     }
     this.hostSockets.set(hostId, ws);
+    this.hostNames.set(hostId, hostName);
+    this.hostLastAliveAt.set(hostId, Date.now());
 
-    void this.db
-      .update(hosts)
-      .set({ online: true, lastSeenAt: new Date() })
-      .where(eq(hosts.id, hostId));
+    void this.enqueueHostDbWrite(hostId, async () => {
+      if (!this.isCurrentHostSocket(hostId, ws)) return;
+      await this.db
+        .update(hosts)
+        .set({ online: true, lastSeenAt: new Date() })
+        .where(eq(hosts.id, hostId));
+    });
+
+    ws.on('pong', () => {
+      if (this.hostSockets.get(hostId) === ws) {
+        this.hostLastAliveAt.set(hostId, Date.now());
+      }
+    });
 
     ws.on('message', (data) => {
+      if (this.hostSockets.get(hostId) === ws) {
+        this.hostLastAliveAt.set(hostId, Date.now());
+      }
       void this.handleHostMessage(hostId, ws, data.toString());
     });
 
-    ws.on('close', () => {
-      if (this.hostSockets.get(hostId) === ws) {
-        this.hostSockets.delete(hostId);
-        this.hostCapabilities.delete(hostId);
-        const now = new Date();
-        void this.db
-          .update(hosts)
-          .set({ online: false, lastSeenAt: now })
-          .where(eq(hosts.id, hostId));
-        this.broadcastToClients(
-          createWSFrame<HostStatusEvent>('host.status', {
-            hostId,
-            name: hostName,
-            online: false,
-            lastSeenAt: now.toISOString(),
-          }),
-        );
+    ws.on('error', () => {
+      void this.finalizeHostDisconnect(hostId, ws, 'socket_error');
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
       }
+    });
+
+    ws.on('close', () => {
+      void this.finalizeHostDisconnect(hostId, ws, 'socket_close');
     });
   }
 
@@ -444,22 +620,34 @@ export class HostHub {
         const caps = Array.isArray(payload.capabilities)
           ? payload.capabilities.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
           : [];
+        if (!this.isCurrentHostSocket(hostId, ws)) {
+          return;
+        }
         this.hostCapabilities.set(hostId, new Set(caps));
+        const resolvedName = payload.name || existing.name;
+        this.hostNames.set(hostId, resolvedName);
 
         const now = new Date();
-        await this.db
-          .update(hosts)
-          .set({
-            name: payload.name || existing.name,
-            os: payload.os || existing.os,
-            arch: payload.arch || existing.arch,
-            version: payload.version || existing.version,
-            clisJson: Array.isArray(payload.clis) ? payload.clis : existing.clisJson,
-            cloneRoot: existing.cloneRoot || payload.defaultCloneRoot || null,
-            online: true,
-            lastSeenAt: now,
-          })
-          .where(eq(hosts.id, hostId));
+        await this.enqueueHostDbWrite(hostId, async () => {
+          if (!this.isCurrentHostSocket(hostId, ws)) return;
+          await this.db
+            .update(hosts)
+            .set({
+              name: resolvedName,
+              os: payload.os || existing.os,
+              arch: payload.arch || existing.arch,
+              version: payload.version || existing.version,
+              clisJson: Array.isArray(payload.clis) ? payload.clis : existing.clisJson,
+              cloneRoot: existing.cloneRoot || payload.defaultCloneRoot || null,
+              online: true,
+              lastSeenAt: now,
+            })
+            .where(eq(hosts.id, hostId));
+        });
+
+        if (!this.isCurrentHostSocket(hostId, ws)) {
+          return;
+        }
 
         const lastAckSeq = Number(existing.lastAckSeq ?? 0);
         const processRestarted = lastAckSeq > 0 && Number(payload.lastSeq ?? 0) === 0;
@@ -476,7 +664,7 @@ export class HostHub {
         this.broadcastToClients(
           createWSFrame<HostStatusEvent>('host.status', {
             hostId,
-            name: payload.name || existing.name,
+            name: resolvedName,
             online: true,
             lastSeenAt: now.toISOString(),
             version: payload.version || existing.version,
@@ -493,6 +681,7 @@ export class HostHub {
       }
 
       case 'host.heartbeat': {
+        if (!this.isCurrentHostSocket(hostId, ws)) return;
         const payload = (frame.payload ?? {}) as Partial<HostHeartbeatPayload>;
         const now = new Date();
         const updates: Record<string, unknown> = {
@@ -505,13 +694,18 @@ export class HostHub {
         if (Array.isArray(payload.clis)) {
           updates.clisJson = payload.clis;
         }
-        await this.db.update(hosts).set(updates).where(eq(hosts.id, hostId));
+        await this.enqueueHostDbWrite(hostId, async () => {
+          if (!this.isCurrentHostSocket(hostId, ws)) return;
+          await this.db.update(hosts).set(updates).where(eq(hosts.id, hostId));
+        });
 
+        if (!this.isCurrentHostSocket(hostId, ws)) return;
         const [h] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
+        if (!this.isCurrentHostSocket(hostId, ws)) return;
         this.broadcastToClients(
           createWSFrame<HostStatusEvent>('host.status', {
             hostId,
-            name: h?.name ?? hostId,
+            name: h?.name ?? this.hostNames.get(hostId) ?? hostId,
             online: true,
             lastSeenAt: now.toISOString(),
             metrics: payload.metrics,
@@ -543,10 +737,17 @@ export class HostHub {
 
         const [h] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
         const nextAck = Math.max(Number(h?.lastAckSeq ?? 0), seq);
-        await this.db
-          .update(hosts)
-          .set({ lastAckSeq: nextAck, lastSeenAt: new Date(), online: true })
-          .where(eq(hosts.id, hostId));
+        await this.enqueueHostDbWrite(hostId, async () => {
+          const stillOnline = this.isCurrentHostSocket(hostId, ws);
+          await this.db
+            .update(hosts)
+            .set(
+              stillOnline
+                ? { lastAckSeq: nextAck, lastSeenAt: new Date(), online: true }
+                : { lastAckSeq: nextAck },
+            )
+            .where(eq(hosts.id, hostId));
+        });
 
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify(createWSFrame<AckFrame>('cloud.ack', { ackSeq: nextAck }, { ackSeq: nextAck })));

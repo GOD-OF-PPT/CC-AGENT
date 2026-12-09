@@ -1,0 +1,428 @@
+import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
+import { eq } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
+import { generateTotpCode } from '../src/auth/totp.js';
+import { createDb } from '../src/db/index.js';
+import { externalSessions, hosts, projects, sessions, tasks } from '../src/db/schema.js';
+import { startCloudServer, type RunningCloudServer } from '../src/server.js';
+
+function extractCookie(setCookieHeader: string | null, name: string): string | null {
+  if (!setCookieHeader) return null;
+  const m = setCookieHeader.match(new RegExp(`${name}=([^;]+)`));
+  return m ? `${name}=${m[1]}` : null;
+}
+
+async function waitFor<T>(
+  fn: () => Promise<T | null | false | undefined>,
+  timeoutMs = 10_000,
+  intervalMs = 40,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await fn();
+    if (res) return res;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms`);
+}
+
+describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () => {
+  let server: RunningCloudServer;
+  let sessionCookie = '';
+  let csrfToken = '';
+
+  async function apiJson<T = unknown>(
+    p: string,
+    opts: { method?: string; body?: unknown } = {},
+  ): Promise<{ status: number; data: T }> {
+    const headers: Record<string, string> = {
+      cookie: `${sessionCookie}; cc_csrf=${csrfToken}`,
+    };
+    if (opts.method && opts.method !== 'GET') {
+      headers['x-csrf-token'] = csrfToken;
+    }
+    if (opts.body !== undefined) {
+      headers['content-type'] = 'application/json';
+    }
+    const res = await fetch(`${server.url}${p}`, {
+      method: opts.method ?? 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    return { status: res.status, data: (await res.json().catch(() => null)) as T };
+  }
+
+  async function pairHost(name: string): Promise<{ hostId: string; deviceToken: string }> {
+    const pc = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+      method: 'POST',
+      body: { labelHint: name },
+    });
+    expect(pc.status).toBe(201);
+    const pairRes = await fetch(`${server.url}/api/hosts/pair`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        code: pc.data.code,
+        name,
+        os: 'windows',
+        arch: 'amd64',
+        version: '0.3.7',
+      }),
+    });
+    expect(pairRes.status).toBe(201);
+    return (await pairRes.json()) as { hostId: string; deviceToken: string };
+  }
+
+  beforeAll(async () => {
+    server = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      rateLimitMax: 500,
+      hubOptions: {
+        pingIntervalMs: 80,
+        hostLivenessTimeoutMs: 260,
+        clientLivenessTimeoutMs: 5_000,
+      },
+      offlineTaskGraceMs: 250,
+    });
+
+    const b1 = await fetch(`${server.url}/api/auth/bootstrap/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        bootstrapToken: server.bootstrapToken,
+        username: 'owner',
+      }),
+    });
+    const b1Data = (await b1.json()) as { userId: string; totpSecret: string };
+    const b2 = await fetch(`${server.url}/api/auth/bootstrap/complete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        bootstrapToken: server.bootstrapToken,
+        userId: b1Data.userId,
+        username: 'owner',
+        displayName: 'Owner',
+        totpSecret: b1Data.totpSecret,
+        totpCode: generateTotpCode(b1Data.totpSecret),
+      }),
+    });
+    sessionCookie = extractCookie(b2.headers.get('set-cookie'), 'cc_session') ?? '';
+    const b2Data = (await b2.json()) as { csrfToken: string };
+    csrfToken = b2Data.csrfToken;
+    expect(sessionCookie).toContain('cc_session=');
+  }, 30_000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it('never reports stale DB hosts.online=true or external activeWriting=true when no host WebSocket is connected', async () => {
+    const { hostId } = await pairHost('Stale-DB-Win11');
+
+    // Simulate stale DB rows left behind after a crash/race (online=true, activeWriting=true, NO live WS)
+    await server.dbHandle.db
+      .update(hosts)
+      .set({ online: true, lastSeenAt: new Date(Date.now() - 9 * 3600_000) })
+      .where(eq(hosts.id, hostId));
+    await server.dbHandle.db.insert(externalSessions).values({
+      id: 'ext_stale_offline_1',
+      hostId,
+      harness: 'codex',
+      externalId: 'stale-codex-001',
+      title: 'Stale Active Codex Thread',
+      cwd: 'E:\\githome\\demo',
+      updatedAtExt: new Date(Date.now() - 9 * 3600_000),
+      activeWriting: true,
+      summaryJson: { snippet: 'Last turn before shutdown' },
+    });
+
+    const hostRes = await apiJson<{ items: Array<{ id: string; online: boolean }> }>('/api/hosts');
+    expect(hostRes.status).toBe(200);
+    const h = hostRes.data.items.find((it) => it.id === hostId);
+    expect(h?.online).toBe(false);
+
+    const extRes = await apiJson<{ items: Array<{ id: string; activeWriting: boolean }> }>(
+      `/api/external-sessions?hostId=${hostId}`,
+    );
+    expect(extRes.status).toBe(200);
+    const ext = extRes.data.items.find((it) => it.id === 'ext_stale_offline_1');
+    expect(ext?.activeWriting).toBe(false);
+
+    const prevRes = await apiJson<{ online: boolean; item: { activeWriting: boolean } }>(
+      '/api/external-sessions/ext_stale_offline_1/preview',
+    );
+    expect(prevRes.status).toBe(200);
+    expect(prevRes.data.online).toBe(false);
+    expect(prevRes.data.item.activeWriting).toBe(false);
+  });
+
+  it('clears activeWriting immediately on disconnect, prevents heartbeat race from leaving hosts.online=true, and reconciles running managed tasks after grace period', async () => {
+    const { hostId, deviceToken } = await pairHost('Disconnect-Race-Win11');
+
+    // Connect a browser client WS to observe host.status & task.updated broadcasts
+    const clientEvents: WSFrame[] = [];
+    const clientWs = new WebSocket(`${server.wsUrl}/ws/client`, {
+      headers: { cookie: sessionCookie },
+    });
+    await new Promise<void>((resolve, reject) => {
+      clientWs.once('open', () => resolve());
+      clientWs.once('error', reject);
+    });
+    clientWs.on('message', (raw) => {
+      try {
+        clientEvents.push(JSON.parse(raw.toString()) as WSFrame);
+      } catch {
+        // ignore
+      }
+    });
+
+    // Connect mock host WS
+    const hostWs = new WebSocket(`${server.wsUrl}/ws/host`, {
+      headers: { Authorization: `Bearer ${deviceToken}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      hostWs.once('open', () => resolve());
+      hostWs.once('error', reject);
+    });
+    hostWs.send(
+      JSON.stringify(
+        createWSFrame('host.hello', {
+          hostId,
+          name: 'Disconnect-Race-Win11',
+          os: 'windows',
+          arch: 'amd64',
+          version: '0.3.7',
+          lastSeq: 0,
+          capabilities: ['external.read_range'],
+          clis: [],
+        }),
+      ),
+    );
+
+    await waitFor(async () => (server.hub.isHostOnline(hostId) ? true : null));
+
+    // Seed an activeWriting external session + a running managed task & live session
+    await server.dbHandle.db.insert(externalSessions).values({
+      id: 'ext_live_disconnect_1',
+      hostId,
+      harness: 'codex',
+      externalId: 'live-codex-001',
+      title: 'Live Codex Before Disconnect',
+      cwd: 'E:\\githome\\demo',
+      updatedAtExt: new Date(),
+      activeWriting: true,
+      summaryJson: {},
+    });
+    await server.dbHandle.db.insert(projects).values({
+      id: 'prj_disconnect_1',
+      hostId,
+      name: 'demo',
+      repoPath: 'E:\\githome\\demo',
+      defaultBranch: 'main',
+      safeCommandsJson: [],
+    });
+    await server.dbHandle.db.insert(tasks).values({
+      id: 't_running_disconnect_1',
+      projectId: 'prj_disconnect_1',
+      hostId,
+      title: 'Managed Running Task Before Disconnect',
+      description: 'Run long build',
+      status: 'running',
+      harness: 'codex',
+      model: 'gpt-5.4',
+      effort: 'high',
+      permissionLevel: 'auto_in_worktree',
+      mode: 'worktree',
+      queueOrder: 0,
+      queuedOffline: false,
+      source: 'web',
+      originKind: 'managed',
+    });
+    await server.dbHandle.db.insert(sessions).values({
+      id: 'ses_running_disconnect_1',
+      taskId: 't_running_disconnect_1',
+      hostId,
+      harness: 'codex',
+      model: 'gpt-5.4',
+      effort: 'high',
+      permissionLevel: 'auto_in_worktree',
+      status: 'running',
+    });
+
+    // Sanity check: while connected, host is online and external session is activeWriting
+    const beforeHosts = await apiJson<{ items: Array<{ id: string; online: boolean }> }>('/api/hosts');
+    expect(beforeHosts.data.items.find((it) => it.id === hostId)?.online).toBe(true);
+    const beforeExts = await apiJson<{ items: Array<{ id: string; activeWriting: boolean }> }>(
+      `/api/external-sessions?hostId=${hostId}`,
+    );
+    expect(beforeExts.data.items.find((it) => it.id === 'ext_live_disconnect_1')?.activeWriting).toBe(true);
+
+    // Trigger an in-flight host.heartbeat right before abruptly closing the host WS (tests DB write race!)
+    hostWs.send(
+      JSON.stringify(
+        createWSFrame('host.heartbeat', {
+          hostId,
+          metrics: { cpuPercent: 10, memUsedBytes: 100, memTotalBytes: 1000, diskFreeBytes: 1000, activeSessions: 1, activePtys: 0, awakeInhibited: false },
+        }),
+      ),
+    );
+    hostWs.close();
+
+    // Wait for host.status { online: false } broadcast & DB reconciliation
+    await waitFor(async () =>
+      clientEvents.some(
+        (f) =>
+          f.type === 'host.status' &&
+          (f.payload as { hostId?: string; online?: boolean })?.hostId === hostId &&
+          (f.payload as { online?: boolean })?.online === false,
+      ),
+    );
+
+    // Wait slightly for serialized DB writes to flush and confirm online stays false (no heartbeat clobber)
+    await waitFor(async () => {
+      const [hRow] = await server.dbHandle.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
+      const [eRow] = await server.dbHandle.db
+        .select()
+        .from(externalSessions)
+        .where(eq(externalSessions.id, 'ext_live_disconnect_1'))
+        .limit(1);
+      return hRow?.online === false && eRow?.activeWriting === false ? true : null;
+    });
+
+    const afterHosts = await apiJson<{ items: Array<{ id: string; online: boolean }> }>('/api/hosts');
+    expect(afterHosts.data.items.find((it) => it.id === hostId)?.online).toBe(false);
+
+    // Wait for offlineTaskGraceMs (250ms) and verify running managed task/session transitioned out of running
+    await waitFor(async () => {
+      const [tRow] = await server.dbHandle.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, 't_running_disconnect_1'))
+        .limit(1);
+      const [sRow] = await server.dbHandle.db
+        .select()
+        .from(sessions)
+        .where(eq(sessions.id, 'ses_running_disconnect_1'))
+        .limit(1);
+      return tRow?.status === 'review' && sRow?.status === 'interrupted' ? true : null;
+    }, 5_000);
+
+    expect(
+      clientEvents.some(
+        (f) =>
+          f.type === 'task.updated' &&
+          (f.payload as { taskId?: string; status?: string })?.taskId === 't_running_disconnect_1' &&
+          (f.payload as { status?: string })?.status === 'review',
+      ),
+    ).toBe(true);
+
+    clientWs.close();
+  });
+
+  it('automatically evicts a silent half-open dead host socket via ping/pong liveness timeout', async () => {
+    const { hostId, deviceToken } = await pairHost('HalfOpen-Zombie-Win11');
+
+    const hostWs = new WebSocket(`${server.wsUrl}/ws/host`, {
+      headers: { Authorization: `Bearer ${deviceToken}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      hostWs.once('open', () => resolve());
+      hostWs.once('error', reject);
+    });
+    hostWs.send(
+      JSON.stringify(
+        createWSFrame('host.hello', {
+          hostId,
+          name: 'HalfOpen-Zombie-Win11',
+          os: 'windows',
+          arch: 'amd64',
+          version: '0.3.7',
+          lastSeq: 0,
+          capabilities: [],
+          clis: [],
+        }),
+      ),
+    );
+    await waitFor(async () => (server.hub.isHostOnline(hostId) ? true : null));
+
+    await server.dbHandle.db.insert(externalSessions).values({
+      id: 'ext_halfopen_1',
+      hostId,
+      harness: 'codex',
+      externalId: 'halfopen-codex-001',
+      title: 'Codex Session On Sleeping PC',
+      cwd: 'E:\\githome\\demo',
+      updatedAtExt: new Date(),
+      activeWriting: true,
+      summaryJson: {},
+    });
+
+    // Freeze the underlying TCP stream so the client neither sends FIN nor answers RFC 6455 pings
+    const rawSocket = (hostWs as unknown as { _socket?: { pause: () => void; resume: () => void } })._socket;
+    expect(rawSocket).toBeTruthy();
+    rawSocket!.pause();
+
+    // HostHub liveness watchdog (hostLivenessTimeoutMs=260ms, pingIntervalMs=80ms) must evict it cleanly
+    await waitFor(async () => (!server.hub.isHostOnline(hostId) ? true : null), 3_000);
+    await waitFor(async () => {
+      const [hRow] = await server.dbHandle.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
+      const [eRow] = await server.dbHandle.db
+        .select()
+        .from(externalSessions)
+        .where(eq(externalSessions.id, 'ext_halfopen_1'))
+        .limit(1);
+      return hRow?.online === false && eRow?.activeWriting === false ? true : null;
+    }, 3_000);
+
+    rawSocket!.resume();
+    hostWs.terminate();
+  });
+
+  it('resets stale DB hosts.online and external_sessions.active_writing on Cloud server startup', async () => {
+    const dbHandle = await createDb('pglite://memory');
+    await dbHandle.ensureSchema();
+    try {
+      await dbHandle.db.insert(hosts).values({
+        id: 'hst_reboot_stale',
+        name: 'Reboot-Stale-Host',
+        os: 'windows',
+        arch: 'amd64',
+        version: '0.3.7',
+        tokenHash: 'hash_reboot_stale',
+        online: true,
+        lastAckSeq: 0,
+        metricsJson: {},
+        clisJson: [],
+      });
+      await dbHandle.db.insert(externalSessions).values({
+        id: 'ext_reboot_stale',
+        hostId: 'hst_reboot_stale',
+        harness: 'codex',
+        externalId: 'reboot-stale-001',
+        title: 'Stale Before Cloud Restart',
+        cwd: 'E:\\githome\\demo',
+        updatedAtExt: new Date(),
+        activeWriting: true,
+        summaryJson: {},
+      });
+
+      const booted = await startCloudServer({ port: 0, dbHandle });
+      try {
+        const [hRow] = await dbHandle.db.select().from(hosts).where(eq(hosts.id, 'hst_reboot_stale')).limit(1);
+        const [eRow] = await dbHandle.db
+          .select()
+          .from(externalSessions)
+          .where(eq(externalSessions.id, 'ext_reboot_stale'))
+          .limit(1);
+        expect(hRow?.online).toBe(false);
+        expect(eRow?.activeWriting).toBe(false);
+      } finally {
+        await booted.close();
+      }
+    } finally {
+      await dbHandle.close();
+    }
+  });
+});

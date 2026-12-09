@@ -560,6 +560,9 @@ export class ExternalSessionService {
     this.hub.onHostOnline((hostId) => {
       void this.discoverHostWorkspace(hostId).catch(() => {});
     });
+    this.hub.onHostOffline((hostId) => {
+      void this.clearHostActiveWriting(hostId).catch(() => {});
+    });
     if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
       this.pollTimer = setInterval(() => {
         if (!this.hub.hasConnectedClients()) return;
@@ -576,6 +579,44 @@ export class ExternalSessionService {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+  }
+
+  isHostOnline(hostId: string): boolean {
+    return this.hub.isHostOnline(hostId);
+  }
+
+  async clearAllStaleActiveWritingOnStartup(): Promise<number> {
+    const staleRows = await this.db
+      .select({ id: externalSessions.id })
+      .from(externalSessions)
+      .where(eq(externalSessions.activeWriting, true));
+    if (staleRows.length === 0) return 0;
+    await this.db
+      .update(externalSessions)
+      .set({ activeWriting: false })
+      .where(eq(externalSessions.activeWriting, true));
+    return staleRows.length;
+  }
+
+  async clearHostActiveWriting(hostId: string): Promise<number> {
+    if (this.hub.isHostOnline(hostId)) return 0;
+    const activeRows = await this.db
+      .select({ id: externalSessions.id })
+      .from(externalSessions)
+      .where(and(eq(externalSessions.hostId, hostId), eq(externalSessions.activeWriting, true)));
+    if (activeRows.length === 0) return 0;
+    await this.db
+      .update(externalSessions)
+      .set({ activeWriting: false })
+      .where(and(eq(externalSessions.hostId, hostId), eq(externalSessions.activeWriting, true)));
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        hostId,
+        source: 'external_sessions_synced',
+        clearedActiveWriting: activeRows.length,
+      }),
+    );
+    return activeRows.length;
   }
 
   setSessionService(sessionService: SessionService): void {
@@ -2061,7 +2102,7 @@ export class ExternalSessionService {
     let currentTitle = ext.title;
     let currentCwd = ext.cwd;
     let currentUpdatedAtExt = ext.updatedAtExt;
-    let currentActiveWriting = ext.activeWriting;
+    let currentActiveWriting = online && ext.activeWriting;
 
     let projectId: string | null = null;
     const resolveProjectId = async (cwd: string | null): Promise<string | null> => {
@@ -3144,7 +3185,7 @@ export function createExternalSessionRoutes(
           title: r.title,
           cwd: r.cwd,
           updatedAt: r.updatedAtExt instanceof Date ? r.updatedAtExt.toISOString() : String(r.updatedAtExt),
-          activeWriting: r.activeWriting,
+          activeWriting: extService.isHostOnline(r.hostId) && Boolean(r.activeWriting),
           takenOverTaskId,
           snippet: typeof summary.snippet === 'string' ? String(summary.snippet) : null,
           syncedAt: r.syncedAt instanceof Date ? r.syncedAt.toISOString() : String(r.syncedAt),
