@@ -72,9 +72,8 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
     });
   });
 
-  it('chants full 32-chapter Diamond Sutra with persisted progress, interactive Sutra Scroll Popover, chapter jump, A/B switcher, and pause/collapse guards', () => {
+  it('chants full 32-chapter Diamond Sutra with persisted progress, interactive Sutra Scroll Popover, chapter jump, dual-variant assets, and pause/collapse guards', () => {
     vi.useFakeTimers();
-    const onSwitchDharmaVariant = vi.fn();
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -84,7 +83,6 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
         <DharmaWoodenFishWidget
           variant="dunhuang"
           beatIntervalMs={3200}
-          onSwitchDharmaVariant={onSwitchDharmaVariant}
         />,
       );
     });
@@ -141,21 +139,12 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
       getDiamondSutraChapter(32).fullText,
     );
 
-    // Switch directly from Scheme A (Dunhuang) to Scheme B (Song Zen) inside popover
-    const switchBtn = popover!.querySelector('button[aria-label="切换敦煌金泥与宋韵禅院方案"]') as HTMLButtonElement;
-    expect(switchBtn).toBeTruthy();
-    act(() => {
-      switchBtn.click();
-    });
-    expect(onSwitchDharmaVariant).toHaveBeenCalledWith('song_zen');
-
     // Re-render in Scheme B (`song_zen`) and confirm Song Zen dual-frame monk assets swap cleanly
     act(() => {
       root.render(
         <DharmaWoodenFishWidget
           variant="song_zen"
           beatIntervalMs={3200}
-          onSwitchDharmaVariant={onSwitchDharmaVariant}
         />,
       );
     });

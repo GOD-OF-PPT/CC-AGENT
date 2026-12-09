@@ -251,7 +251,6 @@ interface WorkbenchPageProps {
   onForceReconnectWs?: () => void;
   theme: 'dark' | 'light';
   themePreset?: ThemePreset;
-  onSelectThemePreset?: (preset: ThemePreset) => void;
   onSelectHost: (hostId: string) => void;
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
   onSelectSession: (next: WorkbenchSelection) => void;
@@ -292,7 +291,6 @@ export function WorkbenchPage({
   onForceReconnectWs,
   theme,
   themePreset = 'classic',
-  onSelectThemePreset,
   onSelectHost,
   onRefreshModels,
   onSelectSession,
@@ -1942,8 +1940,8 @@ export function WorkbenchPage({
       const next: 'normal' | 'compact' | 'tight' =
         w > 0 && w < 470 ? 'tight' : w > 0 && w < 590 ? 'compact' : 'normal';
       setCenterWidthBand((cur) => (cur === next ? cur : next));
-      // 752px centered composer needs >= 1080px center pane for >= 164px unobstructed right sutra corridor
-      const shouldLift = w > 0 && w < 1080;
+      // 752px centered composer needs >= 1060px center pane for >= 154px unobstructed right sutra corridor
+      const shouldLift = w > 0 && w < 1060;
       setDharmaLiftAboveComposer((cur) => (cur === shouldLift ? cur : shouldLift));
     };
     syncBand(el.getBoundingClientRect().width);
@@ -2802,12 +2800,6 @@ export function WorkbenchPage({
           <DharmaWoodenFishWidget
             variant={dharmaVariant}
             isCompactPane={dharmaLiftAboveComposer}
-            onSwitchDharmaVariant={
-              onSelectThemePreset
-                ? (nextVariant) =>
-                    onSelectThemePreset(nextVariant === 'song_zen' ? 'song_zen' : 'classic')
-                : undefined
-            }
           />
         )}
       </section>

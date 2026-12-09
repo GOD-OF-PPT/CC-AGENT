@@ -284,46 +284,6 @@
   margin-top: 1px;
 }
 
-/* Sidebar 1-Click Scheme A (敦煌金泥) <-> Scheme B (宋韵禅院) Segmented Pill */
-.dharma-rail-scheme-switch {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  padding: 3px;
-  margin: 0 2px 6px;
-  border-radius: 6px;
-  background: rgba(255, 254, 250, 0.44);
-  border: 1px solid var(--line);
-}
-
-.dharma-scheme-btn {
-  appearance: none;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--dim);
-  font-family: var(--dharma-font-serif);
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.06em;
-  padding: 4px 6px;
-  border-radius: 4px;
-  cursor: pointer;
-  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
-}
-
-.dharma-scheme-btn:hover:not(.active) {
-  background: rgba(255, 254, 250, 0.56);
-  color: var(--ink);
-}
-
-.dharma-scheme-btn.active {
-  background: var(--raised);
-  color: var(--ink);
-  font-weight: 600;
-  border-color: var(--accent-border);
-  box-shadow: 0 1px 4px rgba(48, 34, 16, 0.10);
-}
-
 /* Song-Serif Section Headings & Session Titles */
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v4-group-title,
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-group-hd-title {
@@ -598,8 +558,8 @@
    ========================================================================== */
 .dharma-muyu-root {
   position: absolute;
-  right: 22px;
-  bottom: 16px;
+  right: 18px;
+  bottom: 4px;
   z-index: 15;
   display: flex;
   flex-direction: column;
@@ -618,19 +578,28 @@
 }
 
 .dharma-muyu-root.is-lifted {
-  right: 16px;
-  bottom: calc(var(--dharma-composer-h, 124px) + 10px);
-  transform: scale(0.86);
+  right: 14px;
+  bottom: calc(var(--dharma-composer-h, 124px) - 5px);
+  transform: scale(0.84);
   transform-origin: bottom right;
+}
+
+.dharma-muyu-root.is-lifted.is-collapsed {
+  bottom: calc(var(--dharma-composer-h, 124px) - 2px);
+  transform: none;
+}
+
+.dharma-muyu-root.is-lifted .dharma-sutra-progress-pill {
+  display: none;
 }
 
 /* Vertical Right-to-Left Calligraphic Sutra Sky (竖排右起《金刚经》香云走廊) */
 .dharma-sutra-plume {
   position: absolute;
   right: 2px;
-  bottom: 162px;
-  width: 148px;
-  height: 296px;
+  bottom: 126px;
+  width: 146px;
+  height: 224px;
   pointer-events: none;
   overflow: visible;
   display: flex;
@@ -649,9 +618,9 @@
 /* On narrow/docked desktop (is-lifted), keep a single slender vertical sutra column hugging the far right edge so code blocks stay 100% unobstructed */
 .dharma-muyu-root.is-lifted .dharma-sutra-plume {
   right: 0;
-  bottom: 144px;
+  bottom: 108px;
   width: 68px;
-  height: 184px;
+  height: 152px;
   gap: 5px;
 }
 
@@ -664,7 +633,7 @@
 .dharma-muyu-root.is-lifted .dharma-sutra-verse {
   font-size: 11.5px;
   letter-spacing: 0.14em;
-  max-height: 168px;
+  max-height: 144px;
   padding: 4px 2px;
   border-radius: 4px;
   background: color-mix(in srgb, var(--bg) 82%, transparent);
@@ -675,7 +644,7 @@
   left: 6px;
   bottom: -14px;
   width: 68px;
-  height: 250px;
+  height: 210px;
   pointer-events: none;
   opacity: 0.56;
 }
@@ -684,8 +653,9 @@
   pointer-events: auto;
   appearance: none;
   writing-mode: vertical-rl;
-  align-self: flex-start;
-  margin-top: 8px;
+  align-self: flex-end;
+  margin-top: 0;
+  margin-bottom: 16px;
   padding: 6px 4px;
   border-radius: 3px;
   border: 1px solid var(--dharma-seal-border);
@@ -730,7 +700,7 @@
   line-height: 1.45;
   color: var(--dharma-sutra-ink);
   white-space: nowrap;
-  max-height: 250px;
+  max-height: 210px;
   text-shadow:
     0 0 10px var(--bg),
     0 0 4px var(--bg);
@@ -739,11 +709,11 @@
 }
 
 .dharma-sutra-verse.rank-1 {
-  margin-bottom: 20px;
+  margin-bottom: 12px;
 }
 
 .dharma-sutra-verse.rank-2 {
-  margin-bottom: 42px;
+  margin-bottom: 24px;
 }
 
 .dharma-sutra-verse.sway-left {
@@ -757,53 +727,53 @@
 @keyframes dharma-vsutra-float-left {
   0% {
     opacity: 0;
-    transform: translate3d(0, 14px, 0) scale(0.95);
+    transform: translate3d(0, 12px, 0) scale(0.95);
   }
   12% {
     opacity: 0.96;
-    transform: translate3d(-2px, -6px, 0) scale(1);
+    transform: translate3d(-2px, -4px, 0) scale(1);
   }
   56% {
     opacity: 0.84;
-    transform: translate3d(3px, -34px, 0) scale(1);
+    transform: translate3d(3px, -22px, 0) scale(1);
   }
   84% {
     opacity: 0.38;
-    transform: translate3d(-2px, -60px, 0) scale(0.985);
+    transform: translate3d(-2px, -36px, 0) scale(0.985);
   }
   100% {
     opacity: 0;
-    transform: translate3d(-4px, -78px, 0) scale(0.96);
+    transform: translate3d(-4px, -46px, 0) scale(0.96);
   }
 }
 
 @keyframes dharma-vsutra-float-right {
   0% {
     opacity: 0;
-    transform: translate3d(0, 14px, 0) scale(0.95);
+    transform: translate3d(0, 12px, 0) scale(0.95);
   }
   12% {
     opacity: 0.96;
-    transform: translate3d(2px, -6px, 0) scale(1);
+    transform: translate3d(2px, -4px, 0) scale(1);
   }
   56% {
     opacity: 0.84;
-    transform: translate3d(-3px, -34px, 0) scale(1);
+    transform: translate3d(-3px, -22px, 0) scale(1);
   }
   84% {
     opacity: 0.38;
-    transform: translate3d(2px, -60px, 0) scale(0.985);
+    transform: translate3d(2px, -36px, 0) scale(0.985);
   }
   100% {
     opacity: 0;
-    transform: translate3d(4px, -78px, 0) scale(0.96);
+    transform: translate3d(4px, -46px, 0) scale(0.96);
   }
 }
 
 /* Discreet Hover/Focus Circular Icon Micro-Controls */
 .dharma-muyu-controls {
   position: absolute;
-  bottom: 130px;
+  bottom: 112px;
   right: 0;
   z-index: 6;
   display: inline-flex;
@@ -858,9 +828,9 @@
   border: 0;
   background: transparent;
   padding: 0;
-  margin: 0;
-  width: 140px;
-  height: 132px;
+  margin: 0 0 -4px;
+  width: 132px;
+  height: 124px;
   display: inline-flex;
   align-items: flex-end;
   justify-content: center;
@@ -979,8 +949,8 @@
 .dharma-sutra-progress-pill {
   pointer-events: auto;
   appearance: none;
-  margin-top: 2px;
-  padding: 2px 7px;
+  margin-top: 0;
+  padding: 1.5px 6px;
   border-radius: 3px;
   border: 1px solid var(--line);
   background: rgba(255, 254, 250, 0.78);
@@ -1005,7 +975,7 @@
   pointer-events: auto;
   position: absolute;
   right: 0;
-  bottom: 162px;
+  bottom: 138px;
   width: 392px;
   max-width: calc(100vw - 36px);
   background: var(--raised);
@@ -1233,14 +1203,14 @@
 @media (max-width: 1140px) {
   .dharma-muyu-root:not(.is-collapsed) {
     right: 14px;
-    bottom: calc(var(--dharma-composer-h, 124px) + 10px);
-    transform: scale(0.86);
+    bottom: calc(var(--dharma-composer-h, 124px) - 5px);
+    transform: scale(0.84);
     transform-origin: bottom right;
   }
 
   .dharma-muyu-root.is-collapsed {
     right: 14px;
-    bottom: calc(var(--dharma-composer-h, 124px) + 10px);
+    bottom: calc(var(--dharma-composer-h, 124px) - 2px);
   }
 }
 
@@ -1287,14 +1257,19 @@
   }
 
   .dharma-muyu-root {
-    right: 10px;
-    bottom: calc(var(--dharma-composer-h, 108px) + 8px);
+    right: 8px;
+    bottom: calc(var(--dharma-composer-h, 108px) - 5px);
     transform: none !important;
   }
 
+  .dharma-muyu-root.is-collapsed {
+    bottom: calc(var(--dharma-composer-h, 108px) - 2px);
+  }
+
   .dharma-muyu-stage-btn {
-    width: 80px;
-    height: 76px;
+    width: 76px;
+    height: 72px;
+    margin-bottom: 0;
     min-width: 44px;
     min-height: 44px;
   }
@@ -1302,12 +1277,12 @@
   .dharma-muyu-root .dharma-sutra-plume,
   .dharma-muyu-root.is-lifted .dharma-sutra-plume {
     right: 0;
-    bottom: 80px;
+    bottom: 66px;
     width: auto;
     height: auto;
     flex-direction: column-reverse;
     align-items: flex-end;
-    gap: 5px;
+    gap: 3px;
   }
 
   .dharma-muyu-root .dharma-incense-smoke,
@@ -1321,6 +1296,7 @@
     white-space: nowrap;
     flex-shrink: 0;
     margin-top: 0;
+    margin-bottom: 0;
     font-size: 9.5px;
     padding: 2px 7px;
     letter-spacing: 0.06em;
@@ -1393,7 +1369,7 @@
   }
 
   .dharma-muyu-controls {
-    bottom: 76px;
+    bottom: 68px;
     right: 0;
   }
 
@@ -1401,7 +1377,7 @@
     position: fixed;
     left: 12px;
     right: 12px;
-    bottom: calc(var(--dharma-composer-h, 108px) + 14px);
+    bottom: calc(var(--dharma-composer-h, 108px) + 4px);
     width: auto;
     max-width: none;
   }

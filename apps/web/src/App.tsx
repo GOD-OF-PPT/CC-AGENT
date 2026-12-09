@@ -1314,7 +1314,6 @@ export function App() {
           onForceReconnectWs={() => wsRef.current?.forceReconnect()}
           theme={theme}
           themePreset={themePreset}
-          onSelectThemePreset={selectThemePreset}
           onSelectHost={setSelectedHostId}
           onRefreshModels={handleRefreshModels}
           onSelectSession={handleSelectSession}

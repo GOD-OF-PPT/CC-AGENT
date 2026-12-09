@@ -8,7 +8,7 @@ import {
 } from '../../lib/api';
 import { selectHostQuotasByHarness } from '../../lib/quotaDisplay';
 import {
-  getNextThemePreset,
+  THEME_PRESETS,
   getThemePresetDefinition,
   isDharmaLightTheme,
   type ThemePreset,
@@ -186,8 +186,10 @@ export function AppShell({
   const [sidebarWidth, setSidebarWidth] = useState<number>(loadSavedSidebarWidth);
   const [hostFilterId, setHostFilterId] = useState<string | null>(null);
   const [hostMenuOpen, setHostMenuOpen] = useState(false);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const hostMenuRef = useRef<HTMLDivElement | null>(null);
+  const themeMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -229,17 +231,21 @@ export function AppShell({
     };
   }, []);
 
-  // Close header popovers on outside click / Escape
+  // Close header/footer popovers on outside click / Escape
   useEffect(() => {
-    if (!hostMenuOpen) return;
+    if (!hostMenuOpen && !themeMenuOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (hostMenuRef.current && !hostMenuRef.current.contains(e.target as Node)) {
+      if (hostMenuOpen && hostMenuRef.current && !hostMenuRef.current.contains(e.target as Node)) {
         setHostMenuOpen(false);
+      }
+      if (themeMenuOpen && themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
+        setThemeMenuOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setHostMenuOpen(false);
+        setThemeMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', onDown);
@@ -248,7 +254,7 @@ export function AppShell({
       document.removeEventListener('mousedown', onDown);
       window.removeEventListener('keydown', onKey);
     };
-  }, [hostMenuOpen]);
+  }, [hostMenuOpen, themeMenuOpen]);
 
   function handleSidebarWidthChange(nextW: number) {
     setSidebarWidth(nextW);
@@ -547,50 +553,73 @@ export function AppShell({
         </button>
       </div>
 
-      {isDharmaLightTheme(theme, themePreset) && onSelectThemePreset && (
-        <div
-          className="dharma-rail-scheme-switch"
-          role="group"
-          aria-label="切换佛法明亮主题方案"
-          data-testid="dharma-scheme-switcher"
-        >
-          <button
-            type="button"
-            className={`dharma-scheme-btn ${themePreset === 'classic' ? 'active' : ''}`}
-            aria-pressed={themePreset === 'classic'}
-            onClick={() => onSelectThemePreset('classic')}
-            title="方案 A：敦煌金泥经卷（盛唐白描莲台 × 宋代工笔叩木鱼）"
-          >
-            敦煌金泥
-          </button>
-          <button
-            type="button"
-            className={`dharma-scheme-btn ${themePreset === 'song_zen' ? 'active' : ''}`}
-            aria-pressed={themePreset === 'song_zen'}
-            onClick={() => onSelectThemePreset('song_zen')}
-            title="方案 B：宋韵禅院素笺（南宋圆相水墨 × 青瓷莲炉叩木鱼）"
-          >
-            宋韵禅院
-          </button>
-        </div>
-      )}
-
       <div className="v4-rail-util-row">
         <span className="v4-user-chip" title={`当前登录：${user.displayName}`}>
           <span className="v4-user-dot">{(user.displayName || user.username || 'U').slice(0, 1).toUpperCase()}</span>
           <span className="v4-user-name">{user.displayName || user.username}</span>
         </span>
         <div className="v4-rail-util-actions">
-          {onToggleThemePreset && (
-            <button
-              type="button"
-              className="v4-rail-icon-btn"
-              onClick={onToggleThemePreset}
-              title={`当前风格：${getThemePresetDefinition(themePreset).name} · 点击切换为${getThemePresetDefinition(getNextThemePreset(themePreset)).name}`}
-              aria-label="切换视觉主题风格"
-            >
-              <ContrastIcon size={13} />
-            </button>
+          {(onSelectThemePreset || onToggleThemePreset) && (
+            <div className="v4-rail-theme-picker" ref={themeMenuRef}>
+              <button
+                type="button"
+                className={`v4-rail-icon-btn ${themeMenuOpen ? 'active' : ''}`}
+                onClick={() => {
+                  if (onSelectThemePreset) {
+                    setThemeMenuOpen((v) => !v);
+                  } else {
+                    onToggleThemePreset?.();
+                  }
+                }}
+                aria-haspopup={onSelectThemePreset ? 'menu' : undefined}
+                aria-expanded={onSelectThemePreset ? themeMenuOpen : undefined}
+                title={`当前风格：${getThemePresetDefinition(themePreset).name} · 点击切换视觉主题风格`}
+                aria-label="切换视觉主题风格"
+              >
+                <ContrastIcon size={13} />
+              </button>
+              {themeMenuOpen && onSelectThemePreset && (
+                <div
+                  className="v4-theme-preset-popover"
+                  role="menu"
+                  aria-label="选择视觉主题风格"
+                  data-testid="theme-preset-popover"
+                >
+                  <div className="v4-theme-preset-popover-head">视觉主题风格</div>
+                  {THEME_PRESETS.map((preset) => {
+                    const isActive = preset.id === themePreset;
+                    const swatches = theme === 'light' ? preset.swatches.light : preset.swatches.dark;
+                    const subLabel = theme === 'light' ? preset.lightLabel : preset.darkLabel;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isActive}
+                        className={`v4-theme-preset-option ${isActive ? 'active' : ''}`}
+                        onClick={() => {
+                          onSelectThemePreset(preset.id);
+                          setThemeMenuOpen(false);
+                        }}
+                      >
+                        <span
+                          className="v4-theme-preset-swatch"
+                          style={{
+                            background: `linear-gradient(135deg, ${swatches[0]} 0%, ${swatches[1]} 50%, ${swatches[2]} 50%, ${swatches[2]} 100%)`,
+                          }}
+                          aria-hidden="true"
+                        />
+                        <span className="v4-theme-preset-meta">
+                          <span className="v4-theme-preset-name">{preset.name}</span>
+                          <span className="v4-theme-preset-sub">{subLabel}</span>
+                        </span>
+                        {isActive && <CheckIcon size={12} className="v4-theme-preset-check" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           )}
           <button
             type="button"

@@ -146,7 +146,7 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
     });
   });
 
-  it('exposes quick theme-preset switcher button and 1-click Scheme A/B segmented switcher in AppShell sidebar footer', () => {
+  it('unifies visual style switching into the sidebar footer bottom icon popover', () => {
     const onToggleThemePreset = vi.fn();
     const onSelectThemePreset = vi.fn();
     const container = document.createElement('div');
@@ -191,7 +191,7 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
       onLogout: vi.fn(),
     };
 
-    // In Dharma Light (Scheme A), 1-click Scheme A/B switcher is shown
+    // No duplicate inline switcher bar; unified bottom icon opens 3-style popover
     act(() => {
       root.render(
         <AppShell {...baseProps} theme="light" themePreset="classic">
@@ -199,29 +199,43 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
         </AppShell>,
       );
     });
-    const switcher = container.querySelector('[data-testid="dharma-scheme-switcher"]');
-    expect(switcher).toBeTruthy();
-    const schemeBtns = Array.from(switcher!.querySelectorAll('button')) as HTMLButtonElement[];
-    expect(schemeBtns.map((b) => b.textContent)).toEqual(['敦煌金泥', '宋韵禅院']);
+    expect(container.querySelector('[data-testid="dharma-scheme-switcher"]')).toBeNull();
+    const presetBtn = container.querySelector('button[aria-label="切换视觉主题风格"]') as HTMLButtonElement;
+    expect(presetBtn).toBeTruthy();
+    expect(presetBtn.title).toContain('敦煌金泥');
     act(() => {
-      schemeBtns[1]!.click();
+      presetBtn.click();
+    });
+    const popover = container.querySelector('[data-testid="theme-preset-popover"]');
+    expect(popover).toBeTruthy();
+    const options = Array.from(popover!.querySelectorAll('[role="menuitemradio"]')) as HTMLButtonElement[];
+    expect(options).toHaveLength(3);
+    expect(options[0]?.textContent).toContain('敦煌金泥');
+    expect(options[1]?.textContent).toContain('宋韵禅院');
+    expect(options[2]?.textContent).toContain('精密单色');
+    act(() => {
+      options[1]!.click();
     });
     expect(onSelectThemePreset).toHaveBeenCalledWith('song_zen');
+    expect(container.querySelector('[data-testid="theme-preset-popover"]')).toBeNull();
 
-    // In Monochrome, Scheme A/B switcher is hidden and Precision brand mark renders
+    // In Monochrome (without onSelectThemePreset), falls back cleanly to onToggleThemePreset and shows Precision mark
     act(() => {
       root.render(
-        <AppShell {...baseProps} theme="light" themePreset="monochrome">
+        <AppShell
+          {...baseProps}
+          onSelectThemePreset={undefined}
+          theme="light"
+          themePreset="monochrome"
+        >
           <div>workspace</div>
         </AppShell>,
       );
     });
-    expect(container.querySelector('[data-testid="dharma-scheme-switcher"]')).toBeNull();
-    const presetBtn = container.querySelector('button[aria-label="切换视觉主题风格"]') as HTMLButtonElement;
-    expect(presetBtn).toBeTruthy();
-    expect(presetBtn.title).toContain('精密单色');
+    const fallbackBtn = container.querySelector('button[aria-label="切换视觉主题风格"]') as HTMLButtonElement;
+    expect(fallbackBtn.title).toContain('精密单色');
     act(() => {
-      presetBtn.click();
+      fallbackBtn.click();
     });
     expect(onToggleThemePreset).toHaveBeenCalledTimes(1);
     expect(container.querySelector('.v4-brand-mark svg rect')).toBeTruthy();

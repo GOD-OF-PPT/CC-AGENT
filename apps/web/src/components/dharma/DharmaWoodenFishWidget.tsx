@@ -71,8 +71,6 @@ export interface DharmaWoodenFishWidgetProps {
   isCompactPane?: boolean;
   /** Optional explicit tempo override in ms (primarily for deterministic tests) */
   beatIntervalMs?: number;
-  /** Optional quick switcher to toggle directly between Scheme A (Dunhuang) and Scheme B (Song Zen) */
-  onSwitchDharmaVariant?: (next: DharmaVariant) => void;
 }
 
 let sharedAudioCtx: AudioContext | null = null;
@@ -184,7 +182,6 @@ export function DharmaWoodenFishWidget({
   variant = 'dunhuang',
   isCompactPane = false,
   beatIntervalMs,
-  onSwitchDharmaVariant,
 }: DharmaWoodenFishWidgetProps) {
   const art = VARIANT_ART[variant];
 
@@ -501,18 +498,6 @@ export function DharmaWoodenFishWidget({
           </div>
 
           <div className="dharma-sp-footer">
-            {onSwitchDharmaVariant && (
-              <button
-                type="button"
-                className="dharma-sp-chip is-theme-toggle"
-                onClick={() =>
-                  onSwitchDharmaVariant(variant === 'dunhuang' ? 'song_zen' : 'dunhuang')
-                }
-                aria-label="切换敦煌金泥与宋韵禅院方案"
-              >
-                {variant === 'dunhuang' ? '切至：宋韵禅院 (B)' : '切至：敦煌金泥 (A)'}
-              </button>
-            )}
             <button
               type="button"
               className={`dharma-sp-chip ${soundEnabled ? 'is-on' : ''}`}
@@ -573,7 +558,7 @@ export function DharmaWoodenFishWidget({
           onClick={() => setReaderOpen((v) => !v)}
           aria-expanded={readerOpen}
           aria-label={`展开金刚经经卷浮笺：${activeChapter.numLabel} ${activeChapter.title}`}
-          title="点击展开「经卷浮笺」阅读完整三十二分《金刚经》、切换分品或切换 A/B 主题"
+          title="点击展开「经卷浮笺」阅读完整三十二分《金刚经》或跳转分品"
           data-testid="dharma-chapter-seal"
         >
           {activeChapter.numLabel} · {activeChapter.title}
