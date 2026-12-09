@@ -3731,6 +3731,7 @@ pre,
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
   padding: 18px 22px 24px;
   user-select: text;
 }
@@ -10931,6 +10932,58 @@ select.cc-input.v4-kanban-select {
   border-radius: 4px;
   background: var(--primary);
   color: var(--on-primary);
+}
+
+/* Timeline Backward History Pagination Bar */
+.v3-history-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 4px 0 6px;
+  font-size: 11.5px;
+  color: var(--dim);
+}
+
+.v3-history-bar.is-done,
+.v3-history-bar.is-muted {
+  color: var(--quiet);
+  font-size: 11px;
+}
+
+.v3-history-bar.is-done::before,
+.v3-history-bar.is-done::after {
+  content: '';
+  flex: 1;
+  max-width: 96px;
+  height: 1px;
+  background: var(--hair);
+}
+
+.v3-history-bar.is-error {
+  color: var(--red);
+}
+
+.v3-history-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--dim);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.v3-history-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+  border-color: var(--line-strong);
 }
 
 /* ==========================================================================

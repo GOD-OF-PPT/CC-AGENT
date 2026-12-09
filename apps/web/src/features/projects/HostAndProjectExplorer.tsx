@@ -1113,6 +1113,7 @@ export function ExternalSessionPreviewView({
   onTakeoverExternal,
 }: ExternalSessionPreviewViewProps) {
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<ExternalSessionPreviewResponse | null>(null);
 
@@ -1120,7 +1121,7 @@ export function ExternalSessionPreviewView({
     setLoading(true);
     setError(null);
     try {
-      const res = await externalApi.preview(id);
+      const res = await externalApi.preview(id, { limit: 80 });
       setPreview(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : '无法加载外部会话记录');
@@ -1128,6 +1129,34 @@ export function ExternalSessionPreviewView({
       setLoading(false);
     }
   }, []);
+
+  const loadOlderPreview = useCallback(async () => {
+    if (!externalId || !preview?.hasMore || !preview.nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const older = await externalApi.preview(externalId, {
+        before: preview.nextCursor,
+        limit: 80,
+      });
+      setPreview((prev) => {
+        if (!prev) return older;
+        const existingIds = new Set(prev.messages.map((m) => m.id).filter(Boolean));
+        const uniqueOlder = older.messages.filter((m) => !m.id || !existingIds.has(m.id));
+        return {
+          ...prev,
+          messages: [...uniqueOlder, ...prev.messages],
+          hasMore: older.hasMore,
+          nextCursor: older.nextCursor,
+          historyTruncatedByHost: older.historyTruncatedByHost,
+        };
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载更早的历史记录失败');
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [externalId, preview?.hasMore, preview?.nextCursor, loadingMore]);
 
   useEffect(() => {
     if (!externalId) {
@@ -1229,13 +1258,20 @@ export function ExternalSessionPreviewView({
 
       {/* Transcript Messages */}
       <div className="cc-card" style={{ display: 'grid', gap: 10 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <strong style={{ fontSize: 13, color: 'var(--ink)' }}>
-            历史对话摘录 ({messages.length} 条)
+            历史对话摘录 ({messages.length} 条{preview?.hasMore ? '+' : ''})
           </strong>
-          {preview && !preview.online && (
-            <Badge tone="amber">宿主机当前离线，仅显示最近缓存</Badge>
-          )}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {preview?.hasMore && (
+              <Button type="button" size="sm" variant="ghost" disabled={loadingMore} onClick={() => void loadOlderPreview()}>
+                {loadingMore ? '加载中…' : '↑ 加载更早的历史消息'}
+              </Button>
+            )}
+            {preview && !preview.online && (
+              <Badge tone="amber">宿主机当前离线，仅显示最近缓存</Badge>
+            )}
+          </div>
         </div>
 
         {loading && messages.length === 0 ? (

@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -740,54 +741,158 @@ func ReadTranscript(cmd protocol.ExternalReadCommand) (map[string]any, error) {
 	}
 
 	var content string
+	var headContent string
 	truncated := false
+	startOffset := int64(0)
+	endOffset := size
+	hasMoreBefore := false
 	isJSONL := strings.HasSuffix(strings.ToLower(target), ".jsonl")
 
-	if size <= maxBytes {
+	if isJSONL && cmd.EndOffset > 0 {
+		reqEnd := cmd.EndOffset
+		if reqEnd > size {
+			reqEnd = size
+		}
+		chunk, actualStart, rerr := readJSONLBackwardWindow(f, size, reqEnd, maxBytes)
+		if rerr != nil {
+			return nil, rerr
+		}
+		content = string(chunk)
+		startOffset = actualStart
+		endOffset = reqEnd
+		hasMoreBefore = startOffset > 0
+		truncated = hasMoreBefore || endOffset < size
+	} else if size <= maxBytes {
 		raw, err := io.ReadAll(f)
 		if err != nil {
 			return nil, err
 		}
 		content = string(raw)
+		startOffset = 0
+		endOffset = size
+		hasMoreBefore = false
+		truncated = false
 	} else if isJSONL {
-		// Head (256KB) + Tail (maxBytes - 256KB) preserving complete JSONL line boundaries
-		headCap := int64(256 * 1024)
-		if headCap > maxBytes/3 {
-			headCap = maxBytes / 3
+		// Pure contiguous tail window aligned on JSONL line boundaries, plus a small
+		// metadata-only headContent snippet so session_meta/title/cwd are preserved
+		// without splicing opening turns into the latest page.
+		chunk, actualStart, rerr := readJSONLBackwardWindow(f, size, size, maxBytes)
+		if rerr != nil {
+			return nil, rerr
 		}
-		tailCap := maxBytes - headCap
+		content = string(chunk)
+		startOffset = actualStart
+		endOffset = size
+		hasMoreBefore = startOffset > 0
+		truncated = hasMoreBefore
 
-		headBuf := make([]byte, headCap)
-		hn, _ := io.ReadFull(f, headBuf)
-		headSlice := headBuf[:hn]
-		if idx := strings.LastIndexByte(string(headSlice), '\n'); idx > 0 {
-			headSlice = headSlice[:idx+1]
+		if hasMoreBefore {
+			headCap := int64(64 * 1024)
+			if headCap > startOffset {
+				headCap = startOffset
+			}
+			if headCap > 0 {
+				headBuf := make([]byte, headCap)
+				hn, _ := f.ReadAt(headBuf, 0)
+				headSlice := headBuf[:hn]
+				if idx := bytes.LastIndexByte(headSlice, '\n'); idx > 0 {
+					headSlice = headSlice[:idx+1]
+				}
+				headContent = string(headSlice)
+			}
 		}
-
-		tailOffset := size - tailCap
-		if tailOffset < int64(len(headSlice)) {
-			tailOffset = int64(len(headSlice))
-		}
-		_, _ = f.Seek(tailOffset, io.SeekStart)
-		tailRaw, _ := io.ReadAll(io.LimitReader(f, tailCap))
-		if idx := strings.IndexByte(string(tailRaw), '\n'); idx >= 0 && idx+1 < len(tailRaw) {
-			tailRaw = tailRaw[idx+1:]
-		}
-		content = string(headSlice) + "\n" + string(tailRaw)
-		truncated = true
 	} else {
 		raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
 		if err != nil {
 			return nil, err
 		}
 		content = string(raw)
-		truncated = true
+		startOffset = 0
+		endOffset = int64(len(raw))
+		hasMoreBefore = false
+		truncated = size > maxBytes
 	}
 
-	return map[string]any{
-		"path":      target,
-		"size":      size,
-		"truncated": truncated,
-		"content":   redactPreservingDataImages(content),
-	}, nil
+	res := map[string]any{
+		"path":          target,
+		"size":          size,
+		"truncated":     truncated,
+		"startOffset":   startOffset,
+		"endOffset":     endOffset,
+		"hasMoreBefore": hasMoreBefore,
+		"content":       redactPreservingDataImages(content),
+	}
+	if headContent != "" {
+		res["headContent"] = redactPreservingDataImages(headContent)
+	}
+	return res, nil
+}
+
+// readJSONLBackwardWindow reads a newline-aligned chunk ending at endOffset of up to
+// windowBytes (rescuing single oversized lines up to 4 MiB) while guaranteeing strict
+// backward progress (startOffset < endOffset whenever endOffset > 0).
+func readJSONLBackwardWindow(f *os.File, fileSize, endOffset, windowBytes int64) ([]byte, int64, error) {
+	if endOffset <= 0 || endOffset > fileSize {
+		endOffset = fileSize
+	}
+	if endOffset == 0 {
+		return nil, 0, nil
+	}
+	if windowBytes <= 0 {
+		windowBytes = 1536 * 1024
+	}
+
+	rawStart := endOffset - windowBytes
+	if rawStart < 0 {
+		rawStart = 0
+	}
+	readLen := int(endOffset - rawStart)
+	buf := make([]byte, readLen)
+	n, err := f.ReadAt(buf, rawStart)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, 0, err
+	}
+	chunk := buf[:n]
+
+	if rawStart == 0 {
+		return chunk, 0, nil
+	}
+
+	if idx := bytes.IndexByte(chunk, '\n'); idx >= 0 && idx+1 < len(chunk) {
+		return chunk[idx+1:], rawStart + int64(idx+1), nil
+	}
+
+	// No interior newline inside [rawStart, endOffset): a single JSONL line spans past
+	// windowBytes. Scan backwards up to 4 MiB to recover the complete line boundary.
+	const maxSingleLineBytes int64 = 4 * 1024 * 1024
+	rescueLimit := endOffset - maxSingleLineBytes
+	if rescueLimit < 0 {
+		rescueLimit = 0
+	}
+	if rescueLimit < rawStart {
+		prefixLen := int(rawStart - rescueLimit)
+		prefixBuf := make([]byte, prefixLen)
+		pn, perr := f.ReadAt(prefixBuf, rescueLimit)
+		if perr != nil && !errors.Is(perr, io.EOF) {
+			return nil, 0, perr
+		}
+		prefix := prefixBuf[:pn]
+		if lastNl := bytes.LastIndexByte(prefix, '\n'); lastNl >= 0 {
+			lineStart := rescueLimit + int64(lastNl+1)
+			combined := make([]byte, 0, len(prefix)-(lastNl+1)+len(chunk))
+			combined = append(combined, prefix[lastNl+1:]...)
+			combined = append(combined, chunk...)
+			return combined, lineStart, nil
+		}
+		if rescueLimit == 0 {
+			combined := make([]byte, 0, len(prefix)+len(chunk))
+			combined = append(combined, prefix...)
+			combined = append(combined, chunk...)
+			return combined, 0, nil
+		}
+		// Single line exceeds 4 MiB safety cap: skip safely without stalling pagination.
+		return nil, rescueLimit, nil
+	}
+
+	return nil, rawStart, nil
 }

@@ -42,6 +42,7 @@ import {
   type QuotaStateItem,
   type StoredHarnessCatalogItem,
   type TaskDetailResponse,
+  type TaskHistoryPageResponse,
   type TaskItem,
   type ThreadCheckpointItem,
   type ThreadQueueItem,
@@ -143,6 +144,41 @@ function loadStoredTimelineMode(): TimelineViewMode {
   return 'showAll';
 }
 
+function mergePrependExternalMessages(
+  older: readonly ExternalPreviewMessage[],
+  existing: readonly ExternalPreviewMessage[],
+): ExternalPreviewMessage[] {
+  if (older.length === 0) return [...existing];
+  const seenIds = new Set<string>();
+  for (const m of existing) {
+    if (m.id) seenIds.add(m.id);
+  }
+  const uniqueOlder = older.filter((m) => !m.id || !seenIds.has(m.id));
+  if (uniqueOlder.length === 0) return [...existing];
+  return [...uniqueOlder, ...existing];
+}
+
+function batchHasVisibleItemsForMode(
+  items: ReadonlyArray<{
+    role?: string;
+    eventType?: string;
+    toolMeta?: { isError?: boolean };
+    payload?: Record<string, unknown>;
+  }>,
+  mode: TimelineViewMode,
+): boolean {
+  if (mode === 'showAll') return items.length > 0;
+  return items.some((it) => {
+    if (it.role === 'user' || it.role === 'assistant') return true;
+    if (it.toolMeta?.isError) return true;
+    if (it.eventType === 'message' || it.eventType === 'error') return true;
+    if (it.eventType === 'tool_call' || it.eventType === 'tool_result') {
+      return Boolean(it.payload?.isError);
+    }
+    return false;
+  });
+}
+
 const QUICK_PROMPTS = [
   '梳理当前项目的整体目录架构、核心入口与构建脚本',
   '检查当前仓库的未提交改动与潜在问题，给出改进建议',
@@ -214,6 +250,7 @@ interface WorkbenchPageProps {
   onSelectSession: (next: WorkbenchSelection) => void;
   onRefreshWorkspace: () => Promise<void>;
   onRefreshDetail: () => Promise<void>;
+  onPrependTaskHistory?: (taskId: string, page: TaskHistoryPageResponse) => void;
   onDecideApproval: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onTakeoverExternal: (ext: ExternalSessionItem, opts?: TakeoverSubmitOptions) => Promise<void>;
   onTaskCreated: (task: TaskItem) => void;
@@ -253,6 +290,7 @@ export function WorkbenchPage({
   onSelectSession,
   onRefreshWorkspace,
   onRefreshDetail,
+  onPrependTaskHistory,
   onDecideApproval,
   onTakeoverExternal,
   onTaskCreated,
@@ -341,12 +379,27 @@ export function WorkbenchPage({
   const [resumePerm, setResumePerm] = useState<PermissionLevel>('auto_in_worktree');
   const resumeModelTouchedRef = useRef(false);
 
-  // External session live preview state (LRU cached + request sequence guarded)
+  // External session live preview state (LRU cached + request sequence guarded + backward pagination)
   const [extPreview, setExtPreview] = useState<ExternalSessionPreviewResponse | null>(null);
   const [extLoading, setExtLoading] = useState(false);
   const [extError, setExtError] = useState<string | null>(null);
+  const [extLoadingMore, setExtLoadingMore] = useState(false);
+  const [extHistoryError, setExtHistoryError] = useState<string | null>(null);
+  const [extLoadedOlderCount, setExtLoadedOlderCount] = useState(0);
   const extPreviewCacheRef = useRef<Map<string, ExternalSessionPreviewResponse>>(new Map());
   const extReqSeqRef = useRef(0);
+  const extPagedOlderSeqRef = useRef(0);
+  const extPreviewRef = useRef<ExternalSessionPreviewResponse | null>(null);
+  extPreviewRef.current = extPreview;
+
+  // Task history backward pagination state (both older live host_events and pre-takeover imported messages)
+  const [taskLoadingMore, setTaskLoadingMore] = useState(false);
+  const [taskHistoryError, setTaskHistoryError] = useState<string | null>(null);
+  const [taskLoadedOlderByTaskId, setTaskLoadedOlderByTaskId] = useState<Record<string, number>>({});
+  const [olderTaskImportedByTaskId, setOlderTaskImportedByTaskId] = useState<
+    Record<string, ExternalPreviewMessage[]>
+  >({});
+  const taskHistoryReqSeqRef = useRef(0);
 
   const threadDraftKey =
     selection.kind === 'task'
@@ -602,18 +655,42 @@ export function WorkbenchPage({
       setExtLoading(true);
     }
     setExtError(null);
+    setExtLoadingMore(false);
+    setExtHistoryError(null);
+    setExtLoadedOlderCount(0);
     try {
-      const res = await externalApi.preview(extId);
+      const res = await externalApi.preview(extId, { limit: 80 });
+      if (extReqSeqRef.current !== reqSeq) return;
       const cache = extPreviewCacheRef.current;
+      // If user already scrolled up and loaded older pages while background revalidation was in flight,
+      // merge fresh tail without discarding accumulated older messages or cursor.
+      const mergedRes =
+        extPagedOlderSeqRef.current === reqSeq &&
+        extPreviewRef.current &&
+        extPreviewRef.current.item.id === extId
+          ? (() => {
+              const prev = extPreviewRef.current!;
+              const prevIds = new Set(prev.messages.map((m) => m.id).filter(Boolean));
+              const newlyAppended = res.messages.filter((m) => !m.id || !prevIds.has(m.id));
+              return {
+                ...res,
+                messages:
+                  newlyAppended.length > 0 && prevIds.size > 0
+                    ? [...prev.messages, ...newlyAppended]
+                    : prev.messages,
+                hasMore: prev.hasMore,
+                nextCursor: prev.nextCursor,
+                historyTruncatedByHost: prev.historyTruncatedByHost,
+              };
+            })()
+          : res;
       cache.delete(extId);
-      cache.set(extId, res);
+      cache.set(extId, mergedRes);
       if (cache.size > 24) {
         const oldestKey = cache.keys().next().value;
         if (oldestKey) cache.delete(oldestKey);
       }
-      if (extReqSeqRef.current === reqSeq) {
-        setExtPreview(res);
-      }
+      setExtPreview(mergedRes);
     } catch (err) {
       if (extReqSeqRef.current === reqSeq && !cached) {
         setExtError(err instanceof Error ? err.message : '无法加载外部会话记录');
@@ -625,17 +702,90 @@ export function WorkbenchPage({
     }
   }, []);
 
+  const handleLoadMoreExternalHistory = useCallback(async (): Promise<boolean> => {
+    const cur = extPreviewRef.current;
+    if (!cur || !cur.hasMore || !cur.nextCursor) return false;
+    const extId = cur.item.id;
+    const activeSeq = extReqSeqRef.current;
+    extPagedOlderSeqRef.current = activeSeq;
+    setExtLoadingMore(true);
+    setExtHistoryError(null);
+    try {
+      let cursor: string | null = cur.nextCursor;
+      let hasMore = Boolean(cur.hasMore);
+      let truncatedByHost = Boolean(cur.historyTruncatedByHost);
+      let collected: ExternalPreviewMessage[] = [];
+      let latestMeta = cur.contextMeta;
+      let latestItem = cur.item;
+
+      // Chain up to 3 pages if filtered view modes (e.g. Zen / hideAll) hide all raw tool entries in a batch
+      for (let hop = 0; hop < 3 && hasMore && cursor; hop++) {
+        const page = await externalApi.preview(extId, { before: cursor, limit: 80 });
+        if (extReqSeqRef.current !== activeSeq) return false;
+        latestItem = page.item;
+        if (page.contextMeta) latestMeta = page.contextMeta;
+        hasMore = Boolean(page.hasMore);
+        cursor = page.nextCursor ?? null;
+        truncatedByHost = Boolean(page.historyTruncatedByHost);
+        if (page.messages.length > 0) {
+          collected = mergePrependExternalMessages(page.messages, collected);
+        }
+        if (batchHasVisibleItemsForMode(collected, timelineMode)) {
+          break;
+        }
+        if (page.messages.length === 0 && !cursor) {
+          break;
+        }
+      }
+
+      if (extReqSeqRef.current !== activeSeq) return false;
+      const nextPreview: ExternalSessionPreviewResponse = {
+        ...cur,
+        item: latestItem,
+        contextMeta: latestMeta,
+        messages: mergePrependExternalMessages(collected, cur.messages),
+        hasMore,
+        nextCursor: cursor,
+        historyTruncatedByHost: truncatedByHost,
+      };
+      extPreviewCacheRef.current.set(extId, nextPreview);
+      setExtPreview(nextPreview);
+      if (collected.length > 0 || !hasMore) {
+        setExtLoadedOlderCount((n) => n + Math.max(1, collected.length));
+      }
+      return collected.length > 0;
+    } catch (err) {
+      if (extReqSeqRef.current === activeSeq) {
+        setExtHistoryError(err instanceof Error ? err.message : '加载更早的历史消息失败');
+      }
+      return false;
+    } finally {
+      if (extReqSeqRef.current === activeSeq) {
+        setExtLoadingMore(false);
+      }
+    }
+  }, [timelineMode]);
+
   useEffect(() => {
     if (selection.kind !== 'external') {
       extReqSeqRef.current++;
       setExtPreview(null);
       setExtLoading(false);
       setExtError(null);
+      setExtLoadingMore(false);
+      setExtHistoryError(null);
+      setExtLoadedOlderCount(0);
       return;
     }
     setError(null);
     void loadExternalPreview(selection.id);
   }, [selection.kind, selection.kind === 'external' ? selection.id : null, loadExternalPreview]);
+
+  useEffect(() => {
+    taskHistoryReqSeqRef.current++;
+    setTaskLoadingMore(false);
+    setTaskHistoryError(null);
+  }, [selection.kind, selection.kind === 'task' ? selection.id : null]);
 
   const matchedDetail =
     selection.kind === 'task' && detail?.task.id === selection.id ? detail : null;
@@ -1400,11 +1550,80 @@ export function WorkbenchPage({
 
   // Imported local history preserved above resumed turns after external takeover (filtered free of bootstrap noise)
   const importedHistory = useMemo<ExternalPreviewMessage[]>(() => {
-    if (!activeTask?.sourceRef) return [];
-    const raw = (activeTask.sourceRef as Record<string, unknown>).importedMessages;
-    if (!Array.isArray(raw)) return [];
-    return (raw as ExternalPreviewMessage[]).filter((m) => !isLegacyBootstrapNoise(m));
-  }, [activeTask?.sourceRef]);
+    const baseRaw =
+      activeTask?.sourceRef && Array.isArray((activeTask.sourceRef as Record<string, unknown>).importedMessages)
+        ? ((activeTask.sourceRef as Record<string, unknown>).importedMessages as ExternalPreviewMessage[])
+        : [];
+    const baseClean = baseRaw.filter((m) => !isLegacyBootstrapNoise(m));
+    const olderClean = activeTask
+      ? (olderTaskImportedByTaskId[activeTask.id] ?? []).filter((m) => !isLegacyBootstrapNoise(m))
+      : [];
+    return mergePrependExternalMessages(olderClean, baseClean);
+  }, [activeTask, olderTaskImportedByTaskId]);
+
+  const handleLoadMoreTaskHistory = useCallback(async (): Promise<boolean> => {
+    if (!activeTask || !matchedDetail?.eventsPagination?.hasMore || !matchedDetail.eventsPagination.nextCursor) {
+      return false;
+    }
+    const taskId = activeTask.id;
+    const reqSeq = ++taskHistoryReqSeqRef.current;
+    setTaskLoadingMore(true);
+    setTaskHistoryError(null);
+    try {
+      let cursor: string | null = matchedDetail.eventsPagination.nextCursor;
+      let hasMore = Boolean(matchedDetail.eventsPagination.hasMore);
+      let addedAny = false;
+      let sawVisible = false;
+
+      for (let hop = 0; hop < 3 && hasMore && cursor; hop++) {
+        const page = await tasksApi.history(taskId, { before: cursor, limit: 80 });
+        if (taskHistoryReqSeqRef.current !== reqSeq) return false;
+        hasMore = Boolean(page.hasMore);
+        cursor = page.nextCursor ?? null;
+
+        if (page.kind === 'events') {
+          onPrependTaskHistory?.(taskId, page);
+          if (page.events.length > 0) {
+            addedAny = true;
+            if (batchHasVisibleItemsForMode(page.events, timelineMode)) {
+              sawVisible = true;
+            }
+          }
+        } else {
+          onPrependTaskHistory?.(taskId, page);
+          if (page.messages.length > 0) {
+            addedAny = true;
+            setOlderTaskImportedByTaskId((prev) => ({
+              ...prev,
+              [taskId]: mergePrependExternalMessages(page.messages, prev[taskId] ?? []),
+            }));
+            if (batchHasVisibleItemsForMode(page.messages, timelineMode)) {
+              sawVisible = true;
+            }
+          }
+        }
+        if (sawVisible || !hasMore || !cursor) {
+          break;
+        }
+      }
+
+      if (taskHistoryReqSeqRef.current !== reqSeq) return false;
+      setTaskLoadedOlderByTaskId((prev) => ({
+        ...prev,
+        [taskId]: (prev[taskId] ?? 0) + 1,
+      }));
+      return addedAny;
+    } catch (err) {
+      if (taskHistoryReqSeqRef.current === reqSeq) {
+        setTaskHistoryError(err instanceof Error ? err.message : '加载更早的历史消息失败');
+      }
+      return false;
+    } finally {
+      if (taskHistoryReqSeqRef.current === reqSeq) {
+        setTaskLoadingMore(false);
+      }
+    }
+  }, [activeTask, matchedDetail?.eventsPagination, onPrependTaskHistory, timelineMode]);
 
   const cleanExternalMessages = useMemo<ExternalPreviewMessage[]>(() => {
     if (!extPreview?.messages) return [];
@@ -2088,6 +2307,12 @@ export function WorkbenchPage({
                 isRunning={activeTask.status === 'running'}
                 loading={!matchedDetail && (Boolean(detailLoading) || importedHistory.length === 0)}
                 loadingText="正在加载会话记录…"
+                hasMoreHistory={Boolean(matchedDetail?.eventsPagination?.hasMore)}
+                loadingMoreHistory={taskLoadingMore}
+                historyError={taskHistoryError}
+                historyTruncatedByHost={Boolean(matchedDetail?.eventsPagination?.historyTruncatedByHost)}
+                hasLoadedOlderHistory={(taskLoadedOlderByTaskId[activeTask.id] ?? 0) > 0}
+                onLoadMoreHistory={handleLoadMoreTaskHistory}
                 ws={ws}
                 emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}
                 onDecideApproval={onDecideApproval}
@@ -2306,6 +2531,12 @@ export function WorkbenchPage({
                 harness={selectedExternal.harness}
                 loading={extLoading}
                 loadingText="正在从宿主机实时解析历史对话记录…"
+                hasMoreHistory={Boolean(extPreview?.hasMore)}
+                loadingMoreHistory={extLoadingMore}
+                historyError={extHistoryError}
+                historyTruncatedByHost={Boolean(extPreview?.historyTruncatedByHost)}
+                hasLoadedOlderHistory={extLoadedOlderCount > 0}
+                onLoadMoreHistory={handleLoadMoreExternalHistory}
                 emptyText="暂未解析到可读历史消息（可能因本地会话尚无对话或宿主机离线）。你可以直接在下方输入框发送新指令，通过原生 Resume 原地续聊。"
                 onOpenFilePath={handleOpenFileFromChat}
                 onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}

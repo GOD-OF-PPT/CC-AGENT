@@ -412,6 +412,30 @@ export interface LazyEventDetailResponse {
   createdAt: string;
 }
 
+export interface TaskEventsPagination {
+  hasMore: boolean;
+  nextCursor: string | null;
+  totalEvents: number;
+  historyTruncatedByHost?: boolean;
+}
+
+export type TaskHistoryPageResponse =
+  | {
+      kind: 'events';
+      events: TaskDetailResponse['events'];
+      hasMore: boolean;
+      nextCursor: string | null;
+      totalEvents: number;
+      historyTruncatedByHost?: boolean;
+    }
+  | {
+      kind: 'imported';
+      messages: ExternalPreviewMessage[];
+      hasMore: boolean;
+      nextCursor: string | null;
+      historyTruncatedByHost?: boolean;
+    };
+
 export interface TaskDetailResponse {
   task: TaskItem;
   sessions: Array<{
@@ -432,6 +456,7 @@ export interface TaskDetailResponse {
     payload: Record<string, unknown>;
     createdAt: string;
   }>;
+  eventsPagination?: TaskEventsPagination;
   approvals: Array<{
     id: string;
     taskId: string;
@@ -602,8 +627,23 @@ export const tasksApi = {
   }) {
     return apiFetch<TaskItem>('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
   },
-  detail(id: string) {
-    return apiFetch<TaskDetailResponse>(`/api/tasks/${encodeURIComponent(id)}`);
+  detail(id: string, opts?: { eventsLimit?: number }) {
+    const sp = new URLSearchParams();
+    if (typeof opts?.eventsLimit === 'number' && Number.isFinite(opts.eventsLimit)) {
+      sp.set('eventsLimit', String(Math.floor(opts.eventsLimit)));
+    }
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    return apiFetch<TaskDetailResponse>(`/api/tasks/${encodeURIComponent(id)}${qs}`);
+  },
+  history(id: string, opts: { before: string; limit?: number }) {
+    const sp = new URLSearchParams();
+    sp.set('before', opts.before);
+    if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) {
+      sp.set('limit', String(Math.floor(opts.limit)));
+    }
+    return apiFetch<TaskHistoryPageResponse>(
+      `/api/tasks/${encodeURIComponent(id)}/history?${sp.toString()}`,
+    );
   },
   sendMessage(
     id: string,
@@ -1070,6 +1110,7 @@ export interface ExternalContextMeta {
 }
 
 export interface ExternalPreviewMessage {
+  id?: string;
   role: 'user' | 'assistant' | 'tool' | 'system';
   text: string;
   timestamp?: string;
@@ -1097,6 +1138,10 @@ export interface ExternalSessionPreviewResponse {
   online: boolean;
   messages: ExternalPreviewMessage[];
   contextMeta?: ExternalContextMeta;
+  hasMore?: boolean;
+  nextCursor?: string | null;
+  totalMessages?: number;
+  historyTruncatedByHost?: boolean;
 }
 
 export const externalApi = {
@@ -1115,9 +1160,15 @@ export const externalApi = {
       body: JSON.stringify(hostId ? { hostId } : {}),
     });
   },
-  preview(id: string) {
+  preview(id: string, opts?: { before?: string; limit?: number }) {
+    const sp = new URLSearchParams();
+    if (opts?.before) sp.set('before', opts.before);
+    if (typeof opts?.limit === 'number' && Number.isFinite(opts.limit)) {
+      sp.set('limit', String(Math.floor(opts.limit)));
+    }
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
     return apiFetch<ExternalSessionPreviewResponse>(
-      `/api/external-sessions/${encodeURIComponent(id)}/preview`,
+      `/api/external-sessions/${encodeURIComponent(id)}/preview${qs}`,
     );
   },
   files(id: string, subPath?: string) {

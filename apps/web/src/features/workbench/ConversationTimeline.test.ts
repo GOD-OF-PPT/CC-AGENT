@@ -490,4 +490,32 @@ describe('ConversationTimeline semantic tool grouping & 4-tier Zen filtering', (
       categoryCounts: { read: 1, command: 1 },
     });
   });
+
+  it('preserves stable block IDs for existing newer messages when older importedHistory messages are prepended', () => {
+    const newerPage: ExternalPreviewMessage[] = [
+      { id: 'ext:0:10', role: 'user', text: '第 6 轮问题' },
+      { id: 'ext:0:11', role: 'assistant', text: '第 6 轮回答' },
+    ];
+    const olderPage: ExternalPreviewMessage[] = [
+      { id: 'ext:0:8', role: 'user', text: '第 5 轮问题' },
+      { id: 'ext:0:9', role: 'assistant', text: '第 5 轮回答' },
+    ];
+
+    const initialBlocks = buildTimelineBlocks({
+      importedHistory: newerPage,
+      harness: 'codex',
+    });
+    const combinedBlocks = buildTimelineBlocks({
+      importedHistory: [...olderPage, ...newerPage],
+      harness: 'codex',
+    });
+
+    expect(initialBlocks.map((b) => b.id)).toEqual(['hist-m-ext:0:10', 'hist-m-ext:0:11']);
+    expect(combinedBlocks.map((b) => b.id)).toEqual([
+      'hist-m-ext:0:8',
+      'hist-m-ext:0:9',
+      'hist-m-ext:0:10',
+      'hist-m-ext:0:11',
+    ]);
+  });
 });

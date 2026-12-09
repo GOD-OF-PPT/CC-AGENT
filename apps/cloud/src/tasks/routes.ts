@@ -19,6 +19,7 @@ import {
 } from '../db/schema.js';
 import type { ImageCapabilityService } from '../capabilities/image.js';
 import type { ContextService } from '../context/service.js';
+import type { ExternalSessionService } from '../external/routes.js';
 import type { GithubService } from '../github/routes.js';
 import { mountPlanRoutes } from '../mcp/routes.js';
 import type { McpOrchestrationService } from '../mcp/server.js';
@@ -263,6 +264,7 @@ export function createTaskRoutes(
   imageService?: ImageCapabilityService,
   mcpService?: McpOrchestrationService,
   supervisorEngine?: SupervisorEngine,
+  externalService?: ExternalSessionService,
 ): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
   if (mcpService) {
@@ -336,6 +338,15 @@ export function createTaskRoutes(
       return c.json({ error: 'Task not found' }, 404);
     }
 
+    const rawEventsLimit = c.req.query('eventsLimit');
+    let eventsLimit = 120;
+    if (rawEventsLimit !== undefined) {
+      const parsedLimit = Number(rawEventsLimit);
+      if (Number.isFinite(parsedLimit)) {
+        eventsLimit = parsedLimit <= 0 ? 0 : Math.max(10, Math.min(500, Math.floor(parsedLimit)));
+      }
+    }
+
     const [taskSessions, events, taskApprovals, comments, taskArtifacts, switches, queueItems, checkpoints] =
       await Promise.all([
         db.select().from(sessions).where(eq(sessions.taskId, id)).orderBy(asc(sessions.startedAt)),
@@ -353,17 +364,131 @@ export function createTaskRoutes(
       ]);
 
     const orderedEvents = sortAndFilterTaskEvents(events, task.harness);
+    const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
+    const startIdx = eventsLimit > 0 ? Math.max(0, allWireEvents.length - eventsLimit) : 0;
+    const pageEvents = allWireEvents.slice(startIdx);
+    const canLoadExternalHistory = Boolean(externalService?.canTaskHaveEarlierExternalHistory(task));
+    const hasMoreEvents = startIdx > 0;
+    const nextCursor = hasMoreEvents
+      ? `ev:${pageEvents[0]!.id}`
+      : canLoadExternalHistory
+        ? 'ext:initial'
+        : null;
 
     return c.json({
       task: formatTask(task),
       sessions: taskSessions,
-      events: coalesceTaskEventsForWire(orderedEvents),
+      events: pageEvents,
+      eventsPagination: {
+        hasMore: hasMoreEvents || canLoadExternalHistory,
+        nextCursor,
+        totalEvents: allWireEvents.length,
+        historyTruncatedByHost: false,
+      },
       approvals: taskApprovals,
       comments,
       artifacts: taskArtifacts,
       switches,
       queueItems,
       checkpoints,
+    });
+  });
+
+  router.get('/:id/history', async (c) => {
+    const id = c.req.param('id');
+    const before = c.req.query('before')?.trim() || '';
+    const rawLimit = Number(c.req.query('limit') ?? 80);
+    const limit = Number.isFinite(rawLimit) ? Math.max(10, Math.min(200, Math.floor(rawLimit))) : 80;
+    const rawMaxBytes = c.req.query('maxBytes');
+    const parsedMaxBytes = rawMaxBytes !== undefined ? Number(rawMaxBytes) : undefined;
+    const maxBytes =
+      Number.isFinite(parsedMaxBytes) && parsedMaxBytes! > 0 ? Math.floor(parsedMaxBytes!) : undefined;
+
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) {
+      return c.json({ error: 'Task not found' }, 404);
+    }
+
+    if (before.startsWith('ext:')) {
+      if (!externalService) {
+        return c.json({
+          kind: 'imported' as const,
+          messages: [],
+          hasMore: false,
+          nextCursor: null,
+          historyTruncatedByHost: false,
+        });
+      }
+      const extCursor = before.slice(4) || 'initial';
+      const extRes = await externalService.getTaskPreTakeoverHistory(task, {
+        before: extCursor,
+        limit,
+        maxBytes,
+      });
+      return c.json({
+        kind: 'imported' as const,
+        messages: extRes.messages,
+        hasMore: extRes.hasMore,
+        nextCursor: extRes.nextCursor ? `ext:${extRes.nextCursor}` : null,
+        historyTruncatedByHost: extRes.historyTruncatedByHost,
+      });
+    }
+
+    const events = await db
+      .select()
+      .from(hostEvents)
+      .where(eq(hostEvents.taskId, id))
+      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+    const orderedEvents = sortAndFilterTaskEvents(events, task.harness);
+    const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
+    const canLoadExternalHistory = Boolean(externalService?.canTaskHaveEarlierExternalHistory(task));
+
+    const anchorId = before.startsWith('ev:') ? before.slice(3) : '';
+    const anchorIdx = anchorId
+      ? allWireEvents.findIndex((e) => e.id === anchorId)
+      : allWireEvents.length;
+
+    if (anchorIdx <= 0) {
+      if (canLoadExternalHistory && externalService) {
+        const extRes = await externalService.getTaskPreTakeoverHistory(task, {
+          before: 'initial',
+          limit,
+          maxBytes,
+        });
+        return c.json({
+          kind: 'imported' as const,
+          messages: extRes.messages,
+          hasMore: extRes.hasMore,
+          nextCursor: extRes.nextCursor ? `ext:${extRes.nextCursor}` : null,
+          historyTruncatedByHost: extRes.historyTruncatedByHost,
+        });
+      }
+      return c.json({
+        kind: 'events' as const,
+        events: [],
+        hasMore: false,
+        nextCursor: null,
+        totalEvents: allWireEvents.length,
+        historyTruncatedByHost: false,
+      });
+    }
+
+    const sliceStart = Math.max(0, anchorIdx - limit);
+    const page = allWireEvents.slice(sliceStart, anchorIdx);
+    const hasMoreLive = sliceStart > 0;
+    const nextCursor = hasMoreLive
+      ? `ev:${page[0]!.id}`
+      : canLoadExternalHistory
+        ? 'ext:initial'
+        : null;
+
+    return c.json({
+      kind: 'events' as const,
+      events: page,
+      hasMore: hasMoreLive || canLoadExternalHistory,
+      nextCursor,
+      totalEvents: allWireEvents.length,
+      historyTruncatedByHost: false,
     });
   });
 

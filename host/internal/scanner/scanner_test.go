@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -295,5 +296,93 @@ func TestScanCodexTurnLifecycleAndSkipsEmptyDroidProbe(t *testing.T) {
 	}
 	if finItem.ActiveWriting {
 		t.Fatalf("expected codex session ending in task_complete to have ActiveWriting=false immediately")
+	}
+}
+
+func TestReadTranscriptBackwardByteRangePagination(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("CC_SCAN_HOME", fakeHome)
+
+	codexDir := filepath.Join(fakeHome, ".codex", "sessions", "2026", "12", "09")
+	_ = os.MkdirAll(codexDir, 0o755)
+	rolloutPath := filepath.Join(codexDir, "rollout-2026-12-09T12-00-00-01a25999-1111-7222-8333-cccccccccccc.jsonl")
+
+	var expectedLines []string
+	expectedLines = append(expectedLines, `{"type":"session_meta","payload":{"cwd":"/repo/history-test","model":"gpt-6.2-sol"}}`)
+	for i := 1; i <= 45; i++ {
+		pad := strings.Repeat("x", 90)
+		// Include one oversized line (#20) larger than our test window (1024 bytes) to verify rescue scan
+		if i == 20 {
+			pad = strings.Repeat("Z", 1800)
+		}
+		expectedLines = append(
+			expectedLines,
+			fmt.Sprintf(`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"turn-%03d %s"}]}}`, i, pad),
+		)
+	}
+	raw := strings.Join(expectedLines, "\n") + "\n"
+	if err := os.WriteFile(rolloutPath, []byte(raw), 0o644); err != nil {
+		t.Fatalf("write rollout failed: %v", err)
+	}
+
+	// Page backwards using a small 1024-byte window
+	var chunks [][]string
+	endOffset := int64(0)
+	var seenHead string
+	for step := 0; step < 30; step++ {
+		res, err := ReadTranscript(protocol.ExternalReadCommand{
+			Harness:    protocol.HarnessKindCodex,
+			ExternalId: "01a25999-1111-7222-8333-cccccccccccc",
+			FilePath:   rolloutPath,
+			MaxBytes:   1024,
+			EndOffset:  endOffset,
+		})
+		if err != nil {
+			t.Fatalf("ReadTranscript step %d failed: %v", step, err)
+		}
+		if step == 0 {
+			seenHead, _ = res["headContent"].(string)
+		}
+		content, _ := res["content"].(string)
+		var lines []string
+		for _, ln := range strings.Split(content, "\n") {
+			if strings.TrimSpace(ln) != "" {
+				lines = append(lines, ln)
+			}
+		}
+		chunks = append(chunks, lines)
+		startOff, _ := res["startOffset"].(int64)
+		hasMore, _ := res["hasMoreBefore"].(bool)
+		if !hasMore {
+			if startOff != 0 {
+				t.Fatalf("expected startOffset=0 when hasMoreBefore=false, got %d", startOff)
+			}
+			break
+		}
+		if endOffset > 0 && startOff >= endOffset {
+			t.Fatalf("expected strict backward progress: startOffset=%d >= endOffset=%d", startOff, endOffset)
+		}
+		endOffset = startOff
+	}
+
+	if !strings.Contains(seenHead, `"session_meta"`) {
+		t.Fatalf("expected initial truncated read to include headContent with session_meta, got %q", seenHead)
+	}
+	if len(chunks) < 4 {
+		t.Fatalf("expected multi-chunk backward pagination, got only %d chunk(s)", len(chunks))
+	}
+
+	// Reassemble oldest-to-newest and assert exact 1:1 match with expectedLines
+	var reconstructed []string
+	for i := len(chunks) - 1; i >= 0; i-- {
+		reconstructed = append(reconstructed, chunks[i]...)
+	}
+	if len(reconstructed) != len(expectedLines) {
+		t.Fatalf("expected %d reconstructed lines, got %d", len(expectedLines), len(reconstructed))
+	}
+	for i := range expectedLines {
+		if reconstructed[i] != expectedLines[i] {
+			t.Fatalf("line %d mismatch:\nwant: %s\ngot:  %s", i, expectedLines[i][:80], reconstructed[i][:80])
+		}
 	}
 }

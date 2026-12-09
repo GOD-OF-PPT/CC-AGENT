@@ -710,6 +710,7 @@ type ExternalReadCommand struct {
 	ExternalId string `json:"externalId"`
 	FilePath string `json:"filePath,omitempty"`
 	MaxBytes int64 `json:"maxBytes,omitempty"`
+	EndOffset int64 `json:"endOffset,omitempty"`
 }
 
 // ExternalCheckLockCommand: Check whether a local external session file is currently actively written before takeover.

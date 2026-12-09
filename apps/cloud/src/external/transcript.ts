@@ -8,6 +8,7 @@ export interface ExternalPreviewImage {
 }
 
 export interface ExternalPreviewMessage {
+  id?: string;
   role: 'user' | 'assistant' | 'tool' | 'system';
   text: string;
   timestamp?: string;
@@ -529,7 +530,18 @@ function extractContentParts(
   };
 }
 
-export function parseExternalTranscript(harness: string, rawText: string): ParsedTranscript {
+export interface ParseTranscriptOptions {
+  /** Optional cap keeping only the newest N parsed messages. Omit or <= 0 to return all messages. */
+  maxMessages?: number;
+  /** Deterministic prefix for stable per-message IDs (e.g. chunk byte offset). */
+  idPrefix?: string;
+}
+
+export function parseExternalTranscript(
+  harness: string,
+  rawText: string,
+  opts?: ParseTranscriptOptions,
+): ParsedTranscript {
   const messages: ExternalPreviewMessage[] = [];
   const toolIndexByCallId = new Map<string, number>();
   const contextMeta: ExternalContextMeta = {};
@@ -611,6 +623,7 @@ export function parseExternalTranscript(harness: string, rawText: string): Parse
           category: 'other',
           summary: outputPreview.split('\n')[0]?.slice(0, 140) || '工具输出',
           outputPreview,
+          ...(callId ? { callId } : {}),
           ...(isError ? { isError: true } : {}),
         },
       });
@@ -803,6 +816,20 @@ export function parseExternalTranscript(harness: string, rawText: string): Parse
     return { messages: [], contextMeta };
   }
 
+  const idPrefix = opts?.idPrefix?.trim() || 'ext';
+  const finalizeMessages = (): ExternalPreviewMessage[] => {
+    for (let i = 0; i < messages.length; i++) {
+      if (!messages[i].id) {
+        messages[i].id = `${idPrefix}:${i}`;
+      }
+    }
+    const maxMessages = opts?.maxMessages;
+    if (typeof maxMessages === 'number' && Number.isFinite(maxMessages) && maxMessages > 0) {
+      return messages.slice(-Math.floor(maxMessages));
+    }
+    return messages;
+  };
+
   // Handle single JSON object files (e.g. Droid .json)
   if (trimmedAll.startsWith('{') && trimmedAll.endsWith('}')) {
     try {
@@ -819,7 +846,7 @@ export function parseExternalTranscript(harness: string, rawText: string): Parse
           }
         }
         return {
-          messages: messages.slice(-80),
+          messages: finalizeMessages(),
           inferredTitle,
           inferredCwd,
           contextMeta,
@@ -845,10 +872,29 @@ export function parseExternalTranscript(harness: string, rawText: string): Parse
 
   void harness;
   return {
-    messages: messages.slice(-80),
+    messages: finalizeMessages(),
     inferredTitle,
     inferredCwd,
     contextMeta,
+  };
+}
+
+/**
+ * Extracts session-level metadata (title, cwd, AGENTS.md/CLAUDE.md/shell/model)
+ * from a head-only JSONL snippet without polluting the paginated tail message list.
+ */
+export function extractTranscriptHeadMeta(
+  harness: string,
+  headRawText: string,
+): Pick<ParsedTranscript, 'inferredTitle' | 'inferredCwd' | 'contextMeta'> {
+  if (!headRawText.trim()) {
+    return { contextMeta: {} };
+  }
+  const parsed = parseExternalTranscript(harness, headRawText, { idPrefix: 'head' });
+  return {
+    inferredTitle: parsed.inferredTitle,
+    inferredCwd: parsed.inferredCwd,
+    contextMeta: parsed.contextMeta,
   };
 }
 

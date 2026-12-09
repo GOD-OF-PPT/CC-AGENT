@@ -20,7 +20,16 @@ import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
-import { externalSessions, hostEvents, hosts, modelCatalogs, projects, sessions, tasks } from '../db/schema.js';
+import {
+  externalSessions,
+  hostEvents,
+  hosts,
+  modelCatalogs,
+  projects,
+  sessions,
+  tasks,
+  type TaskRow,
+} from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { QuotaService } from '../quotas/routes.js';
 import { classifySessionError, type SessionService } from '../sessions/service.js';
@@ -33,6 +42,7 @@ import {
 import { readWorkspaceFileWithFallback } from '../skills/routes.js';
 import {
   codexRateLimitsToQuotaSnapshot,
+  extractTranscriptHeadMeta,
   inspectTranscriptLiveState,
   isEmptyDroidProbeSession,
   parseExternalTranscript,
@@ -48,6 +58,7 @@ import {
 } from './transcript.js';
 
 export {
+  extractTranscriptHeadMeta,
   inspectTranscriptLiveState,
   isEmptyDroidProbeSession,
   parseExternalTranscript,
@@ -60,6 +71,111 @@ export {
   type ParsedTranscript,
   type TranscriptLiveState,
 };
+
+const DEFAULT_PREVIEW_PAGE_LIMIT = 80;
+const MIN_PREVIEW_PAGE_LIMIT = 10;
+const MAX_PREVIEW_PAGE_LIMIT = 200;
+const DEFAULT_CHUNK_READ_BYTES = 1536 * 1024;
+const OLD_HOST_MAX_READ_BYTES = 2 * 1024 * 1024;
+const TRANSCRIPT_CACHE_MAX_ENTRIES = 32;
+const TRANSCRIPT_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_EMPTY_CHUNK_HOPS = 8;
+const CACHED_OFFLINE_MESSAGE_CAP = 60;
+
+interface CachedTranscriptChunk {
+  messages: ExternalPreviewMessage[];
+  startOffset: number;
+  endOffset: number;
+  fileSize: number;
+  hasMoreBefore: boolean;
+  truncatedByHost: boolean;
+  cachedAt: number;
+}
+
+type ParsedHistoryCursor =
+  | { kind: 'chunk'; startOffset: number; endOffset: number; index: number }
+  | { kind: 'byte'; endOffset: number }
+  | { kind: 'offline'; index: number };
+
+function clampPreviewLimit(raw: number | undefined, fallback = DEFAULT_PREVIEW_PAGE_LIMIT): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
+  return Math.max(MIN_PREVIEW_PAGE_LIMIT, Math.min(MAX_PREVIEW_PAGE_LIMIT, Math.floor(raw)));
+}
+
+function parseHistoryCursor(raw: string | undefined): ParsedHistoryCursor | null {
+  if (!raw || !raw.trim()) return null;
+  const s = raw.trim();
+  const cMatch = s.match(/^c:(\d+):(\d+):(\d+)$/);
+  if (cMatch) {
+    return {
+      kind: 'chunk',
+      startOffset: Number(cMatch[1]),
+      endOffset: Number(cMatch[2]),
+      index: Number(cMatch[3]),
+    };
+  }
+  const bMatch = s.match(/^b:(\d+)$/);
+  if (bMatch) {
+    return { kind: 'byte', endOffset: Number(bMatch[1]) };
+  }
+  const oMatch = s.match(/^o:(\d+)$/);
+  if (oMatch) {
+    return { kind: 'offline', index: Number(oMatch[1]) };
+  }
+  return null;
+}
+
+function formatChunkCursor(startOffset: number, endOffset: number, index: number): string {
+  return `c:${startOffset}:${endOffset}:${index}`;
+}
+
+function formatByteCursor(endOffset: number): string {
+  return `b:${endOffset}`;
+}
+
+function normalizeAnchorText(raw: string | undefined): string {
+  return (raw ?? '').replace(/…$/, '').trim().slice(0, 240);
+}
+
+function messagesRoughlyMatch(a: ExternalPreviewMessage, b: ExternalPreviewMessage): boolean {
+  if (a.id && b.id && a.id === b.id) return true;
+  if (a.role !== b.role) return false;
+  if (a.role === 'tool' && a.toolMeta?.callId && b.toolMeta?.callId) {
+    if (a.toolMeta.callId === b.toolMeta.callId) return true;
+  }
+  const ta = a.timestamp ? Date.parse(a.timestamp) : NaN;
+  const tb = b.timestamp ? Date.parse(b.timestamp) : NaN;
+  if (Number.isFinite(ta) && Number.isFinite(tb) && Math.abs(ta - tb) > 5_000) {
+    return false;
+  }
+  const na = normalizeAnchorText(a.text);
+  const nb = normalizeAnchorText(b.text);
+  if (!na && !nb) return false;
+  return na === nb || (na.length >= 24 && nb.startsWith(na)) || (nb.length >= 24 && na.startsWith(nb));
+}
+
+function findImportedAnchorIndex(
+  chunkMessages: readonly ExternalPreviewMessage[],
+  anchor: ExternalPreviewMessage,
+  cutoffMs: number,
+): number {
+  if (anchor.id) {
+    const exact = chunkMessages.findIndex((m) => m.id === anchor.id);
+    if (exact >= 0) return exact;
+  }
+  for (let i = chunkMessages.length - 1; i >= 0; i--) {
+    const cand = chunkMessages[i];
+    if (!cand) continue;
+    const candTs = cand.timestamp ? Date.parse(cand.timestamp) : NaN;
+    if (Number.isFinite(candTs) && cutoffMs > 0 && candTs > cutoffMs + 10_000) {
+      continue;
+    }
+    if (messagesRoughlyMatch(cand, anchor)) {
+      return i;
+    }
+  }
+  return -1;
+}
 
 interface HostFileEntry {
   path: string;
@@ -434,6 +550,7 @@ export class ExternalSessionService {
     Promise<{ discoveredSessions: number; projectsDiscovered: number }>
   >();
   private readonly takeoverLocks = new Map<string, Promise<void>>();
+  private readonly transcriptChunkCache = new Map<string, CachedTranscriptChunk>();
   private pollTimer: NodeJS.Timeout | null = null;
 
   constructor(db: AppDb, hub: HostHub) {
@@ -681,15 +798,50 @@ export class ExternalSessionService {
     return { upserted, changed };
   }
 
+  private getCachedChunk(
+    extId: string,
+    startOffset: number,
+    endOffset: number,
+  ): CachedTranscriptChunk | null {
+    const key = `${extId}::${startOffset}::${endOffset}`;
+    const hit = this.transcriptChunkCache.get(key);
+    if (!hit) return null;
+    if (Date.now() - hit.cachedAt > TRANSCRIPT_CACHE_TTL_MS) {
+      this.transcriptChunkCache.delete(key);
+      return null;
+    }
+    // Refresh LRU recency
+    this.transcriptChunkCache.delete(key);
+    this.transcriptChunkCache.set(key, hit);
+    return hit;
+  }
+
+  private setCachedChunk(extId: string, chunk: CachedTranscriptChunk): void {
+    const key = `${extId}::${chunk.startOffset}::${chunk.endOffset}`;
+    this.transcriptChunkCache.delete(key);
+    this.transcriptChunkCache.set(key, chunk);
+    if (this.transcriptChunkCache.size > TRANSCRIPT_CACHE_MAX_ENTRIES) {
+      const oldest = this.transcriptChunkCache.keys().next().value;
+      if (oldest) this.transcriptChunkCache.delete(oldest);
+    }
+  }
+
   private async readExternalTranscript(
-    ext: typeof externalSessions.$inferSelect,
+    ext: Pick<
+      typeof externalSessions.$inferSelect,
+      'id' | 'hostId' | 'harness' | 'externalId' | 'cwd' | 'updatedAtExt' | 'summaryJson'
+    >,
     hostRow: typeof hosts.$inferSelect,
     dirCache?: Map<string, HostFileEntry[]>,
-    opts?: { maxBytes?: number; skipSidecar?: boolean },
+    opts?: { maxBytes?: number; endOffset?: number; skipSidecar?: boolean },
   ): Promise<{
     parsed: ParsedTranscript;
     liveState: TranscriptLiveState;
     size?: number;
+    startOffset: number;
+    endOffset: number;
+    hasMoreBefore: boolean;
+    truncatedByHost: boolean;
     relPath?: string;
     filePath?: string;
   } | null> {
@@ -699,31 +851,73 @@ export class ExternalSessionService {
       typeof summaryObj.filePath === 'string' && summaryObj.filePath.trim()
         ? summaryObj.filePath.trim()
         : undefined;
+    const requestingRange = typeof opts?.endOffset === 'number' && opts.endOffset > 0;
+    const hasRangeCap = this.hub.hasHostCapability(ext.hostId, 'external.read_range');
 
     // Path 1: Direct Host `external.read` RPC (cc-host v0.2.0+, zero 500-file directory cap!)
     if (this.hub.hasHostCapability(ext.hostId, 'external.read')) {
+      const requestedMaxBytes =
+        opts?.maxBytes ?? (hasRangeCap ? DEFAULT_CHUNK_READ_BYTES : OLD_HOST_MAX_READ_BYTES);
       try {
         const direct = await this.hub.requestHost<{
           path?: string;
           content?: string;
+          headContent?: string;
           size?: number;
           truncated?: boolean;
+          startOffset?: number;
+          endOffset?: number;
+          hasMoreBefore?: boolean;
         }>(
           ext.hostId,
           createWSFrame<ExternalReadCommand>('external.read', {
             harness: ext.harness as HarnessKind,
             externalId: ext.externalId,
             filePath: knownFilePath,
-            ...(opts?.maxBytes ? { maxBytes: opts.maxBytes } : {}),
+            maxBytes: requestedMaxBytes,
+            ...(requestingRange ? { endOffset: Math.floor(opts!.endOffset!) } : {}),
           }),
-          8_000,
+          10_000,
         );
-        if (typeof direct?.content === 'string' && direct.content.length > 0) {
-          const parsed = parseExternalTranscript(ext.harness, direct.content);
-          const liveState = inspectTranscriptLiveState(ext.harness, direct.content);
+        const supportsByteRange =
+          typeof direct?.startOffset === 'number' && typeof direct?.endOffset === 'number';
+        const hasContent =
+          typeof direct?.content === 'string' &&
+          (direct.content.length > 0 || (requestingRange && supportsByteRange));
+        if (hasContent) {
+          const contentStr = direct.content ?? '';
+          const fileSize = typeof direct.size === 'number' ? direct.size : contentStr.length;
+          const startOffset = supportsByteRange ? Math.max(0, Math.floor(direct.startOffset!)) : 0;
+          const endOffset = supportsByteRange
+            ? Math.max(startOffset, Math.floor(direct.endOffset!))
+            : fileSize;
+          const hasMoreBefore = supportsByteRange
+            ? Boolean(direct.hasMoreBefore && startOffset > 0)
+            : false;
+          const truncatedByHost = !supportsByteRange && Boolean(direct.truncated);
+
+          const parsed = parseExternalTranscript(ext.harness, contentStr, {
+            idPrefix: `ext:${startOffset}`,
+          });
+          if (typeof direct.headContent === 'string' && direct.headContent.trim()) {
+            const headMeta = extractTranscriptHeadMeta(ext.harness, direct.headContent);
+            if (!parsed.inferredTitle && headMeta.inferredTitle) {
+              parsed.inferredTitle = headMeta.inferredTitle;
+            }
+            if (!parsed.inferredCwd && headMeta.inferredCwd) {
+              parsed.inferredCwd = headMeta.inferredCwd;
+            }
+            parsed.contextMeta = {
+              ...headMeta.contextMeta,
+              ...parsed.contextMeta,
+            };
+          }
+
+          const liveState = inspectTranscriptLiveState(ext.harness, contentStr);
           const resolvedPath = direct.path || knownFilePath;
           if (
             !opts?.skipSidecar &&
+            !requestingRange &&
             ext.harness === 'droid' &&
             !parsed.contextMeta.detectedModel &&
             resolvedPath &&
@@ -749,13 +943,24 @@ export class ExternalSessionService {
           return {
             parsed,
             liveState,
-            size: typeof direct.size === 'number' ? direct.size : undefined,
+            size: fileSize,
+            startOffset,
+            endOffset,
+            hasMoreBefore,
+            truncatedByHost,
             filePath: resolvedPath,
           };
         }
       } catch {
-        // Fall through to legacy git.worktree.read_file fallback
+        // Fall through to legacy git.worktree.read_file fallback unless range read was explicitly requested
       }
+      if (requestingRange) {
+        return null;
+      }
+    }
+
+    if (requestingRange) {
+      return null;
     }
 
     const isWin = hostRow.os.toLowerCase().includes('win');
@@ -776,7 +981,16 @@ export class ExternalSessionService {
 
     const tryRead = async (
       relPath: string,
-    ): Promise<{ parsed: ParsedTranscript; liveState: TranscriptLiveState; size?: number; relPath: string } | null> => {
+    ): Promise<{
+      parsed: ParsedTranscript;
+      liveState: TranscriptLiveState;
+      size?: number;
+      startOffset: number;
+      endOffset: number;
+      hasMoreBefore: boolean;
+      truncatedByHost: boolean;
+      relPath: string;
+    } | null> => {
       try {
         const res = await this.hub.requestHost<{
           path?: string;
@@ -792,7 +1006,7 @@ export class ExternalSessionService {
           6_000,
         );
         if (typeof res?.content === 'string' && res.content.length > 0) {
-          const parsed = parseExternalTranscript(ext.harness, res.content);
+          const parsed = parseExternalTranscript(ext.harness, res.content, { idPrefix: 'ext:0' });
           const liveState = inspectTranscriptLiveState(ext.harness, res.content);
           if (
             !opts?.skipSidecar &&
@@ -816,10 +1030,15 @@ export class ExternalSessionService {
               // Sibling settings sidecar is optional
             }
           }
+          const fileSize = typeof res.size === 'number' ? res.size : res.content.length;
           return {
             parsed,
             liveState,
-            size: typeof res.size === 'number' ? res.size : undefined,
+            size: fileSize,
+            startOffset: 0,
+            endOffset: fileSize,
+            hasMoreBefore: false,
+            truncatedByHost: Boolean(res.truncated),
             relPath,
           };
         }
@@ -1417,7 +1636,8 @@ export class ExternalSessionService {
               (typeof summary.lastFileSize === 'number' ? summary.lastFileSize : undefined);
 
         const cachedMessages = wantFull
-          ? parsed.messages.slice(-30).map((m) => ({
+          ? parsed.messages.slice(-CACHED_OFFLINE_MESSAGE_CAP).map((m) => ({
+              ...(m.id ? { id: m.id } : {}),
               role: m.role,
               text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
               timestamp: m.timestamp,
@@ -1605,7 +1825,195 @@ export class ExternalSessionService {
     return { syncedHosts, totalDiscovered, projectsDiscovered };
   }
 
-  async getSessionPreview(externalSessionId: string): Promise<{
+  private sliceBackwardPageFromChunk(
+    chunk: CachedTranscriptChunk,
+    endExclusiveIdx: number,
+    limit: number,
+  ): {
+    messages: ExternalPreviewMessage[];
+    hasMore: boolean;
+    nextCursor: string | null;
+    historyTruncatedByHost: boolean;
+  } {
+    const safeEnd = Math.max(0, Math.min(chunk.messages.length, Math.floor(endExclusiveIdx)));
+    const sliceStart = Math.max(0, safeEnd - limit);
+    const page = chunk.messages.slice(sliceStart, safeEnd);
+    if (sliceStart > 0) {
+      return {
+        messages: page,
+        hasMore: true,
+        nextCursor: formatChunkCursor(chunk.startOffset, chunk.endOffset, sliceStart),
+        historyTruncatedByHost: chunk.truncatedByHost,
+      };
+    }
+    if (chunk.hasMoreBefore && chunk.startOffset > 0) {
+      return {
+        messages: page,
+        hasMore: true,
+        nextCursor: formatByteCursor(chunk.startOffset),
+        historyTruncatedByHost: chunk.truncatedByHost,
+      };
+    }
+    return {
+      messages: page,
+      hasMore: false,
+      nextCursor: null,
+      historyTruncatedByHost: chunk.truncatedByHost,
+    };
+  }
+
+  private async fetchOlderByteChunk(
+    ext: Pick<
+      typeof externalSessions.$inferSelect,
+      'id' | 'hostId' | 'harness' | 'externalId' | 'cwd' | 'updatedAtExt' | 'summaryJson'
+    >,
+    hostRow: typeof hosts.$inferSelect,
+    initialEndOffset: number,
+    opts?: { maxBytes?: number },
+  ): Promise<CachedTranscriptChunk | null> {
+    let curEndOffset = Math.max(0, Math.floor(initialEndOffset));
+    let lastChunk: CachedTranscriptChunk | null = null;
+
+    for (let hop = 0; hop < MAX_EMPTY_CHUNK_HOPS && curEndOffset > 0; hop++) {
+      const readRes = await this.readExternalTranscript(ext, hostRow, undefined, {
+        endOffset: curEndOffset,
+        maxBytes: opts?.maxBytes,
+        skipSidecar: true,
+      });
+      if (!readRes) break;
+
+      const chunk: CachedTranscriptChunk = {
+        messages: readRes.parsed.messages,
+        startOffset: readRes.startOffset,
+        endOffset: readRes.endOffset,
+        fileSize: readRes.size ?? readRes.endOffset,
+        hasMoreBefore: readRes.hasMoreBefore,
+        truncatedByHost: readRes.truncatedByHost,
+        cachedAt: Date.now(),
+      };
+      this.setCachedChunk(ext.id, chunk);
+      lastChunk = chunk;
+
+      if (chunk.messages.length > 0 || !chunk.hasMoreBefore || chunk.startOffset <= 0) {
+        return chunk;
+      }
+      if (chunk.startOffset >= curEndOffset) {
+        break;
+      }
+      curEndOffset = chunk.startOffset;
+    }
+
+    return lastChunk;
+  }
+
+  private async loadOlderMessagesByCursor(
+    ext: Pick<
+      typeof externalSessions.$inferSelect,
+      'id' | 'hostId' | 'harness' | 'externalId' | 'cwd' | 'updatedAtExt' | 'summaryJson'
+    >,
+    hostRow: typeof hosts.$inferSelect | undefined,
+    cursor: ParsedHistoryCursor,
+    limit: number,
+    offlineMessages: ExternalPreviewMessage[],
+    opts?: { maxBytes?: number },
+  ): Promise<{
+    messages: ExternalPreviewMessage[];
+    hasMore: boolean;
+    nextCursor: string | null;
+    totalMessages?: number;
+    historyTruncatedByHost: boolean;
+  }> {
+    if (cursor.kind === 'offline') {
+      const safeEnd = Math.max(0, Math.min(offlineMessages.length, cursor.index));
+      const sliceStart = Math.max(0, safeEnd - limit);
+      return {
+        messages: offlineMessages.slice(sliceStart, safeEnd),
+        hasMore: sliceStart > 0,
+        nextCursor: sliceStart > 0 ? `o:${sliceStart}` : null,
+        totalMessages: offlineMessages.length,
+        historyTruncatedByHost: false,
+      };
+    }
+
+    if (cursor.kind === 'chunk') {
+      let chunk = this.getCachedChunk(ext.id, cursor.startOffset, cursor.endOffset);
+      if (!chunk && hostRow && this.hub.isHostOnline(ext.hostId)) {
+        const readRes = await this.readExternalTranscript(ext, hostRow, undefined, {
+          ...(cursor.endOffset > 0 && this.hub.hasHostCapability(ext.hostId, 'external.read_range')
+            ? { endOffset: cursor.endOffset }
+            : {}),
+          maxBytes: opts?.maxBytes,
+          skipSidecar: true,
+        });
+        if (readRes) {
+          chunk = {
+            messages: readRes.parsed.messages,
+            startOffset: readRes.startOffset,
+            endOffset: readRes.endOffset,
+            fileSize: readRes.size ?? readRes.endOffset,
+            hasMoreBefore: readRes.hasMoreBefore,
+            truncatedByHost: readRes.truncatedByHost,
+            cachedAt: Date.now(),
+          };
+          this.setCachedChunk(ext.id, chunk);
+        }
+      }
+      if (!chunk) {
+        return {
+          messages: [],
+          hasMore: false,
+          nextCursor: null,
+          historyTruncatedByHost: false,
+        };
+      }
+      if (cursor.index <= 0 && chunk.hasMoreBefore && chunk.startOffset > 0 && hostRow && this.hub.isHostOnline(ext.hostId)) {
+        const prevChunk = await this.fetchOlderByteChunk(ext, hostRow, chunk.startOffset, opts);
+        if (!prevChunk) {
+          return {
+            messages: [],
+            hasMore: false,
+            nextCursor: null,
+            historyTruncatedByHost: chunk.truncatedByHost,
+          };
+        }
+        const paged = this.sliceBackwardPageFromChunk(prevChunk, prevChunk.messages.length, limit);
+        return {
+          ...paged,
+          ...(prevChunk.startOffset === 0 ? { totalMessages: prevChunk.messages.length } : {}),
+        };
+      }
+      const paged = this.sliceBackwardPageFromChunk(chunk, cursor.index, limit);
+      return {
+        ...paged,
+        ...(chunk.startOffset === 0 ? { totalMessages: chunk.messages.length } : {}),
+      };
+    }
+
+    // cursor.kind === 'byte'
+    if (!hostRow || !this.hub.isHostOnline(ext.hostId) || cursor.endOffset <= 0) {
+      return {
+        messages: [],
+        hasMore: false,
+        nextCursor: null,
+        historyTruncatedByHost: false,
+      };
+    }
+    const prevChunk = await this.fetchOlderByteChunk(ext, hostRow, cursor.endOffset, opts);
+    if (!prevChunk) {
+      return {
+        messages: [],
+        hasMore: false,
+        nextCursor: null,
+        historyTruncatedByHost: false,
+      };
+    }
+    return this.sliceBackwardPageFromChunk(prevChunk, prevChunk.messages.length, limit);
+  }
+
+  async getSessionPreview(
+    externalSessionId: string,
+    opts?: { before?: string; limit?: number; maxBytes?: number },
+  ): Promise<{
     item: {
       id: string;
       hostId: string;
@@ -1623,6 +2031,10 @@ export class ExternalSessionService {
     online: boolean;
     messages: ExternalPreviewMessage[];
     contextMeta: ExternalContextMeta;
+    hasMore: boolean;
+    nextCursor: string | null;
+    totalMessages?: number;
+    historyTruncatedByHost: boolean;
   } | null> {
     const [ext] = await this.db
       .select()
@@ -1636,8 +2048,10 @@ export class ExternalSessionService {
     const online = this.hub.isHostOnline(ext.hostId);
     const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
     const isStaleParser = Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION;
+    const limit = clampPreviewLimit(opts?.limit, DEFAULT_PREVIEW_PAGE_LIMIT);
+    const parsedCursor = parseHistoryCursor(opts?.before);
 
-    let messages: ExternalPreviewMessage[] = Array.isArray(summary.lastMessages)
+    let offlineMessages: ExternalPreviewMessage[] = Array.isArray(summary.lastMessages)
       ? (summary.lastMessages as ExternalPreviewMessage[])
       : [];
     let contextMeta: ExternalContextMeta =
@@ -1649,20 +2063,124 @@ export class ExternalSessionService {
     let currentUpdatedAtExt = ext.updatedAtExt;
     let currentActiveWriting = ext.activeWriting;
 
+    let projectId: string | null = null;
+    const resolveProjectId = async (cwd: string | null): Promise<string | null> => {
+      if (!cwd) return null;
+      const hostProjects = await this.db
+        .select()
+        .from(projects)
+        .where(eq(projects.hostId, ext.hostId));
+      return matchProjectForCwd(cwd, hostProjects, isWin)?.id ?? null;
+    };
+
+    const formatItem = () => ({
+      id: ext.id,
+      hostId: ext.hostId,
+      harness: ext.harness,
+      externalId: ext.externalId,
+      title: currentTitle,
+      cwd: currentCwd,
+      updatedAt:
+        currentUpdatedAtExt instanceof Date
+          ? currentUpdatedAtExt.toISOString()
+          : String(currentUpdatedAtExt),
+      activeWriting: currentActiveWriting,
+      takenOverTaskId:
+        typeof summary.takenOverTaskId === 'string' ? String(summary.takenOverTaskId) : null,
+      snippet: typeof summary.snippet === 'string' ? String(summary.snippet) : null,
+      syncedAt: ext.syncedAt instanceof Date ? ext.syncedAt.toISOString() : String(ext.syncedAt),
+    });
+
+    // Paged older-history request: serve from in-memory chunk cache or earlier byte range without mutating DB tail cache
+    if (parsedCursor) {
+      if (isStaleParser || offlineMessages.some((m) => m.role === 'system')) {
+        const cleaned = sanitizeCachedMessages(offlineMessages);
+        offlineMessages = cleaned.messages;
+        contextMeta = { ...contextMeta, ...cleaned.contextMeta };
+      }
+      const paged = await this.loadOlderMessagesByCursor(
+        ext,
+        hostRow,
+        parsedCursor,
+        limit,
+        offlineMessages,
+        { maxBytes: opts?.maxBytes },
+      );
+      projectId = await resolveProjectId(currentCwd);
+      return {
+        item: formatItem(),
+        projectId,
+        online,
+        messages: paged.messages,
+        contextMeta,
+        hasMore: paged.hasMore,
+        nextCursor: paged.nextCursor,
+        ...(paged.totalMessages !== undefined ? { totalMessages: paged.totalMessages } : {}),
+        historyTruncatedByHost: paged.historyTruncatedByHost,
+      };
+    }
+
+    let messages: ExternalPreviewMessage[] = offlineMessages;
+    let hasMore = false;
+    let nextCursor: string | null = null;
+    let totalMessages: number | undefined = undefined;
+    let historyTruncatedByHost = false;
+
     let refreshedFromHost = false;
     if (online && hostRow) {
-      const readRes = await this.readExternalTranscript(ext, hostRow);
+      const readRes = await this.readExternalTranscript(ext, hostRow, undefined, {
+        maxBytes: opts?.maxBytes,
+      });
       if (readRes) {
         refreshedFromHost = true;
-        const { parsed, liveState, size, relPath, filePath } = readRes;
-        messages = parsed.messages;
+        const {
+          parsed,
+          liveState,
+          size,
+          startOffset,
+          endOffset,
+          hasMoreBefore,
+          truncatedByHost,
+          relPath,
+          filePath,
+        } = readRes;
+        let activeChunk: CachedTranscriptChunk = {
+          messages: parsed.messages,
+          startOffset,
+          endOffset,
+          fileSize: size ?? endOffset,
+          hasMoreBefore,
+          truncatedByHost,
+          cachedAt: Date.now(),
+        };
+        this.setCachedChunk(ext.id, activeChunk);
+
+        // If the tail byte window had 0 visible messages (e.g. only telemetry frames), step back automatically
+        if (activeChunk.messages.length === 0 && activeChunk.hasMoreBefore && activeChunk.startOffset > 0) {
+          const olderChunk = await this.fetchOlderByteChunk(ext, hostRow, activeChunk.startOffset, {
+            maxBytes: opts?.maxBytes,
+          });
+          if (olderChunk) {
+            activeChunk = olderChunk;
+          }
+        }
+
+        const paged = this.sliceBackwardPageFromChunk(activeChunk, activeChunk.messages.length, limit);
+        messages = paged.messages;
+        hasMore = paged.hasMore;
+        nextCursor = paged.nextCursor;
+        historyTruncatedByHost = paged.historyTruncatedByHost;
+        if (activeChunk.startOffset === 0 && !activeChunk.hasMoreBefore) {
+          totalMessages = activeChunk.messages.length;
+        }
+
         contextMeta = parsed.contextMeta;
         const nextTitle =
           isGenericExternalTitle(currentTitle) && parsed.inferredTitle
             ? parsed.inferredTitle
             : currentTitle;
         const nextCwd = !currentCwd && parsed.inferredCwd ? parsed.inferredCwd : currentCwd;
-        const lastMsgDate = latestMessageTimestamp(messages);
+        const lastMsgDate = latestMessageTimestamp(activeChunk.messages);
         const curUpdMs =
           currentUpdatedAtExt instanceof Date
             ? currentUpdatedAtExt.getTime()
@@ -1675,14 +2193,17 @@ export class ExternalSessionService {
         const nextUpdatedAtExt =
           bestUpdMs > curUpdMs ? new Date(bestUpdMs) : currentUpdatedAtExt;
         const nextActiveWriting = liveState.turnInProgress ?? ext.activeWriting;
-        const cachedMessages = messages.slice(-30).map((m) => ({
-          role: m.role,
-          text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
-          timestamp: m.timestamp,
-          ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
-          ...(m.toolMeta ? { toolMeta: m.toolMeta } : {}),
-        }));
-        const firstUser = messages.find((m) => m.role === 'user');
+        const cachedMessages = activeChunk.messages
+          .slice(-CACHED_OFFLINE_MESSAGE_CAP)
+          .map((m) => ({
+            ...(m.id ? { id: m.id } : {}),
+            role: m.role,
+            text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
+            timestamp: m.timestamp,
+            ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
+            ...(m.toolMeta ? { toolMeta: m.toolMeta } : {}),
+          }));
+        const firstUser = activeChunk.messages.find((m) => m.role === 'user');
         const nextSnippet = firstUser
           ? firstUser.text.replace(/\s+/g, ' ').slice(0, 140)
           : typeof summary.snippet === 'string' && summary.snippet
@@ -1715,45 +2236,284 @@ export class ExternalSessionService {
       }
     }
 
-    if (!refreshedFromHost && (isStaleParser || messages.some((m) => m.role === 'system'))) {
-      const cleaned = sanitizeCachedMessages(messages);
-      messages = cleaned.messages;
-      contextMeta = { ...contextMeta, ...cleaned.contextMeta };
+    if (!refreshedFromHost) {
+      if (isStaleParser || messages.some((m) => m.role === 'system')) {
+        const cleaned = sanitizeCachedMessages(messages);
+        messages = cleaned.messages;
+        contextMeta = { ...contextMeta, ...cleaned.contextMeta };
+      }
+      totalMessages = messages.length;
+      if (messages.length > limit) {
+        const sliceStart = messages.length - limit;
+        messages = messages.slice(sliceStart);
+        hasMore = true;
+        nextCursor = `o:${sliceStart}`;
+      }
     }
 
-    let projectId: string | null = null;
-    if (currentCwd) {
-      const hostProjects = await this.db
-        .select()
-        .from(projects)
-        .where(eq(projects.hostId, ext.hostId));
-      const matched = matchProjectForCwd(currentCwd, hostProjects, isWin);
-      if (matched) projectId = matched.id;
-    }
+    projectId = await resolveProjectId(currentCwd);
 
     return {
-      item: {
-        id: ext.id,
-        hostId: ext.hostId,
-        harness: ext.harness,
-        externalId: ext.externalId,
-        title: currentTitle,
-        cwd: currentCwd,
-        updatedAt:
-          currentUpdatedAtExt instanceof Date
-            ? currentUpdatedAtExt.toISOString()
-            : String(currentUpdatedAtExt),
-        activeWriting: currentActiveWriting,
-        takenOverTaskId:
-          typeof summary.takenOverTaskId === 'string' ? String(summary.takenOverTaskId) : null,
-        snippet: typeof summary.snippet === 'string' ? String(summary.snippet) : null,
-        syncedAt: ext.syncedAt instanceof Date ? ext.syncedAt.toISOString() : String(ext.syncedAt),
-      },
+      item: formatItem(),
       projectId,
       online,
       messages,
       contextMeta,
+      hasMore,
+      nextCursor,
+      ...(totalMessages !== undefined ? { totalMessages } : {}),
+      historyTruncatedByHost,
     };
+  }
+
+  canTaskHaveEarlierExternalHistory(task: TaskRow): boolean {
+    const ref = (task.sourceRefJson ?? {}) as Record<string, unknown>;
+    const extSessionId =
+      typeof ref.externalSessionId === 'string' && ref.externalSessionId.trim()
+        ? ref.externalSessionId.trim()
+        : null;
+    const extId =
+      (typeof task.originExternalId === 'string' && task.originExternalId.trim()) ||
+      (typeof ref.externalId === 'string' && ref.externalId.trim()) ||
+      null;
+    if (!extSessionId && !extId) return false;
+    if (ref.importedHasMore === false) return false;
+    if (!this.hub.isHostOnline(task.hostId)) return false;
+    return true;
+  }
+
+  async getTaskPreTakeoverHistory(
+    task: TaskRow,
+    opts?: { before?: string; limit?: number; maxBytes?: number },
+  ): Promise<{
+    messages: ExternalPreviewMessage[];
+    hasMore: boolean;
+    nextCursor: string | null;
+    historyTruncatedByHost: boolean;
+  }> {
+    const limit = clampPreviewLimit(opts?.limit, DEFAULT_PREVIEW_PAGE_LIMIT);
+    const ref = (task.sourceRefJson ?? {}) as Record<string, unknown>;
+    const extSessionId =
+      typeof ref.externalSessionId === 'string' && ref.externalSessionId.trim()
+        ? ref.externalSessionId.trim()
+        : null;
+    const originExternalId =
+      (typeof task.originExternalId === 'string' && task.originExternalId.trim()) ||
+      (typeof ref.externalId === 'string' && ref.externalId.trim()) ||
+      null;
+    if (!extSessionId && !originExternalId) {
+      return { messages: [], hasMore: false, nextCursor: null, historyTruncatedByHost: false };
+    }
+
+    const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, task.hostId)).limit(1);
+    if (!hostRow || !this.hub.isHostOnline(task.hostId)) {
+      return { messages: [], hasMore: false, nextCursor: null, historyTruncatedByHost: false };
+    }
+
+    let extRow: typeof externalSessions.$inferSelect | undefined;
+    if (extSessionId) {
+      [extRow] = await this.db
+        .select()
+        .from(externalSessions)
+        .where(eq(externalSessions.id, extSessionId))
+        .limit(1);
+    }
+    if (!extRow && originExternalId) {
+      [extRow] = await this.db
+        .select()
+        .from(externalSessions)
+        .where(
+          and(
+            eq(externalSessions.hostId, task.hostId),
+            eq(externalSessions.harness, task.harness),
+            eq(externalSessions.externalId, originExternalId),
+          ),
+        )
+        .limit(1);
+    }
+
+    const extDescriptor: Pick<
+      typeof externalSessions.$inferSelect,
+      'id' | 'hostId' | 'harness' | 'externalId' | 'cwd' | 'updatedAtExt' | 'summaryJson'
+    > = extRow ?? {
+      id: extSessionId ?? `taskext_${task.id}`,
+      hostId: task.hostId,
+      harness: task.harness,
+      externalId: originExternalId!,
+      cwd: task.worktreePath,
+      updatedAtExt: task.createdAt,
+      summaryJson: {},
+    };
+
+    const rawBefore = opts?.before?.trim();
+    if (rawBefore && rawBefore !== 'initial') {
+      const parsedCursor = parseHistoryCursor(rawBefore);
+      if (!parsedCursor) {
+        return { messages: [], hasMore: false, nextCursor: null, historyTruncatedByHost: false };
+      }
+      const paged = await this.loadOlderMessagesByCursor(
+        extDescriptor,
+        hostRow,
+        parsedCursor,
+        limit,
+        [],
+        { maxBytes: opts?.maxBytes },
+      );
+      return {
+        messages: paged.messages,
+        hasMore: paged.hasMore,
+        nextCursor: paged.nextCursor,
+        historyTruncatedByHost: paged.historyTruncatedByHost,
+      };
+    }
+
+    // Initial pre-takeover load: find the exact boundary right BEFORE sourceRef.importedMessages[0]
+    // (or task takeover cutoff timestamp) so post-takeover turns are never duplicated.
+    const existingImported: ExternalPreviewMessage[] = Array.isArray(ref.importedMessages)
+      ? sanitizeCachedMessages(ref.importedMessages as ExternalPreviewMessage[]).messages
+      : [];
+    const anchorMsg = existingImported[0] ?? null;
+    const cutoffIso =
+      typeof ref.importedCutoffTimestamp === 'string' && ref.importedCutoffTimestamp.trim()
+        ? ref.importedCutoffTimestamp.trim()
+        : null;
+    const taskCreatedMs =
+      task.createdAt instanceof Date ? task.createdAt.getTime() : Date.parse(String(task.createdAt)) || 0;
+    const cutoffMs = (cutoffIso ? Date.parse(cutoffIso) : NaN) || taskCreatedMs;
+    const savedEndOffset =
+      typeof ref.importedEndOffset === 'number' && Number.isFinite(ref.importedEndOffset) && ref.importedEndOffset > 0
+        ? Math.floor(ref.importedEndOffset)
+        : 0;
+
+    let readEndOffset =
+      savedEndOffset > 0 && this.hub.hasHostCapability(task.hostId, 'external.read_range')
+        ? savedEndOffset
+        : 0;
+
+    for (let hop = 0; hop < MAX_EMPTY_CHUNK_HOPS; hop++) {
+      const readRes = await this.readExternalTranscript(extDescriptor, hostRow, undefined, {
+        ...(readEndOffset > 0 ? { endOffset: readEndOffset } : {}),
+        maxBytes: opts?.maxBytes,
+        skipSidecar: true,
+      });
+      if (!readRes) break;
+
+      const chunk: CachedTranscriptChunk = {
+        messages: readRes.parsed.messages,
+        startOffset: readRes.startOffset,
+        endOffset: readRes.endOffset,
+        fileSize: readRes.size ?? readRes.endOffset,
+        hasMoreBefore: readRes.hasMoreBefore,
+        truncatedByHost: readRes.truncatedByHost,
+        cachedAt: Date.now(),
+      };
+      this.setCachedChunk(extDescriptor.id, chunk);
+
+      if (anchorMsg) {
+        const anchorIdx = findImportedAnchorIndex(chunk.messages, anchorMsg, cutoffMs);
+        if (anchorIdx > 0) {
+          return this.sliceBackwardPageFromChunk(chunk, anchorIdx, limit);
+        }
+        if (anchorIdx === 0) {
+          if (chunk.hasMoreBefore && chunk.startOffset > 0) {
+            const prevChunk = await this.fetchOlderByteChunk(extDescriptor, hostRow, chunk.startOffset, {
+              maxBytes: opts?.maxBytes,
+            });
+            if (!prevChunk) {
+              return {
+                messages: [],
+                hasMore: false,
+                nextCursor: null,
+                historyTruncatedByHost: chunk.truncatedByHost,
+              };
+            }
+            return this.sliceBackwardPageFromChunk(prevChunk, prevChunk.messages.length, limit);
+          }
+          return {
+            messages: [],
+            hasMore: false,
+            nextCursor: null,
+            historyTruncatedByHost: chunk.truncatedByHost,
+          };
+        }
+      }
+
+      // Check whether this chunk is entirely post-takeover (all timestamps > cutoffMs)
+      const earliestTsInChunk = chunk.messages.reduce<number | null>((acc, m) => {
+        const ms = m.timestamp ? Date.parse(m.timestamp) : NaN;
+        if (!Number.isFinite(ms)) return acc;
+        return acc === null || ms < acc ? ms : acc;
+      }, null);
+
+      if (
+        cutoffMs > 0 &&
+        earliestTsInChunk !== null &&
+        earliestTsInChunk > cutoffMs + 10_000 &&
+        chunk.hasMoreBefore &&
+        chunk.startOffset > 0
+      ) {
+        if (readEndOffset > 0 && chunk.startOffset >= readEndOffset) break;
+        readEndOffset = chunk.startOffset;
+        continue;
+      }
+
+      // Fallback: filter messages at/before cutoffMs and exclude duplicates of existingImported
+      let preCutoffEnd = chunk.messages.length;
+      if (cutoffMs > 0) {
+        while (preCutoffEnd > 0) {
+          const m = chunk.messages[preCutoffEnd - 1];
+          const ts = m?.timestamp ? Date.parse(m.timestamp) : NaN;
+          if (Number.isFinite(ts) && ts > cutoffMs + 5_000) {
+            preCutoffEnd--;
+          } else {
+            break;
+          }
+        }
+      }
+      const candidates = chunk.messages
+        .slice(0, preCutoffEnd)
+        .filter((m) => !existingImported.some((imp) => messagesRoughlyMatch(m, imp)));
+
+      if (candidates.length > 0) {
+        // Store filtered pre-takeover slice at its own deterministic endOffset cache key or slice directly
+        const sliceStart = Math.max(0, candidates.length - limit);
+        const page = candidates.slice(sliceStart);
+        if (sliceStart > 0) {
+          // Find index of page[0] inside raw chunk.messages so subsequent chunk cursor stays exact
+          const rawFirstIdx = chunk.messages.findIndex((m) => m.id === page[0]!.id);
+          return {
+            messages: page,
+            hasMore: rawFirstIdx > 0 || (chunk.hasMoreBefore && chunk.startOffset > 0),
+            nextCursor:
+              rawFirstIdx > 0
+                ? formatChunkCursor(chunk.startOffset, chunk.endOffset, rawFirstIdx)
+                : chunk.hasMoreBefore && chunk.startOffset > 0
+                  ? formatByteCursor(chunk.startOffset)
+                  : null,
+            historyTruncatedByHost: chunk.truncatedByHost,
+          };
+        }
+        return {
+          messages: page,
+          hasMore: chunk.hasMoreBefore && chunk.startOffset > 0,
+          nextCursor: chunk.hasMoreBefore && chunk.startOffset > 0 ? formatByteCursor(chunk.startOffset) : null,
+          historyTruncatedByHost: chunk.truncatedByHost,
+        };
+      }
+
+      if (!chunk.hasMoreBefore || chunk.startOffset <= 0) {
+        return {
+          messages: [],
+          hasMore: false,
+          nextCursor: null,
+          historyTruncatedByHost: chunk.truncatedByHost,
+        };
+      }
+      if (readEndOffset > 0 && chunk.startOffset >= readEndOffset) break;
+      readEndOffset = chunk.startOffset;
+    }
+
+    return { messages: [], hasMore: false, nextCursor: null, historyTruncatedByHost: false };
   }
 
   private async resolveFilePreviewRoots(ext: typeof externalSessions.$inferSelect): Promise<{
@@ -2109,10 +2869,19 @@ export class ExternalSessionService {
     let importedMessages: ExternalPreviewMessage[] = Array.isArray(extSummary.lastMessages)
       ? sanitizeCachedMessages(extSummary.lastMessages as ExternalPreviewMessage[]).messages
       : [];
+    let importedHasMore: boolean | undefined = undefined;
+    let importedEndOffset = 0;
+    const importedCutoffTimestamp = new Date().toISOString();
     if (hostRow && this.hub.isHostOnline(ext.hostId)) {
       const readRes = await this.readExternalTranscript(ext, hostRow).catch(() => null);
-      if (readRes?.parsed.messages.length) {
-        importedMessages = readRes.parsed.messages.slice(-30);
+      if (readRes) {
+        if (readRes.parsed.messages.length > 0) {
+          importedMessages = readRes.parsed.messages.slice(-CACHED_OFFLINE_MESSAGE_CAP);
+        }
+        importedHasMore =
+          readRes.parsed.messages.length > CACHED_OFFLINE_MESSAGE_CAP ||
+          Boolean(readRes.hasMoreBefore);
+        importedEndOffset = readRes.endOffset;
       }
       if (readRes?.parsed.contextMeta.detectedModel) {
         detectedModel = readRes.parsed.contextMeta.detectedModel.trim();
@@ -2220,7 +2989,10 @@ export class ExternalSessionService {
         externalSessionId: ext.id,
         externalId: ext.externalId,
         forced: Boolean(opts.force),
-        importedMessages: importedMessages.slice(-30),
+        importedMessages: importedMessages.slice(-CACHED_OFFLINE_MESSAGE_CAP),
+        ...(importedHasMore !== undefined ? { importedHasMore } : {}),
+        ...(importedEndOffset > 0 ? { importedEndOffset } : {}),
+        importedCutoffTimestamp,
       },
     });
 
@@ -2389,7 +3161,16 @@ export function createExternalSessionRoutes(
 
   router.get('/:id/preview', async (c) => {
     const id = c.req.param('id');
-    const preview = await extService.getSessionPreview(id);
+    const before = c.req.query('before')?.trim() || undefined;
+    const rawLimit = c.req.query('limit');
+    const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+    const rawMaxBytes = c.req.query('maxBytes');
+    const parsedMaxBytes = rawMaxBytes !== undefined ? Number(rawMaxBytes) : undefined;
+    const preview = await extService.getSessionPreview(id, {
+      before,
+      limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      maxBytes: Number.isFinite(parsedMaxBytes) && parsedMaxBytes! > 0 ? parsedMaxBytes : undefined,
+    });
     if (!preview) {
       return c.json({ error: 'External session not found' }, 404);
     }

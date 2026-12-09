@@ -12,6 +12,25 @@ import {
 import { CopyIcon, KeyIcon, RefreshIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 
+const LATEST_HOST_VERSION = '0.3.7';
+
+function isHostVersionBelow(current: string, target: string): boolean {
+  const parse = (v: string) =>
+    v
+      .replace(/^v/i, '')
+      .split('.')
+      .slice(0, 3)
+      .map((part) => Number.parseInt(part, 10) || 0);
+  const a = parse(current);
+  const b = parse(target);
+  for (let i = 0; i < 3; i += 1) {
+    if ((a[i] ?? 0) !== (b[i] ?? 0)) {
+      return (a[i] ?? 0) < (b[i] ?? 0);
+    }
+  }
+  return false;
+}
+
 interface SettingsPageProps {
   user: AuthUser;
   hosts: HostItem[];
@@ -247,7 +266,7 @@ export function SettingsPage({
                   <div style={{ fontSize: 11.5, color: 'var(--dim)' }} className="mono">
                     ID: {h.id} · v{h.version} · ack_seq={h.lastAckSeq} · clone={h.cloneRoot || '—'}
                   </div>
-                  {!h.revokedAt && h.version === '0.1.0' && (
+                  {!h.revokedAt && isHostVersionBelow(h.version, LATEST_HOST_VERSION) && (
                     <div
                       style={{
                         padding: '8px 10px',
@@ -260,7 +279,7 @@ export function SettingsPage({
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                         <span style={{ fontSize: 11.5, color: 'var(--amber)' }}>
-                          宿主机 Agent 可升级至 v0.2.0（开启实时 RPC 模型列表、direct external.read 与热改参）
+                          宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（开启超大历史消息分段回溯、检查点回滚与原生 RPC）
                         </span>
                         <Button
                           type="button"
@@ -269,7 +288,7 @@ export function SettingsPage({
                           onClick={() => {
                             const origin = window.location.origin;
                             const cmd = h.os.toLowerCase().includes('win')
-                              ? `Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe"; Start-Process "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" -ArgumentList "run" -WindowStyle Hidden`
+                              ? `$svc = Get-Service -Name 'CC-AGENT-Host' -ErrorAction SilentlyContinue; $exe = (Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); if (-not $exe) { $exe = "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" }; if ($svc) { Stop-Service -Name 'CC-AGENT-Host' -Force -ErrorAction SilentlyContinue }; Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile $exe; if ($svc) { Start-Service -Name 'CC-AGENT-Host' } else { Start-Process $exe -ArgumentList "run" -WindowStyle Hidden }`
                               : `curl -fsSL "${origin}/downloads/cc-host-darwin-${h.arch === 'arm64' ? 'arm64' : 'amd64'}" -o /usr/local/bin/cc-host && chmod +x /usr/local/bin/cc-host`;
                             navigator.clipboard?.writeText(cmd);
                             setNotice('已复制一键升级命令到剪贴板');

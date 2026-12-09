@@ -36,11 +36,12 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.3.6"
+const HostVersion = "0.3.7"
 
 var HostCapabilities = []string{
 	"models.catalog",
 	"external.read",
+	"external.read_range",
 	"session.live_settings",
 	"head_tail_read",
 	"command.output.stream",

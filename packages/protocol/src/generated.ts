@@ -443,6 +443,7 @@ export interface ExternalReadCommand {
   externalId: string;
   filePath?: string;
   maxBytes?: number;
+  endOffset?: number;
 }
 
 /** Check whether a local external session file is currently actively written before takeover. */

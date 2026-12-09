@@ -43,6 +43,7 @@ import {
   type QuotaStateItem,
   type StoredHarnessCatalogItem,
   type TaskDetailResponse,
+  type TaskHistoryPageResponse,
   type TaskItem,
   type WorktreeSetupProgressItem,
 } from './lib/api';
@@ -85,6 +86,49 @@ function loadJsonRecord<T>(key: string): Record<string, T> {
   } catch {
     return {};
   }
+}
+
+function mergeRefreshedTaskDetail(
+  prev: TaskDetailResponse | null,
+  fresh: TaskDetailResponse,
+): TaskDetailResponse {
+  if (!prev || prev.task.id !== fresh.task.id) return fresh;
+
+  let mergedEvents = fresh.events;
+  let preservedOlderPrefix = false;
+  if (fresh.events.length > 0 && prev.events.length > 0) {
+    const freshIds = new Set(fresh.events.map((e) => e.id));
+    const overlapIdx = prev.events.findIndex((e) => freshIds.has(e.id));
+    if (overlapIdx > 0) {
+      mergedEvents = [...prev.events.slice(0, overlapIdx), ...fresh.events];
+      preservedOlderPrefix = true;
+    }
+  }
+
+  const prevPag = prev.eventsPagination;
+  const freshPag = fresh.eventsPagination;
+  let mergedPagination = freshPag;
+  if (preservedOlderPrefix && prevPag) {
+    mergedPagination = {
+      ...prevPag,
+      totalEvents: Math.max(prevPag.totalEvents, freshPag?.totalEvents ?? mergedEvents.length),
+    };
+  } else if (
+    prevPag &&
+    freshPag?.nextCursor === 'ext:initial' &&
+    (prevPag.nextCursor !== 'ext:initial' || !prevPag.hasMore)
+  ) {
+    mergedPagination = {
+      ...prevPag,
+      totalEvents: Math.max(prevPag.totalEvents, freshPag.totalEvents),
+    };
+  }
+
+  return {
+    ...fresh,
+    events: mergedEvents,
+    ...(mergedPagination ? { eventsPagination: mergedPagination } : {}),
+  };
 }
 
 export function App() {
@@ -437,9 +481,14 @@ export function App() {
     entry.promise = (async () => {
       try {
         const d = await tasksApi.detail(id);
-        cacheTaskDetail(d);
+        const existing =
+          taskDetailRef.current?.task.id === id
+            ? taskDetailRef.current
+            : (taskDetailCacheRef.current.get(id) ?? null);
+        const merged = mergeRefreshedTaskDetail(existing, d);
+        cacheTaskDetail(merged);
         if (selectedTaskIdRef.current === id) {
-          setTaskDetail(d);
+          setTaskDetail(merged);
         }
       } catch {
         // ignore transient HTTP error
@@ -463,6 +512,43 @@ export function App() {
     inFlightDetailRef.current = entry;
     return entry.promise;
   }, [cacheTaskDetail]);
+
+  const handlePrependTaskHistory = useCallback(
+    (taskId: string, page: TaskHistoryPageResponse) => {
+      const apply = (prev: TaskDetailResponse | null): TaskDetailResponse | null => {
+        if (!prev || prev.task.id !== taskId) return prev;
+        if (page.kind === 'events') {
+          const existingIds = new Set(prev.events.map((e) => e.id));
+          const uniqueOlder = page.events.filter((e) => !existingIds.has(e.id));
+          const nextDetail: TaskDetailResponse = {
+            ...prev,
+            events: uniqueOlder.length > 0 ? [...uniqueOlder, ...prev.events] : prev.events,
+            eventsPagination: {
+              hasMore: page.hasMore,
+              nextCursor: page.nextCursor,
+              totalEvents: Math.max(page.totalEvents, prev.eventsPagination?.totalEvents ?? 0),
+              historyTruncatedByHost: page.historyTruncatedByHost,
+            },
+          };
+          cacheTaskDetail(nextDetail);
+          return nextDetail;
+        }
+        const nextDetail: TaskDetailResponse = {
+          ...prev,
+          eventsPagination: {
+            hasMore: page.hasMore,
+            nextCursor: page.nextCursor,
+            totalEvents: prev.eventsPagination?.totalEvents ?? prev.events.length,
+            historyTruncatedByHost: page.historyTruncatedByHost,
+          },
+        };
+        cacheTaskDetail(nextDetail);
+        return nextDetail;
+      };
+      setTaskDetail((prev) => apply(prev));
+    },
+    [cacheTaskDetail],
+  );
 
   const scheduleDetailRefresh = useCallback((id: string, delayMs = 600) => {
     if (trailingDetailTimerRef.current !== null) return;
@@ -1231,6 +1317,7 @@ export function App() {
           onSelectSession={handleSelectSession}
           onRefreshWorkspace={refreshWorkspace}
           onRefreshDetail={() => refreshTaskDetail(selectedTaskId)}
+          onPrependTaskHistory={handlePrependTaskHistory}
           onDecideApproval={handleDecideApproval}
           onTakeoverExternal={(ext, opts) => handleTakeoverExternal(ext, false, opts)}
           onTaskCreated={(t) => {

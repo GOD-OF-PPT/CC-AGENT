@@ -5,7 +5,7 @@ import type {
   ToolTodoItem,
   WorktreeMode,
 } from '@cc-agent/protocol';
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   BrainIcon,
   CheckIcon,
@@ -313,6 +313,7 @@ export function buildTimelineBlocks(params: {
 
     msgs.forEach((m, idx) => {
       if (isLegacyBootstrapNoise(m)) return;
+      const stableKey = m.id && m.id.trim() ? m.id.trim() : String(idx);
 
       if ((m.role as string) === 'reasoning') {
         const last = raw[raw.length - 1];
@@ -323,7 +324,7 @@ export function buildTimelineBlocks(params: {
           raw.push({
             type: 'tool_raw',
             item: {
-              id: `${prefix}-r-${idx}`,
+              id: `${prefix}-r-${stableKey}`,
               kind: 'reasoning',
               text: m.text || '',
               timestamp: m.timestamp,
@@ -340,7 +341,7 @@ export function buildTimelineBlocks(params: {
         if (delegated) {
           raw.push({
             type: 'message',
-            id: `${prefix}-del-${idx}`,
+            id: `${prefix}-del-${stableKey}`,
             role: 'user',
             text: delegated.formatted,
             timestamp: m.timestamp,
@@ -353,7 +354,7 @@ export function buildTimelineBlocks(params: {
         if (structuredExt.kind === 'todo' && structuredExt.todos) {
           const nextEntry: RawTimelineEntry = {
             type: 'todo',
-            id: `${prefix}-todo-${idx}`,
+            id: `${prefix}-todo-${stableKey}`,
             callId,
             todos: structuredExt.todos,
             timestamp: m.timestamp,
@@ -370,7 +371,7 @@ export function buildTimelineBlocks(params: {
         if (structuredExt.kind === 'question' && structuredExt.questions) {
           const nextEntry: RawTimelineEntry = {
             type: 'question',
-            id: `${prefix}-q-${idx}`,
+            id: `${prefix}-q-${stableKey}`,
             callId,
             questions: structuredExt.questions,
             timestamp: m.timestamp,
@@ -387,7 +388,7 @@ export function buildTimelineBlocks(params: {
         if (structuredExt.kind === 'plan' && structuredExt.planMarkdown) {
           const nextEntry: RawTimelineEntry = {
             type: 'plan',
-            id: `${prefix}-plan-${idx}`,
+            id: `${prefix}-plan-${stableKey}`,
             callId,
             planMarkdown: structuredExt.planMarkdown,
             timestamp: m.timestamp,
@@ -446,7 +447,7 @@ export function buildTimelineBlocks(params: {
         raw.push({
           type: 'tool_raw',
           item: {
-            id: `${prefix}-t-${idx}`,
+            id: `${prefix}-t-${stableKey}`,
             kind: 'tool',
             text: m.toolMeta?.summary || m.text || '工具执行',
             timestamp: m.timestamp,
@@ -463,7 +464,7 @@ export function buildTimelineBlocks(params: {
       const isDelegated = Boolean(delegated) || /^\s*>\s*\*\*主控委托任务\*\*/.test(finalText);
       raw.push({
         type: 'message',
-        id: `${prefix}-m-${idx}`,
+        id: `${prefix}-m-${stableKey}`,
         role: m.role === 'user' ? 'user' : 'assistant',
         text: finalText,
         timestamp: m.timestamp,
@@ -1446,6 +1447,9 @@ function CollapsibleUserBody({
   );
 }
 
+const LOAD_MORE_TOP_THRESHOLD_PX = 160;
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
 export interface ConversationTimelineProps {
   blocks: TimelineBlock[];
   viewMode: TimelineViewMode;
@@ -1459,6 +1463,12 @@ export interface ConversationTimelineProps {
   emptyText: string;
   loading?: boolean;
   loadingText?: string;
+  hasMoreHistory?: boolean;
+  loadingMoreHistory?: boolean;
+  historyError?: string | null;
+  historyTruncatedByHost?: boolean;
+  hasLoadedOlderHistory?: boolean;
+  onLoadMoreHistory?: () => Promise<boolean | void> | void;
   onDecideApproval?: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onOpenFilePath: (filePath: string, line?: number) => void;
   onSelectThread?: (taskId: string) => void;
@@ -1494,6 +1504,12 @@ export function ConversationTimeline({
   emptyText,
   loading = false,
   loadingText = '正在加载历史对话记录…',
+  hasMoreHistory = false,
+  loadingMoreHistory = false,
+  historyError = null,
+  historyTruncatedByHost = false,
+  hasLoadedOlderHistory = false,
+  onLoadMoreHistory,
   onDecideApproval,
   onOpenFilePath,
   onSelectThread,
@@ -1517,6 +1533,19 @@ export function ConversationTimeline({
   const internalScrollRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = externalScrollRef ?? internalScrollRef;
   const innerRef = useRef<HTMLDivElement | null>(null);
+  const suspendFollowRef = useRef(false);
+  const loadLockRef = useRef(false);
+  const lastLoadDoneAtRef = useRef(0);
+  const hasSettledThreadRef = useRef(false);
+  const prependSnapshotRef = useRef<{
+    threadKey: string;
+    prevScrollHeight: number;
+    prevScrollTop: number;
+    anchorBlockId: string | null;
+    anchorTopOffset: number;
+    prevBlockCount: number;
+    prevFirstBlockId: string | null;
+  } | null>(null);
 
   const effectiveViewMode: TimelineViewMode = findOpen ? 'showAll' : viewMode;
 
@@ -1524,6 +1553,11 @@ export function ConversationTimeline({
     () => filterTimelineBlocks(blocks, effectiveViewMode),
     [blocks, effectiveViewMode],
   );
+  const visibleBlocksRef = useRef(visibleBlocks);
+  visibleBlocksRef.current = visibleBlocks;
+
+  const firstBlockId = visibleBlocks[0]?.id ?? null;
+  const lastBlockId = visibleBlocks[visibleBlocks.length - 1]?.id ?? null;
 
   const meaningfulIds = useMemo(
     () =>
@@ -1545,8 +1579,232 @@ export function ConversationTimeline({
       innerRef,
       threadKey,
       blockCount: visibleBlocks.length,
+      firstBlockId,
+      lastBlockId,
       meaningfulIds,
+      suspendFollowRef,
     });
+  const isFollowingRef = useRef(isFollowing);
+  isFollowingRef.current = isFollowing;
+
+  // Reset pagination locks when switching threads and mark initial scroll settled once content mounts
+  useEffect(() => {
+    hasSettledThreadRef.current = false;
+    prependSnapshotRef.current = null;
+    suspendFollowRef.current = false;
+    loadLockRef.current = false;
+    lastLoadDoneAtRef.current = 0;
+  }, [threadKey]);
+
+  useEffect(() => {
+    if (loading || hasSettledThreadRef.current) return;
+    if (visibleBlocks.length === 0 && !hasMoreHistory) return;
+    const frame = window.requestAnimationFrame(() => {
+      hasSettledThreadRef.current = true;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [threadKey, loading, visibleBlocks.length, hasMoreHistory]);
+
+  const triggerLoadMore = useCallback(
+    async (source: 'scroll' | 'wheel' | 'button') => {
+      if (!hasMoreHistory || loadingMoreHistory || loadLockRef.current || !onLoadMoreHistory) {
+        return;
+      }
+      if (source !== 'button' && Date.now() - lastLoadDoneAtRef.current < 240) {
+        return;
+      }
+      loadLockRef.current = true;
+      suspendFollowRef.current = true;
+      detachFollow();
+
+      let capturedSnap: typeof prependSnapshotRef.current = null;
+      const el = scrollRef.current;
+      if (el) {
+        const containerTop = el.getBoundingClientRect().top;
+        let anchorBlockId: string | null = null;
+        let anchorTopOffset = 0;
+        const nodes = el.querySelectorAll<HTMLElement>('[data-block-id]');
+        for (const node of nodes) {
+          const rect = node.getBoundingClientRect();
+          if (rect.height > 0 && rect.bottom > containerTop + 4) {
+            anchorBlockId = node.dataset.blockId ?? null;
+            anchorTopOffset = rect.top - containerTop;
+            break;
+          }
+        }
+        capturedSnap = {
+          threadKey,
+          prevScrollHeight: el.scrollHeight,
+          prevScrollTop: el.scrollTop,
+          anchorBlockId,
+          anchorTopOffset,
+          prevBlockCount: visibleBlocksRef.current.length,
+          prevFirstBlockId: visibleBlocksRef.current[0]?.id ?? null,
+        };
+        prependSnapshotRef.current = capturedSnap;
+      }
+
+      let failedOrEmpty = false;
+      try {
+        const added = await onLoadMoreHistory();
+        if (added === false) {
+          failedOrEmpty = true;
+        }
+      } catch {
+        failedOrEmpty = true;
+      } finally {
+        loadLockRef.current = false;
+        lastLoadDoneAtRef.current = Date.now();
+        if (failedOrEmpty) {
+          if (prependSnapshotRef.current === capturedSnap) {
+            prependSnapshotRef.current = null;
+          }
+          suspendFollowRef.current = false;
+        } else if (capturedSnap) {
+          // Generous safety fallback in case prepended items merged into an existing block without
+          // changing visibleBlocks.length or firstBlockId; never races against React's commit.
+          const snapRef = capturedSnap;
+          window.setTimeout(() => {
+            if (prependSnapshotRef.current === snapRef) {
+              prependSnapshotRef.current = null;
+              suspendFollowRef.current = false;
+            }
+          }, 1500);
+        } else {
+          suspendFollowRef.current = false;
+        }
+      }
+    },
+    [hasMoreHistory, loadingMoreHistory, onLoadMoreHistory, detachFollow, scrollRef, threadKey],
+  );
+
+  // Restore exact reading position synchronously after older blocks are prepended above the viewport
+  useIsomorphicLayoutEffect(() => {
+    const snap = prependSnapshotRef.current;
+    if (!snap) return;
+    if (snap.threadKey !== threadKey) {
+      prependSnapshotRef.current = null;
+      suspendFollowRef.current = false;
+      return;
+    }
+    const curFirstId = visibleBlocks[0]?.id ?? null;
+    if (visibleBlocks.length <= snap.prevBlockCount && curFirstId === snap.prevFirstBlockId) {
+      return;
+    }
+    prependSnapshotRef.current = null;
+    const el = scrollRef.current;
+    if (el) {
+      let restored = false;
+      if (snap.anchorBlockId) {
+        const escaped =
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(snap.anchorBlockId)
+            : snap.anchorBlockId;
+        const anchorEl = el.querySelector<HTMLElement>(`[data-block-id="${escaped}"]`);
+        if (anchorEl) {
+          const rect = anchorEl.getBoundingClientRect();
+          if (rect.height > 0) {
+            const nextOffset = rect.top - el.getBoundingClientRect().top;
+            const delta = nextOffset - snap.anchorTopOffset;
+            if (Math.abs(delta) > 0.5) {
+              el.scrollTop = Math.max(0, el.scrollTop + delta);
+            }
+            restored = true;
+          }
+        }
+      }
+      if (!restored) {
+        const heightDelta = el.scrollHeight - snap.prevScrollHeight;
+        if (heightDelta > 0) {
+          el.scrollTop = Math.max(0, snap.prevScrollTop + heightDelta);
+        }
+      }
+    }
+    const frame = window.requestAnimationFrame(() => {
+      suspendFollowRef.current = false;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [visibleBlocks, threadKey, scrollRef]);
+
+  // Trigger older history loading when user scrolls near top, or wheels/pulls up while already at top
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !onLoadMoreHistory) return;
+    let prevTop = el.scrollTop;
+    let touchStartY: number | null = null;
+
+    const onScroll = () => {
+      const curTop = el.scrollTop;
+      const movedUp = curTop < prevTop;
+      prevTop = curTop;
+      if (
+        !hasSettledThreadRef.current ||
+        suspendFollowRef.current ||
+        !hasMoreHistory ||
+        loadingMoreHistory ||
+        loadLockRef.current
+      ) {
+        return;
+      }
+      const isScrollable = el.scrollHeight > el.clientHeight + 24;
+      if (isScrollable && curTop <= LOAD_MORE_TOP_THRESHOLD_PX && (!isFollowingRef.current || movedUp)) {
+        void triggerLoadMore('scroll');
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (
+        e.deltaY < -4 &&
+        el.scrollTop <= 2 &&
+        hasSettledThreadRef.current &&
+        !suspendFollowRef.current &&
+        hasMoreHistory &&
+        !loadingMoreHistory &&
+        !loadLockRef.current
+      ) {
+        void triggerLoadMore('wheel');
+      }
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      touchStartY = e.touches[0]?.clientY ?? null;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (touchStartY === null) return;
+      const curY = e.touches[0]?.clientY;
+      if (
+        typeof curY === 'number' &&
+        curY - touchStartY > 24 &&
+        el.scrollTop <= 2 &&
+        hasSettledThreadRef.current &&
+        !suspendFollowRef.current &&
+        hasMoreHistory &&
+        !loadingMoreHistory &&
+        !loadLockRef.current
+      ) {
+        touchStartY = curY;
+        void triggerLoadMore('wheel');
+      }
+    };
+
+    const onTouchEnd = () => {
+      touchStartY = null;
+    };
+
+    el.addEventListener('scroll', onScroll, { passive: true });
+    el.addEventListener('wheel', onWheel, { passive: true });
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: true });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+    };
+  }, [scrollRef, onLoadMoreHistory, hasMoreHistory, loadingMoreHistory, triggerLoadMore]);
 
   const handleJumpInternal = useCallback(
     (blockId: string) => {
@@ -1650,6 +1908,45 @@ export function ConversationTimeline({
 
       <div ref={scrollRef} className={`v3-timeline-scroll ${effectiveViewMode === 'zen' ? 'zen' : ''}`}>
         <div ref={innerRef} className="v3-timeline-inner">
+          {!loading &&
+            (loadingMoreHistory ? (
+              <div className="v3-history-bar is-loading" role="status" aria-live="polite">
+                <span className="v3-spinner" />
+                <span>正在加载更早的历史消息…</span>
+              </div>
+            ) : historyError ? (
+              <div className="v3-history-bar is-error">
+                <span>{historyError}</span>
+                {onLoadMoreHistory && (
+                  <button
+                    type="button"
+                    className="v3-history-btn"
+                    onClick={() => void triggerLoadMore('button')}
+                  >
+                    重试加载
+                  </button>
+                )}
+              </div>
+            ) : hasMoreHistory && onLoadMoreHistory ? (
+              <div className="v3-history-bar">
+                <button
+                  type="button"
+                  className="v3-history-btn"
+                  onClick={() => void triggerLoadMore('button')}
+                >
+                  ↑ 加载更早的历史消息
+                </button>
+              </div>
+            ) : historyTruncatedByHost && visibleBlocks.length > 0 ? (
+              <div className="v3-history-bar is-muted">
+                <span>已达宿主机单次读取上限 · 升级 cc-host 可向上分段加载完整历史</span>
+              </div>
+            ) : hasLoadedOlderHistory && visibleBlocks.length > 0 ? (
+              <div className="v3-history-bar is-done">
+                <span>已加载全部历史消息</span>
+              </div>
+            ) : null)}
+
           {loading && visibleBlocks.length === 0 ? (
             <div className="cc-feed-empty">{loadingText}</div>
           ) : visibleBlocks.length === 0 ? (

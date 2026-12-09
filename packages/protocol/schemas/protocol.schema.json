@@ -591,7 +591,8 @@
         { "name": "harness", "type": "HarnessKind", "required": true },
         { "name": "externalId", "type": "string", "required": true },
         { "name": "filePath", "type": "string", "required": false },
-        { "name": "maxBytes", "type": "integer", "required": false }
+        { "name": "maxBytes", "type": "integer", "required": false },
+        { "name": "endOffset", "type": "integer", "required": false }
       ]
     },
     "ExternalCheckLockCommand": {
