@@ -146,10 +146,10 @@ export function ThreadSidebar({
         setSnoozeMenuKey(null);
       }
     };
-    window.addEventListener('mousedown', onDown);
+    window.addEventListener('pointerdown', onDown);
     window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('pointerdown', onDown);
       window.removeEventListener('keydown', onKey);
     };
   }, [snoozeMenuKey]);
@@ -550,6 +550,7 @@ export function ThreadSidebar({
             {onSnoozeSession && !isSettled && (
               <div
                 className="v3-snooze-wrap"
+                onPointerDown={(e) => e.stopPropagation()}
                 onMouseDown={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
               >

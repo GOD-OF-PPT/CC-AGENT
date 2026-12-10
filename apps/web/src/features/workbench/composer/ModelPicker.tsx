@@ -3,6 +3,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CheckIcon, ChevronDownIcon, CloseIcon, RefreshIcon } from '../../../components/ui/icons';
 import type { HostItem, QuotaStateItem, StoredHarnessCatalogItem } from '../../../lib/api';
+import {
+  attachBackdropTouchLock,
+  attachTouchScrollGuard,
+  isFinePointerDevice,
+} from '../../../lib/mobileTouch';
 import { formatModelOptionLabel, resolveHarnessModels } from '../../../lib/modelCatalog';
 import { selectHostQuotasByHarness, type ResolvedQuotaDisplay } from '../../../lib/quotaDisplay';
 
@@ -85,13 +90,7 @@ export function ModelPicker({
     setQuery('');
     setHighlightIdx(0);
 
-    const isFinePointer =
-      typeof window !== 'undefined' &&
-      (typeof window.matchMedia === 'function'
-        ? window.matchMedia('(hover: hover) and (pointer: fine)').matches
-        : window.innerWidth > 860);
-
-    if (isFinePointer && !isMobileSheet) {
+    if (isFinePointerDevice() && !isMobileSheet) {
       const timer = window.setTimeout(() => {
         searchInputRef.current?.focus();
       }, 0);
@@ -152,68 +151,14 @@ export function ModelPicker({
     const backdropEl = backdropRef.current;
     if (!popoverEl) return;
 
-    let lastX = 0;
-    let lastY = 0;
-
-    const onTouchStart = (e: TouchEvent) => {
-      const t = e.touches[0];
-      if (!t) return;
-      lastX = t.clientX;
-      lastY = t.clientY;
-    };
-
-    const onPopoverTouchMove = (e: TouchEvent) => {
-      e.stopPropagation();
-      if (e.touches.length !== 1) return;
-      const t = e.touches[0];
-      if (!t) return;
-      const dx = t.clientX - lastX;
-      const dy = t.clientY - lastY;
-      lastX = t.clientX;
-      lastY = t.clientY;
-
-      const target = e.target as Node | null;
-      const rail = railRef.current;
-      const list = listRef.current;
-
-      if (rail && target && rail.contains(target)) {
-        const canScrollX = rail.scrollWidth > rail.clientWidth + 1;
-        if (canScrollX && Math.abs(dx) >= Math.abs(dy)) {
-          return;
-        }
-        e.preventDefault();
-        return;
-      }
-
-      if (list && target && list.contains(target)) {
-        const maxScroll = list.scrollHeight - list.clientHeight;
-        if (maxScroll <= 1) {
-          e.preventDefault();
-          return;
-        }
-        const atTop = list.scrollTop <= 0 && dy > 0;
-        const atBottom = list.scrollTop >= maxScroll - 1 && dy < 0;
-        if (atTop || atBottom) {
-          e.preventDefault();
-        }
-        return;
-      }
-
-      e.preventDefault();
-    };
-
-    const onBackdropTouchMove = (e: TouchEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-    };
-
-    popoverEl.addEventListener('touchstart', onTouchStart, { passive: true });
-    popoverEl.addEventListener('touchmove', onPopoverTouchMove, { passive: false });
-    backdropEl?.addEventListener('touchmove', onBackdropTouchMove, { passive: false });
+    const detachPopover = attachTouchScrollGuard(popoverEl, {
+      verticalScrollSelectors: ['.v3-model-list'],
+      horizontalScrollSelectors: ['.v3-model-rail'],
+    });
+    const detachBackdrop = backdropEl ? attachBackdropTouchLock(backdropEl) : undefined;
     return () => {
-      popoverEl.removeEventListener('touchstart', onTouchStart);
-      popoverEl.removeEventListener('touchmove', onPopoverTouchMove);
-      backdropEl?.removeEventListener('touchmove', onBackdropTouchMove);
+      detachPopover();
+      detachBackdrop?.();
     };
   }, [open, isMobileSheet]);
 

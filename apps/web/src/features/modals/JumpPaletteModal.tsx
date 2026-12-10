@@ -7,6 +7,7 @@ import {
   SearchIcon,
 } from '../../components/ui/icons';
 import { projectsApi, tasksApi, type FileSearchMatch } from '../../lib/api';
+import { attachBackdropTouchLock, attachTouchScrollGuard } from '../../lib/mobileTouch';
 import {
   getNextThemePreset,
   getThemePresetDefinition,
@@ -97,6 +98,8 @@ export function JumpPaletteModal({
   const [fileHits, setFileHits] = useState<FileSearchMatch[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -352,10 +355,28 @@ export function JumpPaletteModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, entries, selectedIdx]);
 
+  useEffect(() => {
+    if (!open) return;
+    const detachBackdrop = backdropRef.current
+      ? attachBackdropTouchLock(backdropRef.current)
+      : undefined;
+    const detachCard = cardRef.current
+      ? attachTouchScrollGuard(cardRef.current, {
+          verticalScrollSelectors: ['.v3-jump-list'],
+          horizontalScrollSelectors: ['.v3-jump-mode-bar'],
+        })
+      : undefined;
+    return () => {
+      detachBackdrop?.();
+      detachCard?.();
+    };
+  }, [open]);
+
   if (!open) return null;
 
   return (
     <div
+      ref={backdropRef}
       role="dialog"
       aria-label="跳转与命令面板"
       className="v3-modal-backdrop"
@@ -363,7 +384,7 @@ export function JumpPaletteModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="v3-modal-card">
+      <div ref={cardRef} className="v3-modal-card">
         <div className="v3-jump-input-wrap">
           <span style={{ color: 'var(--quiet)', display: 'inline-flex' }}>
             <SearchIcon size={14} />
@@ -443,7 +464,9 @@ export function JumpPaletteModal({
                     key={entry.key}
                     type="button"
                     className={`v3-jump-row ${isActive ? 'selected' : ''}`}
-                    onMouseEnter={() => setSelectedIdx(idx)}
+                    onPointerEnter={(e) => {
+                      if (e.pointerType === 'mouse') setSelectedIdx(idx);
+                    }}
                     onClick={() => executeEntry(entry)}
                   >
                     <span
@@ -486,7 +509,9 @@ export function JumpPaletteModal({
                     key={entry.key}
                     type="button"
                     className={`v3-jump-row ${isActive ? 'selected' : ''}`}
-                    onMouseEnter={() => setSelectedIdx(idx)}
+                    onPointerEnter={(e) => {
+                      if (e.pointerType === 'mouse') setSelectedIdx(idx);
+                    }}
                     onClick={() => executeEntry(entry)}
                   >
                     <span style={{ color: 'var(--dim)', display: 'inline-flex' }}>
@@ -520,7 +545,9 @@ export function JumpPaletteModal({
                     key={entry.key}
                     type="button"
                     className={`v3-jump-row ${isActive ? 'selected' : ''}`}
-                    onMouseEnter={() => setSelectedIdx(idx)}
+                    onPointerEnter={(e) => {
+                      if (e.pointerType === 'mouse') setSelectedIdx(idx);
+                    }}
                     onClick={() => executeEntry(entry)}
                   >
                     <span style={{ color: 'var(--blue)', display: 'inline-flex' }}>
@@ -539,7 +566,9 @@ export function JumpPaletteModal({
                   key={entry.key}
                   type="button"
                   className={`v3-jump-row ${isActive ? 'selected' : ''}`}
-                  onMouseEnter={() => setSelectedIdx(idx)}
+                  onPointerEnter={(e) => {
+                    if (e.pointerType === 'mouse') setSelectedIdx(idx);
+                  }}
                   onClick={() => executeEntry(entry)}
                 >
                   <span style={{ color: 'var(--quiet)', display: 'inline-flex' }}>

@@ -4,7 +4,9 @@ import path from 'node:path';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { BaseBranchPicker } from '../../features/workbench/composer/BaseBranchPicker';
 import { ModelPicker } from '../../features/workbench/composer/ModelPicker';
+import { projectsApi } from '../../lib/api';
 import { AppShell } from './AppShell';
 
 describe('iPhone Safari & mobile responsive layout', () => {
@@ -474,5 +476,68 @@ describe('iPhone Safari & mobile responsive layout', () => {
       root.unmount();
     });
     expect(document.body.classList.contains('v3-model-sheet-open')).toBe(false);
+  });
+
+  it('enforces universal 16px anti-zoom, mobile theme-menu alignment, hidden MessageRail, hover-gated Dharma controls, and BaseBranchPicker mobile bottom sheet', async () => {
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+    const dharmaCss = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8');
+
+    // Universal 16px anti-zoom for all inputs, textareas, and native selects on <= 860px
+    expect(css).toContain("input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']),");
+    expect(css).toContain('textarea,\n  select,');
+    // MessageRail hidden on mobile & theme preset popover aligned inside mobile sidebar drawer
+    expect(css).toContain('.v3-msg-rail {\n    display: none !important;');
+    expect(css).toContain('.v4-rail-theme-picker {\n    position: static !important;');
+    // Scrim background scroll locks & landscape bottom-sheet height expansion
+    expect(css).toContain('body.v3-mobile-overlay-open .v3-timeline-scroll');
+    expect(css).toContain('body.v3-mobile-dock-open .v3-timeline-scroll');
+    expect(css).toContain('@media (max-height: 500px)');
+    // Hover-gated secondary reveal controls across both stylesheets
+    expect(css).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.v3-session-title-wrap:hover \.v3-title-edit-btn \{/);
+    expect(dharmaCss).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.dharma-muyu-root:hover \.dharma-muyu-controls \{/);
+    expect(dharmaCss).toContain('max-height: calc(100dvh - var(--dharma-composer-h, 108px) - 58px - env(safe-area-inset-top, 0px));');
+
+    // BaseBranchPicker portals as mobile bottom sheet at 390px without stealing focus to search input
+    const branchesSpy = vi.spyOn(projectsApi, 'branches').mockResolvedValue({
+      source: 'live',
+      branches: [
+        { name: 'main', isCurrent: true, isRemote: false },
+        { name: 'feat/mobile-polish', isCurrent: false, isRemote: false },
+      ],
+    });
+    const onChangeBranch = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<BaseBranchPicker projectId="p1" value="main" onChange={onChangeBranch} />);
+      await Promise.resolve();
+    });
+
+    const trigger = container.querySelector('.v3-branch-trigger') as HTMLButtonElement;
+    expect(trigger).toBeTruthy();
+    act(() => {
+      trigger.click();
+    });
+
+    const branchSheet = document.body.querySelector('.v3-branch-popover.is-mobile-sheet') as HTMLElement;
+    expect(branchSheet).toBeTruthy();
+    expect(container.querySelector('.v3-branch-popover')).toBeNull();
+    const branchSearch = branchSheet.querySelector('.v3-model-search-input') as HTMLInputElement;
+    expect(document.activeElement).not.toBe(branchSearch);
+
+    const branchRows = Array.from(branchSheet.querySelectorAll('.v3-model-row')) as HTMLButtonElement[];
+    expect(branchRows).toHaveLength(2);
+    act(() => {
+      branchRows[1]!.click();
+    });
+    expect(onChangeBranch).toHaveBeenCalledWith('feat/mobile-polish');
+    expect(document.body.querySelector('.v3-branch-popover.is-mobile-sheet')).toBeNull();
+
+    act(() => {
+      root.unmount();
+    });
+    branchesSpy.mockRestore();
   });
 });

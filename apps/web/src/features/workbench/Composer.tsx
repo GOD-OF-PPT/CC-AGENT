@@ -50,6 +50,7 @@ import {
   EFFORT_LABELS,
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
+import { attachTouchScrollGuard } from '../../lib/mobileTouch';
 import { BaseBranchPicker } from './composer/BaseBranchPicker';
 import {
   ContextUsageRing,
@@ -502,6 +503,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
   const stashWrapRef = useRef<HTMLDivElement | null>(null);
+  const stashPopoverRef = useRef<HTMLDivElement | null>(null);
+  const overflowPopoverRef = useRef<HTMLDivElement | null>(null);
+  const completionPopoverRef = useRef<HTMLDivElement | null>(null);
   const contextConfirmTimerRef = useRef<number | null>(null);
 
   // Prompt history recall state
@@ -573,10 +577,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     };
   }, []);
 
-  // Close multi-slot stash popover on outside click or Escape
+  // Close multi-slot stash popover on outside pointerdown or Escape (iOS Safari compatible)
   useEffect(() => {
     if (!stashMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (stashWrapRef.current && !stashWrapRef.current.contains(e.target as Node)) {
         setStashMenuOpen(false);
       }
@@ -584,11 +588,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') setStashMenuOpen(false);
     };
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onDown);
     window.addEventListener('keydown', onKey);
+    const detachTouch = stashPopoverRef.current
+      ? attachTouchScrollGuard(stashPopoverRef.current, {
+          verticalScrollSelectors: ['.v3-stash-popover-list'],
+        })
+      : undefined;
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('pointerdown', onDown);
       window.removeEventListener('keydown', onKey);
+      detachTouch?.();
     };
   }, [stashMenuOpen]);
 
@@ -612,22 +622,35 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     return () => ro.disconnect();
   }, []);
 
-  // Close narrow overflow popover on outside click or Escape
+  // Close narrow overflow popover on outside pointerdown or Escape (iOS Safari compatible)
   useEffect(() => {
     if (!overflowOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (overflowWrapRef.current && !overflowWrapRef.current.contains(e.target as Node)) {
-        setOverflowOpen(false);
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (overflowWrapRef.current && target && overflowWrapRef.current.contains(target)) {
+        return;
       }
+      // Keep overflow open if user is interacting with a portaled mobile child sheet (e.g. BaseBranchPicker)
+      if (target?.closest('.v3-branch-popover.is-mobile-sheet, .v3-model-sheet-backdrop')) {
+        return;
+      }
+      setOverflowOpen(false);
     };
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') setOverflowOpen(false);
     };
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onDown);
     window.addEventListener('keydown', onKey);
+    const detachTouch = overflowPopoverRef.current
+      ? attachTouchScrollGuard(overflowPopoverRef.current, {
+          verticalScrollSelectors: ['.v3-stash-popover-list', '.v3-branch-list'],
+          allowSelfVerticalScroll: true,
+        })
+      : undefined;
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('pointerdown', onDown);
       window.removeEventListener('keydown', onKey);
+      detachTouch?.();
     };
   }, [overflowOpen]);
 
@@ -868,6 +891,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
     return items;
   }, [atToken, remoteFileHits, workspaceFiles, recentTasks, activeTask]);
+
+  const hasCompletionPopover =
+    slashMatches.length > 0 || dollarSkillMatches.length > 0 || Boolean(atToken && atItems.length > 0);
+
+  // Isolate touch scrolling inside `/`, `$`, `@` completion popovers so overscroll never moves the history timeline
+  useEffect(() => {
+    if (!hasCompletionPopover) return;
+    const el = completionPopoverRef.current;
+    if (!el) return;
+    return attachTouchScrollGuard(el, { allowSelfVerticalScroll: true });
+  }, [hasCompletionPopover, slashMatches.length, dollarSkillMatches.length, atItems.length]);
 
   useEffect(() => {
     setPopoverIdx(0);
@@ -1619,7 +1653,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           {isCompactBar && stashes.length > 0 && <span className="mono">{stashes.length}</span>}
         </button>
         {stashMenuOpen && stashes.length > 0 && (
-          <div className="v3-stash-popover" role="dialog" aria-label="多槽位草稿暂存栈">
+          <div ref={stashPopoverRef} className="v3-stash-popover" role="dialog" aria-label="多槽位草稿暂存栈">
             <div className="v3-stash-popover-head">
               <span>暂存草稿栈 ({stashes.length})</span>
               <button
@@ -1707,15 +1741,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     >
       {/* Floating Dynamic `/` Slash Commands & Local Skills Popover */}
       {slashMatches.length > 0 && (
-        <div className="cc-composer-popover" role="listbox" aria-label="斜杠命令与本地 Skills">
+        <div
+          ref={completionPopoverRef}
+          className="cc-composer-popover"
+          role="listbox"
+          aria-label="斜杠命令与本地 Skills"
+        >
           <div className="cc-popover-head v3-popover-head-bar">
             <span>斜杠命令与本地 Skills ({slashMatches.length}) · Enter / Tab 确认</span>
               <button
                 type="button"
                 className="cc-mini-btn"
                 disabled={skillsRefreshing}
-                onMouseDown={(e) => {
-                  e.preventDefault();
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
                   void handleRefreshSkills();
                 }}
               >
@@ -1728,8 +1767,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               key={`${item.source}:${item.trigger}`}
               type="button"
               className={`cc-popover-row ${idx === popoverIdx ? 'active' : ''}`}
-              onMouseDown={(e) => {
-                e.preventDefault();
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
                 applySlashEntry(item);
               }}
             >
@@ -1749,15 +1788,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
       {/* Floating Dynamic `$` Skills Popover (mid-sentence or start) */}
       {dollarSkillMatches.length > 0 && (
-        <div className="cc-composer-popover" role="listbox" aria-label="插入 Skill Chip">
+        <div
+          ref={completionPopoverRef}
+          className="cc-composer-popover"
+          role="listbox"
+          aria-label="插入 Skill Chip"
+        >
           <div className="cc-popover-head v3-popover-head-bar">
             <span>$ 插入本地 Skill ({dollarSkillMatches.length}) · Enter / Tab 插入 Chip</span>
               <button
                 type="button"
                 className="cc-mini-btn"
                 disabled={skillsRefreshing}
-                onMouseDown={(e) => {
-                  e.preventDefault();
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
                   void handleRefreshSkills();
                 }}
               >
@@ -1770,8 +1814,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               key={`dollar:${item.source}:${item.name}`}
               type="button"
               className={`cc-popover-row ${idx === popoverIdx ? 'active' : ''}`}
-              onMouseDown={(e) => {
-                e.preventDefault();
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
                 applySkillChip(item);
               }}
             >
@@ -1791,7 +1835,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
       {/* Floating Live `@` Workspace Folders, Files & Recent Threads Popover */}
       {atToken && atItems.length > 0 && (
-        <div className="cc-composer-popover" role="listbox" aria-label="检索工作区目录、文件与会话">
+        <div
+          ref={completionPopoverRef}
+          className="cc-composer-popover"
+          role="listbox"
+          aria-label="检索工作区目录、文件与会话"
+        >
           <div className="cc-popover-head">
             @ 引用目录、文件与会话 ({atItems.length}) · Enter / Tab 插入 Chip
           </div>
@@ -1800,8 +1849,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               key={item.id}
               type="button"
               className={`cc-popover-row ${idx === popoverIdx ? 'active' : ''}`}
-              onMouseDown={(e) => {
-                e.preventDefault();
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
                 applyAtMention(item);
               }}
             >
@@ -2342,7 +2391,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 …
               </button>
               {overflowOpen && (
-                <div className="v3-overflow-popover" role="dialog" aria-label="更多发送选项">
+                <div ref={overflowPopoverRef} className="v3-overflow-popover" role="dialog" aria-label="更多发送选项">
                   {isNarrowBar && <div className="v3-overflow-grid">{secondaryControls}</div>}
                   <div className={isNarrowBar ? 'v3-overflow-tools' : 'v3-overflow-tools no-border'}>
                     {inlineToolButtons}

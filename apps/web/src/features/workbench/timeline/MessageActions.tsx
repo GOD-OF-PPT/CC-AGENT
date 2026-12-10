@@ -72,16 +72,16 @@ export function UserMessageActions({
         setConfirmOpen(false);
       }
     };
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (rewindWrapRef.current && !rewindWrapRef.current.contains(e.target as Node)) {
         setConfirmOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
-    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('pointerdown', onPointerDown);
     return () => {
       window.removeEventListener('keydown', onKey);
-      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('pointerdown', onPointerDown);
     };
   }, [confirmOpen]);
 

@@ -110,8 +110,14 @@ export function MessageRail({
             type="button"
             className={`v3-msg-rail-tick ${isLit ? 'active' : ''}`}
             aria-label={ariaLabel}
-            onMouseEnter={(e) => showPreview(item, e.currentTarget)}
-            onFocus={(e) => showPreview(item, e.currentTarget)}
+            onPointerEnter={(e) => {
+              if (e.pointerType === 'mouse') showPreview(item, e.currentTarget);
+            }}
+            onFocus={(e) => {
+              if (typeof window === 'undefined' || window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) {
+                showPreview(item, e.currentTarget);
+              }
+            }}
             onBlur={() => setHovered(null)}
             onKeyDown={(e) => {
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {

@@ -606,7 +606,7 @@
 }
 
 .dharma-muyu-root.is-reader-open {
-  z-index: 32;
+  z-index: 56;
 }
 
 .dharma-muyu-root.is-lifted {
@@ -817,8 +817,14 @@
   transition: opacity 160ms ease, transform 160ms ease;
 }
 
-.dharma-muyu-root:hover .dharma-muyu-controls,
-.dharma-muyu-root:focus-within .dharma-muyu-controls,
+@media (hover: hover) and (pointer: fine) {
+  .dharma-muyu-root:hover .dharma-muyu-controls {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+}
+
 .dharma-muyu-root.is-reader-open .dharma-muyu-controls {
   opacity: 1;
   transform: translateY(0);
@@ -1050,6 +1056,11 @@
   bottom: 138px;
   width: 392px;
   max-width: calc(100vw - 36px);
+  max-height: calc(100dvh - 160px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
   background: var(--raised);
   border: 1px solid var(--accent-border);
   border-radius: 9px;
@@ -1139,6 +1150,9 @@
 .dharma-sp-passage {
   max-height: 138px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
   padding: 9px 11px;
   border-radius: 6px;
   background: var(--bg);
@@ -1514,6 +1528,43 @@
     bottom: calc(var(--dharma-composer-h, 108px) + 4px);
     width: auto;
     max-width: none;
+    max-height: calc(100dvh - var(--dharma-composer-h, 108px) - 58px - env(safe-area-inset-top, 0px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .dharma-muyu-stage-btn,
+  .dharma-chapter-seal,
+  .dharma-sp-close,
+  .dharma-sp-ch-btn,
+  .dharma-sp-voice-btn,
+  .dharma-sp-chip,
+  .dharma-muyu-ctrl-btn {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .dharma-muyu-ctrl-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .dharma-sp-close {
+    width: 32px;
+    height: 32px;
+  }
+
+  .dharma-sp-ch-btn {
+    min-height: 30px;
+    font-size: 11px;
+  }
+
+  .dharma-sp-chip,
+  .dharma-sp-voice-btn {
+    min-height: 32px;
   }
 }
 

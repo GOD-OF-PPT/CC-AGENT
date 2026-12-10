@@ -13,6 +13,7 @@ import {
   isDharmaLightTheme,
   type ThemePreset,
 } from '../../lib/theme';
+import { attachBackdropTouchLock } from '../../lib/mobileTouch';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
 import { ThreadSidebar } from '../../features/workbench/ThreadSidebar';
 import type {
@@ -187,6 +188,7 @@ export function AppShell({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const hostMenuRef = useRef<HTMLDivElement | null>(null);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
+  const mobileScrimRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -231,7 +233,7 @@ export function AppShell({
   // Close header/footer popovers on outside click / Escape
   useEffect(() => {
     if (!hostMenuOpen && !themeMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (hostMenuOpen && hostMenuRef.current && !hostMenuRef.current.contains(e.target as Node)) {
         setHostMenuOpen(false);
       }
@@ -245,13 +247,27 @@ export function AppShell({
         setThemeMenuOpen(false);
       }
     };
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onDown);
     window.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('pointerdown', onDown);
       window.removeEventListener('keydown', onKey);
     };
   }, [hostMenuOpen, themeMenuOpen]);
+
+  // Lock background timeline touch scrolling while mobile sidebar drawer is open
+  useEffect(() => {
+    const mobileDrawerOpen = isMobileViewport && !sidebarCollapsed;
+    if (!mobileDrawerOpen || typeof document === 'undefined') return;
+    document.body.classList.add('v3-mobile-overlay-open');
+    const detachScrim = mobileScrimRef.current
+      ? attachBackdropTouchLock(mobileScrimRef.current)
+      : undefined;
+    return () => {
+      document.body.classList.remove('v3-mobile-overlay-open');
+      detachScrim?.();
+    };
+  }, [isMobileViewport, sidebarCollapsed]);
 
   function handleSidebarWidthChange(nextW: number) {
     setSidebarWidth(nextW);
@@ -698,6 +714,7 @@ export function AppShell({
       <div className="v3-body">
         {isMobileViewport && !sidebarCollapsed && (
           <div
+            ref={mobileScrimRef}
             className="v4-mobile-drawer-scrim"
             aria-hidden="true"
             onClick={toggleSidebar}

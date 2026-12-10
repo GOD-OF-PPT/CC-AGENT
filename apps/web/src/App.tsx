@@ -1410,6 +1410,15 @@ export function App() {
           workspaceCommandRequest={workspaceCommandReq}
           onConsumeWorkspaceCommand={handleConsumeWorkspaceCommand}
           onRenameSession={handleRenameSession}
+          activeSessionItem={
+            selection.kind === 'new'
+              ? null
+              : unifiedSessions.find(
+                  (s) => s.kind === selection.kind && s.id === selection.id,
+                ) ?? null
+          }
+          onTogglePinSession={handleTogglePin}
+          onToggleSettleSession={handleToggleSettle}
           worktreeProgressByTask={worktreeProgressByTask}
           onClearWorktreeProgress={(tid) =>
             setWorktreeProgressByTask((prev) => {

@@ -8,6 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import type { DharmaVariant } from '../../lib/theme';
+import { attachTouchScrollGuard } from '../../lib/mobileTouch';
 import {
   DHARMA_VOICE_ENABLED_KEY,
   DHARMA_VOICE_ID_KEY,
@@ -687,7 +688,7 @@ export function DharmaWoodenFishWidget({
   // Close Sutra Scroll Reader popover on outside click or Escape
   useEffect(() => {
     if (!readerOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setReaderOpen(false);
       }
@@ -697,11 +698,19 @@ export function DharmaWoodenFishWidget({
         setReaderOpen(false);
       }
     };
-    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
+    const popoverEl = rootRef.current?.querySelector<HTMLElement>('.dharma-sutra-popover') ?? null;
+    const detachTouch = popoverEl
+      ? attachTouchScrollGuard(popoverEl, {
+          verticalScrollSelectors: ['.dharma-sp-passage'],
+          allowSelfVerticalScroll: true,
+        })
+      : undefined;
     return () => {
-      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
+      detachTouch?.();
     };
   }, [readerOpen]);
 

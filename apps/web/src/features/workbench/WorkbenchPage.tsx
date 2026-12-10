@@ -23,11 +23,14 @@ import {
   LayersIcon,
   MoreHorizontalIcon,
   PanelRightIcon,
+  PinIcon,
   RefreshIcon,
+  ReplyIcon,
   RewindIcon,
   SlidersIcon,
   TerminalIcon,
 } from '../../components/ui/icons';
+import { attachBackdropTouchLock } from '../../lib/mobileTouch';
 import { DharmaLotusBuddhaBackdrop } from '../../components/dharma/DharmaLotusBuddhaBackdrop';
 import { DharmaWoodenFishWidget } from '../../components/dharma/DharmaWoodenFishWidget';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
@@ -82,7 +85,11 @@ import {
   TIMELINE_VIEW_OPTIONS,
   type TimelineViewMode,
 } from './ConversationTimeline';
-import { matchExternalToProject, type WorkbenchSelection } from './sessionGrouping';
+import {
+  matchExternalToProject,
+  type UnifiedSessionItem,
+  type WorkbenchSelection,
+} from './sessionGrouping';
 import {
   formatFileRangeChip,
   WorkspaceInspectorDock,
@@ -244,6 +251,9 @@ interface WorkbenchPageProps {
     item: { kind: 'task' | 'external'; id: string; key: string; title: string },
     nextTitle: string,
   ) => void;
+  activeSessionItem?: UnifiedSessionItem | null;
+  onTogglePinSession?: (item: UnifiedSessionItem) => void;
+  onToggleSettleSession?: (item: UnifiedSessionItem) => void;
   worktreeProgressByTask?: Record<string, WorktreeSetupProgressItem>;
   onClearWorktreeProgress?: (taskId: string) => void;
   selectedHostId: string | null;
@@ -284,6 +294,9 @@ export function WorkbenchPage({
   workspaceCommandRequest = null,
   onConsumeWorkspaceCommand,
   onRenameSession,
+  activeSessionItem = null,
+  onTogglePinSession,
+  onToggleSettleSession,
   worktreeProgressByTask = {},
   onClearWorktreeProgress,
   selectedHostId,
@@ -357,6 +370,7 @@ export function WorkbenchPage({
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const centerPaneRef = useRef<HTMLElement | null>(null);
   const composerAreaRef = useRef<HTMLDivElement | null>(null);
+  const mobileDockScrimRef = useRef<HTMLDivElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const composerApiRef = useRef<ComposerHandle | null>(null);
@@ -525,10 +539,10 @@ export function WorkbenchPage({
     onConsumeWorkspaceCommand?.();
   }, [workspaceCommandRequest, threadDraftKey, draftOwnerKey, onConsumeWorkspaceCommand]);
 
-  // Close session header popovers on outside click or Escape
+  // Close session header popovers on outside pointerdown or Escape (iOS Safari compatible)
   useEffect(() => {
     if (!headerMoreOpen && !viewFilterOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (headerMoreOpen && headerMoreRef.current && !headerMoreRef.current.contains(e.target as Node)) {
         setHeaderMoreOpen(false);
       }
@@ -543,13 +557,26 @@ export function WorkbenchPage({
         setViewFilterOpen(false);
       }
     };
-    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKey);
     };
   }, [headerMoreOpen, viewFilterOpen]);
+
+  // Lock background timeline touch scrolling when mobile slide-over Inspector Dock is open (<= 920px)
+  useEffect(() => {
+    if (!inspectorOpen || typeof window === 'undefined' || window.innerWidth > 920) return;
+    document.body.classList.add('v3-mobile-dock-open');
+    const detachScrim = mobileDockScrimRef.current
+      ? attachBackdropTouchLock(mobileDockScrimRef.current)
+      : undefined;
+    return () => {
+      document.body.classList.remove('v3-mobile-dock-open');
+      detachScrim?.();
+    };
+  }, [inspectorOpen]);
 
   const selectedExternal = useMemo(
     () =>
@@ -2201,6 +2228,58 @@ export function WorkbenchPage({
                   </button>
                   {headerMoreOpen && (
                     <div className="v3-session-more-menu" role="menu">
+                      {onRenameSession && (
+                        <button
+                          type="button"
+                          className="v3-session-more-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setHeaderMoreOpen(false);
+                            setHeaderTitleDraft(activeTask.title);
+                            setEditingHeaderTitle(true);
+                          }}
+                        >
+                          <EditPenIcon size={13} />
+                          <span>重命名会话</span>
+                        </button>
+                      )}
+                      {activeSessionItem && onTogglePinSession && (
+                        <button
+                          type="button"
+                          className="v3-session-more-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setHeaderMoreOpen(false);
+                            onTogglePinSession(activeSessionItem);
+                          }}
+                        >
+                          <PinIcon size={13} filled={activeSessionItem.pinned} />
+                          <span>{activeSessionItem.pinned ? '取消置顶' : '置顶会话'}</span>
+                        </button>
+                      )}
+                      {activeSessionItem && onToggleSettleSession && (
+                        <button
+                          type="button"
+                          className="v3-session-more-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setHeaderMoreOpen(false);
+                            onToggleSettleSession(activeSessionItem);
+                          }}
+                        >
+                          {activeSessionItem.lifecycleState === 'settled' ? (
+                            <ReplyIcon size={13} />
+                          ) : (
+                            <CheckIcon size={13} />
+                          )}
+                          <span>
+                            {activeSessionItem.lifecycleState === 'settled' ? '恢复到活跃' : '结案归档'}
+                          </span>
+                        </button>
+                      )}
+                      {(onRenameSession || (activeSessionItem && (onTogglePinSession || onToggleSettleSession))) && (
+                        <div className="v3-session-more-sep" />
+                      )}
                       <button
                         type="button"
                         className="v3-session-more-item"
@@ -2533,6 +2612,58 @@ export function WorkbenchPage({
                       </button>
                       {headerMoreOpen && (
                         <div className="v3-session-more-menu" role="menu">
+                          {onRenameSession && (
+                            <button
+                              type="button"
+                              className="v3-session-more-item"
+                              role="menuitem"
+                              onClick={() => {
+                                setHeaderMoreOpen(false);
+                                setHeaderTitleDraft(displayTitle);
+                                setEditingHeaderTitle(true);
+                              }}
+                            >
+                              <EditPenIcon size={13} />
+                              <span>重命名会话</span>
+                            </button>
+                          )}
+                          {activeSessionItem && onTogglePinSession && (
+                            <button
+                              type="button"
+                              className="v3-session-more-item"
+                              role="menuitem"
+                              onClick={() => {
+                                setHeaderMoreOpen(false);
+                                onTogglePinSession(activeSessionItem);
+                              }}
+                            >
+                              <PinIcon size={13} filled={activeSessionItem.pinned} />
+                              <span>{activeSessionItem.pinned ? '取消置顶' : '置顶会话'}</span>
+                            </button>
+                          )}
+                          {activeSessionItem && onToggleSettleSession && (
+                            <button
+                              type="button"
+                              className="v3-session-more-item"
+                              role="menuitem"
+                              onClick={() => {
+                                setHeaderMoreOpen(false);
+                                onToggleSettleSession(activeSessionItem);
+                              }}
+                            >
+                              {activeSessionItem.lifecycleState === 'settled' ? (
+                                <ReplyIcon size={13} />
+                              ) : (
+                                <CheckIcon size={13} />
+                              )}
+                              <span>
+                                {activeSessionItem.lifecycleState === 'settled' ? '恢复到活跃' : '结案归档'}
+                              </span>
+                            </button>
+                          )}
+                          {(onRenameSession || (activeSessionItem && (onTogglePinSession || onToggleSettleSession))) && (
+                            <div className="v3-session-more-sep" />
+                          )}
                           <button
                             type="button"
                             className="v3-session-more-item"
@@ -2826,6 +2957,7 @@ export function WorkbenchPage({
       {/* Mobile Slide-Over Backdrop Scrim for Right Inspector Dock */}
       {inspectorOpen && (
         <div
+          ref={mobileDockScrimRef}
           className="v4-mobile-dock-scrim"
           aria-hidden="true"
           onClick={() => setInspectorOpen(false)}
