@@ -12812,6 +12812,23 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
     min-height: 44px !important;
     width: 44px;
     height: 44px;
+    padding: 5px !important;
+    background-clip: content-box !important;
+    border-radius: 13px !important;
+  }
+
+  .v4-collapsed-rail-bar .v4-rail-icon-btn svg,
+  .cc-session-bar-right .v4-header-ghost-btn:not(.mono) svg,
+  .cc-session-bar-right .v3-session-more-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .cc-session-bar-right .v4-header-ghost-btn:not(.mono),
+  .cc-session-bar-right .v3-session-more-btn {
+    padding: 5px !important;
+    background-clip: content-box !important;
+    border-radius: 13px !important;
   }
 
   .v3-search-box {

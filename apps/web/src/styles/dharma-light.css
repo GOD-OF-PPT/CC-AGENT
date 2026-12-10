@@ -1447,10 +1447,10 @@
     transition: bottom 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  /* Lift sutra chapter seal & verse cleanly above the 44px touch control strip when revealed */
+  /* Lift sutra chapter seal & verse cleanly above the 30px touch control strip when revealed */
   .dharma-muyu-root.is-controls-open .dharma-sutra-plume,
   .dharma-muyu-root.is-lifted.is-controls-open .dharma-sutra-plume {
-    bottom: 126px;
+    bottom: 112px;
   }
 
   .dharma-muyu-root .dharma-incense-smoke,
@@ -1539,7 +1539,7 @@
   .dharma-muyu-controls {
     bottom: 74px;
     right: 0;
-    gap: 6px;
+    gap: 8px;
   }
 
   .dharma-muyu-controls.is-controls-align-left {
@@ -1587,26 +1587,55 @@
   }
 
   .dharma-muyu-pill {
-    min-height: 44px;
+    position: relative;
+    height: 32px;
+    min-height: 32px;
     padding: 0 12px;
+    font-size: 11.5px;
+  }
+
+  .dharma-muyu-pill::before {
+    content: '';
+    position: absolute;
+    inset: -6px 0;
   }
 
   .dharma-chapter-seal {
-    min-height: 44px;
-    padding: 6px 10px !important;
+    position: relative;
+    min-height: 24px;
+    padding: 2px 9px !important;
+    font-size: 10.5px;
     display: inline-flex;
     align-items: center;
   }
 
-  .dharma-muyu-ctrl-btn,
-  .dharma-sp-close {
-    width: 44px;
-    height: 44px;
+  .dharma-chapter-seal::before {
+    content: '';
+    position: absolute;
+    inset: -8px -4px;
+  }
+
+  /* Keep wooden-fish top micro-controls visually proportional to the 76x72px monk while preserving an expanded touch hit area */
+  .dharma-muyu-ctrl-btn {
+    position: relative;
+    width: 30px;
+    height: 30px;
+  }
+
+  .dharma-muyu-ctrl-btn::before {
+    content: '';
+    position: absolute;
+    inset: -6px -4px;
   }
 
   .dharma-muyu-ctrl-btn svg {
-    width: 16px;
-    height: 16px;
+    width: 13px;
+    height: 13px;
+  }
+
+  .dharma-sp-close {
+    width: 40px;
+    height: 40px;
   }
 
   .dharma-sp-ch-btn {
@@ -1640,7 +1669,7 @@
 
 @media (min-width: 641px) and (pointer: coarse) {
   .dharma-muyu-root.is-controls-open .dharma-sutra-plume {
-    bottom: 164px;
+    bottom: 148px;
   }
 }
 
