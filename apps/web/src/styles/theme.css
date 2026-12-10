@@ -602,17 +602,39 @@ pre,
 }
 
 .cc-brand-mark {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  background: var(--bluewash);
-  border: 1px solid var(--blueborder);
-  color: var(--blue);
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 8.5px;
+  background: #2f544f;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-weight: 700;
-  font-size: 13px;
+  flex-shrink: 0;
+  box-shadow:
+    0 2px 5px rgba(15, 34, 31, 0.24),
+    0 4px 12px rgba(15, 34, 31, 0.14);
+}
+
+.cc-brand-mark::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  pointer-events: none;
+}
+
+.cc-brand-mark-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
 }
 
 .cc-login-title {
@@ -3705,6 +3727,119 @@ pre,
   color: var(--ink);
   box-shadow: var(--shadow-floating);
   font-size: 12.5px;
+}
+
+/* Right-side Remote Host Offline / Recovery Notifications */
+@keyframes v3-host-notify-in {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.v3-host-notify-stack {
+  position: fixed;
+  top: max(16px, env(safe-area-inset-top, 0px));
+  right: max(16px, env(safe-area-inset-right, 0px));
+  z-index: 230;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(360px, calc(100vw - 24px));
+  pointer-events: none;
+}
+
+.v3-host-notify-card {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px 11px 14px;
+  border-radius: 10px;
+  background: var(--raised);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--red);
+  box-shadow: var(--shadow-floating);
+  animation: v3-host-notify-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.v3-host-notify-card.is-offline {
+  border-left-color: var(--red);
+}
+
+.v3-host-notify-card.is-recovered {
+  border-left-color: var(--green);
+}
+
+.v3-host-notify-icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+}
+
+.v3-host-notify-card.is-offline .v3-host-notify-icon {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+
+.v3-host-notify-card.is-recovered .v3-host-notify-icon {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+}
+
+.v3-host-notify-body {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.v3-host-notify-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.v3-host-notify-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.3;
+}
+
+.v3-host-notify-time {
+  font-size: 11px;
+  color: var(--quiet);
+  flex-shrink: 0;
+}
+
+.v3-host-notify-desc {
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
+.v3-host-notify-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.v3-host-notify-close {
+  margin: -2px -4px 0 0;
 }
 
 /* Responsive Mobile / PWA Drawer */
@@ -8095,16 +8230,47 @@ body,
 }
 
 .v4-brand-mark {
-  width: 24px;
-  height: 24px;
+  position: relative;
+  width: 28px;
+  height: 28px;
   border-radius: 7px;
-  background: var(--primary);
-  color: var(--on-primary);
+  background: #2f544f;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  box-shadow: var(--shadow-xs);
+  box-shadow:
+    0 1px 2px rgba(15, 34, 31, 0.24),
+    0 2px 6px rgba(15, 34, 31, 0.14);
   flex-shrink: 0;
+  transition: transform 160ms ease, box-shadow 160ms ease;
+}
+
+.v4-brand-mark::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  pointer-events: none;
+}
+
+.v4-brand-btn:hover .v4-brand-mark {
+  transform: translateY(-0.5px);
+  box-shadow:
+    0 2px 4px rgba(15, 34, 31, 0.28),
+    0 4px 10px rgba(15, 34, 31, 0.16);
+}
+
+.v4-brand-mark-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
 }
 
 .v4-brand-title {
@@ -10147,15 +10313,14 @@ select.cc-input.v4-kanban-select {
   font-variant-numeric: tabular-nums;
 }
 
-/* Cinnabar square seal-stamp brand emblem (朱文方印) & primary CTA */
+/* Ru-kiln celadon lotus brand emblem (汝瓷莲印) & primary CTA */
 [data-theme='light'] .v4-brand-mark,
 .light .v4-brand-mark {
-  border-radius: 4px;
-  background: #b83b2b;
-  color: #fffdf7;
+  border-radius: 7px;
+  background: #2f544f;
   box-shadow:
-    inset 0 0 0 1.5px rgba(255, 250, 240, 0.46),
-    0 1px 3px rgba(140, 36, 22, 0.24);
+    0 1px 2px rgba(22, 48, 44, 0.20),
+    0 2px 6px rgba(22, 48, 44, 0.14);
 }
 
 [data-theme='light'] .cc-btn-primary,
@@ -10581,12 +10746,13 @@ select.cc-input.v4-kanban-select {
 
 [data-theme-preset='monochrome'] .v4-brand-mark,
 [data-theme-preset='monochrome'][data-theme='light'] .v4-brand-mark {
-  width: 22px;
-  height: 22px;
-  border-radius: 4px;
-  background: var(--primary);
-  color: var(--on-primary);
-  box-shadow: var(--shadow-xs);
+  width: 26px;
+  height: 26px;
+  border-radius: 6.5px;
+  background: #2f544f;
+  box-shadow:
+    0 1px 2px rgba(15, 34, 31, 0.22),
+    0 2px 5px rgba(15, 34, 31, 0.12);
 }
 
 [data-theme-preset='monochrome'] .cc-btn-primary,
@@ -11058,9 +11224,8 @@ select.cc-input.v4-kanban-select {
 }
 
 [data-theme-preset='monochrome'] .cc-brand-mark {
-  border-radius: 4px;
-  background: var(--primary);
-  color: var(--on-primary);
+  border-radius: 8px;
+  background: #2f544f;
 }
 
 /* Timeline Backward History Pagination Bar */

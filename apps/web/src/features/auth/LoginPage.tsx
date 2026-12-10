@@ -137,7 +137,16 @@ export function LoginPage({
       <div className="cc-login-wrap">
         <div className="cc-login-box" style={{ maxWidth: 440 }}>
           <div className="cc-login-brand">
-            <div className="cc-brand-mark">CC</div>
+            <div className="cc-brand-mark" data-brand-emblem="ru-kiln-lotus-seal">
+              <img
+                src="/icons/icon-192.v2.png"
+                alt=""
+                width={34}
+                height={34}
+                className="cc-brand-mark-img"
+                draggable={false}
+              />
+            </div>
             <div>
               <h1 className="cc-login-title">保存一次性恢复码</h1>
               <p className="cc-login-sub" style={{ margin: 0 }}>
@@ -183,7 +192,16 @@ export function LoginPage({
 
       <div className="cc-login-box" style={{ maxWidth: bootstrapped ? 380 : 440 }}>
         <div className="cc-login-brand">
-          <div className="cc-brand-mark">CC</div>
+          <div className="cc-brand-mark" data-brand-emblem="ru-kiln-lotus-seal">
+            <img
+              src="/icons/icon-192.v2.png"
+              alt=""
+              width={34}
+              height={34}
+              className="cc-brand-mark-img"
+              draggable={false}
+            />
+          </div>
           <div>
             <h1 className="cc-login-title">CC-AGENT</h1>
             <p className="cc-login-sub" style={{ margin: 0 }}>

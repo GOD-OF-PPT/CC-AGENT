@@ -256,7 +256,7 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
       fallbackBtn.click();
     });
     expect(onToggleThemePreset).toHaveBeenCalledTimes(1);
-    expect(container.querySelector('.v4-brand-mark svg rect')).toBeTruthy();
+    expect(container.querySelector('.v4-brand-mark[data-brand-emblem="ru-kiln-lotus-seal"] img[src="/icons/icon-192.v2.png"]')).toBeTruthy();
 
     act(() => {
       root.unmount();

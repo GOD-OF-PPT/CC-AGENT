@@ -24,14 +24,11 @@ import {
   CheckIcon,
   ChevronDownIcon,
   ClockIcon,
-  CodeBracketsIcon,
   ContrastIcon,
-  DharmaWheelSealIcon,
   KanbanIcon,
   LogoutIcon,
   MoonIcon,
   PlusIcon,
-  PrecisionBrandIcon,
   RefreshIcon,
   SearchIcon,
   ServerIcon,
@@ -296,14 +293,15 @@ export function AppShell({
           }}
           title="CC-AGENT 主工作台"
         >
-          <span className="v4-brand-mark">
-            {themePreset === 'monochrome' ? (
-              <PrecisionBrandIcon size={13} />
-            ) : isDharmaLightTheme(theme, themePreset) ? (
-              <DharmaWheelSealIcon size={14} />
-            ) : (
-              <CodeBracketsIcon size={13} />
-            )}
+          <span className="v4-brand-mark" data-brand-emblem="ru-kiln-lotus-seal">
+            <img
+              src="/icons/icon-192.v2.png"
+              alt=""
+              width={28}
+              height={28}
+              className="v4-brand-mark-img"
+              draggable={false}
+            />
           </span>
           <span className="v4-brand-title-wrap">
             <span className="v4-brand-title">CC-AGENT</span>

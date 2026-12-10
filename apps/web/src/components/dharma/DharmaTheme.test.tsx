@@ -243,7 +243,7 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
       onLogout: vi.fn(),
     };
 
-    // Scheme A (classic + light) => Dharma Wheel Seal icon
+    // Scheme A (classic + light) => Ru-kiln Lotus Seal brand mark + Dunhuang subtitle
     act(() => {
       root.render(
         <AppShell {...baseProps} theme="light" themePreset="classic">
@@ -251,9 +251,10 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
         </AppShell>,
       );
     });
-    expect(container.querySelector('.v4-brand-mark [data-icon="dharma-wheel-seal"]')).toBeTruthy();
+    expect(container.querySelector('.v4-brand-mark[data-brand-emblem="ru-kiln-lotus-seal"] img[src="/icons/icon-192.v2.png"]')).toBeTruthy();
+    expect(container.querySelector('.dharma-brand-subtitle')?.textContent).toContain('敦煌金泥');
 
-    // Scheme B (song_zen + light) => Dharma Wheel Seal icon + Song Zen subtitle
+    // Scheme B (song_zen + light) => Ru-kiln Lotus Seal brand mark + Song Zen subtitle
     act(() => {
       root.render(
         <AppShell {...baseProps} theme="light" themePreset="song_zen">
@@ -261,10 +262,10 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
         </AppShell>,
       );
     });
-    expect(container.querySelector('.v4-brand-mark [data-icon="dharma-wheel-seal"]')).toBeTruthy();
+    expect(container.querySelector('.v4-brand-mark[data-brand-emblem="ru-kiln-lotus-seal"] img[src="/icons/icon-192.v2.png"]')).toBeTruthy();
     expect(container.querySelector('.dharma-brand-subtitle')?.textContent).toContain('宋韵禅院');
 
-    // Dark mode (classic or song_zen) => no Dharma Wheel Seal
+    // Dark mode (classic or song_zen) => unified Ru-kiln Lotus Seal, no Dharma light subtitle
     act(() => {
       root.render(
         <AppShell {...baseProps} theme="dark" themePreset="song_zen">
@@ -272,9 +273,10 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
         </AppShell>,
       );
     });
-    expect(container.querySelector('.v4-brand-mark [data-icon="dharma-wheel-seal"]')).toBeNull();
+    expect(container.querySelector('.v4-brand-mark[data-brand-emblem="ru-kiln-lotus-seal"] img[src="/icons/icon-192.v2.png"]')).toBeTruthy();
+    expect(container.querySelector('.dharma-brand-subtitle')).toBeNull();
 
-    // Monochrome + light => Precision brand mark, no Dharma Wheel Seal
+    // Monochrome + light => unified Ru-kiln Lotus Seal, no Dharma light subtitle
     act(() => {
       root.render(
         <AppShell {...baseProps} theme="light" themePreset="monochrome">
@@ -282,8 +284,8 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
         </AppShell>,
       );
     });
-    expect(container.querySelector('.v4-brand-mark [data-icon="dharma-wheel-seal"]')).toBeNull();
-    expect(container.querySelector('.v4-brand-mark svg rect')).toBeTruthy();
+    expect(container.querySelector('.v4-brand-mark[data-brand-emblem="ru-kiln-lotus-seal"] img[src="/icons/icon-192.v2.png"]')).toBeTruthy();
+    expect(container.querySelector('.dharma-brand-subtitle')).toBeNull();
 
     act(() => {
       root.unmount();
