@@ -7,6 +7,11 @@ import type {
 } from '@cc-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell } from './components/layout/AppShell';
+import {
+  HostOfflineNotifications,
+  reconcileHostNotifications,
+  type HostNotificationItem,
+} from './components/ui/HostOfflineNotifications';
 import { CloseIcon } from './components/ui/icons';
 import { Button } from './components/ui/primitives';
 import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
@@ -268,6 +273,78 @@ export function App() {
     }
     hostOnlineByIdRef.current = next;
   }, [hosts]);
+
+  const [hostNotifications, setHostNotifications] = useState<HostNotificationItem[]>([]);
+  const hostNotificationsRef = useRef<HostNotificationItem[]>([]);
+  const notifyHostOnlineByIdRef = useRef<Map<string, boolean>>(new Map());
+  const dismissedOfflineHostIdsRef = useRef<Set<string>>(new Set());
+  const hostRecoveryTimersRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    if (!user) {
+      for (const timerId of hostRecoveryTimersRef.current.values()) {
+        window.clearTimeout(timerId);
+      }
+      hostRecoveryTimersRef.current.clear();
+      notifyHostOnlineByIdRef.current = new Map();
+      dismissedOfflineHostIdsRef.current = new Set();
+      hostNotificationsRef.current = [];
+      setHostNotifications([]);
+      return;
+    }
+    if (hosts.length === 0) return;
+
+    const nowIso = new Date().toISOString();
+    const res = reconcileHostNotifications(
+      hostNotificationsRef.current,
+      hosts,
+      notifyHostOnlineByIdRef.current,
+      dismissedOfflineHostIdsRef.current,
+      nowIso,
+    );
+    notifyHostOnlineByIdRef.current = res.nextOnlineById;
+    dismissedOfflineHostIdsRef.current = res.nextDismissedOfflineIds;
+    hostNotificationsRef.current = res.notifications;
+    setHostNotifications(res.notifications);
+
+    for (const recId of res.recoveredIds) {
+      const existing = hostRecoveryTimersRef.current.get(recId);
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+      }
+      const timerId = window.setTimeout(() => {
+        hostRecoveryTimersRef.current.delete(recId);
+        const nextList = hostNotificationsRef.current.filter((item) => item.id !== recId);
+        hostNotificationsRef.current = nextList;
+        setHostNotifications(nextList);
+      }, 4500);
+      hostRecoveryTimersRef.current.set(recId, timerId);
+    }
+  }, [hosts, user]);
+
+  useEffect(
+    () => () => {
+      for (const timerId of hostRecoveryTimersRef.current.values()) {
+        window.clearTimeout(timerId);
+      }
+      hostRecoveryTimersRef.current.clear();
+    },
+    [],
+  );
+
+  const handleDismissHostNotification = useCallback((item: HostNotificationItem) => {
+    if (item.kind === 'offline') {
+      dismissedOfflineHostIdsRef.current.add(item.hostId);
+    }
+    const timerId = hostRecoveryTimersRef.current.get(item.id);
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+      hostRecoveryTimersRef.current.delete(item.id);
+    }
+    const nextList = hostNotificationsRef.current.filter((n) => n.id !== item.id);
+    hostNotificationsRef.current = nextList;
+    setHostNotifications(nextList);
+  }, []);
 
   const unifiedSessions = useMemo(
     () =>
@@ -1631,6 +1708,16 @@ export function App() {
           </div>
         </div>
       )}
+
+      {/* Right-side Remote Host Offline / Recovery Notifications */}
+      <HostOfflineNotifications
+        notifications={hostNotifications}
+        onDismiss={handleDismissHostNotification}
+        onOpenHostSettings={() => {
+          setSettingsTab('hosts');
+          setSettingsOpen(true);
+        }}
+      />
 
       {/* 5-second Undo Toast Host */}
       {undoToast && (

@@ -1,0 +1,201 @@
+import { AlertCircleIcon, CheckIcon, CloseIcon } from './icons';
+import { Button } from './primitives';
+
+export interface HostStatusSnapshot {
+  id: string;
+  name: string;
+  online: boolean;
+  lastSeenAt?: string | null;
+  revokedAt?: string | null;
+}
+
+export interface HostNotificationItem {
+  id: string;
+  hostId: string;
+  hostName: string;
+  kind: 'offline' | 'recovered';
+  detectedAt: string;
+  lastSeenAt?: string | null;
+}
+
+export interface ReconcileHostNotificationsResult {
+  notifications: HostNotificationItem[];
+  nextOnlineById: Map<string, boolean>;
+  nextDismissedOfflineIds: Set<string>;
+  recoveredIds: string[];
+}
+
+/**
+ * Pure state transition helper that compares incoming host status snapshots against
+ * previous online state and emits/updates right-side disconnect & recovery notifications:
+ * - Initial load with a non-revoked offline host -> emits an offline notification once.
+ * - Live `online: true -> false` transition -> clears any prior dismissal and emits offline notification.
+ * - `online: false -> true` transition -> clears offline alert and emits a transient recovery notice.
+ * - Revoked hosts -> cleared and never alert.
+ */
+export function reconcileHostNotifications(
+  prevNotifications: readonly HostNotificationItem[],
+  nextHosts: readonly HostStatusSnapshot[],
+  prevOnlineById: ReadonlyMap<string, boolean>,
+  dismissedOfflineIds: ReadonlySet<string>,
+  nowIso = new Date().toISOString(),
+): ReconcileHostNotificationsResult {
+  const nextOnlineById = new Map<string, boolean>();
+  const nextDismissedOfflineIds = new Set(dismissedOfflineIds);
+  const byHostId = new Map<string, HostNotificationItem>();
+  for (const item of prevNotifications) {
+    byHostId.set(item.hostId, item);
+  }
+  const activeHostIds = new Set<string>();
+  const recoveredIds: string[] = [];
+
+  for (const host of nextHosts) {
+    if (host.revokedAt) {
+      byHostId.delete(host.id);
+      nextDismissedOfflineIds.delete(host.id);
+      continue;
+    }
+
+    activeHostIds.add(host.id);
+    const prevOnline = prevOnlineById.get(host.id);
+    nextOnlineById.set(host.id, host.online);
+
+    if (!host.online) {
+      const transitionedOffline = prevOnline === true;
+      const initialOffline = prevOnline === undefined;
+      if (transitionedOffline) {
+        nextDismissedOfflineIds.delete(host.id);
+      }
+      if ((transitionedOffline || initialOffline) && !nextDismissedOfflineIds.has(host.id)) {
+        const existing = byHostId.get(host.id);
+        if (!existing || existing.kind !== 'offline' || transitionedOffline) {
+          byHostId.set(host.id, {
+            id: `host_offline_${host.id}_${nowIso}`,
+            hostId: host.id,
+            hostName: host.name,
+            kind: 'offline',
+            detectedAt: nowIso,
+            lastSeenAt: host.lastSeenAt ?? null,
+          });
+        }
+      } else {
+        const existing = byHostId.get(host.id);
+        if (existing && existing.kind === 'offline' && existing.hostName !== host.name) {
+          byHostId.set(host.id, { ...existing, hostName: host.name });
+        }
+      }
+    } else {
+      nextDismissedOfflineIds.delete(host.id);
+      const existing = byHostId.get(host.id);
+      if (prevOnline === false) {
+        const recId = `host_recovered_${host.id}_${nowIso}`;
+        byHostId.set(host.id, {
+          id: recId,
+          hostId: host.id,
+          hostName: host.name,
+          kind: 'recovered',
+          detectedAt: nowIso,
+          lastSeenAt: host.lastSeenAt ?? null,
+        });
+        recoveredIds.push(recId);
+      } else if (existing && existing.kind === 'offline') {
+        byHostId.delete(host.id);
+      }
+    }
+  }
+
+  // Drop notifications for hosts removed from the active list
+  for (const hostId of Array.from(byHostId.keys())) {
+    if (!activeHostIds.has(hostId)) {
+      byHostId.delete(hostId);
+    }
+  }
+
+  return {
+    notifications: Array.from(byHostId.values()),
+    nextOnlineById,
+    nextDismissedOfflineIds,
+    recoveredIds,
+  };
+}
+
+function formatClock(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+}
+
+interface HostOfflineNotificationsProps {
+  notifications: readonly HostNotificationItem[];
+  onDismiss: (item: HostNotificationItem) => void;
+  onOpenHostSettings: () => void;
+}
+
+export function HostOfflineNotifications({
+  notifications,
+  onDismiss,
+  onOpenHostSettings,
+}: HostOfflineNotificationsProps) {
+  if (notifications.length === 0) return null;
+
+  return (
+    <div
+      className="v3-host-notify-stack"
+      role="region"
+      aria-label="远端主机状态通知"
+      aria-live="assertive"
+    >
+      {notifications.map((item) => {
+        const isOffline = item.kind === 'offline';
+        const timeStr = formatClock(item.detectedAt);
+        return (
+          <div
+            key={item.id}
+            className={`v3-host-notify-card ${isOffline ? 'is-offline' : 'is-recovered'}`}
+            role={isOffline ? 'alert' : 'status'}
+            data-host-notify-kind={item.kind}
+          >
+            <div className="v3-host-notify-icon" aria-hidden="true">
+              {isOffline ? <AlertCircleIcon size={16} /> : <CheckIcon size={16} />}
+            </div>
+            <div className="v3-host-notify-body">
+              <div className="v3-host-notify-head">
+                <strong className="v3-host-notify-title">
+                  {isOffline ? '远端主机已掉线' : '远端主机已恢复在线'}
+                </strong>
+                {timeStr && <span className="v3-host-notify-time mono">{timeStr}</span>}
+              </div>
+              <div className="v3-host-notify-desc">
+                {isOffline
+                  ? `宿主机「${item.hostName}」连接已断开，新指令将暂缓或排队，正在等待自动重连。`
+                  : `宿主机「${item.hostName}」已重新建立连接，可继续操作。`}
+              </div>
+              {isOffline && (
+                <div className="v3-host-notify-actions">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={onOpenHostSettings}
+                  >
+                    查看主机状态
+                  </Button>
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              className="v3-modal-close-btn v3-host-notify-close"
+              title="关闭通知"
+              aria-label="关闭通知"
+              onClick={() => onDismiss(item)}
+            >
+              <CloseIcon size={14} />
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
