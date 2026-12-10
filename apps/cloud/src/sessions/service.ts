@@ -647,6 +647,7 @@ export class SessionService {
       steer?: boolean;
       chips?: ComposerChipPayload[];
       skipInitialUserEvent?: boolean;
+      collaborationMode?: 'plan' | 'default';
     } = {},
   ): Promise<SessionRow> {
     if (!task.worktreePath) {
@@ -713,6 +714,7 @@ export class SessionService {
           resumeThreadId,
           initialPrompt: wireInitialPrompt,
           attachments: opts.attachments,
+          ...(opts.collaborationMode ? { collaborationMode: opts.collaborationMode } : {}),
         }),
         45_000,
       );
@@ -810,6 +812,7 @@ export class SessionService {
     ip?: string,
     userAgent?: string,
     chips?: ComposerChipPayload[],
+    collaborationMode?: 'plan' | 'default',
   ): Promise<{ sessionId: string }> {
     const [project] = await this.db
       .select()
@@ -831,6 +834,7 @@ export class SessionService {
         resumeThreadId: latest?.externalThreadId ?? undefined,
         parentSessionId: latest?.id,
         chips,
+        collaborationMode,
       });
       return { sessionId: created.id };
     }
@@ -845,6 +849,7 @@ export class SessionService {
           taskId: task.id,
           prompt,
           attachments,
+          ...(collaborationMode ? { collaborationMode } : {}),
         }),
         30_000,
       );
@@ -857,6 +862,7 @@ export class SessionService {
         parentSessionId: latest.id,
         chips,
         skipInitialUserEvent: true,
+        collaborationMode,
       });
       return { sessionId: resumed.id };
     }
@@ -1129,6 +1135,7 @@ export class SessionService {
     actor: string,
     ip?: string,
     userAgent?: string,
+    collaborationMode?: 'plan' | 'default',
   ): Promise<{ sessionId: string; steered: true; mode: 'native' | 'interrupt_and_resume' }> {
     const [project] = await this.db
       .select()
@@ -1153,6 +1160,7 @@ export class SessionService {
             taskId: task.id,
             prompt: composedPrompt,
             attachments,
+            ...(collaborationMode ? { collaborationMode } : {}),
           }),
           20_000,
         );
@@ -1205,6 +1213,7 @@ export class SessionService {
       parentSessionId: latest?.id,
       steer: true,
       chips,
+      collaborationMode,
     });
 
     await recordAudit(this.db, {
@@ -1636,6 +1645,7 @@ export class SessionService {
       followUpPrompt?: string;
       attachments?: AttachmentPayload[];
       chips?: ComposerChipPayload[];
+      collaborationMode?: 'plan' | 'default';
       targetContextWindowTokens?: number;
       forceFreshSession?: boolean;
       actor: string;
@@ -1746,6 +1756,7 @@ export class SessionService {
       parentSessionId: prevSession?.id,
       handoffSummary: handoffMarkdown,
       chips: opts.chips,
+      collaborationMode: opts.collaborationMode,
     });
 
     const swId = `sw_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;

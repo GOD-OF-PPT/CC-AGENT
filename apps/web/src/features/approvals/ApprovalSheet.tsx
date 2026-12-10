@@ -32,6 +32,7 @@ export interface ApprovalItem {
 interface ApprovalCardProps {
   approval: ApprovalItem;
   onDecide: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  onOpenFilePath?: (filePath: string, line?: number) => void;
   /** Enable Y / N / E / Cmd+Enter keyboard acceleration (enabled inside ApprovalSheet) */
   enableKeyboardShortcuts?: boolean;
   onDismiss?: () => void;
@@ -40,6 +41,7 @@ interface ApprovalCardProps {
 export function ApprovalCard({
   approval,
   onDecide,
+  onOpenFilePath,
   enableKeyboardShortcuts = false,
   onDismiss,
 }: ApprovalCardProps) {
@@ -127,7 +129,9 @@ export function ApprovalCard({
       <QuestionCard
         questions={questions}
         interactive={approval.status === 'pending'}
+        stepped={questions.length > 1}
         resolvedNote={approval.decisionNote}
+        onOpenFilePath={onOpenFilePath}
         onSubmitStructured={async (payload) => {
           await onDecide(approval.id, 'allow_once', JSON.stringify(payload));
         }}
@@ -270,10 +274,12 @@ export function ApprovalSheet({
   approval,
   onClose,
   onDecide,
+  onOpenFilePath,
 }: {
   approval: ApprovalItem | null;
   onClose: () => void;
   onDecide: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  onOpenFilePath?: (filePath: string, line?: number) => void;
 }) {
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -335,6 +341,7 @@ export function ApprovalSheet({
             approval={approval}
             enableKeyboardShortcuts
             onDismiss={onClose}
+            onOpenFilePath={onOpenFilePath}
             onDecide={async (id, d, n) => {
               await onDecide(id, d, n);
               onClose();

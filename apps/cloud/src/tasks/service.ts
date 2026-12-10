@@ -45,6 +45,7 @@ export interface CreateTaskInput {
   sourceRefJson?: Record<string, unknown>;
   approveSetupHash?: string;
   skipSetupScript?: boolean;
+  collaborationMode?: 'plan' | 'default';
   actor: string;
   ip?: string;
   userAgent?: string;
@@ -174,7 +175,10 @@ export class TaskService {
         role: effectiveRole,
         teamTemplateId: input.teamTemplateId ?? null,
         source: input.source ?? 'manual',
-        sourceRefJson: input.sourceRefJson ?? {},
+        sourceRefJson: {
+          ...(input.sourceRefJson ?? {}),
+          ...(input.collaborationMode ? { collaborationMode: input.collaborationMode } : {}),
+        },
       });
 
       await recordAudit(this.db, {

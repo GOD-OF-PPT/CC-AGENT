@@ -785,7 +785,7 @@ model = "gpt-5.6-luna"
       expect(previewRes.data.messages[0]).toMatchObject({ role: 'user', text: '请复查 R3 测试结果' });
       expect(previewRes.data.messages[1]).toMatchObject({ role: 'assistant', text: 'R3 核查通过。' });
       expect(previewRes.data.contextMeta?.hasAgentsMd).toBe(true);
-      expect(TRANSCRIPT_PARSER_VERSION).toBe(4);
+      expect(TRANSCRIPT_PARSER_VERSION).toBe(5);
     }, 20_000);
   });
 });

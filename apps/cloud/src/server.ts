@@ -127,7 +127,17 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   supervisorEngine.start();
   taskService.setOnTaskDispatched(async (task, project) => {
     if (task.description && task.description.trim() !== '') {
-      await sessionService.startSessionForTask(task, project);
+      const ref =
+        task.sourceRefJson && typeof task.sourceRefJson === 'object'
+          ? (task.sourceRefJson as Record<string, unknown>)
+          : null;
+      const collaborationMode =
+        ref?.collaborationMode === 'plan' || ref?.collaborationMode === 'default'
+          ? ref.collaborationMode
+          : undefined;
+      await sessionService.startSessionForTask(task, project, {
+        ...(collaborationMode ? { collaborationMode } : {}),
+      });
     }
   });
 

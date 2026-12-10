@@ -164,19 +164,43 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 				return ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny, Note: "session cancelled"}, ctx.Err()
 			}
 		},
+		OnApprovalResolved: func(rpcRequestID string) {
+			if rpcRequestID == "" {
+				return
+			}
+			as.approvalMu.Lock()
+			pa, found := as.approvals[rpcRequestID]
+			if found {
+				delete(as.approvals, rpcRequestID)
+			}
+			as.approvalMu.Unlock()
+			if found {
+				select {
+				case pa.ch <- ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny, Note: "resolved remotely"}:
+				default:
+				}
+			}
+			if m.emit != nil {
+				m.emit(cmd.SessionID, cmd.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+					"kind":         "approval_resolved_remotely",
+					"rpcRequestId": rpcRequestID,
+				})
+			}
+		},
 	}
 
 	handle, err := adapter.StartSession(sessCtx, StartParams{
-		SessionID:       cmd.SessionID,
-		TaskID:          cmd.TaskID,
-		WorktreePath:    cmd.WorktreePath,
-		Model:           cmd.Model,
-		Effort:          cmd.Effort,
-		PermissionLevel: cmd.PermissionLevel,
-		SafeCommands:    cmd.SafeCommands,
-		ResumeThreadID:  cmd.ResumeThreadId,
-		InitialPrompt:   cmd.InitialPrompt,
-		StagedFiles:     staged,
+		SessionID:         cmd.SessionID,
+		TaskID:            cmd.TaskID,
+		WorktreePath:      cmd.WorktreePath,
+		Model:             cmd.Model,
+		Effort:            cmd.Effort,
+		PermissionLevel:   cmd.PermissionLevel,
+		CollaborationMode: cmd.CollaborationMode,
+		SafeCommands:      cmd.SafeCommands,
+		ResumeThreadID:    cmd.ResumeThreadId,
+		InitialPrompt:     cmd.InitialPrompt,
+		StagedFiles:       staged,
 	}, cb)
 	if err != nil {
 		cancel()
@@ -206,6 +230,9 @@ func (m *Manager) Send(cmd protocol.SessionSendCommand) error {
 	if !ok {
 		return fmt.Errorf("session %s is not active", cmd.SessionID)
 	}
+	if ch, ok := as.handle.(CollaborationModeHandle); ok && cmd.CollaborationMode != "" {
+		ch.SetCollaborationMode(cmd.CollaborationMode)
+	}
 	staged, err := stageAttachments(as.worktree, cmd.Attachments)
 	if err != nil {
 		return err
@@ -224,6 +251,9 @@ func (m *Manager) Steer(cmd protocol.SessionSteerCommand) error {
 	if !ok {
 		_ = as.handle.Interrupt(context.Background())
 		return fmt.Errorf("harness %s does not support native steer", as.harness)
+	}
+	if ch, ok := as.handle.(CollaborationModeHandle); ok && cmd.CollaborationMode != "" {
+		ch.SetCollaborationMode(cmd.CollaborationMode)
 	}
 	staged, err := stageAttachments(as.worktree, cmd.Attachments)
 	if err != nil {

@@ -75,7 +75,13 @@ import {
 import { Composer, type ComposerAttachment, type ComposerHandle } from './Composer';
 import { formatPromptWithChips } from './composer/composerFormat';
 import { extractLatestContextUsage } from './composer/ContextUsageRing';
+import type { DockedQuestionDescriptor } from './composer/DockedQuestionTray';
 import type { ParallelModelChoice } from './composer/ModelPicker';
+import type { StructuredQuestionAnswerPayload } from './timeline/StructuredCards';
+import {
+  extractQuestionsFromApproval,
+  formatCodexAsyncQuestionReply,
+} from './timeline/structuredTools';
 import {
   clearThreadFullDraft,
   loadThreadAttachments,
@@ -227,6 +233,7 @@ export interface TakeoverSubmitOptions {
   model?: string;
   effort?: string;
   permissionLevel?: PermissionLevel;
+  collaborationMode?: 'plan' | 'default';
   attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
 }
 
@@ -716,9 +723,9 @@ export function WorkbenchPage({
       if (isEditableOrModalContext(e.target)) return;
       if (
         (e.target instanceof Element &&
-          e.target.closest('button, a, [role="button"], .v3-question-card')) ||
+          e.target.closest('button, a, [role="button"], .v3-question-card, .v3-docked-question-tray')) ||
         (document.activeElement instanceof Element &&
-          document.activeElement.closest('button, a, [role="button"], .v3-question-card'))
+          document.activeElement.closest('button, a, [role="button"], .v3-question-card, .v3-docked-question-tray'))
       ) {
         return;
       }
@@ -1134,8 +1141,16 @@ export function WorkbenchPage({
     targetModel?: string;
     targetEffort?: string;
   }) {
-    const applyPlanPrefix = (text: string) =>
-      planMode && text ? `${PLAN_MODE_PROMPT_PREFIX}${text}` : text;
+    const applyPlanForHarness = (
+      text: string,
+      targetHarness: HarnessKind,
+    ): { text: string; collaborationMode?: 'plan' } => {
+      if (!planMode) return { text };
+      if (targetHarness === 'codex') {
+        return { text, collaborationMode: 'plan' };
+      }
+      return { text: text ? `${PLAN_MODE_PROMPT_PREFIX}${text}` : text };
+    };
 
     if (composerMode === 'task' && activeTask) {
       if (!prompt.trim() && attachments.length === 0 && chips.length === 0) return;
@@ -1146,7 +1161,11 @@ export function WorkbenchPage({
       const savedAttachments = [...attachments];
       const basePrompt =
         prompt.trim() || (chips.length > 0 ? '请结合以上引用上下文处理' : '请查看附件图片/文件');
-      const finalSendText = applyPlanPrefix(basePrompt);
+      const effectiveTargetHarness = (opts.targetHarness ?? activeTask.harness) as HarnessKind;
+      const { text: finalSendText, collaborationMode } = applyPlanForHarness(
+        basePrompt,
+        effectiveTargetHarness,
+      );
       const apiAtts = stripAttachmentsForApi();
       const useOptimistic =
         opts.dispatchMode !== 'queue' &&
@@ -1176,6 +1195,7 @@ export function WorkbenchPage({
             targetHarness: opts.targetHarness,
             targetModel: opts.targetModel,
             targetEffort: opts.targetEffort,
+            collaborationMode,
           },
         );
         if (Array.isArray(res.items)) {
@@ -1240,8 +1260,9 @@ export function WorkbenchPage({
         const effectiveTargetHarness = isCrossHarness
           ? (opts.targetHarness as HarnessKind)
           : selectedExternal.harness;
-        const finalPrompt = applyPlanPrefix(
+        const { text: finalPrompt, collaborationMode } = applyPlanForHarness(
           formatPromptWithChips(prompt.trim(), chips, effectiveTargetHarness),
+          effectiveTargetHarness,
         );
         const resolvedResumeCatalog = resolveHarnessModels(
           modelCatalogs,
@@ -1266,6 +1287,7 @@ export function WorkbenchPage({
           model: chosenModel,
           effort: chosenEffort,
           permissionLevel: resumePerm,
+          collaborationMode,
           attachments: stripAttachmentsForApi(),
         });
         if (isCrossHarness) {
@@ -1304,8 +1326,9 @@ export function WorkbenchPage({
       if (hasParallel) {
         const createdList: TaskItem[] = [];
         for (const choice of parallelChoices) {
-          const perHarnessText = applyPlanPrefix(
+          const { text: perHarnessText, collaborationMode } = applyPlanForHarness(
             formatPromptWithChips(prompt.trim(), chips, choice.harness) || '请查看附件图片/文件',
+            choice.harness,
           );
           const created = await tasksApi.create({
             projectId: pid,
@@ -1317,10 +1340,11 @@ export function WorkbenchPage({
             model: choice.model,
             effort: choice.effort,
             permissionLevel: draftPerm,
+            collaborationMode,
           });
           if (apiAtts && apiAtts.length > 0) {
             await tasksApi
-              .sendMessage(created.id, perHarnessText, apiAtts)
+              .sendMessage(created.id, perHarnessText, apiAtts, { collaborationMode })
               .catch(() => {});
           }
           createdList.push(created);
@@ -1338,7 +1362,7 @@ export function WorkbenchPage({
         return;
       }
 
-      const text = applyPlanPrefix(sampleText);
+      const { text, collaborationMode } = applyPlanForHarness(sampleText, draftHarness);
       const created = await tasksApi.create({
         projectId: pid,
         title: baseTitle,
@@ -1349,10 +1373,11 @@ export function WorkbenchPage({
         model: draftModel,
         effort: draftEffort,
         permissionLevel: draftPerm,
+        collaborationMode,
       });
       if (apiAtts && apiAtts.length > 0) {
         await tasksApi
-          .sendMessage(created.id, text || '请查看附件图片/文件', apiAtts)
+          .sendMessage(created.id, text || '请查看附件图片/文件', apiAtts, { collaborationMode })
           .catch(() => {});
       }
       setPrompt('');
@@ -1827,6 +1852,202 @@ export function WorkbenchPage({
       harness: selectedExternal.harness,
     });
   }, [selectedExternal, selection.kind, cleanExternalMessages]);
+
+  const [dismissedQuestionKeys, setDismissedQuestionKeys] = useState<Record<string, true>>({});
+  const [dockedQuestionFocusSignal, setDockedQuestionFocusSignal] = useState(0);
+
+  const activeDockedQuestion = useMemo<DockedQuestionDescriptor | null>(() => {
+    // Priority 1: Blocking user_question approval in managed task mode
+    if (composerMode === 'task' && activeTask) {
+      for (const ap of pendingApprovals) {
+        const qs = extractQuestionsFromApproval(ap.rawInputJson);
+        if (qs && qs.length > 0) {
+          return {
+            key: `ap:${ap.id}`,
+            blockId: `ap-${ap.id}`,
+            source: 'approval',
+            approvalId: ap.id,
+            harness: ap.harness,
+            title: ap.title,
+            questions: qs,
+          };
+        }
+      }
+      // Priority 2: Latest unanswered native async/tool question in managed task mode
+      for (let i = taskTimelineBlocks.length - 1; i >= 0; i--) {
+        const b = taskTimelineBlocks[i]!;
+        if (b.type === 'message' && b.role === 'user') break;
+        if (
+          b.type === 'question' &&
+          b.source === 'native' &&
+          (!b.resolvedAnswers || b.resolvedAnswers.length === 0)
+        ) {
+          const key = `taskq:${activeTask.id}:${b.callId || b.id}`;
+          if (dismissedQuestionKeys[key]) continue;
+          return {
+            key,
+            blockId: b.id,
+            source: 'managed_async',
+            callId: b.callId,
+            harness: activeTask.harness,
+            questions: b.questions,
+            isRunning: activeTask.status === 'running',
+          };
+        }
+      }
+      return null;
+    }
+
+    // Priority 3: Latest unanswered native question in external Codex/CLI session
+    if (composerMode === 'external' && selectedExternal) {
+      for (let i = externalTimelineBlocks.length - 1; i >= 0; i--) {
+        const b = externalTimelineBlocks[i]!;
+        if (b.type === 'message' && b.role === 'user') break;
+        if (
+          b.type === 'question' &&
+          b.source === 'native' &&
+          (!b.resolvedAnswers || b.resolvedAnswers.length === 0)
+        ) {
+          const key = `extq:${selectedExternal.id}:${b.callId || b.id}`;
+          if (dismissedQuestionKeys[key]) continue;
+          return {
+            key,
+            blockId: b.id,
+            source: 'external_async',
+            callId: b.callId,
+            harness: selectedExternal.harness,
+            questions: b.questions,
+            externalActiveWriting: Boolean(extPreview?.item?.activeWriting ?? selectedExternal.activeWriting),
+          };
+        }
+      }
+    }
+
+    return null;
+  }, [
+    composerMode,
+    activeTask,
+    pendingApprovals,
+    taskTimelineBlocks,
+    externalTimelineBlocks,
+    selectedExternal,
+    extPreview?.item?.activeWriting,
+    dismissedQuestionKeys,
+  ]);
+
+  const handleSubmitDockedQuestion = useCallback(
+    async (desc: DockedQuestionDescriptor, payload: StructuredQuestionAnswerPayload) => {
+      if (desc.source === 'approval' && desc.approvalId) {
+        await onDecideApproval(desc.approvalId, 'allow_once', JSON.stringify(payload));
+        showTransientNotice('已提交提问回答');
+        return;
+      }
+
+      const wireText =
+        desc.harness === 'codex'
+          ? formatCodexAsyncQuestionReply(desc.callId, desc.questions, payload.answersByIndex)
+          : payload.summary;
+
+      const safePreviewAnswers = payload.answersByIndex
+        .map((row) =>
+          row.answers.length > 0 ? (row.isSecret ? '••••••' : row.answers.join('、')) : '',
+        )
+        .filter(Boolean);
+      const cleanPreview =
+        safePreviewAnswers.length === 1
+          ? `已回答提问：${safePreviewAnswers[0]}`
+          : safePreviewAnswers.length > 1
+            ? `已回答提问：\n${safePreviewAnswers.map((a, i) => `${i + 1}. ${a}`).join('\n')}`
+            : payload.summary;
+
+      if (desc.source === 'managed_async' && activeTask) {
+        setBusy(true);
+        setError(null);
+        const optimisticId = `opt-q-${Date.now()}`;
+        setOptimisticTurn({
+          taskId: activeTask.id,
+          id: optimisticId,
+          text: cleanPreview,
+          timestamp: new Date().toISOString(),
+        });
+        try {
+          const dispatchMode = activeTask.status === 'running' ? 'steer' : 'auto';
+          await tasksApi.sendMessage(activeTask.id, wireText, undefined, { dispatchMode });
+          showTransientNotice(
+            dispatchMode === 'steer' ? '已实时插入提问回答' : '已提交提问回答',
+          );
+          await onRefreshDetail();
+          setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
+        } catch (err) {
+          setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
+          setError(err instanceof Error ? err.message : '提交提问回答失败');
+          throw err;
+        } finally {
+          setBusy(false);
+        }
+        return;
+      }
+
+      if (desc.source === 'external_async' && selectedExternal) {
+        setBusy(true);
+        setError(null);
+        try {
+          const resolvedResumeCatalog = resolveHarnessModels(
+            modelCatalogs,
+            selectedExternal.hostId,
+            selectedExternal.harness,
+            resumeModel,
+          );
+          const shouldSendExplicitModel =
+            resumeModelTouchedRef.current ||
+            Boolean(extPreview?.contextMeta?.detectedModel) ||
+            resolvedResumeCatalog.source === 'live_rpc';
+          await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
+            initialPrompt: wireText,
+            model: shouldSendExplicitModel ? resumeModel : undefined,
+            effort: resumeEffort,
+            permissionLevel: resumePerm,
+          });
+          showTransientNotice('已提交提问回答并接管续聊');
+        } catch (err) {
+          setError(err instanceof Error ? err.message : '提交外部会话提问回答失败');
+          throw err;
+        } finally {
+          setBusy(false);
+        }
+      }
+    },
+    [
+      activeTask,
+      extPreview,
+      modelCatalogs,
+      onDecideApproval,
+      onRefreshDetail,
+      onTakeoverExternal,
+      resumeEffort,
+      resumeModel,
+      resumePerm,
+      selectedExternal,
+      showTransientNotice,
+    ],
+  );
+
+  const handleSkipDockedQuestion = useCallback(
+    async (desc: DockedQuestionDescriptor) => {
+      if (desc.source === 'approval' && desc.approvalId) {
+        await onDecideApproval(desc.approvalId, 'deny', '用户跳过提问');
+        showTransientNotice('已跳过提问');
+        return;
+      }
+      setDismissedQuestionKeys((prev) => ({ ...prev, [desc.key]: true }));
+      showTransientNotice('已忽略该提问（仍可在对话流中查看）');
+    },
+    [onDecideApproval, showTransientNotice],
+  );
+
+  const handleFocusDockedQuestion = useCallback(() => {
+    setDockedQuestionFocusSignal((n) => n + 1);
+  }, []);
 
   const handleRetryLastTurn = useCallback(async () => {
     const blocks = composerMode === 'task' ? taskTimelineBlocks : externalTimelineBlocks;
@@ -2611,6 +2832,8 @@ export function WorkbenchPage({
                 onRequestModelSwitch={handleRequestModelSwitch}
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
+                activeDockedQuestionBlockId={activeDockedQuestion?.blockId ?? null}
+                onFocusDockedQuestion={handleFocusDockedQuestion}
                 findOpen={timelineFindOpen}
                 onFindOpenChange={setTimelineFindOpen}
                 scrollRef={timelineScrollRef}
@@ -2924,6 +3147,8 @@ export function WorkbenchPage({
                 onRequestModelSwitch={handleRequestModelSwitch}
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
+                activeDockedQuestionBlockId={activeDockedQuestion?.blockId ?? null}
+                onFocusDockedQuestion={handleFocusDockedQuestion}
                 findOpen={timelineFindOpen}
                 onFindOpenChange={setTimelineFindOpen}
                 scrollRef={timelineScrollRef}
@@ -3111,6 +3336,11 @@ export function WorkbenchPage({
           onForkSession={() => handleForkFromEvent()}
           pendingApprovals={pendingApprovals}
           activeTodos={latestTodoItems}
+          dockedQuestion={activeDockedQuestion}
+          dockedQuestionFocusSignal={dockedQuestionFocusSignal}
+          onSubmitDockedQuestion={handleSubmitDockedQuestion}
+          onSkipDockedQuestion={handleSkipDockedQuestion}
+          onOpenFilePath={handleOpenFileFromChat}
           onDecideApproval={onDecideApproval}
           onJumpToBlock={handleJumpToBlock}
           workspaceFiles={workspaceFiles}

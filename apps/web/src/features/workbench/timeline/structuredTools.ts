@@ -1,5 +1,6 @@
 import type {
   CanonicalToolEventPayload,
+  ToolQuestionAnswerItem,
   ToolQuestionItem,
   ToolQuestionOption,
   ToolTodoItem,
@@ -7,12 +8,16 @@ import type {
 
 export interface InteractiveQuestionItem extends ToolQuestionItem {
   id?: string;
+  isOther?: boolean;
+  isSecret?: boolean;
 }
 
 export interface StructuredToolExtraction {
   kind: 'todo' | 'question' | 'plan' | null;
   todos?: ToolTodoItem[];
   questions?: InteractiveQuestionItem[];
+  questionDelivery?: 'blocking' | 'async';
+  resolvedAnswers?: ToolQuestionAnswerItem[];
   planMarkdown?: string;
   additions?: number;
   deletions?: number;
@@ -52,7 +57,7 @@ function parseQuestionsArray(raw: unknown): InteractiveQuestionItem[] | undefine
   for (const entry of raw) {
     if (!entry || typeof entry !== 'object') continue;
     const obj = entry as Record<string, unknown>;
-    const question = String(obj.question ?? obj.prompt ?? obj.text ?? '').trim();
+    const question = String(obj.question ?? obj.prompt ?? obj.title ?? obj.text ?? '').trim();
     if (!question) continue;
     const options: ToolQuestionOption[] = [];
     if (Array.isArray(obj.options)) {
@@ -74,15 +79,169 @@ function parseQuestionsArray(raw: unknown): InteractiveQuestionItem[] | undefine
     const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : undefined;
     const header =
       typeof obj.header === 'string' && obj.header.trim() ? obj.header.trim() : undefined;
+    const multiSelect =
+      typeof obj.multiSelect === 'boolean'
+        ? obj.multiSelect
+        : typeof obj.multi_select === 'boolean'
+          ? obj.multi_select
+          : undefined;
+    const isOther =
+      typeof obj.isOther === 'boolean'
+        ? obj.isOther
+        : typeof obj.is_other === 'boolean'
+          ? obj.is_other
+          : undefined;
+    const isSecret =
+      typeof obj.isSecret === 'boolean'
+        ? obj.isSecret
+        : typeof obj.is_secret === 'boolean'
+          ? obj.is_secret
+          : undefined;
     items.push({
       ...(id ? { id } : {}),
       question,
       ...(header ? { header } : {}),
-      ...(typeof obj.multiSelect === 'boolean' ? { multiSelect: obj.multiSelect } : {}),
+      ...(multiSelect !== undefined ? { multiSelect } : {}),
+      ...(isOther !== undefined ? { isOther } : {}),
+      ...(isSecret !== undefined ? { isSecret } : {}),
       options,
     });
   }
   return items.length > 0 ? items : undefined;
+}
+
+function parseQuestionAnswersArray(raw: unknown): ToolQuestionAnswerItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: ToolQuestionAnswerItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const o = entry as Record<string, unknown>;
+    const answer = typeof o.answer === 'string' ? o.answer.trim() : '';
+    if (!answer) continue;
+    const questionItemId =
+      typeof o.questionItemId === 'string' && o.questionItemId.trim()
+        ? o.questionItemId.trim()
+        : undefined;
+    const question =
+      typeof o.question === 'string' && o.question.trim() ? o.question.trim() : undefined;
+    const isSecret = o.isSecret === true;
+    items.push({
+      ...(questionItemId ? { questionItemId } : {}),
+      ...(question ? { question } : {}),
+      answer: isSecret ? '••••••' : answer,
+      ...(isSecret ? { isSecret: true } : {}),
+    });
+  }
+  return items.length > 0 ? items : undefined;
+}
+
+export function extractAsyncCallIdFromQuestionItemId(questionItemId?: string): string | null {
+  if (!questionItemId || !questionItemId.trim().startsWith('[')) return null;
+  try {
+    const parsed = JSON.parse(questionItemId.trim()) as unknown;
+    if (Array.isArray(parsed) && parsed.length >= 2 && typeof parsed[1] === 'string' && parsed[1].trim()) {
+      return parsed[1].trim();
+    }
+  } catch {
+    // ignore malformed composite id
+  }
+  return null;
+}
+
+export function formatCodexAsyncQuestionReply(
+  callId: string | undefined,
+  questions: readonly InteractiveQuestionItem[],
+  answersByIndex: ReadonlyArray<{ index: number; question: string; answers: string[] }>,
+): string {
+  const entries: Array<{ questionItemId?: string; question: string; answer: string }> = [];
+  questions.forEach((q, idx) => {
+    const row = answersByIndex.find((r) => r.index === idx);
+    const ans = (row?.answers ?? []).map((x) => x.trim()).filter(Boolean).join('、');
+    if (!ans) return;
+    const questionItemId =
+      q.id || (callId ? JSON.stringify(['request_user_input_async', callId, idx]) : undefined);
+    entries.push({
+      ...(questionItemId ? { questionItemId } : {}),
+      question: q.question,
+      answer: ans,
+    });
+  });
+  return `<send_user_message_question_reply>\n${JSON.stringify(entries)}\n</send_user_message_question_reply>`;
+}
+
+export interface ParsedClientQuestionReply {
+  answers: ToolQuestionAnswerItem[];
+  callIds: string[];
+  displayText: string;
+}
+
+export function parseCodexQuestionReplyDisplay(rawText: string): ParsedClientQuestionReply | null {
+  if (!rawText || !/<send_user_message_question_reply\b/i.test(rawText)) return null;
+  const match = rawText.match(
+    /<send_user_message_question_reply\b[^>]*>([\s\S]*?)<\/send_user_message_question_reply>/i,
+  );
+  if (!match || match.index === undefined) return null;
+  const inner = match[1].trim();
+  if (!inner) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(inner);
+  } catch {
+    return null;
+  }
+  const rawArr = Array.isArray(parsed) ? parsed : [parsed];
+  const answers: ToolQuestionAnswerItem[] = [];
+  const callIdSet = new Set<string>();
+  for (const entry of rawArr) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const o = entry as Record<string, unknown>;
+    const questionItemId =
+      typeof o.questionItemId === 'string' && o.questionItemId.trim()
+        ? o.questionItemId.trim()
+        : undefined;
+    const question =
+      typeof o.question === 'string' && o.question.trim()
+        ? o.question.trim()
+        : typeof o.title === 'string' && o.title.trim()
+          ? o.title.trim()
+          : undefined;
+    const answer =
+      typeof o.answer === 'string'
+        ? o.answer.trim()
+        : Array.isArray(o.answer)
+          ? o.answer.map((x) => String(x ?? '').trim()).filter(Boolean).join('、')
+          : o.answer != null
+            ? String(o.answer).trim()
+            : '';
+    if (!answer) continue;
+    const isSecret = o.isSecret === true;
+    if (questionItemId) {
+      const cid = extractAsyncCallIdFromQuestionItemId(questionItemId);
+      if (cid) callIdSet.add(cid);
+    }
+    answers.push({
+      ...(questionItemId ? { questionItemId } : {}),
+      ...(question ? { question } : {}),
+      answer: isSecret ? '••••••' : answer,
+      ...(isSecret ? { isSecret: true } : {}),
+    });
+  }
+  if (answers.length === 0) return null;
+  const prefix = rawText.slice(0, match.index).trim();
+  const suffix = rawText.slice(match.index + match[0].length).trim();
+  const parts: string[] = [];
+  if (prefix) parts.push(prefix);
+  if (answers.length === 1) {
+    parts.push(`已回答提问：${answers[0]!.answer}`);
+  } else {
+    parts.push(`已回答提问：\n${answers.map((a, i) => `${i + 1}. ${a.answer}`).join('\n')}`);
+  }
+  if (suffix) parts.push(suffix);
+  return {
+    answers,
+    callIds: Array.from(callIdSet),
+    displayText: parts.join('\n\n').trim(),
+  };
 }
 
 /**
@@ -506,14 +665,34 @@ export function extractStructuredTool(
     return { kind: 'todo', todos, additions, deletions };
   }
 
-  // 2. AskUserQuestion
+  // 2. AskUserQuestion / Codex request_user_input(_async)
   const questions =
     parseQuestionsArray(norm?.questions) ??
     parseQuestionsArray(raw.questions) ??
     parseQuestionsArray(rawInput.questions);
 
   if (questions && questions.length > 0) {
-    return { kind: 'question', questions, additions, deletions };
+    const rawDelivery = norm?.questionDelivery ?? raw.questionDelivery;
+    const questionDelivery: 'blocking' | 'async' | undefined =
+      rawDelivery === 'async' ||
+      rawDelivery === 'blocking'
+        ? rawDelivery
+        : toolLower === 'request_user_input_async' ||
+            raw.isBlocking === false ||
+            rawInput.isBlocking === false
+          ? 'async'
+          : undefined;
+    const resolvedAnswers =
+      parseQuestionAnswersArray(norm?.questionAnswers) ??
+      parseQuestionAnswersArray(raw.questionAnswers);
+    return {
+      kind: 'question',
+      questions,
+      ...(questionDelivery ? { questionDelivery } : {}),
+      ...(resolvedAnswers ? { resolvedAnswers } : {}),
+      additions,
+      deletions,
+    };
   }
 
   // 3. Proposed Plan (`ExitPlanMode` / `planMarkdown`)

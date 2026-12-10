@@ -3,6 +3,8 @@ import {
   extractMarkdownQuestions,
   extractQuestionsFromApproval,
   extractStructuredTool,
+  formatCodexAsyncQuestionReply,
+  parseCodexQuestionReplyDisplay,
 } from './structuredTools';
 
 describe('Stage 6 structuredTools: v0.3.1 canonical & legacy v0.1.0 fallback parsing', () => {
@@ -246,5 +248,57 @@ Codex 强制的可写边界只能是整个大脑实例临时目录。方案让�
     });
     expect(claudeQuestions).toHaveLength(1);
     expect(claudeQuestions![0]!.multiSelect).toBe(true);
+  });
+
+  it('extracts Codex async title/options/isOther/isSecret/questionDelivery/questionAnswers and round-trips XML replies', () => {
+    const asyncTool = extractStructuredTool(
+      {},
+      {
+        toolName: 'request_user_input_async',
+        category: 'question',
+        summary: '确认方案',
+        callId: 'call_async_99',
+        questionDelivery: 'async',
+        questions: [
+          {
+            id: JSON.stringify(['request_user_input_async', 'call_async_99', 0]),
+            header: '范围',
+            question: '请确认 [范围提案 v1](/work/proposal.md)？',
+            isOther: false,
+            options: [{ label: '确认 v1' }, { label: '扩展 v2' }],
+          },
+          {
+            id: JSON.stringify(['request_user_input_async', 'call_async_99', 1]),
+            header: '密钥',
+            question: '输入发布 Token',
+            isSecret: true,
+            options: [],
+          },
+        ],
+      },
+    );
+    expect(asyncTool.kind).toBe('question');
+    expect(asyncTool.questionDelivery).toBe('async');
+    expect(asyncTool.questions?.[0]?.isOther).toBe(false);
+    expect(asyncTool.questions?.[1]?.isSecret).toBe(true);
+
+    // Also verifies raw `title` key support in extractQuestionsFromApproval
+    const fromTitle = extractQuestionsFromApproval({
+      questions: [{ title: '本周进度如何？', options: null, isOther: true }],
+    });
+    expect(fromTitle).toHaveLength(1);
+    expect(fromTitle?.[0]?.question).toBe('本周进度如何？');
+    expect(fromTitle?.[0]?.options).toEqual([]);
+
+    const xml = formatCodexAsyncQuestionReply('call_async_99', asyncTool.questions!, [
+      { index: 0, question: asyncTool.questions![0]!.question, answers: ['确认 v1'] },
+      { index: 1, question: asyncTool.questions![1]!.question, answers: ['tok-123'] },
+    ]);
+    expect(xml).toContain('<send_user_message_question_reply>');
+    const parsed = parseCodexQuestionReplyDisplay(xml);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.callIds).toEqual(['call_async_99']);
+    expect(parsed?.answers).toHaveLength(2);
+    expect(parsed?.displayText).toContain('确认 v1');
   });
 });

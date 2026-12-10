@@ -37,6 +37,12 @@ import {
 import { Button } from '../../components/ui/primitives';
 import { useConfirmArm } from '../../components/ui/ConfirmArm';
 import {
+  DockedQuestionTray,
+  type DockedQuestionDescriptor,
+} from './composer/DockedQuestionTray';
+import type { StructuredQuestionAnswerPayload } from './timeline/StructuredCards';
+import { extractQuestionsFromApproval } from './timeline/structuredTools';
+import {
   projectsApi,
   skillsApi,
   tasksApi,
@@ -399,6 +405,14 @@ export interface ComposerProps {
   onForkSession?: () => Promise<void>;
   pendingApprovals?: TaskDetailResponse['approvals'];
   activeTodos?: ToolTodoItem[];
+  dockedQuestion?: DockedQuestionDescriptor | null;
+  dockedQuestionFocusSignal?: number;
+  onSubmitDockedQuestion?: (
+    descriptor: DockedQuestionDescriptor,
+    payload: StructuredQuestionAnswerPayload,
+  ) => Promise<void>;
+  onSkipDockedQuestion?: (descriptor: DockedQuestionDescriptor) => Promise<void>;
+  onOpenFilePath?: (filePath: string, line?: number) => void;
   onDecideApproval?: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onJumpToBlock?: (blockId: string) => void;
   workspaceFiles: string[];
@@ -471,6 +485,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onForkSession,
     pendingApprovals = [],
     activeTodos = [],
+    dockedQuestion = null,
+    dockedQuestionFocusSignal = 0,
+    onSubmitDockedQuestion,
+    onSkipDockedQuestion,
+    onOpenFilePath,
     onDecideApproval,
     onJumpToBlock,
     workspaceFiles,
@@ -1967,6 +1986,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
       {/* Integrated Top Lips docked seamlessly above Composer Pod */}
       <div className="cc-composer-lips">
+      {/* Codex-style Docked Interactive Question Card (replaces generic Allow/Deny strip for user_question) */}
+      {dockedQuestion && onSubmitDockedQuestion && (
+        <DockedQuestionTray
+          question={dockedQuestion}
+          focusSignal={dockedQuestionFocusSignal}
+          onSubmit={onSubmitDockedQuestion}
+          onSkip={onSkipDockedQuestion}
+          onOpenFilePath={onOpenFilePath}
+          onJumpToBlock={onJumpToBlock}
+        />
+      )}
+
       {/* Current Plan / Todo Progress Strip above Composer (Stage 6) */}
       {composerMode === 'task' &&
         activeTodos.length > 0 &&
@@ -2009,95 +2040,100 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           </div>
         )}
 
-      {/* Pending Approval Quick-Action Strip above Composer (Stage 3) */}
-      {composerMode === 'task' && pendingApprovals.length > 0 && (
-        <div
-          className={`v3-pending-approval-bar v3-security-surface ${approvalExpanded ? 'is-expanded' : ''}`}
-          data-security-surface="true"
-          role="region"
-          aria-label="待审批快捷条"
-        >
-          <button
-            type="button"
-            className="v3-pending-approval-text-btn"
-            aria-expanded={approvalExpanded}
-            title={pendingApprovals[0].title}
-            onClick={() => setApprovalExpanded((v) => !v)}
+      {/* Pending Approval Quick-Action Strip above Composer (Stage 3 — strictly excludes user_question) */}
+      {(() => {
+        const actionPendingApprovals = pendingApprovals.filter(
+          (ap) => ap.category !== 'user_question' && !extractQuestionsFromApproval(ap.rawInputJson),
+        );
+        if (composerMode !== 'task' || actionPendingApprovals.length === 0) return null;
+        const firstAp = actionPendingApprovals[0]!;
+        return (
+          <div
+            className={`v3-pending-approval-bar v3-security-surface ${approvalExpanded ? 'is-expanded' : ''}`}
+            data-security-surface="true"
+            role="region"
+            aria-label="待审批快捷条"
           >
-            <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
-            <span className="v3-pending-approval-text">
-              待审批 ({pendingApprovals.length})：{pendingApprovals[0].title}
-            </span>
-          </button>
-          {approvalExpanded && (pendingApprovals[0].commandText || pendingApprovals[0].filePath) && (
-            <pre className="v3-pending-approval-preview mono">
-              {pendingApprovals[0].commandText || pendingApprovals[0].filePath}
-            </pre>
-          )}
-          <div className="v3-pending-approval-actions">
-            {onJumpToBlock && isMobileTouch && !approvalExpanded ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="primary"
-                onClick={() => onJumpToBlock(`ap-${pendingApprovals[0].id}`)}
-              >
-                查看并审批
-              </Button>
-            ) : (
-              onDecideApproval && (
+            <button
+              type="button"
+              className="v3-pending-approval-text-btn"
+              aria-expanded={approvalExpanded}
+              title={firstAp.title}
+              onClick={() => setApprovalExpanded((v) => !v)}
+            >
+              <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
+              <span className="v3-pending-approval-text">
+                待审批 ({actionPendingApprovals.length})：{firstAp.title}
+              </span>
+            </button>
+            {approvalExpanded && (firstAp.commandText || firstAp.filePath) && (
+              <pre className="v3-pending-approval-preview mono">
+                {firstAp.commandText || firstAp.filePath}
+              </pre>
+            )}
+            <div className="v3-pending-approval-actions">
+              {onJumpToBlock && isMobileTouch && !approvalExpanded ? (
                 <Button
                   type="button"
                   size="sm"
                   variant="primary"
-                  disabled={approvalBusyId === pendingApprovals[0].id}
+                  onClick={() => onJumpToBlock(`ap-${firstAp.id}`)}
+                >
+                  查看并审批
+                </Button>
+              ) : (
+                onDecideApproval && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    disabled={approvalBusyId === firstAp.id}
+                    onClick={async () => {
+                      setApprovalBusyId(firstAp.id);
+                      try {
+                        await onDecideApproval(firstAp.id, 'allow_once');
+                        setApprovalExpanded(false);
+                      } finally {
+                        setApprovalBusyId(null);
+                      }
+                    }}
+                  >
+                    允许本次
+                  </Button>
+                )
+              )}
+              {onDecideApproval && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="danger"
+                  disabled={approvalBusyId === firstAp.id}
                   onClick={async () => {
-                    const ap = pendingApprovals[0];
-                    setApprovalBusyId(ap.id);
+                    setApprovalBusyId(firstAp.id);
                     try {
-                      await onDecideApproval(ap.id, 'allow_once');
+                      await onDecideApproval(firstAp.id, 'deny');
                       setApprovalExpanded(false);
                     } finally {
                       setApprovalBusyId(null);
                     }
                   }}
                 >
-                  允许本次
+                  拒绝
                 </Button>
-              )
-            )}
-            {onDecideApproval && (
-              <Button
-                type="button"
-                size="sm"
-                variant="danger"
-                disabled={approvalBusyId === pendingApprovals[0].id}
-                onClick={async () => {
-                  const ap = pendingApprovals[0];
-                  setApprovalBusyId(ap.id);
-                  try {
-                    await onDecideApproval(ap.id, 'deny');
-                    setApprovalExpanded(false);
-                  } finally {
-                    setApprovalBusyId(null);
-                  }
-                }}
-              >
-                拒绝
-              </Button>
-            )}
-            {onJumpToBlock && (!isMobileTouch || approvalExpanded) && (
-              <button
-                type="button"
-                className="cc-mini-btn"
-                onClick={() => onJumpToBlock(`ap-${pendingApprovals[0].id}`)}
-              >
-                定位
-              </button>
-            )}
+              )}
+              {onJumpToBlock && (!isMobileTouch || approvalExpanded) && (
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  onClick={() => onJumpToBlock(`ap-${firstAp.id}`)}
+                >
+                  定位
+                </button>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Follow-up Queue Tray above Composer (Stage 5 non-destructive inline edit + reorder/merge/clear) */}
       {composerMode === 'task' && queueItems.length > 0 && (

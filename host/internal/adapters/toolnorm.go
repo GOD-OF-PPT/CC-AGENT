@@ -429,9 +429,85 @@ func extractMapField(m map[string]any, keys ...string) string {
 	return ""
 }
 
+// ParseQuestionItems extracts normalized ToolQuestionItem entries from Claude AskUserQuestion,
+// Codex item/tool/requestUserInput, or Codex request_user_input_async question arrays.
+func ParseQuestionItems(raw any, asyncCallID string) []protocol.ToolQuestionItem {
+	rawQs, ok := raw.([]any)
+	if !ok || len(rawQs) == 0 {
+		return nil
+	}
+	questions := make([]protocol.ToolQuestionItem, 0, len(rawQs))
+	for idx, item := range rawQs {
+		qm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		qText := extractMapField(qm, "question", "prompt", "title", "text")
+		if qText == "" {
+			continue
+		}
+		qID := extractMapField(qm, "id")
+		if qID == "" && asyncCallID != "" {
+			if encoded, err := json.Marshal([]any{"request_user_input_async", asyncCallID, idx}); err == nil {
+				qID = string(encoded)
+			}
+		}
+		multi, _ := qm["multiSelect"].(bool)
+		if !multi {
+			multi, _ = qm["multi_select"].(bool)
+		}
+		var isOther *bool
+		if v, ok := qm["isOther"].(bool); ok {
+			b := v
+			isOther = &b
+		} else if v, ok := qm["is_other"].(bool); ok {
+			b := v
+			isOther = &b
+		}
+		isSecret, _ := qm["isSecret"].(bool)
+		if !isSecret {
+			isSecret, _ = qm["is_secret"].(bool)
+		}
+		opts := make([]protocol.ToolQuestionOption, 0)
+		if rawOpts, ok := qm["options"].([]any); ok {
+			for _, optItem := range rawOpts {
+				switch ov := optItem.(type) {
+				case string:
+					lbl := strings.TrimSpace(ov)
+					if lbl != "" {
+						opts = append(opts, protocol.ToolQuestionOption{Label: redact.String(lbl)})
+					}
+				case map[string]any:
+					lbl := extractMapField(ov, "label", "title", "value")
+					if lbl == "" {
+						continue
+					}
+					opts = append(opts, protocol.ToolQuestionOption{
+						Label:       redact.String(lbl),
+						Description: redact.String(extractMapField(ov, "description")),
+					})
+				}
+			}
+		}
+		questions = append(questions, protocol.ToolQuestionItem{
+			ID:          qID,
+			Question:    redact.String(qText),
+			Header:      redact.String(extractMapField(qm, "header")),
+			MultiSelect: multi,
+			IsOther:     isOther,
+			IsSecret:    isSecret,
+			Options:     opts,
+		})
+	}
+	if len(questions) == 0 {
+		return nil
+	}
+	return questions
+}
+
 // NormalizeCodexItem converts Codex app-server item/started or item/completed payloads
 // into a CanonicalToolEventPayload. Returns ok=false for non-tool items (userMessage,
-// agentMessage, reasoning) which are already emitted as message/reasoning events.
+// agentMessage without async questions, reasoning) which are already emitted as message/reasoning events.
 func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload, bool) {
 	var env struct {
 		Item map[string]any `json:"item"`
@@ -442,16 +518,78 @@ func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload
 	item := env.Item
 	itemType := strings.TrimSpace(extractMapField(item, "type"))
 	lowType := strings.ToLower(itemType)
-	switch lowType {
-	case "", "usermessage", "user_message", "agentmessage", "agent_message", "reasoning", "message":
+	callID := extractMapField(item, "id", "callId", "call_id")
+
+	// Codex async non-blocking question delivery (`AgentMessage { delivery: "async", questions: [...] }`)
+	if lowType == "agentmessage" || lowType == "agent_message" {
+		delivery := strings.ToLower(extractMapField(item, "delivery"))
+		if delivery == "async" {
+			if qs := ParseQuestionItems(item["questions"], callID); len(qs) > 0 {
+				return protocol.CanonicalToolEventPayload{
+					ToolName:         "request_user_input_async",
+					Category:         "question",
+					Summary:          truncateText(qs[0].Question, 120),
+					CallId:           callID,
+					Questions:        qs,
+					QuestionDelivery: "async",
+				}, true
+			}
+		}
 		return protocol.CanonicalToolEventPayload{}, false
 	}
 
-	callID := extractMapField(item, "id", "callId", "call_id")
+	switch lowType {
+	case "", "usermessage", "user_message", "reasoning", "message":
+		return protocol.CanonicalToolEventPayload{}, false
+	}
+
 	toolName := extractMapField(item, "tool", "name", "toolName")
 	if toolName == "" {
 		toolName = itemType
 	}
+	lowToolName := strings.ToLower(strings.TrimSpace(toolName))
+	rawInput := extractMapField(item, "input", "arguments")
+	var argsMap map[string]any
+	if rawArgsMap, ok := item["arguments"].(map[string]any); ok {
+		argsMap = rawArgsMap
+	} else if rawInput != "" && strings.HasPrefix(strings.TrimSpace(rawInput), "{") {
+		_ = json.Unmarshal([]byte(rawInput), &argsMap)
+	}
+
+	// Structured user question tool calls (`request_user_input`, `request_user_input_async`, `AskUserQuestion`)
+	if lowToolName == "request_user_input" ||
+		lowToolName == "request_user_input_async" ||
+		lowToolName == "askuserquestion" ||
+		lowToolName == "ask_user_question" ||
+		lowToolName == "item/tool/requestuserinput" {
+		isAsync := lowToolName == "request_user_input_async"
+		asyncID := ""
+		if isAsync {
+			asyncID = callID
+		}
+		var qs []protocol.ToolQuestionItem
+		if argsMap != nil {
+			qs = ParseQuestionItems(argsMap["questions"], asyncID)
+		}
+		if len(qs) == 0 {
+			qs = ParseQuestionItems(item["questions"], asyncID)
+		}
+		if len(qs) > 0 {
+			delivery := "blocking"
+			if isAsync {
+				delivery = "async"
+			}
+			return protocol.CanonicalToolEventPayload{
+				ToolName:         toolName,
+				Category:         "question",
+				Summary:          truncateText(qs[0].Question, 120),
+				CallId:           callID,
+				Questions:        qs,
+				QuestionDelivery: delivery,
+			}, true
+		}
+	}
+
 	cmd := redact.String(unwrapCodexCommand(item))
 	filePath := extractMapField(item, "filePath", "file_path", "path")
 	output := redact.String(extractMapField(item, "aggregatedOutput", "aggregated_output", "output", "stdout", "result", "text"))
@@ -470,14 +608,6 @@ func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload
 	}
 	if exitCode != nil && *exitCode != 0 {
 		isErr = true
-	}
-
-	rawInput := extractMapField(item, "input", "arguments")
-	var argsMap map[string]any
-	if rawArgsMap, ok := item["arguments"].(map[string]any); ok {
-		argsMap = rawArgsMap
-	} else if rawInput != "" && strings.HasPrefix(strings.TrimSpace(rawInput), "{") {
-		_ = json.Unmarshal([]byte(rawInput), &argsMap)
 	}
 
 	category := classifyToolCategory(toolName)
@@ -651,61 +781,29 @@ func NormalizeClaudeToolUse(callID, name string, rawInput json.RawMessage) proto
 		}
 	}
 
-	// AskUserQuestion structured interactive questions
-	if lowName == "askuserquestion" || lowName == "ask_user_question" {
-		var questions []protocol.ToolQuestionItem
-		if rawQs, ok := m["questions"].([]any); ok {
-			for _, item := range rawQs {
-				qm, ok := item.(map[string]any)
-				if !ok {
-					continue
-				}
-				qText := extractMapField(qm, "question", "prompt")
-				if qText == "" {
-					continue
-				}
-				multi, _ := qm["multiSelect"].(bool)
-				if !multi {
-					multi, _ = qm["multi_select"].(bool)
-				}
-				var opts []protocol.ToolQuestionOption
-				if rawOpts, ok := qm["options"].([]any); ok {
-					for _, optItem := range rawOpts {
-						om, ok := optItem.(map[string]any)
-						if !ok {
-							continue
-						}
-						lbl := extractMapField(om, "label", "value")
-						if lbl == "" {
-							continue
-						}
-						opts = append(opts, protocol.ToolQuestionOption{
-							Label:       redact.String(lbl),
-							Description: redact.String(extractMapField(om, "description")),
-						})
-					}
-				}
-				if opts == nil {
-					opts = []protocol.ToolQuestionOption{}
-				}
-				questions = append(questions, protocol.ToolQuestionItem{
-					Question:    redact.String(qText),
-					Header:      redact.String(extractMapField(qm, "header", "title")),
-					MultiSelect: multi,
-					Options:     opts,
-				})
-			}
+	// AskUserQuestion / request_user_input structured interactive questions
+	if lowName == "askuserquestion" ||
+		lowName == "ask_user_question" ||
+		lowName == "request_user_input" ||
+		lowName == "request_user_input_async" {
+		asyncID := ""
+		delivery := "blocking"
+		if lowName == "request_user_input_async" {
+			asyncID = callID
+			delivery = "async"
 		}
+		questions := ParseQuestionItems(m["questions"], asyncID)
 		summary := "等待回答问题"
 		if len(questions) > 0 {
 			summary = truncateText(questions[0].Question, 120)
 		}
 		return protocol.CanonicalToolEventPayload{
-			ToolName:  trimmedName,
-			Category:  "question",
-			Summary:   summary,
-			CallId:    callID,
-			Questions: questions,
+			ToolName:         trimmedName,
+			Category:         "question",
+			Summary:          summary,
+			CallId:           callID,
+			Questions:        questions,
+			QuestionDelivery: delivery,
 		}
 	}
 

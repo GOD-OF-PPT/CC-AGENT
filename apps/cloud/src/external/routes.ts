@@ -525,6 +525,7 @@ const takeoverSchema = z.object({
   model: z.string().max(120).optional(),
   effort: z.string().max(40).optional(),
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
+  collaborationMode: z.enum(['plan', 'default']).optional(),
   attachments: z
     .array(
       z.object({
@@ -2729,6 +2730,7 @@ export class ExternalSessionService {
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
+      collaborationMode?: 'plan' | 'default';
       attachments?: AttachmentPayload[];
       actor: string;
       ip?: string;
@@ -2782,6 +2784,7 @@ export class ExternalSessionService {
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
+      collaborationMode?: 'plan' | 'default';
       attachments?: AttachmentPayload[];
       actor: string;
       ip?: string;
@@ -3238,6 +3241,7 @@ export class ExternalSessionService {
         initialPrompt: sessionPrompt,
         handoffSummary: handoffMarkdown,
         attachments: opts.attachments,
+        collaborationMode: opts.collaborationMode,
       });
     } catch (err) {
       // Atomic rollback: never leave an orphaned running/failed task behind when initial takeover fails

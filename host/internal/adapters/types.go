@@ -55,26 +55,28 @@ type PolicyEvaluator func(
 type EventEmitter func(sessionID, taskID string, eventType protocol.UnifiedEventType, payload any)
 
 type StartParams struct {
-	SessionID       string
-	TaskID          string
-	WorktreePath    string
-	Model           string
-	Effort          string
-	PermissionLevel protocol.PermissionLevel
-	SafeCommands    []string
-	ResumeThreadID  string
-	InitialPrompt   string
-	StagedFiles     []StagedFile
+	SessionID         string
+	TaskID            string
+	WorktreePath      string
+	Model             string
+	Effort            string
+	PermissionLevel   protocol.PermissionLevel
+	CollaborationMode string
+	SafeCommands      []string
+	ResumeThreadID    string
+	InitialPrompt     string
+	StagedFiles       []StagedFile
 }
 
 type SessionCallbacks struct {
-	Emit            EventEmitter
-	OnCommandOutput func(delta protocol.CommandOutputDeltaPayload)
-	EvaluatePolicy  PolicyEvaluator
-	RequestApproval func(ctx context.Context, req ApprovalRequest) (ApprovalResolution, error)
-	OnQuotaUpdate   func(item protocol.QuotaSnapshotItem)
-	OnTurnStarted   func()
-	OnTurnFinished  func()
+	Emit               EventEmitter
+	OnCommandOutput    func(delta protocol.CommandOutputDeltaPayload)
+	EvaluatePolicy     PolicyEvaluator
+	RequestApproval    func(ctx context.Context, req ApprovalRequest) (ApprovalResolution, error)
+	OnApprovalResolved func(rpcRequestID string)
+	OnQuotaUpdate      func(item protocol.QuotaSnapshotItem)
+	OnTurnStarted      func()
+	OnTurnFinished     func()
 }
 
 type SessionHandle interface {
@@ -90,6 +92,12 @@ type SessionHandle interface {
 // that support injecting mid-turn steering input without tearing down the process.
 type SteerableHandle interface {
 	Steer(ctx context.Context, prompt string, files []StagedFile) error
+}
+
+// CollaborationModeHandle is an optional interface for harnesses (e.g. Codex app-server)
+// supporting native turn collaboration modes ("plan" | "default").
+type CollaborationModeHandle interface {
+	SetCollaborationMode(mode string)
 }
 
 type Adapter interface {

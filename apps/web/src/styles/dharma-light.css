@@ -376,7 +376,7 @@
   z-index: 10;
 }
 
-:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .v3-composer-area:has(.v3-model-popover, .cc-composer-popover, .v3-overflow-popover) {
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .v3-composer-area:has(.v3-model-popover, .cc-composer-popover, .v3-overflow-popover, .v3-docked-question-tray) {
   z-index: 26;
 }
 
@@ -1684,7 +1684,8 @@ body.v3-mobile-dock-open .dharma-muyu-root,
     .v3-overflow-popover,
     .cc-composer-popover,
     .v3-header-popover,
-    .v3-rewind-confirm-pop
+    .v3-rewind-confirm-pop,
+    .v3-docked-question-tray
   )
   .dharma-muyu-root {
   opacity: 0 !important;

@@ -277,6 +277,7 @@ export interface SessionStartCommand {
   resumeThreadId?: string;
   initialPrompt?: string;
   attachments?: AttachmentPayload[];
+  collaborationMode?: string;
 }
 
 /** Send a user turn to an active session. */
@@ -285,6 +286,7 @@ export interface SessionSendCommand {
   taskId: string;
   prompt: string;
   attachments?: AttachmentPayload[];
+  collaborationMode?: string;
 }
 
 /** Interrupt a running agent turn. */
@@ -321,12 +323,23 @@ export interface ToolQuestionOption {
   description?: string;
 }
 
-/** Structured interactive question emitted by AskUserQuestion. */
+/** Structured interactive question emitted by AskUserQuestion or Codex request_user_input. */
 export interface ToolQuestionItem {
+  id?: string;
   question: string;
   header?: string;
   multiSelect?: boolean;
+  isOther?: boolean;
+  isSecret?: boolean;
   options: ToolQuestionOption[];
+}
+
+/** Resolved user answer associated with a structured interactive question. */
+export interface ToolQuestionAnswerItem {
+  questionItemId?: string;
+  question?: string;
+  answer: string;
+  isSecret?: boolean;
 }
 
 /** Normalized tool execution event emitted across all CLI adapters and transcript parsers. */
@@ -345,6 +358,8 @@ export interface CanonicalToolEventPayload {
   detailEventSeq?: number;
   todos?: ToolTodoItem[];
   questions?: ToolQuestionItem[];
+  questionDelivery?: string;
+  questionAnswers?: ToolQuestionAnswerItem[];
   planMarkdown?: string;
   additions?: number;
   deletions?: number;
@@ -521,6 +536,7 @@ export interface SessionSteerCommand {
   taskId: string;
   prompt: string;
   attachments?: AttachmentPayload[];
+  collaborationMode?: string;
 }
 
 /** Fast fuzzy file search inside a worktree or repository for @ mentions. */

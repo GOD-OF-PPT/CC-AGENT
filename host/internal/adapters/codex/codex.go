@@ -441,16 +441,42 @@ func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSn
 }
 
 type codexSession struct {
-	ctx       context.Context
-	proc      *rpc.Process
-	params    adapters.StartParams
-	cb        adapters.SessionCallbacks
-	mu        sync.Mutex
-	threadID  string
-	turnID    string
-	model     string
-	effort    string
-	permLevel protocol.PermissionLevel
+	ctx                   context.Context
+	proc                  *rpc.Process
+	params                adapters.StartParams
+	cb                    adapters.SessionCallbacks
+	mu                    sync.Mutex
+	threadID              string
+	turnID                string
+	model                 string
+	effort                string
+	permLevel             protocol.PermissionLevel
+	collaborationMode     string
+	collabModeUnsupported bool
+}
+
+const codexPlanModeFallbackPrefix = "[计划模式] 请先只读分析问题、给出清晰实施方案与步骤（必要时先向我提问确认），暂不要直接修改代码或运行破坏性命令：\n\n"
+
+func normalizeCollaborationMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "plan":
+		return "plan"
+	case "default":
+		return "default"
+	default:
+		return ""
+	}
+}
+
+func isCodexCollaborationModeUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "collaborationmode") ||
+		strings.Contains(low, "collaboration_mode") ||
+		strings.Contains(low, "unknown field") ||
+		strings.Contains(low, "experimental")
 }
 
 func isCodexActiveWriterError(err error) bool {
@@ -469,13 +495,14 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	}
 
 	s := &codexSession{
-		ctx:       ctx,
-		proc:      proc,
-		params:    params,
-		cb:        cb,
-		model:     params.Model,
-		effort:    params.Effort,
-		permLevel: params.PermissionLevel,
+		ctx:               ctx,
+		proc:              proc,
+		params:            params,
+		cb:                cb,
+		model:             params.Model,
+		effort:            params.Effort,
+		permLevel:         params.PermissionLevel,
+		collaborationMode: normalizeCollaborationMode(params.CollaborationMode),
 	}
 	if s.model == "" {
 		s.model = "gpt-6.2-sol"
@@ -487,10 +514,18 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if _, err := proc.Call(initCtx, "initialize", map[string]any{
-		"clientInfo": map[string]any{"name": "cc-agent", "version": "0.2.0"},
+		"clientInfo": map[string]any{"name": "cc-agent", "version": "0.3.0"},
+		"capabilities": map[string]any{
+			"experimentalApi": true,
+		},
 	}); err != nil {
-		_ = proc.Close()
-		return nil, fmt.Errorf("codex initialize: %w", err)
+		// Graceful fallback for older Codex CLI builds that reject capabilities
+		if _, fallbackErr := proc.Call(initCtx, "initialize", map[string]any{
+			"clientInfo": map[string]any{"name": "cc-agent", "version": "0.3.0"},
+		}); fallbackErr != nil {
+			_ = proc.Close()
+			return nil, fmt.Errorf("codex initialize: %w", err)
+		}
 	}
 	_ = proc.Notify("initialized", map[string]any{})
 
@@ -569,6 +604,29 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 
 func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 	if msg.Method == "item/tool/requestUserInput" {
+		var reqMeta struct {
+			ItemID     string `json:"itemId"`
+			IsBlocking *bool  `json:"isBlocking"`
+			Questions  []any  `json:"questions"`
+		}
+		_ = json.Unmarshal(msg.Params, &reqMeta)
+		// Non-blocking Codex experimental question: emit immediately as async question card without stalling RPC
+		if reqMeta.IsBlocking != nil && !*reqMeta.IsBlocking {
+			if s.cb.Emit != nil {
+				qs := adapters.ParseQuestionItems(reqMeta.Questions, reqMeta.ItemID)
+				if len(qs) > 0 {
+					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, protocol.CanonicalToolEventPayload{
+						ToolName:         "request_user_input_async",
+						Category:         "question",
+						Summary:          qs[0].Question,
+						CallId:           reqMeta.ItemID,
+						Questions:        qs,
+						QuestionDelivery: "async",
+					})
+				}
+			}
+			return map[string]any{"answers": map[string]any{}}, nil
+		}
 		if s.cb.RequestApproval == nil {
 			return map[string]any{"answers": map[string]any{}}, nil
 		}
@@ -802,7 +860,23 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 	case "item/completed":
 		s.handleItemCompleted(msg.Params)
 		if norm, ok := adapters.NormalizeCodexItem(msg.Params); ok {
-			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolResult, norm)
+			evType := protocol.UnifiedEventTypeToolResult
+			if norm.Category == "question" {
+				evType = protocol.UnifiedEventTypeToolCall
+			}
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, evType, norm)
+		}
+	case "serverRequest/resolved":
+		if s.cb.OnApprovalResolved != nil {
+			var resolved struct {
+				RequestID json.RawMessage `json:"requestId"`
+			}
+			if json.Unmarshal(msg.Params, &resolved) == nil && len(resolved.RequestID) > 0 {
+				reqID := strings.Trim(string(resolved.RequestID), `"`)
+				if reqID != "" {
+					s.cb.OnApprovalResolved(reqID)
+				}
+			}
 		}
 	case "turn/plan/updated":
 		var p struct {
@@ -1010,36 +1084,75 @@ func (s *codexSession) handleItemCompleted(raw json.RawMessage) {
 	}
 }
 
-func (s *codexSession) Send(ctx context.Context, prompt string, files []adapters.StagedFile) error {
-	if s.cb.OnTurnStarted != nil {
-		s.cb.OnTurnStarted()
+func (s *codexSession) buildTurnStartParams(prompt string, files []adapters.StagedFile, includeCollab bool) map[string]any {
+	s.mu.Lock()
+	model := s.model
+	effort := s.effort
+	collabMode := s.collaborationMode
+	collabUnsupported := s.collabModeUnsupported
+	s.mu.Unlock()
+
+	effectivePrompt := prompt
+	if collabMode == "plan" && (!includeCollab || collabUnsupported) && effectivePrompt != "" &&
+		!strings.HasPrefix(effectivePrompt, "[计划模式]") {
+		effectivePrompt = codexPlanModeFallbackPrefix + effectivePrompt
 	}
+
 	inputs := make([]map[string]any, 0, len(files)+1)
 	for _, f := range files {
 		if strings.HasPrefix(f.MimeType, "image/") {
 			inputs = append(inputs, map[string]any{"type": "localImage", "path": f.Path})
 		} else {
-			prompt = fmt.Sprintf("%s\n\n[Attached file: %s]", prompt, f.Path)
+			effectivePrompt = fmt.Sprintf("%s\n\n[Attached file: %s]", effectivePrompt, f.Path)
 		}
 	}
-	inputs = append(inputs, map[string]any{"type": "text", "text": prompt})
+	inputs = append(inputs, map[string]any{"type": "text", "text": effectivePrompt})
 
 	params := map[string]any{
 		"threadId": s.threadID,
 		"input":    inputs,
 	}
-	s.mu.Lock()
-	if s.model != "" {
-		params["model"] = s.model
+	if model != "" {
+		params["model"] = model
 	}
-	if s.effort != "" {
-		params["effort"] = s.effort
+	if effort != "" {
+		params["effort"] = effort
 	}
-	s.mu.Unlock()
+	if includeCollab && !collabUnsupported && collabMode != "" {
+		var effortVal any
+		if effort != "" {
+			effortVal = effort
+		}
+		params["collaborationMode"] = map[string]any{
+			"mode": collabMode,
+			"settings": map[string]any{
+				"model":                  model,
+				"reasoning_effort":       effortVal,
+				"developer_instructions": nil,
+			},
+		}
+	}
+	return params
+}
+
+func (s *codexSession) Send(ctx context.Context, prompt string, files []adapters.StagedFile) error {
+	if s.cb.OnTurnStarted != nil {
+		s.cb.OnTurnStarted()
+	}
+	params := s.buildTurnStartParams(prompt, files, true)
 
 	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	resp, err := s.proc.Call(callCtx, "turn/start", params)
+	if err != nil && params["collaborationMode"] != nil && isCodexCollaborationModeUnsupportedError(err) {
+		s.mu.Lock()
+		s.collabModeUnsupported = true
+		s.mu.Unlock()
+		fallbackParams := s.buildTurnStartParams(prompt, files, false)
+		retryCtx, retryCancel := context.WithTimeout(ctx, 20*time.Second)
+		defer retryCancel()
+		resp, err = s.proc.Call(retryCtx, "turn/start", fallbackParams)
+	}
 	if err != nil {
 		if s.cb.OnTurnFinished != nil {
 			s.cb.OnTurnFinished()
@@ -1126,6 +1239,12 @@ func (s *codexSession) SetPermission(level protocol.PermissionLevel) error {
 	s.permLevel = level
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *codexSession) SetCollaborationMode(mode string) {
+	s.mu.Lock()
+	s.collaborationMode = normalizeCollaborationMode(mode)
+	s.mu.Unlock()
 }
 
 func (s *codexSession) ExternalThreadID() string { return s.threadID }

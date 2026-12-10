@@ -1,5 +1,5 @@
-import type { GitDiffFile, ToolTodoItem } from '@cc-agent/protocol';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import type { GitDiffFile, ToolQuestionAnswerItem, ToolTodoItem } from '@cc-agent/protocol';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertCircleIcon,
   CheckIcon,
@@ -7,44 +7,105 @@ import {
   CopyIcon,
   FilePenIcon,
   FileTextIcon,
+  KeyIcon,
   RefreshIcon,
 } from '../../../components/ui/icons';
 import { MarkdownContent } from '../../../components/ui/MarkdownContent';
 import { Button } from '../../../components/ui/primitives';
 import { tasksApi, type ThreadCheckpointItem } from '../../../lib/api';
-import { copyTextToClipboard } from '../../../lib/mobileTouch';
+import { copyTextToClipboard, isFinePointerDevice } from '../../../lib/mobileTouch';
 import type { InteractiveQuestionItem } from './structuredTools';
 import { classifyTimelineError } from './timelineFormat';
 
 export interface StructuredQuestionAnswerPayload {
   answers: Record<string, string>;
   answersById: Record<string, string[]>;
-  answersByIndex: Array<{ index: number; header?: string; question: string; answers: string[] }>;
+  answersByIndex: Array<{
+    index: number;
+    id?: string;
+    header?: string;
+    question: string;
+    answers: string[];
+    isSecret?: boolean;
+  }>;
   summary: string;
+}
+
+export interface QuestionDraftState {
+  selectedByIdx: Record<number, string[]>;
+  customByIdx: Record<number, string>;
+  activeQ: number;
+  revealedByIdx: Record<number, boolean>;
+}
+
+export function createEmptyQuestionDraft(): QuestionDraftState {
+  return {
+    selectedByIdx: {},
+    customByIdx: {},
+    activeQ: 0,
+    revealedByIdx: {},
+  };
+}
+
+export function countAnsweredDraftQuestions(
+  questions: readonly InteractiveQuestionItem[],
+  draft: QuestionDraftState,
+): number {
+  return questions.reduce((acc, _, qi) => {
+    const chosen = draft.selectedByIdx[qi] ?? [];
+    const custom = (draft.customByIdx[qi] ?? '').trim();
+    return acc + (chosen.length > 0 || custom.length > 0 ? 1 : 0);
+  }, 0);
 }
 
 const RECOMMENDED_OPT_RE = /(?:建议|推荐|默认|recommended|default)/i;
 
-function parseResolvedNoteSummary(note?: string | null): string | null {
-  if (!note || !note.trim()) return null;
+function stripMarkdownLinksPlain(text: string): string {
+  return text
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[`*_#]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseResolvedNoteToAnswerMap(
+  note?: string | null,
+  questions?: readonly InteractiveQuestionItem[],
+): { summary: string | null; byIndex: Record<number, string> } {
+  const byIndex: Record<number, string> = {};
+  if (!note || !note.trim()) return { summary: null, byIndex };
   const trimmed = note.trim();
   if (trimmed.startsWith('{')) {
     try {
       const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (Array.isArray(obj.answersByIndex)) {
+        for (const entry of obj.answersByIndex) {
+          if (!entry || typeof entry !== 'object') continue;
+          const e = entry as Record<string, unknown>;
+          const idx = typeof e.index === 'number' ? e.index : -1;
+          const ansList = Array.isArray(e.answers)
+            ? e.answers.map((x) => String(x ?? '').trim()).filter(Boolean)
+            : [];
+          if (idx >= 0 && ansList.length > 0) {
+            const isSec = Boolean(e.isSecret || questions?.[idx]?.isSecret);
+            byIndex[idx] = isSec ? '••••••' : ansList.join('、');
+          }
+        }
+      }
       if (typeof obj.summary === 'string' && obj.summary.trim()) {
-        return obj.summary.trim();
+        return { summary: obj.summary.trim(), byIndex };
       }
       if (obj.answers && typeof obj.answers === 'object') {
         const entries = Object.entries(obj.answers as Record<string, unknown>)
           .map(([k, v]) => `- ${k}: ${String(v ?? '')}`)
           .filter(Boolean);
-        if (entries.length > 0) return entries.join('\n');
+        if (entries.length > 0) return { summary: entries.join('\n'), byIndex };
       }
     } catch {
       // fall through to plain text
     }
   }
-  return trimmed;
+  return { summary: trimmed, byIndex };
 }
 
 export function TodoCard({ todos }: { todos: ToolTodoItem[] }) {
@@ -213,32 +274,65 @@ export function ProposedPlanCard({
 export function QuestionCard({
   questions,
   interactive,
+  variant = 'inline',
+  stepped,
   forceExpand = false,
   disabledReason,
   resolvedNote,
+  resolvedAnswers,
+  bannerNotice,
+  headerActions,
+  draft: controlledDraft,
+  onChangeDraft,
+  onOpenFilePath,
   onSendDirect,
   onSubmitStructured,
   onSkip,
+  onRequestCollapse,
 }: {
   questions: InteractiveQuestionItem[];
   interactive: boolean;
+  variant?: 'inline' | 'docked';
+  stepped?: boolean;
   forceExpand?: boolean;
   disabledReason?: string;
   resolvedNote?: string | null;
+  resolvedAnswers?: ToolQuestionAnswerItem[];
+  bannerNotice?: ReactNode;
+  headerActions?: ReactNode;
+  draft?: QuestionDraftState;
+  onChangeDraft?: (updater: (prev: QuestionDraftState) => QuestionDraftState) => void;
+  onOpenFilePath?: (filePath: string, line?: number) => void;
   onSendDirect?: (text: string) => Promise<void>;
   onSubmitStructured?: (
     payload: StructuredQuestionAnswerPayload,
     summaryText: string,
   ) => Promise<void>;
   onSkip?: () => Promise<void>;
+  onRequestCollapse?: () => void;
 }) {
-  const [selectedByIdx, setSelectedByIdx] = useState<Record<number, string[]>>({});
-  const [customByIdx, setCustomByIdx] = useState<Record<number, string>>({});
-  const [activeQ, setActiveQ] = useState(0);
+  const [internalDraft, setInternalDraft] = useState<QuestionDraftState>(createEmptyQuestionDraft);
+  const draft = controlledDraft ?? internalDraft;
+  const updateDraft = (updater: (prev: QuestionDraftState) => QuestionDraftState) => {
+    if (onChangeDraft) {
+      onChangeDraft(updater);
+    } else {
+      setInternalDraft(updater);
+    }
+  };
+
+  const selectedByIdx = draft.selectedByIdx;
+  const customByIdx = draft.customByIdx;
+  const revealedByIdx = draft.revealedByIdx;
+  const activeQ = Math.max(0, Math.min(draft.activeQ, Math.max(0, questions.length - 1)));
+  const isStepped = stepped ?? (variant === 'docked' && questions.length > 1);
+
   const [submitted, setSubmitted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [receiptOpen, setReceiptOpen] = useState(false);
+  const [localResolvedByIdx, setLocalResolvedByIdx] = useState<Record<number, string>>({});
   const advanceTimerRef = useRef<number | null>(null);
+  const freeInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     return () => {
@@ -247,6 +341,18 @@ export function QuestionCard({
       }
     };
   }, []);
+
+  // Auto-focus free-text-only input on fine-pointer desktops when docked
+  useEffect(() => {
+    if (variant !== 'docked' || !interactive || submitted) return;
+    const cur = questions[activeQ];
+    if (!cur || cur.options.length > 0) return;
+    if (!isFinePointerDevice()) return;
+    const id = window.setTimeout(() => {
+      freeInputRef.current?.focus();
+    }, 30);
+    return () => window.clearTimeout(id);
+  }, [variant, interactive, submitted, activeQ, questions]);
 
   const recommendedByIdx = useMemo(() => {
     const map: Record<number, string> = {};
@@ -262,12 +368,47 @@ export function QuestionCard({
   }, [questions]);
 
   const recommendedCount = Object.keys(recommendedByIdx).length;
-  const resolvedSummary = useMemo(() => parseResolvedNoteSummary(resolvedNote), [resolvedNote]);
 
-  const isAnswered = !interactive || submitted;
+  const { resolvedSummary, answerByIndex } = useMemo(() => {
+    const fromNote = parseResolvedNoteToAnswerMap(resolvedNote, questions);
+    const mergedByIndex: Record<number, string> = { ...localResolvedByIdx, ...fromNote.byIndex };
+    if (resolvedAnswers && resolvedAnswers.length > 0) {
+      resolvedAnswers.forEach((ans, aIdx) => {
+        let matchIdx = -1;
+        if (ans.questionItemId) {
+          matchIdx = questions.findIndex((q) => q.id === ans.questionItemId);
+        }
+        if (matchIdx < 0 && ans.question) {
+          matchIdx = questions.findIndex((q) => q.question === ans.question);
+        }
+        if (matchIdx < 0 && aIdx < questions.length) {
+          matchIdx = aIdx;
+        }
+        if (matchIdx >= 0) {
+          const isSec = Boolean(ans.isSecret || questions[matchIdx]?.isSecret);
+          mergedByIndex[matchIdx] = isSec ? '••••••' : ans.answer;
+        }
+      });
+    }
+    return {
+      resolvedSummary: fromNote.summary,
+      answerByIndex: mergedByIndex,
+    };
+  }, [resolvedNote, resolvedAnswers, questions, localResolvedByIdx]);
+
+  const hasResolvedAnswers = Boolean(resolvedAnswers && resolvedAnswers.length > 0);
+  const isAnswered = !interactive || submitted || hasResolvedAnswers;
   const showReceiptBody = forceExpand || receiptOpen;
 
   if (isAnswered) {
+    const firstTitle = stripMarkdownLinksPlain(
+      `${questions[0]?.header ? `${questions[0].header} · ` : ''}${questions[0]?.question ?? '交互式提问'}`,
+    );
+    const firstAnsPreview = answerByIndex[0]
+      ? answerByIndex[0].length > 48
+        ? `${answerByIndex[0].slice(0, 48)}…`
+        : answerByIndex[0]
+      : '';
     return (
       <div className="v3-question-receipt">
         <button
@@ -279,14 +420,44 @@ export function QuestionCard({
           <ChevronRightIcon size={11} className={`v3-chev-svg ${showReceiptBody ? 'open' : ''}`} />
           <span className="v3-approval-receipt-status ok">✓ 已回答</span>
           <span className="v3-approval-receipt-title">
-            {questions[0]?.header ? `${questions[0].header} · ` : ''}
-            {questions[0]?.question}
+            {firstTitle}
             {questions.length > 1 ? `（共 ${questions.length} 题）` : ''}
+            {firstAnsPreview ? ` · ${firstAnsPreview}` : ''}
           </span>
         </button>
         {showReceiptBody && (
           <div className="v3-question-receipt-body">
-            {resolvedSummary && (
+            {questions.map((q, qi) => {
+              const ans = answerByIndex[qi];
+              return (
+                <div key={qi} className="v3-question-receipt-item">
+                  <div className="v3-question-receipt-q">
+                    {questions.length > 1 && (
+                      <span className="v3-question-receipt-num mono">{qi + 1}.</span>
+                    )}
+                    {q.header && <span className="v3-question-header-tag">{q.header}</span>}
+                    <div className="v3-question-prompt-md">
+                      <MarkdownContent
+                        text={q.question}
+                        onOpenFilePath={onOpenFilePath}
+                      />
+                    </div>
+                  </div>
+                  {ans && (
+                    <div className="v3-question-receipt-ans">
+                      <CheckIcon size={11} />
+                      <span>{q.isSecret ? '••••••' : ans}</span>
+                    </div>
+                  )}
+                  {q.options.length > 0 && (
+                    <span className="v3-question-receipt-opts">
+                      可选项：{q.options.map((o) => o.label).join(' / ')}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+            {resolvedSummary && Object.keys(answerByIndex).length === 0 && (
               <pre
                 className="cc-code-block"
                 style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 11.5 }}
@@ -294,33 +465,30 @@ export function QuestionCard({
                 {resolvedSummary}
               </pre>
             )}
-            {questions.map((q, qi) => (
-              <div key={qi} className="v3-question-receipt-item">
-                <strong>
-                  {qi + 1}. {q.question}
-                </strong>
-                {q.options.length > 0 && (
-                  <span className="v3-question-receipt-opts">
-                    选项：{q.options.map((o) => o.label).join(' / ')}
-                  </span>
-                )}
-              </div>
-            ))}
           </div>
         )}
       </div>
     );
   }
 
+  function setActiveQ(nextIdx: number) {
+    const clamped = Math.max(0, Math.min(nextIdx, Math.max(0, questions.length - 1)));
+    updateDraft((prev) => ({ ...prev, activeQ: clamped }));
+  }
+
   function toggleOption(qIdx: number, label: string, multiSelect: boolean) {
-    setActiveQ(qIdx);
-    setSelectedByIdx((prev) => {
-      const cur = prev[qIdx] ?? [];
-      if (multiSelect) {
-        const next = cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label];
-        return { ...prev, [qIdx]: next };
-      }
-      return { ...prev, [qIdx]: [label] };
+    updateDraft((prev) => {
+      const cur = prev.selectedByIdx[qIdx] ?? [];
+      const nextChosen = multiSelect
+        ? cur.includes(label)
+          ? cur.filter((x) => x !== label)
+          : [...cur, label]
+        : [label];
+      return {
+        ...prev,
+        activeQ: qIdx,
+        selectedByIdx: { ...prev.selectedByIdx, [qIdx]: nextChosen },
+      };
     });
 
     if (!multiSelect && qIdx < questions.length - 1) {
@@ -328,18 +496,27 @@ export function QuestionCard({
         window.clearTimeout(advanceTimerRef.current);
       }
       advanceTimerRef.current = window.setTimeout(() => {
-        setActiveQ(qIdx + 1);
-      }, 200);
+        // Advance to next unanswered question if one exists, otherwise qIdx + 1
+        let nextTarget = qIdx + 1;
+        for (let i = qIdx + 1; i < questions.length; i++) {
+          const hasSel = (selectedByIdx[i] ?? []).length > 0 || (customByIdx[i] ?? '').trim().length > 0;
+          if (!hasSel) {
+            nextTarget = i;
+            break;
+          }
+        }
+        setActiveQ(nextTarget);
+      }, 180);
     }
   }
 
   function applyRecommendedOptions() {
-    setSelectedByIdx((prev) => {
-      const next = { ...prev };
+    updateDraft((prev) => {
+      const next = { ...prev.selectedByIdx };
       for (const [qiStr, label] of Object.entries(recommendedByIdx)) {
         next[Number(qiStr)] = [label];
       }
-      return next;
+      return { ...prev, selectedByIdx: next };
     });
   }
 
@@ -348,9 +525,11 @@ export function QuestionCard({
     const answersById: Record<string, string[]> = {};
     const answersByIndex: Array<{
       index: number;
+      id?: string;
       header?: string;
       question: string;
       answers: string[];
+      isSecret?: boolean;
     }> = [];
 
     const lines = questions.map((q, qi) => {
@@ -365,11 +544,13 @@ export function QuestionCard({
       }
       answersByIndex.push({
         index: qi,
+        ...(q.id ? { id: q.id } : {}),
         ...(q.header ? { header: q.header } : {}),
         question: q.question,
         answers: chosen,
+        ...(q.isSecret ? { isSecret: true } : {}),
       });
-      const ans = chosen.length > 0 ? chosen.join('、') : '（未选择）';
+      const ans = chosen.length > 0 ? (q.isSecret ? '••••••' : chosen.join('、')) : '（未选择）';
       const prefix = q.header ? `[${q.header}] ` : '';
       return `- ${prefix}${q.question}: ${ans}`;
     });
@@ -378,16 +559,12 @@ export function QuestionCard({
     return { answers, answersById, answersByIndex, summary };
   }
 
-  const answeredCount = questions.reduce((acc, _, qi) => {
-    const chosen = selectedByIdx[qi] ?? [];
-    const custom = (customByIdx[qi] ?? '').trim();
-    return acc + (chosen.length > 0 || custom.length > 0 ? 1 : 0);
-  }, 0);
+  const answeredCount = countAnsweredDraftQuestions(questions, draft);
   const hasAnyAnswer = answeredCount > 0;
   const canSubmit = Boolean(onSubmitStructured || onSendDirect) && !disabledReason;
 
   async function handleSubmit() {
-    if (!canSubmit || !hasAnyAnswer) return;
+    if (!canSubmit || !hasAnyAnswer || submitting) return;
     const payload = buildAnswerPayload();
     setSubmitting(true);
     try {
@@ -396,6 +573,13 @@ export function QuestionCard({
       } else if (onSendDirect) {
         await onSendDirect(payload.summary);
       }
+      const nextLocal: Record<number, string> = {};
+      payload.answersByIndex.forEach((row) => {
+        if (row.answers.length > 0) {
+          nextLocal[row.index] = row.isSecret ? '••••••' : row.answers.join('、');
+        }
+      });
+      setLocalResolvedByIdx(nextLocal);
       setSubmitted(true);
     } finally {
       setSubmitting(false);
@@ -413,21 +597,51 @@ export function QuestionCard({
     }
   }
 
+  const visibleQuestionIndices = isStepped ? [activeQ] : questions.map((_, idx) => idx);
+
   return (
     <div
-      className="v3-struct-card v3-question-card"
+      className={`v3-struct-card v3-question-card ${variant === 'docked' ? 'is-docked' : ''}`}
       role="region"
       aria-label="需要你确认的问题"
       tabIndex={0}
       onKeyDown={(e) => {
-        if (
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Escape' && onRequestCollapse) {
+          e.preventDefault();
+          e.stopPropagation();
+          onRequestCollapse();
+          return;
+        }
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          if (hasAnyAnswer && canSubmit && !submitting) {
+            e.preventDefault();
+            e.stopPropagation();
+            void handleSubmit();
+          }
+          return;
+        }
+        const inTextInput =
           e.target instanceof HTMLTextAreaElement ||
           (e.target instanceof HTMLInputElement &&
             e.target.type !== 'radio' &&
-            e.target.type !== 'checkbox')
-        ) {
+            e.target.type !== 'checkbox');
+
+        if (inTextInput) return;
+
+        if (isStepped && e.key === 'ArrowLeft' && activeQ > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          setActiveQ(activeQ - 1);
           return;
         }
+        if (isStepped && e.key === 'ArrowRight' && activeQ < questions.length - 1) {
+          e.preventDefault();
+          e.stopPropagation();
+          setActiveQ(activeQ + 1);
+          return;
+        }
+
         const digit = Number(e.key);
         if (Number.isInteger(digit) && digit >= 1 && digit <= 9) {
           const q = questions[activeQ];
@@ -442,9 +656,16 @@ export function QuestionCard({
     >
       <div className="v3-struct-card-head">
         <span className="v3-struct-card-title">
-          <span aria-hidden="true">?</span> Agent 提问（共 {questions.length} 题）
+          <span className="v3-q-badge-mark" aria-hidden="true">?</span>
+          <span>
+            {questions.length > 1
+              ? isStepped
+                ? `待你回答 · ${activeQ + 1} / ${questions.length}`
+                : `Agent 提问（共 ${questions.length} 题）`
+              : questions[0]?.header || '待你回答'}
+          </span>
         </span>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <div className="v3-q-head-right">
           {recommendedCount > 0 && (
             <button
               type="button"
@@ -455,28 +676,78 @@ export function QuestionCard({
               一键选建议项（{recommendedCount}）
             </button>
           )}
-          <span className="v3-struct-card-meta mono v3-kbd-only">可按数字键 1–9 快选</span>
+          <span className="v3-struct-card-meta mono v3-kbd-only">
+            {isStepped ? '1–9 选 · ←/→ 切题 · ⌘⏎ 提交' : '1–9 快选 · ⌘⏎ 提交'}
+          </span>
+          {headerActions}
         </div>
       </div>
 
+      {bannerNotice && <div className="v3-q-banner-notice">{bannerNotice}</div>}
+
+      {isStepped && questions.length > 1 && (
+        <div className="v3-q-stepper" role="tablist" aria-label="问题步骤">
+          {questions.map((q, qi) => {
+            const done =
+              (selectedByIdx[qi] ?? []).length > 0 || (customByIdx[qi] ?? '').trim().length > 0;
+            const current = qi === activeQ;
+            return (
+              <button
+                key={qi}
+                type="button"
+                role="tab"
+                aria-selected={current}
+                className={`v3-q-step-pill ${current ? 'is-current' : ''} ${done ? 'is-done' : ''}`}
+                onClick={() => setActiveQ(qi)}
+              >
+                <span className="v3-q-step-idx mono">{done ? '✓' : qi + 1}</span>
+                <span className="v3-q-step-label">{q.header || `问题 ${qi + 1}`}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       <div className="v3-question-list">
-        {questions.map((q, qi) => {
+        {visibleQuestionIndices.map((qi) => {
+          const q = questions[qi]!;
           const chosen = selectedByIdx[qi] ?? [];
           const isMulti = Boolean(q.multiSelect);
+          const isSecret = Boolean(q.isSecret);
+          const allowOther = q.options.length === 0 || q.isOther !== false;
           const isCurrent = qi === activeQ;
+          const revealed = Boolean(revealedByIdx[qi]);
+
           return (
             <div
               key={qi}
               className={`v3-question-item ${isCurrent ? 'is-active' : ''}`}
               onClick={() => setActiveQ(qi)}
             >
-              <div className="v3-question-prompt">
-                {q.header && <span className="v3-question-header-tag">{q.header}</span>}
-                <span>
-                  {questions.length > 1 ? `${qi + 1}. ` : ''}
-                  {q.question}
-                </span>
-                {isMulti && <span className="v3-question-multi-hint">（可多选）</span>}
+              {((!isStepped && q.header) || isMulti || isSecret) && (
+                <div className="v3-question-prompt">
+                  {!isStepped && q.header && (
+                    <span className="v3-question-header-tag">{q.header}</span>
+                  )}
+                  {isMulti && <span className="v3-question-multi-hint">可多选</span>}
+                  {isSecret && (
+                    <span className="v3-question-secret-tag">
+                      <KeyIcon size={10} /> 敏感输入 · 自动脱敏
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="v3-question-prompt-md">
+                {!isStepped && questions.length > 1 && (
+                  <span className="v3-question-receipt-num mono" style={{ marginRight: 6 }}>
+                    {qi + 1}.
+                  </span>
+                )}
+                <MarkdownContent
+                  text={q.question}
+                  onOpenFilePath={onOpenFilePath}
+                />
               </div>
 
               {q.options.length > 0 && (
@@ -490,7 +761,7 @@ export function QuestionCard({
                       >
                         <input
                           type={isMulti ? 'checkbox' : 'radio'}
-                          name={`q-${qi}`}
+                          name={`q-${variant}-${qi}`}
                           checked={checked}
                           onChange={() => toggleOption(qi, opt.label, isMulti)}
                         />
@@ -507,32 +778,84 @@ export function QuestionCard({
                 </div>
               )}
 
-              <input
-                type="text"
-                className="v3-question-other-input"
-                value={customByIdx[qi] ?? ''}
-                placeholder="其他（自定义补充回答）…"
-                onFocus={() => setActiveQ(qi)}
-                onChange={(e) =>
-                  setCustomByIdx((prev) => ({
-                    ...prev,
-                    [qi]: e.target.value,
-                  }))
-                }
-              />
+              {allowOther && (
+                <div className={isSecret ? 'v3-q-secret-row' : undefined}>
+                  <input
+                    ref={q.options.length === 0 && qi === activeQ ? freeInputRef : undefined}
+                    type={isSecret && !revealed ? 'password' : 'text'}
+                    className="v3-question-other-input"
+                    value={customByIdx[qi] ?? ''}
+                    autoComplete={isSecret ? 'off' : undefined}
+                    spellCheck={isSecret ? false : undefined}
+                    placeholder={
+                      isSecret
+                        ? '输入敏感凭证（提交后自动脱敏，不落库明文）…'
+                        : q.options.length === 0
+                          ? '输入你的回答…'
+                          : '其他（自定义补充回答）…'
+                    }
+                    onFocus={() => setActiveQ(qi)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      updateDraft((prev) => ({
+                        ...prev,
+                        customByIdx: { ...prev.customByIdx, [qi]: val },
+                      }));
+                    }}
+                  />
+                  {isSecret && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn v3-q-secret-toggle"
+                      aria-pressed={revealed}
+                      onClick={() =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          revealedByIdx: { ...prev.revealedByIdx, [qi]: !revealed },
+                        }))
+                      }
+                    >
+                      {revealed ? '隐藏' : '显示'}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}
       </div>
 
-      <div
-        className="v3-question-footer"
-        style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
-      >
-        <span className="v3-struct-card-meta mono">
-          {disabledReason || `已答 ${answeredCount} / ${questions.length} 题`}
-        </span>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+      <div className="v3-question-footer">
+        <div className="v3-question-footer-left">
+          {isStepped && questions.length > 1 ? (
+            <div className="v3-q-nav-btns">
+              <button
+                type="button"
+                className="cc-mini-btn v3-q-nav-btn"
+                disabled={activeQ <= 0}
+                aria-label="上一题"
+                onClick={() => setActiveQ(activeQ - 1)}
+              >
+                <span aria-hidden="true">←</span>
+                <span className="v3-q-nav-label">上一题</span>
+              </button>
+              <button
+                type="button"
+                className="cc-mini-btn v3-q-nav-btn"
+                disabled={activeQ >= questions.length - 1}
+                aria-label="下一题"
+                onClick={() => setActiveQ(activeQ + 1)}
+              >
+                <span className="v3-q-nav-label">下一题</span>
+                <span aria-hidden="true">→</span>
+              </button>
+            </div>
+          ) : null}
+          <span className="v3-struct-card-meta mono v3-q-progress-meta">
+            {disabledReason || `已答 ${answeredCount}/${questions.length}`}
+          </span>
+        </div>
+        <div className="v3-question-footer-right">
           {onSkip && (
             <Button
               type="button"

@@ -407,7 +407,8 @@
         { "name": "safeCommands", "type": "string[]", "required": false },
         { "name": "resumeThreadId", "type": "string", "required": false },
         { "name": "initialPrompt", "type": "string", "required": false },
-        { "name": "attachments", "type": "AttachmentPayload[]", "required": false }
+        { "name": "attachments", "type": "AttachmentPayload[]", "required": false },
+        { "name": "collaborationMode", "type": "string", "required": false }
       ]
     },
     "SessionSendCommand": {
@@ -416,7 +417,8 @@
         { "name": "sessionId", "type": "string", "required": true },
         { "name": "taskId", "type": "string", "required": true },
         { "name": "prompt", "type": "string", "required": true },
-        { "name": "attachments", "type": "AttachmentPayload[]", "required": false }
+        { "name": "attachments", "type": "AttachmentPayload[]", "required": false },
+        { "name": "collaborationMode", "type": "string", "required": false }
       ]
     },
     "SessionInterruptCommand": {
@@ -459,12 +461,24 @@
       ]
     },
     "ToolQuestionItem": {
-      "description": "Structured interactive question emitted by AskUserQuestion.",
+      "description": "Structured interactive question emitted by AskUserQuestion or Codex request_user_input.",
       "fields": [
+        { "name": "id", "type": "string", "required": false },
         { "name": "question", "type": "string", "required": true },
         { "name": "header", "type": "string", "required": false },
         { "name": "multiSelect", "type": "boolean", "required": false },
+        { "name": "isOther", "type": "boolean", "required": false, "pointer": true },
+        { "name": "isSecret", "type": "boolean", "required": false },
         { "name": "options", "type": "ToolQuestionOption[]", "required": true }
+      ]
+    },
+    "ToolQuestionAnswerItem": {
+      "description": "Resolved user answer associated with a structured interactive question.",
+      "fields": [
+        { "name": "questionItemId", "type": "string", "required": false },
+        { "name": "question", "type": "string", "required": false },
+        { "name": "answer", "type": "string", "required": true },
+        { "name": "isSecret", "type": "boolean", "required": false }
       ]
     },
     "CanonicalToolEventPayload": {
@@ -484,6 +498,8 @@
         { "name": "detailEventSeq", "type": "integer", "required": false },
         { "name": "todos", "type": "ToolTodoItem[]", "required": false },
         { "name": "questions", "type": "ToolQuestionItem[]", "required": false },
+        { "name": "questionDelivery", "type": "string", "required": false },
+        { "name": "questionAnswers", "type": "ToolQuestionAnswerItem[]", "required": false },
         { "name": "planMarkdown", "type": "string", "required": false },
         { "name": "additions", "type": "integer", "required": false },
         { "name": "deletions", "type": "integer", "required": false }
@@ -679,7 +695,8 @@
         { "name": "sessionId", "type": "string", "required": true },
         { "name": "taskId", "type": "string", "required": true },
         { "name": "prompt", "type": "string", "required": true },
-        { "name": "attachments", "type": "AttachmentPayload[]", "required": false }
+        { "name": "attachments", "type": "AttachmentPayload[]", "required": false },
+        { "name": "collaborationMode", "type": "string", "required": false }
       ]
     },
     "WorktreeSearchFilesCommand": {

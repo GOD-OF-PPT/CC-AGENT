@@ -1,6 +1,12 @@
-import type { CanonicalToolEventPayload, QuotaSnapshotItem } from '@cc-agent/protocol';
+import type {
+  CanonicalToolEventPayload,
+  QuotaSnapshotItem,
+  ToolQuestionAnswerItem,
+  ToolQuestionItem,
+  ToolQuestionOption,
+} from '@cc-agent/protocol';
 
-export const TRANSCRIPT_PARSER_VERSION = 4;
+export const TRANSCRIPT_PARSER_VERSION = 5;
 
 export interface ExternalPreviewImage {
   mimeType: string;
@@ -133,6 +139,238 @@ export function extractCodexDelegation(
     sourceThreadId,
     formatted: `${header}\n\n${redactSecrets(prompt)}`,
   };
+}
+
+function stripMarkdownLinksForSummary(text: string): string {
+  return text
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[`*_#]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function parseCodexQuestionItems(
+  raw: unknown,
+  asyncCallId?: string,
+): ToolQuestionItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: ToolQuestionItem[] = [];
+  for (let idx = 0; idx < raw.length; idx++) {
+    const entry = raw[idx];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    const rawQuestion = String(obj.question ?? obj.prompt ?? obj.title ?? obj.text ?? '').trim();
+    if (!rawQuestion) continue;
+    const options: ToolQuestionOption[] = [];
+    if (Array.isArray(obj.options)) {
+      for (const opt of obj.options) {
+        if (typeof opt === 'string' && opt.trim()) {
+          options.push({ label: redactSecrets(opt.trim()) });
+        } else if (opt && typeof opt === 'object' && !Array.isArray(opt)) {
+          const o = opt as Record<string, unknown>;
+          const label = String(o.label ?? o.title ?? o.value ?? '').trim();
+          if (!label) continue;
+          const desc =
+            typeof o.description === 'string' && o.description.trim()
+              ? redactSecrets(o.description.trim())
+              : undefined;
+          options.push(desc ? { label: redactSecrets(label), description: desc } : { label: redactSecrets(label) });
+        }
+      }
+    }
+    const rawId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : undefined;
+    const id = rawId ?? (asyncCallId ? JSON.stringify(['request_user_input_async', asyncCallId, idx]) : undefined);
+    const header =
+      typeof obj.header === 'string' && obj.header.trim() ? redactSecrets(obj.header.trim()) : undefined;
+    const multiSelect =
+      typeof obj.multiSelect === 'boolean'
+        ? obj.multiSelect
+        : typeof obj.multi_select === 'boolean'
+          ? obj.multi_select
+          : undefined;
+    const isOther =
+      typeof obj.isOther === 'boolean'
+        ? obj.isOther
+        : typeof obj.is_other === 'boolean'
+          ? obj.is_other
+          : undefined;
+    const isSecret =
+      typeof obj.isSecret === 'boolean'
+        ? obj.isSecret
+        : typeof obj.is_secret === 'boolean'
+          ? obj.is_secret
+          : undefined;
+
+    items.push({
+      ...(id ? { id } : {}),
+      question: redactSecrets(rawQuestion),
+      ...(header ? { header } : {}),
+      ...(multiSelect !== undefined ? { multiSelect } : {}),
+      ...(isOther !== undefined ? { isOther } : {}),
+      ...(isSecret !== undefined ? { isSecret } : {}),
+      options,
+    });
+  }
+  return items.length > 0 ? items : undefined;
+}
+
+export function extractAsyncCallIdFromQuestionItemId(questionItemId?: string): string | null {
+  if (!questionItemId || !questionItemId.trim()) return null;
+  const trimmed = questionItemId.trim();
+  if (!trimmed.startsWith('[')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (Array.isArray(parsed) && parsed.length >= 2 && typeof parsed[1] === 'string' && parsed[1].trim()) {
+      return parsed[1].trim();
+    }
+  } catch {
+    // ignore malformed id
+  }
+  return null;
+}
+
+export interface ParsedCodexQuestionReply {
+  answers: ToolQuestionAnswerItem[];
+  callIds: string[];
+  formattedText: string;
+  prefixText: string;
+  suffixText: string;
+}
+
+function formatQuestionReplyText(
+  answers: ToolQuestionAnswerItem[],
+  prefixText: string,
+  suffixText: string,
+): string {
+  const parts: string[] = [];
+  if (prefixText) parts.push(prefixText);
+  if (answers.length === 1) {
+    parts.push(`已回答提问：${answers[0]!.answer}`);
+  } else if (answers.length > 1) {
+    parts.push(`已回答提问：\n${answers.map((a, i) => `${i + 1}. ${a.answer}`).join('\n')}`);
+  }
+  if (suffixText) parts.push(suffixText);
+  return parts.join('\n\n').trim();
+}
+
+export function parseCodexQuestionReplyTag(rawText: string): ParsedCodexQuestionReply | null {
+  if (!rawText || !/<send_user_message_question_reply\b/i.test(rawText)) return null;
+  const match = rawText.match(
+    /<send_user_message_question_reply\b[^>]*>([\s\S]*?)<\/send_user_message_question_reply>/i,
+  );
+  if (!match || match.index === undefined) return null;
+  const inner = match[1].trim();
+  if (!inner) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(inner);
+  } catch {
+    return null;
+  }
+  const rawArr = Array.isArray(parsed) ? parsed : [parsed];
+  const answers: ToolQuestionAnswerItem[] = [];
+  const callIdSet = new Set<string>();
+  for (const entry of rawArr) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const o = entry as Record<string, unknown>;
+    const questionItemId =
+      typeof o.questionItemId === 'string' && o.questionItemId.trim()
+        ? o.questionItemId.trim()
+        : typeof o.question_item_id === 'string' && o.question_item_id.trim()
+          ? o.question_item_id.trim()
+          : undefined;
+    const question =
+      typeof o.question === 'string' && o.question.trim()
+        ? redactSecrets(o.question.trim())
+        : typeof o.title === 'string' && o.title.trim()
+          ? redactSecrets(o.title.trim())
+          : undefined;
+    let answer = '';
+    if (typeof o.answer === 'string') {
+      answer = o.answer.trim();
+    } else if (Array.isArray(o.answer)) {
+      answer = o.answer.map((x) => String(x ?? '').trim()).filter(Boolean).join('、');
+    } else if (o.answer !== undefined && o.answer !== null) {
+      answer = String(o.answer).trim();
+    }
+    if (!answer) continue;
+    const isSecret = o.isSecret === true || o.is_secret === true;
+    const safeAnswer = isSecret ? '••••••' : redactSecrets(answer);
+    if (questionItemId) {
+      const cid = extractAsyncCallIdFromQuestionItemId(questionItemId);
+      if (cid) callIdSet.add(cid);
+    }
+    answers.push({
+      ...(questionItemId ? { questionItemId } : {}),
+      ...(question ? { question } : {}),
+      answer: safeAnswer,
+      ...(isSecret ? { isSecret: true } : {}),
+    });
+  }
+  if (answers.length === 0) return null;
+  const prefixText = rawText.slice(0, match.index).trim();
+  const suffixText = rawText.slice(match.index + match[0].length).trim();
+  return {
+    answers,
+    callIds: Array.from(callIdSet),
+    prefixText,
+    suffixText,
+    formattedText: formatQuestionReplyText(answers, prefixText, suffixText),
+  };
+}
+
+function extractQuestionAnswersFromToolOutput(
+  rawOutput: string,
+  questions?: ToolQuestionItem[],
+): { isAcceptedAck: boolean; answers?: ToolQuestionAnswerItem[] } {
+  const trimmed = rawOutput.trim();
+  if (!trimmed || !trimmed.startsWith('{')) return { isAcceptedAck: false };
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (parsed.accepted === true && !parsed.answers) {
+      return { isAcceptedAck: true };
+    }
+    if (parsed.answers && typeof parsed.answers === 'object' && !Array.isArray(parsed.answers)) {
+      const answersObj = parsed.answers as Record<string, unknown>;
+      const qById = new Map<string, ToolQuestionItem>();
+      const qByText = new Map<string, ToolQuestionItem>();
+      for (const q of questions ?? []) {
+        if (q.id) qById.set(q.id, q);
+        if (q.question) qByText.set(q.question, q);
+      }
+      const extracted: ToolQuestionAnswerItem[] = [];
+      for (const [key, val] of Object.entries(answersObj)) {
+        let vals: string[] = [];
+        if (typeof val === 'string' && val.trim()) {
+          vals = [val.trim()];
+        } else if (Array.isArray(val)) {
+          vals = val.map((x) => String(x ?? '').trim()).filter(Boolean);
+        } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+          const inner = (val as Record<string, unknown>).answers;
+          if (Array.isArray(inner)) {
+            vals = inner.map((x) => String(x ?? '').trim()).filter(Boolean);
+          } else if (typeof inner === 'string' && inner.trim()) {
+            vals = [inner.trim()];
+          }
+        }
+        if (vals.length === 0) continue;
+        const matchedQ = qById.get(key) ?? qByText.get(key);
+        const isSecret = Boolean(matchedQ?.isSecret);
+        extracted.push({
+          ...(matchedQ?.id ? { questionItemId: matchedQ.id } : key ? { questionItemId: key } : {}),
+          ...(matchedQ?.question ? { question: matchedQ.question } : {}),
+          answer: isSecret ? '••••••' : redactSecrets(vals.join('、')),
+          ...(isSecret ? { isSecret: true } : {}),
+        });
+      }
+      if (extracted.length > 0) {
+        return { isAcceptedAck: false, answers: extracted };
+      }
+    }
+  } catch {
+    // ignore non-JSON tool outputs
+  }
+  return { isAcceptedAck: false };
 }
 
 /**
@@ -315,7 +553,8 @@ export function sanitizeCachedMessages(
     const nextText = sanitizeDialogueBlock(m.text ?? '', contextMeta);
     const hasImages = Array.isArray(m.images) && m.images.length > 0;
     if (!nextText && !hasImages) continue;
-    cleaned.push({ ...m, text: nextText });
+    const qReply = m.role === 'user' ? parseCodexQuestionReplyTag(nextText) : null;
+    cleaned.push({ ...m, text: qReply ? qReply.formattedText : nextText });
   }
   return { messages: cleaned, contextMeta };
 }
@@ -552,6 +791,35 @@ function humanizeCodexTool(
     .replace(/^codex_app[.:/]/, '');
 
   const withCallId = callId ? { callId } : {};
+
+  if (
+    shortName === 'request_user_input' ||
+    shortName === 'request_user_input_async' ||
+    shortName === 'askuserquestion' ||
+    shortName === 'ask_user_question' ||
+    shortName === 'item/tool/requestuserinput'
+  ) {
+    const isAsync =
+      shortName === 'request_user_input_async' ||
+      obj.isBlocking === false ||
+      obj.is_blocking === false;
+    const questions = parseCodexQuestionItems(obj.questions, isAsync ? callId : undefined);
+    const firstQ = questions?.[0];
+    const summaryRaw =
+      questions && questions.length === 1 && firstQ
+        ? stripMarkdownLinksForSummary(firstQ.header || firstQ.question).slice(0, 80)
+        : questions && questions.length > 1
+          ? `待回答 ${questions.length} 个问题`
+          : '交互式提问';
+    return {
+      toolName: rawName,
+      category: 'question',
+      summary: redactSecrets(summaryRaw || '交互式提问'),
+      ...(questions ? { questions } : {}),
+      questionDelivery: isAsync ? 'async' : 'blocking',
+      ...withCallId,
+    };
+  }
 
   if (shortName === 'update_running_summary') {
     const labels = extractRunningSummaryLabels(obj, rawArgs);
@@ -970,10 +1238,83 @@ export function parseExternalTranscript(
     timestamp?: string,
     images?: ExternalPreviewImage[],
   ) => {
-    const trimmed = rawContent.trim();
+    let effectiveContent = rawContent.trim();
     const hasImages = Array.isArray(images) && images.length > 0;
-    if (!trimmed && !hasImages) return;
-    const redacted = trimmed ? redactSecrets(trimmed) : '';
+    if (!effectiveContent && !hasImages) return;
+
+    if (role === 'user' && effectiveContent) {
+      const qReply = parseCodexQuestionReplyTag(effectiveContent);
+      if (qReply) {
+        const maskedReplyAnswers: ToolQuestionAnswerItem[] = qReply.answers.map((a) => ({ ...a }));
+
+        const applyAnswersToTarget = (target: ExternalPreviewMessage, subset: ToolQuestionAnswerItem[]) => {
+          if (!target.toolMeta || target.toolMeta.category !== 'question') return;
+          const qs = target.toolMeta.questions ?? [];
+          const normalized = subset.map((ans) => {
+            const matchedQ = qs.find(
+              (q) =>
+                (ans.questionItemId && q.id === ans.questionItemId) ||
+                (ans.question && q.question === ans.question),
+            );
+            if (matchedQ?.isSecret) {
+              ans.answer = '••••••';
+              ans.isSecret = true;
+            }
+            return { ...ans };
+          });
+          const existing = target.toolMeta.questionAnswers ?? [];
+          const merged = [...existing];
+          for (const item of normalized) {
+            const dup = merged.some(
+              (m) =>
+                (item.questionItemId && m.questionItemId === item.questionItemId) ||
+                (item.question && m.question === item.question && m.answer === item.answer),
+            );
+            if (!dup) merged.push(item);
+          }
+          target.toolMeta = {
+            ...target.toolMeta,
+            questionAnswers: merged,
+          };
+        };
+
+        let matchedAny = false;
+        for (const cid of qReply.callIds) {
+          const idx = toolIndexByCallId.get(cid);
+          if (idx !== undefined && messages[idx]) {
+            const subset = maskedReplyAnswers.filter(
+              (a) => !a.questionItemId || extractAsyncCallIdFromQuestionItemId(a.questionItemId) === cid,
+            );
+            applyAnswersToTarget(messages[idx]!, subset.length > 0 ? subset : maskedReplyAnswers);
+            matchedAny = true;
+          }
+        }
+        if (!matchedAny) {
+          // Fallback: match the latest unanswered question tool call by question text
+          for (let i = messages.length - 1; i >= 0; i--) {
+            const cand = messages[i];
+            if (cand?.role !== 'tool' || cand.toolMeta?.category !== 'question') continue;
+            if (cand.toolMeta.questionAnswers && cand.toolMeta.questionAnswers.length > 0) continue;
+            const qs = cand.toolMeta.questions ?? [];
+            const overlaps = maskedReplyAnswers.some(
+              (a) => a.question && qs.some((q) => q.question === a.question),
+            );
+            if (overlaps) {
+              applyAnswersToTarget(cand, maskedReplyAnswers);
+              break;
+            }
+          }
+        }
+
+        effectiveContent = formatQuestionReplyText(
+          maskedReplyAnswers,
+          qReply.prefixText,
+          qReply.suffixText,
+        );
+      }
+    }
+
+    const redacted = effectiveContent ? redactSecrets(effectiveContent) : '';
     const bounded = redacted.length > 32_000 ? `${redacted.slice(0, 32_000)}\n…(已截断)` : redacted;
 
     // Deduplicate identical recent turn emitted by both response_item and event_msg
@@ -993,8 +1334,8 @@ export function parseExternalTranscript(
       timestamp,
       ...(hasImages ? { images } : {}),
     });
-    if (role === 'user' && !inferredTitle && trimmed) {
-      const cand = cleanTitleCandidate(trimmed);
+    if (role === 'user' && !inferredTitle && effectiveContent) {
+      const cand = cleanTitleCandidate(effectiveContent);
       if (cand) inferredTitle = cand;
     }
   };
@@ -1034,6 +1375,12 @@ export function parseExternalTranscript(
           isError: Boolean(meta.isError || prevMeta.isError),
           additions: meta.additions ?? prevMeta.additions,
           deletions: meta.deletions ?? prevMeta.deletions,
+          questions: meta.questions && meta.questions.length > 0 ? meta.questions : prevMeta.questions,
+          questionDelivery: meta.questionDelivery || prevMeta.questionDelivery,
+          questionAnswers:
+            meta.questionAnswers && meta.questionAnswers.length > 0
+              ? meta.questionAnswers
+              : prevMeta.questionAnswers,
         };
         target.toolMeta = merged;
         target.text = merged.summary;
@@ -1053,11 +1400,33 @@ export function parseExternalTranscript(
     }
   };
 
-  const attachToolResult = (callId: string | undefined, outputPreview: string, isError?: boolean) => {
+  const attachToolResult = (
+    callId: string | undefined,
+    outputPreview: string,
+    isError?: boolean,
+    rawOutput?: string,
+  ) => {
     if (callId && toolIndexByCallId.has(callId)) {
       const idx = toolIndexByCallId.get(callId)!;
       const target = messages[idx];
       if (target?.toolMeta) {
+        if (target.toolMeta.category === 'question') {
+          const parsedRes = extractQuestionAnswersFromToolOutput(
+            rawOutput ?? outputPreview,
+            target.toolMeta.questions,
+          );
+          if (parsedRes.isAcceptedAck) {
+            return;
+          }
+          if (parsedRes.answers && parsedRes.answers.length > 0) {
+            target.toolMeta = {
+              ...target.toolMeta,
+              questionAnswers: parsedRes.answers,
+              ...(isError ? { isError: true } : {}),
+            };
+            return;
+          }
+        }
         const isQuietWait = target.toolMeta.category === 'wait' && !isError;
         target.toolMeta = {
           ...target.toolMeta,
@@ -1153,7 +1522,28 @@ export function parseExternalTranscript(
 
     if (itemType === 'AgentMessage') {
       // Async question delivery mirrors request_user_input_async function_call
-      if (item.delivery === 'async' && Array.isArray(item.questions) && itemId && toolIndexByCallId.has(itemId)) {
+      if (item.delivery === 'async' && Array.isArray(item.questions) && item.questions.length > 0) {
+        if (!itemId || !toolIndexByCallId.has(itemId)) {
+          const questions = parseCodexQuestionItems(item.questions, itemId);
+          if (questions && questions.length > 0) {
+            const firstQ = questions[0]!;
+            const summaryRaw =
+              questions.length === 1
+                ? stripMarkdownLinksForSummary(firstQ.header || firstQ.question).slice(0, 80)
+                : `待回答 ${questions.length} 个问题`;
+            pushToolCall(
+              {
+                toolName: 'request_user_input_async',
+                category: 'question',
+                summary: redactSecrets(summaryRaw || '交互式提问'),
+                questions,
+                questionDelivery: 'async',
+                ...(itemId ? { callId: itemId } : {}),
+              },
+              timestamp,
+            );
+          }
+        }
         return;
       }
       const { text, images } = extractContentParts(item.content, contextMeta, setCwd);
@@ -1573,7 +1963,7 @@ export function parseExternalTranscript(
         const cleaned = cleanToolOutputPreview(rawOut);
         const preview = cleaned.length > 600 ? `${cleaned.slice(0, 600)}…` : cleaned;
         const isErr = /"exit_code":\s*[1-9]|^Exit code:\s*[1-9]|^Error:/i.test(rawOut);
-        attachToolResult(callId, preview, isErr);
+        attachToolResult(callId, preview, isErr, rawOut);
       }
       return;
     }

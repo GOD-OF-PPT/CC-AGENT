@@ -32,6 +32,8 @@ const PROTECTED_META_KEYS = new Set([
   'byteSize',
   'todos',
   'questions',
+  'questionDelivery',
+  'questionAnswers',
   'planMarkdown',
   'additions',
   'deletions',

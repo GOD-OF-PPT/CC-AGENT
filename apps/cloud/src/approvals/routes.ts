@@ -5,7 +5,7 @@ import {
   type ApprovalDecisionCommand,
   type SequencedEventEnvelope,
 } from '@cc-agent/protocol';
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -21,6 +21,155 @@ const decideSchema = z.object({
   note: z.string().max(16000).optional(),
 });
 
+interface SecretQuestionMatchers {
+  hasSecret: boolean;
+  secretIds: Set<string>;
+  secretIndices: Set<number>;
+  secretQuestions: Set<string>;
+  secretHeaders: Set<string>;
+}
+
+function collectSecretQuestionMatchers(rawInputJson: unknown): SecretQuestionMatchers {
+  const result: SecretQuestionMatchers = {
+    hasSecret: false,
+    secretIds: new Set<string>(),
+    secretIndices: new Set<number>(),
+    secretQuestions: new Set<string>(),
+    secretHeaders: new Set<string>(),
+  };
+  if (!rawInputJson || typeof rawInputJson !== 'object' || Array.isArray(rawInputJson)) {
+    return result;
+  }
+  const obj = rawInputJson as Record<string, unknown>;
+  const inputObj =
+    obj.input && typeof obj.input === 'object' && !Array.isArray(obj.input)
+      ? (obj.input as Record<string, unknown>)
+      : null;
+  const toolCallObj =
+    obj.toolCall && typeof obj.toolCall === 'object' && !Array.isArray(obj.toolCall)
+      ? (obj.toolCall as Record<string, unknown>)
+      : null;
+  const toolCallRaw =
+    toolCallObj?.rawInput && typeof toolCallObj.rawInput === 'object' && !Array.isArray(toolCallObj.rawInput)
+      ? (toolCallObj.rawInput as Record<string, unknown>)
+      : null;
+  const paramsObj =
+    obj.params && typeof obj.params === 'object' && !Array.isArray(obj.params)
+      ? (obj.params as Record<string, unknown>)
+      : null;
+
+  const list =
+    (Array.isArray(obj.questions) && obj.questions) ||
+    (Array.isArray(inputObj?.questions) && inputObj.questions) ||
+    (Array.isArray(toolCallRaw?.questions) && toolCallRaw.questions) ||
+    (Array.isArray(paramsObj?.questions) && paramsObj.questions) ||
+    null;
+  if (!list) return result;
+
+  list.forEach((entry, idx) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+    const q = entry as Record<string, unknown>;
+    const isSecret = q.isSecret === true || q.is_secret === true;
+    if (!isSecret) return;
+    result.hasSecret = true;
+    result.secretIndices.add(idx);
+    if (typeof q.id === 'string' && q.id.trim()) result.secretIds.add(q.id.trim());
+    const text = String(q.question ?? q.prompt ?? q.title ?? q.text ?? '').trim();
+    if (text) result.secretQuestions.add(text);
+    if (typeof q.header === 'string' && q.header.trim()) result.secretHeaders.add(q.header.trim());
+  });
+  return result;
+}
+
+/**
+ * Redacts answers to `isSecret: true` questions before persisting `decisionNote`
+ * in DB, recording audit logs, or broadcasting `approval.updated` receipts to clients.
+ * The original unredacted note is sent strictly over Host RPC (`session.approve`).
+ */
+export function redactSecretQuestionNote(
+  note: string | undefined,
+  rawInputJson: unknown,
+): string | null {
+  if (!note) return note ?? null;
+  const matchers = collectSecretQuestionMatchers(rawInputJson);
+  if (!matchers.hasSecret) return note;
+
+  const trimmed = note.trim();
+  if (!trimmed) return note;
+  if (!trimmed.startsWith('{')) {
+    return '••••••';
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return '••••••';
+    }
+    const clone: Record<string, unknown> = { ...parsed };
+
+    if (clone.answersById && typeof clone.answersById === 'object' && !Array.isArray(clone.answersById)) {
+      const nextById: Record<string, unknown> = { ...(clone.answersById as Record<string, unknown>) };
+      for (const id of Object.keys(nextById)) {
+        if (matchers.secretIds.has(id)) {
+          nextById[id] = ['••••••'];
+        }
+      }
+      clone.answersById = nextById;
+    }
+
+    const summaryLines: string[] = [];
+    if (Array.isArray(clone.answersByIndex)) {
+      clone.answersByIndex = clone.answersByIndex.map((entry, idx) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+        const item = { ...(entry as Record<string, unknown>) };
+        const itemIndex = typeof item.index === 'number' ? item.index : idx;
+        const itemId = typeof item.id === 'string' ? item.id.trim() : '';
+        const itemQ = typeof item.question === 'string' ? item.question.trim() : '';
+        const itemHeader = typeof item.header === 'string' ? item.header.trim() : '';
+        const isSecret =
+          matchers.secretIndices.has(itemIndex) ||
+          (itemId && matchers.secretIds.has(itemId)) ||
+          (itemQ && matchers.secretQuestions.has(itemQ)) ||
+          (itemHeader && matchers.secretHeaders.has(itemHeader));
+        if (isSecret) {
+          item.answers = ['••••••'];
+          item.isSecret = true;
+        }
+        const ansList = Array.isArray(item.answers)
+          ? item.answers.map((x) => String(x ?? '').trim()).filter(Boolean)
+          : [];
+        const label = itemHeader || itemQ || `问题 ${itemIndex + 1}`;
+        if (ansList.length > 0) {
+          summaryLines.push(`- ${label}: ${ansList.join('、')}`);
+        }
+        return item;
+      });
+    }
+
+    if (clone.answers && typeof clone.answers === 'object' && !Array.isArray(clone.answers)) {
+      const nextAnswers: Record<string, unknown> = { ...(clone.answers as Record<string, unknown>) };
+      for (const k of Object.keys(nextAnswers)) {
+        if (
+          matchers.secretQuestions.has(k) ||
+          matchers.secretIds.has(k) ||
+          matchers.secretHeaders.has(k)
+        ) {
+          nextAnswers[k] = '••••••';
+        }
+      }
+      clone.answers = nextAnswers;
+    }
+
+    if (summaryLines.length > 0) {
+      clone.summary = summaryLines.join('\n');
+    } else if (typeof clone.summary === 'string') {
+      clone.summary = '已提交敏感回答（已脱敏）';
+    }
+    return JSON.stringify(clone);
+  } catch {
+    return '••••••';
+  }
+}
+
 export class ApprovalService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
@@ -34,6 +183,66 @@ export class ApprovalService {
   }
 
   private async handleHostEvent(hostId: string, env: SequencedEventEnvelope): Promise<void> {
+    if (env.eventType === 'status' && env.sessionId) {
+      const sp = (env.payload ?? {}) as Record<string, unknown>;
+      if (sp.kind === 'approval_resolved_remotely') {
+        const targetRpcId = typeof sp.rpcRequestId === 'string' ? sp.rpcRequestId.trim() : '';
+        const pendingRows = await this.db
+          .select()
+          .from(approvals)
+          .where(and(eq(approvals.sessionId, env.sessionId), eq(approvals.status, 'pending')));
+        const matched = targetRpcId
+          ? pendingRows.filter((r) => r.rpcRequestId === targetRpcId)
+          : pendingRows;
+        if (matched.length === 0) return;
+
+        const now = new Date();
+        const remoteNote = '已在远端/桌面端处理';
+        const touchedTaskIds = new Set<string>();
+        for (const row of matched) {
+          await this.db
+            .update(approvals)
+            .set({
+              status: 'denied',
+              decisionNote: remoteNote,
+              resolvedAt: now,
+            })
+            .where(eq(approvals.id, row.id));
+          touchedTaskIds.add(row.taskId);
+          this.hub.broadcastToClients(
+            createWSFrame('approval.updated', {
+              approvalId: row.id,
+              taskId: row.taskId,
+              status: 'denied',
+              decision: 'deny',
+              note: remoteNote,
+            }),
+          );
+        }
+
+        for (const tid of touchedTaskIds) {
+          const remaining = await this.db
+            .select({ id: approvals.id })
+            .from(approvals)
+            .where(and(eq(approvals.taskId, tid), eq(approvals.status, 'pending')))
+            .limit(1);
+          if (remaining.length === 0) {
+            await this.db
+              .update(tasks)
+              .set({ status: 'running', updatedAt: now })
+              .where(and(eq(tasks.id, tid), eq(tasks.status, 'waiting_approval')));
+            this.hub.broadcastToClients(
+              createWSFrame('task.updated', {
+                taskId: tid,
+                status: 'running',
+              }),
+            );
+          }
+        }
+      }
+      return;
+    }
+
     if (env.eventType !== 'approval_request' || !env.taskId || !env.sessionId) return;
     const p = (env.payload ?? {}) as Record<string, unknown>;
     const approvalId = `apr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -113,11 +322,16 @@ export class ApprovalService {
 
     const nextStatus = decision === 'allow_once' ? 'allowed' : 'denied';
     const now = new Date();
+    const storedNote =
+      row.category === 'user_question'
+        ? redactSecretQuestionNote(note, row.rawInputJson)
+        : (note ?? null);
+
     await this.db
       .update(approvals)
       .set({
         status: nextStatus,
-        decisionNote: note ?? null,
+        decisionNote: storedNote,
         resolvedAt: now,
       })
       .where(eq(approvals.id, approvalId));
@@ -127,7 +341,7 @@ export class ApprovalService {
       .set({ status: 'running', updatedAt: now })
       .where(eq(tasks.id, row.taskId));
 
-    // Forward resolution to suspended Host adapter channel
+    // Forward resolution (with unredacted note for secret questions) to suspended Host adapter channel
     await this.hub
       .requestHost(
         row.hostId,
@@ -151,7 +365,7 @@ export class ApprovalService {
         taskId: row.taskId,
         sessionId: row.sessionId,
         decision,
-        note: note ?? null,
+        note: storedNote,
         commandText: row.commandText,
       },
       ip,
@@ -164,7 +378,7 @@ export class ApprovalService {
         taskId: row.taskId,
         status: nextStatus,
         decision,
-        note: note ?? null,
+        note: storedNote,
       }),
     );
 

@@ -150,4 +150,25 @@ func TestNormalizeStructuredClaudeAndCodexFileChange(t *testing.T) {
 	if !ok || fcNorm.Category != "edit" || fcNorm.FilePath != "src/foo.ts" || fcNorm.Additions != 2 || fcNorm.Deletions != 1 {
 		t.Fatalf("unexpected codex fileChange norm: %+v", fcNorm)
 	}
+
+	// Codex AgentMessage with delivery="async" and questions (request_user_input_async)
+	asyncNorm, ok := NormalizeCodexItem(json.RawMessage(`{
+		"item": {
+			"id": "call_5ce065",
+			"type": "agentMessage",
+			"delivery": "async",
+			"questions": [
+				{
+					"title": "是否确认本轮[范围提案 v1](/tmp/scope.md)？",
+					"options": ["确认 v1", "需要调整范围"]
+				}
+			]
+		}
+	}`))
+	if !ok || asyncNorm.Category != "question" || asyncNorm.QuestionDelivery != "async" || len(asyncNorm.Questions) != 1 {
+		t.Fatalf("unexpected codex async AgentMessage norm: ok=%v norm=%+v", ok, asyncNorm)
+	}
+	if asyncNorm.Questions[0].ID != `["request_user_input_async","call_5ce065",0]` || len(asyncNorm.Questions[0].Options) != 2 {
+		t.Fatalf("unexpected async question item: %+v", asyncNorm.Questions[0])
+	}
 }

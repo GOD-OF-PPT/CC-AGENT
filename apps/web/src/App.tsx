@@ -221,6 +221,7 @@ export function App() {
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
+      collaborationMode?: 'plan' | 'default';
       attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
     };
   } | null>(null);
@@ -1310,6 +1311,7 @@ export function App() {
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
+      collaborationMode?: 'plan' | 'default';
       attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
     },
   ) {

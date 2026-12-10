@@ -544,6 +544,7 @@ type SessionStartCommand struct {
 	ResumeThreadId string `json:"resumeThreadId,omitempty"`
 	InitialPrompt string `json:"initialPrompt,omitempty"`
 	Attachments []AttachmentPayload `json:"attachments,omitempty"`
+	CollaborationMode string `json:"collaborationMode,omitempty"`
 }
 
 // SessionSendCommand: Send a user turn to an active session.
@@ -552,6 +553,7 @@ type SessionSendCommand struct {
 	TaskID string `json:"taskId"`
 	Prompt string `json:"prompt"`
 	Attachments []AttachmentPayload `json:"attachments,omitempty"`
+	CollaborationMode string `json:"collaborationMode,omitempty"`
 }
 
 // SessionInterruptCommand: Interrupt a running agent turn.
@@ -588,12 +590,23 @@ type ToolQuestionOption struct {
 	Description string `json:"description,omitempty"`
 }
 
-// ToolQuestionItem: Structured interactive question emitted by AskUserQuestion.
+// ToolQuestionItem: Structured interactive question emitted by AskUserQuestion or Codex request_user_input.
 type ToolQuestionItem struct {
+	ID string `json:"id,omitempty"`
 	Question string `json:"question"`
 	Header string `json:"header,omitempty"`
 	MultiSelect bool `json:"multiSelect,omitempty"`
+	IsOther *bool `json:"isOther,omitempty"`
+	IsSecret bool `json:"isSecret,omitempty"`
 	Options []ToolQuestionOption `json:"options"`
+}
+
+// ToolQuestionAnswerItem: Resolved user answer associated with a structured interactive question.
+type ToolQuestionAnswerItem struct {
+	QuestionItemId string `json:"questionItemId,omitempty"`
+	Question string `json:"question,omitempty"`
+	Answer string `json:"answer"`
+	IsSecret bool `json:"isSecret,omitempty"`
 }
 
 // CanonicalToolEventPayload: Normalized tool execution event emitted across all CLI adapters and transcript parsers.
@@ -612,6 +625,8 @@ type CanonicalToolEventPayload struct {
 	DetailEventSeq int64 `json:"detailEventSeq,omitempty"`
 	Todos []ToolTodoItem `json:"todos,omitempty"`
 	Questions []ToolQuestionItem `json:"questions,omitempty"`
+	QuestionDelivery string `json:"questionDelivery,omitempty"`
+	QuestionAnswers []ToolQuestionAnswerItem `json:"questionAnswers,omitempty"`
 	PlanMarkdown string `json:"planMarkdown,omitempty"`
 	Additions int64 `json:"additions,omitempty"`
 	Deletions int64 `json:"deletions,omitempty"`
@@ -788,6 +803,7 @@ type SessionSteerCommand struct {
 	TaskID string `json:"taskId"`
 	Prompt string `json:"prompt"`
 	Attachments []AttachmentPayload `json:"attachments,omitempty"`
+	CollaborationMode string `json:"collaborationMode,omitempty"`
 }
 
 // WorktreeSearchFilesCommand: Fast fuzzy file search inside a worktree or repository for @ mentions.

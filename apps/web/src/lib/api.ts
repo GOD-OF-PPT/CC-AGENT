@@ -624,6 +624,7 @@ export const tasksApi = {
     parentTaskId?: string | null;
     approveSetupHash?: string;
     skipSetupScript?: boolean;
+    collaborationMode?: 'plan' | 'default';
   }) {
     return apiFetch<TaskItem>('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
   },
@@ -655,6 +656,7 @@ export const tasksApi = {
       targetHarness?: HarnessKind;
       targetModel?: string;
       targetEffort?: string;
+      collaborationMode?: 'plan' | 'default';
     },
   ) {
     return apiFetch<{
@@ -676,6 +678,7 @@ export const tasksApi = {
         ...(options?.targetHarness ? { targetHarness: options.targetHarness } : {}),
         ...(options?.targetModel ? { targetModel: options.targetModel } : {}),
         ...(options?.targetEffort ? { targetEffort: options.targetEffort } : {}),
+        ...(options?.collaborationMode ? { collaborationMode: options.collaborationMode } : {}),
       }),
     });
   },
@@ -1202,6 +1205,7 @@ export const externalApi = {
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
+      collaborationMode?: 'plan' | 'default';
       attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
     } = {},
   ) {

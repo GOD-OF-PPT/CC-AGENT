@@ -51,6 +51,7 @@ const sendMessageSchema = z.object({
   targetHarness: z.enum(HARNESS_KINDS).optional(),
   targetModel: z.string().max(120).optional(),
   targetEffort: z.string().max(40).optional(),
+  collaborationMode: z.enum(['plan', 'default']).optional(),
   attachments: z
     .array(
       z.object({
@@ -147,6 +148,7 @@ const createTaskSchema = z.object({
   teamTemplateId: z.string().max(80).nullable().optional(),
   approveSetupHash: z.string().max(128).optional(),
   skipSetupScript: z.boolean().optional(),
+  collaborationMode: z.enum(['plan', 'default']).optional(),
 });
 
 const reorderSchema = z.object({
@@ -684,6 +686,7 @@ export function createTaskRoutes(
           followUpPrompt: parsed.data.prompt,
           attachments: parsed.data.attachments,
           chips: parsed.data.chips,
+          collaborationMode: parsed.data.collaborationMode,
           reason: '会话中途切换执行器',
           actor: auth.user.username,
           ip: getClientIp(c),
@@ -711,6 +714,7 @@ export function createTaskRoutes(
           auth.user.username,
           getClientIp(c),
           c.req.header('user-agent'),
+          parsed.data.collaborationMode,
         );
         return c.json(steered);
       }
@@ -728,6 +732,7 @@ export function createTaskRoutes(
         getClientIp(c),
         c.req.header('user-agent'),
         parsed.data.chips,
+        parsed.data.collaborationMode,
       );
       return c.json(res);
     } catch (err) {
