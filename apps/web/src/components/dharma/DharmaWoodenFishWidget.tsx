@@ -8,7 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import type { DharmaVariant } from '../../lib/theme';
-import { attachTouchScrollGuard, useBackDismiss } from '../../lib/mobileTouch';
+import { attachTouchScrollGuard, isFinePointerDevice, useBackDismiss } from '../../lib/mobileTouch';
 import {
   DHARMA_VOICE_ENABLED_KEY,
   DHARMA_VOICE_ID_KEY,
@@ -43,6 +43,7 @@ export { DHARMA_VOICE_ENABLED_KEY, DHARMA_VOICE_ID_KEY };
 
 const DEFAULT_BEAT_INTERVAL_MS = 3200;
 const SERENE_BEAT_INTERVAL_MS = 4200;
+const TOUCH_CONTROLS_AUTOHIDE_MS = 4500;
 const VOICE_PAUSE_NORMAL_MS = 650;
 const VOICE_PAUSE_SERENE_MS = 1150;
 const INITIAL_BEAT_DELAY_MS = 60;
@@ -325,6 +326,7 @@ export function DharmaWoodenFishWidget({
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [tempoMode, setTempoMode] = useState<'normal' | 'serene'>(readStoredTempo);
   const [readerOpen, setReaderOpen] = useState(false);
+  const [touchControlsOpen, setTouchControlsOpen] = useState(false);
   const [strikeTick, setStrikeTick] = useState(0);
   const [isStriking, setIsStriking] = useState(false);
   const [activeClauseIdx, setActiveClauseIdx] = useState<number>(readStoredCursor);
@@ -353,6 +355,7 @@ export function DharmaWoodenFishWidget({
   const lastManualMsRef = useRef(0);
   const beatTimerRef = useRef<number | null>(null);
   const strikePoseTimerRef = useRef<number | null>(null);
+  const touchControlsTimerRef = useRef<number | null>(null);
   const pruneTimersRef = useRef<Map<number, number>>(new Map());
   const dragSessionRef = useRef<ActiveDragSession | null>(null);
   const suppressNextClickRef = useRef(false);
@@ -419,6 +422,27 @@ export function DharmaWoodenFishWidget({
       prev.alignLeft === alignLeft && prev.openDown === openDown ? prev : { alignLeft, openDown },
     );
   }, []);
+
+  const hideTouchControls = useCallback(() => {
+    if (touchControlsTimerRef.current !== null) {
+      window.clearTimeout(touchControlsTimerRef.current);
+      touchControlsTimerRef.current = null;
+    }
+    setTouchControlsOpen(false);
+  }, []);
+
+  const revealTouchControls = useCallback(() => {
+    if (isFinePointerDevice()) return;
+    syncPopoverPlacement();
+    setTouchControlsOpen(true);
+    if (touchControlsTimerRef.current !== null) {
+      window.clearTimeout(touchControlsTimerRef.current);
+    }
+    touchControlsTimerRef.current = window.setTimeout(() => {
+      touchControlsTimerRef.current = null;
+      setTouchControlsOpen(false);
+    }, TOUCH_CONTROLS_AUTOHIDE_MS);
+  }, [syncPopoverPlacement]);
 
   // Re-clamp dragged offset cleanly whenever container/window resizes or layout lifts/collapses
   useEffect(() => {
@@ -725,12 +749,31 @@ export function DharmaWoodenFishWidget({
   }, [readerOpen]);
 
   // Cleanup prune, pose timers & audio blob cache on unmount
+  // Dismiss touch control strip on tap outside the wooden fish widget
+  useEffect(() => {
+    if (!touchControlsOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const rootEl = rootRef.current;
+      if (!rootEl) return;
+      if (e.target instanceof Node && rootEl.contains(e.target)) return;
+      hideTouchControls();
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, [touchControlsOpen, hideTouchControls]);
+
   useEffect(() => {
     const timers = pruneTimersRef.current;
     const player = voicePlayerRef.current;
     return () => {
       chantCycleGenRef.current += 1;
       clearStrikePoseTimer();
+      if (touchControlsTimerRef.current !== null) {
+        window.clearTimeout(touchControlsTimerRef.current);
+        touchControlsTimerRef.current = null;
+      }
       for (const tid of timers.values()) {
         window.clearTimeout(tid);
       }
@@ -819,6 +862,7 @@ export function DharmaWoodenFishWidget({
       if (Math.hypot(deltaX, deltaY) < DRAG_THRESHOLD_PX) return;
       session.moved = true;
       setIsDragging(true);
+      hideTouchControls();
     }
     const nextDx = clamp(Math.round(session.originDx + deltaX), session.minDx, session.maxDx);
     const nextDy = clamp(Math.round(session.originDy + deltaY), session.minDy, session.maxDy);
@@ -867,6 +911,7 @@ export function DharmaWoodenFishWidget({
     const now = Date.now();
     if (now - lastManualMsRef.current < MANUAL_DEBOUNCE_MS) return;
     lastManualMsRef.current = now;
+    revealTouchControls();
     if (voiceEnabledRef.current) {
       voicePlayerRef.current?.unlock();
     }
@@ -875,7 +920,7 @@ export function DharmaWoodenFishWidget({
       speakVoice: voiceEnabledRef.current,
       scheduleFollowup: true,
     });
-  }, [spawnClauseAt]);
+  }, [revealTouchControls, spawnClauseAt]);
 
   const handleJumpToChapter = useCallback(
     (chapterIndex: number) => {
@@ -901,13 +946,17 @@ export function DharmaWoodenFishWidget({
       setCollapsed(next);
       if (next) {
         setReaderOpen(false);
+        hideTouchControls();
         stopVoicePlayback();
-      } else if (voiceEnabledRef.current) {
-        voicePlayerRef.current?.unlock();
+      } else {
+        revealTouchControls();
+        if (voiceEnabledRef.current) {
+          voicePlayerRef.current?.unlock();
+        }
       }
       writeStoredFlag(DHARMA_COLLAPSED_KEY, next);
     },
-    [stopVoicePlayback],
+    [hideTouchControls, revealTouchControls, stopVoicePlayback],
   );
 
   const handleToggleSound = useCallback(() => {
@@ -1039,7 +1088,7 @@ export function DharmaWoodenFishWidget({
     <div
       ref={rootRef}
       style={rootStyle}
-      className={`dharma-muyu-root is-variant-${variant} ${isCompactPane ? 'is-lifted' : ''} ${isTightCorner ? 'is-tight-corner' : ''} ${readerOpen ? 'is-reader-open' : ''} ${isDragging ? 'is-dragging' : ''} ${isMoved ? 'is-moved' : ''} ${isSpeaking ? 'is-speaking' : ''}`}
+      className={`dharma-muyu-root is-variant-${variant} ${isCompactPane ? 'is-lifted' : ''} ${isTightCorner ? 'is-tight-corner' : ''} ${readerOpen ? 'is-reader-open' : ''} ${touchControlsOpen ? 'is-controls-open' : ''} ${isDragging ? 'is-dragging' : ''} ${isMoved ? 'is-moved' : ''} ${isSpeaking ? 'is-speaking' : ''}`}
       data-testid="dharma-wooden-fish-widget"
       data-dharma-variant={variant}
       data-dharma-voice={voiceEnabled ? 'on' : 'off'}
@@ -1244,8 +1293,13 @@ export function DharmaWoodenFishWidget({
         </div>
       </div>
 
-      {/* Discreet Hover/Focus Circular Icon Micro-Controls */}
-      <div className="dharma-muyu-controls">
+      {/* Discreet Hover/Focus/Tap Circular Icon Micro-Controls */}
+      <div
+        className={`dharma-muyu-controls ${popoverAlign.alignLeft ? 'is-controls-align-left' : ''}`}
+        onPointerDown={() => {
+          if (touchControlsOpen) revealTouchControls();
+        }}
+      >
         {isMoved && (
           <button
             type="button"

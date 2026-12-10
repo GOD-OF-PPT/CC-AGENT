@@ -510,4 +510,66 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
       root.unmount();
     });
   });
+
+  it('reveals top circular controls on touch tap / expand, auto-hides after 4.5s, and dismisses on outside tap', () => {
+    vi.useFakeTimers();
+    const origMatchMedia = window.matchMedia;
+    const origInnerW = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+    window.matchMedia = vi.fn((q: string) => ({
+      matches: q.includes('coarse') || q.includes('hover: none'),
+      media: q,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })) as unknown as typeof window.matchMedia;
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(<DharmaWoodenFishWidget variant="song_zen" beatIntervalMs={3200} />);
+      });
+
+      // On <=640px mobile with no stored flag, starts collapsed
+      const pill = container.querySelector('.dharma-muyu-pill') as HTMLButtonElement;
+      expect(pill).toBeTruthy();
+
+      // Expanding reveals controls immediately (is-controls-open)
+      act(() => {
+        pill.click();
+      });
+      const widget = container.querySelector('[data-testid="dharma-wooden-fish-widget"]') as HTMLElement;
+      expect(widget).toBeTruthy();
+      expect(widget.classList.contains('is-controls-open')).toBe(true);
+
+      // Auto-hides after 4500ms of inactivity
+      act(() => {
+        vi.advanceTimersByTime(4600);
+      });
+      expect(widget.classList.contains('is-controls-open')).toBe(false);
+
+      // Tapping the wooden fish stage reveals controls again
+      const stageBtn = container.querySelector('.dharma-muyu-stage-btn') as HTMLButtonElement;
+      act(() => {
+        stageBtn.click();
+      });
+      expect(widget.classList.contains('is-controls-open')).toBe(true);
+
+      // Tapping outside dismisses controls immediately
+      act(() => {
+        document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      });
+      expect(widget.classList.contains('is-controls-open')).toBe(false);
+    } finally {
+      act(() => root.unmount());
+      window.matchMedia = origMatchMedia;
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerW });
+    }
+  });
 });

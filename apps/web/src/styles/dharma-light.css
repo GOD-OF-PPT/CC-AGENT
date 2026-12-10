@@ -831,10 +831,16 @@
   pointer-events: auto;
 }
 
-.dharma-muyu-root.is-reader-open .dharma-muyu-controls {
+.dharma-muyu-root.is-reader-open .dharma-muyu-controls,
+.dharma-muyu-root.is-controls-open .dharma-muyu-controls {
   opacity: 1;
   transform: translateY(0);
   pointer-events: auto;
+}
+
+.dharma-muyu-controls.is-controls-align-left {
+  left: 0;
+  right: auto;
 }
 
 .dharma-muyu-ctrl-btn {
@@ -1438,6 +1444,13 @@
     flex-direction: column-reverse;
     align-items: flex-end;
     gap: 3px;
+    transition: bottom 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* Lift sutra chapter seal & verse cleanly above the 44px touch control strip when revealed */
+  .dharma-muyu-root.is-controls-open .dharma-sutra-plume,
+  .dharma-muyu-root.is-lifted.is-controls-open .dharma-sutra-plume {
+    bottom: 126px;
   }
 
   .dharma-muyu-root .dharma-incense-smoke,
@@ -1524,8 +1537,14 @@
   }
 
   .dharma-muyu-controls {
-    bottom: 68px;
+    bottom: 74px;
     right: 0;
+    gap: 6px;
+  }
+
+  .dharma-muyu-controls.is-controls-align-left {
+    left: 0;
+    right: auto;
   }
 
   .dharma-sutra-popover,
@@ -1585,6 +1604,11 @@
     height: 44px;
   }
 
+  .dharma-muyu-ctrl-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+
   .dharma-sp-ch-btn {
     min-height: 44px;
     font-size: 12px;
@@ -1611,6 +1635,12 @@
   .dharma-sp-voice-btn:active {
     background: var(--hover) !important;
     opacity: 0.88;
+  }
+}
+
+@media (min-width: 641px) and (pointer: coarse) {
+  .dharma-muyu-root.is-controls-open .dharma-sutra-plume {
+    bottom: 164px;
   }
 }
 
