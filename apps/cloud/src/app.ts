@@ -213,7 +213,10 @@ export function createApp(options: CloudAppOptions): Hono {
       const ext = path.extname(safeTarget).toLowerCase();
       const body = fs.readFileSync(safeTarget);
       const isImmutableAsset =
-        (rel.startsWith('assets/') || rel.startsWith('fonts/') || rel.startsWith('dharma/')) &&
+        (rel.startsWith('assets/') ||
+          rel.startsWith('fonts/') ||
+          rel.startsWith('dharma/') ||
+          rel.startsWith('icons/')) &&
         safeTarget === candidate;
       const headers: Record<string, string> = {
         'content-type': CONTENT_TYPES[ext] ?? 'application/octet-stream',

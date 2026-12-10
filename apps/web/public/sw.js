@@ -1,7 +1,9 @@
-const CACHE_NAME = 'cc-agent-shell-v4';
+const CACHE_NAME = 'cc-agent-shell-v5';
 const SHELL_URLS = [
   '/manifest.webmanifest',
-  '/icon.svg',
+  '/icon.svg?v=2',
+  '/icons/apple-touch-icon.v2.png',
+  '/icons/icon-192.v2.png',
   '/fonts/geist-latin.v1.woff2',
   '/fonts/geist-mono-latin.v1.woff2',
 ];
@@ -69,8 +71,8 @@ self.addEventListener('push', (event) => {
   event.waitUntil(
     self.registration.showNotification(data.title, {
       body: data.body,
-      icon: '/icon.svg',
-      badge: '/icon.svg',
+      icon: '/icons/icon-192.v2.png',
+      badge: '/icons/favicon-48.v2.png',
       tag: data.tag || 'cc-agent-alert',
       data: { url: data.url || '/' },
     }),

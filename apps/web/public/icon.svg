@@ -1,5 +1,57 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="28" fill="#111318" />
-  <rect x="10" y="10" width="108" height="108" rx="22" fill="#233552" stroke="#355886" stroke-width="4" />
-  <text x="64" y="78" text-anchor="middle" fill="#8ab3ff" font-family="Inter, -apple-system, sans-serif" font-size="48" font-weight="700">CC</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <radialGradient id="ruGlaze" cx="50%" cy="32%" r="76%">
+      <stop offset="0%" stop-color="#58857E" />
+      <stop offset="52%" stop-color="#38635E" />
+      <stop offset="100%" stop-color="#1E3C38" />
+    </radialGradient>
+    <linearGradient id="dingPetal" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFEFA" />
+      <stop offset="68%" stop-color="#F6F2E8" />
+      <stop offset="100%" stop-color="#E5DDD0" />
+    </linearGradient>
+    <radialGradient id="cinnabar" cx="42%" cy="38%" r="62%">
+      <stop offset="0%" stop-color="#B94637" />
+      <stop offset="100%" stop-color="#943024" />
+    </radialGradient>
+    <filter id="porcelainShadow" x="-16%" y="-12%" width="132%" height="136%">
+      <feDropShadow dx="0" dy="3.2" stdDeviation="3.2" flood-color="#0D1E1B" flood-opacity="0.34" />
+    </filter>
+    <!-- Single sculpted lush Ding-ware lotus petal matching V2 proportions -->
+    <g id="petal">
+      <path
+        d="M64 17 C76.5 27.5 80.5 44.5 73 59.5 L64 64 L55 59.5 C47.5 44.5 51.5 27.5 64 17 Z"
+        fill="url(#dingPetal)"
+        stroke="#CFC7B6"
+        stroke-width="0.95"
+        stroke-linejoin="round"
+      />
+      <path
+        d="M64 23.5 C71.5 32 73.5 44 68.5 55.5 L64 58.5 L59.5 55.5 C54.5 44 56.5 32 64 23.5 Z"
+        fill="none"
+        stroke="#DDD5C4"
+        stroke-width="0.9"
+        opacity="0.92"
+      />
+      <line x1="64" y1="26.5" x2="64" y2="54.5" stroke="#DFD7C6" stroke-width="0.75" opacity="0.78" />
+    </g>
+  </defs>
+
+  <rect width="128" height="128" rx="28" fill="url(#ruGlaze)" />
+  <rect x="0.75" y="0.75" width="126.5" height="126.5" rx="27.25" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1.5" />
+
+  <g filter="url(#porcelainShadow)">
+    <!-- Back diagonal 4 petals -->
+    <use href="#petal" transform="rotate(45 64 64)" />
+    <use href="#petal" transform="rotate(135 64 64)" />
+    <use href="#petal" transform="rotate(225 64 64)" />
+    <use href="#petal" transform="rotate(315 64 64)" />
+    <!-- Front cardinal 4 petals -->
+    <use href="#petal" />
+    <use href="#petal" transform="rotate(90 64 64)" />
+    <use href="#petal" transform="rotate(180 64 64)" />
+    <use href="#petal" transform="rotate(270 64 64)" />
+    <!-- Cinnabar vermilion heart seal -->
+    <circle cx="64" cy="64" r="7.8" fill="url(#cinnabar)" />
+  </g>
 </svg>
