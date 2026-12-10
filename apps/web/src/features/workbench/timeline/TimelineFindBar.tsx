@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { isFinePointerDevice, useBackDismiss } from '../../../lib/mobileTouch';
 
 interface HighlightRegistryLike {
   set(name: string, highlight: unknown): void;
@@ -39,6 +40,18 @@ export function TimelineFindBar({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const rangesRef = useRef<Range[]>([]);
   const lastFallbackBlockRef = useRef<HTMLElement | null>(null);
+
+  useBackDismiss(open, () => onOpenChange(false), 'timeline-find-bar');
+
+  useEffect(() => {
+    if (!open) return;
+    if (isFinePointerDevice()) {
+      window.requestAnimationFrame(() => {
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      });
+    }
+  }, [open]);
 
   const clearVisualHighlights = useCallback(() => {
     const reg = getCssHighlights();
@@ -192,6 +205,7 @@ export function TimelineFindBar({
         onChange={(e) => setQuery(e.target.value)}
         placeholder="在当前对话中搜索…"
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === 'Escape') {
             e.preventDefault();
             onOpenChange(false);

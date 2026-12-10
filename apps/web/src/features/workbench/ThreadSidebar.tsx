@@ -1,13 +1,24 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+  type TouchEvent as ReactTouchEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircleIcon,
   CheckIcon,
   ChevronRightIcon,
   ClockIcon,
   CloseIcon,
+  CommandIcon,
   EditPenIcon,
   LayersIcon,
+  MoreHorizontalIcon,
   PinIcon,
   PlusIcon,
   RefreshIcon,
@@ -15,6 +26,14 @@ import {
   SearchIcon,
 } from '../../components/ui/icons';
 import { Button } from '../../components/ui/primitives';
+import { useConfirmArm } from '../../components/ui/ConfirmArm';
+import {
+  attachBackdropTouchLock,
+  attachTouchScrollGuard,
+  isFinePointerDevice,
+  useBackDismiss,
+  useIsMobileTouch,
+} from '../../lib/mobileTouch';
 import {
   projectsApi,
   type HostItem,
@@ -129,8 +148,89 @@ export function ThreadSidebar({
   const [addProjBusy, setAddProjBusy] = useState(false);
   const [pressureOpen, setPressureOpen] = useState(false);
   const [pressureDismissedUntil, setPressureDismissedUntil] = useState(0);
+  const [actionSheetItem, setActionSheetItem] = useState<UnifiedSessionItem | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const actionSheetBackdropRef = useRef<HTMLDivElement | null>(null);
+  const actionSheetPanelRef = useRef<HTMLDivElement | null>(null);
+  const rowLongPressTimerRef = useRef<number | null>(null);
+  const rowLongPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const rowLongPressFiredRef = useRef(false);
+  const isMobileTouch = useIsMobileTouch(860);
+  const batchSettleConfirm = useConfirmArm(3500);
+
+  useBackDismiss(Boolean(actionSheetItem), () => setActionSheetItem(null), 'thread-action-sheet');
+  useBackDismiss(pressureOpen, () => setPressureOpen(false), 'host-pressure-modal');
+
+  useEffect(() => {
+    if (!actionSheetItem) return;
+    const cleanups: Array<() => void> = [];
+    if (actionSheetBackdropRef.current) {
+      cleanups.push(attachBackdropTouchLock(actionSheetBackdropRef.current));
+    }
+    if (actionSheetPanelRef.current) {
+      cleanups.push(
+        attachTouchScrollGuard(actionSheetPanelRef.current, { allowSelfVerticalScroll: true }),
+      );
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setActionSheetItem(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      for (const fn of cleanups) fn();
+    };
+  }, [actionSheetItem]);
+
+  useEffect(() => {
+    return () => {
+      if (rowLongPressTimerRef.current) window.clearTimeout(rowLongPressTimerRef.current);
+    };
+  }, []);
+
+  function cancelRowLongPress() {
+    rowLongPressOriginRef.current = null;
+    if (rowLongPressTimerRef.current) {
+      window.clearTimeout(rowLongPressTimerRef.current);
+      rowLongPressTimerRef.current = null;
+    }
+  }
+
+  function startRowLongPress(e: ReactTouchEvent, item: UnifiedSessionItem) {
+    if (isFinePointerDevice()) return;
+    cancelRowLongPress();
+    rowLongPressFiredRef.current = false;
+    const t = e.touches[0];
+    rowLongPressOriginRef.current = t ? { x: t.clientX, y: t.clientY } : null;
+    rowLongPressTimerRef.current = window.setTimeout(() => {
+      rowLongPressTimerRef.current = null;
+      rowLongPressFiredRef.current = true;
+      try {
+        navigator.vibrate?.(10);
+      } catch {
+        // ignore
+      }
+      setActionSheetItem(item);
+    }, 480);
+  }
+
+  function moveRowLongPress(e: ReactTouchEvent) {
+    if (!rowLongPressTimerRef.current || !rowLongPressOriginRef.current) return;
+    const t = e.touches[0];
+    if (!t) return;
+    if (
+      Math.hypot(
+        t.clientX - rowLongPressOriginRef.current.x,
+        t.clientY - rowLongPressOriginRef.current.y,
+      ) > 10
+    ) {
+      cancelRowLongPress();
+    }
+  }
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
@@ -414,7 +514,22 @@ export function ThreadSidebar({
         tabIndex={0}
         className={`v3-thread-row ${selected ? 'selected' : ''} ${item.unread ? 'unread' : ''} ${isRunningRow ? 'is-running' : ''} ${isAttentionRow ? 'is-attention' : ''} ${isIdleRow ? 'is-idle' : ''} ${isSettled ? 'receded' : ''} ${isChild ? 'is-child' : ''} ${isDragTarget ? 'drag-file-target' : ''}`}
         onClick={() => {
+          if (rowLongPressFiredRef.current) {
+            rowLongPressFiredRef.current = false;
+            return;
+          }
           if (!isRenaming) handleSelect(item);
+        }}
+        onTouchStart={(e) => {
+          if (!isRenaming) startRowLongPress(e, item);
+        }}
+        onTouchMove={moveRowLongPress}
+        onTouchEnd={cancelRowLongPress}
+        onTouchCancel={cancelRowLongPress}
+        onContextMenu={(e) => {
+          if (!isFinePointerDevice()) {
+            e.preventDefault();
+          }
         }}
         onDoubleClick={(e) => {
           if (!onRenameSession) return;
@@ -522,7 +637,20 @@ export function ThreadSidebar({
           )}
         </div>
         {!isRenaming && (
-          <div className={`v3-thread-actions ${snoozeMenuKey === item.key ? 'open' : ''}`}>
+          <>
+            <button
+              type="button"
+              className="v3-thread-touch-more-btn"
+              aria-label={`操作会话「${item.title}」`}
+              title="会话操作（重命名 / 置顶 / 延后 / 结案）"
+              onClick={(e) => {
+                e.stopPropagation();
+                setActionSheetItem(item);
+              }}
+            >
+              <MoreHorizontalIcon size={15} />
+            </button>
+            <div className={`v3-thread-actions ${snoozeMenuKey === item.key ? 'open' : ''}`}>
             {onRenameSession && (
               <button
                 type="button"
@@ -618,6 +746,7 @@ export function ThreadSidebar({
               {isSettled ? <ReplyIcon size={11} /> : <CheckIcon size={11} />}
             </button>
           </div>
+          </>
         )}
       </div>
     );
@@ -689,15 +818,15 @@ export function ThreadSidebar({
                 title="全局快速跳转会话、工作区文件 (⌘P) 或命令 (⌘J)"
                 aria-label="快速跳转会话、文件或命令"
               >
-                ⌘J
+                {isMobileTouch ? <CommandIcon size={13} /> : '⌘J'}
               </button>
             )}
           </div>
           <button
             type="button"
-            className="v3-pill"
-            style={{ width: 28, height: 28, padding: 0, justifyContent: 'center' }}
+            className="v3-pill v4-sidebar-add-proj-btn"
             title="登记宿主机本地项目目录"
+            aria-label="登记宿主机本地项目目录"
             onClick={() => setShowAddProj((v) => !v)}
           >
             <PlusIcon size={13} />
@@ -824,8 +953,7 @@ export function ThreadSidebar({
           {onDiscoverProjects && (
             <button
               type="button"
-              className="v3-pill"
-              style={{ height: 24, padding: '0 7px', fontSize: 11 }}
+              className="v3-pill v4-sidebar-sync-btn"
               disabled={syncing || !currentHost?.online}
               onClick={onDiscoverProjects}
               title="同步宿主机项目与本地 CLI 历史"
@@ -891,11 +1019,19 @@ export function ThreadSidebar({
                     {completedInActive.length > 0 && onBatchSettleCompleted && (
                       <button
                         type="button"
-                        className="v3-rail-batch-btn"
+                        className={`v3-rail-batch-btn ${batchSettleConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
                         title={`将 ${completedInActive.length} 条已完成会话一键结案（5s 可 ⌘Z 撤销）`}
-                        onClick={() => onBatchSettleCompleted(completedInActive)}
+                        onClick={() => {
+                          if (!isFinePointerDevice()) {
+                            batchSettleConfirm.trigger(() => onBatchSettleCompleted(completedInActive));
+                          } else {
+                            onBatchSettleCompleted(completedInActive);
+                          }
+                        }}
                       >
-                        清理已完成
+                        {batchSettleConfirm.armed
+                          ? `确认清理 (${completedInActive.length})？`
+                          : '清理已完成'}
                       </button>
                     )}
                   </div>
@@ -988,8 +1124,9 @@ export function ThreadSidebar({
                   </button>
                   <button
                     type="button"
-                    className="v3-thread-action-btn"
+                    className="v3-thread-action-btn v4-project-add-btn"
                     title={`在 ${grp.name} 新建会话`}
+                    aria-label={`在 ${grp.name} 新建会话`}
                     onClick={() => {
                       onSelectSession({ kind: 'new', projectId: grp.projectId });
                       onCloseMobileDrawer?.();
@@ -1047,7 +1184,10 @@ export function ThreadSidebar({
         <button
           type="button"
           className="v3-pressure-pill"
-          onClick={() => setPressureOpen(true)}
+          onClick={() => {
+            onCloseMobileDrawer?.();
+            setPressureOpen(true);
+          }}
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <AlertCircleIcon size={13} />
@@ -1070,52 +1210,207 @@ export function ThreadSidebar({
         />
       )}
 
-      {pressureOpen && hostPressure && (
-        <div
-          className="v3-modal-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setPressureOpen(false);
-          }}
-        >
-          <div className="v3-modal-card" style={{ maxWidth: 460 }}>
-            <div className="v3-modal-head">
-              <strong style={{ fontSize: 13.5 }}>宿主机资源告警 · {hostPressure.hostName}</strong>
-              <button
-                type="button"
-                className="v3-modal-close-btn"
-                title="关闭 (Esc)"
-                aria-label="关闭"
-                onClick={() => setPressureOpen(false)}
-              >
-                <CloseIcon size={15} />
-              </button>
-            </div>
-            <div style={{ padding: 16, display: 'grid', gap: 12 }}>
-              <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>
-                {hostPressure.memPct !== null && `内存占用 ${hostPressure.memPct}%`}
-                {hostPressure.memPct !== null && hostPressure.freeGb !== null ? ' · ' : ''}
-                {hostPressure.freeGb !== null && `可用磁盘 ${hostPressure.freeGb} GB`}
-                。建议结案闲置会话或清理旧 Worktree 以避免宿主机卡顿。
+      {actionSheetItem &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={actionSheetBackdropRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`会话操作：${actionSheetItem.title}`}
+            className="v3-mobile-sheet-backdrop"
+            style={{ zIndex: 124 }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setActionSheetItem(null);
+            }}
+          >
+            <div ref={actionSheetPanelRef} className="v3-thread-action-sheet">
+              <div className="v3-thread-action-sheet-head">
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div className="v3-thread-action-sheet-title">{actionSheetItem.title}</div>
+                  <div className="v3-thread-action-sheet-sub mono">
+                    {actionSheetItem.projectLabel} · {actionSheetItem.harness.toUpperCase()}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="v3-modal-close-btn"
+                  aria-label="关闭会话操作"
+                  onClick={() => setActionSheetItem(null)}
+                >
+                  <CloseIcon size={15} />
+                </button>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <Button
-                  size="sm"
-                  variant="ghost"
+              <div className="v3-thread-action-sheet-list">
+                {onRenameSession && (
+                  <button
+                    type="button"
+                    className="v3-thread-action-sheet-row"
+                    onClick={() => {
+                      const target = actionSheetItem;
+                      setActionSheetItem(null);
+                      startRename(target);
+                    }}
+                  >
+                    <EditPenIcon size={15} />
+                    <span>重命名会话</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="v3-thread-action-sheet-row"
                   onClick={() => {
-                    setPressureDismissedUntil(Date.now() + 60 * 60 * 1000);
-                    setPressureOpen(false);
+                    onTogglePin(actionSheetItem);
+                    setActionSheetItem(null);
                   }}
                 >
-                  1 小时内忽略
-                </Button>
-                <Button size="sm" variant="primary" onClick={() => setPressureOpen(false)}>
-                  知道了
-                </Button>
+                  <PinIcon size={15} filled={actionSheetItem.pinned} />
+                  <span>{actionSheetItem.pinned ? '取消置顶' : '置顶会话'}</span>
+                </button>
+                {onSnoozeSession && actionSheetItem.lifecycleState !== 'settled' && (
+                  <>
+                    <div className="v3-thread-action-sheet-sep">延后提醒 Snooze（遇审批/异常自动唤醒）</div>
+                    <button
+                      type="button"
+                      className="v3-thread-action-sheet-row"
+                      onClick={() => {
+                        onSnoozeSession(actionSheetItem, Date.now() + 60 * 60 * 1000);
+                        setActionSheetItem(null);
+                      }}
+                    >
+                      <ClockIcon size={15} />
+                      <span>延后 1 小时</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="v3-thread-action-sheet-row"
+                      onClick={() => {
+                        onSnoozeSession(actionSheetItem, nextMorning9AmMs());
+                        setActionSheetItem(null);
+                      }}
+                    >
+                      <ClockIcon size={15} />
+                      <span>延后至明天 09:00</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="v3-thread-action-sheet-row"
+                      onClick={() => {
+                        onSnoozeSession(actionSheetItem, 0);
+                        setActionSheetItem(null);
+                      }}
+                    >
+                      <ClockIcon size={15} />
+                      <span>无限期延后</span>
+                    </button>
+                    {actionSheetItem.snoozedUntil != null &&
+                      (actionSheetItem.snoozedUntil === 0 || actionSheetItem.snoozedUntil > nowMs) && (
+                        <button
+                          type="button"
+                          className="v3-thread-action-sheet-row"
+                          onClick={() => {
+                            onSnoozeSession(actionSheetItem, null);
+                            setActionSheetItem(null);
+                          }}
+                        >
+                          <ClockIcon size={15} />
+                          <span>取消延后</span>
+                        </button>
+                      )}
+                  </>
+                )}
+                {actionSheetItem.kind === 'task' &&
+                  (actionSheetItem.status === 'failed' || actionSheetItem.status === 'cancelled') &&
+                  onRestartThread && (
+                    <button
+                      type="button"
+                      className="v3-thread-action-sheet-row"
+                      onClick={() => {
+                        onRestartThread(actionSheetItem);
+                        setActionSheetItem(null);
+                        onCloseMobileDrawer?.();
+                      }}
+                    >
+                      <RefreshIcon size={15} />
+                      <span>重启并恢复会话</span>
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  className="v3-thread-action-sheet-row"
+                  onClick={() => {
+                    onToggleSettle(actionSheetItem);
+                    setActionSheetItem(null);
+                  }}
+                >
+                  {actionSheetItem.lifecycleState === 'settled' ? (
+                    <ReplyIcon size={15} />
+                  ) : (
+                    <CheckIcon size={15} />
+                  )}
+                  <span>
+                    {actionSheetItem.lifecycleState === 'settled' ? '恢复到活跃' : '结案 Settle'}
+                  </span>
+                </button>
               </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
+
+      {pressureOpen &&
+        hostPressure &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`宿主机资源告警 · ${hostPressure.hostName}`}
+            className="v3-modal-backdrop"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setPressureOpen(false);
+            }}
+          >
+            <div className="v3-modal-card" style={{ maxWidth: 460 }}>
+              <div className="v3-modal-head">
+                <strong style={{ fontSize: 13.5 }}>宿主机资源告警 · {hostPressure.hostName}</strong>
+                <button
+                  type="button"
+                  className="v3-modal-close-btn"
+                  title="关闭 (Esc)"
+                  aria-label="关闭"
+                  onClick={() => setPressureOpen(false)}
+                >
+                  <CloseIcon size={15} />
+                </button>
+              </div>
+              <div style={{ padding: 16, display: 'grid', gap: 12 }}>
+                <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>
+                  {hostPressure.memPct !== null && `内存占用 ${hostPressure.memPct}%`}
+                  {hostPressure.memPct !== null && hostPressure.freeGb !== null ? ' · ' : ''}
+                  {hostPressure.freeGb !== null && `可用磁盘 ${hostPressure.freeGb} GB`}
+                  。建议结案闲置会话或清理旧 Worktree 以避免宿主机卡顿。
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setPressureDismissedUntil(Date.now() + 60 * 60 * 1000);
+                      setPressureOpen(false);
+                    }}
+                  >
+                    1 小时内忽略
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={() => setPressureOpen(false)}>
+                    知道了
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </aside>
   );
 }

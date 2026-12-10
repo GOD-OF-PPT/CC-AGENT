@@ -3,6 +3,7 @@ import { useState, type FormEvent } from 'react';
 import { ApiError, authApi, type AuthUser } from '../../lib/api';
 import { CopyIcon, KeyIcon, ShieldIcon } from '../../components/ui/icons';
 import { Banner, Button, ThemeToggle } from '../../components/ui/primitives';
+import { copyTextToClipboard } from '../../lib/mobileTouch';
 
 interface LoginPageProps {
   bootstrapped: boolean;
@@ -166,7 +167,7 @@ export function LoginPage({
           <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
             <Button
               type="button"
-              onClick={() => navigator.clipboard?.writeText(recoveryCodes.join('\n'))}
+              onClick={() => void copyTextToClipboard(recoveryCodes.join('\n'))}
             >
               <CopyIcon size={14} /> 复制全部
             </Button>
@@ -186,7 +187,14 @@ export function LoginPage({
 
   return (
     <div className="cc-login-wrap">
-      <div style={{ position: 'fixed', top: 14, right: 16 }}>
+      <div
+        style={{
+          position: 'fixed',
+          top: 'max(14px, env(safe-area-inset-top, 0px))',
+          right: 'max(16px, env(safe-area-inset-right, 0px))',
+          zIndex: 10,
+        }}
+      >
         <ThemeToggle theme={theme} onToggle={onToggleTheme} />
       </div>
 
@@ -227,17 +235,23 @@ export function LoginPage({
                 <input
                   className="cc-input mono"
                   type="password"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   required
                   value={bootstrapToken}
                   onChange={(e) => setBootstrapToken(e.target.value)}
                   placeholder="粘贴服务端初始化令牌"
                 />
               </label>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div className="cc-nt-grid-2">
                 <label className="cc-field">
                   <span className="cc-label">用户名</span>
                   <input
                     className="cc-input"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                   />
@@ -325,6 +339,9 @@ export function LoginPage({
               <input
                 className="cc-input mono"
                 autoComplete="one-time-code"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 required
                 value={code}
                 onChange={(e) => setCode(e.target.value)}

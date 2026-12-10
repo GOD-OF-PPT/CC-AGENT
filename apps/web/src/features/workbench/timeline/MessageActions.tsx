@@ -9,6 +9,8 @@ import {
   RewindIcon,
 } from '../../../components/ui/icons';
 import type { ComposerChipItem, ThreadCheckpointItem } from '../../../lib/api';
+import { useConfirmArm } from '../../../components/ui/ConfirmArm';
+import { copyTextToClipboard, isFinePointerDevice } from '../../../lib/mobileTouch';
 import type { DayAwareTime } from './timelineFormat';
 
 export function findPrecedingCheckpoint(
@@ -59,8 +61,9 @@ export function UserMessageActions({
     restoreDraft: { text: string; chips?: ComposerChipItem[] },
   ) => Promise<void>;
 }) {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [disabledHint, setDisabledHint] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const rewindWrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -111,14 +114,14 @@ export function UserMessageActions({
           type="button"
           className="v3-msg-act-btn"
           title="复制用户消息"
-          onClick={() => {
-            void navigator.clipboard?.writeText(text);
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 1400);
+          onClick={async () => {
+            const ok = await copyTextToClipboard(text);
+            setCopyState(ok ? 'ok' : 'fail');
+            window.setTimeout(() => setCopyState('idle'), 1500);
           }}
         >
-          {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-          <span>{copied ? '已复制' : '复制'}</span>
+          {copyState === 'ok' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+          <span>{copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}</span>
         </button>
       )}
       {text && onReply && (
@@ -136,19 +139,35 @@ export function UserMessageActions({
         <div ref={rewindWrapRef} className="v3-rewind-inline-wrap">
           <button
             type="button"
-            className="v3-msg-act-btn"
-            disabled={rewindDisabled}
+            className={`v3-msg-act-btn ${rewindDisabled ? 'is-disabled' : ''}`}
+            aria-disabled={rewindDisabled}
             title={rewindTitle}
-            onClick={() => setConfirmOpen((v) => !v)}
+            onClick={() => {
+              if (rewindDisabled) {
+                setDisabledHint(rewindTitle);
+                window.setTimeout(() => setDisabledHint(null), 2800);
+                return;
+              }
+              setDisabledHint(null);
+              setConfirmOpen((v) => !v);
+            }}
           >
             <RewindIcon size={12} />
             <span>回退重编</span>
           </button>
+          {disabledHint && (
+            <div className="v3-rewind-confirm-pop v3-rewind-disabled-tip" role="status">
+              {disabledHint}
+            </div>
+          )}
           {confirmOpen && targetCp && (
             <div className="v3-rewind-confirm-pop" role="dialog" aria-label="确认从此消息回退重编">
               <div className="v3-rewind-confirm-title">
                 回退至 #{targetCp.turnSeq}（{targetCp.label || '前置快照'}）并回填草稿？
               </div>
+              {taskMode !== 'worktree' && (
+                <div className="v3-rewind-confirm-note">主目录直写模式仅支持回退对话，禁止回滚文件</div>
+              )}
               <div className="v3-rewind-confirm-btns">
                 <button
                   type="button"
@@ -205,8 +224,9 @@ export function AssistantMessageActions({
   onScrollToTop: () => void;
   onForkFromEvent?: (eventId: string) => Promise<void>;
 }) {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
   const [forking, setForking] = useState(false);
+  const forkConfirm = useConfirmArm(3500);
 
   return (
     <div className={`v3-msg-actions assistant ${isLatest ? 'always-visible' : ''}`}>
@@ -215,14 +235,14 @@ export function AssistantMessageActions({
           type="button"
           className="v3-msg-act-btn"
           title="复制本条回复"
-          onClick={() => {
-            void navigator.clipboard?.writeText(text);
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 1400);
+          onClick={async () => {
+            const ok = await copyTextToClipboard(text);
+            setCopyState(ok ? 'ok' : 'fail');
+            window.setTimeout(() => setCopyState('idle'), 1500);
           }}
         >
-          {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-          <span>{copied ? '已复制' : '复制'}</span>
+          {copyState === 'ok' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+          <span>{copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}</span>
         </button>
       )}
       {text && onReply && (
@@ -248,20 +268,27 @@ export function AssistantMessageActions({
       {isTaskMode && onForkFromEvent && (
         <button
           type="button"
-          className="v3-msg-act-btn"
+          className={`v3-msg-act-btn ${forkConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
           disabled={forking}
           title="从此条回复分叉出独立 Worktree 新会话"
-          onClick={async () => {
-            setForking(true);
-            try {
-              await onForkFromEvent(blockId);
-            } finally {
-              setForking(false);
+          onClick={() => {
+            const runFork = async () => {
+              setForking(true);
+              try {
+                await onForkFromEvent(blockId);
+              } finally {
+                setForking(false);
+              }
+            };
+            if (!isFinePointerDevice()) {
+              forkConfirm.trigger(runFork);
+            } else {
+              void runFork();
             }
           }}
         >
           <GitForkIcon size={12} />
-          <span>{forking ? '分叉中…' : '从此分叉'}</span>
+          <span>{forking ? '分叉中…' : forkConfirm.armed ? '确认分叉？' : '从此分叉'}</span>
         </button>
       )}
       {(turnDuration || dayTime) && (

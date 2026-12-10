@@ -122,7 +122,7 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
           <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>汇总计划、子任务、执行器切换与监督笔记…</div>
         </Card>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.8fr) minmax(280px, 1fr)', gap: 14, alignItems: 'start' }}>
+        <div className="cc-timeline-grid">
           <Card title={`任务时间线 (${timeline.items.length})`}>
             <div style={{ display: 'grid', gap: 10 }}>
               {timeline.items.map((item) => {

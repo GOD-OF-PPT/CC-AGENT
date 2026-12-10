@@ -10,6 +10,7 @@ import {
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -18,11 +19,13 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircleIcon,
   ArchiveIcon,
   CheckIcon,
   ChevronRightIcon,
+  ClockIcon,
   CloseIcon,
   FileTextIcon,
   FolderIcon,
@@ -32,6 +35,7 @@ import {
   ZapIcon,
 } from '../../components/ui/icons';
 import { Button } from '../../components/ui/primitives';
+import { useConfirmArm } from '../../components/ui/ConfirmArm';
 import {
   projectsApi,
   skillsApi,
@@ -50,7 +54,13 @@ import {
   EFFORT_LABELS,
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
-import { attachTouchScrollGuard } from '../../lib/mobileTouch';
+import {
+  attachBackdropTouchLock,
+  attachTouchScrollGuard,
+  isFinePointerDevice,
+  useBackDismiss,
+  useIsMobileTouch,
+} from '../../lib/mobileTouch';
 import { BaseBranchPicker } from './composer/BaseBranchPicker';
 import {
   ContextUsageRing,
@@ -497,13 +507,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [textPreview, setTextPreview] = useState<TextPreviewTarget | null>(null);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [overflowOpen, setOverflowOpen] = useState(false);
+  const [approvalExpanded, setApprovalExpanded] = useState(false);
   const [barWidth, setBarWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? Math.max(280, Math.min(960, window.innerWidth - 28)) : 960,
   );
+  const isMobileTouch = useIsMobileTouch(860);
+  const interruptConfirm = useConfirmArm(3500);
+  const clearDraftConfirm = useConfirmArm(3500);
+  const clearStashConfirm = useConfirmArm(3500);
 
   const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
+  const composerRootRef = useRef<HTMLDivElement | null>(null);
   const stashWrapRef = useRef<HTMLDivElement | null>(null);
   const stashPopoverRef = useRef<HTMLDivElement | null>(null);
+  const stashBackdropRef = useRef<HTMLDivElement | null>(null);
   const overflowPopoverRef = useRef<HTMLDivElement | null>(null);
   const completionPopoverRef = useRef<HTMLDivElement | null>(null);
   const contextConfirmTimerRef = useRef<number | null>(null);
@@ -554,15 +571,37 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setOverflowOpen(false);
   }, [threadKey, activeTask?.id, activeTask?.harness, currentHarness]);
 
-  // Auto-grow borderless textarea cleanly (no native resize grabber)
-  useEffect(() => {
+  // Single consolidated auto-grow textarea effect reading computed CSS minHeight/maxHeight
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    if (compactLongText) {
+      el.style.height = '38px';
+      return;
+    }
     el.style.height = 'auto';
-    const maxH = compactLongText ? 76 : 200;
-    const nextH = Math.min(maxH, Math.max(42, el.scrollHeight));
+    const cs = typeof window !== 'undefined' ? window.getComputedStyle(el) : null;
+    const cssMin = cs ? Number.parseFloat(cs.minHeight) : NaN;
+    const minH = Number.isFinite(cssMin) && cssMin > 0 ? cssMin : 38;
+    const maxH = 200;
+    const nextH = Math.min(maxH, Math.max(minH, el.scrollHeight));
     el.style.height = `${nextH}px`;
   }, [prompt, compactLongText]);
+
+  // Publish live composer height as --composer-h so Toast, offline banner & mobile Dharma pill never overlap it
+  useEffect(() => {
+    const el = composerRootRef.current;
+    if (!el || typeof document === 'undefined') return;
+    const sync = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      if (h > 0) document.documentElement.style.setProperty('--composer-h', `${h}px`);
+    };
+    sync();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   // Cleanup speech recognition & confirm timers on unmount
   useEffect(() => {
@@ -579,13 +618,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     };
   }, []);
 
-  // Close multi-slot stash popover on outside pointerdown or Escape (iOS Safari compatible)
+  const stashUseSheet = isMobileTouch || barWidth < 820;
+  useBackDismiss(stashMenuOpen && stashUseSheet, () => setStashMenuOpen(false), 'stash-sheet');
+
+  // Close multi-slot stash popover/sheet on outside pointerdown or Escape (iOS Safari compatible)
   useEffect(() => {
     if (!stashMenuOpen) return;
     const onDown = (e: PointerEvent) => {
-      if (stashWrapRef.current && !stashWrapRef.current.contains(e.target as Node)) {
-        setStashMenuOpen(false);
+      const target = e.target as Node | null;
+      if (stashPopoverRef.current && target && stashPopoverRef.current.contains(target)) {
+        return;
       }
+      if (stashWrapRef.current && target && stashWrapRef.current.contains(target)) {
+        return;
+      }
+      setStashMenuOpen(false);
     };
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') setStashMenuOpen(false);
@@ -597,12 +644,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           verticalScrollSelectors: ['.v3-stash-popover-list'],
         })
       : undefined;
+    const detachBackdrop = stashBackdropRef.current
+      ? attachBackdropTouchLock(stashBackdropRef.current)
+      : undefined;
+    if (stashUseSheet && typeof document !== 'undefined') {
+      document.body.classList.add('v3-model-sheet-open');
+    }
     return () => {
       document.removeEventListener('pointerdown', onDown);
       window.removeEventListener('keydown', onKey);
       detachTouch?.();
+      detachBackdrop?.();
+      if (stashUseSheet && typeof document !== 'undefined') {
+        document.body.classList.remove('v3-model-sheet-open');
+      }
     };
-  }, [stashMenuOpen]);
+  }, [stashMenuOpen, stashUseSheet]);
 
   // Observe Composer bottom bar width for responsive progressive disclosure
   useEffect(() => {
@@ -698,19 +755,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }
 
-  // Auto-resize composer textarea cleanly
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    if (compactLongText) {
-      el.style.height = '38px';
-      return;
-    }
-    el.style.height = 'auto';
-    const nextH = Math.min(200, Math.max(64, el.scrollHeight));
-    el.style.height = `${nextH}px`;
-  }, [prompt, compactLongText]);
-
   const resolvedModelCatalog = useMemo(
     () => resolveHarnessModels(modelCatalogs, activeHost?.id, effectiveHarness, effectiveModel),
     [modelCatalogs, activeHost?.id, effectiveHarness, effectiveModel],
@@ -735,10 +779,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onChangePrompt(nextText);
     setCaretPos(nextCaret);
     setDismissedTriggerKey(null);
+    // Focus synchronously inside click/tap gesture so iOS Safari can open keyboard cleanly
+    const elNow = textareaRef.current;
+    if (elNow) {
+      elNow.focus();
+    }
     window.requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (el) {
-        el.focus();
         el.setSelectionRange(nextCaret, nextCaret);
       }
     });
@@ -1445,8 +1493,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
 
     // 6. Enter / Mod+Enter submit
+    // On touch/coarse-pointer devices, plain Enter inserts a newline (soft keyboards have no Shift key).
+    const finePointer = isFinePointerDevice();
     const isModEnter = mod && e.key === 'Enter';
-    const isPlainEnter = e.key === 'Enter' && !e.shiftKey && !mod;
+    const isPlainEnter = finePointer && e.key === 'Enter' && !e.shiftKey && !mod;
     if (isPlainEnter || isModEnter) {
       e.preventDefault();
       const dispatchMode = resolveSubmitDispatchMode({
@@ -1488,6 +1538,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const isCompactBar = barWidth < 880;
   const isNarrowBar = barWidth < 560;
+  const moveCtxRingToOverflow = (isNarrowBar && isRunning) || barWidth < 360;
   const toolsInOverflow = isNarrowBar || (composerMode === 'new' ? barWidth < 960 : barWidth < 820);
   const isMultiParallel = composerMode === 'new' && parallelChoices.length > 1;
   const showBaseBranch =
@@ -1636,6 +1687,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               toggleDraftStash();
               setOverflowOpen(false);
             } else if (stashes.length > 0) {
+              if (stashUseSheet) setOverflowOpen(false);
               setStashMenuOpen((v) => !v);
             } else {
               onNotice('输入框为空，暂无可暂存内容');
@@ -1654,20 +1706,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           )}
           {isCompactBar && stashes.length > 0 && <span className="mono">{stashes.length}</span>}
         </button>
-        {stashMenuOpen && stashes.length > 0 && (
+        {stashMenuOpen && stashes.length > 0 && !stashUseSheet && (
           <div ref={stashPopoverRef} className="v3-stash-popover" role="dialog" aria-label="多槽位草稿暂存栈">
             <div className="v3-stash-popover-head">
               <span>暂存草稿栈 ({stashes.length})</span>
               <button
                 type="button"
-                className="cc-mini-btn"
-                onClick={() => {
-                  clearAllThreadStashes(threadKey);
-                  setStashes([]);
-                  setStashMenuOpen(false);
-                }}
+                className={`cc-mini-btn ${clearStashConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
+                onClick={() =>
+                  clearStashConfirm.trigger(() => {
+                    clearAllThreadStashes(threadKey);
+                    setStashes([]);
+                    setStashMenuOpen(false);
+                  })
+                }
               >
-                清空全部
+                {clearStashConfirm.armed ? '确认清空？' : '清空全部'}
               </button>
             </div>
             <div className="v3-stash-popover-list">
@@ -1712,6 +1766,33 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           </div>
         )}
       </div>
+      {isMobileTouch && (
+        <button
+          type="button"
+          className="cc-mini-btn"
+          title="填充上一条历史提示词"
+          onClick={() => {
+            const history = getHistoryForThread(threadKey);
+            if (history.length === 0) {
+              onNotice('当前会话暂无历史提示词');
+              return;
+            }
+            if (historyIdx === null) {
+              preRecallDraftRef.current = { prompt, chips };
+            }
+            const nextIdx = stepHistoryIndex(historyIdx, 'up', history.length);
+            if (nextIdx !== null && history[nextIdx]) {
+              const target = history[nextIdx]!;
+              setHistoryIdx(nextIdx);
+              onChangeChips(target.chips);
+              syncPromptAndCaret(target.prompt, target.prompt.length);
+              setOverflowOpen(false);
+            }
+          }}
+        >
+          <ClockIcon size={12} /> 历史
+        </button>
+      )}
       {composerMode === 'task' && (
         <button
           type="button"
@@ -1733,6 +1814,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   return (
     <div
+      ref={composerRootRef}
       className={`cc-ide-composer ${dragOver ? 'drag-over' : ''}`}
       onDragOver={(e) => {
         e.preventDefault();
@@ -1750,12 +1832,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           aria-label="斜杠命令与本地 Skills"
         >
           <div className="cc-popover-head v3-popover-head-bar">
-            <span>斜杠命令与本地 Skills ({slashMatches.length}) · Enter / Tab 确认</span>
+            <span>
+              斜杠命令与本地 Skills ({slashMatches.length})
+              {!isMobileTouch && ' · Enter / Tab 确认'}
+            </span>
               <button
                 type="button"
                 className="cc-mini-btn"
                 disabled={skillsRefreshing}
-                onMouseDown={(e) => e.preventDefault()}
+                onPointerDown={(e) => e.preventDefault()}
                 onClick={() => {
                   void handleRefreshSkills();
                 }}
@@ -1768,8 +1853,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             <button
               key={`${item.source}:${item.trigger}`}
               type="button"
-              className={`cc-popover-row ${idx === popoverIdx ? 'active' : ''}`}
-              onMouseDown={(e) => e.preventDefault()}
+              className={`cc-popover-row ${!isMobileTouch && idx === popoverIdx ? 'active' : ''}`}
+              onPointerDown={(e) => e.preventDefault()}
               onClick={() => {
                 applySlashEntry(item);
               }}
@@ -1797,12 +1882,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           aria-label="插入 Skill Chip"
         >
           <div className="cc-popover-head v3-popover-head-bar">
-            <span>$ 插入本地 Skill ({dollarSkillMatches.length}) · Enter / Tab 插入 Chip</span>
+            <span>
+              $ 插入本地 Skill ({dollarSkillMatches.length})
+              {!isMobileTouch && ' · Enter / Tab 插入 Chip'}
+            </span>
               <button
                 type="button"
                 className="cc-mini-btn"
                 disabled={skillsRefreshing}
-                onMouseDown={(e) => e.preventDefault()}
+                onPointerDown={(e) => e.preventDefault()}
                 onClick={() => {
                   void handleRefreshSkills();
                 }}
@@ -1815,8 +1903,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             <button
               key={`dollar:${item.source}:${item.name}`}
               type="button"
-              className={`cc-popover-row ${idx === popoverIdx ? 'active' : ''}`}
-              onMouseDown={(e) => e.preventDefault()}
+              className={`cc-popover-row ${!isMobileTouch && idx === popoverIdx ? 'active' : ''}`}
+              onPointerDown={(e) => e.preventDefault()}
               onClick={() => {
                 applySkillChip(item);
               }}
@@ -1844,14 +1932,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           aria-label="检索工作区目录、文件与会话"
         >
           <div className="cc-popover-head">
-            @ 引用目录、文件与会话 ({atItems.length}) · Enter / Tab 插入 Chip
+            @ 引用目录、文件与会话 ({atItems.length})
+            {!isMobileTouch && ' · Enter / Tab 插入 Chip'}
           </div>
           {atItems.map((item, idx) => (
             <button
               key={item.id}
               type="button"
-              className={`cc-popover-row ${idx === popoverIdx ? 'active' : ''}`}
-              onMouseDown={(e) => e.preventDefault()}
+              className={`cc-popover-row ${!isMobileTouch && idx === popoverIdx ? 'active' : ''}`}
+              onPointerDown={(e) => e.preventDefault()}
               onClick={() => {
                 applyAtMention(item);
               }}
@@ -1923,17 +2012,40 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {/* Pending Approval Quick-Action Strip above Composer (Stage 3) */}
       {composerMode === 'task' && pendingApprovals.length > 0 && (
         <div
-          className="v3-pending-approval-bar v3-security-surface"
+          className={`v3-pending-approval-bar v3-security-surface ${approvalExpanded ? 'is-expanded' : ''}`}
           data-security-surface="true"
           role="region"
           aria-label="待审批快捷条"
         >
-          <span className="v3-pending-approval-text" title={pendingApprovals[0].title}>
-            <AlertCircleIcon size={13} /> 待审批 ({pendingApprovals.length})：{pendingApprovals[0].title}
-          </span>
+          <button
+            type="button"
+            className="v3-pending-approval-text-btn"
+            aria-expanded={approvalExpanded}
+            title={pendingApprovals[0].title}
+            onClick={() => setApprovalExpanded((v) => !v)}
+          >
+            <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
+            <span className="v3-pending-approval-text">
+              待审批 ({pendingApprovals.length})：{pendingApprovals[0].title}
+            </span>
+          </button>
+          {approvalExpanded && (pendingApprovals[0].commandText || pendingApprovals[0].filePath) && (
+            <pre className="v3-pending-approval-preview mono">
+              {pendingApprovals[0].commandText || pendingApprovals[0].filePath}
+            </pre>
+          )}
           <div className="v3-pending-approval-actions">
-            {onDecideApproval && (
-              <>
+            {onJumpToBlock && isMobileTouch && !approvalExpanded ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="primary"
+                onClick={() => onJumpToBlock(`ap-${pendingApprovals[0].id}`)}
+              >
+                查看并审批
+              </Button>
+            ) : (
+              onDecideApproval && (
                 <Button
                   type="button"
                   size="sm"
@@ -1944,6 +2056,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     setApprovalBusyId(ap.id);
                     try {
                       await onDecideApproval(ap.id, 'allow_once');
+                      setApprovalExpanded(false);
                     } finally {
                       setApprovalBusyId(null);
                     }
@@ -1951,26 +2064,29 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 >
                   允许本次
                 </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="danger"
-                  disabled={approvalBusyId === pendingApprovals[0].id}
-                  onClick={async () => {
-                    const ap = pendingApprovals[0];
-                    setApprovalBusyId(ap.id);
-                    try {
-                      await onDecideApproval(ap.id, 'deny');
-                    } finally {
-                      setApprovalBusyId(null);
-                    }
-                  }}
-                >
-                  拒绝
-                </Button>
-              </>
+              )
             )}
-            {onJumpToBlock && (
+            {onDecideApproval && (
+              <Button
+                type="button"
+                size="sm"
+                variant="danger"
+                disabled={approvalBusyId === pendingApprovals[0].id}
+                onClick={async () => {
+                  const ap = pendingApprovals[0];
+                  setApprovalBusyId(ap.id);
+                  try {
+                    await onDecideApproval(ap.id, 'deny');
+                    setApprovalExpanded(false);
+                  } finally {
+                    setApprovalBusyId(null);
+                  }
+                }}
+              >
+                拒绝
+              </Button>
+            )}
+            {onJumpToBlock && (!isMobileTouch || approvalExpanded) && (
               <button
                 type="button"
                 className="cc-mini-btn"
@@ -2089,28 +2205,34 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             {stashes[0]!.prompt.length > 38 ? '…' : ''}
             {stashes[0]!.chips.length > 0 ? ` · ${stashes[0]!.chips.length} 引用` : ''}）
           </span>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button type="button" className="cc-mini-btn" onClick={toggleDraftStash}>
-              恢复最新 (⌘S)
+              {isMobileTouch ? '恢复最新' : '恢复最新 (⌘S)'}
             </button>
             {stashes.length > 1 && (
               <button
                 type="button"
                 className="cc-mini-btn"
-                onClick={() => setStashMenuOpen((v) => !v)}
+                onClick={() => {
+                  if (stashUseSheet) setOverflowOpen(false);
+                  setStashMenuOpen((v) => !v);
+                }}
               >
                 全部 ({stashes.length})
               </button>
             )}
             <button
               type="button"
-              className="cc-mini-btn"
-              onClick={() => {
-                clearAllThreadStashes(threadKey);
-                setStashes([]);
-              }}
+              className={`cc-mini-btn ${clearStashConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
+              onClick={() =>
+                clearStashConfirm.trigger(() => {
+                  clearAllThreadStashes(threadKey);
+                  setStashes([]);
+                  setStashMenuOpen(false);
+                })
+              }
             >
-              清空
+              {clearStashConfirm.armed ? '确认清空？' : '清空'}
             </button>
           </div>
         </div>
@@ -2199,12 +2321,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     type="button"
                     className="cc-att-text-trigger"
                     title={`点击预览文本附件：${att.name}`}
-                    onClick={() =>
+                    onClick={() => {
+                      const decoded = decodeBase64Utf8(att.dataBase64);
                       setTextPreview({
                         name: att.name,
-                        content: decodeBase64Utf8(att.dataBase64),
-                      })
-                    }
+                        content: decoded,
+                        onInsertInline: () => {
+                          onChangeAttachments((prev) => prev.filter((x) => x.id !== att.id));
+                          const next = prompt ? `${prompt}\n${decoded}` : decoded;
+                          syncPromptAndCaret(next, next.length);
+                        },
+                      });
+                    }}
                   >
                     <FileTextIcon size={13} />
                     <div className="cc-att-meta">
@@ -2262,10 +2390,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {/* Long-Text Paste Indicator Bar (< 32 KiB inline drafts) */}
       {isLongPrompt && (
         <div className="cc-longtext-bar">
-          <span className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          <span className="mono cc-longtext-label">
             <FileTextIcon size={12} /> 长文本草稿 · {promptLineCount} 行 · {prompt.length.toLocaleString()} 字符
           </span>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
             <button
               type="button"
               className="cc-mini-btn"
@@ -2275,13 +2403,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             </button>
             <button
               type="button"
-              className="cc-mini-btn"
-              onClick={() => {
-                syncPromptAndCaret('', 0);
-                setCompactLongText(false);
-              }}
+              className={`cc-mini-btn ${clearDraftConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
+              onClick={() =>
+                clearDraftConfirm.trigger(() => {
+                  syncPromptAndCaret('', 0);
+                  setCompactLongText(false);
+                })
+              }
             >
-              清空
+              {clearDraftConfirm.armed ? '确认清空？' : '清空'}
             </button>
           </div>
         </div>
@@ -2291,6 +2421,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       <textarea
         ref={textareaRef}
         className={`cc-composer-input ${compactLongText ? 'compact' : ''}`}
+        enterKeyHint={isMobileTouch ? 'enter' : 'send'}
         value={prompt}
         onChange={(e) => {
           setHistoryIdx(null);
@@ -2397,6 +2528,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   {isNarrowBar && <div className="v3-overflow-grid">{secondaryControls}</div>}
                   <div className={isNarrowBar ? 'v3-overflow-tools' : 'v3-overflow-tools no-border'}>
                     {inlineToolButtons}
+                    {moveCtxRingToOverflow && composerMode === 'task' && contextUsage && (
+                      <ContextUsageRing
+                        usage={contextUsage}
+                        busy={busy}
+                        onCompact={onResetContext ? () => void onResetContext('compact') : undefined}
+                      />
+                    )}
                   </div>
                 </div>
               )}
@@ -2405,7 +2543,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         </div>
 
         <div className="cc-composer-right">
-          {composerMode === 'task' && contextUsage && (
+          {composerMode === 'task' && contextUsage && !moveCtxRingToOverflow && (
             <ContextUsageRing
               usage={contextUsage}
               busy={busy}
@@ -2422,7 +2560,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               {prompt.length} 字
             </span>
           )}
-          {!isCompactBar && (
+          {!isCompactBar && !isMobileTouch && (
             <span className="mono v3-composer-hint">
               {isRunning && !pendingCrossHarness
                 ? runningEnterMode === 'steer'
@@ -2433,8 +2571,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           )}
 
           {composerMode === 'task' && isRunning && (
-            <Button type="button" size="sm" variant="danger" disabled={busy} onClick={() => void onInterrupt()}>
-              中断
+            <Button
+              type="button"
+              size="sm"
+              variant="danger"
+              className="v3-interrupt-btn"
+              disabled={busy}
+              onClick={() => {
+                if (!isFinePointerDevice()) {
+                  interruptConfirm.trigger(() => onInterrupt());
+                } else {
+                  void onInterrupt();
+                }
+              }}
+            >
+              {interruptConfirm.armed ? '确认中断？' : '中断'}
             </Button>
           )}
 
@@ -2445,6 +2596,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 size="sm"
                 variant={runningEnterMode === 'queue' ? 'primary' : 'default'}
                 disabled={busy || (!prompt.trim() && attachments.length === 0 && chips.length === 0)}
+                onPointerDown={(e) => e.preventDefault()}
                 onClick={() => void dispatchSubmit('queue')}
                 title={
                   runningEnterMode === 'queue'
@@ -2454,7 +2606,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               >
                 {busy
                   ? '提交中…'
-                  : isNarrowBar
+                  : isNarrowBar || isMobileTouch
                     ? '排队'
                     : runningEnterMode === 'queue'
                       ? '排队 ⏎'
@@ -2465,7 +2617,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 size="sm"
                 variant={runningEnterMode === 'steer' ? 'primary' : 'default'}
                 disabled={busy || (!prompt.trim() && attachments.length === 0 && chips.length === 0)}
+                onPointerDown={(e) => e.preventDefault()}
                 onClick={() => void dispatchSubmit('steer')}
+                aria-label="立即插队 Steer"
                 title={
                   runningEnterMode === 'steer'
                     ? '立即插队纠偏 (Enter)'
@@ -2473,7 +2627,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 }
               >
                 <ZapIcon size={12} />
-                {!isNarrowBar && (
+                {!isNarrowBar && !isMobileTouch && (
                   <span>{runningEnterMode === 'steer' ? ' Steer ⏎' : ' Steer ⌘⏎'}</span>
                 )}
               </Button>
@@ -2484,6 +2638,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               size="sm"
               variant="primary"
               disabled={busy}
+              onPointerDown={(e) => e.preventDefault()}
               onClick={() => void dispatchSubmit('auto')}
             >
               {busy ? '发送中…' : pendingCrossHarness ? '交接并发送' : '发送'}
@@ -2494,6 +2649,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               size="sm"
               variant="primary"
               disabled={busy}
+              onPointerDown={(e) => e.preventDefault()}
               onClick={() => void dispatchSubmit('auto')}
             >
               {busy
@@ -2510,6 +2666,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               size="sm"
               variant="primary"
               disabled={busy || !canCreateNew}
+              onPointerDown={(e) => e.preventDefault()}
               onClick={() => void dispatchSubmit('auto')}
             >
               {busy
@@ -2524,6 +2681,99 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         </div>
       </div>
       </div>
+
+      {/* Portaled Mobile Bottom Sheet for Stash Stack (never clipped by overflow menu!) */}
+      {stashMenuOpen &&
+        stashes.length > 0 &&
+        stashUseSheet &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <>
+            <div
+              ref={stashBackdropRef}
+              className="v3-model-sheet-backdrop"
+              aria-hidden="true"
+              onClick={() => setStashMenuOpen(false)}
+            />
+            <div
+              ref={stashPopoverRef}
+              className="v3-stash-popover is-mobile-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label="多槽位草稿暂存栈"
+            >
+              <div className="v3-model-sheet-head">
+                <span className="v3-model-sheet-grabber" aria-hidden="true" />
+                <div className="v3-model-sheet-title-row">
+                  <span className="v3-model-sheet-title">暂存草稿栈 ({stashes.length})</span>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className={`cc-mini-btn ${clearStashConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
+                      onClick={() =>
+                        clearStashConfirm.trigger(() => {
+                          clearAllThreadStashes(threadKey);
+                          setStashes([]);
+                          setStashMenuOpen(false);
+                        })
+                      }
+                    >
+                      {clearStashConfirm.armed ? '确认清空？' : '清空全部'}
+                    </button>
+                    <button
+                      type="button"
+                      className="v3-model-sheet-close"
+                      aria-label="关闭暂存草稿栈"
+                      onClick={() => setStashMenuOpen(false)}
+                    >
+                      <CloseIcon size={14} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div className="v3-stash-popover-list">
+                {stashes.map((entry) => (
+                  <div key={entry.id} className="v3-stash-slot-row">
+                    <button
+                      type="button"
+                      className="v3-stash-slot-main"
+                      onClick={() => {
+                        const taken = takeThreadStashById(threadKey, entry.id);
+                        if (taken) restoreStashEntry(taken);
+                      }}
+                    >
+                      <span className="v3-stash-slot-preview">
+                        {entry.prompt.trim().replace(/\s+/g, ' ').slice(0, 80) || '（仅引用 Chips）'}
+                      </span>
+                      <span className="v3-stash-slot-meta mono">
+                        {entry.chips.length > 0 ? `${entry.chips.length} 引用 · ` : ''}
+                        {new Date(entry.savedAt).toLocaleTimeString('zh-CN', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          hour12: false,
+                        })}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="v3-stash-slot-del"
+                      aria-label="删除该暂存草稿"
+                      title="删除此条暂存"
+                      onClick={() => {
+                        const next = deleteThreadStashById(threadKey, entry.id);
+                        setStashes(next);
+                        if (next.length === 0) setStashMenuOpen(false);
+                      }}
+                    >
+                      <CloseIcon size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </>,
+          document.body,
+        )}
 
       {/* Pending Text Attachment Preview Modal */}
       <TextPreviewModal target={textPreview} onClose={() => setTextPreview(null)} />

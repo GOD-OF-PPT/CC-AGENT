@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from 'react';
+import { copyTextToClipboard } from '../../lib/mobileTouch';
 
 interface MermaidGlobalApi {
   initialize: (config: Record<string, unknown>) => void;
@@ -50,13 +51,19 @@ function detectIsLightTheme(): boolean {
   return el.getAttribute('data-theme') === 'light' || el.classList.contains('light');
 }
 
-export function MermaidBlock({ code }: { code: string }) {
+export function MermaidBlock({
+  code,
+  onZoomImage,
+}: {
+  code: string;
+  onZoomImage?: (src: string, alt?: string) => void;
+}) {
   const reactId = useId();
   const [mode, setMode] = useState<'diagram' | 'source'>('diagram');
   const [svg, setSvg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
   const [isLight, setIsLight] = useState<boolean>(detectIsLightTheme);
 
   // Re-render Mermaid diagram when dark/light theme toggles
@@ -124,6 +131,18 @@ export function MermaidBlock({ code }: { code: string }) {
           {error && <span className="v3-mermaid-err-pill">渲染失败 · 已回退源码</span>}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {svg && mode === 'diagram' && onZoomImage && (
+            <button
+              type="button"
+              className="cc-md-copy"
+              onClick={() => {
+                const url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+                onZoomImage(url, 'Mermaid 图表');
+              }}
+            >
+              放大
+            </button>
+          )}
           <button
             type="button"
             className="cc-md-copy"
@@ -134,13 +153,13 @@ export function MermaidBlock({ code }: { code: string }) {
           <button
             type="button"
             className="cc-md-copy"
-            onClick={() => {
-              void navigator.clipboard?.writeText(code);
-              setCopied(true);
-              window.setTimeout(() => setCopied(false), 1400);
+            onClick={async () => {
+              const ok = await copyTextToClipboard(code);
+              setCopyState(ok ? 'ok' : 'fail');
+              window.setTimeout(() => setCopyState('idle'), 1500);
             }}
           >
-            {copied ? '已复制' : '复制'}
+            {copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}
           </button>
         </div>
       </div>

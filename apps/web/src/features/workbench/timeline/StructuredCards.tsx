@@ -12,6 +12,7 @@ import {
 import { MarkdownContent } from '../../../components/ui/MarkdownContent';
 import { Button } from '../../../components/ui/primitives';
 import { tasksApi, type ThreadCheckpointItem } from '../../../lib/api';
+import { copyTextToClipboard } from '../../../lib/mobileTouch';
 import type { InteractiveQuestionItem } from './structuredTools';
 import { classifyTimelineError } from './timelineFormat';
 
@@ -111,7 +112,7 @@ export function ProposedPlanCard({
   const lineCount = planMarkdown.split('\n').length;
   const shouldFold = lineCount > 20 || planMarkdown.length > 900;
   const [expanded, setExpanded] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
   const [sending, setSending] = useState(false);
   const isCollapsed = shouldFold && !expanded && !forceExpand;
 
@@ -141,13 +142,13 @@ export function ProposedPlanCard({
           <button
             type="button"
             className="cc-mini-btn"
-            onClick={() => {
-              void navigator.clipboard?.writeText(planMarkdown);
-              setCopied(true);
-              window.setTimeout(() => setCopied(false), 1400);
+            onClick={async () => {
+              const ok = await copyTextToClipboard(planMarkdown);
+              setCopyState(ok ? 'ok' : 'fail');
+              window.setTimeout(() => setCopyState('idle'), 1500);
             }}
           >
-            {copied ? '已复制' : '复制'}
+            {copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}
           </button>
           <button type="button" className="cc-mini-btn" onClick={handleDownload}>
             下载 .md
@@ -454,7 +455,7 @@ export function QuestionCard({
               一键选建议项（{recommendedCount}）
             </button>
           )}
-          <span className="v3-struct-card-meta mono">可按数字键 1–9 快选</span>
+          <span className="v3-struct-card-meta mono v3-kbd-only">可按数字键 1–9 快选</span>
         </div>
       </div>
 
@@ -725,10 +726,12 @@ export function TurnRollupCard({
                           <button
                             type="button"
                             className="cc-mini-btn"
-                            onClick={() => {
-                              void navigator.clipboard?.writeText(formatDiffFileAsText(fileDiff));
-                              setCopiedPath(filePath);
-                              window.setTimeout(() => setCopiedPath((cur) => (cur === filePath ? null : cur)), 1400);
+                            onClick={async () => {
+                              const ok = await copyTextToClipboard(formatDiffFileAsText(fileDiff));
+                              if (ok) {
+                                setCopiedPath(filePath);
+                                window.setTimeout(() => setCopiedPath((cur) => (cur === filePath ? null : cur)), 1400);
+                              }
                             }}
                           >
                             {copiedPath === filePath ? (
@@ -859,10 +862,12 @@ export function ErrorRecoveryCard({
         <button
           type="button"
           className="cc-mini-btn"
-          onClick={() => {
-            void navigator.clipboard?.writeText(text);
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 1400);
+          onClick={async () => {
+            const ok = await copyTextToClipboard(text);
+            if (ok) {
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1400);
+            }
           }}
         >
           {copied ? <CheckIcon size={11} /> : <CopyIcon size={11} />}

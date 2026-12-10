@@ -1,7 +1,8 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CheckIcon, CloseIcon } from '../../components/ui/icons';
 import { Button } from '../../components/ui/primitives';
+import { attachBackdropTouchLock, useBackDismiss } from '../../lib/mobileTouch';
 import {
   getThemePresetDefinition,
   THEME_PRESETS,
@@ -77,6 +78,14 @@ export function SettingsModal({
   const [wtConfig, setWtConfig] = useState<WorktreeConfigInspectionItem | null>(null);
   const [wtBusy, setWtBusy] = useState(false);
   const [wtMsg, setWtMsg] = useState<string | null>(null);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+
+  useBackDismiss(open, onClose, 'settings-modal');
+
+  useEffect(() => {
+    if (!open || !backdropRef.current) return;
+    return attachBackdropTouchLock(backdropRef.current);
+  }, [open]);
 
   useEffect(() => {
     if (!open || tab !== 'hosts') return;
@@ -108,7 +117,9 @@ export function SettingsModal({
 
   return (
     <div
+      ref={backdropRef}
       role="dialog"
+      aria-modal="true"
       aria-label="设置与宿主机控制"
       className="v3-modal-backdrop"
       onClick={(e) => {

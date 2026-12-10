@@ -1,6 +1,11 @@
 import type { HarnessKind, PermissionLevel, WorktreeMode } from '@cc-agent/protocol';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { CloseIcon } from '../../components/ui/icons';
+import {
+  attachBackdropTouchLock,
+  attachTouchScrollGuard,
+  useBackDismiss,
+} from '../../lib/mobileTouch';
 import {
   githubApi,
   projectsApi,
@@ -82,6 +87,30 @@ export function NewTaskModal({
   const [listening, setListening] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+
+  useBackDismiss(open, onClose, 'new-task-modal');
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    const cleanups: Array<() => void> = [];
+    if (backdropRef.current) cleanups.push(attachBackdropTouchLock(backdropRef.current));
+    if (cardRef.current) {
+      cleanups.push(attachTouchScrollGuard(cardRef.current, { allowSelfVerticalScroll: true }));
+    }
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      for (const fn of cleanups) fn();
+    };
+  }, [open, busy, onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -347,27 +376,20 @@ export function NewTaskModal({
 
   return (
     <div
+      ref={backdropRef}
       role="dialog"
+      aria-modal="true"
       aria-label="新建任务"
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 75,
-        background: 'rgba(0,0,0,0.55)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 16,
-      }}
+      className="v3-modal-backdrop v3-new-task-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="cc-card" style={{ width: '100%', maxWidth: 520, maxHeight: '92vh', overflowY: 'auto' }}>
-        <div className="cc-card-header">
-          <div>
-            <h2 className="cc-card-title">新建编码任务</h2>
-            <p className="cc-card-subtitle">
+      <div ref={cardRef} className="v3-modal-card v3-new-task-card">
+        <div className="v3-modal-head v3-new-task-head">
+          <div style={{ minWidth: 0, flex: '1 1 auto' }}>
+            <h2 className="cc-card-title" style={{ margin: 0 }}>新建编码任务</h2>
+            <p className="cc-card-subtitle" style={{ margin: '2px 0 0' }}>
               {selectedHost?.online
                 ? `将在 ${selectedHost.name} 创建隔离 worktree 并立即执行`
                 : '目标主机当前离线，任务将进入离线排队并在重连后自动派发'}
@@ -384,6 +406,7 @@ export function NewTaskModal({
           </button>
         </div>
 
+        <div className="v3-new-task-body">
         {error && (
           <div style={{ marginBottom: 12 }}>
             <Banner tone="error">{error}</Banner>
@@ -391,7 +414,7 @@ export function NewTaskModal({
         )}
 
         <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 12 }}>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div className="cc-nt-grid-2">
             <label className="cc-field">
               <span className="cc-label">宿主机</span>
               <select className="cc-input" value={hostId} onChange={(e) => setHostId(e.target.value)}>
@@ -404,23 +427,25 @@ export function NewTaskModal({
             </label>
 
             <div className="cc-field">
-              <span className="cc-label">
-                项目{' '}
-                <button
-                  type="button"
-                  onClick={() => setShowNewProj((v) => !v)}
-                  style={{ background: 'none', border: 0, color: 'var(--blue)', cursor: 'pointer', fontSize: 11 }}
-                >
-                  + 本地仓库
-                </button>{' '}
-                <button
-                  type="button"
-                  onClick={() => void handleLoadGithubRepos()}
-                  style={{ background: 'none', border: 0, color: 'var(--purple)', cursor: 'pointer', fontSize: 11 }}
-                >
-                  + GitHub 克隆
-                </button>
-              </span>
+              <div className="cc-label" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                <span>项目</span>
+                <span style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => setShowNewProj((v) => !v)}
+                  >
+                    + 本地仓库
+                  </button>
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => void handleLoadGithubRepos()}
+                  >
+                    + GitHub 克隆
+                  </button>
+                </span>
+              </div>
               <select className="cc-input" value={projectId || hostProjects[0]?.id || ''} onChange={(e) => setProjectId(e.target.value)}>
                 {hostProjects.length === 0 ? (
                   <option value="">请先登记项目</option>
@@ -485,7 +510,7 @@ export function NewTaskModal({
 
           {showNewProj && (
             <div style={{ padding: 10, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)', display: 'grid', gap: 8 }}>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.6fr', gap: 8 }}>
+              <div className="cc-nt-grid-2">
                 <input className="cc-input" value={projName} onChange={(e) => setProjName(e.target.value)} placeholder="项目名称（如 CC-AGENT）" />
                 <input className="cc-input mono" value={projPath} onChange={(e) => setProjPath(e.target.value)} placeholder="本地路径（如 E:/githome/CC-AGENT）" />
               </div>
@@ -722,7 +747,7 @@ export function NewTaskModal({
               </div>
             </div>
           ) : (
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.3fr 1fr', gap: 8 }}>
+            <div className="cc-nt-grid-3">
               <label className="cc-field">
                 <span className="cc-label">执行器</span>
                 <select className="cc-input" value={harness} onChange={(e) => handleHarnessChange(e.target.value as HarnessKind)}>
@@ -786,7 +811,7 @@ export function NewTaskModal({
             </div>
           )}
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div className="cc-nt-grid-2">
             <label className="cc-field">
               <span className="cc-label">工作目录隔离</span>
               <select className="cc-input" value={mode} onChange={(e) => setMode(e.target.value as WorktreeMode)}>
@@ -831,6 +856,7 @@ export function NewTaskModal({
             </>
           )}
         </form>
+        </div>
       </div>
     </div>
   );

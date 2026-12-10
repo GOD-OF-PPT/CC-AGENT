@@ -6,6 +6,8 @@ import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
   isFinePointerDevice,
+  useBackDismiss,
+  useIsMobileTouch,
 } from '../../../lib/mobileTouch';
 
 export interface BaseBranchPickerProps {
@@ -20,21 +22,13 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
   const [source, setSource] = useState<'live' | 'fallback' | null>(null);
   const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState('');
-  const [isMobileSheet, setIsMobileSheet] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth <= 860 : false,
-  );
+  const isMobileSheet = useIsMobileTouch(860);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const sync = () => setIsMobileSheet(window.innerWidth <= 860);
-    sync();
-    window.addEventListener('resize', sync);
-    return () => window.removeEventListener('resize', sync);
-  }, []);
+  useBackDismiss(open && isMobileSheet, () => setOpen(false), 'base-branch-sheet');
 
   const loadBranches = useCallback(async () => {
     if (!projectId) {

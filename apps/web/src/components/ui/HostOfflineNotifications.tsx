@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { AlertCircleIcon, CheckIcon, CloseIcon } from './icons';
 import { Button } from './primitives';
 
@@ -137,7 +138,72 @@ export function HostOfflineNotifications({
   onDismiss,
   onOpenHostSettings,
 }: HostOfflineNotificationsProps) {
+  const [isCompact, setIsCompact] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerWidth <= 640,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sync = () => setIsCompact(window.innerWidth <= 640);
+    window.addEventListener('resize', sync);
+    return () => window.removeEventListener('resize', sync);
+  }, []);
   if (notifications.length === 0) return null;
+
+  // On compact mobile screens, collapse multiple offline/recovery alerts into a single slim banner
+  if (isCompact && notifications.length > 0) {
+    const offlineItems = notifications.filter((n) => n.kind === 'offline');
+    const primary = offlineItems[0] ?? notifications[0];
+    const isOffline = offlineItems.length > 0;
+    const summaryText =
+      offlineItems.length > 1
+        ? `${offlineItems.length} 台远端主机已掉线（${offlineItems.map((i) => i.hostName).slice(0, 2).join('、')}…）`
+        : isOffline
+          ? `宿主机「${primary.hostName}」已掉线，等待重连`
+          : `宿主机「${primary.hostName}」已恢复在线`;
+
+    return (
+      <div
+        className="v3-host-notify-stack is-compact-banner"
+        role="region"
+        aria-label="远端主机状态通知"
+        aria-live="assertive"
+      >
+        <div
+          className={`v3-host-notify-card v3-host-notify-compact ${isOffline ? 'is-offline' : 'is-recovered'}`}
+          role={isOffline ? 'alert' : 'status'}
+          data-host-notify-kind={isOffline ? 'offline' : 'recovered'}
+        >
+          <div className="v3-host-notify-icon" aria-hidden="true">
+            {isOffline ? <AlertCircleIcon size={15} /> : <CheckIcon size={15} />}
+          </div>
+          <span className="v3-host-notify-compact-text">{summaryText}</span>
+          {isOffline && (
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={() => {
+                for (const item of notifications) onDismiss(item);
+                onOpenHostSettings();
+              }}
+            >
+              主机状态
+            </button>
+          )}
+          <button
+            type="button"
+            className="v3-modal-close-btn v3-host-notify-close"
+            title="关闭通知"
+            aria-label="关闭通知"
+            onClick={() => {
+              for (const item of notifications) onDismiss(item);
+            }}
+          >
+            <CloseIcon size={14} />
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -177,7 +243,10 @@ export function HostOfflineNotifications({
                     type="button"
                     size="sm"
                     variant="ghost"
-                    onClick={onOpenHostSettings}
+                    onClick={() => {
+                      onDismiss(item);
+                      onOpenHostSettings();
+                    }}
                   >
                     查看主机状态
                   </Button>

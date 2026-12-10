@@ -1,17 +1,300 @@
+import { useEffect, useRef, useState } from 'react';
+
 /**
- * Shared mobile & iOS Safari touch interaction primitives:
- *  - Fine-pointer detection (to avoid forcing virtual keyboards or hover mutations on touch devices)
- *  - Non-passive touchmove scroll-boundary containment (prevents scroll chaining to background feeds)
+ * Shared mobile & iOS Safari / Android Chrome touch interaction primitives:
+ *  - Unified pointer & viewport detection (fine vs coarse pointer, including landscape Pro Max & tablets)
+ *  - Virtual keyboard / visualViewport CSS variables (--vvh, --kb-inset, --app-h)
+ *  - Android back-gesture / browser back LIFO overlay dismissal (useBackDismiss)
+ *  - Non-passive touchmove scroll-boundary containment with nested-scroll fallback & input exemptions
  *  - Fixed backdrop / scrim touch lock
+ *  - Reliable clipboard copy helper with HTTP / non-secure fallback
  */
 
 export function isFinePointerDevice(): boolean {
   if (typeof window === 'undefined') return true;
   if (typeof window.matchMedia === 'function') {
-    return window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+    if (window.matchMedia('(hover: hover) and (pointer: fine)').matches) return true;
+    if (window.matchMedia('(hover: none), (pointer: coarse)').matches) return false;
   }
   return window.innerWidth > 860;
 }
+
+export function isCoarsePointerDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (typeof window.matchMedia === 'function') {
+    if (window.matchMedia('(hover: none), (pointer: coarse)').matches) return true;
+    if (window.matchMedia('(hover: hover) and (pointer: fine)').matches) return false;
+  }
+  return window.innerWidth <= 860;
+}
+
+export function isMobileTouchViewport(breakpoint = 860): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.innerWidth <= breakpoint || !isFinePointerDevice();
+}
+
+export function useIsMobileTouch(breakpoint = 860): boolean {
+  const [mobile, setMobile] = useState<boolean>(() => isMobileTouchViewport(breakpoint));
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sync = () => setMobile(isMobileTouchViewport(breakpoint));
+    sync();
+    window.addEventListener('resize', sync);
+    const fineMq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(hover: hover) and (pointer: fine)')
+        : null;
+    const widthMq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia(`(max-width: ${breakpoint}px)`)
+        : null;
+    fineMq?.addEventListener?.('change', sync);
+    widthMq?.addEventListener?.('change', sync);
+    return () => {
+      window.removeEventListener('resize', sync);
+      fineMq?.removeEventListener?.('change', sync);
+      widthMq?.removeEventListener?.('change', sync);
+    };
+  }, [breakpoint]);
+
+  return mobile;
+}
+
+export const VISUAL_VIEWPORT_EVENT = 'cc-visual-viewport-change';
+
+/**
+ * Syncs window.visualViewport into CSS custom properties on <html>:
+ *  - --vvh: current visual viewport height (px)
+ *  - --kb-inset: estimated virtual keyboard occlusion at viewport bottom (px)
+ *  - --app-h: visual height when keyboard is open, else 100dvh
+ * Also toggles html[data-kb-open="1"] and dispatches VISUAL_VIEWPORT_EVENT so
+ * TerminalView & useTimelineFollow can adapt immediately.
+ */
+export function useVisualViewport(): void {
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const root = document.documentElement;
+    let rafId = 0;
+
+    const apply = () => {
+      rafId = 0;
+      const vv = window.visualViewport;
+      const layoutH = window.innerHeight || root.clientHeight || 0;
+      const vvh = vv ? Math.max(200, Math.round(vv.height)) : layoutH;
+      const offsetTop = vv ? Math.max(0, vv.offsetTop) : 0;
+      const rawKb = vv ? Math.round(layoutH - vv.height - offsetTop) : 0;
+      const kbInset = rawKb > 60 ? rawKb : 0;
+
+      if (vvh > 0) {
+        root.style.setProperty('--vvh', `${vvh}px`);
+      }
+      root.style.setProperty('--kb-inset', `${kbInset}px`);
+      if (kbInset > 0) {
+        root.setAttribute('data-kb-open', '1');
+        root.style.setProperty('--app-h', `${vvh}px`);
+      } else {
+        root.removeAttribute('data-kb-open');
+        root.style.removeProperty('--app-h');
+      }
+      window.dispatchEvent(
+        new CustomEvent(VISUAL_VIEWPORT_EVENT, { detail: { vvh, kbInset, offsetTop } }),
+      );
+    };
+
+    const schedule = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(apply);
+    };
+
+    // Recover stray iOS Safari scroll offset after virtual keyboard closes
+    const onFocusOut = () => {
+      window.setTimeout(() => {
+        const active = document.activeElement;
+        const stillInput =
+          active instanceof HTMLElement &&
+          (active.tagName === 'INPUT' ||
+            active.tagName === 'TEXTAREA' ||
+            active.isContentEditable);
+        if (!stillInput && window.scrollY !== 0) {
+          window.scrollTo(0, 0);
+        }
+        schedule();
+      }, 80);
+    };
+
+    apply();
+    window.addEventListener('resize', schedule);
+    window.addEventListener('orientationchange', schedule);
+    window.addEventListener('focusout', onFocusOut);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', schedule);
+    vv?.addEventListener('scroll', schedule);
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', schedule);
+      window.removeEventListener('orientationchange', schedule);
+      window.removeEventListener('focusout', onFocusOut);
+      vv?.removeEventListener('resize', schedule);
+      vv?.removeEventListener('scroll', schedule);
+    };
+  }, []);
+}
+
+/* ── LIFO Back-Gesture Overlay Dismissal (Android Back / Browser Back) ── */
+
+interface BackDismissEntry {
+  id: number;
+  onClose: () => void;
+}
+
+const backDismissStack: BackDismissEntry[] = [];
+let backDismissSeq = 0;
+let sentinelPushed = false;
+let suppressNextSentinelPop = false;
+let sentinelCleanupTimer: number | null = null;
+let popListenerAttached = false;
+
+function hasSentinelState(): boolean {
+  try {
+    return Boolean(
+      typeof window !== 'undefined' &&
+        window.history?.state &&
+        typeof window.history.state === 'object' &&
+        (window.history.state as { __ccBackSentinel?: boolean }).__ccBackSentinel,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function pushBackSentinel(): void {
+  if (typeof window === 'undefined' || !window.history?.pushState) return;
+  if (sentinelPushed && hasSentinelState()) return;
+  try {
+    const prevState =
+      window.history.state && typeof window.history.state === 'object'
+        ? window.history.state
+        : {};
+    window.history.pushState({ ...prevState, __ccBackSentinel: true }, '');
+    sentinelPushed = true;
+  } catch {
+    // ignore sandboxed history restrictions
+  }
+}
+
+function cancelPendingSentinelCleanup(): void {
+  if (sentinelCleanupTimer !== null) {
+    clearTimeout(sentinelCleanupTimer);
+    sentinelCleanupTimer = null;
+  }
+}
+
+function scheduleSentinelCleanup(): void {
+  if (typeof window === 'undefined') return;
+  cancelPendingSentinelCleanup();
+  sentinelCleanupTimer = window.setTimeout(() => {
+    sentinelCleanupTimer = null;
+    if (backDismissStack.length > 0) return;
+    if (sentinelPushed && hasSentinelState()) {
+      sentinelPushed = false;
+      suppressNextSentinelPop = true;
+      try {
+        window.history.back();
+      } catch {
+        suppressNextSentinelPop = false;
+      }
+    } else {
+      sentinelPushed = false;
+      maybeDetachPopListener();
+    }
+  }, 60);
+}
+
+function handleGlobalPopState() {
+  if (suppressNextSentinelPop) {
+    suppressNextSentinelPop = false;
+    maybeDetachPopListener();
+    return;
+  }
+  sentinelPushed = hasSentinelState();
+  const top = backDismissStack.pop();
+  if (!top) {
+    maybeDetachPopListener();
+    return;
+  }
+  try {
+    top.onClose();
+  } catch {
+    // ignore callback errors
+  }
+  if (backDismissStack.length > 0) {
+    // Re-arm sentinel so the next Back swipe closes the next stacked overlay
+    pushBackSentinel();
+  } else {
+    maybeDetachPopListener();
+  }
+}
+
+function ensurePopListener() {
+  if (popListenerAttached || typeof window === 'undefined') return;
+  window.addEventListener('popstate', handleGlobalPopState);
+  popListenerAttached = true;
+}
+
+function maybeDetachPopListener() {
+  if (
+    !popListenerAttached ||
+    backDismissStack.length > 0 ||
+    suppressNextSentinelPop ||
+    typeof window === 'undefined'
+  ) {
+    return;
+  }
+  window.removeEventListener('popstate', handleGlobalPopState);
+  popListenerAttached = false;
+}
+
+/**
+ * Registers an overlay (drawer, dock, modal, bottom sheet, fullscreen terminal)
+ * onto a single-sentinel browser history stack so Android system back gesture
+ * dismisses the topmost overlay cleanly without racing same-tick transitions
+ * (e.g. closing drawer while opening Settings).
+ */
+export function useBackDismiss(open: boolean, onClose: () => void, _label = 'overlay'): void {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open || typeof window === 'undefined' || !window.history?.pushState) return;
+    cancelPendingSentinelCleanup();
+    const entry: BackDismissEntry = {
+      id: ++backDismissSeq,
+      onClose: () => onCloseRef.current(),
+    };
+    backDismissStack.push(entry);
+    ensurePopListener();
+    pushBackSentinel();
+
+    return () => {
+      const idx = backDismissStack.indexOf(entry);
+      if (idx >= 0) {
+        backDismissStack.splice(idx, 1);
+      }
+      if (backDismissStack.length === 0) {
+        if (sentinelPushed && hasSentinelState()) {
+          scheduleSentinelCleanup();
+        } else {
+          sentinelPushed = false;
+          maybeDetachPopListener();
+        }
+      }
+    };
+  }, [open]);
+}
+
+/* ── Touch Scroll Boundary Containment ── */
 
 export interface TouchScrollGuardOptions {
   /** Selectors for inner vertically scrollable regions inside container */
@@ -39,9 +322,26 @@ function findMatchingContainer(
   return null;
 }
 
+function isEditableTouchTarget(target: Node | null): boolean {
+  const el = target instanceof Element ? target : target?.parentElement;
+  if (!el) return false;
+  return Boolean(el.closest('input, textarea, select, [contenteditable="true"]'));
+}
+
+function canScrollVerticallyInDirection(el: HTMLElement, dy: number): boolean {
+  const maxScroll = el.scrollHeight - el.clientHeight;
+  if (maxScroll <= 1) return false;
+  const atTop = el.scrollTop <= 0 && dy > 0;
+  const atBottom = el.scrollTop >= maxScroll - 1 && dy < 0;
+  return !atTop && !atBottom;
+}
+
 /**
  * Keeps native momentum scrolling smooth inside allowed inner scroll areas while blocking
  * overscroll boundaries and drags on non-scrollable chrome from bleeding into background feeds.
+ * - Preserves text cursor / magnifier drag inside editable inputs/textareas.
+ * - Falls back from an inner vertical scroll container at its boundary to container itself
+ *   when allowSelfVerticalScroll is true.
  */
 export function attachTouchScrollGuard(
   container: HTMLElement,
@@ -69,6 +369,11 @@ export function attachTouchScrollGuard(
 
     const target = e.target as Node | null;
 
+    // Never hijack cursor drag or selection loupe inside text inputs
+    if (isEditableTouchTarget(target)) {
+      return;
+    }
+
     const horiz = findMatchingContainer(target, container, options.horizontalScrollSelectors);
     if (horiz) {
       const canScrollX = horiz.scrollWidth > horiz.clientWidth + 1;
@@ -79,25 +384,35 @@ export function attachTouchScrollGuard(
           return;
         }
       }
+      // If vertical swipe started on a horizontal bar inside a scrollable container, fall through
+      if (!(options.allowSelfVerticalScroll && Math.abs(dy) > Math.abs(dx))) {
+        e.preventDefault();
+        return;
+      }
+    }
+
+    const innerVert = findMatchingContainer(target, container, options.verticalScrollSelectors);
+    if (innerVert) {
+      if (canScrollVerticallyInDirection(innerVert, dy)) {
+        return;
+      }
+      // Fallback to container scroll when inner region is short or already at boundary
+      if (
+        options.allowSelfVerticalScroll &&
+        innerVert !== container &&
+        canScrollVerticallyInDirection(container, dy)
+      ) {
+        return;
+      }
       e.preventDefault();
       return;
     }
 
-    const vert =
-      findMatchingContainer(target, container, options.verticalScrollSelectors) ??
-      (options.allowSelfVerticalScroll ? container : null);
-
-    if (vert) {
-      const maxScroll = vert.scrollHeight - vert.clientHeight;
-      if (maxScroll <= 1) {
-        e.preventDefault();
+    if (options.allowSelfVerticalScroll) {
+      if (canScrollVerticallyInDirection(container, dy)) {
         return;
       }
-      const atTop = vert.scrollTop <= 0 && dy > 0;
-      const atBottom = vert.scrollTop >= maxScroll - 1 && dy < 0;
-      if (atTop || atBottom) {
-        e.preventDefault();
-      }
+      e.preventDefault();
       return;
     }
 
@@ -117,6 +432,9 @@ export function attachTouchScrollGuard(
  */
 export function attachBackdropTouchLock(el: HTMLElement): () => void {
   const onTouchMove = (e: TouchEvent) => {
+    // Allow pinch-zoom gestures (2+ fingers) for accessibility
+    if (e.touches.length > 1) return;
+    if (e.target !== el) return;
     e.preventDefault();
     e.stopPropagation();
   };
@@ -124,4 +442,39 @@ export function attachBackdropTouchLock(el: HTMLElement): () => void {
   return () => {
     el.removeEventListener('touchmove', onTouchMove);
   };
+}
+
+/**
+ * Reliable clipboard copy across HTTPS, localhost, and HTTP LAN contexts.
+ * Returns true only when copy actually succeeded so callers never falsely claim "已复制".
+ */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall through to execCommand fallback
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.fontSize = '16px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus({ preventScroll: true });
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }

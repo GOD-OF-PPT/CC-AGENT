@@ -15,6 +15,7 @@ import {
 } from 'react';
 import {
   CheckIcon,
+  ClockIcon,
   CloseIcon,
   EditPenIcon,
   FileTextIcon,
@@ -27,10 +28,14 @@ import {
   RefreshIcon,
   ReplyIcon,
   RewindIcon,
+  SearchIcon,
   SlidersIcon,
   TerminalIcon,
 } from '../../components/ui/icons';
-import { attachBackdropTouchLock } from '../../lib/mobileTouch';
+import {
+  attachBackdropTouchLock,
+  useBackDismiss,
+} from '../../lib/mobileTouch';
 import { DharmaLotusBuddhaBackdrop } from '../../components/dharma/DharmaLotusBuddhaBackdrop';
 import { DharmaWoodenFishWidget } from '../../components/dharma/DharmaWoodenFishWidget';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
@@ -255,6 +260,7 @@ interface WorkbenchPageProps {
   activeSessionItem?: UnifiedSessionItem | null;
   onTogglePinSession?: (item: UnifiedSessionItem) => void;
   onToggleSettleSession?: (item: UnifiedSessionItem) => void;
+  onSnoozeSession?: (item: UnifiedSessionItem, untilMs: number | null) => void;
   worktreeProgressByTask?: Record<string, WorktreeSetupProgressItem>;
   onClearWorktreeProgress?: (taskId: string) => void;
   selectedHostId: string | null;
@@ -298,6 +304,7 @@ export function WorkbenchPage({
   activeSessionItem = null,
   onTogglePinSession,
   onToggleSettleSession,
+  onSnoozeSession,
   worktreeProgressByTask = {},
   onClearWorktreeProgress,
   selectedHostId,
@@ -340,6 +347,11 @@ export function WorkbenchPage({
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
   const [viewFilterOpen, setViewFilterOpen] = useState(false);
+  const [timelineFindOpen, setTimelineFindOpen] = useState(false);
+  const [isMobileDockViewport, setIsMobileDockViewport] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerWidth <= 920,
+  );
+  const lightboxBackdropRef = useRef<HTMLDivElement | null>(null);
   const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
   const [headerTitleDraft, setHeaderTitleDraft] = useState('');
   const headerRenameSkipBlurRef = useRef(false);
@@ -566,18 +578,63 @@ export function WorkbenchPage({
     };
   }, [headerMoreOpen, viewFilterOpen]);
 
-  // Lock background timeline touch scrolling when mobile slide-over Inspector Dock is open (<= 920px)
+  // Track mobile slide-over Inspector Dock breakpoint reactively (handles device rotation across 920px)
   useEffect(() => {
-    if (!inspectorOpen || typeof window === 'undefined' || window.innerWidth > 920) return;
+    if (typeof window === 'undefined') return;
+    const sync = () => setIsMobileDockViewport(window.innerWidth <= 920);
+    sync();
+    window.addEventListener('resize', sync);
+    const mq =
+      typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 920px)') : null;
+    mq?.addEventListener?.('change', sync);
+    return () => {
+      window.removeEventListener('resize', sync);
+      mq?.removeEventListener?.('change', sync);
+    };
+  }, []);
+
+  useBackDismiss(isMobileDockViewport && inspectorOpen, () => setInspectorOpen(false), 'inspector-dock');
+  useBackDismiss(Boolean(lightbox), () => setLightbox(null), 'image-lightbox');
+
+  // Lock background timeline touch scrolling & handle Escape when mobile slide-over Inspector Dock is open (<= 920px)
+  useEffect(() => {
+    if (!inspectorOpen || !isMobileDockViewport || typeof document === 'undefined') return;
     document.body.classList.add('v3-mobile-dock-open');
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (
+        e.key === 'Escape' &&
+        !document.querySelector('.v3-modal-backdrop, .v3-approval-backdrop, .v3-model-sheet-backdrop, .v3-mobile-sheet-backdrop')
+      ) {
+        e.preventDefault();
+        setInspectorOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
     const detachScrim = mobileDockScrimRef.current
       ? attachBackdropTouchLock(mobileDockScrimRef.current)
       : undefined;
     return () => {
       document.body.classList.remove('v3-mobile-dock-open');
+      window.removeEventListener('keydown', onKey);
       detachScrim?.();
     };
-  }, [inspectorOpen]);
+  }, [inspectorOpen, isMobileDockViewport]);
+
+  // Lock lightbox backdrop & close on Escape
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setLightbox(null);
+    };
+    window.addEventListener('keydown', onKey);
+    const detach = lightboxBackdropRef.current
+      ? attachBackdropTouchLock(lightboxBackdropRef.current)
+      : undefined;
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      detach?.();
+    };
+  }, [lightbox]);
 
   const selectedExternal = useMemo(
     () =>
@@ -2236,6 +2293,7 @@ export function WorkbenchPage({
                     type="button"
                     className="v4-header-ghost-btn mono"
                     title="打开检查点与原子回退 (Rewind)"
+                    aria-label="打开检查点与原子回退 (Rewind)"
                     onClick={() => {
                       setInspectorOpen(true);
                       setInspectorTab('diff');
@@ -2295,6 +2353,35 @@ export function WorkbenchPage({
                           <span>{activeSessionItem.pinned ? '取消置顶' : '置顶会话'}</span>
                         </button>
                       )}
+                      {activeSessionItem &&
+                        onSnoozeSession &&
+                        activeSessionItem.lifecycleState !== 'settled' && (
+                          <button
+                            type="button"
+                            className="v3-session-more-item"
+                            role="menuitem"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              const isSnoozed =
+                                activeSessionItem.snoozedUntil != null &&
+                                (activeSessionItem.snoozedUntil === 0 ||
+                                  activeSessionItem.snoozedUntil > Date.now());
+                              onSnoozeSession(
+                                activeSessionItem,
+                                isSnoozed ? null : Date.now() + 60 * 60 * 1000,
+                              );
+                            }}
+                          >
+                            <ClockIcon size={13} />
+                            <span>
+                              {activeSessionItem.snoozedUntil != null &&
+                              (activeSessionItem.snoozedUntil === 0 ||
+                                activeSessionItem.snoozedUntil > Date.now())
+                                ? '取消延后提醒'
+                                : '延后提醒 1 小时'}
+                            </span>
+                          </button>
+                        )}
                       {activeSessionItem && onToggleSettleSession && (
                         <button
                           type="button"
@@ -2318,6 +2405,19 @@ export function WorkbenchPage({
                       {(onRenameSession || (activeSessionItem && (onTogglePinSession || onToggleSettleSession))) && (
                         <div className="v3-session-more-sep" />
                       )}
+                      <button
+                        type="button"
+                        className="v3-session-more-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          setTimelineFindOpen(true);
+                        }}
+                      >
+                        <SearchIcon size={13} />
+                        <span>在对话中搜索</span>
+                        <span className="v3-kbd">⌘F</span>
+                      </button>
                       <button
                         type="button"
                         className="v3-session-more-item"
@@ -2511,6 +2611,8 @@ export function WorkbenchPage({
                 onRequestModelSwitch={handleRequestModelSwitch}
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
+                findOpen={timelineFindOpen}
+                onFindOpenChange={setTimelineFindOpen}
                 scrollRef={timelineScrollRef}
                 feedEndRef={feedEndRef}
               />
@@ -2679,6 +2781,35 @@ export function WorkbenchPage({
                               <span>{activeSessionItem.pinned ? '取消置顶' : '置顶会话'}</span>
                             </button>
                           )}
+                          {activeSessionItem &&
+                            onSnoozeSession &&
+                            activeSessionItem.lifecycleState !== 'settled' && (
+                              <button
+                                type="button"
+                                className="v3-session-more-item"
+                                role="menuitem"
+                                onClick={() => {
+                                  setHeaderMoreOpen(false);
+                                  const isSnoozed =
+                                    activeSessionItem.snoozedUntil != null &&
+                                    (activeSessionItem.snoozedUntil === 0 ||
+                                      activeSessionItem.snoozedUntil > Date.now());
+                                  onSnoozeSession(
+                                    activeSessionItem,
+                                    isSnoozed ? null : Date.now() + 60 * 60 * 1000,
+                                  );
+                                }}
+                              >
+                                <ClockIcon size={13} />
+                                <span>
+                                  {activeSessionItem.snoozedUntil != null &&
+                                  (activeSessionItem.snoozedUntil === 0 ||
+                                    activeSessionItem.snoozedUntil > Date.now())
+                                    ? '取消延后提醒'
+                                    : '延后提醒 1 小时'}
+                                </span>
+                              </button>
+                            )}
                           {activeSessionItem && onToggleSettleSession && (
                             <button
                               type="button"
@@ -2702,6 +2833,19 @@ export function WorkbenchPage({
                           {(onRenameSession || (activeSessionItem && (onTogglePinSession || onToggleSettleSession))) && (
                             <div className="v3-session-more-sep" />
                           )}
+                          <button
+                            type="button"
+                            className="v3-session-more-item"
+                            role="menuitem"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              setTimelineFindOpen(true);
+                            }}
+                          >
+                            <SearchIcon size={13} />
+                            <span>在对话中搜索</span>
+                            <span className="v3-kbd">⌘F</span>
+                          </button>
                           <button
                             type="button"
                             className="v3-session-more-item"
@@ -2780,6 +2924,8 @@ export function WorkbenchPage({
                 onRequestModelSwitch={handleRequestModelSwitch}
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
+                findOpen={timelineFindOpen}
+                onFindOpenChange={setTimelineFindOpen}
                 scrollRef={timelineScrollRef}
               />
             </div>
@@ -3050,7 +3196,9 @@ export function WorkbenchPage({
       {/* Full-Screen Image Lightbox Modal */}
       {lightbox && (
         <div
+          ref={lightboxBackdropRef}
           role="dialog"
+          aria-modal="true"
           aria-label="图片放大预览"
           className="cc-lightbox-backdrop"
           onClick={() => setLightbox(null)}

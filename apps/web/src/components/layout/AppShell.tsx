@@ -13,7 +13,11 @@ import {
   isDharmaLightTheme,
   type ThemePreset,
 } from '../../lib/theme';
-import { attachBackdropTouchLock } from '../../lib/mobileTouch';
+import {
+  attachBackdropTouchLock,
+  useBackDismiss,
+} from '../../lib/mobileTouch';
+import { ConfirmModal } from '../ui/ConfirmArm';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
 import { ThreadSidebar } from '../../features/workbench/ThreadSidebar';
 import type {
@@ -185,10 +189,16 @@ export function AppShell({
   const [hostFilterId, setHostFilterId] = useState<string | null>(null);
   const [hostMenuOpen, setHostMenuOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const hostMenuRef = useRef<HTMLDivElement | null>(null);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
   const mobileScrimRef = useRef<HTMLDivElement | null>(null);
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const railBarRef = useRef<HTMLDivElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const expandBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wasMobileDrawerOpenRef = useRef(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -255,19 +265,72 @@ export function AppShell({
     };
   }, [hostMenuOpen, themeMenuOpen]);
 
-  // Lock background timeline touch scrolling while mobile sidebar drawer is open
+  const mobileDrawerOpen = isMobileViewport && !sidebarCollapsed;
+
+  useBackDismiss(mobileDrawerOpen, toggleSidebar, 'mobile-sidebar-drawer');
+
+  // Lock background timeline touch scrolling, inert main content, & handle Escape while mobile drawer is open
   useEffect(() => {
-    const mobileDrawerOpen = isMobileViewport && !sidebarCollapsed;
-    if (!mobileDrawerOpen || typeof document === 'undefined') return;
+    if (typeof document === 'undefined') return;
+    const mainEl = mainRef.current as (HTMLElement & { inert?: boolean }) | null;
+    if (!mobileDrawerOpen) {
+      if (mainEl && 'inert' in mainEl) mainEl.inert = false;
+      if (wasMobileDrawerOpenRef.current) {
+        wasMobileDrawerOpenRef.current = false;
+        window.requestAnimationFrame(() => expandBtnRef.current?.focus());
+      }
+      return;
+    }
+    wasMobileDrawerOpenRef.current = true;
     document.body.classList.add('v3-mobile-overlay-open');
+    if (mainEl && 'inert' in mainEl) mainEl.inert = true;
+
+    const onKey = (e: KeyboardEvent) => {
+      if (
+        e.key === 'Escape' &&
+        !hostMenuOpen &&
+        !themeMenuOpen &&
+        !document.documentElement.hasAttribute('data-overlay-open') &&
+        !document.querySelector(
+          '.v3-mobile-sheet-backdrop, .v3-modal-backdrop, .v3-approval-backdrop, .v3-model-sheet-backdrop',
+        )
+      ) {
+        e.preventDefault();
+        toggleSidebar();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+
     const detachScrim = mobileScrimRef.current
       ? attachBackdropTouchLock(mobileScrimRef.current)
       : undefined;
     return () => {
       document.body.classList.remove('v3-mobile-overlay-open');
+      if (mainEl && 'inert' in mainEl) mainEl.inert = false;
+      window.removeEventListener('keydown', onKey);
       detachScrim?.();
     };
-  }, [isMobileViewport, sidebarCollapsed]);
+  }, [mobileDrawerOpen, hostMenuOpen, themeMenuOpen]);
+
+  // Measure actual collapsed rail bar width so session header NEVER overlaps floating buttons
+  useEffect(() => {
+    const shell = shellRef.current;
+    if (!shell) return;
+    if (!sidebarCollapsed || !railBarRef.current) {
+      shell.style.removeProperty('--rail-bar-w');
+      return;
+    }
+    const bar = railBarRef.current;
+    const sync = () => {
+      const w = Math.ceil(bar.getBoundingClientRect().width);
+      if (w > 0) shell.style.setProperty('--rail-bar-w', `${w}px`);
+    };
+    sync();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(bar);
+    return () => ro.disconnect();
+  }, [sidebarCollapsed, pendingApprovalCount, isMobileViewport]);
 
   function handleSidebarWidthChange(nextW: number) {
     setSidebarWidth(nextW);
@@ -655,7 +718,7 @@ export function AppShell({
           <button
             type="button"
             className="v4-rail-icon-btn"
-            onClick={onLogout}
+            onClick={() => setLogoutConfirmOpen(true)}
             title={`退出 (${user.displayName})`}
             aria-label="退出登录"
           >
@@ -667,10 +730,16 @@ export function AppShell({
   );
 
   return (
-    <div className={`v3-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}>
+    <div ref={shellRef} className={`v3-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}>
       {sidebarCollapsed && (
-        <div className="v4-collapsed-rail-bar" role="toolbar" aria-label="展开侧栏与快捷操作">
+        <div
+          ref={railBarRef}
+          className={`v4-collapsed-rail-bar ${pendingApprovalCount > 0 ? 'has-approval' : ''}`}
+          role="toolbar"
+          aria-label="展开侧栏与快捷操作"
+        >
           <button
+            ref={expandBtnRef}
             type="button"
             className="v4-rail-icon-btn"
             title="展开左侧会话轨 (⌘B)"
@@ -760,8 +829,21 @@ export function AppShell({
           }}
         />
 
-        <main className="v3-workspace-card">{children}</main>
+        <main ref={mainRef} className="v3-workspace-card">{children}</main>
       </div>
+
+      <ConfirmModal
+        open={logoutConfirmOpen}
+        title="确认退出登录"
+        description={`将退出当前账号（${user.displayName || user.username}），移动端下次进入需重新通过 Passkey 或 TOTP 验证码登录。`}
+        confirmLabel="退出登录"
+        danger
+        onCancel={() => setLogoutConfirmOpen(false)}
+        onConfirm={() => {
+          setLogoutConfirmOpen(false);
+          onLogout();
+        }}
+      />
     </div>
   );
 }

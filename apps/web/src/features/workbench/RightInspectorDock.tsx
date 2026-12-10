@@ -15,6 +15,8 @@ import {
 } from '../../components/ui/icons';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
+import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { isFinePointerDevice, useIsMobileTouch } from '../../lib/mobileTouch';
 import {
   externalApi,
   projectsApi,
@@ -741,7 +743,13 @@ export function RightInspectorDock({
     shiftKey: boolean,
   ) {
     if (lineNum <= 0) return;
-    if (shiftKey && draftRange && draftRange.filePath === filePath) {
+    const touchRangeExtend =
+      !isFinePointerDevice() &&
+      draftRange &&
+      draftRange.filePath === filePath &&
+      !draftRange.endLine &&
+      draftRange.startLine !== lineNum;
+    if ((shiftKey || touchRangeExtend) && draftRange && draftRange.filePath === filePath) {
       const norm = normalizeLineRange(draftRange.startLine, lineNum);
       setDraftRange({ filePath, startLine: norm.startLine, endLine: norm.endLine, side });
     } else {
@@ -936,9 +944,18 @@ export function RightInspectorDock({
     [diffFiles, hideNoiseFiles],
   );
 
+  const isMobileTouch = useIsMobileTouch(920);
+  const deleteNoteConfirm = useKeyedConfirmArm(3500);
+
   const handleCodeLineClick = (lineNum: number, shiftKey: boolean) => {
     if (!selectedFile || lineNum <= 0) return;
-    if (shiftKey && codeSelectRange && codeSelectRange.filePath === selectedFile) {
+    const touchRangeExtend =
+      !isFinePointerDevice() &&
+      codeSelectRange &&
+      codeSelectRange.filePath === selectedFile &&
+      !codeSelectRange.endLine &&
+      codeSelectRange.startLine !== lineNum;
+    if ((shiftKey || touchRangeExtend) && codeSelectRange && codeSelectRange.filePath === selectedFile) {
       const norm = normalizeLineRange(codeSelectRange.startLine, lineNum);
       setCodeSelectRange({
         filePath: selectedFile,
@@ -965,30 +982,47 @@ export function RightInspectorDock({
     setCodeSelectRange(null);
   };
 
-  const startResizeDock = (e: React.MouseEvent<HTMLDivElement>) => {
+  const startResizeDock = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!onChangeDockWidth) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
+    const handleEl = e.currentTarget;
+    const pointerId = e.pointerId;
     const startX = e.clientX;
     const startW = dockWidth;
-    const workspaceEl = e.currentTarget.closest('.cc-ide-workspace');
+    const workspaceEl = handleEl.closest('.cc-ide-workspace');
     const maxAllowed = workspaceEl
       ? Math.max(300, Math.min(780, workspaceEl.clientWidth - 420))
       : 780;
-    const onMove = (mv: MouseEvent) => {
+    try {
+      handleEl.setPointerCapture(pointerId);
+    } catch {
+      // ignore
+    }
+    const onMove = (mv: PointerEvent) => {
+      if (mv.pointerId !== pointerId) return;
       const delta = startX - mv.clientX;
       const next = Math.max(300, Math.min(maxAllowed, Math.round(startW + delta)));
       onChangeDockWidth(next);
     };
-    const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+    const onUp = (up: PointerEvent) => {
+      if (up.pointerId !== pointerId) return;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      try {
+        if (handleEl.hasPointerCapture(pointerId)) handleEl.releasePointerCapture(pointerId);
+      } catch {
+        // ignore
+      }
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
     };
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   return (
@@ -1005,73 +1039,76 @@ export function RightInspectorDock({
           aria-orientation="vertical"
           aria-label="调整右侧检查器宽度"
           title="拖拽调整右侧面板宽度（320px–780px）"
-          onMouseDown={startResizeDock}
+          onPointerDown={startResizeDock}
         />
       )}
-      <div className="cc-dock-tabs">
-        <button
-          type="button"
-          className={`cc-dock-tab ${activeTab === 'details' ? 'active' : ''}`}
-          onClick={() => onTabChange('details')}
-        >
-          详情
-        </button>
-        <button
-          type="button"
-          className={`cc-dock-tab ${activeTab === 'files' ? 'active' : ''}`}
-          onClick={() => onTabChange('files')}
-        >
-          文件
-        </button>
-        <button
-          type="button"
-          className={`cc-dock-tab ${activeTab === 'diff' ? 'active' : ''}`}
-          onClick={() => onTabChange('diff')}
-        >
-          Diff{unsentComments > 0 ? `(${unsentComments})` : ''}
-        </button>
-        <button
-          type="button"
-          className={`cc-dock-tab ${activeTab === 'artifacts' ? 'active' : ''}`}
-          onClick={() => onTabChange('artifacts')}
-        >
-          产物{artifactCount > 0 ? `(${artifactCount})` : ''}
-        </button>
-        <button
-          type="button"
-          className={`cc-dock-tab ${activeTab === 'subtasks' ? 'active' : ''}`}
-          onClick={() => onTabChange('subtasks')}
-        >
-          子任务{childTasks.length > 0 ? `(${childTasks.length})` : ''}
-        </button>
-        <button
-          type="button"
-          className={`cc-dock-tab ${activeTab === 'terminal' ? 'active' : ''}`}
-          onClick={() => onTabChange('terminal')}
-        >
-          终端
-        </button>
-        <span style={{ flex: 1 }} />
-        {onToggleDockWide && (
+      <div className="cc-dock-header">
+        <div className="cc-dock-tabs">
           <button
             type="button"
-            className={`cc-dock-close ${dockWide ? 'active' : ''}`}
-            onClick={onToggleDockWide}
-            title={dockWide ? '退出宽屏审查模式' : '切换宽屏审查模式 (50%)'}
-            aria-label={dockWide ? '退出宽屏审查模式' : '切换宽屏审查模式'}
+            className={`cc-dock-tab ${activeTab === 'details' ? 'active' : ''}`}
+            onClick={() => onTabChange('details')}
           >
-            <ColumnsIcon size={13} />
+            详情
           </button>
-        )}
-        <button
-          type="button"
-          className="cc-dock-close"
-          onClick={onCollapse}
-          title="收起右侧面板 (⌘\)"
-          aria-label="收起右侧面板"
-        >
-          <CloseIcon size={13} />
-        </button>
+          <button
+            type="button"
+            className={`cc-dock-tab ${activeTab === 'files' ? 'active' : ''}`}
+            onClick={() => onTabChange('files')}
+          >
+            文件
+          </button>
+          <button
+            type="button"
+            className={`cc-dock-tab ${activeTab === 'diff' ? 'active' : ''}`}
+            onClick={() => onTabChange('diff')}
+          >
+            Diff{unsentComments > 0 ? `(${unsentComments})` : ''}
+          </button>
+          <button
+            type="button"
+            className={`cc-dock-tab ${activeTab === 'artifacts' ? 'active' : ''}`}
+            onClick={() => onTabChange('artifacts')}
+          >
+            产物{artifactCount > 0 ? `(${artifactCount})` : ''}
+          </button>
+          <button
+            type="button"
+            className={`cc-dock-tab ${activeTab === 'subtasks' ? 'active' : ''}`}
+            onClick={() => onTabChange('subtasks')}
+          >
+            子任务{childTasks.length > 0 ? `(${childTasks.length})` : ''}
+          </button>
+          <button
+            type="button"
+            className={`cc-dock-tab ${activeTab === 'terminal' ? 'active' : ''}`}
+            onClick={() => onTabChange('terminal')}
+          >
+            终端
+          </button>
+        </div>
+        <div className="cc-dock-header-actions">
+          {onToggleDockWide && (
+            <button
+              type="button"
+              className={`cc-dock-close cc-dock-wide-btn ${dockWide ? 'active' : ''}`}
+              onClick={onToggleDockWide}
+              title={dockWide ? '退出宽屏审查模式' : '切换宽屏审查模式 (50%)'}
+              aria-label={dockWide ? '退出宽屏审查模式' : '切换宽屏审查模式'}
+            >
+              <ColumnsIcon size={13} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="cc-dock-close"
+            onClick={onCollapse}
+            title="收起右侧面板 (⌘\)"
+            aria-label="收起右侧面板"
+          >
+            <CloseIcon size={14} />
+          </button>
+        </div>
       </div>
 
       {activeTab === 'files' ? (
@@ -1318,7 +1355,11 @@ export function RightInspectorDock({
                           <>
                             {onCiteFileRange && !codeSelectRange && (
                               <div className="v3-file-cite-hint">
-                                点击行号或 <strong>Shift + 点击</strong> 框选多行，一键引用代码片段到对话
+                                {isMobileTouch ? (
+                                  <>依次点选起止两行即可框选多行，一键引用代码片段到对话</>
+                                ) : (
+                                  <>点击行号或 <strong>Shift + 点击</strong> 框选多行，一键引用代码片段到对话</>
+                                )}
                               </div>
                             )}
                             <pre ref={fileCodePreRef} className="cc-file-code mono hljs">
@@ -1746,7 +1787,11 @@ export function RightInspectorDock({
               )}
 
               <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                点击代码行添加单行批注，<strong>Shift + 点击</strong>另一行框选多行范围批注（如 L12–L20），随后一键打包发回 Agent 修订。
+                {isMobileTouch ? (
+                  <>点击代码行添加单行批注，再点另一行自动扩展多行范围（如 L12–L20），随后一键打包发回 Agent 修订。</>
+                ) : (
+                  <>点击代码行添加单行批注，<strong>Shift + 点击</strong>另一行框选多行范围批注（如 L12–L20），随后一键打包发回 Agent 修订。</>
+                )}
               </div>
 
               {diffNotice && <Banner tone="green">{diffNotice}</Banner>}
@@ -1848,7 +1893,7 @@ export function RightInspectorDock({
                           </div>
                         </div>
                         {!isCollapsed && (
-                          <div className="cc-diff-table" style={{ marginTop: 8, maxHeight: isExpandedAll ? 680 : 420, overflow: 'auto' }}>
+                          <div className={`cc-diff-table cc-dock-diff-table ${isExpandedAll ? 'is-expanded' : ''}`}>
                             {shownLines.map((ln, idx) => {
                               const lineNum = ln.newLine || ln.oldLine || 0;
                               const side: 'old' | 'new' = ln.kind === 'del' ? 'old' : 'new';
@@ -1901,7 +1946,7 @@ export function RightInspectorDock({
                                             {rangeTag} ·{' '}
                                             {isResolved ? '已解决' : note.sentToAgent ? '已发回 Agent' : '待发批注'}
                                           </span>
-                                          <div style={{ display: 'flex', gap: 4 }}>
+                                          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                                             <button
                                               type="button"
                                               className="cc-mini-btn"
@@ -1914,13 +1959,16 @@ export function RightInspectorDock({
                                             </button>
                                             <button
                                               type="button"
-                                              className="cc-mini-btn"
-                                              onClick={async () => {
-                                                await tasksApi.deleteComment(activeTask.id, note.id);
-                                                await onRefreshDetail();
-                                              }}
+                                              className={`cc-mini-btn ${deleteNoteConfirm.armedKey === note.id ? 'v3-inline-confirm-danger' : ''}`}
+                                              aria-label={`删除批注 ${rangeTag}`}
+                                              onClick={() =>
+                                                deleteNoteConfirm.trigger(note.id, async () => {
+                                                  await tasksApi.deleteComment(activeTask.id, note.id);
+                                                  await onRefreshDetail();
+                                                })
+                                              }
                                             >
-                                              ×
+                                              {deleteNoteConfirm.armedKey === note.id ? '确认删除？' : '×'}
                                             </button>
                                           </div>
                                         </div>
@@ -1933,19 +1981,27 @@ export function RightInspectorDock({
                                       <div className="mono" style={{ fontSize: 10.5, color: 'var(--amber)' }}>
                                         {draftRange.endLine && draftRange.endLine > draftRange.startLine
                                           ? `多行批注范围 L${draftRange.startLine}–L${draftRange.endLine}`
-                                          : `单行批注 L${draftRange.startLine}（Shift+点击其他行可扩展范围）`}
+                                          : isMobileTouch
+                                            ? `起点 L${draftRange.startLine} · 再点另一行设为终点`
+                                            : `单行批注 L${draftRange.startLine}（Shift+点击其他行可扩展范围）`}
                                       </div>
                                       <input
-                                        autoFocus
+                                        autoFocus={isFinePointerDevice()}
                                         className="cc-input"
-                                        style={{ height: 28, fontSize: 12 }}
+                                        style={{ minHeight: 32, fontSize: 12 }}
                                         value={draftCommentBody}
                                         onChange={(e) => setDraftCommentBody(e.target.value)}
-                                        placeholder="输入审查意见（Enter 保存）…"
+                                        placeholder={isMobileTouch ? '输入审查意见，点击保存批注…' : '输入审查意见（Enter 保存）…'}
                                         onKeyDown={(e) => {
+                                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                           if (e.key === 'Escape') {
                                             setDraftRange(null);
-                                          } else if (e.key === 'Enter' && draftCommentBody.trim()) {
+                                          } else if (
+                                            e.key === 'Enter' &&
+                                            draftCommentBody.trim() &&
+                                            (isFinePointerDevice() || e.metaKey || e.ctrlKey)
+                                          ) {
+                                            e.preventDefault();
                                             void saveDraftComment();
                                           }
                                         }}

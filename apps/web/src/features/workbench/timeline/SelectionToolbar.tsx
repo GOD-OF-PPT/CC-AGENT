@@ -1,10 +1,12 @@
 import { useEffect, useState, type RefObject } from 'react';
+import { copyTextToClipboard, isFinePointerDevice } from '../../../lib/mobileTouch';
 
 interface SelectionState {
   blockId: string;
   text: string;
   x: number;
   y: number;
+  below: boolean;
 }
 
 export function SelectionToolbar({
@@ -15,7 +17,7 @@ export function SelectionToolbar({
   onCite: (blockId: string, text: string) => void;
 }) {
   const [sel, setSel] = useState<SelectionState | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
 
   useEffect(() => {
     let debounceTimer: number | null = null;
@@ -56,10 +58,16 @@ export function SelectionToolbar({
         setSel(null);
         return;
       }
-      const x = Math.min(Math.max(rect.left + rect.width / 2, 92), window.innerWidth - 92);
-      const y = Math.max(rect.top - 10, 48);
-      setCopied(false);
-      setSel({ blockId, text, x, y });
+      const x = Math.min(Math.max(rect.left + rect.width / 2, 96), window.innerWidth - 96);
+      const isTouch = !isFinePointerDevice();
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      // On touch devices, place toolbar BELOW selection so it doesn't collide with iOS/Android native callout menu
+      const below = isTouch && rect.bottom + 56 < vh;
+      const y = below
+        ? Math.min(rect.bottom + 12, vh - 56)
+        : Math.max(rect.top - 10, 64);
+      setCopyState('idle');
+      setSel({ blockId, text, x, y, below });
     };
 
     const onSelectionChange = () => {
@@ -90,10 +98,11 @@ export function SelectionToolbar({
 
   return (
     <div
-      className="v3-selection-toolbar"
+      className={`v3-selection-toolbar ${sel.below ? 'is-below' : ''}`}
       style={{ left: sel.x, top: sel.y }}
       role="toolbar"
       aria-label="划词快捷操作"
+      onPointerDown={(e) => e.preventDefault()}
       onMouseDown={(e) => e.preventDefault()}
     >
       <button
@@ -110,13 +119,13 @@ export function SelectionToolbar({
       <button
         type="button"
         className="v3-sel-btn"
-        onClick={() => {
-          void navigator.clipboard?.writeText(sel.text);
-          setCopied(true);
-          window.setTimeout(() => setSel(null), 500);
+        onClick={async () => {
+          const ok = await copyTextToClipboard(sel.text);
+          setCopyState(ok ? 'ok' : 'fail');
+          window.setTimeout(() => setSel(null), ok ? 500 : 1200);
         }}
       >
-        {copied ? '已复制' : '复制'}
+        {copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}
       </button>
     </div>
   );

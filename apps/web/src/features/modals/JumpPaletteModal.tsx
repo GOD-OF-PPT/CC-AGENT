@@ -7,7 +7,12 @@ import {
   SearchIcon,
 } from '../../components/ui/icons';
 import { projectsApi, tasksApi, type FileSearchMatch } from '../../lib/api';
-import { attachBackdropTouchLock, attachTouchScrollGuard } from '../../lib/mobileTouch';
+import {
+  attachBackdropTouchLock,
+  attachTouchScrollGuard,
+  isFinePointerDevice,
+  useBackDismiss,
+} from '../../lib/mobileTouch';
 import {
   getNextThemePreset,
   getThemePresetDefinition,
@@ -101,6 +106,8 @@ export function JumpPaletteModal({
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
 
+  useBackDismiss(open, onClose, 'jump-palette');
+
   useEffect(() => {
     if (open) {
       setMode(initialMode);
@@ -108,7 +115,10 @@ export function JumpPaletteModal({
       setQuery('');
       setFileHits([]);
       setSelectedIdx(0);
-      window.setTimeout(() => inputRef.current?.focus(), 10);
+      // Avoid surprising Android soft-keyboard popups / detached iOS focus on touch devices
+      if (isFinePointerDevice()) {
+        window.setTimeout(() => inputRef.current?.focus(), 10);
+      }
     }
   }, [open, initialMode]);
 
@@ -259,12 +269,18 @@ export function JumpPaletteModal({
           : [...matchedThreads, ...matchedFiles, ...matchedActions];
 
     if (qRaw && onStartSessionWithPrompt && (mode !== 'files' || combined.length === 0)) {
-      combined.push({
+      const createEntry: JumpEntry = {
         kind: 'create',
         key: `create:${qRaw}`,
         prompt: qRaw,
         run: () => onStartSessionWithPrompt(qRaw),
-      });
+      };
+      // Promote "start new session with query" to top on touch/mobile so virtual keyboard never hides it
+      if (!isFinePointerDevice()) {
+        combined.unshift(createEntry);
+      } else {
+        combined.push(createEntry);
+      }
     }
 
     return combined;
@@ -378,13 +394,14 @@ export function JumpPaletteModal({
     <div
       ref={backdropRef}
       role="dialog"
+      aria-modal="true"
       aria-label="跳转与命令面板"
-      className="v3-modal-backdrop"
+      className="v3-modal-backdrop v3-jump-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div ref={cardRef} className="v3-modal-card">
+      <div ref={cardRef} className="v3-modal-card v3-jump-card">
         <div className="v3-jump-input-wrap">
           <span style={{ color: 'var(--quiet)', display: 'inline-flex' }}>
             <SearchIcon size={14} />
@@ -392,6 +409,7 @@ export function JumpPaletteModal({
           <input
             ref={inputRef}
             value={query}
+            enterKeyHint="go"
             onChange={(e) => setQuery(e.target.value)}
             placeholder={
               mode === 'files'
@@ -531,11 +549,11 @@ export function JumpPaletteModal({
                       {entry.path}
                     </span>
                     {entry.line && (
-                      <span className="v3-kbd" style={{ color: 'var(--blue)' }}>
+                      <span className="v3-meta-tag" style={{ color: 'var(--blue)' }}>
                         L{entry.line}
                       </span>
                     )}
-                    <span className="v3-kbd">文件</span>
+                    <span className="v3-meta-tag">文件</span>
                   </button>
                 );
               }
@@ -575,7 +593,9 @@ export function JumpPaletteModal({
                     <CommandIcon size={12} />
                   </span>
                   <span style={{ flex: 1 }}>{entry.label}</span>
-                  <span className="v3-kbd">{entry.hint}</span>
+                  <span className={/^[⌘⌥⇧⌃]|^Esc$|^⏎$/.test(entry.hint) ? 'v3-kbd' : 'v3-meta-tag'}>
+                    {entry.hint}
+                  </span>
                 </button>
               );
             })

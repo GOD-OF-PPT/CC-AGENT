@@ -1,7 +1,14 @@
 import type { ApprovalDecisionKind, HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { ChevronRightIcon, CloseIcon, ShieldIcon } from '../../components/ui/icons';
 import { Badge, Button, HarnessBadge } from '../../components/ui/primitives';
+import {
+  attachBackdropTouchLock,
+  attachTouchScrollGuard,
+  isFinePointerDevice,
+  useBackDismiss,
+} from '../../lib/mobileTouch';
 import { QuestionCard } from '../workbench/timeline/StructuredCards';
 import { extractQuestionsFromApproval } from '../workbench/timeline/structuredTools';
 
@@ -200,11 +207,12 @@ export function ApprovalCard({
               size="sm"
               disabled={busy}
               onClick={() => {
-                setShowNote((v) => {
-                  const next = !v;
-                  if (next) window.setTimeout(() => noteInputRef.current?.focus(), 0);
-                  return next;
-                });
+                if (showNote) {
+                  setShowNote(false);
+                } else {
+                  flushSync(() => setShowNote(true));
+                  noteInputRef.current?.focus();
+                }
               }}
             >
               附说明拒绝
@@ -218,9 +226,20 @@ export function ApprovalCard({
                 className="cc-input"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder="输入拒绝原因，将作为指令反馈给 Agent（⌘⏎ 发送）…"
+                placeholder={
+                  isFinePointerDevice()
+                    ? '输入拒绝原因，将作为指令反馈给 Agent（⌘⏎ 发送）…'
+                    : '输入拒绝原因，点击右侧按钮发送…'
+                }
+                enterKeyHint="send"
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && note.trim() && !e.shiftKey) {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (
+                    e.key === 'Enter' &&
+                    note.trim() &&
+                    !e.shiftKey &&
+                    (isFinePointerDevice() || e.metaKey || e.ctrlKey)
+                  ) {
                     e.preventDefault();
                     void act('deny_with_note');
                   }
@@ -256,17 +275,47 @@ export function ApprovalSheet({
   onClose: () => void;
   onDecide: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
 }) {
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+
+  useBackDismiss(Boolean(approval), onClose, 'approval-sheet');
+
+  useEffect(() => {
+    if (!approval) return;
+    const cleanups: Array<() => void> = [];
+    if (backdropRef.current) {
+      cleanups.push(attachBackdropTouchLock(backdropRef.current));
+    }
+    if (panelRef.current) {
+      cleanups.push(
+        attachTouchScrollGuard(panelRef.current, {
+          verticalScrollSelectors: ['.v3-approval-sheet-body', '.v3-approval-code', '.v3-approval-raw-pre'],
+          allowSelfVerticalScroll: true,
+        }),
+      );
+    }
+    return () => {
+      for (const fn of cleanups) fn();
+    };
+  }, [approval]);
+
   if (!approval) return null;
   return (
     <div
+      ref={backdropRef}
       role="dialog"
+      aria-modal="true"
       aria-label="审批弹层"
       className="v3-approval-sheet-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="v3-approval-sheet-panel v3-security-surface" data-security-surface="true">
+      <div
+        ref={panelRef}
+        className="v3-approval-sheet-panel v3-security-surface"
+        data-security-surface="true"
+      >
         <div className="v3-approval-sheet-head">
           <strong style={{ color: 'var(--ink)', fontSize: 14.5 }}>
             {approval.category === 'user_question' ? '回答 Agent 提问' : '确认高危操作'}
@@ -281,15 +330,17 @@ export function ApprovalSheet({
             <CloseIcon size={15} />
           </button>
         </div>
-        <ApprovalCard
-          approval={approval}
-          enableKeyboardShortcuts
-          onDismiss={onClose}
-          onDecide={async (id, d, n) => {
-            await onDecide(id, d, n);
-            onClose();
-          }}
-        />
+        <div className="v3-approval-sheet-body">
+          <ApprovalCard
+            approval={approval}
+            enableKeyboardShortcuts
+            onDismiss={onClose}
+            onDecide={async (id, d, n) => {
+              await onDecide(id, d, n);
+              onClose();
+            }}
+          />
+        </div>
       </div>
     </div>
   );

@@ -825,6 +825,12 @@
   }
 }
 
+.dharma-muyu-root:has(:focus-visible) .dharma-muyu-controls {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
 .dharma-muyu-root.is-reader-open .dharma-muyu-controls {
   opacity: 1;
   transform: translateY(0);
@@ -1402,13 +1408,17 @@
   }
 
   .dharma-muyu-root {
-    right: calc(8px - var(--dharma-drag-x, 0px));
-    bottom: calc(var(--dharma-composer-h, 108px) - 5px - var(--dharma-drag-y, 0px));
+    right: calc(8px + env(safe-area-inset-right, 0px) - var(--dharma-drag-x, 0px));
+    bottom: calc(var(--composer-h, var(--dharma-composer-h, 108px)) + 4px - var(--dharma-drag-y, 0px));
     transform: none !important;
   }
 
   .dharma-muyu-root.is-collapsed {
-    bottom: calc(var(--dharma-composer-h, 108px) - 2px - var(--dharma-drag-y, 0px));
+    bottom: calc(var(--composer-h, var(--dharma-composer-h, 108px)) + 6px - var(--dharma-drag-y, 0px));
+  }
+
+  :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-timeline-inner {
+    padding-bottom: 64px !important;
   }
 
   .dharma-muyu-stage-btn {
@@ -1536,36 +1546,91 @@
 }
 
 @media (hover: none), (pointer: coarse) {
-  .dharma-muyu-stage-btn,
+  /* Allow native vertical timeline scrolling right over the wooden fish until hold-to-drag arms */
+  .dharma-muyu-stage-btn {
+    touch-action: pan-y !important;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .dharma-muyu-root.is-dragging .dharma-muyu-stage-btn {
+    touch-action: none !important;
+  }
+
   .dharma-chapter-seal,
   .dharma-sp-close,
   .dharma-sp-ch-btn,
   .dharma-sp-voice-btn,
   .dharma-sp-chip,
-  .dharma-muyu-ctrl-btn {
+  .dharma-muyu-ctrl-btn,
+  .dharma-muyu-pill {
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
   }
 
-  .dharma-muyu-ctrl-btn {
-    width: 30px;
-    height: 30px;
+  .dharma-muyu-pill {
+    min-height: 44px;
+    padding: 0 12px;
   }
 
+  .dharma-chapter-seal {
+    min-height: 44px;
+    padding: 6px 10px !important;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .dharma-muyu-ctrl-btn,
   .dharma-sp-close {
-    width: 32px;
-    height: 32px;
+    width: 44px;
+    height: 44px;
   }
 
   .dharma-sp-ch-btn {
-    min-height: 30px;
-    font-size: 11px;
+    min-height: 44px;
+    font-size: 12px;
   }
 
   .dharma-sp-chip,
   .dharma-sp-voice-btn {
-    min-height: 32px;
+    min-height: 44px;
   }
+
+  /* Suppress sticky hover lift on touch and add tactile :active feedback */
+  .dharma-chapter-seal:hover,
+  .dharma-muyu-ctrl-btn:hover,
+  .dharma-muyu-pill:hover {
+    transform: none !important;
+  }
+
+  .dharma-muyu-pill:active,
+  .dharma-chapter-seal:active,
+  .dharma-muyu-ctrl-btn:active,
+  .dharma-sp-close:active,
+  .dharma-sp-ch-btn:active,
+  .dharma-sp-chip:active,
+  .dharma-sp-voice-btn:active {
+    background: var(--hover) !important;
+    opacity: 0.88;
+  }
+}
+
+/* Auto-retreat Dharma wooden-fish widget whenever any menu, popover, sheet, modal, drawer, or dock is open */
+html[data-overlay-open='1'] .dharma-muyu-root,
+html[data-kb-open='1'] .dharma-muyu-root,
+body.v3-model-sheet-open .dharma-muyu-root,
+body.v3-mobile-overlay-open .dharma-muyu-root,
+body.v3-mobile-dock-open .dharma-muyu-root,
+.cc-ide-workspace:has(
+    .v3-session-more-menu,
+    .v3-overflow-popover,
+    .cc-composer-popover,
+    .v3-header-popover,
+    .v3-rewind-confirm-pop
+  )
+  .dharma-muyu-root {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
 }
 
 /* Reduced Motion Accessibility */

@@ -1,7 +1,36 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { VISUAL_VIEWPORT_EVENT } from '../../../lib/mobileTouch';
 
 const FOLLOW_THRESHOLD_PX = 48;
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+const INNER_SCROLLABLE_SELECTOR =
+  '.v3-tool-pre, .v3-inline-diff-lines, .cc-md-pre, .cc-md-table-wrap, .v3-text-modal-pre, .v3-mermaid-svg';
+
+export function isInnerScrollableHandlingGesture(
+  target: EventTarget | null,
+  root: HTMLElement,
+  dx: number,
+  dy: number,
+): boolean {
+  const el = target instanceof Element ? target : null;
+  if (!el) return false;
+  const inner = el.closest<HTMLElement>(INNER_SCROLLABLE_SELECTOR);
+  if (!inner || inner === root || !root.contains(inner)) return false;
+
+  const canScrollX = inner.scrollWidth > inner.clientWidth + 2;
+  const canScrollY = inner.scrollHeight > inner.clientHeight + 2;
+
+  // Horizontal pan inside code block / table / diagram should never detach vertical timeline follow
+  if (canScrollX && Math.abs(dx) >= Math.abs(dy)) {
+    return true;
+  }
+  if (canScrollY) {
+    const atTop = inner.scrollTop <= 0 && dy > 0;
+    const atBottom = inner.scrollTop >= inner.scrollHeight - inner.clientHeight - 1 && dy < 0;
+    if (!atTop && !atBottom) return true;
+  }
+  return false;
+}
 
 export function isNearBottom(el: HTMLElement): boolean {
   return el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_THRESHOLD_PX;
@@ -63,6 +92,7 @@ export function useTimelineFollow(params: {
   const prevLastBlockIdRef = useRef<string | null>(lastBlockId);
   const prevMeaningfulIdsRef = useRef<ReadonlyArray<string>>(meaningfulIds ?? []);
   const prevThreadRef = useRef(threadKey);
+  const programmaticJumpUntilRef = useRef<number>(0);
 
   const scrollToBottomNow = useCallback(() => {
     const el = scrollRef.current;
@@ -71,6 +101,7 @@ export function useTimelineFollow(params: {
   }, [scrollRef]);
 
   const detachFollow = useCallback(() => {
+    programmaticJumpUntilRef.current = 0;
     if (followingRef.current) {
       followingRef.current = false;
       setIsFollowing(false);
@@ -84,12 +115,22 @@ export function useTimelineFollow(params: {
     setFirstUnreadBlockId(null);
     const el = scrollRef.current;
     if (!el) return;
+    programmaticJumpUntilRef.current = Date.now() + 750;
     if (typeof el.scrollTo === 'function') {
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     } else {
       el.scrollTop = el.scrollHeight;
     }
-  }, [scrollRef]);
+    window.setTimeout(() => {
+      if (followingRef.current && !suspendFollowRef?.current) {
+        const cur = scrollRef.current;
+        if (cur && !isNearBottom(cur)) {
+          cur.scrollTop = cur.scrollHeight;
+        }
+      }
+      programmaticJumpUntilRef.current = 0;
+    }, 520);
+  }, [scrollRef, suspendFollowRef]);
 
   // Reset follow state and snap synchronously to bottom on thread switch
   useIsomorphicLayoutEffect(() => {
@@ -180,28 +221,44 @@ export function useTimelineFollow(params: {
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    let touchStartX: number | null = null;
     let touchStartY: number | null = null;
     const onWheel = (e: WheelEvent) => {
-      if (e.deltaY < -2) {
+      if (e.deltaY < -2 && !isInnerScrollableHandlingGesture(e.target, el, e.deltaX, -e.deltaY)) {
         detachFollow();
       }
     };
     const onTouchStart = (e: TouchEvent) => {
-      touchStartY = e.touches[0]?.clientY ?? null;
+      const t = e.touches[0];
+      touchStartX = t?.clientX ?? null;
+      touchStartY = t?.clientY ?? null;
     };
     const onTouchMove = (e: TouchEvent) => {
-      if (touchStartY === null) return;
-      const curY = e.touches[0]?.clientY;
-      if (typeof curY === 'number' && curY - touchStartY > 6) {
+      if (touchStartY === null || touchStartX === null) return;
+      const t = e.touches[0];
+      if (!t) return;
+      const dx = t.clientX - touchStartX;
+      const dy = t.clientY - touchStartY;
+      if (isInnerScrollableHandlingGesture(e.target, el, dx, dy)) {
+        return;
+      }
+      if (dy > 8 && Math.abs(dy) > Math.abs(dx)) {
         detachFollow();
       }
     };
     const onTouchEnd = () => {
+      touchStartX = null;
       touchStartY = null;
     };
     const onScroll = () => {
       if (suspendFollowRef?.current) return;
       const near = isNearBottom(el);
+      if (near) {
+        programmaticJumpUntilRef.current = 0;
+      } else if (Date.now() < programmaticJumpUntilRef.current) {
+        // Ignore mid-animation frames during programmatic smooth jumpToBottom
+        return;
+      }
       if (near !== followingRef.current) {
         followingRef.current = near;
         setIsFollowing(near);
@@ -228,18 +285,27 @@ export function useTimelineFollow(params: {
     };
   }, [scrollRef, unreadCount, detachFollow, suspendFollowRef]);
 
-  // Keep pinned to bottom when inner height grows (streaming text / image load)
+  // Keep pinned to bottom when inner height grows OR outer scroll viewport shrinks (Composer grow / keyboard open)
   useEffect(() => {
     const inner = innerRef.current;
-    if (!inner || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
+    const scrollEl = scrollRef.current;
+    const onViewportResize = () => {
       if (followingRef.current && !suspendFollowRef?.current) {
         scrollToBottomNow();
       }
-    });
-    ro.observe(inner);
-    return () => ro.disconnect();
-  }, [innerRef, scrollToBottomNow, suspendFollowRef]);
+    };
+    window.addEventListener(VISUAL_VIEWPORT_EVENT, onViewportResize);
+    if ((!inner && !scrollEl) || typeof ResizeObserver === 'undefined') {
+      return () => window.removeEventListener(VISUAL_VIEWPORT_EVENT, onViewportResize);
+    }
+    const ro = new ResizeObserver(onViewportResize);
+    if (inner) ro.observe(inner);
+    if (scrollEl) ro.observe(scrollEl);
+    return () => {
+      window.removeEventListener(VISUAL_VIEWPORT_EVENT, onViewportResize);
+      ro.disconnect();
+    };
+  }, [innerRef, scrollRef, scrollToBottomNow, suspendFollowRef]);
 
   return {
     isFollowing,

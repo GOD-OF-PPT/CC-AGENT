@@ -1,8 +1,10 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { tasksApi, type TaskDetailResponse } from '../../lib/api';
 import { CloseIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button } from '../../components/ui/primitives';
+import { attachBackdropTouchLock, useBackDismiss } from '../../lib/mobileTouch';
 
 interface DesignGalleryViewProps {
   taskId: string;
@@ -20,6 +22,27 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
   const [error, setError] = useState<string | null>(null);
 
   const previewArt = imageArtifacts.find((a) => a.id === previewId) ?? null;
+  const previewBackdropRef = useRef<HTMLDivElement | null>(null);
+
+  useBackDismiss(Boolean(previewArt), () => setPreviewId(null), 'design-gallery-preview');
+
+  useEffect(() => {
+    if (!previewArt) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setPreviewId(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    const detach = previewBackdropRef.current
+      ? attachBackdropTouchLock(previewBackdropRef.current)
+      : undefined;
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      detach?.();
+    };
+  }, [previewArt]);
 
   async function handleGenerate(overridePrompt?: string) {
     const p = (overridePrompt ?? prompt).trim();
@@ -150,25 +173,21 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
       )}
 
       {/* Fullscreen Preview Dialog aligned with 设计稿全屏预览.png */}
-      {previewArt && (
-        <div
-          role="dialog"
-          aria-label="设计稿全屏预览"
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 92,
-            background: 'rgba(0,0,0,0.72)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 16,
-          }}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setPreviewId(null);
-          }}
-        >
-          <div className="cc-card" style={{ width: '100%', maxWidth: 620, maxHeight: '92vh', overflowY: 'auto', display: 'grid', gap: 12 }}>
+      {previewArt &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={previewBackdropRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="设计稿全屏预览"
+            className="v3-modal-backdrop"
+            style={{ zIndex: 130 }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setPreviewId(null);
+            }}
+          >
+            <div className="v3-modal-card" style={{ maxWidth: 620, maxHeight: 'calc(var(--vvh, 100dvh) - 24px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))', overflowY: 'auto', padding: 14, display: 'grid', gap: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div>
                 <strong style={{ color: 'var(--ink)', fontSize: 15 }}>{previewArt.title}</strong>
@@ -258,8 +277,9 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
               </div>
             </div>
           </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

@@ -1,11 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CloseIcon, FileTextIcon } from '../../../components/ui/icons';
 import { Button } from '../../../components/ui/primitives';
+import {
+  attachBackdropTouchLock,
+  attachTouchScrollGuard,
+  copyTextToClipboard,
+  useBackDismiss,
+} from '../../../lib/mobileTouch';
 
 export interface TextPreviewTarget {
   name: string;
   content: string;
   truncated?: boolean;
+  /** Optional action to convert a text attachment back into inline Composer text */
+  onInsertInline?: () => void;
 }
 
 export function TextPreviewModal({
@@ -15,11 +23,15 @@ export function TextPreviewModal({
   target: TextPreviewTarget | null;
   onClose: () => void;
 }) {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+
+  useBackDismiss(Boolean(target), onClose, 'text-preview-modal');
 
   useEffect(() => {
     if (!target) return;
-    setCopied(false);
+    setCopyState('idle');
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -27,19 +39,33 @@ export function TextPreviewModal({
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    const cleanups: Array<() => void> = [];
+    if (backdropRef.current) cleanups.push(attachBackdropTouchLock(backdropRef.current));
+    if (modalRef.current) {
+      cleanups.push(
+        attachTouchScrollGuard(modalRef.current, {
+          verticalScrollSelectors: ['.v3-text-modal-pre'],
+        }),
+      );
+    }
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      for (const fn of cleanups) fn();
+    };
   }, [target, onClose]);
 
   if (!target) return null;
 
   return (
     <div
+      ref={backdropRef}
       role="dialog"
+      aria-modal="true"
       aria-label={`预览附件：${target.name}`}
       className="v3-text-modal-backdrop"
       onClick={onClose}
     >
-      <div className="v3-text-modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={modalRef} className="v3-text-modal" onClick={(e) => e.stopPropagation()}>
         <div className="v3-text-modal-head">
           <span
             className="mono v3-text-modal-title"
@@ -49,18 +75,31 @@ export function TextPreviewModal({
             <FileTextIcon size={13} />
             <span>{target.name}</span>
           </span>
-          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0, alignItems: 'center' }}>
+            {target.onInsertInline && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  target.onInsertInline?.();
+                  onClose();
+                }}
+              >
+                转为正文插入
+              </Button>
+            )}
             <Button
               type="button"
               size="sm"
               variant="ghost"
-              onClick={() => {
-                void navigator.clipboard?.writeText(target.content);
-                setCopied(true);
-                window.setTimeout(() => setCopied(false), 1400);
+              onClick={async () => {
+                const ok = await copyTextToClipboard(target.content);
+                setCopyState(ok ? 'ok' : 'fail');
+                window.setTimeout(() => setCopyState('idle'), 1600);
               }}
             >
-              {copied ? '已复制' : '复制全文'}
+              {copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制全文'}
             </Button>
             <button
               type="button"

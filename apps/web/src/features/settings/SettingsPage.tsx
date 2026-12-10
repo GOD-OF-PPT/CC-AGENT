@@ -11,6 +11,8 @@ import {
 } from '../../lib/api';
 import { CopyIcon, KeyIcon, RefreshIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
+import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { copyTextToClipboard } from '../../lib/mobileTouch';
 
 const LATEST_HOST_VERSION = '0.3.7';
 
@@ -57,6 +59,8 @@ export function SettingsPage({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [revokeTarget, setRevokeTarget] = useState<HostItem | null>(null);
+  const passkeyDeleteConfirm = useKeyedConfirmArm(3500);
 
   async function loadSecurityData() {
     try {
@@ -197,7 +201,7 @@ export function SettingsPage({
           title="主机配对与设备令牌"
           subtitle="宿主机主动出站 WSS 连接 Cloud，无需内网穿透或公网入站端口"
         >
-          <form onSubmit={handleGeneratePairingCode} style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+          <form onSubmit={handleGeneratePairingCode} className="cc-inline-form-row" style={{ marginBottom: 12 }}>
             <input
               className="cc-input"
               value={labelHint}
@@ -220,7 +224,10 @@ export function SettingsPage({
                 <Button
                   type="button"
                   size="sm"
-                  onClick={() => navigator.clipboard?.writeText(pairingCode.cliCommand)}
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(pairingCode.cliCommand);
+                    setNotice(ok ? '已复制配对命令到剪贴板' : '复制失败，请长按上方命令手动选择');
+                  }}
                 >
                   <CopyIcon size={13} /> 复制配对命令
                 </Button>
@@ -257,7 +264,7 @@ export function SettingsPage({
                         variant="danger"
                         size="sm"
                         disabled={busy}
-                        onClick={() => handleRevokeHost(h)}
+                        onClick={() => setRevokeTarget(h)}
                       >
                         吊销令牌
                       </Button>
@@ -285,13 +292,13 @@ export function SettingsPage({
                           type="button"
                           size="sm"
                           variant="ghost"
-                          onClick={() => {
+                          onClick={async () => {
                             const origin = window.location.origin;
                             const cmd = h.os.toLowerCase().includes('win')
                               ? `$svc = Get-Service -Name 'CC-AGENT-Host' -ErrorAction SilentlyContinue; $exe = (Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); if (-not $exe) { $exe = "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" }; if ($svc) { Stop-Service -Name 'CC-AGENT-Host' -Force -ErrorAction SilentlyContinue }; Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile $exe; if ($svc) { Start-Service -Name 'CC-AGENT-Host' } else { Start-Process $exe -ArgumentList "run" -WindowStyle Hidden }`
                               : `curl -fsSL "${origin}/downloads/cc-host-darwin-${h.arch === 'arm64' ? 'arm64' : 'amd64'}" -o /usr/local/bin/cc-host && chmod +x /usr/local/bin/cc-host`;
-                            navigator.clipboard?.writeText(cmd);
-                            setNotice('已复制一键升级命令到剪贴板');
+                            const ok = await copyTextToClipboard(cmd);
+                            setNotice(ok ? '已复制一键升级命令到剪贴板' : '复制失败，请手动复制升级命令');
                           }}
                         >
                           <CopyIcon size={12} /> 复制一键升级命令
@@ -378,7 +385,7 @@ export function SettingsPage({
           title="Passkey 与认证凭证"
           subtitle="支持在 iPhone / MacBook / Windows 等多设备分别绑定 Passkey"
         >
-          <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+          <div className="cc-inline-form-row" style={{ marginBottom: 12 }}>
             <input
               className="cc-input"
               value={passkeyLabel}
@@ -421,9 +428,9 @@ export function SettingsPage({
                     variant="danger"
                     size="sm"
                     disabled={busy || loginFactorCount <= 1}
-                    onClick={() => handleDeletePasskey(cr.id)}
+                    onClick={() => passkeyDeleteConfirm.trigger(cr.id, () => handleDeletePasskey(cr.id))}
                   >
-                    移除
+                    {passkeyDeleteConfirm.armedKey === cr.id ? '确认移除？' : '移除'}
                   </Button>
                 )}
               </div>
@@ -468,6 +475,25 @@ export function SettingsPage({
           </div>
         </Card>
       </div>
+      <ConfirmModal
+        open={Boolean(revokeTarget)}
+        title="确认吊销宿主机令牌"
+        description={
+          revokeTarget
+            ? `将立即吊销宿主机「${revokeTarget.name}」的设备认证令牌并断开当前连接。`
+            : ''
+        }
+        warning="吊销后无法通过远程恢复连接，必须在该宿主机本机重新运行 cc-host pair 完成配对。"
+        confirmLabel="确认吊销令牌"
+        danger
+        busy={busy}
+        onCancel={() => setRevokeTarget(null)}
+        onConfirm={async () => {
+          const target = revokeTarget;
+          setRevokeTarget(null);
+          if (target) await handleRevokeHost(target);
+        }}
+      />
     </div>
   );
 }

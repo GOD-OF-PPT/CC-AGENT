@@ -8,7 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import type { DharmaVariant } from '../../lib/theme';
-import { attachTouchScrollGuard } from '../../lib/mobileTouch';
+import { attachTouchScrollGuard, useBackDismiss } from '../../lib/mobileTouch';
 import {
   DHARMA_VOICE_ENABLED_KEY,
   DHARMA_VOICE_ID_KEY,
@@ -66,6 +66,8 @@ interface DragOffset {
 
 interface ActiveDragSession {
   pointerId: number;
+  pointerType: string;
+  target: HTMLElement;
   startX: number;
   startY: number;
   originDx: number;
@@ -75,6 +77,8 @@ interface ActiveDragSession {
   minDy: number;
   maxDy: number;
   moved: boolean;
+  armed: boolean;
+  holdTimer: number | null;
 }
 
 interface VariantArtworkSpec {
@@ -309,7 +313,11 @@ export function DharmaWoodenFishWidget({
 }: DharmaWoodenFishWidgetProps) {
   const art = VARIANT_ART[variant];
 
-  const [collapsed, setCollapsed] = useState<boolean>(() => readStoredFlag(DHARMA_COLLAPSED_KEY, false));
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    const defaultMobileCollapsed =
+      typeof window !== 'undefined' && window.innerWidth <= 640;
+    return readStoredFlag(DHARMA_COLLAPSED_KEY, defaultMobileCollapsed);
+  });
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readStoredFlag(DHARMA_SOUND_KEY, false));
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => readStoredFlag(DHARMA_VOICE_ENABLED_KEY, false));
   const [voiceId, setVoiceId] = useState<DharmaVoiceId>(readStoredVoiceId);
@@ -685,6 +693,8 @@ export function DharmaWoodenFishWidget({
     };
   }, [clearBeatTimer, clearStrikePoseTimer, collapsed, effectiveBeatMs, scheduleTimedAutoBeat, stopVoicePlayback]);
 
+  useBackDismiss(readerOpen, () => setReaderOpen(false), 'dharma-sutra-reader');
+
   // Close Sutra Scroll Reader popover on outside click or Escape
   useEffect(() => {
     if (!readerOpen) return;
@@ -729,11 +739,14 @@ export function DharmaWoodenFishWidget({
     };
   }, [clearStrikePoseTimer]);
 
-  // Pointer-event Free Drag handlers (works on desktop mouse + iPhone touch, click-vs-drag safe)
+  // Pointer-event Free Drag handlers (mouse instant; touch press-and-hold 260ms so timeline scroll isn't hijacked)
   const handleDragPointerDown = useCallback((e: ReactPointerEvent<HTMLElement>) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     const rootEl = rootRef.current;
     if (!rootEl) return;
+    if (dragSessionRef.current?.holdTimer) {
+      window.clearTimeout(dragSessionRef.current.holdTimer);
+    }
     const cur = dragOffsetRef.current;
     const bounds = computeDragBounds(rootEl, cur) ?? {
       minDx: -2000,
@@ -741,8 +754,12 @@ export function DharmaWoodenFishWidget({
       minDy: -2000,
       maxDy: 2000,
     };
-    dragSessionRef.current = {
+    const isTouch = e.pointerType === 'touch';
+    const targetEl = e.currentTarget;
+    const session: ActiveDragSession = {
       pointerId: e.pointerId,
+      pointerType: e.pointerType,
+      target: targetEl,
       startX: e.clientX,
       startY: e.clientY,
       originDx: cur.dx,
@@ -752,11 +769,33 @@ export function DharmaWoodenFishWidget({
       minDy: bounds.minDy,
       maxDy: bounds.maxDy,
       moved: false,
+      armed: !isTouch,
+      holdTimer: null,
     };
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // ignore synthetic events without active pointer
+    dragSessionRef.current = session;
+
+    if (isTouch) {
+      session.holdTimer = window.setTimeout(() => {
+        session.holdTimer = null;
+        if (dragSessionRef.current !== session) return;
+        session.armed = true;
+        try {
+          navigator.vibrate?.(10);
+        } catch {
+          // ignore
+        }
+        try {
+          targetEl.setPointerCapture(session.pointerId);
+        } catch {
+          // ignore
+        }
+      }, 260);
+    } else {
+      try {
+        targetEl.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore synthetic events without active pointer
+      }
     }
   }, []);
 
@@ -765,6 +804,17 @@ export function DharmaWoodenFishWidget({
     if (!session || session.pointerId !== e.pointerId) return;
     const deltaX = e.clientX - session.startX;
     const deltaY = e.clientY - session.startY;
+    if (!session.armed) {
+      // Touch moved before hold completed -> yield to native timeline scrolling
+      if (Math.hypot(deltaX, deltaY) > 8) {
+        if (session.holdTimer !== null) {
+          window.clearTimeout(session.holdTimer);
+          session.holdTimer = null;
+        }
+        dragSessionRef.current = null;
+      }
+      return;
+    }
     if (!session.moved) {
       if (Math.hypot(deltaX, deltaY) < DRAG_THRESHOLD_PX) return;
       session.moved = true;
@@ -780,6 +830,10 @@ export function DharmaWoodenFishWidget({
   const finishDragSession = useCallback((e: ReactPointerEvent<HTMLElement>) => {
     const session = dragSessionRef.current;
     if (!session || session.pointerId !== e.pointerId) return;
+    if (session.holdTimer !== null) {
+      window.clearTimeout(session.holdTimer);
+      session.holdTimer = null;
+    }
     dragSessionRef.current = null;
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {

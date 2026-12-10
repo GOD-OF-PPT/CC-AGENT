@@ -279,14 +279,22 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                       <HarnessBadge kind={m.harness} />
                       <code style={{ fontSize: 12 }}>{m.model} · {m.effort}</code>
                     </div>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <Button type="button" size="sm" variant="ghost" disabled={i === 0} onClick={() => reorderFallback(i, i - 1)}>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`上移 ${m.model}`}
+                        disabled={i === 0}
+                        onClick={() => reorderFallback(i, i - 1)}
+                      >
                         ↑
                       </Button>
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
+                        aria-label={`下移 ${m.model}`}
                         disabled={i === fallbackGroup.members.length - 1}
                         onClick={() => reorderFallback(i, i + 1)}
                       >

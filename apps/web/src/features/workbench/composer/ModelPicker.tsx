@@ -7,6 +7,8 @@ import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
   isFinePointerDevice,
+  useBackDismiss,
+  useIsMobileTouch,
 } from '../../../lib/mobileTouch';
 import { formatModelOptionLabel, resolveHarnessModels } from '../../../lib/modelCatalog';
 import { selectHostQuotasByHarness, type ResolvedQuotaDisplay } from '../../../lib/quotaDisplay';
@@ -65,9 +67,8 @@ export function ModelPicker({
   const [browsedHarness, setBrowsedHarness] = useState<HarnessKind>(effectiveHarness);
   const [query, setQuery] = useState('');
   const [highlightIdx, setHighlightIdx] = useState(0);
-  const [isMobileSheet, setIsMobileSheet] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth <= 860 : false,
-  );
+  const [touchMultiMode, setTouchMultiMode] = useState(false);
+  const isMobileSheet = useIsMobileTouch(860);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
@@ -75,13 +76,7 @@ export function ModelPicker({
   const listRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const syncViewport = () => setIsMobileSheet(window.innerWidth <= 860);
-    syncViewport();
-    window.addEventListener('resize', syncViewport);
-    return () => window.removeEventListener('resize', syncViewport);
-  }, []);
+  useBackDismiss(open && isMobileSheet, () => onOpenChange(false), 'model-picker-sheet');
 
   // Keep browsed harness synced whenever popover opens; avoid forcing virtual keyboard on touch devices
   useEffect(() => {
@@ -408,7 +403,7 @@ export function ModelPicker({
                     onPointerEnter={(e) => {
                       if (e.pointerType === 'mouse') setHighlightIdx(idx);
                     }}
-                    onClick={(e) => handlePickRow(m.id, e.shiftKey)}
+                    onClick={(e) => handlePickRow(m.id, e.shiftKey || touchMultiMode)}
                   >
                     <span className="v3-model-row-check mono" aria-hidden="true">
                       {isChecked ? <CheckIcon size={12} /> : null}
@@ -426,18 +421,37 @@ export function ModelPicker({
           <div className="v3-model-footer">
             <span className="v3-model-footer-hint">
               {composerMode === 'new'
-                ? 'Shift+点击可多选并行创建独立 Worktree 会话'
+                ? isMobileSheet
+                  ? touchMultiMode
+                    ? '多选模式：点击模型可勾选并行创建'
+                    : '点击右侧「多选」可并行创建多模型会话'
+                  : 'Shift+点击可多选并行创建独立 Worktree 会话'
                 : '跨引擎选择将通过 Portable Handoff 自动交接'}
             </span>
-            {isMulti && (
-              <button
-                type="button"
-                className="cc-mini-btn"
-                onClick={() => onChangeParallelChoices([])}
-              >
-                清空多选
-              </button>
-            )}
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              {composerMode === 'new' && isMobileSheet && (
+                <button
+                  type="button"
+                  className={`cc-mini-btn ${touchMultiMode ? 'active' : ''}`}
+                  aria-pressed={touchMultiMode}
+                  onClick={() => setTouchMultiMode((v) => !v)}
+                >
+                  {touchMultiMode ? '完成多选' : '多选'}
+                </button>
+              )}
+              {isMulti && (
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  onClick={() => {
+                    onChangeParallelChoices([]);
+                    setTouchMultiMode(false);
+                  }}
+                >
+                  清空多选
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

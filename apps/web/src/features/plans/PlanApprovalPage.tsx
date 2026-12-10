@@ -25,6 +25,7 @@ export function PlanApprovalPage({
 }: PlanApprovalPageProps) {
   const [data, setData] = useState<TaskPlanResponse | null>(null);
   const [steps, setSteps] = useState<PlanStepItem[]>([]);
+  const [depDrafts, setDepDrafts] = useState<Record<number, string>>({});
   const [feedback, setFeedback] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -36,7 +37,13 @@ export function PlanApprovalPage({
     try {
       const res = await tasksApi.getPlan(task.id);
       setData(res);
-      setSteps(res.plan?.steps ?? []);
+      const nextSteps = res.plan?.steps ?? [];
+      setSteps(nextSteps);
+      const drafts: Record<number, string> = {};
+      nextSteps.forEach((st, idx) => {
+        drafts[idx] = st.dependsOn.join(', ');
+      });
+      setDepDrafts(drafts);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载任务计划失败');
     } finally {
@@ -47,6 +54,19 @@ export function PlanApprovalPage({
   useEffect(() => {
     void load();
   }, [load]);
+
+  function parseDependsOn(raw: string, stepNo: number): number[] {
+    const seen = new Set<number>();
+    const out: number[] = [];
+    for (const part of raw.split(/[,，\s]+/)) {
+      const n = Number(part.trim());
+      if (Number.isInteger(n) && n > 0 && n !== stepNo && !seen.has(n)) {
+        seen.add(n);
+        out.push(n);
+      }
+    }
+    return out;
+  }
 
   function updateStep(index: number, patch: Partial<PlanStepItem>) {
     setSteps((prev) => prev.map((st, idx) => (idx === index ? { ...st, ...patch } : st)));
@@ -155,8 +175,8 @@ export function PlanApprovalPage({
           </div>
         </Card>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 2fr) minmax(260px, 1fr)', gap: 14, alignItems: 'start' }}>
-          <div style={{ display: 'grid', gap: 10 }}>
+        <div className="cc-plan-grid">
+          <div style={{ display: 'grid', gap: 10, minWidth: 0 }}>
             {steps.map((st, idx) => {
               const meta = ROLE_META[st.role] ?? ROLE_META.implementer;
               return (
@@ -164,7 +184,7 @@ export function PlanApprovalPage({
                   key={`${st.stepNo}-${idx}`}
                   title={`${String(st.stepNo).padStart(2, '0')} · ${st.title}`}
                   action={
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <span className="cc-role-avatar" style={{ background: meta.bg, color: meta.fg }}>
                         {meta.short}
                       </span>
@@ -186,7 +206,7 @@ export function PlanApprovalPage({
                   }
                 >
                   <div style={{ display: 'grid', gap: 8 }}>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr 1fr', gap: 8 }}>
+                    <div className="cc-step-fields">
                       <label className="cc-field">
                         <span className="cc-label">步骤标题</span>
                         <input
@@ -248,19 +268,28 @@ export function PlanApprovalPage({
                     </label>
 
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--dim)' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, fontSize: 12, color: 'var(--dim)' }}>
                         <span>前置依赖步骤编号 (逗号分隔)：</span>
                         <input
                           className="cc-input mono"
                           disabled={!editable}
-                          style={{ width: 110, height: 28, fontSize: 11.5 }}
-                          value={st.dependsOn.join(',')}
+                          inputMode="text"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          placeholder="如 1, 2"
+                          style={{ width: 132, minHeight: 32 }}
+                          value={depDrafts[idx] ?? st.dependsOn.join(', ')}
                           onChange={(e) => {
-                            const deps = e.target.value
-                              .split(',')
-                              .map((x) => Number(x.trim()))
-                              .filter((n) => Number.isFinite(n) && n > 0 && n !== st.stepNo);
+                            const raw = e.target.value;
+                            setDepDrafts((prev) => ({ ...prev, [idx]: raw }));
+                            const deps = parseDependsOn(raw, st.stepNo);
                             updateStep(idx, { dependsOn: deps });
+                          }}
+                          onBlur={() => {
+                            const deps = parseDependsOn(depDrafts[idx] ?? '', st.stepNo);
+                            updateStep(idx, { dependsOn: deps });
+                            setDepDrafts((prev) => ({ ...prev, [idx]: deps.join(', ') }));
                           }}
                         />
                       </label>

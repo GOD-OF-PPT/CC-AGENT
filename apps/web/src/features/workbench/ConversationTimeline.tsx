@@ -38,6 +38,7 @@ import {
   normalizeLiveToolEvent,
 } from '../../lib/modelCatalog';
 import type { CloudWSClient } from '../../lib/ws';
+import { copyTextToClipboard } from '../../lib/mobileTouch';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
 import { AssistantMessageActions, UserMessageActions } from './timeline/MessageActions';
 import { MessageRail, type MessageRailItem } from './timeline/MessageRail';
@@ -64,7 +65,10 @@ import {
   formatDurationBetween,
 } from './timeline/timelineFormat';
 import { parseFileLineRef, sortEventsChronologically } from './timeline/timelineModel';
-import { useTimelineFollow } from './timeline/useTimelineFollow';
+import {
+  isInnerScrollableHandlingGesture,
+  useTimelineFollow,
+} from './timeline/useTimelineFollow';
 import { extractReasoningHeadline, WorkingStatusRow } from './timeline/WorkingStatusRow';
 
 export type TimelineViewMode = 'showAll' | 'hideSuccessful' | 'hideAll' | 'zen';
@@ -1137,18 +1141,25 @@ function ToolStepRow({
     );
   }
 
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
+
   return (
     <div className={`v3-tool-item ${item.isError ? 'is-error' : ''} ${isQuietWait ? 'is-wait' : ''}`}>
       <button
         type="button"
-        className="v3-tool-row"
-        disabled={!hasBody}
-        onClick={handleToggle}
-        aria-expanded={hasBody ? isExpanded : undefined}
+        className={`v3-tool-row ${!hasBody && summaryExpanded ? 'is-summary-expanded' : ''}`}
+        onClick={() => {
+          if (hasBody) {
+            handleToggle();
+          } else {
+            setSummaryExpanded((v) => !v);
+          }
+        }}
+        aria-expanded={hasBody ? isExpanded : summaryExpanded}
       >
         <ToolCategoryIcon kind={item.kind} category={meta?.category} />
         <span
-          className={`v3-tool-summary ${isCodeSummary ? 'mono' : ''}`}
+          className={`v3-tool-summary ${isCodeSummary ? 'mono' : ''} ${!hasBody && summaryExpanded ? 'is-expanded' : ''}`}
           title={summary}
         >
           {summary}
@@ -1206,10 +1217,12 @@ function ToolStepRow({
                 <button
                   type="button"
                   className="cc-mini-btn"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(displayedOutput);
-                    setDiffCopied(true);
-                    window.setTimeout(() => setDiffCopied(false), 1400);
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(displayedOutput);
+                    if (ok) {
+                      setDiffCopied(true);
+                      window.setTimeout(() => setDiffCopied(false), 1400);
+                    }
                   }}
                 >
                   {diffCopied ? (
@@ -1554,6 +1567,8 @@ export interface ConversationTimelineProps {
   onRequestModelSwitch?: () => void;
   onRunCommandInTerminal?: (command: string) => void;
   onJumpToBlock?: (blockId: string) => void;
+  findOpen?: boolean;
+  onFindOpenChange?: (open: boolean) => void;
   scrollRef?: RefObject<HTMLDivElement | null>;
   feedEndRef?: RefObject<HTMLDivElement | null>;
 }
@@ -1591,10 +1606,20 @@ export function ConversationTimeline({
   onRequestModelSwitch,
   onRunCommandInTerminal,
   onJumpToBlock,
+  findOpen: controlledFindOpen,
+  onFindOpenChange,
   scrollRef: externalScrollRef,
   feedEndRef,
 }: ConversationTimelineProps) {
-  const [findOpen, setFindOpen] = useState(false);
+  const [internalFindOpen, setInternalFindOpen] = useState(false);
+  const findOpen = controlledFindOpen ?? internalFindOpen;
+  const setFindOpen = useCallback(
+    (next: boolean) => {
+      if (onFindOpenChange) onFindOpenChange(next);
+      else setInternalFindOpen(next);
+    },
+    [onFindOpenChange],
+  );
   const [previewTextAtt, setPreviewTextAtt] = useState<TextPreviewTarget | null>(null);
 
   const internalScrollRef = useRef<HTMLDivElement | null>(null);
@@ -1833,16 +1858,25 @@ export function ConversationTimeline({
       }
     };
 
+    let touchStartX: number | null = null;
     const onTouchStart = (e: TouchEvent) => {
-      touchStartY = e.touches[0]?.clientY ?? null;
+      const t = e.touches[0];
+      touchStartX = t?.clientX ?? null;
+      touchStartY = t?.clientY ?? null;
     };
 
     const onTouchMove = (e: TouchEvent) => {
-      if (touchStartY === null) return;
-      const curY = e.touches[0]?.clientY;
+      if (touchStartY === null || touchStartX === null) return;
+      const t = e.touches[0];
+      if (!t) return;
+      const dx = t.clientX - touchStartX;
+      const dy = t.clientY - touchStartY;
+      if (isInnerScrollableHandlingGesture(e.target, el, dx, dy)) {
+        return;
+      }
       if (
-        typeof curY === 'number' &&
-        curY - touchStartY > 24 &&
+        dy > 24 &&
+        Math.abs(dy) > Math.abs(dx) &&
         el.scrollTop <= 2 &&
         hasSettledThreadRef.current &&
         !suspendFollowRef.current &&
@@ -1850,12 +1884,13 @@ export function ConversationTimeline({
         !loadingMoreHistory &&
         !loadLockRef.current
       ) {
-        touchStartY = curY;
+        touchStartY = t.clientY;
         void triggerLoadMore('wheel');
       }
     };
 
     const onTouchEnd = () => {
+      touchStartX = null;
       touchStartY = null;
     };
 
@@ -2297,14 +2332,21 @@ export function ConversationTimeline({
                                 ? '↩'
                                 : '❝';
                         return (
-                          <span
+                          <button
                             key={ch.id}
-                            className={`v3-msg-chip kind-${ch.kind}`}
+                            type="button"
+                            className={`v3-msg-chip clickable kind-${ch.kind}`}
                             title={fullTip}
+                            onClick={() =>
+                              setPreviewTextAtt({
+                                name: ch.label || '上下文引用',
+                                content: fullTip,
+                              })
+                            }
                           >
                             <span>{icon}</span>
                             <span className="v3-msg-chip-lbl">{ch.label}</span>
-                          </span>
+                          </button>
                         );
                       })}
                     </div>

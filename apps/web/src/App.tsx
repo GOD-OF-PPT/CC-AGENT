@@ -63,6 +63,11 @@ import {
   type ThemePreset,
 } from './lib/theme';
 import { WsSupervisor, type WsPhaseSnapshot } from './lib/wsSupervisor';
+import {
+  attachBackdropTouchLock,
+  useBackDismiss,
+  useVisualViewport,
+} from './lib/mobileTouch';
 
 type SecondaryModalView = 'board' | 'automations' | 'workflows' | 'plan' | 'timeline' | 'diff' | null;
 
@@ -199,7 +204,11 @@ export function App() {
     null,
   );
   const [secondaryView, setSecondaryView] = useState<SecondaryModalView>(null);
+  const secondaryBackdropRef = useRef<HTMLDivElement | null>(null);
+  const takeoverBackdropRef = useRef<HTMLDivElement | null>(null);
   const [syncing, setSyncing] = useState(false);
+
+  useVisualViewport();
   const [undoToast, setUndoToast] = useState<UndoToastState | null>(null);
   const undoTimerRef = useRef<number | null>(null);
 
@@ -953,20 +962,84 @@ export function App() {
     [markThreadVisited, updateSelection],
   );
 
-  // Deep-link support from Web Push notifications (/?task=...&approval=...)
-  useEffect(() => {
-    if (!user) return;
+  // Deep-link support from Web Push notifications (/?task=...&approval=...) — consume ONCE and clean URL
+  const deepLinkRef = useRef<{ taskId: string | null; approvalId: string | null; taskConsumed: boolean; approvalConsumed: boolean } | null>(null);
+  if (deepLinkRef.current === null && typeof window !== 'undefined') {
     const sp = new URLSearchParams(window.location.search);
-    const tid = sp.get('task');
-    const aid = sp.get('approval');
-    if (tid) {
-      handleSelectSession({ kind: 'task', id: tid });
+    deepLinkRef.current = {
+      taskId: sp.get('task'),
+      approvalId: sp.get('approval'),
+      taskConsumed: false,
+      approvalConsumed: false,
+    };
+  }
+
+  useEffect(() => {
+    if (!user || !deepLinkRef.current) return;
+    const dl = deepLinkRef.current;
+    let urlDirty = false;
+    if (dl.taskId && !dl.taskConsumed) {
+      dl.taskConsumed = true;
+      handleSelectSession({ kind: 'task', id: dl.taskId });
+      urlDirty = true;
     }
-    if (aid) {
-      const hit = approvals.find((a) => a.id === aid);
+    if (dl.approvalId && !dl.approvalConsumed && approvals.length > 0) {
+      const hit = approvals.find((a) => a.id === dl.approvalId);
+      dl.approvalConsumed = true;
       if (hit) setActiveApproval(hit);
+      urlDirty = true;
+    }
+    if (urlDirty && (!dl.approvalId || dl.approvalConsumed)) {
+      try {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete('task');
+        nextUrl.searchParams.delete('approval');
+        const cleaned =
+          nextUrl.pathname +
+          (nextUrl.searchParams.toString() ? `?${nextUrl.searchParams.toString()}` : '') +
+          nextUrl.hash;
+        window.history.replaceState(window.history.state, '', cleaned);
+      } catch {
+        // ignore
+      }
     }
   }, [user, approvals, handleSelectSession]);
+
+  // Signal global overlay state so Dharma wooden-fish & HostOfflineNotifications yield to active modals
+  const hasGlobalOverlay =
+    jumpOpen ||
+    settingsOpen ||
+    Boolean(secondaryView) ||
+    newTaskOpen ||
+    Boolean(activeApproval) ||
+    Boolean(takeoverConflict);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (hasGlobalOverlay) {
+      document.documentElement.setAttribute('data-overlay-open', '1');
+    } else {
+      document.documentElement.removeAttribute('data-overlay-open');
+    }
+    return () => {
+      document.documentElement.removeAttribute('data-overlay-open');
+    };
+  }, [hasGlobalOverlay]);
+
+  useBackDismiss(Boolean(secondaryView), () => setSecondaryView(null), 'secondary-view');
+  useBackDismiss(Boolean(takeoverConflict), () => {
+    if (!takeoverBusy) setTakeoverConflict(null);
+  }, 'takeover-conflict');
+
+  useEffect(() => {
+    if (!secondaryView || !secondaryBackdropRef.current) return;
+    return attachBackdropTouchLock(secondaryBackdropRef.current);
+  }, [secondaryView]);
+
+  useEffect(() => {
+    if (!takeoverConflict || !takeoverBackdropRef.current) return;
+    return attachBackdropTouchLock(takeoverBackdropRef.current);
+  }, [takeoverConflict]);
 
   const handleRefreshModels = useCallback(
     async (hostId?: string | null, harness?: HarnessKind) => {
@@ -1421,6 +1494,7 @@ export function App() {
           }
           onTogglePinSession={handleTogglePin}
           onToggleSettleSession={handleToggleSettle}
+          onSnoozeSession={handleSnoozeSession}
           worktreeProgressByTask={worktreeProgressByTask}
           onClearWorktreeProgress={(tid) =>
             setWorktreeProgressByTask((prev) => {
@@ -1528,7 +1602,9 @@ export function App() {
       {/* Secondary Views Modal (Kanban Board / Automations / Workflows / Full Diff / Plan / Timeline) */}
       {secondaryView && (
         <div
+          ref={secondaryBackdropRef}
           role="dialog"
+          aria-modal="true"
           aria-label="二级视图"
           className="v3-modal-backdrop"
           onClick={(e) => {
@@ -1537,7 +1613,7 @@ export function App() {
         >
           <div className="v3-modal-card xl">
             <div className="v3-modal-head">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, overflowX: 'auto' }}>
                 {secondaryView === 'board' ||
                 secondaryView === 'automations' ||
                 secondaryView === 'workflows' ? (
@@ -1584,7 +1660,7 @@ export function App() {
                 <CloseIcon size={15} />
               </button>
             </div>
-            <div style={{ flex: 1, overflowY: 'auto', padding: '16px 20px 20px' }}>
+            <div className="v3-secondary-modal-body">
               {secondaryView === 'board' ? (
                 <KanbanBoardPage
                   hosts={hosts}
@@ -1683,7 +1759,9 @@ export function App() {
 
       {takeoverConflict && (
         <div
+          ref={takeoverBackdropRef}
           role="dialog"
+          aria-modal="true"
           aria-label="本地活跃写入冲突警告"
           className="v3-modal-backdrop"
           style={{ zIndex: 150 }}

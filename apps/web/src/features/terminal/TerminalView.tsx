@@ -5,7 +5,14 @@ import '@xterm/xterm/css/xterm.css';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FolderIcon, PlayIcon, RefreshIcon, TerminalIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, StatusDot } from '../../components/ui/primitives';
+import { useConfirmArm } from '../../components/ui/ConfirmArm';
 import type { HostItem } from '../../lib/api';
+import {
+  isFinePointerDevice,
+  useBackDismiss,
+  useIsMobileTouch,
+  VISUAL_VIEWPORT_EVENT,
+} from '../../lib/mobileTouch';
 import type { ThemePreset } from '../../lib/theme';
 import type { CloudWSClient } from '../../lib/ws';
 
@@ -88,6 +95,10 @@ export function TerminalView({
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [queuedCmd, setQueuedCmd] = useState<string | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
+  const isTouch = useIsMobileTouch(860);
+  const disconnectConfirm = useConfirmArm(3500);
+
+  useBackDismiss(fullscreen, () => setFullscreen(false), 'terminal-fullscreen');
 
   const activeHosts = hosts.filter((h) => !h.revokedAt);
   const targetHost = activeHosts.find((h) => h.id === selectedHostId) ?? activeHosts[0] ?? null;
@@ -169,7 +180,9 @@ export function TerminalView({
           rows,
         }),
       );
-      termRef.current?.focus();
+      if (isFinePointerDevice()) {
+        termRef.current?.focus();
+      }
     },
     [resolvedCwd, closeCurrentPty],
   );
@@ -250,7 +263,7 @@ export function TerminalView({
       );
     });
 
-    const resizeObs = new ResizeObserver(() => {
+    const syncFit = () => {
       const el = containerRef.current;
       if (!el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
       try {
@@ -270,10 +283,19 @@ export function TerminalView({
           }),
         );
       }
-    });
+    };
+
+    const resizeObs = new ResizeObserver(syncFit);
     resizeObs.observe(containerRef.current);
 
+    const onVisualViewportChange = () => {
+      syncFit();
+      term.scrollToBottom();
+    };
+    window.addEventListener(VISUAL_VIEWPORT_EVENT, onVisualViewportChange);
+
     return () => {
+      window.removeEventListener(VISUAL_VIEWPORT_EVENT, onVisualViewportChange);
       dataDisposable.dispose();
       resizeObs.disconnect();
       term.dispose();
@@ -324,7 +346,7 @@ export function TerminalView({
   const handleRunQuickCmd = (cmd: string) => {
     if (ptyState === 'open' && activePtyIdRef.current) {
       sendInputText(`${cmd}\r`);
-      termRef.current?.focus();
+      if (isFinePointerDevice()) termRef.current?.focus();
     } else {
       setQueuedCmd(cmd);
       if (targetHost?.online && ws) {
@@ -333,17 +355,37 @@ export function TerminalView({
     }
   };
 
+  function extractRecentTerminalText(maxLines = 24): string {
+    const term = termRef.current;
+    if (!term) return '';
+    const buf = term.buffer?.active;
+    if (!buf) return '';
+    const collected: string[] = [];
+    const total = buf.length;
+    for (let i = total - 1; i >= 0 && collected.length < maxLines; i -= 1) {
+      const line = buf.getLine(i)?.translateToString(true) ?? '';
+      if (line.trim().length > 0 || collected.length > 0) {
+        collected.push(line);
+      }
+    }
+    return collected.reverse().join('\n').trim();
+  }
+
   return (
     <div
-      className="v3-terminal-shell"
+      className={`v3-terminal-shell ${fullscreen ? 'is-fullscreen' : ''}`}
       style={
         fullscreen
           ? {
               position: 'fixed',
               inset: 0,
-              zIndex: 85,
+              zIndex: 125,
               background: 'var(--bg)',
-              padding: 14,
+              height: 'var(--vvh, 100dvh)',
+              paddingTop: 'max(14px, env(safe-area-inset-top, 0px))',
+              paddingRight: 'max(14px, env(safe-area-inset-right, 0px))',
+              paddingBottom: 'max(14px, env(safe-area-inset-bottom, 0px))',
+              paddingLeft: 'max(14px, env(safe-area-inset-left, 0px))',
               display: 'flex',
               flexDirection: 'column',
               gap: 8,
@@ -352,7 +394,7 @@ export function TerminalView({
               display: 'flex',
               flexDirection: 'column',
               gap: 8,
-              height: compact ? '100%' : 'calc(100vh - 96px)',
+              height: compact ? '100%' : 'calc(var(--vvh, 100dvh) - 96px)',
               minHeight: 0,
             }
       }
@@ -394,8 +436,13 @@ export function TerminalView({
             {ptyState === 'open' ? '重开' : '启动终端'}
           </Button>
           {ptyState === 'open' && (
-            <Button type="button" variant="danger" size="sm" onClick={closeCurrentPty}>
-              断开
+            <Button
+              type="button"
+              variant="danger"
+              size="sm"
+              onClick={() => disconnectConfirm.trigger(closeCurrentPty)}
+            >
+              {disconnectConfirm.armed ? '确认断开？' : '断开'}
             </Button>
           )}
           <Button type="button" size="sm" variant="ghost" onClick={() => setFullscreen((v) => !v)}>
@@ -415,17 +462,28 @@ export function TerminalView({
           <button
             type="button"
             className="cc-mini-btn"
-            title="将终端内鼠标选中的输出作为引用 Chip 插入对话框"
+            title={
+              isTouch
+                ? '将终端最近一屏输出作为引用 Chip 插入对话框'
+                : '将终端内鼠标选中的输出作为引用 Chip 插入对话框'
+            }
             onClick={() => {
               const sel = termRef.current?.getSelection()?.trim();
               if (sel) {
                 onQuoteSelection(sel);
+              } else if (isTouch) {
+                const recent = extractRecentTerminalText(24);
+                if (recent) {
+                  onQuoteSelection(recent);
+                } else {
+                  setStatusNote('当前终端暂无可引用的输出内容。');
+                }
               } else {
                 setStatusNote('请先在终端内拖拽选中一段输出文本，再点击引用。');
               }
             }}
           >
-            引用选中输出
+            {isTouch ? '引用最近输出' : '引用选中输出'}
           </button>
         )}
       </div>
@@ -461,7 +519,7 @@ export function TerminalView({
               onClick={() => {
                 sendInputText(`${queuedCmd}\r`);
                 setQueuedCmd(null);
-                termRef.current?.focus();
+                if (isFinePointerDevice()) termRef.current?.focus();
               }}
             >
               <PlayIcon size={11} /> 立即执行 ⏎
@@ -473,7 +531,7 @@ export function TerminalView({
               onClick={() => {
                 sendInputText(queuedCmd);
                 setQueuedCmd(null);
-                termRef.current?.focus();
+                if (isFinePointerDevice()) termRef.current?.focus();
               }}
             >
               仅填入
@@ -518,16 +576,17 @@ export function TerminalView({
           ))}
         </div>
 
-        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }} aria-label="终端快捷控制键">
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }} aria-label="终端快捷控制键">
           {MOBILE_KEYS.map((k) => (
             <Button
               key={k.label}
               type="button"
               size="sm"
               disabled={ptyState !== 'open'}
+              onPointerDown={(e) => e.preventDefault()}
               onClick={() => {
                 sendInputText(k.seq);
-                termRef.current?.focus();
+                if (isFinePointerDevice()) termRef.current?.focus();
               }}
             >
               <span className="mono">{k.label}</span>
@@ -536,9 +595,10 @@ export function TerminalView({
           <Button
             type="button"
             size="sm"
+            onPointerDown={(e) => e.preventDefault()}
             onClick={() => {
               termRef.current?.clear();
-              termRef.current?.focus();
+              if (isFinePointerDevice()) termRef.current?.focus();
             }}
           >
             清屏

@@ -8,6 +8,7 @@ import {
   type UsageSummaryResponse,
 } from '../../lib/api';
 import { Badge, Banner, Button, Card, HarnessBadge } from '../../components/ui/primitives';
+import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 
 interface AutomationsUsagePageProps {
   projects: ProjectItem[];
@@ -27,6 +28,7 @@ export function AutomationsUsagePage({ projects, onOpenTask }: AutomationsUsageP
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const deleteConfirm = useKeyedConfirmArm(3500);
 
   async function refresh() {
     try {
@@ -151,7 +153,7 @@ export function AutomationsUsagePage({ projects, onOpenTask }: AutomationsUsageP
 
       <Card title="新建 Cron 定时自动化" subtitle="例如每日 09:00 检查新 Issue 并创建任务（0 9 * * *）">
         <div style={{ display: 'grid', gap: 10 }}>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 140px', gap: 8 }}>
+          <div className="cc-auto-form-grid">
             <select className="cc-input" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -162,7 +164,7 @@ export function AutomationsUsagePage({ projects, onOpenTask }: AutomationsUsageP
             <input className="cc-input" value={name} onChange={(e) => setName(e.target.value)} placeholder="任务名称（如每日巡检依赖）" />
             <input className="cc-input mono" value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} placeholder="0 9 * * *" />
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 140px', gap: 8 }}>
+          <div className="cc-auto-form-grid">
             <select className="cc-input" value={harness} onChange={(e) => setHarness(e.target.value as HarnessKind)}>
               <option value="codex">Codex</option>
               <option value="claude">Claude Code</option>
@@ -212,7 +214,7 @@ export function AutomationsUsagePage({ projects, onOpenTask }: AutomationsUsageP
                     {a.cronExpr} · {a.harness} · 离线策略：{a.offlinePolicy}
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: 6 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <Button
                     type="button"
                     size="sm"
@@ -235,12 +237,16 @@ export function AutomationsUsagePage({ projects, onOpenTask }: AutomationsUsageP
                     type="button"
                     size="sm"
                     variant="danger"
-                    onClick={async () => {
-                      await automationsApi.delete(a.id);
-                      await refresh();
-                    }}
+                    disabled={busy}
+                    onClick={() =>
+                      deleteConfirm.trigger(a.id, async () => {
+                        await automationsApi.delete(a.id);
+                        setNotice(`已删除定时任务「${a.name}」`);
+                        await refresh();
+                      })
+                    }
                   >
-                    删除
+                    {deleteConfirm.armedKey === a.id ? '确认删除？' : '删除'}
                   </Button>
                 </div>
               </div>

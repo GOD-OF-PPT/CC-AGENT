@@ -11,6 +11,7 @@ import {
   WrapTextIcon,
 } from './icons';
 import { MermaidBlock } from './MermaidBlock';
+import { copyTextToClipboard } from '../../lib/mobileTouch';
 
 export { parseFileLineRef };
 
@@ -370,7 +371,7 @@ function CodeBlock({
   code: string;
   onRunCommandInTerminal?: (command: string) => void;
 }) {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
   const [wrapped, setWrapped] = useState(false);
   const codeLines = code.split('\n');
   const isLong = codeLines.length > 48;
@@ -397,9 +398,11 @@ function CodeBlock({
               </span>
             </>
           ) : (
-            <span className="mono">{lang || 'code'}</span>
+            <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {lang || 'code'}
+            </span>
           )}
-          <span className="cc-md-code-lines">
+          <span className="cc-md-code-lines" style={{ flexShrink: 0 }}>
             {codeLines.length} 行
           </span>
         </div>
@@ -417,6 +420,7 @@ function CodeBlock({
             type="button"
             className={`cc-md-copy ${wrapped ? 'is-active' : ''}`}
             title={wrapped ? '取消自动换行' : '开启自动换行'}
+            aria-label={wrapped ? '取消自动换行' : '开启自动换行'}
             aria-pressed={wrapped}
             onClick={() => setWrapped((v) => !v)}
           >
@@ -437,14 +441,14 @@ function CodeBlock({
             type="button"
             className="cc-md-copy"
             title="复制代码"
-            onClick={() => {
-              void navigator.clipboard?.writeText(code);
-              setCopied(true);
-              window.setTimeout(() => setCopied(false), 1400);
+            onClick={async () => {
+              const ok = await copyTextToClipboard(code);
+              setCopyState(ok ? 'ok' : 'fail');
+              window.setTimeout(() => setCopyState('idle'), 1500);
             }}
           >
-            {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-            <span>{copied ? '已复制' : '复制'}</span>
+            {copyState === 'ok' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+            <span>{copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}</span>
           </button>
         </div>
       </div>
@@ -595,7 +599,7 @@ export function MarkdownContent({
       if (i < lines.length) i++;
       const cleanCode = stripCommonIndent(codeLines, baseIndent).join('\n');
       if (lang.toLowerCase() === 'mermaid') {
-        blocks.push(<MermaidBlock key={`mmd-${blockIdx++}`} code={cleanCode} />);
+        blocks.push(<MermaidBlock key={`mmd-${blockIdx++}`} code={cleanCode} onZoomImage={onZoomImage} />);
       } else {
         blocks.push(
           <CodeBlock
@@ -833,7 +837,7 @@ export function MarkdownContent({
                   <div className="cc-md-nested-codes">
                     {it.codeBlocks.map((cb, cbi) =>
                       cb.lang.toLowerCase() === 'mermaid' ? (
-                        <MermaidBlock key={cbi} code={cb.code} />
+                        <MermaidBlock key={cbi} code={cb.code} onZoomImage={onZoomImage} />
                       ) : (
                         <CodeBlock
                           key={cbi}
