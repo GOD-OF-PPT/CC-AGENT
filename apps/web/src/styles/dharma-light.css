@@ -325,8 +325,10 @@
   background: var(--dharma-bookmark);
 }
 
-:root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-thread-row:hover:not(.selected) {
-  background: rgba(255, 254, 250, 0.58);
+@media (hover: hover) and (pointer: fine) {
+  :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-thread-row:hover:not(.selected) {
+    background: rgba(255, 254, 250, 0.58);
+  }
 }
 
 /* ==========================================================================
@@ -391,6 +393,11 @@
   box-shadow:
     inset 0 0 0 1px rgba(255, 254, 250, 0.94),
     var(--shadow-pod);
+}
+
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-composer-pod:has(.v3-model-popover, .cc-composer-popover, .v3-overflow-popover) {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-composer-pod:focus-within {

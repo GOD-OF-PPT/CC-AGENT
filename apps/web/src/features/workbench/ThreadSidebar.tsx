@@ -418,6 +418,9 @@ export function ThreadSidebar({
         }}
         onDoubleClick={(e) => {
           if (!onRenameSession) return;
+          if (typeof window !== 'undefined' && window.matchMedia?.('(hover: none)').matches) {
+            return;
+          }
           e.stopPropagation();
           startRename(item);
         }}

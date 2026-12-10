@@ -4,6 +4,7 @@ import path from 'node:path';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ModelPicker } from '../../features/workbench/composer/ModelPicker';
 import { AppShell } from './AppShell';
 
 describe('iPhone Safari & mobile responsive layout', () => {
@@ -247,5 +248,231 @@ describe('iPhone Safari & mobile responsive layout', () => {
     act(() => {
       root.unmount();
     });
+  });
+
+  it('prevents iOS Safari double-tap hover traps on sidebar thread rows and enters session on first tap', () => {
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+    const dharmaCss = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8');
+
+    // Hover-reveal of .v3-thread-actions and monochrome .v3-thread-sub must be strictly gated behind fine hover
+    expect(css).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.v3-thread-row:hover \.v3-thread-actions \{/);
+    expect(css).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\[data-theme-preset='monochrome'\] \.v3-thread-row\.is-idle:not\(:hover\):not\(\.selected\)/);
+    expect(css).toMatch(/@media \(hover: none\), \(pointer: coarse\) \{\s*\.v3-thread-actions:not\(\.open\) \{\s*display: none !important;/);
+    expect(dharmaCss).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*:root\[data-theme='light'\]:not\(\[data-theme-preset='monochrome'\]\) \.v3-thread-row:hover:not\(\.selected\)/);
+
+    const onSelectSession = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <AppShell
+          user={{
+            id: 'u1',
+            username: 'gordon',
+            displayName: 'Gordon',
+            preferences: {
+              theme: 'light',
+              defaultCloneRootWindows: 'E:/githome',
+              defaultCloneRootMac: '~/githome',
+              dndEnabled: false,
+              dndStart: '23:00',
+              dndEnd: '08:00',
+            },
+            createdAt: new Date().toISOString(),
+          }}
+          theme="light"
+          themePreset="song_zen"
+          wsSnapshot={{ connected: true, phase: 'connected', rttMs: 42, attempt: 0, degraded: false }}
+          hosts={[]}
+          projects={[]}
+          unifiedSessions={[
+            {
+              key: 'ext:s1',
+              kind: 'external',
+              id: 's1',
+              hostId: 'h1',
+              harness: 'codex',
+              title: 'Mobile Single Tap Thread',
+              subtitle: 'cc-agent',
+              projectId: null,
+              projectLabel: 'cc-agent',
+              status: 'completed',
+              activeWriting: false,
+              pinned: false,
+              pinOrder: 0,
+              unread: false,
+              lifecycleState: 'active',
+              snoozedUntil: null,
+              updatedAt: new Date().toISOString(),
+              originKind: 'external_local',
+            },
+          ]}
+          pendingApprovalCount={0}
+          selectedHostId={null}
+          selection={{ kind: 'new', projectId: null }}
+          onSelectHost={vi.fn()}
+          onSelectSession={onSelectSession}
+          onTogglePin={vi.fn()}
+          onToggleSettle={vi.fn()}
+          onOpenNewTask={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenJumpPalette={vi.fn()}
+          onOpenSecondaryView={vi.fn()}
+          onProbeOrReconnect={vi.fn()}
+          onToggleTheme={vi.fn()}
+          onLogout={vi.fn()}
+        >
+          <div>workspace</div>
+        </AppShell>,
+      );
+    });
+
+    // Expand mobile drawer, tap row once => enters session and auto-closes drawer immediately
+    const expandBtn = container.querySelector('button[aria-label="展开左侧会话轨"]') as HTMLButtonElement;
+    act(() => {
+      expandBtn.click();
+    });
+    const sidebar = container.querySelector('aside.v3-sidebar') as HTMLElement;
+    expect(sidebar.className).not.toContain('collapsed');
+
+    const row = container.querySelector('.v3-thread-row') as HTMLElement;
+    expect(row).toBeTruthy();
+    act(() => {
+      row.click();
+    });
+    expect(onSelectSession).toHaveBeenCalledTimes(1);
+    expect(onSelectSession).toHaveBeenCalledWith({ kind: 'external', id: 's1' });
+    expect(sidebar.className).toContain('collapsed');
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('portals ModelPicker as a mobile bottom sheet with isolated touch scrolling and single-tap selection', () => {
+    const onOpenChange = vi.fn();
+    const onSelectModel = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const manyModels = Array.from({ length: 16 }, (_, i) => ({
+      id: `gpt-5.${i + 1}-codex`,
+      displayName: `GPT-5.${i + 1} Codex`,
+      supportedEfforts: ['medium', 'high'],
+      defaultEffort: 'high',
+      isDefault: i === 0,
+    }));
+
+    act(() => {
+      root.render(
+        <ModelPicker
+          open={true}
+          onOpenChange={onOpenChange}
+          composerMode="new"
+          activeHost={{
+            id: 'h1',
+            name: 'MacStudio',
+            os: 'darwin',
+            arch: 'arm64',
+            version: '0.7.0',
+            online: true,
+            lastSeenAt: new Date().toISOString(),
+            lastAckSeq: 1,
+            metrics: {},
+            clis: [{ kind: 'codex', installed: true, version: '1.0.0' }],
+            cloneRoot: '~/githome',
+            revokedAt: null,
+            createdAt: new Date().toISOString(),
+          }}
+          modelCatalogs={[
+            {
+              hostId: 'h1',
+              harness: 'codex',
+              installed: true,
+              models: manyModels,
+              defaultModel: manyModels[0]!.id,
+              defaultEffort: 'high',
+              source: 'live',
+              probedAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+          ]}
+          effectiveHarness="codex"
+          effectiveModel={manyModels[0]!.id}
+          effectiveEffort="high"
+          pendingCrossHarness={false}
+          parallelChoices={[]}
+          onChangeParallelChoices={vi.fn()}
+          onSelectModel={onSelectModel}
+        />,
+      );
+    });
+
+    // Portaled to document.body (outside container) with backdrop and body scroll-lock class
+    expect(container.querySelector('.v3-model-popover')).toBeNull();
+    const sheet = document.body.querySelector('.v3-model-popover.is-mobile-sheet') as HTMLElement;
+    const backdrop = document.body.querySelector('.v3-model-sheet-backdrop') as HTMLElement;
+    const list = sheet.querySelector('.v3-model-list') as HTMLElement;
+    const header = sheet.querySelector('.v3-model-sheet-head') as HTMLElement;
+    const searchInput = sheet.querySelector('.v3-model-search-input') as HTMLInputElement;
+    expect(sheet).toBeTruthy();
+    expect(backdrop).toBeTruthy();
+    expect(list).toBeTruthy();
+    expect(header).toBeTruthy();
+    expect(document.body.classList.contains('v3-model-sheet-open')).toBe(true);
+    // Does not force-focus search input on touch/mobile open
+    expect(document.activeElement).not.toBe(searchInput);
+
+    // Simulate scrollable list geometry
+    Object.defineProperty(list, 'scrollHeight', { configurable: true, value: 640 });
+    Object.defineProperty(list, 'clientHeight', { configurable: true, value: 240 });
+    list.scrollTop = 100;
+
+    const makeTouchEvent = (type: string, x: number, y: number) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true }) as TouchEvent;
+      Object.defineProperty(ev, 'touches', { value: [{ clientX: x, clientY: y }] });
+      return ev;
+    };
+
+    // Scrolling within middle of model list is ALLOWED (defaultPrevented === false)
+    list.dispatchEvent(makeTouchEvent('touchstart', 180, 400));
+    const innerScroll = makeTouchEvent('touchmove', 180, 360);
+    list.dispatchEvent(innerScroll);
+    expect(innerScroll.defaultPrevented).toBe(false);
+
+    // Overscrolling past top of model list is BLOCKED so background timeline never scrolls
+    list.scrollTop = 0;
+    list.dispatchEvent(makeTouchEvent('touchstart', 180, 400));
+    const topOverscroll = makeTouchEvent('touchmove', 180, 440);
+    list.dispatchEvent(topOverscroll);
+    expect(topOverscroll.defaultPrevented).toBe(true);
+
+    // Touch dragging on non-scrollable sheet header is BLOCKED
+    header.dispatchEvent(makeTouchEvent('touchstart', 180, 320));
+    const headerDrag = makeTouchEvent('touchmove', 180, 360);
+    header.dispatchEvent(headerDrag);
+    expect(headerDrag.defaultPrevented).toBe(true);
+
+    // Touch dragging on backdrop scrim is BLOCKED
+    const backdropDrag = makeTouchEvent('touchmove', 180, 120);
+    backdrop.dispatchEvent(backdropDrag);
+    expect(backdropDrag.defaultPrevented).toBe(true);
+
+    // Selecting a model row fires onSelectModel and closes sheet
+    const rows = Array.from(sheet.querySelectorAll('.v3-model-row')) as HTMLButtonElement[];
+    expect(rows.length).toBe(16);
+    act(() => {
+      rows[3]!.click();
+    });
+    expect(onSelectModel).toHaveBeenCalledWith('codex', 'gpt-5.4-codex', 'high');
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+
+    act(() => {
+      root.unmount();
+    });
+    expect(document.body.classList.contains('v3-model-sheet-open')).toBe(false);
   });
 });
