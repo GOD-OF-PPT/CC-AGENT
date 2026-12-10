@@ -201,7 +201,7 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
     const css = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8');
     expect(css).toContain(":root[data-theme='light']:not([data-theme-preset='monochrome'])");
     expect(css).toContain(":root[data-theme='light'][data-theme-preset='song_zen']");
-    expect(css).toContain('.cc-center-pane:has(.cc-composer-input:focus) .dharma-muyu-root');
+    expect(css).toContain('.cc-ide-workspace:has(.cc-composer-input:focus) .dharma-muyu-root');
 
     const container = document.createElement('div');
     document.body.appendChild(container);

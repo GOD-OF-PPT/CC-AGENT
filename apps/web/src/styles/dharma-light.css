@@ -340,6 +340,10 @@
   box-shadow: var(--shadow-sheet);
 }
 
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-ide-workspace {
+  position: relative;
+}
+
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane {
   background: var(--dharma-center-glow), var(--bg);
 }
@@ -558,9 +562,9 @@
    ========================================================================== */
 .dharma-muyu-root {
   position: absolute;
-  right: calc(18px - var(--dharma-drag-x, 0px));
+  right: calc(16px - var(--dharma-drag-x, 0px));
   bottom: calc(4px - var(--dharma-drag-y, 0px));
-  z-index: 15;
+  z-index: 22;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -571,6 +575,13 @@
     right 220ms cubic-bezier(0.22, 1, 0.36, 1),
     transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 200ms ease;
+}
+
+.dharma-muyu-root.is-tight-corner:not(.is-collapsed) {
+  right: calc(8px - var(--dharma-drag-x, 0px));
+  bottom: calc(4px - var(--dharma-drag-y, 0px));
+  transform: scale(0.84);
+  transform-origin: bottom right;
 }
 
 .dharma-muyu-root.is-dragging {
@@ -1328,29 +1339,15 @@
 /* ==========================================================================
    7. Responsive & iPhone Safari (390x844) Zero-Collision Rules
    ========================================================================== */
-@media (max-width: 1140px) {
-  .dharma-muyu-root:not(.is-collapsed) {
-    right: calc(14px - var(--dharma-drag-x, 0px));
-    bottom: calc(var(--dharma-composer-h, 124px) - 5px - var(--dharma-drag-y, 0px));
-    transform: scale(0.84);
-    transform-origin: bottom right;
-  }
-
-  .dharma-muyu-root.is-collapsed {
-    right: calc(14px - var(--dharma-drag-x, 0px));
-    bottom: calc(var(--dharma-composer-h, 124px) - 2px - var(--dharma-drag-y, 0px));
-  }
-}
-
 @media (max-width: 860px) {
   /* Auto-retreat cleanly when iOS / mobile virtual keyboard opens via composer focus */
-  .cc-center-pane:has(.cc-composer-input:focus) .dharma-muyu-root {
+  .cc-ide-workspace:has(.cc-composer-input:focus) .dharma-muyu-root {
     opacity: 0;
     pointer-events: none;
     transform: translateY(8px) scale(0.8);
   }
 
-  .cc-center-pane:has(.cc-composer-input:focus) .dharma-buddha-backdrop {
+  .cc-ide-workspace:has(.cc-composer-input:focus) .dharma-buddha-backdrop {
     opacity: 0.42;
   }
 }

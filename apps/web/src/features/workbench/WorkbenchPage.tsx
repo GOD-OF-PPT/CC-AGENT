@@ -347,12 +347,14 @@ export function WorkbenchPage({
     return 'normal';
   });
 
-  const [dharmaLiftAboveComposer, setDharmaLiftAboveComposer] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 1300 : false,
-  );
+  const [dharmaCornerMode, setDharmaCornerMode] = useState<'bottom-right' | 'tight-corner' | 'lifted'>(() => {
+    if (typeof window === 'undefined') return 'bottom-right';
+    return window.innerWidth < 940 ? 'lifted' : 'bottom-right';
+  });
   const isDharmaLight = isDharmaLightTheme(theme, themePreset);
   const dharmaVariant = getDharmaVariant(themePreset);
 
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
   const centerPaneRef = useRef<HTMLElement | null>(null);
   const composerAreaRef = useRef<HTMLDivElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
@@ -1939,9 +1941,6 @@ export function WorkbenchPage({
       const next: 'normal' | 'compact' | 'tight' =
         w > 0 && w < 470 ? 'tight' : w > 0 && w < 590 ? 'compact' : 'normal';
       setCenterWidthBand((cur) => (cur === next ? cur : next));
-      // 752px centered composer needs >= 1060px center pane for >= 154px unobstructed right sutra corridor
-      const shouldLift = w > 0 && w < 1060;
-      setDharmaLiftAboveComposer((cur) => (cur === shouldLift ? cur : shouldLift));
     };
     syncBand(el.getBoundingClientRect().width);
     const ro = new ResizeObserver((entries) => {
@@ -1952,14 +1951,38 @@ export function WorkbenchPage({
     return () => ro.disconnect();
   }, []);
 
-  // Measure live composer area height for pixel-accurate lifted Dharma wooden fish placement
+  // Anchor Dharma wooden fish to TRUE bottom-right of the workspace on all desktop/laptop widths
+  // (including when Right Inspector Dock is open), only lifting above composer on narrow mobile/split panes.
   useEffect(() => {
-    const paneEl = centerPaneRef.current;
+    const wsEl = workspaceRef.current;
+    if (!wsEl) return;
+    const syncCorner = (w: number) => {
+      let next: 'bottom-right' | 'tight-corner' | 'lifted' = 'bottom-right';
+      if (!inspectorOpen && w > 0 && w < 940) {
+        next = 'lifted';
+      } else if (!inspectorOpen && w >= 940 && w < 1060) {
+        next = 'tight-corner';
+      }
+      setDharmaCornerMode((cur) => (cur === next ? cur : next));
+    };
+    syncCorner(wsEl.getBoundingClientRect().width);
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect) syncCorner(rect.width);
+    });
+    ro.observe(wsEl);
+    return () => ro.disconnect();
+  }, [inspectorOpen]);
+
+  // Measure live composer area height for narrow/mobile lifted Dharma wooden fish placement
+  useEffect(() => {
+    const wsEl = workspaceRef.current;
     const compEl = composerAreaRef.current;
-    if (!isDharmaLight || !paneEl || !compEl) return;
+    if (!isDharmaLight || !wsEl || !compEl) return;
     const syncComposerH = () => {
       const h = Math.round(compEl.getBoundingClientRect().height);
-      if (h > 0) paneEl.style.setProperty('--dharma-composer-h', `${h}px`);
+      if (h > 0) wsEl.style.setProperty('--dharma-composer-h', `${h}px`);
     };
     syncComposerH();
     if (typeof ResizeObserver === 'undefined') return;
@@ -1967,7 +1990,7 @@ export function WorkbenchPage({
     ro.observe(compEl);
     return () => {
       ro.disconnect();
-      paneEl.style.removeProperty('--dharma-composer-h');
+      wsEl.style.removeProperty('--dharma-composer-h');
     };
   }, [isDharmaLight]);
 
@@ -1982,6 +2005,7 @@ export function WorkbenchPage({
 
   return (
     <div
+      ref={workspaceRef}
       className={`cc-ide-workspace ${inspectorOpen ? '' : 'dock-collapsed'}`}
       style={workspaceStyle}
     >
@@ -2797,12 +2821,6 @@ export function WorkbenchPage({
           onNotice={showTransientNotice}
         />
         </div>
-        {isDharmaLight && (
-          <DharmaWoodenFishWidget
-            variant={dharmaVariant}
-            isCompactPane={dharmaLiftAboveComposer}
-          />
-        )}
       </section>
 
       {/* Mobile Slide-Over Backdrop Scrim for Right Inspector Dock */}
@@ -2850,6 +2868,14 @@ export function WorkbenchPage({
         onOpenTimeline={onOpenTimeline}
         onSelectTask={(tid) => onSelectSession({ kind: 'task', id: tid })}
       />
+
+      {isDharmaLight && (
+        <DharmaWoodenFishWidget
+          variant={dharmaVariant}
+          isCompactPane={dharmaCornerMode === 'lifted'}
+          isTightCorner={dharmaCornerMode === 'tight-corner'}
+        />
+      )}
 
       {/* Full-Screen Image Lightbox Modal */}
       {lightbox && (

@@ -110,8 +110,10 @@ const VARIANT_ART: Record<DharmaVariant, VariantArtworkSpec> = {
 export interface DharmaWoodenFishWidgetProps {
   /** Independent Buddhist aesthetic variant: Scheme A (`dunhuang`) or Scheme B (`song_zen`) */
   variant?: DharmaVariant;
-  /** True when center pane is narrow (e.g. Right Inspector Dock open) so widget lifts cleanly above Composer */
+  /** True when workspace is narrow/mobile so widget lifts cleanly above Composer Send button */
   isCompactPane?: boolean;
+  /** True on 1280px–1366px desktop windows so widget stays anchored at true bottom-right with gentle 0.84 scale */
+  isTightCorner?: boolean;
   /** Optional explicit tempo override in ms (primarily for deterministic tests) */
   beatIntervalMs?: number;
 }
@@ -301,6 +303,7 @@ function computeDragBounds(
 export function DharmaWoodenFishWidget({
   variant = 'dunhuang',
   isCompactPane = false,
+  isTightCorner = false,
   beatIntervalMs,
 }: DharmaWoodenFishWidgetProps) {
   const art = VARIANT_ART[variant];
@@ -939,7 +942,7 @@ export function DharmaWoodenFishWidget({
       <div
         ref={rootRef}
         style={rootStyle}
-        className={`dharma-muyu-root is-collapsed is-variant-${variant} ${isCompactPane ? 'is-lifted' : ''} ${isDragging ? 'is-dragging' : ''} ${isMoved ? 'is-moved' : ''}`}
+        className={`dharma-muyu-root is-collapsed is-variant-${variant} ${isCompactPane ? 'is-lifted' : ''} ${isTightCorner ? 'is-tight-corner' : ''} ${isDragging ? 'is-dragging' : ''} ${isMoved ? 'is-moved' : ''}`}
         data-testid="dharma-wooden-fish-collapsed"
         data-dharma-variant={variant}
       >
@@ -973,7 +976,7 @@ export function DharmaWoodenFishWidget({
     <div
       ref={rootRef}
       style={rootStyle}
-      className={`dharma-muyu-root is-variant-${variant} ${isCompactPane ? 'is-lifted' : ''} ${readerOpen ? 'is-reader-open' : ''} ${isDragging ? 'is-dragging' : ''} ${isMoved ? 'is-moved' : ''} ${isSpeaking ? 'is-speaking' : ''}`}
+      className={`dharma-muyu-root is-variant-${variant} ${isCompactPane ? 'is-lifted' : ''} ${isTightCorner ? 'is-tight-corner' : ''} ${readerOpen ? 'is-reader-open' : ''} ${isDragging ? 'is-dragging' : ''} ${isMoved ? 'is-moved' : ''} ${isSpeaking ? 'is-speaking' : ''}`}
       data-testid="dharma-wooden-fish-widget"
       data-dharma-variant={variant}
       data-dharma-voice={voiceEnabled ? 'on' : 'off'}
