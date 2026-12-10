@@ -208,6 +208,7 @@ export function App() {
     reason: string;
     opts?: {
       initialPrompt?: string;
+      targetHarness?: HarnessKind;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -1232,6 +1233,7 @@ export function App() {
     force = false,
     opts?: {
       initialPrompt?: string;
+      targetHarness?: HarnessKind;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;

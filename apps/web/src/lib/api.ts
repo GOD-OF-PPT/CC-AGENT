@@ -1198,6 +1198,7 @@ export const externalApi = {
       force?: boolean;
       projectId?: string;
       initialPrompt?: string;
+      targetHarness?: HarnessKind;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;

@@ -162,8 +162,7 @@ export function ModelPicker({
     };
   }, [open, isMobileSheet]);
 
-  const availableHarnesses: HarnessKind[] =
-    composerMode === 'external' ? [effectiveHarness] : HARNESS_ORDER;
+  const availableHarnesses: HarnessKind[] = HARNESS_ORDER;
 
   const browsedCatalog = useMemo(
     () =>
@@ -428,9 +427,7 @@ export function ModelPicker({
             <span className="v3-model-footer-hint">
               {composerMode === 'new'
                 ? 'Shift+点击可多选并行创建独立 Worktree 会话'
-                : composerMode === 'task'
-                  ? '跨引擎选择将通过 Portable Handoff 自动交接'
-                  : `来源：${browsedCatalog.source}`}
+                : '跨引擎选择将通过 Portable Handoff 自动交接'}
             </span>
             {isMulti && (
               <button

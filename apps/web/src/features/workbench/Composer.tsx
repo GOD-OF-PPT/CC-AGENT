@@ -518,7 +518,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   // Mod+Shift+V 1s force-inline paste bypass window
   const forceInlinePasteUntilRef = useRef<number>(0);
 
-  // Mid-thread cross-harness switch preview state (task mode only)
+  // Mid-thread cross-harness switch preview state (both task & external sessions)
   const [pendingHarness, setPendingHarness] = useState<HarnessKind | null>(null);
   const [pendingModel, setPendingModel] = useState('');
   const [pendingEffort, setPendingEffort] = useState('');
@@ -530,7 +530,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const isRunning = composerMode === 'task' && activeTask?.status === 'running';
   const pendingCrossHarness = Boolean(
-    composerMode === 'task' && activeTask && pendingHarness && pendingHarness !== activeTask.harness,
+    pendingHarness &&
+      ((composerMode === 'task' && activeTask && pendingHarness !== activeTask.harness) ||
+        (composerMode === 'external' && pendingHarness !== currentHarness)),
   );
   const effectiveHarness: HarnessKind = pendingCrossHarness && pendingHarness ? pendingHarness : currentHarness;
   const effectiveModel = pendingCrossHarness ? pendingModel : currentModel;
@@ -550,7 +552,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setDismissedTriggerKey(null);
     setModelPickerOpen(false);
     setOverflowOpen(false);
-  }, [threadKey, activeTask?.id, activeTask?.harness]);
+  }, [threadKey, activeTask?.id, activeTask?.harness, currentHarness]);
 
   // Auto-grow borderless textarea cleanly (no native resize grabber)
   useEffect(() => {
@@ -1467,8 +1469,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       }
       return;
     }
-    if (composerMode === 'task' && activeTask) {
-      if (nextHarness === activeTask.harness) {
+    if ((composerMode === 'task' && activeTask) || composerMode === 'external') {
+      const baseHarness = composerMode === 'task' && activeTask ? activeTask.harness : currentHarness;
+      if (nextHarness === baseHarness) {
         setPendingHarness(null);
         setPendingModel('');
         setPendingEffort('');
@@ -1480,7 +1483,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       }
       return;
     }
-    // external mode
     onChangeModel(nextModel, nextEffort);
   }
 
@@ -2007,7 +2009,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       )}
 
       {/* Mid-Thread Cross-Harness Portable Handoff Preview Strip (M3 Section 3.4) */}
-      {pendingCrossHarness && pendingHarness && activeTask && (
+      {pendingCrossHarness && pendingHarness && (activeTask || composerMode === 'external') && (
         <div className="v3-handoff-strip" role="status">
           <span className="v3-handoff-text">
             ⇄ 下条指令将通过 <strong>16k 动态预算 Portable Handoff</strong>
@@ -2494,7 +2496,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               disabled={busy}
               onClick={() => void dispatchSubmit('auto')}
             >
-              {busy ? '唤醒续聊中…' : '发送'}
+              {busy
+                ? pendingCrossHarness
+                  ? '跨引擎交接中…'
+                  : '唤醒续聊中…'
+                : pendingCrossHarness
+                  ? '交接并发送'
+                  : '发送'}
             </Button>
           ) : (
             <Button

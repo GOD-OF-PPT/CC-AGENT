@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import {
   createWSFrame,
+  HARNESS_KINDS,
   PERMISSION_LEVELS,
   type AttachmentPayload,
   type ExternalCheckLockCommand,
@@ -11,16 +12,20 @@ import {
   type PermissionLevel,
   type WorktreeFilesCommand,
   type WorktreeReadFileCommand,
+  type WriteHandoffCommand,
   type WSFrame,
 } from '@cc-agent/protocol';
-import { and, desc, eq, isNotNull, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, isNotNull, isNull } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
+import { buildDynamicPortableHandoff } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
 import {
+  artifacts,
+  executorSwitches,
   externalSessions,
   hostEvents,
   hosts,
@@ -516,6 +521,7 @@ const takeoverSchema = z.object({
   force: z.boolean().optional(),
   projectId: z.string().min(1).optional(),
   initialPrompt: z.string().max(200_000).optional(),
+  targetHarness: z.enum(HARNESS_KINDS).optional(),
   model: z.string().max(120).optional(),
   effort: z.string().max(40).optional(),
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
@@ -2719,6 +2725,7 @@ export class ExternalSessionService {
       force?: boolean;
       projectId?: string;
       initialPrompt?: string;
+      targetHarness?: HarnessKind;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -2771,6 +2778,7 @@ export class ExternalSessionService {
       force?: boolean;
       projectId?: string;
       initialPrompt?: string;
+      targetHarness?: HarnessKind;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -2789,14 +2797,25 @@ export class ExternalSessionService {
       .where(eq(externalSessions.id, initialExt.id))
       .limit(1);
     const ext = freshExt ?? initialExt;
-    const harness = ext.harness as HarnessKind;
+    const sourceHarness = ext.harness as HarnessKind;
+    const targetHarness: HarnessKind =
+      opts.targetHarness && opts.targetHarness !== 'pty' ? opts.targetHarness : sourceHarness;
+    const isCrossHarness = targetHarness !== sourceHarness;
+
+    const defaultModels: Record<HarnessKind, { model: string; effort: string }> = {
+      codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
+      claude: { model: 'opus', effort: 'high' },
+      droid: { model: 'claude-opus-4-6', effort: 'high' },
+      antigravity: { model: 'gemini4-carbon', effort: 'high' },
+      pty: { model: '', effort: '' },
+    };
 
     // Idempotent reuse: check for an existing non-archived task (by originExternalId OR legacy sourceRefJson.externalId)
     // BEFORE running external.check_lock so concurrent/follow-up calls never duplicate or trip self-lock.
     const candidateTasks = await this.db
       .select()
       .from(tasks)
-      .where(and(eq(tasks.hostId, ext.hostId), eq(tasks.harness, harness)))
+      .where(eq(tasks.hostId, ext.hostId))
       .orderBy(desc(tasks.updatedAt));
     const existingTask = candidateTasks.find((t) => {
       if (t.archivedAt) return false;
@@ -2819,6 +2838,124 @@ export class ExternalSessionService {
       }
       const followUp = opts.initialPrompt?.trim();
       let sessionId = '';
+      if (isCrossHarness && existingTask.harness !== targetHarness) {
+        const [projRow] = await this.db
+          .select()
+          .from(projects)
+          .where(eq(projects.id, existingTask.projectId))
+          .limit(1);
+        if (!projRow) throw new Error('Project not found');
+        const [recentEvents, priorSessions] = await Promise.all([
+          this.db
+            .select()
+            .from(hostEvents)
+            .where(eq(hostEvents.taskId, existingTask.id))
+            .orderBy(asc(hostEvents.createdAt)),
+          this.db
+            .select()
+            .from(sessions)
+            .where(eq(sessions.taskId, existingTask.id))
+            .orderBy(asc(sessions.startedAt)),
+        ]);
+        const prevSession = priorSessions[priorSessions.length - 1];
+        const nextDefaults = defaultModels[targetHarness] ?? defaultModels.codex;
+        const nextModel = opts.model?.trim() || nextDefaults.model;
+        const nextEffort = opts.effort?.trim() || nextDefaults.effort;
+        const handoff = buildDynamicPortableHandoff({
+          task: existingTask,
+          fromHarness: existingTask.harness,
+          toHarness: targetHarness,
+          targetModel: nextModel,
+          events: recentEvents.map((e) => ({
+            id: e.id,
+            seq: Number(e.seq),
+            sessionId: e.sessionId,
+            eventType: e.eventType,
+            payloadJson: e.payloadJson,
+            createdAt: e.createdAt,
+          })),
+          priorSessions,
+          diffFiles: [],
+          reason: '跨执行器便携接管本地会话',
+          followUpPrompt: followUp,
+        });
+        let wroteHandoffFile = false;
+        if (existingTask.worktreePath) {
+          const writeRes = await this.hub
+            .requestHost<{ path: string }>(
+              existingTask.hostId,
+              createWSFrame<WriteHandoffCommand>('git.write_handoff', {
+                worktreePath: existingTask.worktreePath,
+                content: handoff.markdown,
+              }),
+            )
+            .catch(() => null);
+          wroteHandoffFile = Boolean(writeRes?.path);
+        }
+        const handoffPrompt = wroteHandoffFile
+          ? followUp
+            ? `你正在接手本地会话任务 ${existingTask.id}（由 ${existingTask.harness} 切换至 ${targetHarness}，沿用同一工作目录）。请先阅读 \`.agents/task/handoff.md\`，并直接执行用户的最新指令：\n\n${followUp}`
+            : `你正在接手本地会话任务 ${existingTask.id}（由 ${existingTask.harness} 切换至 ${targetHarness}，沿用同一工作目录）。请先阅读 \`.agents/task/handoff.md\` 了解上下文并继续任务：${existingTask.title}`
+          : followUp
+            ? `以下是此前由 ${existingTask.harness} 执行的上下文交接摘要：\n\n${handoff.markdown.slice(0, 12_000)}\n\n请基于以上上下文直接执行用户的最新指令：\n\n${followUp}`
+            : `以下是此前由 ${existingTask.harness} 执行的上下文交接摘要：\n\n${handoff.markdown.slice(0, 12_000)}\n\n请简述当前进度并准备继续执行。`;
+
+        const newSession = await this.sessionService.startSessionForTask(existingTask, projRow, {
+          harness: targetHarness,
+          model: nextModel,
+          effort: nextEffort,
+          permissionLevel: opts.permissionLevel ?? (existingTask.permissionLevel as PermissionLevel),
+          initialPrompt: handoffPrompt,
+          attachments: opts.attachments,
+          resumeThreadId: handoff.resumeExternalThreadId,
+          parentSessionId: prevSession?.id,
+          handoffSummary: handoff.markdown,
+        });
+        await this.db
+          .update(tasks)
+          .set({
+            harness: targetHarness,
+            model: nextModel,
+            effort: nextEffort,
+            status: 'running',
+            updatedAt: new Date(),
+          })
+          .where(eq(tasks.id, existingTask.id));
+        await this.db.insert(executorSwitches).values({
+          id: `sw_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          taskId: existingTask.id,
+          fromSessionId: prevSession?.id ?? null,
+          toSessionId: newSession.id,
+          fromHarness: existingTask.harness,
+          toHarness: targetHarness,
+          reason: '跨执行器便携接管本地会话',
+          handoffMarkdown: handoff.markdown,
+        });
+        await this.db.insert(artifacts).values({
+          id: `art_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          taskId: existingTask.id,
+          sessionId: newSession.id,
+          kind: 'handoff',
+          title: `交接摘要 (${existingTask.harness} → ${targetHarness} · 便携交接)`,
+          filePath: '.agents/task/handoff.md',
+          mimeType: 'text/markdown',
+          contentText: handoff.markdown,
+          metaJson: {
+            mode: handoff.mode,
+            estimatedTokens: handoff.estimatedTokens,
+            byteLength: handoff.byteLength,
+          },
+        });
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', { taskId: existingTask.id, status: 'running', harness: targetHarness }),
+        );
+        return {
+          taskId: existingTask.id,
+          sessionId: newSession.id,
+          harness: targetHarness,
+          externalThreadId: newSession.externalThreadId || ext.externalId,
+        };
+      }
       if (followUp) {
         const sent = await this.sessionService.sendMessage(
           existingTask,
@@ -2836,7 +2973,7 @@ export class ExternalSessionService {
       return {
         taskId: existingTask.id,
         sessionId,
-        harness,
+        harness: existingTask.harness as HarnessKind,
         externalThreadId: ext.externalId,
       };
     }
@@ -2853,7 +2990,7 @@ export class ExternalSessionService {
       }>(
         ext.hostId,
         createWSFrame<ExternalCheckLockCommand>('external.check_lock', {
-          harness,
+          harness: sourceHarness,
           externalId: ext.externalId,
           cwd: ext.cwd ?? undefined,
         }),
@@ -2932,22 +3069,15 @@ export class ExternalSessionService {
       }
     }
 
-    const defaultModels: Record<HarnessKind, { model: string; effort: string }> = {
-      codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
-      claude: { model: 'opus', effort: 'high' },
-      droid: { model: 'claude-opus-4-6', effort: 'high' },
-      antigravity: { model: 'gemini4-carbon', effort: 'high' },
-      pty: { model: '', effort: '' },
-    };
-    const defaults = defaultModels[harness] ?? defaultModels.codex;
-    let resolvedDetectedModel = detectedModel;
+    const defaults = defaultModels[targetHarness] ?? defaultModels.codex;
+    let resolvedDetectedModel = isCrossHarness ? '' : detectedModel;
     let catalogDefaultModel = '';
     let catalogDefaultEffort = '';
     if (!opts.model?.trim()) {
       const [catRow] = await this.db
         .select()
         .from(modelCatalogs)
-        .where(and(eq(modelCatalogs.hostId, ext.hostId), eq(modelCatalogs.harness, harness)))
+        .where(and(eq(modelCatalogs.hostId, ext.hostId), eq(modelCatalogs.harness, targetHarness)))
         .limit(1);
       const rawCat = Array.isArray(catRow?.modelsJson) ? catRow.modelsJson : [];
       for (const item of rawCat) {
@@ -2995,29 +3125,33 @@ export class ExternalSessionService {
       }
     }
     let chosenModel = opts.model?.trim() || resolvedDetectedModel || catalogDefaultModel || defaults.model;
-    if (harness === 'droid' && chosenModel.toLowerCase() === 'auto') {
+    if (targetHarness === 'droid' && chosenModel.toLowerCase() === 'auto') {
       chosenModel = catalogDefaultModel || defaults.model;
     }
-    const chosenEffort = opts.effort?.trim() || detectedEffort || catalogDefaultEffort || defaults.effort;
+    const chosenEffort =
+      opts.effort?.trim() || (isCrossHarness ? '' : detectedEffort) || catalogDefaultEffort || defaults.effort;
     const chosenPermission: PermissionLevel = opts.permissionLevel ?? 'auto_in_worktree';
 
     const taskId = `t-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
-    const prompt =
-      opts.initialPrompt?.trim() ||
-      `继续本机历史会话 (${harness}:${ext.externalId})。请简述当前进度并准备继续执行。`;
+    const followUpPrompt = opts.initialPrompt?.trim() || '';
+    const baseDescription =
+      followUpPrompt ||
+      (isCrossHarness
+        ? `跨执行器便携接管本地历史会话 (${sourceHarness} → ${targetHarness}, ${ext.externalId})。`
+        : `继续本机历史会话 (${sourceHarness}:${ext.externalId})。请简述当前进度并准备继续执行。`);
 
     await this.db.insert(tasks).values({
       id: taskId,
       projectId: project.id,
       hostId: ext.hostId,
       title: ext.title,
-      description: prompt,
+      description: baseDescription,
       status: 'running',
       mode: 'main_dir',
       branchName: project.defaultBranch || 'main',
       worktreePath: targetCwd,
       baseBranch: project.defaultBranch || 'main',
-      harness,
+      harness: targetHarness,
       model: chosenModel,
       effort: chosenEffort,
       permissionLevel: chosenPermission,
@@ -3029,6 +3163,7 @@ export class ExternalSessionService {
       sourceRefJson: {
         externalSessionId: ext.id,
         externalId: ext.externalId,
+        sourceHarness,
         forced: Boolean(opts.force),
         importedMessages: importedMessages.slice(-CACHED_OFFLINE_MESSAGE_CAP),
         ...(importedHasMore !== undefined ? { importedHasMore } : {}),
@@ -3039,15 +3174,69 @@ export class ExternalSessionService {
 
     const [taskRow] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
 
+    let sessionPrompt = baseDescription;
+    let handoffMarkdown: string | undefined;
+    let handoffMeta: { mode: string; estimatedTokens: number; byteLength: number } | undefined;
+
+    if (isCrossHarness) {
+      const syntheticEvents = importedMessages
+        .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string' && m.text.trim())
+        .map((m, idx) => ({
+          id: `ext_imp_${idx + 1}`,
+          seq: idx + 1,
+          sessionId: null,
+          eventType: 'message',
+          payloadJson: { role: m.role, text: m.text },
+          createdAt: m.timestamp || importedCutoffTimestamp,
+        }));
+      const handoff = buildDynamicPortableHandoff({
+        task: taskRow,
+        fromHarness: sourceHarness,
+        toHarness: targetHarness,
+        targetModel: chosenModel,
+        events: syntheticEvents,
+        priorSessions: [],
+        diffFiles: [],
+        reason: `跨执行器便携接管本地会话 (${sourceHarness} → ${targetHarness})`,
+        followUpPrompt: followUpPrompt || undefined,
+      });
+      handoffMarkdown = handoff.markdown;
+      handoffMeta = {
+        mode: handoff.mode,
+        estimatedTokens: handoff.estimatedTokens,
+        byteLength: handoff.byteLength,
+      };
+      const writeRes = await this.hub
+        .requestHost<{ path: string }>(
+          ext.hostId,
+          createWSFrame<WriteHandoffCommand>('git.write_handoff', {
+            worktreePath: targetCwd,
+            content: handoff.markdown,
+          }),
+        )
+        .catch(() => null);
+      const modeHint = `动态预算便携交接（约 ${handoff.estimatedTokens} / 16000 tokens）`;
+      if (writeRes?.path) {
+        sessionPrompt = followUpPrompt
+          ? `你正在接手本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。请先阅读 \`.agents/task/handoff.md\`，并直接执行用户的最新指令：\n\n${followUpPrompt}`
+          : `你正在接手本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。请先阅读 \`.agents/task/handoff.md\` 了解上下文与当前进度，并准备继续完成任务：${ext.title}`;
+      } else {
+        sessionPrompt = followUpPrompt
+          ? `你正在接手原 ${sourceHarness} 本地历史会话（切换至 ${targetHarness}）。以下是上下文交接摘要：\n\n${handoff.markdown.slice(0, 12_000)}\n\n请基于以上上下文直接执行用户的最新指令：\n\n${followUpPrompt}`
+          : `你正在接手原 ${sourceHarness} 本地历史会话（切换至 ${targetHarness}）。以下是上下文交接摘要：\n\n${handoff.markdown.slice(0, 12_000)}\n\n请简述当前进度并准备继续执行。`;
+      }
+    }
+
     let sessionRow: Awaited<ReturnType<SessionService['startSessionForTask']>>;
     try {
       sessionRow = await this.sessionService.startSessionForTask(taskRow, project, {
-        harness,
+        harness: targetHarness,
         model: chosenModel,
         effort: chosenEffort,
         permissionLevel: chosenPermission,
-        resumeThreadId: ext.externalId,
-        initialPrompt: prompt,
+        resumeThreadId: isCrossHarness ? undefined : ext.externalId,
+        initialPrompt: sessionPrompt,
+        handoffSummary: handoffMarkdown,
         attachments: opts.attachments,
       });
     } catch (err) {
@@ -3055,6 +3244,30 @@ export class ExternalSessionService {
       await this.db.delete(hostEvents).where(eq(hostEvents.taskId, taskId)).catch(() => {});
       await this.db.delete(tasks).where(eq(tasks.id, taskId)).catch(() => {});
       throw err;
+    }
+
+    if (isCrossHarness && handoffMarkdown && handoffMeta) {
+      await this.db.insert(executorSwitches).values({
+        id: `sw_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        taskId,
+        fromSessionId: null,
+        toSessionId: sessionRow.id,
+        fromHarness: sourceHarness,
+        toHarness: targetHarness,
+        reason: `跨执行器便携接管本地会话 (${sourceHarness} → ${targetHarness})`,
+        handoffMarkdown,
+      });
+      await this.db.insert(artifacts).values({
+        id: `art_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        taskId,
+        sessionId: sessionRow.id,
+        kind: 'handoff',
+        title: `交接摘要 (${sourceHarness} → ${targetHarness} · 动态交接)`,
+        filePath: '.agents/task/handoff.md',
+        mimeType: 'text/markdown',
+        contentText: handoffMarkdown,
+        metaJson: handoffMeta,
+      });
     }
 
     await this.db
@@ -3077,7 +3290,9 @@ export class ExternalSessionService {
       detail: {
         taskId,
         sessionId: sessionRow.id,
-        harness,
+        sourceHarness,
+        harness: targetHarness,
+        crossHarness: isCrossHarness,
         externalId: ext.externalId,
         forced: Boolean(opts.force),
       },
@@ -3092,7 +3307,7 @@ export class ExternalSessionService {
     return {
       taskId,
       sessionId: sessionRow.id,
-      harness,
+      harness: targetHarness,
       externalThreadId: sessionRow.externalThreadId || ext.externalId,
     };
   }

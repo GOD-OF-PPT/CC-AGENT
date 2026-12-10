@@ -218,6 +218,7 @@ function isEditableOrModalContext(target: EventTarget | null): boolean {
 
 export interface TakeoverSubmitOptions {
   initialPrompt?: string;
+  targetHarness?: HarnessKind;
   model?: string;
   effort?: string;
   permissionLevel?: PermissionLevel;
@@ -1176,26 +1177,45 @@ export function WorkbenchPage({
       setBusy(true);
       setError(null);
       try {
+        const isCrossHarness = Boolean(
+          opts.targetHarness && opts.targetHarness !== selectedExternal.harness,
+        );
+        const effectiveTargetHarness = isCrossHarness
+          ? (opts.targetHarness as HarnessKind)
+          : selectedExternal.harness;
         const finalPrompt = applyPlanPrefix(
-          formatPromptWithChips(prompt.trim(), chips, selectedExternal.harness),
+          formatPromptWithChips(prompt.trim(), chips, effectiveTargetHarness),
         );
         const resolvedResumeCatalog = resolveHarnessModels(
           modelCatalogs,
           selectedExternal.hostId,
-          selectedExternal.harness,
-          resumeModel,
+          effectiveTargetHarness,
+          isCrossHarness ? opts.targetModel : resumeModel,
         );
         const shouldSendExplicitModel =
+          isCrossHarness ||
           resumeModelTouchedRef.current ||
           Boolean(extPreview?.contextMeta?.detectedModel) ||
           resolvedResumeCatalog.source === 'live_rpc';
+        const chosenModel = isCrossHarness
+          ? (opts.targetModel || resolvedResumeCatalog.defaultModel || undefined)
+          : (shouldSendExplicitModel ? resumeModel : undefined);
+        const chosenEffort = isCrossHarness
+          ? (opts.targetEffort || resolvedResumeCatalog.defaultEffort || undefined)
+          : resumeEffort;
         await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
           initialPrompt: finalPrompt || undefined,
-          model: shouldSendExplicitModel ? resumeModel : undefined,
-          effort: resumeEffort,
+          ...(isCrossHarness ? { targetHarness: effectiveTargetHarness } : {}),
+          model: chosenModel,
+          effort: chosenEffort,
           permissionLevel: resumePerm,
           attachments: stripAttachmentsForApi(),
         });
+        if (isCrossHarness) {
+          showTransientNotice(
+            `已通过 16k Portable Handoff 将本地会话切换至 ${effectiveTargetHarness} 并下发指令`,
+          );
+        }
         setPrompt('');
         clearThreadFullDraft(threadDraftKey);
         setChips([]);
@@ -1296,6 +1316,24 @@ export function WorkbenchPage({
     targetModel: string,
     targetEffort: string,
   ) {
+    if (composerMode === 'external' && selectedExternal) {
+      setBusy(true);
+      setError(null);
+      try {
+        await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
+          targetHarness,
+          model: targetModel || undefined,
+          effort: targetEffort || undefined,
+          permissionLevel: resumePerm,
+        });
+        showTransientNotice(`已通过 Portable Handoff 将本地会话切换至 ${targetHarness}`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '跨执行器切换失败');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     if (!activeTask) return;
     setBusy(true);
     setError(null);
