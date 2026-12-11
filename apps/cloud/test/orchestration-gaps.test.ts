@@ -492,6 +492,31 @@ describe('Orchestration Gap Closures: Workflow+TeamTemplate+LiveCatalog+CustomCh
     expect(childStart.channel?.channelId).toBe(customChannelId);
     expect(childStart.model).toBe('deepseek-reasoner');
 
+    // Wait for parent orchestrator wakeup to receive the child's assistant reply summary
+    const parentWake = await waitFor(async () =>
+      startedSessions.find(
+        (s) => s.taskId === parent.data.id && s.initialPrompt.includes('[SUBTASK_EVENT]'),
+      ),
+    );
+    expect(parentWake.initialPrompt).toContain(`subtaskId=${childId}`);
+    expect(parentWake.initialPrompt).toContain('Done step');
+
+    // wait_result MCP call also returns the child's latest assistant summary
+    const waitRes = await apiJson<{ result?: { structuredContent?: { summary?: string } } }>('/api/mcp', {
+      method: 'POST',
+      body: {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'wait_result',
+          arguments: { taskId: childId, timeoutMs: 500 },
+        },
+      },
+    });
+    expect(waitRes.status).toBe(200);
+    expect(waitRes.data.result?.structuredContent?.summary).toContain('Done step');
+
     // Wake independent read-only Supervisor (also bound to customChannelId)
     const wakeRes = await apiJson<{ ok: boolean; sessionId: string }>(`/api/tasks/${parent.data.id}/supervisor/wake`, {
       method: 'POST',

@@ -16,6 +16,7 @@ import type { AppDb } from '../db/index.js';
 import {
   approvals,
   artifacts,
+  hostEvents,
   hosts,
   modelChannels,
   projects,
@@ -27,9 +28,11 @@ import {
   type TaskPlanRow,
   type TaskRow,
 } from '../db/schema.js';
+import { redactSecrets } from '../external/transcript.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { PushService } from '../push/service.js';
 import type { SessionService } from '../sessions/service.js';
+import { coalesceTaskEventsForWire, sortAndFilterTaskEvents } from '../sessions/wireProjection.js';
 import type { TaskService } from '../tasks/service.js';
 import { STANDARD_ROLES, type StandardRole, type TeamService } from '../teams/routes.js';
 
@@ -67,12 +70,16 @@ export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: {
+    readOnlyHint?: boolean;
+  };
 }
 
 export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'list_agents',
     description: '列出当前宿主机可用 CLI 执行器、实时额度状态及团队模板角色映射。',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: { hostId: { type: 'string' }, teamTemplateId: { type: 'string' } },
@@ -81,6 +88,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'list_hosts',
     description: '列出已配对宿主机在线状态、默认克隆目录及并发配额。',
+    annotations: { readOnlyHint: true },
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -153,7 +161,8 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: 'wait_result',
-    description: '短超时查询或等待子任务状态（上限 10 秒，严禁长阻塞；长任务依赖事件驱动 resume 唤醒）。',
+    description: '短超时查询或等待子任务状态与最新回复摘要（上限 10 秒，严禁长阻塞；长任务依赖事件驱动 resume 唤醒）。',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       required: ['taskId'],
@@ -163,6 +172,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'get_diff',
     description: '获取指定任务隔离 worktree 的结构化 Git Diff 摘要与变更文件。',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       required: ['taskId'],
@@ -172,6 +182,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'get_artifact',
     description: '读取指定任务 `.agents/task/` 下的协作产物文件（如 plan.md、review.md、handoff.md、supervisor.md）。',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       required: ['taskId', 'name'],
@@ -526,12 +537,14 @@ export class McpOrchestrationService {
           }
           await new Promise((r) => setTimeout(r, 150));
         }
+        const latestOutput = await this.getLatestAssistantOutput(targetId, row?.harness, 4000).catch(() => null);
         return {
           taskId: targetId,
           status: row?.status ?? 'unknown',
           branchName: row?.branchName ?? null,
           harness: row?.harness ?? null,
           model: row?.model ?? null,
+          ...(latestOutput ? { summary: latestOutput } : {}),
         };
       }
 
@@ -1236,12 +1249,46 @@ export class McpOrchestrationService {
       }
     }
 
-    // 2. Statelessly wake parent Orchestrator via resume (FR-ORC-10, D39)
+    // 2. Statelessly wake parent Orchestrator via resume (FR-ORC-10, D39),
+    //    attaching the child's latest coalesced assistant reply so read-only subtasks
+    //    (which do not write `.agents/task/*.md` files) still hand back full findings.
+    const childSummary = await this.getLatestAssistantOutput(child.id, child.harness, 3000).catch(() => null);
     const msg =
       `[SUBTASK_EVENT] subtaskId=${child.id} role=${child.role ?? 'worker'} ` +
       `status=${info.status === 'failed' ? 'failed' : 'completed'} title="${child.title}"` +
-      (newlyDispatched.length > 0 ? ` newlyDispatched=${newlyDispatched.join(',')}` : '');
+      (newlyDispatched.length > 0 ? ` newlyDispatched=${newlyDispatched.join(',')}` : '') +
+      (childSummary ? `\n\n## 子任务最终回复摘要\n${childSummary}` : '');
     await this.wakeParentOrchestrator(parent, msg, 'subtask-wakeup').catch(() => {});
+  }
+
+  private async getLatestAssistantOutput(
+    taskId: string,
+    harness?: string,
+    maxChars = 4000,
+  ): Promise<string | null> {
+    const { db } = this.deps;
+    const rawEvents = await db
+      .select()
+      .from(hostEvents)
+      .where(eq(hostEvents.taskId, taskId))
+      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+    if (rawEvents.length === 0) return null;
+
+    const ordered = sortAndFilterTaskEvents(rawEvents, harness);
+    const coalesced = coalesceTaskEventsForWire(ordered);
+    for (let i = coalesced.length - 1; i >= 0; i--) {
+      const ev = coalesced[i];
+      if (ev.eventType !== 'message') continue;
+      const p = ev.payload && typeof ev.payload === 'object'
+        ? (ev.payload as Record<string, unknown>)
+        : null;
+      if (!p || p.role === 'user') continue;
+      const text = typeof p.text === 'string' ? p.text.trim() : '';
+      if (!text) continue;
+      const safe = redactSecrets(text);
+      return safe.length > maxChars ? `${safe.slice(0, maxChars)}\n…(已截断，完整内容请查看子任务 ${taskId})` : safe;
+    }
+    return null;
   }
 
   private async handleSupervisorActionFallback(

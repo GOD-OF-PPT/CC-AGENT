@@ -1460,6 +1460,93 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 		return buildCodexQuestionResponse(msg.Params, res.Note), nil
 	}
 
+	if msg.Method == "mcpServer/elicitation/request" {
+		var ep struct {
+			ServerName string         `json:"serverName"`
+			Server     string         `json:"server"`
+			Mode       string         `json:"mode"`
+			Message    string         `json:"message"`
+			Tool       string         `json:"tool"`
+			ToolName   string         `json:"toolName"`
+			Meta       map[string]any `json:"_meta"`
+		}
+		_ = json.Unmarshal(msg.Params, &ep)
+		srv := strings.TrimSpace(ep.ServerName)
+		if srv == "" {
+			srv = strings.TrimSpace(ep.Server)
+		}
+		tool := strings.TrimSpace(ep.Tool)
+		if tool == "" {
+			tool = strings.TrimSpace(ep.ToolName)
+		}
+		if tool == "" && ep.Meta != nil {
+			for _, k := range []string{"tool_name", "toolName", "mcp_tool_name", "tool"} {
+				if v, ok := ep.Meta[k].(string); ok && strings.TrimSpace(v) != "" {
+					tool = strings.TrimSpace(v)
+					break
+				}
+			}
+		}
+		policyToolName := msg.Method
+		if srv != "" {
+			policyToolName = fmt.Sprintf("mcp__%s__%s", srv, tool)
+		} else if tool != "" {
+			policyToolName = tool
+		}
+
+		elicitResp := func(accept bool) map[string]any {
+			if accept {
+				if strings.EqualFold(strings.TrimSpace(ep.Mode), "url") {
+					return map[string]any{"action": "accept", "content": nil, "_meta": nil}
+				}
+				return map[string]any{"action": "accept", "content": map[string]any{}, "_meta": nil}
+			}
+			return map[string]any{"action": "decline", "content": nil, "_meta": nil}
+		}
+
+		s.mu.Lock()
+		level := s.permLevel
+		s.mu.Unlock()
+
+		if s.cb.EvaluatePolicy != nil {
+			pol := s.cb.EvaluatePolicy(level, s.params.WorktreePath, s.params.SafeCommands, policyToolName, "", "")
+			switch pol.Action {
+			case "allow":
+				return elicitResp(true), nil
+			case "deny":
+				if s.cb.Emit != nil {
+					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
+						"blocked":  true,
+						"category": pol.Category,
+						"message":  pol.Reason,
+						"command":  redact.String(policyToolName),
+					})
+				}
+				return elicitResp(false), nil
+			}
+		}
+
+		if s.cb.RequestApproval == nil {
+			return elicitResp(false), nil
+		}
+		rpcReqID := strings.Trim(string(msg.ID), `"`)
+		title := "Codex 请求执行 MCP 工具"
+		if srv != "" {
+			title = fmt.Sprintf("Codex 请求执行 MCP 工具 (%s)", srv)
+		}
+		res, err := s.cb.RequestApproval(s.ctx, adapters.ApprovalRequest{
+			RPCRequestID: rpcReqID,
+			Category:     "tool_permission",
+			Title:        title,
+			CommandText:  redact.String(strings.TrimSpace(ep.Message)),
+			RawInput:     json.RawMessage(msg.Params),
+		})
+		if err != nil || res.Decision != protocol.ApprovalDecisionKindAllowOnce {
+			return elicitResp(false), nil
+		}
+		return elicitResp(true), nil
+	}
+
 	isLegacy := msg.Method == "execCommandApproval" || msg.Method == "applyPatchApproval"
 	acceptVal := "accept"
 	declineVal := "decline"
@@ -1469,14 +1556,15 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 	}
 
 	var p struct {
-		Command   any    `json:"command"`
-		ParsedCmd string `json:"parsedCmd"`
-		FilePath  string `json:"filePath"`
-		Path      string `json:"path"`
-		Reason    string `json:"reason"`
-		Server    string `json:"server"`
-		Tool      string `json:"tool"`
-		ToolName  string `json:"toolName"`
+		Command    any    `json:"command"`
+		ParsedCmd  string `json:"parsedCmd"`
+		FilePath   string `json:"filePath"`
+		Path       string `json:"path"`
+		Reason     string `json:"reason"`
+		Server     string `json:"server"`
+		ServerName string `json:"serverName"`
+		Tool       string `json:"tool"`
+		ToolName   string `json:"toolName"`
 	}
 	_ = json.Unmarshal(msg.Params, &p)
 
@@ -1499,12 +1587,16 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 	}
 
 	policyToolName := msg.Method
-	if strings.TrimSpace(p.Server) != "" {
+	srvName := strings.TrimSpace(p.ServerName)
+	if srvName == "" {
+		srvName = strings.TrimSpace(p.Server)
+	}
+	if srvName != "" {
 		tName := strings.TrimSpace(p.Tool)
 		if tName == "" {
 			tName = strings.TrimSpace(p.ToolName)
 		}
-		policyToolName = fmt.Sprintf("mcp__%s__%s", strings.TrimSpace(p.Server), tName)
+		policyToolName = fmt.Sprintf("mcp__%s__%s", srvName, tName)
 	} else if strings.TrimSpace(p.ToolName) != "" {
 		policyToolName = strings.TrimSpace(p.ToolName)
 	}

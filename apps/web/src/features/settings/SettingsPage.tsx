@@ -14,7 +14,7 @@ import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../comp
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 
-const LATEST_HOST_VERSION = '0.4.2';
+const LATEST_HOST_VERSION = '0.4.3';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
   return h.os.toLowerCase().includes('win')
@@ -329,7 +329,7 @@ export function SettingsPage({
                   {needsUpgrade && (
                     <div className="cc-host-upgrade-banner">
                       <span className="cc-host-upgrade-text">
-                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（修复 Windows Codex 批处理引号截断与 Droid/ACP MCP 就绪握手竞争，全 CLI 自动注入 cc_agent MCP 编排与只读监督工具）
+                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（修复 Codex Worktree 自动 / 只读监督下 cc_agent MCP 审批协议兼容、Windows Codex 批处理解包与 Droid ACP MCP 就绪握手）
                       </span>
                       <Button
                         type="button"

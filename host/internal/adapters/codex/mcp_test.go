@@ -1,10 +1,14 @@
 package codex
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"cc-agent/host/internal/adapters"
+	"cc-agent/host/internal/policy"
+	"cc-agent/host/internal/protocol"
 	"cc-agent/host/internal/rpc"
 )
 
@@ -41,5 +45,81 @@ func TestApplyCodexMCPConfigKeepsSecretsOutOfCLIArgs(t *testing.T) {
 	}
 	if env.Set["CC_HOST_TOKEN"] != secret || env.Set["CC_TASK_ID"] != "t-555" || env.Set["CC_SESSION_ID"] != "ses-666" {
 		t.Fatalf("expected MCP env vars populated on EnvOverrides.Set, got: %+v", env.Set)
+	}
+}
+
+func TestHandleApprovalRPCMcpServerElicitation(t *testing.T) {
+	for _, level := range []protocol.PermissionLevel{
+		protocol.PermissionLevelReadOnly,
+		protocol.PermissionLevelApproveWrites,
+		protocol.PermissionLevelAutoInWorktree,
+	} {
+		approvalCalled := false
+		s := &codexSession{
+			ctx:       context.Background(),
+			permLevel: level,
+			params:    adapters.StartParams{WorktreePath: "/tmp/wt"},
+			cb: adapters.SessionCallbacks{
+				EvaluatePolicy: policy.Evaluate,
+				RequestApproval: func(context.Context, adapters.ApprovalRequest) (adapters.ApprovalResolution, error) {
+					approvalCalled = true
+					return adapters.ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny}, nil
+				},
+			},
+		}
+
+		// 1. cc_agent MCP tool elicitation must auto-accept with Codex McpServerElicitationRequestResponse shape
+		rawParams, _ := json.Marshal(map[string]any{
+			"threadId":   "thr_1",
+			"turnId":     "turn_1",
+			"serverName": "cc_agent",
+			"mode":       "form",
+			"message":    "Allow cc_agent submit_plan?",
+			"_meta":      map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "submit_plan"},
+		})
+		res, err := s.handleApprovalRPC(rpc.RawMessage{
+			ID:     json.RawMessage(`1`),
+			Method: "mcpServer/elicitation/request",
+			Params: rawParams,
+		})
+		if err != nil {
+			t.Fatalf("level=%s: unexpected error: %v", level, err)
+		}
+		if approvalCalled {
+			t.Fatalf("level=%s: cc_agent elicitation must not prompt manual approval", level)
+		}
+		respMap, ok := res.(map[string]any)
+		if !ok || respMap["action"] != "accept" {
+			t.Fatalf("level=%s: expected action=accept for cc_agent elicitation, got %#v", level, res)
+		}
+		if _, hasContent := respMap["content"]; !hasContent {
+			t.Fatalf("level=%s: expected content key in elicitation response, got %#v", level, res)
+		}
+	}
+
+	// 2. Third-party MCP server elicitation in read_only mode must decline with action="decline"
+	sReadOnly := &codexSession{
+		ctx:       context.Background(),
+		permLevel: protocol.PermissionLevelReadOnly,
+		params:    adapters.StartParams{WorktreePath: "/tmp/wt"},
+		cb:        adapters.SessionCallbacks{EvaluatePolicy: policy.Evaluate},
+	}
+	thirdPartyParams, _ := json.Marshal(map[string]any{
+		"threadId":   "thr_1",
+		"serverName": "other_mcp",
+		"mode":       "form",
+		"message":    "Allow other_mcp write?",
+	})
+	res, err := sReadOnly.handleApprovalRPC(rpc.RawMessage{
+		ID:     json.RawMessage(`2`),
+		Method: "mcpServer/elicitation/request",
+		Params: thirdPartyParams,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	respMap, ok := res.(map[string]any)
+	if !ok || respMap["action"] != "decline" || respMap["content"] != nil {
+		t.Fatalf("expected action=decline content=nil for third-party MCP in read_only, got %#v", res)
 	}
 }
