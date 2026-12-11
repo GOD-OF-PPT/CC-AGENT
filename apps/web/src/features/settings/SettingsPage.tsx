@@ -14,7 +14,13 @@ import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../comp
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 
-const LATEST_HOST_VERSION = '0.3.9';
+const LATEST_HOST_VERSION = '0.4.0';
+
+function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
+  return h.os.toLowerCase().includes('win')
+    ? `$svc = Get-Service -Name 'CC-AGENT-Host' -ErrorAction SilentlyContinue; $hpids = @(Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id); $exe = (Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); if (-not $exe) { $exe = "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" }; $kids = if ($hpids.Count -gt 0) { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $hpids -contains $_.ParentProcessId } | Select-Object -ExpandProperty ProcessId) } else { @() }; if ($svc) { Stop-Service -Name 'CC-AGENT-Host' -Force -ErrorAction SilentlyContinue }; Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; foreach ($k in $kids) { taskkill /F /T /PID $k 2>$null | Out-Null }; Start-Sleep -Seconds 1; New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile $exe; if ($svc) { Start-Service -Name 'CC-AGENT-Host' } else { Start-Process $exe -ArgumentList "run" -WindowStyle Hidden }`
+    : `curl -fsSL "${origin}/downloads/cc-host-darwin-${h.arch === 'arm64' ? 'arm64' : 'amd64'}" -o /usr/local/bin/cc-host && chmod +x /usr/local/bin/cc-host`;
+}
 
 function isHostVersionBelow(current: string, target: string): boolean {
   const parse = (v: string) =>
@@ -264,7 +270,14 @@ export function SettingsPage({
             {hosts.length === 0 ? (
               <div style={{ color: 'var(--dim)', fontSize: 12.5 }}>尚未配对任何宿主机。</div>
             ) : (
-              hosts.map((h) => (
+              hosts.map((h) => {
+                const needsUpgrade = !h.revokedAt && isHostVersionBelow(h.version, LATEST_HOST_VERSION);
+                const handleCopyUpgrade = async () => {
+                  const cmd = buildHostUpgradeCommand(h, window.location.origin);
+                  const ok = await copyTextToClipboard(cmd);
+                  setNotice(ok ? '已复制一键升级命令到剪贴板' : '复制失败，请手动复制升级命令');
+                };
+                return (
                 <div key={h.id} className="cc-host-card">
                   <div className="cc-host-card-head">
                     <div className="cc-host-card-identity">
@@ -275,6 +288,17 @@ export function SettingsPage({
                     </div>
                     {!h.revokedAt && (
                       <div className="cc-host-card-actions">
+                        {!needsUpgrade && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            title={`复制最新 v${LATEST_HOST_VERSION} 宿主机一键升级/重装命令`}
+                            onClick={() => void handleCopyUpgrade()}
+                          >
+                            <CopyIcon size={12} /> 复制升级命令
+                          </Button>
+                        )}
                         {h.online && (h.metrics?.activeSessions ?? 0) > 0 && (
                           <Button
                             type="button"
@@ -302,24 +326,17 @@ export function SettingsPage({
                   <div className="cc-host-card-meta mono">
                     ID: {h.id} · v{h.version} · ack_seq={h.lastAckSeq} · sessions={h.metrics?.activeSessions ?? 0} · clone={h.cloneRoot || '—'}
                   </div>
-                  {!h.revokedAt && isHostVersionBelow(h.version, LATEST_HOST_VERSION) && (
+                  {needsUpgrade && (
                     <div className="cc-host-upgrade-banner">
                       <span className="cc-host-upgrade-text">
-                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（支持 Codex 会话锁空闲自动释放、一键交还本地、Windows 进程树防残留及自定义通道配额识别）
+                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（支持自定义模型渠道桥接与探测、Codex 会话锁空闲自动释放、一键交还本地、Windows 进程树防残留及自定义通道配额识别）
                       </span>
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
                         style={{ flexShrink: 0 }}
-                        onClick={async () => {
-                          const origin = window.location.origin;
-                          const cmd = h.os.toLowerCase().includes('win')
-                            ? `$svc = Get-Service -Name 'CC-AGENT-Host' -ErrorAction SilentlyContinue; $hpids = @(Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id); $exe = (Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); if (-not $exe) { $exe = "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" }; $kids = if ($hpids.Count -gt 0) { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $hpids -contains $_.ParentProcessId } | Select-Object -ExpandProperty ProcessId) } else { @() }; if ($svc) { Stop-Service -Name 'CC-AGENT-Host' -Force -ErrorAction SilentlyContinue }; Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; foreach ($k in $kids) { taskkill /F /T /PID $k 2>$null | Out-Null }; Start-Sleep -Seconds 1; New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile $exe; if ($svc) { Start-Service -Name 'CC-AGENT-Host' } else { Start-Process $exe -ArgumentList "run" -WindowStyle Hidden }`
-                            : `curl -fsSL "${origin}/downloads/cc-host-darwin-${h.arch === 'arm64' ? 'arm64' : 'amd64'}" -o /usr/local/bin/cc-host && chmod +x /usr/local/bin/cc-host`;
-                          const ok = await copyTextToClipboard(cmd);
-                          setNotice(ok ? '已复制一键升级命令到剪贴板' : '复制失败，请手动复制升级命令');
-                        }}
+                        onClick={() => void handleCopyUpgrade()}
                       >
                         <CopyIcon size={12} /> 复制一键升级命令
                       </Button>
@@ -335,7 +352,8 @@ export function SettingsPage({
                     </div>
                   )}
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         </Card>
