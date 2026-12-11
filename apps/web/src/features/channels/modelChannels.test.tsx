@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { HostItem, ModelChannelItem, QuotaStateItem } from '../../lib/api';
+import { modelChannelsApi, type ChannelProbeResult, type HostItem, type ModelChannelItem, type QuotaStateItem } from '../../lib/api';
 import { selectChannelQuotaDisplay, selectHostQuotasByHarness } from '../../lib/quotaDisplay';
 import { ModelPicker } from '../workbench/composer/ModelPicker';
 import { describeChannelRouting, ModelChannelsPanel } from './ModelChannelsPanel';
@@ -310,5 +310,72 @@ describe('Custom Model Channels Web UI & Quota Isolation', () => {
     act(() => {
       root.unmount();
     });
+  });
+
+  it('survives legacy null discoveredModels from host 502 probe without crashing or navigating and wraps long probe errors', async () => {
+    const longCfError =
+      'HTTP 502: {"type":"https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-502/","title":"Error 502","error_name":"origin_bad_gateway"}';
+    const probeSpy = vi.spyOn(modelChannelsApi, 'probe').mockResolvedValue({
+      ok: false,
+      latencyMs: 145,
+      discoveredModels: null as unknown as ChannelProbeResult['discoveredModels'],
+      error: longCfError,
+      executedVia: 'host:hst_mac',
+    });
+    const backSpy = vi.spyOn(window.history, 'back').mockImplementation(() => {});
+
+    const failedChannel: ModelChannelItem = {
+      ...SAMPLE_CHANNELS[0]!,
+      lastProbeOk: false,
+      lastProbeError: longCfError,
+    };
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <ModelChannelsPanel
+          hosts={[SAMPLE_HOST]}
+          channels={[failedChannel]}
+          onChanged={vi.fn()}
+        />,
+      );
+    });
+
+    // Existing card renders long error inside overflow-safe .v3-channel-probe-error
+    const cardErr = container.querySelector('.v3-channel-card .v3-channel-probe-error');
+    expect(cardErr?.textContent).toContain('cloudflare-5xx-errors/error-502');
+
+    // Open Add Channel form, apply preset so Base URL is populated, and click probe button
+    const addBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('+ 添加自定义渠道'),
+    )!;
+    act(() => addBtn.click());
+
+    const presetBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('.v3-channel-preset-chips button'),
+    )[0]!;
+    act(() => presetBtn.click());
+
+    const probeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('测试连接 & 拉取 /models'),
+    )!;
+    await act(async () => {
+      probeBtn.click();
+      await Promise.resolve();
+    });
+
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+    expect(backSpy).not.toHaveBeenCalled();
+    const formErr = container.querySelector('.v3-channel-form-card .v3-channel-probe-error');
+    expect(formErr?.textContent).toContain('探测失败（host:hst_mac）');
+    expect(formErr?.textContent).toContain('origin_bad_gateway');
+
+    act(() => {
+      root.unmount();
+    });
+    vi.restoreAllMocks();
   });
 });

@@ -159,7 +159,7 @@ func Probe(ctx context.Context, cmd protocol.ChannelProbeCommand) protocol.Chann
 	}
 
 	client := &http.Client{Timeout: 15 * time.Second}
-	var discovered []protocol.ModelCatalogEntry
+	discovered := []protocol.ModelCatalogEntry{}
 	var lastModelsErr string
 	modelsHTTPReached := false
 
@@ -194,10 +194,10 @@ func Probe(ctx context.Context, cmd protocol.ChannelProbeCommand) protocol.Chann
 				LatencyMs:         time.Since(start).Milliseconds(),
 				DiscoveredModels:  []protocol.ModelCatalogEntry{},
 				NormalizedBaseUrl: normBase,
-				Error:             redact.String(fmt.Sprintf("鉴权失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))),
+				Error:             redact.String(fmt.Sprintf("鉴权失败 (HTTP %d): %s", resp.StatusCode, compactProbeErrorBody(raw))),
 			}
 		} else {
-			lastModelsErr = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+			lastModelsErr = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, compactProbeErrorBody(raw))
 		}
 	}
 
@@ -232,6 +232,10 @@ func Probe(ctx context.Context, cmd protocol.ChannelProbeCommand) protocol.Chann
 		} else {
 			errMsg = "未能获取模型列表（若该网关不提供 /models 接口，请手动填写一个模型 ID 后点击测试推理）"
 		}
+	}
+
+	if discovered == nil {
+		discovered = []protocol.ModelCatalogEntry{}
 	}
 
 	res := protocol.ChannelProbeReportPayload{
@@ -302,11 +306,25 @@ func runMinimalInferenceProbe(
 	defer resp.Body.Close()
 	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return false, "", fmt.Sprintf("推理测试失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		return false, "", fmt.Sprintf("推理测试失败 (HTTP %d): %s", resp.StatusCode, compactProbeErrorBody(rawResp))
 	}
 	preview := strings.TrimSpace(string(rawResp))
 	if len(preview) > 160 {
 		preview = preview[:160] + "..."
 	}
 	return true, preview, ""
+}
+
+func compactProbeErrorBody(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return "上游未返回错误详情"
+	}
+	// Collapse excessive whitespace/newlines so error banners remain compact
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) > 360 {
+		return string(runes[:360]) + "…"
+	}
+	return s
 }

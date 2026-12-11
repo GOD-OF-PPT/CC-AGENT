@@ -551,6 +551,10 @@ pre,
   border: 1px solid var(--line);
   background: var(--raised);
   color: var(--text);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .cc-banner-error {
@@ -3710,8 +3714,10 @@ pre,
 
 .v3-settings-layout {
   display: flex;
+  min-width: 0;
   min-height: 480px;
   max-height: 74vh;
+  overflow: hidden;
 }
 
 .v3-settings-nav {
@@ -3750,6 +3756,7 @@ pre,
 
 .v3-settings-content {
   flex: 1;
+  overflow-x: hidden;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
@@ -3758,6 +3765,12 @@ pre,
   flex-direction: column;
   gap: 16px;
   min-width: 0;
+}
+
+.v3-settings-models-pane {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
 }
 
 .v3-settings-group-title {
@@ -3781,6 +3794,7 @@ pre,
   gap: 16px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--hair);
+  min-width: 0;
 }
 
 .v3-settings-row:last-child {
@@ -14584,8 +14598,11 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
 
 .v3-channels-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   margin-bottom: 18px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .v3-channels-head {
@@ -14594,6 +14611,12 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.v3-channels-head > div {
+  min-width: 0;
+  flex: 1 1 240px;
 }
 
 .v3-channel-preset-grid {
@@ -14641,7 +14664,10 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
 
 .v3-channel-card-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .v3-channel-card {
@@ -14650,7 +14676,11 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   border: 1px solid var(--hair);
   background: var(--well);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .v3-channel-card.is-disabled {
@@ -14663,6 +14693,7 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .v3-channel-card-title-row {
@@ -14687,7 +14718,23 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   flex-wrap: wrap;
   font-size: 11.5px;
   color: var(--dim);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   word-break: break-all;
+}
+
+.v3-channel-probe-error {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--red);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+  max-height: 96px;
+  overflow-y: auto;
 }
 
 .v3-channel-budget-strip {
@@ -14720,7 +14767,21 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   border: 1px solid var(--line);
   background: var(--surface);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.v3-channel-form-card .cc-field {
+  min-width: 0;
+}
+
+.v3-channel-form-card .cc-input,
+.v3-channel-form-card select {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .v3-channel-form-head {
@@ -14728,18 +14789,21 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .v3-channel-form-grid-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+  min-width: 0;
 }
 
 .v3-channel-form-grid-3 {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
+  min-width: 0;
 }
 
 .v3-channel-routing-banner {
@@ -14753,6 +14817,8 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   border: 1px solid var(--hair);
   font-size: 12px;
   color: var(--dim);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .v3-channel-subbox {
@@ -14760,13 +14826,17 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   border-radius: 8px;
   background: var(--well);
   border: 1px solid var(--hair);
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .v3-channel-header-row {
   display: grid;
-  grid-template-columns: 1fr 1.4fr auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto;
   gap: 6px;
   align-items: center;
+  min-width: 0;
 }
 
 .v3-channel-discovered-box {
@@ -14775,7 +14845,10 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   background: var(--surface);
   border: 1px solid var(--hair);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .v3-channel-discovered-chips {
@@ -14784,6 +14857,13 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   gap: 5px;
   max-height: 132px;
   overflow-y: auto;
+  min-width: 0;
+}
+
+.v3-channel-discovered-chips .cc-mini-btn {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .v3-channel-model-edit-row {
@@ -14795,6 +14875,8 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   border-radius: 7px;
   background: var(--surface);
   border: 1px solid var(--hair);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .v3-channel-price-inputs {

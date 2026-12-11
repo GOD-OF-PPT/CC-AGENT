@@ -739,19 +739,25 @@ export class ModelChannelService {
       report = await this.probeDirectlyFromCloud(cmd);
     }
 
+    const normalizedReport: ChannelProbeReportPayload = {
+      ...report,
+      discoveredModels: Array.isArray(report?.discoveredModels) ? report.discoveredModels : [],
+      ...(report?.error ? { error: report.error.slice(0, 1200) } : {}),
+    };
+
     if (existing) {
       await this.db
         .update(modelChannels)
         .set({
           lastProbedAt: new Date(),
-          lastProbeOk: report.ok,
-          lastProbeError: report.error ?? null,
+          lastProbeOk: normalizedReport.ok,
+          lastProbeError: normalizedReport.error ?? null,
           updatedAt: new Date(),
         })
         .where(eq(modelChannels.id, existing.id));
     }
 
-    return { ...report, executedVia };
+    return { ...normalizedReport, executedVia };
   }
 
   private async probeDirectlyFromCloud(cmd: ChannelProbeCommand): Promise<ChannelProbeReportPayload> {

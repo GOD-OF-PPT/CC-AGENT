@@ -97,8 +97,10 @@ describe('mobile audit systemic primitives & regression tests', () => {
     }
   });
 
-  it('useBackDismiss handles same-tick overlay handoff (Drawer -> Settings) and LIFO stacked dismissal without history race', () => {
+  it('useBackDismiss handles same-tick overlay handoff (Drawer -> Settings) and LIFO stacked dismissal on mobile without history race', () => {
     vi.useFakeTimers();
+    const origInnerW = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
     const pushSpy = vi.spyOn(window.history, 'pushState');
     const backSpy = vi.spyOn(window.history, 'back').mockImplementation(() => {});
 
@@ -138,43 +140,87 @@ describe('mobile audit systemic primitives & regression tests', () => {
     document.body.appendChild(container);
     const root = createRoot(container);
 
-    act(() => root.render(<Harness />));
-    const stateEl = () => container.querySelector('[data-testid="state"]')!.textContent;
+    try {
+      act(() => root.render(<Harness />));
+      const stateEl = () => container.querySelector('[data-testid="state"]')!.textContent;
 
-    // 1. Open drawer
-    act(() => {
-      (container.querySelector('[data-testid="open-drawer"]') as HTMLButtonElement).click();
-    });
-    expect(stateEl()).toBe('d=1,s=0,sh=0');
-    expect(pushSpy).toHaveBeenCalledTimes(1);
+      // 1. Open drawer
+      act(() => {
+        (container.querySelector('[data-testid="open-drawer"]') as HTMLButtonElement).click();
+      });
+      expect(stateEl()).toBe('d=1,s=0,sh=0');
+      expect(pushSpy).toHaveBeenCalledTimes(1);
 
-    // 2. Same-tick handoff: Drawer closes while Settings opens -> NO premature history.back()!
-    act(() => {
-      (container.querySelector('[data-testid="handoff-settings"]') as HTMLButtonElement).click();
-    });
-    act(() => {
-      vi.advanceTimersByTime(100);
-    });
-    expect(stateEl()).toBe('d=0,s=1,sh=0');
-    expect(backSpy).not.toHaveBeenCalled();
+      // 2. Same-tick handoff: Drawer closes while Settings opens -> NO premature history.back()!
+      act(() => {
+        (container.querySelector('[data-testid="handoff-settings"]') as HTMLButtonElement).click();
+      });
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+      expect(stateEl()).toBe('d=0,s=1,sh=0');
+      expect(backSpy).not.toHaveBeenCalled();
 
-    // 3. Open nested sheet on top of Settings -> popstate #1 closes sheet, popstate #2 closes settings
-    act(() => {
-      (container.querySelector('[data-testid="open-sheet"]') as HTMLButtonElement).click();
-    });
-    expect(stateEl()).toBe('d=0,s=1,sh=1');
+      // 3. Open nested sheet on top of Settings -> popstate #1 closes sheet, popstate #2 closes settings
+      act(() => {
+        (container.querySelector('[data-testid="open-sheet"]') as HTMLButtonElement).click();
+      });
+      expect(stateEl()).toBe('d=0,s=1,sh=1');
 
-    act(() => {
-      window.dispatchEvent(new PopStateEvent('popstate'));
-    });
-    expect(stateEl()).toBe('d=0,s=1,sh=0');
+      act(() => {
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+      expect(stateEl()).toBe('d=0,s=1,sh=0');
 
-    act(() => {
-      window.dispatchEvent(new PopStateEvent('popstate'));
-    });
-    expect(stateEl()).toBe('d=0,s=0,sh=0');
+      act(() => {
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+      expect(stateEl()).toBe('d=0,s=0,sh=0');
 
-    act(() => root.unmount());
+      act(() => root.unmount());
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerW });
+    }
+  });
+
+  it('useBackDismiss does NOT mutate desktop browser history on modal open/close/unmount', () => {
+    vi.useFakeTimers();
+    const origInnerW = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
+    const pushSpy = vi.spyOn(window.history, 'pushState');
+    const backSpy = vi.spyOn(window.history, 'back').mockImplementation(() => {});
+
+    function DesktopModal() {
+      const [open, setOpen] = useState(true);
+      useBackDismiss(open, () => setOpen(false), 'desktop-settings');
+      return (
+        <button type="button" data-testid="close-desktop" onClick={() => setOpen(false)}>
+          close
+        </button>
+      );
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => root.render(<DesktopModal />));
+      act(() => {
+        (container.querySelector('[data-testid="close-desktop"]') as HTMLButtonElement).click();
+      });
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+      act(() => root.unmount());
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+      expect(pushSpy).not.toHaveBeenCalled();
+      expect(backSpy).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerW });
+    }
   });
 
   it('copyTextToClipboard falls back cleanly on non-HTTPS contexts and reports genuine copy failure', async () => {

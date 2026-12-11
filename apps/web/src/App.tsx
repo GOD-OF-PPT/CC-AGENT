@@ -1075,9 +1075,10 @@ export function App() {
           preferredHostId,
           verifyInference: false,
         });
-        if (rep.ok && rep.discoveredModels.length > 0 && current) {
+        const discovered = Array.isArray(rep.discoveredModels) ? rep.discoveredModels : [];
+        if (rep.ok && discovered.length > 0 && current) {
           const existingIds = new Set(current.models.map((m) => m.id));
-          const discoveredNew = rep.discoveredModels.filter((m) => !existingIds.has(m.id));
+          const discoveredNew = discovered.filter((m) => !existingIds.has(m.id));
           if (discoveredNew.length > 0) {
             const merged = [
               ...current.models,
@@ -1092,7 +1093,7 @@ export function App() {
         }
         await handleRefreshChannels();
         if (rep.ok) {
-          showToast(`已刷新渠道模型目录（共发现 ${rep.discoveredModels.length} 个模型 · ${rep.latencyMs}ms）`);
+          showToast(`已刷新渠道模型目录（共发现 ${discovered.length} 个模型 · ${rep.latencyMs}ms）`);
         } else {
           showToast(`渠道探测失败：${rep.error || '未知错误'}`);
         }

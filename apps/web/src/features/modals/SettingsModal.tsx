@@ -1,6 +1,7 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useRef, useState } from 'react';
 import { CheckIcon, CloseIcon } from '../../components/ui/icons';
+import { ErrorBoundary } from '../../components/ui/ErrorBoundary';
 import { Button } from '../../components/ui/primitives';
 import { attachBackdropTouchLock, useBackDismiss } from '../../lib/mobileTouch';
 import {
@@ -172,6 +173,7 @@ export function SettingsModal({
           </nav>
 
           <div className="v3-settings-content">
+            <ErrorBoundary resetKey={tab} scopeLabel="设置面板">
             {tab === 'hosts' && (
               <>
                 <div>
@@ -310,7 +312,7 @@ export function SettingsModal({
             )}
 
             {tab === 'models' && (
-              <div>
+              <div className="v3-settings-models-pane">
                 <ModelChannelsPanel
                   hosts={hosts}
                   channels={modelChannels}
@@ -322,7 +324,10 @@ export function SettingsModal({
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 8,
                     marginBottom: 8,
+                    minWidth: 0,
                   }}
                 >
                   <div className="v3-settings-group-title" style={{ margin: 0 }}>
@@ -347,8 +352,8 @@ export function SettingsModal({
                       const hostName = hosts.find((h) => h.id === cat.hostId)?.name ?? cat.hostId;
                       return (
                         <div key={`${cat.hostId}:${cat.harness}`} className="v3-settings-row">
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontWeight: 500, color: 'var(--ink)' }}>
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontWeight: 500, color: 'var(--ink)', overflowWrap: 'anywhere' }}>
                               {cat.harness.toUpperCase()} · <span className="mono">{hostName}</span>
                             </div>
                             <div
@@ -358,7 +363,8 @@ export function SettingsModal({
                                 color: 'var(--quiet)',
                                 marginTop: 2,
                                 overflow: 'hidden',
-                                textOverflow: 'ellipsis',
+                                overflowWrap: 'anywhere',
+                                wordBreak: 'break-word',
                               }}
                             >
                               {cat.models.length > 0
@@ -366,7 +372,7 @@ export function SettingsModal({
                                 : cat.error || '未检测到可用模型'}
                             </div>
                           </div>
-                          <span className="v3-origin-tag">
+                          <span className="v3-origin-tag" style={{ flexShrink: 0 }}>
                             {cat.source || (cat.models.length > 0 ? 'live' : 'empty')}
                           </span>
                         </div>
@@ -486,6 +492,7 @@ export function SettingsModal({
                 </>
               );
             })()}
+            </ErrorBoundary>
           </div>
         </div>
       </div>

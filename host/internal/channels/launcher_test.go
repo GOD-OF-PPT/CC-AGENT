@@ -2,6 +2,7 @@ package channels
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -138,5 +139,37 @@ func TestProbeModelsAndInference(t *testing.T) {
 	})
 	if !res.Ok || !res.InferenceOk || len(res.DiscoveredModels) != 2 {
 		t.Fatalf("unexpected probe result: %+v", res)
+	}
+}
+
+func TestProbe502ReturnsEmptyDiscoveredModelsArrayAndCompactsError(t *testing.T) {
+	longBody := `{"type":"https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-502/","detail":"` + strings.Repeat("origin_bad_gateway_", 40) + `"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(longBody))
+	}))
+	defer srv.Close()
+
+	res := Probe(context.Background(), protocol.ChannelProbeCommand{
+		WireProtocol:    protocol.ChannelWireProtocolOpenaiChatCompletions,
+		AuthMode:        protocol.ChannelAuthModeBearer,
+		BaseUrl:         srv.URL,
+		VerifyInference: true,
+	})
+	if res.Ok {
+		t.Fatalf("expected failed probe on HTTP 502")
+	}
+	if res.DiscoveredModels == nil {
+		t.Fatalf("DiscoveredModels must be non-nil empty slice so JSON marshals [] instead of null")
+	}
+	encoded, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"discoveredModels":[]`) {
+		t.Fatalf("expected JSON to contain empty array for discoveredModels, got: %s", string(encoded))
+	}
+	if len([]rune(res.Error)) > 420 {
+		t.Fatalf("expected oversized 502 error body to be compacted, got len=%d", len([]rune(res.Error)))
 	}
 }

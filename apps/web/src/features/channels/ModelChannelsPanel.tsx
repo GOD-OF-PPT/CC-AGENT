@@ -399,7 +399,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
       const validHeaders = customHeaders.filter((h) => h.key.trim().length > 0);
       const primaryModel =
         models.find((m) => m.isDefault)?.id || models[0]?.id || manualModelInput.trim() || undefined;
-      const res = await modelChannelsApi.probe({
+      const rawRes = await modelChannelsApi.probe({
         ...(editingId ? { channelId: editingId } : {}),
         preferredHostId: probeHostId || undefined,
         wireProtocol,
@@ -410,10 +410,12 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
         testModel: primaryModel,
         verifyInference,
       });
+      const discovered = Array.isArray(rawRes?.discoveredModels) ? rawRes.discoveredModels : [];
+      const res: ChannelProbeResult = { ...rawRes, discoveredModels: discovered };
       setProbeResult(res);
-      if (res.ok && res.discoveredModels.length > 0 && models.length === 0) {
+      if (res.ok && discovered.length > 0 && models.length === 0) {
         setModels(
-          res.discoveredModels.slice(0, 12).map((m, idx) => ({
+          discovered.slice(0, 12).map((m, idx) => ({
             id: m.id,
             displayName: m.displayName || m.id,
             isDefault: idx === 0,
@@ -438,9 +440,10 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
         testModel: ch.models.find((m) => m.isDefault)?.id || ch.models[0]?.id,
         verifyInference: true,
       });
+      const discovered = Array.isArray(res?.discoveredModels) ? res.discoveredModels : [];
       if (res.ok) {
         setNotice(
-          `渠道「${ch.name}」连通正常 · 耗时 ${res.latencyMs}ms · 发现 ${res.discoveredModels.length} 个模型${res.inferenceOk ? ' · 1-token 推理握手通过' : ''}`,
+          `渠道「${ch.name}」连通正常 · 耗时 ${res.latencyMs}ms · 发现 ${discovered.length} 个模型${res.inferenceOk ? ' · 1-token 推理握手通过' : ''}`,
         );
       } else {
         setError(`渠道「${ch.name}」探测未通过：${res.error || '未知错误'}`);
@@ -575,14 +578,19 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     customHeaders.some((h) => h.key.trim().length > 0) || (!replaceCustomHeaders && editingHeaderKeys.length > 0),
   );
 
+  const probeDiscoveredModels = useMemo(
+    () => (Array.isArray(probeResult?.discoveredModels) ? probeResult.discoveredModels : []),
+    [probeResult],
+  );
+
   const filteredDiscovered = useMemo(() => {
-    if (!probeResult?.discoveredModels) return [];
+    if (probeDiscoveredModels.length === 0) return [];
     const q = discoveredFilter.trim().toLowerCase();
-    if (!q) return probeResult.discoveredModels;
-    return probeResult.discoveredModels.filter(
+    if (!q) return probeDiscoveredModels;
+    return probeDiscoveredModels.filter(
       (m) => m.id.toLowerCase().includes(q) || (m.displayName && m.displayName.toLowerCase().includes(q)),
     );
-  }, [probeResult?.discoveredModels, discoveredFilter]);
+  }, [probeDiscoveredModels, discoveredFilter]);
 
   return (
     <div className="v3-channels-panel">
@@ -766,7 +774,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                 )}
 
                 {ch.lastProbeOk === false && ch.lastProbeError && (
-                  <div style={{ fontSize: 11.5, color: 'var(--red)' }}>上次探测失败：{ch.lastProbeError}</div>
+                  <div className="v3-channel-probe-error">上次探测失败：{ch.lastProbeError}</div>
                 )}
               </div>
             );
@@ -1020,9 +1028,10 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
           <div className="v3-channel-subbox">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span className="cc-label">连通性测试与 /models 自动拉取</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
                 <select
                   className="cc-inline-select"
+                  style={{ maxWidth: '100%', minWidth: 0 }}
                   aria-label="探测执行节点"
                   value={probeHostId}
                   onChange={(e) => setProbeHostId(e.target.value)}
@@ -1055,12 +1064,12 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
             </div>
 
             {probeResult && (
-              <div style={{ marginTop: 8, display: 'grid', gap: 8 }}>
+              <div style={{ marginTop: 8, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8, minWidth: 0 }}>
                 <Banner tone={probeResult.ok ? 'green' : 'error'}>
                   {probeResult.ok ? (
                     <>
                       <CheckIcon size={12} /> 连通成功（执行节点：<code className="mono">{probeResult.executedVia}</code> ·{' '}
-                      {probeResult.latencyMs}ms）· 发现 {probeResult.discoveredModels.length} 个模型
+                      {probeResult.latencyMs}ms）· 发现 {probeDiscoveredModels.length} 个模型
                       {probeResult.inferenceOk
                         ? ` · 1-token 推理握手通过${probeResult.inferencePreview ? ` (${probeResult.inferencePreview})` : ''}`
                         : probeResult.error
@@ -1068,11 +1077,13 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                           : ''}
                     </>
                   ) : (
-                    <>探测失败（{probeResult.executedVia}）：{probeResult.error || '连接被拒绝或鉴权失败'}</>
+                    <div className="v3-channel-probe-error">
+                      探测失败（{probeResult.executedVia}）：{probeResult.error || '连接被拒绝或鉴权失败'}
+                    </div>
                   )}
                 </Banner>
 
-                {probeResult.discoveredModels.length > 0 && (
+                {probeDiscoveredModels.length > 0 && (
                   <div className="v3-channel-discovered-box">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <input
@@ -1080,7 +1091,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                         style={{ maxWidth: 260, height: 30, fontSize: 12 }}
                         value={discoveredFilter}
                         onChange={(e) => setDiscoveredFilter(e.target.value)}
-                        placeholder={`筛选发现的 ${probeResult.discoveredModels.length} 个模型…`}
+                        placeholder={`筛选发现的 ${probeDiscoveredModels.length} 个模型…`}
                       />
                       <button
                         type="button"

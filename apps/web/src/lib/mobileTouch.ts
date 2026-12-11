@@ -149,20 +149,27 @@ interface BackDismissEntry {
   onClose: () => void;
 }
 
+const PAGE_SENTINEL_EPOCH = `cc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const backDismissStack: BackDismissEntry[] = [];
 let backDismissSeq = 0;
 let sentinelPushed = false;
+let sentinelDepth = 0;
 let suppressNextSentinelPop = false;
 let sentinelCleanupTimer: number | null = null;
 let popListenerAttached = false;
 
 function hasSentinelState(): boolean {
   try {
+    const st = window.history?.state as {
+      __ccBackSentinel?: boolean;
+      __ccBackSentinelEpoch?: string;
+    } | null;
     return Boolean(
       typeof window !== 'undefined' &&
-        window.history?.state &&
-        typeof window.history.state === 'object' &&
-        (window.history.state as { __ccBackSentinel?: boolean }).__ccBackSentinel,
+        st &&
+        typeof st === 'object' &&
+        st.__ccBackSentinel === true &&
+        st.__ccBackSentinelEpoch === PAGE_SENTINEL_EPOCH,
     );
   } catch {
     return false;
@@ -177,8 +184,12 @@ function pushBackSentinel(): void {
       window.history.state && typeof window.history.state === 'object'
         ? window.history.state
         : {};
-    window.history.pushState({ ...prevState, __ccBackSentinel: true }, '');
+    window.history.pushState(
+      { ...prevState, __ccBackSentinel: true, __ccBackSentinelEpoch: PAGE_SENTINEL_EPOCH },
+      '',
+    );
     sentinelPushed = true;
+    sentinelDepth += 1;
   } catch {
     // ignore sandboxed history restrictions
   }
@@ -197,8 +208,9 @@ function scheduleSentinelCleanup(): void {
   sentinelCleanupTimer = window.setTimeout(() => {
     sentinelCleanupTimer = null;
     if (backDismissStack.length > 0) return;
-    if (sentinelPushed && hasSentinelState()) {
+    if (sentinelDepth > 0 && sentinelPushed && hasSentinelState()) {
       sentinelPushed = false;
+      sentinelDepth = Math.max(0, sentinelDepth - 1);
       suppressNextSentinelPop = true;
       try {
         window.history.back();
@@ -218,7 +230,10 @@ function handleGlobalPopState() {
     maybeDetachPopListener();
     return;
   }
-  sentinelPushed = hasSentinelState();
+  if (sentinelDepth > 0) {
+    sentinelDepth -= 1;
+  }
+  sentinelPushed = sentinelDepth > 0 && hasSentinelState();
   const top = backDismissStack.pop();
   if (!top) {
     maybeDetachPopListener();
@@ -261,6 +276,9 @@ function maybeDetachPopListener() {
  * onto a single-sentinel browser history stack so Android system back gesture
  * dismisses the topmost overlay cleanly without racing same-tick transitions
  * (e.g. closing drawer while opening Settings).
+ *
+ * Scoped strictly to mobile / coarse-pointer viewports so desktop browsers
+ * never have history entries pushed or popped on modal open/close/unmount.
  */
 export function useBackDismiss(open: boolean, onClose: () => void, _label = 'overlay'): void {
   const onCloseRef = useRef(onClose);
@@ -268,6 +286,7 @@ export function useBackDismiss(open: boolean, onClose: () => void, _label = 'ove
 
   useEffect(() => {
     if (!open || typeof window === 'undefined' || !window.history?.pushState) return;
+    if (!isMobileTouchViewport()) return;
     cancelPendingSentinelCleanup();
     const entry: BackDismissEntry = {
       id: ++backDismissSeq,
@@ -283,7 +302,7 @@ export function useBackDismiss(open: boolean, onClose: () => void, _label = 'ove
         backDismissStack.splice(idx, 1);
       }
       if (backDismissStack.length === 0) {
-        if (sentinelPushed && hasSentinelState()) {
+        if (sentinelDepth > 0 && sentinelPushed && hasSentinelState()) {
           scheduleSentinelCleanup();
         } else {
           sentinelPushed = false;
