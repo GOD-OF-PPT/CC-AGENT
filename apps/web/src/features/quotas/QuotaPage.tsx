@@ -3,6 +3,7 @@ import { quotasApi, type HostItem, type ModelGroupItem, type QuotaStateItem } fr
 import { RefreshIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import { resolveQuotaDisplay } from '../../lib/quotaDisplay';
+import { CodexQuotaInfoButton } from './CodexQuotaInfoPopover';
 
 export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
   const [items, setItems] = useState<QuotaStateItem[]>([]);
@@ -139,11 +140,19 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                             }}
                           >
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                                 <HarnessBadge kind={q.harness} />
                                 <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink)' }}>
                                   {disp.displayTargetLabel}
                                 </span>
+                                {q.harness === 'codex' && (
+                                  <CodexQuotaInfoButton
+                                    disp={disp}
+                                    hostName={h.name}
+                                    onRefresh={handleRefresh}
+                                    refreshing={busy}
+                                  />
+                                )}
                               </div>
                               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                                 <Badge tone={primaryExhausted ? 'red' : primaryWarning ? 'amber' : 'green'}>

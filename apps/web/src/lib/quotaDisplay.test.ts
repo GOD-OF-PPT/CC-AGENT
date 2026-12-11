@@ -180,4 +180,66 @@ describe('quotaDisplay unified remaining-quota presentation', () => {
     expect(disp.shortBadgeText).toBe('已耗尽');
     expect(disp.barFillPct).toBe(0);
   });
+
+  it('extracts Codex account email, workspace, subscription validity, reset cards, credits, and extra buckets into codexMeta', () => {
+    const richCodex: QuotaStateItem = {
+      id: 'qst_rich',
+      hostId: 'h1',
+      harness: 'codex',
+      modelKey: 'codex-account',
+      usedPercent: 8,
+      status: 'normal',
+      resetAt: '2026-12-18T05:33:26Z',
+      source: 'local_transcript',
+      detail: {
+        planType: 'prolite',
+        accountEmail: 'gordon@seasun.example',
+        accountType: 'chatgpt',
+        workspaceName: 'Seasun AI',
+        subscriptionActiveStart: '2026-11-18T00:00:00Z',
+        subscriptionActiveUntil: '2026-12-18T00:00:00Z',
+        ordinaryUsageAllowed: true,
+        accountMetaSampledAt: '2026-12-09T04:55:00Z',
+        windowDurationMins: 10080,
+        primaryUsedPercent: 8,
+        primaryResetAt: '2026-12-18T05:33:26Z',
+        credits: { hasCredits: true, unlimited: false, balance: '$24.50' },
+        resetCredits: {
+          availableCount: 2,
+          credits: [
+            {
+              id: 'rc_1',
+              title: 'Weekly Limit Reset Card',
+              description: 'Resets weekly quota',
+              status: 'available',
+              resetType: 'codexRateLimits',
+              grantedAt: '2026-12-01T00:00:00Z',
+              expiresAt: '2026-12-31T00:00:00Z',
+            },
+          ],
+        },
+        extraBuckets: [
+          {
+            limitId: 'codex_spark',
+            limitName: 'Codex Spark',
+            primaryUsedPercent: 30,
+            primaryWindowDurationMins: 300,
+            primaryResetAt: '2026-12-09T08:00:00Z',
+          },
+        ],
+      },
+      updatedAt: '2026-12-09T05:00:00Z',
+    };
+
+    const disp = resolveQuotaDisplay(richCodex, nowMs);
+    expect(disp.displayTargetLabel).toBe('ChatGPT Pro Lite 账户');
+    expect(disp.codexMeta?.accountEmail).toBe('gordon@seasun.example');
+    expect(disp.codexMeta?.accountTypeLabel).toBe('ChatGPT 订阅登录');
+    expect(disp.codexMeta?.workspaceName).toBe('Seasun AI');
+    expect(disp.codexMeta?.resetCredits?.availableCount).toBe(2);
+    expect(disp.codexMeta?.resetCredits?.credits[0]?.statusLabel).toBe('可用');
+    expect(disp.codexMeta?.credits?.balance).toBe('$24.50');
+    expect(disp.codexMeta?.extraBuckets).toHaveLength(1);
+    expect(disp.codexMeta?.extraBuckets[0]?.primaryRemainingPct).toBe(70);
+  });
 });

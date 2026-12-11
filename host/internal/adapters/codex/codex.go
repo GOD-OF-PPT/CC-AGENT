@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -260,6 +261,175 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 	return out, nil
 }
 
+type codexAccountMeta struct {
+	Email                   string
+	AccountType             string
+	PlanType                string
+	WorkspaceName           string
+	AccountID               string
+	UserID                  string
+	SubscriptionActiveStart string
+	SubscriptionActiveUntil string
+}
+
+func readLocalCodexAuthMeta() *codexAccountMeta {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return nil
+	}
+	return readCodexAuthMetaFromFile(filepath.Join(home, ".codex", "auth.json"))
+}
+
+// readCodexAuthMetaFromFile decodes ONLY non-secret display metadata (email, plan type,
+// subscription validity timestamps, workspace/org name) from ~/.codex/auth.json.
+// Raw OAuth tokens and API keys are never returned or transmitted.
+func readCodexAuthMetaFromFile(authPath string) *codexAccountMeta {
+	raw, err := os.ReadFile(authPath)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var doc struct {
+		AuthMode string `json:"auth_mode"`
+		Tokens   *struct {
+			IDToken   string `json:"id_token"`
+			AccountID string `json:"account_id"`
+		} `json:"tokens"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return nil
+	}
+	meta := &codexAccountMeta{
+		AccountType: strings.TrimSpace(doc.AuthMode),
+	}
+	if doc.Tokens != nil {
+		meta.AccountID = strings.TrimSpace(doc.Tokens.AccountID)
+		if parts := strings.Split(strings.TrimSpace(doc.Tokens.IDToken), "."); len(parts) >= 2 {
+			if payloadBytes, decErr := base64.RawURLEncoding.DecodeString(parts[1]); decErr == nil {
+				var claims map[string]any
+				if json.Unmarshal(payloadBytes, &claims) == nil {
+					if email, ok := claims["email"].(string); ok && strings.TrimSpace(email) != "" {
+						meta.Email = strings.TrimSpace(email)
+					}
+					if authClaim, ok := claims["https://api.openai.com/auth"].(map[string]any); ok {
+						if pt, ok := authClaim["chatgpt_plan_type"].(string); ok && strings.TrimSpace(pt) != "" {
+							meta.PlanType = strings.TrimSpace(pt)
+						}
+						if aid, ok := authClaim["chatgpt_account_id"].(string); ok && strings.TrimSpace(aid) != "" {
+							meta.AccountID = strings.TrimSpace(aid)
+						}
+						if uid, ok := authClaim["chatgpt_user_id"].(string); ok && strings.TrimSpace(uid) != "" {
+							meta.UserID = strings.TrimSpace(uid)
+						} else if uid, ok := authClaim["user_id"].(string); ok && strings.TrimSpace(uid) != "" {
+							meta.UserID = strings.TrimSpace(uid)
+						}
+						if s, ok := authClaim["chatgpt_subscription_active_start"].(string); ok && strings.TrimSpace(s) != "" {
+							meta.SubscriptionActiveStart = strings.TrimSpace(s)
+						}
+						if u, ok := authClaim["chatgpt_subscription_active_until"].(string); ok && strings.TrimSpace(u) != "" {
+							meta.SubscriptionActiveUntil = strings.TrimSpace(u)
+						}
+						if orgs, ok := authClaim["organizations"].([]any); ok {
+							for _, entry := range orgs {
+								orgMap, ok := entry.(map[string]any)
+								if !ok {
+									continue
+								}
+								title, _ := orgMap["title"].(string)
+								title = strings.TrimSpace(title)
+								isDef, _ := orgMap["is_default"].(bool)
+								if title != "" && !strings.EqualFold(title, "Personal") && (isDef || meta.WorkspaceName == "") {
+									meta.WorkspaceName = title
+									if isDef {
+										break
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if meta.Email == "" && meta.AccountType == "" && meta.PlanType == "" && meta.SubscriptionActiveUntil == "" && meta.AccountID == "" {
+		return nil
+	}
+	return meta
+}
+
+func parseCodexAccountRead(raw json.RawMessage) *codexAccountMeta {
+	if len(raw) == 0 {
+		return nil
+	}
+	var resp struct {
+		Account *struct {
+			Type          string `json:"type"`
+			Email         string `json:"email"`
+			PlanType      string `json:"planType"`
+			WorkspaceName string `json:"workspaceName"`
+		} `json:"account"`
+		UserID           string `json:"userId"`
+		WorkspaceRouting *struct {
+			ChatgptAccountID string `json:"chatgptAccountId"`
+		} `json:"workspaceRouting"`
+	}
+	if json.Unmarshal(raw, &resp) != nil {
+		return nil
+	}
+	meta := &codexAccountMeta{
+		UserID: strings.TrimSpace(resp.UserID),
+	}
+	if resp.Account != nil {
+		meta.AccountType = strings.TrimSpace(resp.Account.Type)
+		meta.Email = strings.TrimSpace(resp.Account.Email)
+		meta.PlanType = strings.TrimSpace(resp.Account.PlanType)
+		meta.WorkspaceName = strings.TrimSpace(resp.Account.WorkspaceName)
+	}
+	if resp.WorkspaceRouting != nil && strings.TrimSpace(resp.WorkspaceRouting.ChatgptAccountID) != "" {
+		meta.AccountID = strings.TrimSpace(resp.WorkspaceRouting.ChatgptAccountID)
+	}
+	if meta.Email == "" && meta.AccountType == "" && meta.PlanType == "" && meta.WorkspaceName == "" && meta.AccountID == "" && meta.UserID == "" {
+		return nil
+	}
+	return meta
+}
+
+func mergeCodexAccountMeta(primary, fallback *codexAccountMeta) *codexAccountMeta {
+	if primary == nil && fallback == nil {
+		return nil
+	}
+	out := &codexAccountMeta{}
+	if fallback != nil {
+		*out = *fallback
+	}
+	if primary != nil {
+		if primary.Email != "" {
+			out.Email = primary.Email
+		}
+		if primary.AccountType != "" {
+			out.AccountType = primary.AccountType
+		}
+		if primary.PlanType != "" {
+			out.PlanType = primary.PlanType
+		}
+		if primary.WorkspaceName != "" {
+			out.WorkspaceName = primary.WorkspaceName
+		}
+		if primary.AccountID != "" {
+			out.AccountID = primary.AccountID
+		}
+		if primary.UserID != "" {
+			out.UserID = primary.UserID
+		}
+		if primary.SubscriptionActiveStart != "" {
+			out.SubscriptionActiveStart = primary.SubscriptionActiveStart
+		}
+		if primary.SubscriptionActiveUntil != "" {
+			out.SubscriptionActiveUntil = primary.SubscriptionActiveUntil
+		}
+	}
+	return out
+}
+
 func (a *Adapter) PollQuota(ctx context.Context, cwd string) ([]protocol.QuotaSnapshotItem, error) {
 	bin, err := rpc.ResolveBinary("CC_BIN_CODEX", "codex")
 	if err != nil {
@@ -275,20 +445,41 @@ func (a *Adapter) PollQuota(ctx context.Context, cwd string) ([]protocol.QuotaSn
 	defer func() { _ = proc.Close() }()
 
 	if _, err := proc.Call(pCtx, "initialize", map[string]any{
-		"clientInfo": map[string]any{"name": "cc-agent", "version": "0.2.0"},
+		"clientInfo":   map[string]any{"name": "cc-agent", "version": "0.3.0"},
+		"capabilities": map[string]any{"experimentalApi": true},
 	}); err != nil {
-		return nil, err
+		if _, fbErr := proc.Call(pCtx, "initialize", map[string]any{
+			"clientInfo": map[string]any{"name": "cc-agent", "version": "0.2.0"},
+		}); fbErr != nil {
+			return nil, fbErr
+		}
 	}
 	_ = proc.Notify("initialized", map[string]any{})
 
-	resp, err := proc.Call(pCtx, "account/rateLimits/read", map[string]any{})
-	if err != nil {
-		return nil, err
+	// Best-effort account metadata lookup on the same app-server process (~5ms)
+	var rpcAcct *codexAccountMeta
+	if acctResp, acctErr := proc.Call(pCtx, "account/read", map[string]any{"refreshToken": false}); acctErr == nil {
+		rpcAcct = parseCodexAccountRead(acctResp.Result)
 	}
-	return parseCodexRateLimits(resp.Result, "active_rpc"), nil
+	acctMeta := mergeCodexAccountMeta(rpcAcct, readLocalCodexAuthMeta())
+
+	resp, err := proc.Call(pCtx, "account/rateLimits/read", map[string]any{
+		"excludeResetCreditDetails": false,
+	})
+	if err != nil {
+		resp, err = proc.Call(pCtx, "account/rateLimits/read", map[string]any{})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return parseCodexRateLimitsWithAccount(resp.Result, "active_rpc", acctMeta), nil
 }
 
 func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSnapshotItem {
+	return parseCodexRateLimitsWithAccount(raw, source, nil)
+}
+
+func parseCodexRateLimitsWithAccount(raw json.RawMessage, source string, acct *codexAccountMeta) []protocol.QuotaSnapshotItem {
 	type rawRateWindow struct {
 		UsedPercent        *float64 `json:"usedPercent"`
 		UsedPercentSnake   *float64 `json:"used_percent"`
@@ -297,21 +488,67 @@ func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSn
 		WindowDurationMins int64    `json:"windowDurationMins"`
 		WindowMinutesSnake int64    `json:"window_minutes"`
 	}
+	type rawCredits struct {
+		HasCredits      *bool   `json:"hasCredits"`
+		HasCreditsSnake *bool   `json:"has_credits"`
+		Unlimited       *bool   `json:"unlimited"`
+		Balance         *string `json:"balance"`
+	}
+	type rawIndividualLimit struct {
+		Limit                 string   `json:"limit"`
+		Used                  string   `json:"used"`
+		RemainingPercent      *float64 `json:"remainingPercent"`
+		RemainingPercentSnake *float64 `json:"remaining_percent"`
+		ResetsAt              int64    `json:"resetsAt"`
+		ResetsAtSnake         int64    `json:"resets_at"`
+	}
+	type rawResetCredit struct {
+		ID             string `json:"id"`
+		ResetType      string `json:"resetType"`
+		ResetTypeSnake string `json:"reset_type"`
+		Status         string `json:"status"`
+		GrantedAt      int64  `json:"grantedAt"`
+		GrantedAtSnake int64  `json:"granted_at"`
+		ExpiresAt      *int64 `json:"expiresAt"`
+		ExpiresAtSnake *int64 `json:"expires_at"`
+		Title          string `json:"title"`
+		Description    string `json:"description"`
+	}
+	type rawResetCreditsSummary struct {
+		AvailableCount      *int64           `json:"availableCount"`
+		AvailableCountSnake *int64           `json:"available_count"`
+		Credits             []rawResetCredit `json:"credits"`
+	}
 	type rateLimitsBlock struct {
-		LimitID                   string         `json:"limitId"`
-		LimitIDSnake              string         `json:"limit_id"`
-		PlanType                  string         `json:"planType"`
-		PlanTypeSnake             string         `json:"plan_type"`
-		RateLimitReachedType      string         `json:"rateLimitReachedType"`
-		RateLimitReachedTypeSnake string         `json:"rate_limit_reached_type"`
-		SpendControlReached       *bool          `json:"spendControlReached"`
-		SpendControlReachedSnake  *bool          `json:"spend_control_reached"`
-		Primary                   *rawRateWindow `json:"primary"`
-		Secondary                 *rawRateWindow `json:"secondary"`
+		LimitID                   string              `json:"limitId"`
+		LimitIDSnake              string              `json:"limit_id"`
+		LimitName                 string              `json:"limitName"`
+		LimitNameSnake            string              `json:"limit_name"`
+		NormalModelSlug           string              `json:"normalModelSlug"`
+		NormalModelSlugSnake      string              `json:"normal_model_slug"`
+		PlanType                  string              `json:"planType"`
+		PlanTypeSnake             string              `json:"plan_type"`
+		RateLimitReachedType      string              `json:"rateLimitReachedType"`
+		RateLimitReachedTypeSnake string              `json:"rate_limit_reached_type"`
+		SpendControlReached       *bool               `json:"spendControlReached"`
+		SpendControlReachedSnake  *bool               `json:"spend_control_reached"`
+		Credits                   *rawCredits         `json:"credits"`
+		IndividualLimit           *rawIndividualLimit `json:"individualLimit"`
+		IndividualLimitSnake      *rawIndividualLimit `json:"individual_limit"`
+		Primary                   *rawRateWindow      `json:"primary"`
+		Secondary                 *rawRateWindow      `json:"secondary"`
 	}
 	var body struct {
-		RateLimits      *rateLimitsBlock `json:"rateLimits"`
-		RateLimitsSnake *rateLimitsBlock `json:"rate_limits"`
+		OrdinaryUsageAllowed       *bool                       `json:"ordinaryUsageAllowed"`
+		OrdinaryUsageAllowedSnake  *bool                       `json:"ordinary_usage_allowed"`
+		AccountID                  string                      `json:"accountId"`
+		AccountIDSnake             string                      `json:"account_id"`
+		RateLimitResetCredits      *rawResetCreditsSummary     `json:"rateLimitResetCredits"`
+		RateLimitResetCreditsSnake *rawResetCreditsSummary     `json:"rate_limit_reset_credits"`
+		RateLimits                 *rateLimitsBlock            `json:"rateLimits"`
+		RateLimitsSnake            *rateLimitsBlock            `json:"rate_limits"`
+		RateLimitsByLimitID        map[string]*rateLimitsBlock `json:"rateLimitsByLimitId"`
+		RateLimitsByLimitIDSnake   map[string]*rateLimitsBlock `json:"rate_limits_by_limit_id"`
 		rateLimitsBlock
 	}
 	if json.Unmarshal(raw, &body) != nil {
@@ -366,16 +603,35 @@ func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSn
 	if planType == "" {
 		planType = strings.TrimSpace(block.PlanTypeSnake)
 	}
+	if planType == "" && acct != nil && acct.PlanType != "" {
+		planType = acct.PlanType
+	}
 	limitID := strings.TrimSpace(block.LimitID)
 	if limitID == "" {
 		limitID = strings.TrimSpace(block.LimitIDSnake)
+	}
+	limitName := strings.TrimSpace(block.LimitName)
+	if limitName == "" {
+		limitName = strings.TrimSpace(block.LimitNameSnake)
 	}
 	reachedType := strings.TrimSpace(block.RateLimitReachedType)
 	if reachedType == "" {
 		reachedType = strings.TrimSpace(block.RateLimitReachedTypeSnake)
 	}
-	spendReached := (block.SpendControlReached != nil && *block.SpendControlReached) ||
-		(block.SpendControlReachedSnake != nil && *block.SpendControlReachedSnake)
+	var spendControlPtr *bool
+	if block.SpendControlReached != nil {
+		spendControlPtr = block.SpendControlReached
+	} else if block.SpendControlReachedSnake != nil {
+		spendControlPtr = block.SpendControlReachedSnake
+	}
+	spendReached := spendControlPtr != nil && *spendControlPtr
+
+	var ordinaryAllowedPtr *bool
+	if body.OrdinaryUsageAllowed != nil {
+		ordinaryAllowedPtr = body.OrdinaryUsageAllowed
+	} else if body.OrdinaryUsageAllowedSnake != nil {
+		ordinaryAllowedPtr = body.OrdinaryUsageAllowedSnake
+	}
 
 	status := protocol.QuotaStatusNormal
 	if used >= 100 || reachedType != "" || spendReached {
@@ -395,7 +651,9 @@ func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSn
 	if resetISO == "" {
 		resetISO = secondaryResetISO
 	}
+	nowISO := time.Now().UTC().Format(time.RFC3339)
 	detailMap := map[string]any{
+		"sampledAt":          nowISO,
 		"window5hPercent":    primaryUsed,
 		"primaryUsedPercent": primaryUsed,
 	}
@@ -404,6 +662,18 @@ func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSn
 	}
 	if limitID != "" {
 		detailMap["limitId"] = limitID
+	}
+	if limitName != "" {
+		detailMap["limitName"] = limitName
+	}
+	if reachedType != "" {
+		detailMap["rateLimitReachedType"] = reachedType
+	}
+	if spendControlPtr != nil {
+		detailMap["spendControlReached"] = *spendControlPtr
+	}
+	if ordinaryAllowedPtr != nil {
+		detailMap["ordinaryUsageAllowed"] = *ordinaryAllowedPtr
 	}
 	if primaryDur > 0 {
 		detailMap["windowDurationMins"] = primaryDur
@@ -423,6 +693,219 @@ func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSn
 			detailMap["secondaryResetAt"] = secondaryResetISO
 		}
 	}
+
+	// Account & subscription metadata (from account/read + non-secret auth.json claims)
+	accountID := strings.TrimSpace(body.AccountID)
+	if accountID == "" {
+		accountID = strings.TrimSpace(body.AccountIDSnake)
+	}
+	if acct != nil {
+		if acct.Email != "" {
+			detailMap["accountEmail"] = acct.Email
+		}
+		if acct.AccountType != "" {
+			detailMap["accountType"] = acct.AccountType
+		}
+		if acct.WorkspaceName != "" {
+			detailMap["workspaceName"] = acct.WorkspaceName
+		}
+		if acct.UserID != "" {
+			detailMap["userId"] = acct.UserID
+		}
+		if acct.SubscriptionActiveStart != "" {
+			detailMap["subscriptionActiveStart"] = acct.SubscriptionActiveStart
+		}
+		if acct.SubscriptionActiveUntil != "" {
+			detailMap["subscriptionActiveUntil"] = acct.SubscriptionActiveUntil
+		}
+		if accountID == "" && acct.AccountID != "" {
+			accountID = acct.AccountID
+		}
+	}
+	if accountID != "" {
+		detailMap["accountId"] = accountID
+	}
+
+	// Extra credits snapshot
+	if block.Credits != nil {
+		hasCred := false
+		if block.Credits.HasCredits != nil {
+			hasCred = *block.Credits.HasCredits
+		} else if block.Credits.HasCreditsSnake != nil {
+			hasCred = *block.Credits.HasCreditsSnake
+		}
+		unlim := block.Credits.Unlimited != nil && *block.Credits.Unlimited
+		credMap := map[string]any{
+			"hasCredits": hasCred,
+			"unlimited":  unlim,
+		}
+		if block.Credits.Balance != nil && strings.TrimSpace(*block.Credits.Balance) != "" {
+			credMap["balance"] = strings.TrimSpace(*block.Credits.Balance)
+		}
+		detailMap["credits"] = credMap
+	}
+
+	// Individual spend-control limit (Business/Enterprise)
+	indiv := block.IndividualLimit
+	if indiv == nil {
+		indiv = block.IndividualLimitSnake
+	}
+	if indiv != nil && (strings.TrimSpace(indiv.Limit) != "" || strings.TrimSpace(indiv.Used) != "") {
+		remPct := 0.0
+		if indiv.RemainingPercent != nil {
+			remPct = *indiv.RemainingPercent
+		} else if indiv.RemainingPercentSnake != nil {
+			remPct = *indiv.RemainingPercentSnake
+		}
+		indivReset := indiv.ResetsAt
+		if indivReset == 0 {
+			indivReset = indiv.ResetsAtSnake
+		}
+		indivMap := map[string]any{
+			"limit":            strings.TrimSpace(indiv.Limit),
+			"used":             strings.TrimSpace(indiv.Used),
+			"remainingPercent": remPct,
+		}
+		if indivReset > 0 {
+			indivMap["resetsAt"] = time.Unix(indivReset, 0).UTC().Format(time.RFC3339)
+		}
+		detailMap["individualLimit"] = indivMap
+	}
+
+	// Rate-limit reset cards (RateLimitResetCreditsSummary)
+	resetCreds := body.RateLimitResetCredits
+	if resetCreds == nil {
+		resetCreds = body.RateLimitResetCreditsSnake
+	}
+	if resetCreds != nil {
+		avail := int64(0)
+		if resetCreds.AvailableCount != nil {
+			avail = *resetCreds.AvailableCount
+		} else if resetCreds.AvailableCountSnake != nil {
+			avail = *resetCreds.AvailableCountSnake
+		}
+		cardList := make([]map[string]any, 0, len(resetCreds.Credits))
+		for _, c := range resetCreds.Credits {
+			rt := strings.TrimSpace(c.ResetType)
+			if rt == "" {
+				rt = strings.TrimSpace(c.ResetTypeSnake)
+			}
+			granted := c.GrantedAt
+			if granted == 0 {
+				granted = c.GrantedAtSnake
+			}
+			var expires *int64
+			if c.ExpiresAt != nil {
+				expires = c.ExpiresAt
+			} else if c.ExpiresAtSnake != nil {
+				expires = c.ExpiresAtSnake
+			}
+			row := map[string]any{
+				"id":        strings.TrimSpace(c.ID),
+				"resetType": rt,
+				"status":    strings.TrimSpace(c.Status),
+			}
+			if strings.TrimSpace(c.Title) != "" {
+				row["title"] = strings.TrimSpace(c.Title)
+			}
+			if strings.TrimSpace(c.Description) != "" {
+				row["description"] = strings.TrimSpace(c.Description)
+			}
+			if granted > 0 {
+				row["grantedAt"] = time.Unix(granted, 0).UTC().Format(time.RFC3339)
+			}
+			if expires != nil && *expires > 0 {
+				row["expiresAt"] = time.Unix(*expires, 0).UTC().Format(time.RFC3339)
+			}
+			cardList = append(cardList, row)
+		}
+		detailMap["resetCredits"] = map[string]any{
+			"availableCount": avail,
+			"credits":        cardList,
+		}
+	}
+
+	// Multi-bucket rate limits (rateLimitsByLimitId) — record any additional quota buckets
+	buckets := body.RateLimitsByLimitID
+	if len(buckets) == 0 {
+		buckets = body.RateLimitsByLimitIDSnake
+	}
+	if len(buckets) > 1 {
+		keys := make([]string, 0, len(buckets))
+		for k := range buckets {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		extras := make([]map[string]any, 0)
+		for _, k := range keys {
+			b := buckets[k]
+			if b == nil {
+				continue
+			}
+			bID := strings.TrimSpace(b.LimitID)
+			if bID == "" {
+				bID = strings.TrimSpace(b.LimitIDSnake)
+			}
+			if bID == "" {
+				bID = k
+			}
+			if limitID != "" && strings.EqualFold(bID, limitID) {
+				continue
+			}
+			if limitID == "" && strings.EqualFold(bID, "codex") {
+				continue
+			}
+			bHasP, bPUsed, bPReset, bPDur := resolveWin(b.Primary)
+			bHasS, bSUsed, bSReset, bSDur := resolveWin(b.Secondary)
+			if !bHasP && !bHasS {
+				continue
+			}
+			bName := strings.TrimSpace(b.LimitName)
+			if bName == "" {
+				bName = strings.TrimSpace(b.LimitNameSnake)
+			}
+			bSlug := strings.TrimSpace(b.NormalModelSlug)
+			if bSlug == "" {
+				bSlug = strings.TrimSpace(b.NormalModelSlugSnake)
+			}
+			entry := map[string]any{
+				"limitId": bID,
+			}
+			if bName != "" {
+				entry["limitName"] = bName
+			}
+			if bSlug != "" {
+				entry["normalModelSlug"] = bSlug
+			}
+			if bHasP {
+				entry["primaryUsedPercent"] = bPUsed
+				if bPDur > 0 {
+					entry["primaryWindowDurationMins"] = bPDur
+				}
+				if bPReset > 0 {
+					entry["primaryResetAt"] = time.Unix(bPReset, 0).UTC().Format(time.RFC3339)
+				}
+			}
+			if bHasS {
+				entry["secondaryUsedPercent"] = bSUsed
+				if bSDur > 0 {
+					entry["secondaryWindowDurationMins"] = bSDur
+				}
+				if bSReset > 0 {
+					entry["secondaryResetAt"] = time.Unix(bSReset, 0).UTC().Format(time.RFC3339)
+				}
+			}
+			extras = append(extras, entry)
+		}
+		if len(extras) > 0 {
+			detailMap["extraBuckets"] = extras
+		}
+	}
+
+	if source == "active_rpc" {
+		detailMap["accountMetaSampledAt"] = nowISO
+	}
+
 	detailRaw, err := json.Marshal(detailMap)
 	if err != nil {
 		detailRaw = raw

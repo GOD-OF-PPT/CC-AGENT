@@ -19,6 +19,59 @@ export function formatQuotaCountdown(resetAt?: string | null, nowMs = Date.now()
   return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
 }
 
+export interface ResolvedCodexResetCreditCard {
+  id: string;
+  title: string;
+  description: string | null;
+  resetType: string;
+  status: string;
+  statusLabel: string;
+  grantedAt: string | null;
+  expiresAt: string | null;
+}
+
+export interface ResolvedCodexExtraBucket {
+  limitId: string;
+  label: string;
+  primaryUsedPct: number | null;
+  primaryRemainingPct: number | null;
+  primaryWindowLabel: string;
+  primaryResetText: string | null;
+  secondaryUsedPct: number | null;
+  secondaryRemainingPct: number | null;
+  secondaryResetText: string | null;
+}
+
+export interface ResolvedCodexQuotaMeta {
+  accountEmail: string | null;
+  accountType: string | null;
+  accountTypeLabel: string | null;
+  planType: string | null;
+  planLabel: string;
+  workspaceName: string | null;
+  accountId: string | null;
+  subscriptionActiveStart: string | null;
+  subscriptionActiveUntil: string | null;
+  subscriptionCountdownText: string | null;
+  ordinaryUsageAllowed: boolean | null;
+  spendControlReached: boolean | null;
+  rateLimitReachedType: string | null;
+  credits: { hasCredits: boolean; unlimited: boolean; balance: string | null } | null;
+  resetCredits: {
+    availableCount: number;
+    credits: ResolvedCodexResetCreditCard[];
+  } | null;
+  individualLimit: {
+    limit: string;
+    used: string;
+    remainingPercent: number;
+    resetsAt: string | null;
+  } | null;
+  extraBuckets: ResolvedCodexExtraBucket[];
+  accountMetaSampledAt: string | null;
+  hasRpcAccountData: boolean;
+}
+
 export interface ResolvedQuotaDisplay {
   quota: QuotaStateItem;
   displayTargetLabel: string;
@@ -37,6 +90,209 @@ export interface ResolvedQuotaDisplay {
   weeklyUsedPct: number | null;
   weeklyRemainingPct: number | null;
   weeklyResetText: string | null;
+  codexMeta: ResolvedCodexQuotaMeta | null;
+}
+
+function resolveCodexPlanLabel(planTypeRaw?: string | null): string {
+  const planType = (planTypeRaw ?? '').trim().toLowerCase();
+  switch (planType) {
+    case 'pro':
+      return 'ChatGPT Pro 账户';
+    case 'prolite':
+      return 'ChatGPT Pro Lite 账户';
+    case 'promax':
+      return 'ChatGPT Pro Max 账户';
+    case 'plus':
+      return 'ChatGPT Plus 账户';
+    case 'go':
+      return 'ChatGPT Go 账户';
+    case 'free':
+      return 'ChatGPT Free 账户';
+    case 'team':
+      return 'ChatGPT Team 账户';
+    case 'business':
+    case 'self_serve_business_prolite':
+    case 'self_serve_business_usage_based':
+      return 'ChatGPT Business 账户';
+    case 'enterprise':
+    case 'ent26':
+    case 'enterprise_cbp_automation':
+    case 'enterprise_cbp_usage_based':
+      return 'ChatGPT Enterprise 账户';
+    case 'edu':
+    case 'edu_plus':
+    case 'edu_pro':
+      return 'ChatGPT Edu 账户';
+    case 'sci':
+    case 'sci_plus':
+      return 'ChatGPT Science 账户';
+    default:
+      return 'Codex 账户配额';
+  }
+}
+
+function resolveCodexAccountTypeLabel(accountTypeRaw?: string | null): string | null {
+  const t = (accountTypeRaw ?? '').trim().toLowerCase();
+  if (!t) return null;
+  switch (t) {
+    case 'chatgpt':
+      return 'ChatGPT 订阅登录';
+    case 'apikey':
+    case 'api_key':
+      return 'OpenAI API Key';
+    case 'amazonbedrock':
+    case 'amazon_bedrock':
+      return 'Amazon Bedrock';
+    case 'gcp':
+      return 'Google Cloud';
+    default:
+      return accountTypeRaw!.trim();
+  }
+}
+
+function resolveResetCreditStatusLabel(statusRaw?: string | null): string {
+  const s = (statusRaw ?? '').trim().toLowerCase();
+  switch (s) {
+    case 'available':
+      return '可用';
+    case 'redeeming':
+      return '兑换中';
+    case 'redeemed':
+      return '已使用';
+    default:
+      return statusRaw?.trim() || '未知';
+  }
+}
+
+function resolveCodexQuotaMeta(q: QuotaStateItem, nowMs: number): ResolvedCodexQuotaMeta | null {
+  if (q.harness !== 'codex') return null;
+  const d = q.detail;
+  const pickStr = (v: unknown): string | null =>
+    typeof v === 'string' && v.trim() ? v.trim() : null;
+
+  const planType = pickStr(d?.planType);
+  const accountEmail = pickStr(d?.accountEmail);
+  const accountType = pickStr(d?.accountType);
+  const workspaceName = pickStr(d?.workspaceName);
+  const accountId = pickStr(d?.accountId);
+  const subscriptionActiveStart = pickStr(d?.subscriptionActiveStart);
+  const subscriptionActiveUntil = pickStr(d?.subscriptionActiveUntil);
+  const rawSubCd = formatQuotaCountdown(subscriptionActiveUntil, nowMs);
+  const subscriptionCountdownText = rawSubCd && rawSubCd !== '即将重置' ? rawSubCd : null;
+  const ordinaryUsageAllowed =
+    typeof d?.ordinaryUsageAllowed === 'boolean' ? d.ordinaryUsageAllowed : null;
+  const spendControlReached =
+    typeof d?.spendControlReached === 'boolean' ? d.spendControlReached : null;
+  const rateLimitReachedType = pickStr(d?.rateLimitReachedType);
+  const accountMetaSampledAt = pickStr(d?.accountMetaSampledAt);
+
+  let credits: ResolvedCodexQuotaMeta['credits'] = null;
+  if (d?.credits && typeof d.credits === 'object' && !Array.isArray(d.credits)) {
+    credits = {
+      hasCredits: Boolean(d.credits.hasCredits),
+      unlimited: Boolean(d.credits.unlimited),
+      balance: pickStr(d.credits.balance),
+    };
+  }
+
+  let resetCredits: ResolvedCodexQuotaMeta['resetCredits'] = null;
+  if (d?.resetCredits && typeof d.resetCredits === 'object' && !Array.isArray(d.resetCredits)) {
+    const rawCount = Number(d.resetCredits.availableCount ?? 0);
+    const availableCount = Number.isFinite(rawCount) && rawCount >= 0 ? Math.floor(rawCount) : 0;
+    const rawList = Array.isArray(d.resetCredits.credits) ? d.resetCredits.credits : [];
+    const cards: ResolvedCodexResetCreditCard[] = rawList.map((c, idx) => ({
+      id: pickStr(c.id) ?? `rc-${idx}`,
+      title: pickStr(c.title) ?? 'Codex 额度重置卡',
+      description: pickStr(c.description),
+      resetType: pickStr(c.resetType) ?? 'codexRateLimits',
+      status: pickStr(c.status) ?? 'unknown',
+      statusLabel: resolveResetCreditStatusLabel(c.status),
+      grantedAt: pickStr(c.grantedAt),
+      expiresAt: pickStr(c.expiresAt),
+    }));
+    resetCredits = { availableCount, credits: cards };
+  }
+
+  let individualLimit: ResolvedCodexQuotaMeta['individualLimit'] = null;
+  if (d?.individualLimit && typeof d.individualLimit === 'object' && !Array.isArray(d.individualLimit)) {
+    const limit = pickStr(d.individualLimit.limit) ?? '';
+    const used = pickStr(d.individualLimit.used) ?? '';
+    if (limit || used) {
+      const rem = Number(d.individualLimit.remainingPercent ?? 0);
+      individualLimit = {
+        limit,
+        used,
+        remainingPercent: Number.isFinite(rem) ? Math.min(100, Math.max(0, Math.round(rem))) : 0,
+        resetsAt: pickStr(d.individualLimit.resetsAt),
+      };
+    }
+  }
+
+  const extraBuckets: ResolvedCodexExtraBucket[] = [];
+  if (Array.isArray(d?.extraBuckets)) {
+    for (const b of d.extraBuckets) {
+      if (!b || typeof b !== 'object') continue;
+      const limitId = pickStr(b.limitId);
+      if (!limitId) continue;
+      const pUsed =
+        typeof b.primaryUsedPercent === 'number' && Number.isFinite(b.primaryUsedPercent)
+          ? Math.min(100, Math.max(0, Math.round(b.primaryUsedPercent)))
+          : null;
+      const sUsed =
+        typeof b.secondaryUsedPercent === 'number' && Number.isFinite(b.secondaryUsedPercent)
+          ? Math.min(100, Math.max(0, Math.round(b.secondaryUsedPercent)))
+          : null;
+      const pResetIso = pickStr(b.primaryResetAt);
+      const sResetIso = pickStr(b.secondaryResetAt);
+      const pCd = formatQuotaCountdown(pResetIso, nowMs);
+      const sCd = formatQuotaCountdown(sResetIso, nowMs);
+      extraBuckets.push({
+        limitId,
+        label: pickStr(b.limitName) || pickStr(b.normalModelSlug) || limitId,
+        primaryUsedPct: pUsed,
+        primaryRemainingPct: pUsed !== null ? Math.max(0, 100 - pUsed) : null,
+        primaryWindowLabel: inferWindowLabel(
+          { windowDurationMins: b.primaryWindowDurationMins },
+          pResetIso,
+          nowMs,
+        ),
+        primaryResetText: pCd && pCd !== '即将重置' ? pCd : null,
+        secondaryUsedPct: sUsed,
+        secondaryRemainingPct: sUsed !== null ? Math.max(0, 100 - sUsed) : null,
+        secondaryResetText: sCd && sCd !== '即将重置' ? sCd : null,
+      });
+    }
+  }
+
+  const hasRpcAccountData = Boolean(
+    accountEmail ||
+      workspaceName ||
+      subscriptionActiveUntil ||
+      resetCredits !== null ||
+      accountMetaSampledAt,
+  );
+
+  return {
+    accountEmail,
+    accountType,
+    accountTypeLabel: resolveCodexAccountTypeLabel(accountType),
+    planType,
+    planLabel: resolveCodexPlanLabel(planType),
+    workspaceName,
+    accountId,
+    subscriptionActiveStart,
+    subscriptionActiveUntil,
+    subscriptionCountdownText,
+    ordinaryUsageAllowed,
+    spendControlReached,
+    rateLimitReachedType,
+    credits,
+    resetCredits,
+    individualLimit,
+    extraBuckets,
+    accountMetaSampledAt,
+    hasRpcAccountData,
+  };
 }
 
 function resolveDisplayTargetLabel(q: QuotaStateItem): string {
@@ -50,22 +306,7 @@ function resolveDisplayTargetLabel(q: QuotaStateItem): string {
       lowKey === 'codex' ||
       lowKey === 'account')
   ) {
-    const planType =
-      typeof q.detail?.planType === 'string' ? q.detail.planType.trim().toLowerCase() : '';
-    switch (planType) {
-      case 'pro':
-        return 'ChatGPT Pro 账户';
-      case 'prolite':
-        return 'ChatGPT Pro Lite 账户';
-      case 'plus':
-        return 'ChatGPT Plus 账户';
-      case 'team':
-        return 'ChatGPT Team 账户';
-      case 'enterprise':
-        return 'ChatGPT Enterprise 账户';
-      default:
-        return 'Codex 账户配额';
-    }
+    return resolveCodexPlanLabel(typeof q.detail?.planType === 'string' ? q.detail.planType : null);
   }
   return rawKey || q.harness;
 }
@@ -230,6 +471,7 @@ export function resolveQuotaDisplay(
     weeklyUsedPct,
     weeklyRemainingPct,
     weeklyResetText,
+    codexMeta: resolveCodexQuotaMeta(q, nowMs),
   };
 }
 

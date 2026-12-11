@@ -2154,6 +2154,19 @@ export interface CodexRateLimitWindow {
   resetAtIso: string | null;
 }
 
+export interface CodexCreditsMeta {
+  hasCredits: boolean;
+  unlimited: boolean;
+  balance?: string | null;
+}
+
+export interface CodexIndividualLimitMeta {
+  limit: string;
+  used: string;
+  remainingPercent: number;
+  resetsAt?: string | null;
+}
+
 export interface ExtractedCodexRateLimits {
   sampledAtMs: number;
   limitId: string | null;
@@ -2163,6 +2176,8 @@ export interface ExtractedCodexRateLimits {
   secondary: CodexRateLimitWindow | null;
   rateLimitReachedType: string | null;
   spendControlReached: boolean | null;
+  credits?: CodexCreditsMeta | null;
+  individualLimit?: CodexIndividualLimitMeta | null;
 }
 
 export interface TranscriptLiveState {
@@ -2263,6 +2278,43 @@ function extractCodexRateLimitsFromPayload(
   const spendRaw = rl.spend_control_reached ?? rl.spendControlReached;
   const spendControlReached = typeof spendRaw === 'boolean' ? spendRaw : null;
 
+  let credits: CodexCreditsMeta | null = null;
+  if (rl.credits && typeof rl.credits === 'object' && !Array.isArray(rl.credits)) {
+    const c = rl.credits as Record<string, unknown>;
+    const hasCredits = Boolean(c.has_credits ?? c.hasCredits);
+    const unlimited = Boolean(c.unlimited);
+    const balance =
+      typeof c.balance === 'string' && c.balance.trim()
+        ? c.balance.trim()
+        : typeof c.balance === 'number' && Number.isFinite(c.balance)
+          ? String(c.balance)
+          : null;
+    credits = { hasCredits, unlimited, ...(balance !== null ? { balance } : {}) };
+  }
+
+  let individualLimit: CodexIndividualLimitMeta | null = null;
+  const rawIndiv = rl.individual_limit ?? rl.individualLimit;
+  if (rawIndiv && typeof rawIndiv === 'object' && !Array.isArray(rawIndiv)) {
+    const il = rawIndiv as Record<string, unknown>;
+    const limit = typeof il.limit === 'string' ? il.limit.trim() : '';
+    const used = typeof il.used === 'string' ? il.used.trim() : '';
+    const remPct =
+      typeof il.remaining_percent === 'number'
+        ? il.remaining_percent
+        : typeof il.remainingPercent === 'number'
+          ? il.remainingPercent
+          : 0;
+    const resetMs = parseTimestampMs(il.resets_at ?? il.resetsAt);
+    if (limit || used) {
+      individualLimit = {
+        limit,
+        used,
+        remainingPercent: Number.isFinite(remPct) ? remPct : 0,
+        ...(resetMs > 0 ? { resetsAt: new Date(resetMs).toISOString() } : {}),
+      };
+    }
+  }
+
   return {
     sampledAtMs,
     limitId: pickStr(rl.limit_id, rl.limitId),
@@ -2272,6 +2324,8 @@ function extractCodexRateLimitsFromPayload(
     secondary,
     rateLimitReachedType: pickStr(rl.rate_limit_reached_type, rl.rateLimitReachedType),
     spendControlReached,
+    ...(credits ? { credits } : {}),
+    ...(individualLimit ? { individualLimit } : {}),
   };
 }
 
@@ -2304,6 +2358,8 @@ export function codexRateLimitsToQuotaSnapshot(
   if (extracted.limitName) detail.limitName = extracted.limitName;
   if (extracted.rateLimitReachedType) detail.rateLimitReachedType = extracted.rateLimitReachedType;
   if (extracted.spendControlReached !== null) detail.spendControlReached = extracted.spendControlReached;
+  if (extracted.credits) detail.credits = extracted.credits;
+  if (extracted.individualLimit) detail.individualLimit = extracted.individualLimit;
 
   if (primary) {
     detail.primaryUsedPercent = primary.usedPercent;

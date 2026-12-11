@@ -501,6 +501,16 @@ export function ContrastIcon(props: IconProps) {
   );
 }
 
+export function InfoIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="12" cy="12" r="9.5" />
+      <path d="M12 16v-4" />
+      <path d="M12 8h.01" />
+    </Icon>
+  );
+}
+
 /** Eight-spoked Dharma Wheel lotus emblem (八辐法轮印) for Classic Dharma Light mode */
 export function DharmaWheelSealIcon({ size = 14, ...props }: IconProps) {
   return (

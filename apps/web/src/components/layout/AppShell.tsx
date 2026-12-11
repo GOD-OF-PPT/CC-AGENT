@@ -552,14 +552,22 @@ export function AppShell({
         >
           {topQuotas.map((disp) => {
             const toneCls = disp.exhausted ? 'danger' : disp.warning ? 'warn' : '';
+            const extraHintParts: string[] = [];
+            if (disp.codexMeta?.accountEmail) {
+              extraHintParts.push(disp.codexMeta.accountEmail);
+            }
+            if (disp.codexMeta?.resetCredits) {
+              extraHintParts.push(`重置卡 ${disp.codexMeta.resetCredits.availableCount} 张`);
+            }
+            const extraHint = extraHintParts.length > 0 ? ` · ${extraHintParts.join(' · ')}` : '';
             return (
               <div
                 key={disp.quota.id}
                 className="v4-quota-row"
                 title={
                   disp.exhausted
-                    ? `${disp.quota.harness} ${disp.windowLabel}：已耗尽${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}`
-                    : `${disp.quota.harness} ${disp.windowLabel}：剩余 ${disp.remainingPct}%（已用 ${disp.usedPct}%）${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}`
+                    ? `${disp.quota.harness} ${disp.windowLabel}：已耗尽${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}${extraHint}`
+                    : `${disp.quota.harness} ${disp.windowLabel}：剩余 ${disp.remainingPct}%（已用 ${disp.usedPct}%）${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}${extraHint}`
                 }
               >
                 <span className="v4-quota-name">{disp.quota.harness}</span>

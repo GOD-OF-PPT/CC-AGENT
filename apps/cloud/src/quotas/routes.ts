@@ -88,6 +88,50 @@ export function normalizeQuotaModelKey(harness: string, modelKey: string): strin
   return trimmed || harness;
 }
 
+const STICKY_ACCOUNT_QUOTA_META_KEYS = [
+  'accountEmail',
+  'accountType',
+  'workspaceName',
+  'accountId',
+  'userId',
+  'subscriptionActiveStart',
+  'subscriptionActiveUntil',
+  'resetCredits',
+  'credits',
+  'individualLimit',
+  'ordinaryUsageAllowed',
+  'extraBuckets',
+  'accountMetaSampledAt',
+  'planType',
+] as const;
+
+/**
+ * Merges incoming quota detail with previously stored sticky account & reset-credit metadata.
+ * - `active_rpc` snapshots are authoritative for account metadata (so switching accounts clears stale fields).
+ * - Non-RPC snapshots (`local_transcript`, `active_push`, `passive_event`) carry forward missing account
+ *   email, workspace name, subscription validity, reset cards, credits, and extra buckets.
+ */
+export function mergeQuotaDetailWithStickyMeta(
+  existingDetail: unknown,
+  incomingDetail: Record<string, unknown>,
+  incomingSource: string,
+): Record<string, unknown> {
+  if (incomingSource === 'active_rpc') {
+    return { ...incomingDetail };
+  }
+  if (!existingDetail || typeof existingDetail !== 'object' || Array.isArray(existingDetail)) {
+    return { ...incomingDetail };
+  }
+  const prev = existingDetail as Record<string, unknown>;
+  const merged: Record<string, unknown> = { ...incomingDetail };
+  for (const key of STICKY_ACCOUNT_QUOTA_META_KEYS) {
+    if (merged[key] === undefined && prev[key] !== undefined) {
+      merged[key] = prev[key];
+    }
+  }
+  return merged;
+}
+
 export class QuotaService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
@@ -99,6 +143,16 @@ export class QuotaService {
     this.hub = hub;
     this.push = push;
     this.hub.setHostFrameHandler((hostId, frame) => this.handleHostFrame(hostId, frame));
+    if (typeof this.hub.onHostOnline === 'function') {
+      this.hub.onHostOnline((hostId) => {
+        const timer = setTimeout(() => {
+          if (this.hub.isHostOnline(hostId)) {
+            this.hub.sendToHost(hostId, createWSFrame('quota.poll', {}));
+          }
+        }, 1500);
+        if (typeof timer.unref === 'function') timer.unref();
+      });
+    }
   }
 
   onRefreshRequest(fn: () => Promise<void>): void {
@@ -283,6 +337,15 @@ export class QuotaService {
     }
 
     const prevStatus = existing[0]?.status;
+    const mergedDetail = mergeQuotaDetailWithStickyMeta(
+      existing[0]?.detailJson,
+      rawDetail,
+      item.source,
+    );
+    const broadcastItem: QuotaSnapshotItem = {
+      ...item,
+      detail: mergedDetail,
+    };
 
     if (existing.length > 0) {
       await this.db
@@ -292,7 +355,7 @@ export class QuotaService {
           status: item.status,
           resetAt: validResetAt ?? existing[0].resetAt,
           source: item.source,
-          detailJson: rawDetail,
+          detailJson: mergedDetail,
           updatedAt: now,
         })
         .where(eq(quotaStates.id, existing[0].id));
@@ -306,7 +369,7 @@ export class QuotaService {
         status: item.status,
         resetAt: validResetAt,
         source: item.source,
-        detailJson: rawDetail,
+        detailJson: mergedDetail,
         updatedAt: now,
       });
     }
@@ -327,7 +390,7 @@ export class QuotaService {
     this.hub.broadcastToClients(
       createWSFrame('quota.report', {
         hostId,
-        item,
+        item: broadcastItem,
       }),
     );
   }

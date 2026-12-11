@@ -1024,6 +1024,46 @@ export const pushApi = {
   },
 };
 
+export interface CodexResetCreditItem {
+  id: string;
+  resetType?: string;
+  status?: string;
+  title?: string | null;
+  description?: string | null;
+  grantedAt?: string | null;
+  expiresAt?: string | null;
+}
+
+export interface CodexResetCreditsSummary {
+  availableCount: number;
+  credits?: CodexResetCreditItem[] | null;
+}
+
+export interface CodexCreditsSnapshot {
+  hasCredits?: boolean;
+  unlimited?: boolean;
+  balance?: string | null;
+}
+
+export interface CodexIndividualLimitSnapshot {
+  limit?: string;
+  used?: string;
+  remainingPercent?: number;
+  resetsAt?: string | null;
+}
+
+export interface CodexExtraBucketSnapshot {
+  limitId: string;
+  limitName?: string | null;
+  normalModelSlug?: string | null;
+  primaryUsedPercent?: number;
+  primaryWindowDurationMins?: number;
+  primaryResetAt?: string | null;
+  secondaryUsedPercent?: number;
+  secondaryWindowDurationMins?: number;
+  secondaryResetAt?: string | null;
+}
+
 export interface QuotaStateItem {
   id: string;
   hostId: string;
@@ -1034,6 +1074,29 @@ export interface QuotaStateItem {
   resetAt: string | null;
   source: string;
   detail?: {
+    sampledAt?: string;
+    accountMetaSampledAt?: string;
+    planType?: string;
+    limitId?: string;
+    limitName?: string;
+    accountEmail?: string;
+    accountType?: string;
+    workspaceName?: string;
+    accountId?: string;
+    userId?: string;
+    subscriptionActiveStart?: string;
+    subscriptionActiveUntil?: string;
+    ordinaryUsageAllowed?: boolean;
+    spendControlReached?: boolean;
+    rateLimitReachedType?: string;
+    credits?: CodexCreditsSnapshot;
+    resetCredits?: CodexResetCreditsSummary;
+    individualLimit?: CodexIndividualLimitSnapshot;
+    extraBuckets?: CodexExtraBucketSnapshot[];
+    primaryUsedPercent?: number;
+    primaryResetAt?: string;
+    secondaryUsedPercent?: number;
+    secondaryResetAt?: string;
     window5hPercent?: number;
     window5hResetAt?: string;
     windowDurationMins?: number;

@@ -5022,6 +5022,278 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   height: 100%;
 }
 
+/* Codex Subscription & Reset-Card Info Button + Floating Popover / Mobile Sheet */
+.v4-quota-info-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--hair);
+  background: var(--surface);
+  color: var(--dim);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+.v4-quota-info-btn:hover,
+.v4-quota-info-btn.active {
+  background: var(--hover);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.v4-quota-info-btn.has-reset-cards {
+  padding: 0 8px 0 6px;
+  border-color: var(--accent-border, rgba(16, 163, 127, 0.35));
+  background: var(--accent-soft, rgba(16, 163, 127, 0.1));
+  color: var(--accent, var(--green));
+}
+.v4-quota-info-card-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.v4-quota-info-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 150;
+  background: var(--scrim, rgba(0, 0, 0, 0.45));
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: max(12px, env(safe-area-inset-top, 12px)) max(10px, env(safe-area-inset-right, 10px)) max(10px, env(safe-area-inset-bottom, 10px)) max(10px, env(safe-area-inset-left, 10px));
+}
+
+.v4-quota-info-popover {
+  z-index: 150;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow-floating);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  max-height: min(74dvh, 520px);
+  overflow: hidden;
+}
+
+.v4-quota-info-popover.is-mobile-sheet {
+  width: 100%;
+  max-width: 440px;
+  max-height: calc(var(--vvh, 100dvh) - 32px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  border-radius: 16px;
+}
+
+.v4-quota-info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--hair);
+  background: var(--well);
+  flex-shrink: 0;
+}
+
+.v4-quota-info-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.v4-quota-info-host {
+  font-size: 10.5px;
+  color: var(--quiet);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v4-quota-info-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.v4-quota-info-close:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.v4-quota-info-body {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.v4-quota-info-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.v4-quota-info-section + .v4-quota-info-section {
+  padding-top: 10px;
+  border-top: 1px solid var(--hair);
+}
+
+.v4-quota-info-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.v4-quota-info-sec-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--dim);
+}
+
+.v4-quota-info-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.v4-quota-info-kv {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.v4-quota-info-k {
+  color: var(--dim);
+  flex-shrink: 0;
+}
+
+.v4-quota-info-v {
+  color: var(--ink);
+  text-align: right;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.v4-quota-info-code {
+  color: var(--quiet);
+  font-size: 11px;
+}
+
+.v4-quota-info-muted {
+  color: var(--quiet);
+}
+
+.v4-quota-info-email-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  justify-content: flex-end;
+  max-width: 100%;
+}
+
+.v4-quota-info-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid var(--hair);
+  background: var(--well);
+  color: var(--dim);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.v4-quota-info-copy-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.v4-quota-info-empty-hint {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--line);
+  background: var(--well);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+
+.v4-quota-reset-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.v4-quota-reset-card-item {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--well);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.v4-quota-reset-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.v4-quota-reset-card-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dim);
+}
+
+.v4-quota-reset-card-dates {
+  font-size: 10.5px;
+  color: var(--quiet);
+}
+
+.v4-quota-info-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--hair);
+  background: var(--well);
+  font-size: 11px;
+  color: var(--quiet);
+  flex-shrink: 0;
+}
+
 .v3-setup-gate-banner {
   margin: 8px 16px 0;
   padding: 9px 12px;
@@ -13312,6 +13584,36 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   .v3-question-opt:active,
   .v3-q-step-pill:active,
   .v3-q-collapsed-btn:active {
+    background: var(--hover) !important;
+  }
+
+  .v4-quota-info-btn {
+    min-width: 36px;
+    min-height: 36px;
+    justify-content: center;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .v4-quota-info-close,
+  .v4-quota-info-copy-btn {
+    min-width: 40px;
+    min-height: 40px;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .v4-quota-info-btn:hover {
+    background: var(--surface);
+    border-color: var(--hair);
+  }
+  .v4-quota-info-btn.has-reset-cards:hover {
+    background: var(--accent-soft, rgba(16, 163, 127, 0.1));
+    border-color: var(--accent-border, rgba(16, 163, 127, 0.35));
+  }
+  .v4-quota-info-btn:active,
+  .v4-quota-info-close:active,
+  .v4-quota-info-copy-btn:active {
     background: var(--hover) !important;
   }
 
