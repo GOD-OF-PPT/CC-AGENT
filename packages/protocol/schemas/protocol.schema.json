@@ -95,6 +95,7 @@
       "session.send",
       "session.steer",
       "session.interrupt",
+      "session.close",
       "session.approve",
       "session.set_model",
       "session.set_permission",
@@ -443,6 +444,16 @@
         { "name": "sessionId", "type": "string", "required": true },
         { "name": "taskId", "type": "string", "required": true },
         { "name": "permissionLevel", "type": "PermissionLevel", "required": true }
+      ]
+    },
+    "SessionCloseCommand": {
+      "description": "Gracefully unsubscribe and close one active session (or all idle sessions on the host) to release local CLI writer locks.",
+      "fields": [
+        { "name": "sessionId", "type": "string", "required": false },
+        { "name": "taskId", "type": "string", "required": false },
+        { "name": "idleOnly", "type": "boolean", "required": false },
+        { "name": "harness", "type": "HarnessKind", "required": false },
+        { "name": "reason", "type": "string", "required": false }
       ]
     },
     "ToolTodoItem": {

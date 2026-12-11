@@ -1187,6 +1187,7 @@ type codexSession struct {
 	params                adapters.StartParams
 	cb                    adapters.SessionCallbacks
 	mu                    sync.Mutex
+	closeOnce             sync.Once
 	threadID              string
 	turnID                string
 	model                 string
@@ -1988,6 +1989,37 @@ func (s *codexSession) SetCollaborationMode(mode string) {
 	s.mu.Unlock()
 }
 
-func (s *codexSession) ExternalThreadID() string { return s.threadID }
+func (s *codexSession) ExternalThreadID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.threadID
+}
 
-func (s *codexSession) Close() error { return s.proc.Close() }
+// Close gracefully unsubscribes the active Codex thread (immediately releasing Codex's
+// single-writer lock on the thread SQLite/rollout) before tearing down the app-server process tree.
+func (s *codexSession) Close() error {
+	var closeErr error
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		tid := s.threadID
+		proc := s.proc
+		s.mu.Unlock()
+
+		if proc == nil {
+			return
+		}
+		if tid != "" {
+			select {
+			case <-proc.Done():
+			default:
+				uCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+				_, _ = proc.Call(uCtx, "thread/unsubscribe", map[string]any{
+					"threadId": tid,
+				})
+				cancel()
+			}
+		}
+		closeErr = proc.Close()
+	})
+	return closeErr
+}

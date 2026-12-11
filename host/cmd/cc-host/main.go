@@ -36,7 +36,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.3.8"
+const HostVersion = "0.3.9"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -54,6 +54,7 @@ var HostCapabilities = []string{
 	"git.branches",
 	"tool.structured",
 	"quota.codex_meta",
+	"session.release_lock",
 }
 
 func main() {
@@ -394,6 +395,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 				protocol.WSFrameTypeSessionSend,
 				protocol.WSFrameTypeSessionSteer,
 				protocol.WSFrameTypeSessionInterrupt,
+				protocol.WSFrameTypeSessionClose,
 				protocol.WSFrameTypeSessionApprove,
 				protocol.WSFrameTypeSessionSetModel,
 				protocol.WSFrameTypeSessionSetPermission:
@@ -825,6 +827,17 @@ func handleSessionCommand(client *transport.Client, mgr *adapters.Manager, frame
 		}
 		err := mgr.Interrupt(cmd)
 		sendResp(err == nil, map[string]any{"interrupted": true}, err)
+
+	case protocol.WSFrameTypeSessionClose:
+		go func() {
+			var cmd protocol.SessionCloseCommand
+			if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+				sendResp(false, nil, err)
+				return
+			}
+			data, err := mgr.CloseSessionByCommand(cmd)
+			sendResp(err == nil, data, err)
+		}()
 
 	case protocol.WSFrameTypeSessionApprove:
 		var cmd protocol.ApprovalDecisionCommand

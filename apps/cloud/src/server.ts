@@ -89,6 +89,9 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     void taskService.drainConcurrencyQueue(hostId).catch(() => {});
   });
   externalService.setSessionService(sessionService);
+  sessionService.setBeforeReattachReleasedTask(async (task) => {
+    await externalService.syncReleasedTaskDelta(task, { force: true });
+  });
   externalService.setQuotaService(quotaService);
   quotaService.onRefreshRequest(() => externalService.refreshCodexQuotasFromHosts());
   await sessionService.reconcileZombieTasks();

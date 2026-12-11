@@ -13,6 +13,7 @@ import {
   type ModelsReportPayload,
   type PermissionLevel,
   type SequencedEventEnvelope,
+  type SessionCloseCommand,
   type SessionInterruptCommand,
   type SessionSendCommand,
   type SessionSetModelCommand,
@@ -261,6 +262,7 @@ export class SessionService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
   private readonly turnSettledListeners: TaskTurnSettledListener[] = [];
+  private beforeReattachReleasedTask: ((task: TaskRow) => Promise<void>) | null = null;
   private readonly offlineTaskGraceMs: number;
   private readonly offlineReconcileTimers = new Map<string, NodeJS.Timeout>();
 
@@ -283,6 +285,10 @@ export class SessionService {
         this.scheduleOfflineHostReconcile(hostId, meta.reason);
       }
     });
+  }
+
+  setBeforeReattachReleasedTask(fn: (task: TaskRow) => Promise<void>): void {
+    this.beforeReattachReleasedTask = fn;
   }
 
   stop(): void {
@@ -826,8 +832,12 @@ export class SessionService {
       !latest ||
       latest.status === 'failed' ||
       latest.status === 'completed' ||
-      latest.status === 'interrupted'
+      latest.status === 'interrupted' ||
+      latest.status === 'released'
     ) {
+      if (latest?.status === 'released' && this.beforeReattachReleasedTask) {
+        await this.beforeReattachReleasedTask(task).catch(() => {});
+      }
       const created = await this.startSessionForTask(task, project, {
         initialPrompt: prompt,
         attachments,
@@ -918,6 +928,227 @@ export class SessionService {
       targetId: task.id,
       detail: { sessionId: latest.id },
     });
+  }
+
+  async releaseTaskSession(
+    task: TaskRow,
+    actor: string,
+    reason:
+      | 'user_requested'
+      | 'task_settled'
+      | 'task_cancelled'
+      | 'task_finished'
+      | 'task_archived' = 'user_requested',
+    ip?: string,
+    userAgent?: string,
+  ): Promise<{
+    ok: true;
+    released: boolean;
+    alreadyReleased?: boolean;
+    sessionId?: string;
+    releasedCount?: number;
+  }> {
+    const latest = await this.getLatestSession(task.id);
+    if (!latest || latest.status === 'released' || latest.endedAt != null) {
+      return { ok: true, released: false, alreadyReleased: true, sessionId: latest?.id };
+    }
+
+    if (reason === 'user_requested' && (latest.status === 'running' || latest.status === 'starting')) {
+      throw Object.assign(new Error('当前回复正在生成中，请先点击「中断」后再释放本地会话锁。'), {
+        status: 409,
+      });
+    }
+
+    const hostOnline = this.hub.isHostOnline(task.hostId);
+    if (!hostOnline) {
+      if (reason === 'user_requested') {
+        throw Object.assign(new Error('宿主机当前离线，无法远程释放本地会话锁。'), { status: 503 });
+      }
+      await this.db
+        .update(sessions)
+        .set({ status: 'released', endedAt: new Date() })
+        .where(eq(sessions.id, latest.id));
+      return { ok: true, released: false, sessionId: latest.id };
+    }
+
+    if (!this.hub.hasHostCapability(task.hostId, 'session.release_lock')) {
+      if (reason === 'user_requested') {
+        throw Object.assign(
+          new Error(
+            '当前宿主机运行的 cc-host 版本较旧，不支持远程释放会话锁；请升级宿主机 cc-host 至 v0.3.9+（或重启 cc-host）后即可一键交还本地 Codex。',
+          ),
+          { status: 409 },
+        );
+      }
+      return { ok: true, released: false, sessionId: latest.id };
+    }
+
+    const resp = await this.hub.requestHost<{
+      released?: boolean;
+      alreadyClosed?: boolean;
+      releasedCount?: number;
+    }>(
+      task.hostId,
+      createWSFrame<SessionCloseCommand>('session.close', {
+        sessionId: latest.id,
+        taskId: task.id,
+        reason,
+      }),
+      10_000,
+    );
+
+    const now = new Date();
+    await this.db
+      .update(sessions)
+      .set({ status: 'released', endedAt: now })
+      .where(eq(sessions.id, latest.id));
+
+    const releasedCount = resp.releasedCount ?? (resp.alreadyClosed ? 0 : 1);
+    if (releasedCount > 0) {
+      await this.updateHostActiveSessionsHint(task.hostId, (prev) => Math.max(0, prev - releasedCount));
+    }
+
+    await recordAudit(this.db, {
+      actor,
+      action: 'session.lock.released',
+      targetType: 'task',
+      targetId: task.id,
+      detail: { sessionId: latest.id, reason, releasedCount },
+      ip,
+      userAgent,
+    });
+
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId: task.id,
+        sessionId: latest.id,
+        sessionStatus: 'released',
+        releaseReason: reason,
+      }),
+    );
+
+    return {
+      ok: true,
+      released: Boolean(resp.released || !resp.alreadyClosed),
+      alreadyReleased: Boolean(resp.alreadyClosed),
+      sessionId: latest.id,
+      releasedCount,
+    };
+  }
+
+  private async updateHostActiveSessionsHint(
+    hostId: string,
+    computeNext: (prev: number) => number,
+  ): Promise<void> {
+    try {
+      const [h] = await this.db
+        .select({ metricsJson: hosts.metricsJson })
+        .from(hosts)
+        .where(eq(hosts.id, hostId))
+        .limit(1);
+      if (!h) return;
+      const metrics = { ...((h.metricsJson ?? {}) as Record<string, unknown>) };
+      const prev = typeof metrics.activeSessions === 'number' ? metrics.activeSessions : 0;
+      const next = Math.max(0, computeNext(prev));
+      if (next === prev) return;
+      metrics.activeSessions = next;
+      await this.db.update(hosts).set({ metricsJson: metrics }).where(eq(hosts.id, hostId));
+    } catch {
+      // Best-effort UI hint; next host.heartbeat restores ground truth.
+    }
+  }
+
+  async releaseIdleHostSessions(
+    hostId: string,
+    actor: string,
+    harness?: HarnessKind,
+    ip?: string,
+    userAgent?: string,
+  ): Promise<{
+    ok: true;
+    releasedCount: number;
+    releasedSessionIds: string[];
+    skippedBusyCount: number;
+  }> {
+    if (!this.hub.isHostOnline(hostId)) {
+      throw Object.assign(new Error('宿主机当前离线，无法释放空闲会话锁。'), { status: 503 });
+    }
+    if (!this.hub.hasHostCapability(hostId, 'session.release_lock')) {
+      throw Object.assign(
+        new Error(
+          '当前宿主机运行的 cc-host 版本较旧，不支持远程释放空闲会话锁；请升级至 v0.3.9+ 或重启 cc-host。',
+        ),
+        { status: 409 },
+      );
+    }
+
+    const resp = await this.hub.requestHost<{
+      releasedCount?: number;
+      releasedSessionIds?: string[];
+      skippedBusyCount?: number;
+    }>(
+      hostId,
+      createWSFrame<SessionCloseCommand>('session.close', {
+        idleOnly: true,
+        ...(harness ? { harness } : {}),
+        reason: 'idle_cleanup',
+      }),
+      12_000,
+    );
+
+    const releasedSessionIds = Array.isArray(resp.releasedSessionIds) ? resp.releasedSessionIds : [];
+    const now = new Date();
+    const affectedTaskIds = new Set<string>();
+    if (releasedSessionIds.length > 0) {
+      const rows = await this.db
+        .select({ id: sessions.id, taskId: sessions.taskId })
+        .from(sessions)
+        .where(inArray(sessions.id, releasedSessionIds));
+      for (const r of rows) affectedTaskIds.add(r.taskId);
+      await this.db
+        .update(sessions)
+        .set({ status: 'released', endedAt: now })
+        .where(inArray(sessions.id, releasedSessionIds));
+    }
+
+    const releasedCount = resp.releasedCount ?? releasedSessionIds.length;
+    const skippedBusyCount = resp.skippedBusyCount ?? 0;
+    if (releasedCount > 0) {
+      await this.updateHostActiveSessionsHint(hostId, (prev) =>
+        harness ? Math.max(0, prev - releasedCount) : skippedBusyCount,
+      );
+    }
+
+    await recordAudit(this.db, {
+      actor,
+      action: 'host.idle_sessions.released',
+      targetType: 'host',
+      targetId: hostId,
+      detail: {
+        harness: harness ?? 'all',
+        releasedCount,
+        skippedBusyCount,
+      },
+      ip,
+      userAgent,
+    });
+
+    for (const taskId of affectedTaskIds) {
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', {
+          taskId,
+          sessionStatus: 'released',
+          releaseReason: 'idle_cleanup',
+        }),
+      );
+    }
+
+    return {
+      ok: true,
+      releasedCount,
+      releasedSessionIds,
+      skippedBusyCount,
+    };
   }
 
   async searchFiles(task: TaskRow, query: string, limit = 20): Promise<WorktreeFileMatch[]> {
@@ -2369,8 +2600,36 @@ export class SessionService {
         if (extThread) upd.externalThreadId = extThread;
         if (statusStr === 'idle') upd.status = 'idle';
         if (statusStr === 'failed') upd.status = 'failed';
+        if (statusStr === 'released') {
+          upd.status = 'released';
+          upd.endedAt = new Date();
+        }
         if (Object.keys(upd).length > 0) {
           await this.db.update(sessions).set(upd).where(eq(sessions.id, env.sessionId));
+        }
+      }
+
+      if (env.taskId && statusStr === 'released') {
+        if (sessionRole !== 'supervisor') {
+          const [currentTask] = await this.db
+            .select({ status: tasks.status })
+            .from(tasks)
+            .where(eq(tasks.id, env.taskId))
+            .limit(1);
+          if (currentTask && currentTask.status === 'running') {
+            await this.db
+              .update(tasks)
+              .set({ status: 'review', updatedAt: new Date() })
+              .where(eq(tasks.id, env.taskId));
+          }
+          this.hub.broadcastToClients(
+            createWSFrame('task.updated', {
+              taskId: env.taskId,
+              sessionId: env.sessionId,
+              sessionStatus: 'released',
+              releaseReason: typeof payload.reason === 'string' ? payload.reason : 'idle_timeout',
+            }),
+          );
         }
       }
 

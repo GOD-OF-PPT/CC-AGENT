@@ -237,6 +237,7 @@ type LineHandler func(msg RawMessage)
 // Process wraps a bidirectional stdio NDJSON / JSON-RPC subprocess with no 64KB line limit.
 type Process struct {
 	cmd    *exec.Cmd
+	tree   *processTreeHandle
 	stdin  io.WriteCloser
 	wmu    sync.Mutex
 	nextID atomic.Int64
@@ -250,8 +251,9 @@ type Process struct {
 	onServerReq ServerRequestHandler
 	onLine      LineHandler
 
-	done chan struct{}
-	err  error
+	closeOnce sync.Once
+	done      chan struct{}
+	err       error
 }
 
 func Start(ctx context.Context, dir string, bin string, args ...string) (*Process, error) {
@@ -260,6 +262,23 @@ func Start(ctx context.Context, dir string, bin string, args ...string) (*Proces
 		cmd.Dir = dir
 	}
 	cmd.Env = DefaultEnv()
+	configureProcessTreeCmd(cmd)
+
+	var treeMu sync.Mutex
+	var tree *processTreeHandle
+	cmd.Cancel = func() error {
+		treeMu.Lock()
+		t := tree
+		treeMu.Unlock()
+		if t != nil {
+			t.ForceTerminate(cmd)
+			return nil
+		}
+		if cmd.Process != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -277,8 +296,14 @@ func Start(ctx context.Context, dir string, bin string, args ...string) (*Proces
 		return nil, fmt.Errorf("start %s: %w", bin, err)
 	}
 
+	attachedTree := attachProcessTree(cmd)
+	treeMu.Lock()
+	tree = attachedTree
+	treeMu.Unlock()
+
 	p := &Process{
 		cmd:     cmd,
+		tree:    attachedTree,
 		stdin:   stdin,
 		pending: make(map[string]chan RawMessage),
 		done:    make(chan struct{}),
@@ -318,7 +343,12 @@ func (p *Process) readStderr(r io.Reader) {
 }
 
 func (p *Process) readStdout(r io.Reader) {
-	defer close(p.done)
+	defer func() {
+		if p.tree != nil {
+			p.tree.Release()
+		}
+		close(p.done)
+	}()
 	br := bufio.NewReaderSize(r, 256*1024)
 	for {
 		line, err := br.ReadBytes('\n')
@@ -526,17 +556,47 @@ func (p *Process) Done() <-chan struct{} {
 }
 
 func (p *Process) Close() error {
-	_ = p.CloseStdin()
-	select {
-	case <-p.done:
-		return p.err
-	case <-time.After(1500 * time.Millisecond):
-		if p.cmd.Process != nil {
+	var closeErr error
+	p.closeOnce.Do(func() {
+		_ = p.CloseStdin()
+		select {
+		case <-p.done:
+			// Even if the direct wrapper exited on EOF, ensure no orphan descendants remain.
+			if p.tree != nil {
+				p.tree.ForceTerminate(p.cmd)
+				p.tree.Release()
+			}
+			closeErr = p.err
+			return
+		case <-time.After(1200 * time.Millisecond):
+		}
+
+		if p.tree != nil {
+			p.tree.GracefulTerminate(p.cmd)
+		}
+		select {
+		case <-p.done:
+			if p.tree != nil {
+				p.tree.Release()
+			}
+			closeErr = errors.New("process terminated on close")
+			return
+		case <-time.After(800 * time.Millisecond):
+		}
+
+		if p.tree != nil {
+			p.tree.ForceTerminate(p.cmd)
+			p.tree.Release()
+		} else if p.cmd.Process != nil {
 			_ = p.cmd.Process.Kill()
 		}
-		<-p.done
-		return errors.New("process killed on close")
-	}
+		select {
+		case <-p.done:
+		case <-time.After(2 * time.Second):
+		}
+		closeErr = errors.New("process killed on close")
+	})
+	return closeErr
 }
 
 func (p *Process) StderrTail(n int) string {

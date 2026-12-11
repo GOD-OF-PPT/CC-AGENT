@@ -314,6 +314,18 @@ export const hostsApi = {
       },
     );
   },
+
+  releaseIdleSessions(id: string, harness?: HarnessKind) {
+    return apiFetch<{
+      ok: true;
+      releasedCount: number;
+      releasedSessionIds: string[];
+      skippedBusyCount: number;
+    }>(`/api/hosts/${encodeURIComponent(id)}/release-idle-sessions`, {
+      method: 'POST',
+      body: JSON.stringify(harness ? { harness } : {}),
+    });
+  },
 };
 
 export interface ProjectItem {
@@ -441,12 +453,15 @@ export interface TaskDetailResponse {
   sessions: Array<{
     id: string;
     harness: HarnessKind;
+    role?: string | null;
     model: string;
     effort: string;
     status: string;
     externalThreadId: string | null;
     parentSessionId: string | null;
     handoffSummary: string | null;
+    startedAt?: string | null;
+    endedAt?: string | null;
   }>;
   events: Array<{
     id: string;
@@ -734,6 +749,18 @@ export const tasksApi = {
   },
   interrupt(id: string) {
     return apiFetch<{ ok: true }>(`/api/tasks/${encodeURIComponent(id)}/interrupt`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+  releaseLock(id: string) {
+    return apiFetch<{
+      ok: true;
+      released: boolean;
+      alreadyReleased?: boolean;
+      sessionId?: string;
+      releasedCount?: number;
+    }>(`/api/tasks/${encodeURIComponent(id)}/release-lock`, {
       method: 'POST',
       body: JSON.stringify({}),
     });

@@ -152,7 +152,10 @@ export function createApp(options: CloudAppOptions): Hono {
   protectedApi.use('*', createAuthMiddleware(options.dbHandle.db));
   protectedApi.use('*', createCsrfMiddleware());
   protectedApi.route('/audit-logs', createAuditRoutes(options.dbHandle.db));
-  protectedApi.route('/hosts', createHostRoutes(options.dbHandle.db, options.hub, options.publicOrigin));
+  protectedApi.route(
+    '/hosts',
+    createHostRoutes(options.dbHandle.db, options.hub, options.publicOrigin, options.sessionService),
+  );
   protectedApi.route(
     '/projects',
     createProjectRoutes(

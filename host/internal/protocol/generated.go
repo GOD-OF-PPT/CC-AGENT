@@ -192,6 +192,7 @@ const (
 	WSFrameTypeSessionSend WSFrameType = "session.send"
 	WSFrameTypeSessionSteer WSFrameType = "session.steer"
 	WSFrameTypeSessionInterrupt WSFrameType = "session.interrupt"
+	WSFrameTypeSessionClose WSFrameType = "session.close"
 	WSFrameTypeSessionApprove WSFrameType = "session.approve"
 	WSFrameTypeSessionSetModel WSFrameType = "session.set_model"
 	WSFrameTypeSessionSetPermission WSFrameType = "session.set_permission"
@@ -261,6 +262,7 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeSessionSend,
 	WSFrameTypeSessionSteer,
 	WSFrameTypeSessionInterrupt,
+	WSFrameTypeSessionClose,
 	WSFrameTypeSessionApprove,
 	WSFrameTypeSessionSetModel,
 	WSFrameTypeSessionSetPermission,
@@ -575,6 +577,15 @@ type SessionSetPermissionCommand struct {
 	SessionID string `json:"sessionId"`
 	TaskID string `json:"taskId"`
 	PermissionLevel PermissionLevel `json:"permissionLevel"`
+}
+
+// SessionCloseCommand: Gracefully unsubscribe and close one active session (or all idle sessions on the host) to release local CLI writer locks.
+type SessionCloseCommand struct {
+	SessionID string `json:"sessionId,omitempty"`
+	TaskID string `json:"taskId,omitempty"`
+	IdleOnly bool `json:"idleOnly,omitempty"`
+	Harness HarnessKind `json:"harness,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // ToolTodoItem: Single todo/plan item parsed from TodoWrite or Codex update_plan.

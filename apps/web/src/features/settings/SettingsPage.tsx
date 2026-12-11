@@ -9,12 +9,12 @@ import {
   type HostItem,
   type PairingCodeResponse,
 } from '../../lib/api';
-import { CopyIcon, KeyIcon, RefreshIcon } from '../../components/ui/icons';
+import { CopyIcon, KeyIcon, RefreshIcon, UnlockIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 
-const LATEST_HOST_VERSION = '0.3.7';
+const LATEST_HOST_VERSION = '0.3.9';
 
 function isHostVersionBelow(current: string, target: string): boolean {
   const parse = (v: string) =>
@@ -108,6 +108,31 @@ export function SettingsPage({
       setNotice(`已立即吊销主机「${host.name}」的设备令牌并断开连接`);
     } catch (err) {
       setError(err instanceof Error ? err.message : '吊销主机失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReleaseIdleSessions(host: HostItem) {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const res = await hostsApi.releaseIdleSessions(host.id);
+      await onRefreshHosts();
+      if (res.releasedCount > 0) {
+        setNotice(
+          `已释放主机「${host.name}」上 ${res.releasedCount} 个空闲会话锁${
+            res.skippedBusyCount > 0 ? `（保留 ${res.skippedBusyCount} 个运行中会话）` : ''
+          }，本地 Codex Desktop 可直接续聊`,
+        );
+      } else if (res.skippedBusyCount > 0) {
+        setNotice(`主机「${host.name}」上的 ${res.skippedBusyCount} 个会话均在运行中，暂无可释放的空闲会话`);
+      } else {
+        setNotice(`主机「${host.name}」当前无占锁的空闲会话`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '释放空闲会话锁失败');
     } finally {
       setBusy(false);
     }
@@ -259,19 +284,33 @@ export function SettingsPage({
                       {h.revokedAt && <Badge tone="red">已吊销</Badge>}
                     </div>
                     {!h.revokedAt && (
-                      <Button
-                        type="button"
-                        variant="danger"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => setRevokeTarget(h)}
-                      >
-                        吊销令牌
-                      </Button>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        {h.online && (h.metrics?.activeSessions ?? 0) > 0 && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={busy}
+                            title="释放该宿主机上全部空闲会话的写入锁（运行中的会话不受影响）"
+                            onClick={() => void handleReleaseIdleSessions(h)}
+                          >
+                            <UnlockIcon size={12} /> 释放空闲锁 ({h.metrics?.activeSessions})
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          variant="danger"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => setRevokeTarget(h)}
+                        >
+                          吊销令牌
+                        </Button>
+                      </div>
                     )}
                   </div>
                   <div style={{ fontSize: 11.5, color: 'var(--dim)' }} className="mono">
-                    ID: {h.id} · v{h.version} · ack_seq={h.lastAckSeq} · clone={h.cloneRoot || '—'}
+                    ID: {h.id} · v{h.version} · ack_seq={h.lastAckSeq} · sessions={h.metrics?.activeSessions ?? 0} · clone={h.cloneRoot || '—'}
                   </div>
                   {!h.revokedAt && isHostVersionBelow(h.version, LATEST_HOST_VERSION) && (
                     <div
@@ -286,7 +325,7 @@ export function SettingsPage({
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                         <span style={{ fontSize: 11.5, color: 'var(--amber)' }}>
-                          宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（开启超大历史消息分段回溯、检查点回滚与原生 RPC）
+                          宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（支持 Codex 会话锁空闲自动释放、一键交还本地、Windows 进程树防残留及自定义通道配额识别）
                         </span>
                         <Button
                           type="button"
@@ -295,7 +334,7 @@ export function SettingsPage({
                           onClick={async () => {
                             const origin = window.location.origin;
                             const cmd = h.os.toLowerCase().includes('win')
-                              ? `$svc = Get-Service -Name 'CC-AGENT-Host' -ErrorAction SilentlyContinue; $exe = (Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); if (-not $exe) { $exe = "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" }; if ($svc) { Stop-Service -Name 'CC-AGENT-Host' -Force -ErrorAction SilentlyContinue }; Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile $exe; if ($svc) { Start-Service -Name 'CC-AGENT-Host' } else { Start-Process $exe -ArgumentList "run" -WindowStyle Hidden }`
+                              ? `$svc = Get-Service -Name 'CC-AGENT-Host' -ErrorAction SilentlyContinue; $hpids = @(Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id); $exe = (Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); if (-not $exe) { $exe = "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" }; $kids = if ($hpids.Count -gt 0) { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $hpids -contains $_.ParentProcessId } | Select-Object -ExpandProperty ProcessId) } else { @() }; if ($svc) { Stop-Service -Name 'CC-AGENT-Host' -Force -ErrorAction SilentlyContinue }; Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; foreach ($k in $kids) { taskkill /F /T /PID $k 2>$null | Out-Null }; Start-Sleep -Seconds 1; New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile $exe; if ($svc) { Start-Service -Name 'CC-AGENT-Host' } else { Start-Process $exe -ArgumentList "run" -WindowStyle Hidden }`
                               : `curl -fsSL "${origin}/downloads/cc-host-darwin-${h.arch === 'arm64' ? 'arm64' : 'amd64'}" -o /usr/local/bin/cc-host && chmod +x /usr/local/bin/cc-host`;
                             const ok = await copyTextToClipboard(cmd);
                             setNotice(ok ? '已复制一键升级命令到剪贴板' : '复制失败，请手动复制升级命令');

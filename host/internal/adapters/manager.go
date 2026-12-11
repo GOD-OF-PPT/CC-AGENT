@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,23 @@ import (
 	"cc-agent/host/internal/power"
 	"cc-agent/host/internal/protocol"
 )
+
+const defaultCodexIdleReleaseDelay = 90 * time.Second
+
+func resolveDefaultCodexIdleReleaseDelay() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("CC_CODEX_IDLE_RELEASE_SEC"))
+	if raw == "" {
+		return defaultCodexIdleReleaseDelay
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil {
+		return defaultCodexIdleReleaseDelay
+	}
+	if secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
+}
 
 type pendingApproval struct {
 	ch chan ApprovalResolution
@@ -31,22 +49,82 @@ type activeSession struct {
 	cancel     context.CancelFunc
 	approvals  map[string]*pendingApproval
 	approvalMu sync.Mutex
+
+	stateMu   sync.Mutex
+	inTurn    bool
+	closed    bool
+	idleTimer *time.Timer
+	idleGen   uint64
+}
+
+func (as *activeSession) pendingApprovalCount() int {
+	as.approvalMu.Lock()
+	defer as.approvalMu.Unlock()
+	return len(as.approvals)
+}
+
+func (as *activeSession) isInTurn() bool {
+	as.stateMu.Lock()
+	defer as.stateMu.Unlock()
+	return as.inTurn
+}
+
+func (as *activeSession) cancelIdleTimer() {
+	as.stateMu.Lock()
+	as.idleGen++
+	if as.idleTimer != nil {
+		as.idleTimer.Stop()
+		as.idleTimer = nil
+	}
+	as.stateMu.Unlock()
+}
+
+func (as *activeSession) markTurnStarted(inhibitor *power.Inhibitor) {
+	acquire := false
+	as.stateMu.Lock()
+	as.idleGen++
+	if as.idleTimer != nil {
+		as.idleTimer.Stop()
+		as.idleTimer = nil
+	}
+	if !as.closed && !as.inTurn {
+		as.inTurn = true
+		acquire = true
+	}
+	as.stateMu.Unlock()
+	if acquire && inhibitor != nil {
+		_ = inhibitor.Acquire()
+	}
+}
+
+func (as *activeSession) markTurnFinished(inhibitor *power.Inhibitor) {
+	release := false
+	as.stateMu.Lock()
+	if as.inTurn {
+		as.inTurn = false
+		release = true
+	}
+	as.stateMu.Unlock()
+	if release && inhibitor != nil {
+		_ = inhibitor.Release()
+	}
 }
 
 // Manager coordinates all coding CLI adapters, power sleep inhibition,
-// attachment staging, and suspended approval channels.
+// attachment staging, idle writer-lock auto-release, and suspended approval channels.
 type Manager struct {
-	mu               sync.RWMutex
-	adapters         map[protocol.HarnessKind]Adapter
-	sessions         map[string]*activeSession
-	inhibitor        *power.Inhibitor
-	emit             EventEmitter
-	onCommandOutput  func(delta protocol.CommandOutputDeltaPayload)
-	onQuota          func(item protocol.QuotaSnapshotItem)
-	policyFn         PolicyEvaluator
-	catalogMu        sync.RWMutex
-	cachedCatalogs   []protocol.HarnessModelCatalog
-	lastCatalogProbe time.Time
+	mu                    sync.RWMutex
+	adapters              map[protocol.HarnessKind]Adapter
+	sessions              map[string]*activeSession
+	inhibitor             *power.Inhibitor
+	emit                  EventEmitter
+	onCommandOutput       func(delta protocol.CommandOutputDeltaPayload)
+	onQuota               func(item protocol.QuotaSnapshotItem)
+	policyFn              PolicyEvaluator
+	codexIdleReleaseDelay time.Duration
+	catalogMu             sync.RWMutex
+	cachedCatalogs        []protocol.HarnessModelCatalog
+	lastCatalogProbe      time.Time
 }
 
 func NewManager(
@@ -55,13 +133,151 @@ func NewManager(
 	onQuota func(item protocol.QuotaSnapshotItem),
 ) *Manager {
 	return &Manager{
-		adapters:  make(map[protocol.HarnessKind]Adapter),
-		sessions:  make(map[string]*activeSession),
-		inhibitor: inhibitor,
-		emit:      emit,
-		onQuota:   onQuota,
-		policyFn:  defaultPolicyEvaluator,
+		adapters:              make(map[protocol.HarnessKind]Adapter),
+		sessions:              make(map[string]*activeSession),
+		inhibitor:             inhibitor,
+		emit:                  emit,
+		onQuota:               onQuota,
+		policyFn:              defaultPolicyEvaluator,
+		codexIdleReleaseDelay: resolveDefaultCodexIdleReleaseDelay(),
 	}
+}
+
+// SetCodexIdleReleaseDelay overrides how long an idle Codex session holds its
+// local thread writer lock before automatic unsubscribe & teardown (0 disables).
+func (m *Manager) SetCodexIdleReleaseDelay(d time.Duration) {
+	m.mu.Lock()
+	if d < 0 {
+		d = 0
+	}
+	m.codexIdleReleaseDelay = d
+	m.mu.Unlock()
+}
+
+func (m *Manager) idleReleaseDelayFor(harness protocol.HarnessKind) time.Duration {
+	if harness != protocol.HarnessKindCodex {
+		return 0
+	}
+	m.mu.RLock()
+	d := m.codexIdleReleaseDelay
+	m.mu.RUnlock()
+	return d
+}
+
+func (m *Manager) maybeArmIdleTimer(as *activeSession) {
+	if as == nil {
+		return
+	}
+	delay := m.idleReleaseDelayFor(as.harness)
+	if delay <= 0 {
+		return
+	}
+	if as.pendingApprovalCount() > 0 {
+		as.cancelIdleTimer()
+		return
+	}
+
+	as.stateMu.Lock()
+	if as.closed || as.inTurn {
+		as.stateMu.Unlock()
+		return
+	}
+	if as.idleTimer != nil {
+		as.idleTimer.Stop()
+	}
+	as.idleGen++
+	gen := as.idleGen
+	as.idleTimer = time.AfterFunc(delay, func() {
+		m.handleIdleTimeout(as, gen)
+	})
+	as.stateMu.Unlock()
+}
+
+func (m *Manager) handleIdleTimeout(as *activeSession, expectedGen uint64) {
+	if as == nil || as.pendingApprovalCount() > 0 {
+		return
+	}
+	as.stateMu.Lock()
+	if as.closed || as.inTurn || as.idleGen != expectedGen {
+		as.stateMu.Unlock()
+		return
+	}
+	as.idleTimer = nil
+	as.stateMu.Unlock()
+
+	m.mu.Lock()
+	cur, ok := m.sessions[as.id]
+	if !ok || cur != as {
+		m.mu.Unlock()
+		return
+	}
+	delete(m.sessions, as.id)
+	m.mu.Unlock()
+
+	m.teardownSession(as, "idle_timeout", true)
+}
+
+func (m *Manager) teardownSession(as *activeSession, reason string, emitReleased bool) string {
+	if as == nil {
+		return ""
+	}
+	releaseInhibitor := false
+	as.stateMu.Lock()
+	if as.closed {
+		as.stateMu.Unlock()
+		return ""
+	}
+	as.closed = true
+	as.idleGen++
+	if as.idleTimer != nil {
+		as.idleTimer.Stop()
+		as.idleTimer = nil
+	}
+	if as.inTurn {
+		as.inTurn = false
+		releaseInhibitor = true
+	}
+	as.stateMu.Unlock()
+
+	if releaseInhibitor && m.inhibitor != nil {
+		_ = m.inhibitor.Release()
+	}
+
+	extThreadID := ""
+	if as.handle != nil {
+		extThreadID = as.handle.ExternalThreadID()
+	}
+	// Unblock any pending approval channels first so RPC handlers don't stall shutdown,
+	// then call handle.Close() BEFORE cancelling sessCtx so Codex can cleanly execute
+	// `thread/unsubscribe` while the subprocess is still alive.
+	as.approvalMu.Lock()
+	for reqID, pa := range as.approvals {
+		select {
+		case pa.ch <- ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny, Note: "session closed"}:
+		default:
+		}
+		delete(as.approvals, reqID)
+	}
+	as.approvalMu.Unlock()
+
+	if as.handle != nil {
+		_ = as.handle.Close()
+	}
+	if as.cancel != nil {
+		as.cancel()
+	}
+	if emitReleased && m.emit != nil {
+		payload := map[string]any{
+			"status":  "released",
+			"reason":  reason,
+			"harness": string(as.harness),
+		}
+		if extThreadID != "" {
+			payload["externalThreadId"] = extThreadID
+		}
+		m.emit(as.id, as.taskID, protocol.UnifiedEventTypeStatus, payload)
+	}
+	return extThreadID
 }
 
 func (m *Manager) Register(a Adapter) {
@@ -123,16 +339,14 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 			}
 		},
 		OnTurnStarted: func() {
-			if m.inhibitor != nil {
-				_ = m.inhibitor.Acquire()
-			}
+			as.markTurnStarted(m.inhibitor)
 		},
 		OnTurnFinished: func() {
-			if m.inhibitor != nil {
-				_ = m.inhibitor.Release()
-			}
+			as.markTurnFinished(m.inhibitor)
+			m.maybeArmIdleTimer(as)
 		},
 		RequestApproval: func(ctx context.Context, req ApprovalRequest) (ApprovalResolution, error) {
+			as.cancelIdleTimer()
 			pa := &pendingApproval{ch: make(chan ApprovalResolution, 1)}
 			as.approvalMu.Lock()
 			as.approvals[req.RPCRequestID] = pa
@@ -142,6 +356,7 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 				as.approvalMu.Lock()
 				delete(as.approvals, req.RPCRequestID)
 				as.approvalMu.Unlock()
+				m.maybeArmIdleTimer(as)
 			}()
 
 			if m.emit != nil {
@@ -203,18 +418,27 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 		StagedFiles:       staged,
 	}, cb)
 	if err != nil {
+		as.markTurnFinished(m.inhibitor)
 		cancel()
 		return nil, err
 	}
 	as.handle = handle
 
+	var replaced *activeSession
 	m.mu.Lock()
 	if prev, exists := m.sessions[cmd.SessionID]; exists {
-		prev.cancel()
-		_ = prev.handle.Close()
+		replaced = prev
 	}
 	m.sessions[cmd.SessionID] = as
 	m.mu.Unlock()
+
+	if replaced != nil {
+		m.teardownSession(replaced, "replaced", false)
+	}
+	// If no initial prompt was sent (or it already completed), arm idle lock release immediately.
+	if !as.isInTurn() {
+		m.maybeArmIdleTimer(as)
+	}
 
 	return map[string]any{
 		"sessionId":        cmd.SessionID,
@@ -230,14 +454,21 @@ func (m *Manager) Send(cmd protocol.SessionSendCommand) error {
 	if !ok {
 		return fmt.Errorf("session %s is not active", cmd.SessionID)
 	}
+	as.cancelIdleTimer()
 	if ch, ok := as.handle.(CollaborationModeHandle); ok && cmd.CollaborationMode != "" {
 		ch.SetCollaborationMode(cmd.CollaborationMode)
 	}
 	staged, err := stageAttachments(as.worktree, cmd.Attachments)
 	if err != nil {
+		m.maybeArmIdleTimer(as)
 		return err
 	}
-	return as.handle.Send(context.Background(), cmd.Prompt, staged)
+	if err := as.handle.Send(context.Background(), cmd.Prompt, staged); err != nil {
+		as.markTurnFinished(m.inhibitor)
+		m.maybeArmIdleTimer(as)
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) Steer(cmd protocol.SessionSteerCommand) error {
@@ -247,6 +478,7 @@ func (m *Manager) Steer(cmd protocol.SessionSteerCommand) error {
 	if !ok {
 		return fmt.Errorf("session %s is not active", cmd.SessionID)
 	}
+	as.cancelIdleTimer()
 	steerable, ok := as.handle.(SteerableHandle)
 	if !ok {
 		_ = as.handle.Interrupt(context.Background())
@@ -257,6 +489,7 @@ func (m *Manager) Steer(cmd protocol.SessionSteerCommand) error {
 	}
 	staged, err := stageAttachments(as.worktree, cmd.Attachments)
 	if err != nil {
+		m.maybeArmIdleTimer(as)
 		return err
 	}
 	return steerable.Steer(context.Background(), cmd.Prompt, staged)
@@ -269,7 +502,10 @@ func (m *Manager) Interrupt(cmd protocol.SessionInterruptCommand) error {
 	if !ok {
 		return nil
 	}
-	return as.handle.Interrupt(context.Background())
+	err := as.handle.Interrupt(context.Background())
+	as.markTurnFinished(m.inhibitor)
+	m.maybeArmIdleTimer(as)
+	return err
 }
 
 func (m *Manager) SetModel(cmd protocol.SessionSetModelCommand) error {
@@ -313,14 +549,140 @@ func (m *Manager) ResolveApproval(cmd protocol.ApprovalDecisionCommand) error {
 }
 
 func (m *Manager) CloseSession(sessionID string) {
+	m.CloseSessionWithReason(sessionID, "closed")
+}
+
+func (m *Manager) CloseSessionWithReason(sessionID, reason string) (bool, string) {
 	m.mu.Lock()
 	as, ok := m.sessions[sessionID]
-	delete(m.sessions, sessionID)
-	m.mu.Unlock()
 	if ok {
-		as.cancel()
-		_ = as.handle.Close()
+		delete(m.sessions, sessionID)
 	}
+	m.mu.Unlock()
+	if !ok {
+		return false, ""
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "closed"
+	}
+	extID := m.teardownSession(as, reason, true)
+	return true, extID
+}
+
+// CloseSessionByCommand handles `session.close` frames for either a specific session/task
+// or bulk idle cleanup across the host.
+func (m *Manager) CloseSessionByCommand(cmd protocol.SessionCloseCommand) (map[string]any, error) {
+	reason := strings.TrimSpace(cmd.Reason)
+	if reason == "" {
+		if cmd.IdleOnly {
+			reason = "idle_cleanup"
+		} else {
+			reason = "user_requested"
+		}
+	}
+
+	if cmd.IdleOnly {
+		var toClose []*activeSession
+		skippedBusy := 0
+		m.mu.Lock()
+		for id, as := range m.sessions {
+			if cmd.Harness != "" && as.harness != cmd.Harness {
+				continue
+			}
+			if as.isInTurn() || as.pendingApprovalCount() > 0 {
+				skippedBusy++
+				continue
+			}
+			toClose = append(toClose, as)
+			delete(m.sessions, id)
+		}
+		m.mu.Unlock()
+
+		releasedIDs := make([]string, 0, len(toClose))
+		var wg sync.WaitGroup
+		var idMu sync.Mutex
+		for _, as := range toClose {
+			wg.Add(1)
+			go func(sess *activeSession) {
+				defer wg.Done()
+				m.teardownSession(sess, reason, true)
+				idMu.Lock()
+				releasedIDs = append(releasedIDs, sess.id)
+				idMu.Unlock()
+			}(as)
+		}
+		wg.Wait()
+		sort.Strings(releasedIDs)
+		return map[string]any{
+			"released":           len(releasedIDs) > 0,
+			"releasedCount":      len(releasedIDs),
+			"releasedSessionIds": releasedIDs,
+			"skippedBusyCount":   skippedBusy,
+		}, nil
+	}
+
+	targetSessionID := strings.TrimSpace(cmd.SessionID)
+	targetTaskID := strings.TrimSpace(cmd.TaskID)
+	if targetSessionID == "" && targetTaskID == "" {
+		return nil, errors.New("sessionId, taskId, or idleOnly is required")
+	}
+
+	var matched []*activeSession
+	m.mu.Lock()
+	if targetSessionID != "" {
+		if as, ok := m.sessions[targetSessionID]; ok {
+			matched = append(matched, as)
+		}
+	}
+	if len(matched) == 0 && targetTaskID != "" {
+		for _, as := range m.sessions {
+			if as.taskID == targetTaskID {
+				matched = append(matched, as)
+			}
+		}
+	}
+	if reason == "user_requested" {
+		for _, as := range matched {
+			if as.isInTurn() {
+				m.mu.Unlock()
+				return nil, errors.New("session is currently running a turn; interrupt it first before releasing lock")
+			}
+		}
+	}
+	for _, as := range matched {
+		delete(m.sessions, as.id)
+	}
+	m.mu.Unlock()
+
+	if len(matched) == 0 {
+		return map[string]any{
+			"released":           false,
+			"alreadyClosed":      true,
+			"releasedCount":      0,
+			"releasedSessionIds": []string{},
+		}, nil
+	}
+
+	releasedIDs := make([]string, 0, len(matched))
+	var wg sync.WaitGroup
+	var idMu sync.Mutex
+	for _, as := range matched {
+		wg.Add(1)
+		go func(sess *activeSession) {
+			defer wg.Done()
+			m.teardownSession(sess, reason, true)
+			idMu.Lock()
+			releasedIDs = append(releasedIDs, sess.id)
+			idMu.Unlock()
+		}(as)
+	}
+	wg.Wait()
+	sort.Strings(releasedIDs)
+	return map[string]any{
+		"released":           true,
+		"releasedCount":      len(releasedIDs),
+		"releasedSessionIds": releasedIDs,
+	}, nil
 }
 
 func (m *Manager) CloseAll() {
@@ -331,10 +693,16 @@ func (m *Manager) CloseAll() {
 		delete(m.sessions, id)
 	}
 	m.mu.Unlock()
+
+	var wg sync.WaitGroup
 	for _, as := range all {
-		as.cancel()
-		_ = as.handle.Close()
+		wg.Add(1)
+		go func(sess *activeSession) {
+			defer wg.Done()
+			m.teardownSession(sess, "host_shutdown", false)
+		}(as)
 	}
+	wg.Wait()
 }
 
 func (m *Manager) PollAllQuotas(ctx context.Context, cwd string) []protocol.QuotaSnapshotItem {

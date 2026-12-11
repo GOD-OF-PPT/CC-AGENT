@@ -31,6 +31,7 @@ import {
   SearchIcon,
   SlidersIcon,
   TerminalIcon,
+  UnlockIcon,
 } from '../../components/ui/icons';
 import {
   attachBackdropTouchLock,
@@ -952,6 +953,52 @@ export function WorkbenchPage({
     if (!detail?.sessions) return [];
     return Array.from(new Set(detail.sessions.map((s) => s.harness)));
   }, [detail?.sessions]);
+
+  const [releasingLock, setReleasingLock] = useState(false);
+
+  const codexLockState = useMemo<'none' | 'held_idle' | 'held_running' | 'released'>(() => {
+    if (!activeTask || activeTask.harness !== 'codex') return 'none';
+    const list = matchedDetail?.sessions ?? [];
+    let latest: (typeof list)[number] | null = null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].role !== 'supervisor') {
+        latest = list[i];
+        break;
+      }
+    }
+    if (!latest) return 'none';
+    if (latest.status === 'released') return 'released';
+    if (latest.endedAt) return 'none';
+    if (
+      latest.status === 'running' ||
+      latest.status === 'starting' ||
+      activeTask.status === 'running' ||
+      activeTask.status === 'waiting_approval'
+    ) {
+      return 'held_running';
+    }
+    if (latest.status === 'idle') return 'held_idle';
+    return 'none';
+  }, [activeTask, matchedDetail?.sessions]);
+
+  const handleReleaseCodexLock = useCallback(async () => {
+    if (!activeTask || releasingLock) return;
+    setReleasingLock(true);
+    setError(null);
+    try {
+      const res = await tasksApi.releaseLock(activeTask.id);
+      await onRefreshDetail();
+      showTransientNotice(
+        res.released
+          ? '已释放本地 Codex 写锁，现在可直接在 Codex Desktop 点击「重试」继续（再次在此发消息将自动重新接管）'
+          : '该会话已交还给本地 Codex，无需重复释放',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '释放会话锁失败');
+    } finally {
+      setReleasingLock(false);
+    }
+  }, [activeTask, releasingLock, onRefreshDetail, showTransientNotice]);
 
   const activeExternalProject = useMemo(() => {
     if (!selectedExternal) return null;
@@ -2507,8 +2554,30 @@ export function WorkbenchPage({
                   <span className="v4-status-dot" />
                   <span>{TASK_STATUS_LABEL[activeTask.status] ?? activeTask.status}</span>
                 </span>
+                {codexLockState === 'released' && (
+                  <span
+                    className="v4-lock-released-pill"
+                    title="已释放宿主机 Codex 写入锁：可直接在本地 Codex Desktop 继续对话；在此发消息将自动重新接管"
+                  >
+                    <UnlockIcon size={11} />
+                    <span>已交还本地</span>
+                  </span>
+                )}
               </div>
               <div className="cc-session-bar-right">
+                {codexLockState === 'held_idle' && (
+                  <button
+                    type="button"
+                    className="v4-header-ghost-btn v4-release-lock-btn"
+                    disabled={releasingLock}
+                    title="释放宿主机 Codex 写入锁，立即在本地 Codex Desktop 继续（空闲 90 秒也会自动释放）"
+                    aria-label="释放 Codex 本地会话锁"
+                    onClick={() => void handleReleaseCodexLock()}
+                  >
+                    <UnlockIcon size={12} />
+                    <span>{releasingLock ? '释放中…' : '交还本地'}</span>
+                  </button>
+                )}
                 {checkpoints.length > 0 && (
                   <button
                     type="button"
@@ -2620,6 +2689,30 @@ export function WorkbenchPage({
                           )}
                           <span>
                             {activeSessionItem.lifecycleState === 'settled' ? '恢复到活跃' : '结案归档'}
+                          </span>
+                        </button>
+                      )}
+                      {(codexLockState === 'held_idle' || codexLockState === 'held_running') && (
+                        <button
+                          type="button"
+                          className="v3-session-more-item"
+                          role="menuitem"
+                          disabled={releasingLock || codexLockState === 'held_running'}
+                          title={
+                            codexLockState === 'held_running'
+                              ? '当前回复正在生成中，请先中断后再释放锁'
+                              : '释放宿主机 Codex 写锁，立即在本地 Codex Desktop 继续'
+                          }
+                          onClick={() => {
+                            setHeaderMoreOpen(false);
+                            void handleReleaseCodexLock();
+                          }}
+                        >
+                          <UnlockIcon size={13} />
+                          <span>
+                            {codexLockState === 'held_running'
+                              ? '释放会话锁（生成中不可用）'
+                              : '释放会话锁（交还本地 Codex）'}
                           </span>
                         </button>
                       )}

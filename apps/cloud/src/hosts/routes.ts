@@ -7,6 +7,8 @@ import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp, sha256Hex } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
 import { hostEvents, hosts, pairingCodes } from '../db/schema.js';
+import type { HarnessKind } from '@cc-agent/protocol';
+import type { SessionService } from '../sessions/service.js';
 import type { HostHub } from './hub.js';
 
 const PAIRING_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -135,7 +137,12 @@ export function createPublicHostPairRoute(db: AppDb): Hono {
   return router;
 }
 
-export function createHostRoutes(db: AppDb, hub: HostHub, publicOrigin?: string): Hono<AuthEnv> {
+export function createHostRoutes(
+  db: AppDb,
+  hub: HostHub,
+  publicOrigin?: string,
+  sessionService?: SessionService,
+): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
 
   router.post('/pairing-codes', async (c) => {
@@ -294,6 +301,33 @@ export function createHostRoutes(db: AppDb, hub: HostHub, publicOrigin?: string)
     });
 
     return c.json({ ok: true, hostId, deviceToken });
+  });
+
+  router.post('/:id/release-idle-sessions', async (c) => {
+    if (!sessionService) {
+      return c.json({ error: 'Session service not configured' }, 500);
+    }
+    const auth = c.get('auth');
+    const hostId = c.req.param('id');
+    const [existing] = await db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    if (!existing) {
+      return c.json({ error: 'Host not found' }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { harness?: HarnessKind };
+    try {
+      const res = await sessionService.releaseIdleHostSessions(
+        hostId,
+        auth.user.username,
+        body.harness,
+        getClientIp(c),
+        c.req.header('user-agent'),
+      );
+      return c.json(res);
+    } catch (err) {
+      const code = (err as { status?: number }).status;
+      const status = code === 409 ? 409 : code === 503 ? 503 : 502;
+      return c.json({ error: (err as Error).message }, status);
+    }
   });
 
   router.get('/:id/events', async (c) => {

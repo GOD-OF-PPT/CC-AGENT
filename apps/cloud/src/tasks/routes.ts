@@ -340,6 +340,15 @@ export function createTaskRoutes(
       return c.json({ error: 'Task not found' }, 404);
     }
 
+    // Best-effort bidirectional delta sync for released Codex tasks so turns written in
+    // Codex Desktop while unlocked show up seamlessly when returning to cc-agent.
+    if (externalService && task.harness === 'codex') {
+      await Promise.race([
+        externalService.syncReleasedTaskDelta(task).catch(() => 0),
+        new Promise((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    }
+
     const rawEventsLimit = c.req.query('eventsLimit');
     let eventsLimit = 120;
     if (rawEventsLimit !== undefined) {
@@ -551,6 +560,12 @@ export function createTaskRoutes(
       await db.update(tasks).set(updates).where(eq(tasks.id, id));
     }
 
+    if (parsed.data.lifecycleState === 'settled' && sessionService) {
+      void sessionService
+        .releaseTaskSession(task, c.get('auth').user.username, 'task_settled', getClientIp(c), c.req.header('user-agent'))
+        .catch(() => {});
+    }
+
     const [updated] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
     if (shouldNotify) {
       taskService.notifyTaskUpdated(id, {
@@ -571,6 +586,12 @@ export function createTaskRoutes(
       .update(tasks)
       .set({ status: 'cancelled', queuedOffline: false, updatedAt: new Date() })
       .where(eq(tasks.id, id));
+
+    if (sessionService) {
+      void sessionService
+        .releaseTaskSession(task, auth.user.username, 'task_cancelled', getClientIp(c), c.req.header('user-agent'))
+        .catch(() => {});
+    }
 
     await recordAudit(db, {
       actor: auth.user.username,
@@ -645,9 +666,36 @@ export function createTaskRoutes(
         getClientIp(c),
         c.req.header('user-agent'),
       );
+      if (sessionService) {
+        void sessionService
+          .releaseTaskSession(task, auth.user.username, 'task_finished', getClientIp(c), c.req.header('user-agent'))
+          .catch(() => {});
+      }
       return c.json(res);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.post('/:id/release-lock', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await sessionService.releaseTaskSession(
+        task,
+        auth.user.username,
+        'user_requested',
+        getClientIp(c),
+        c.req.header('user-agent'),
+      );
+      return c.json(res);
+    } catch (err) {
+      const code = (err as { status?: number }).status;
+      const status = code === 409 ? 409 : code === 503 ? 503 : 502;
+      return c.json({ error: (err as Error).message }, status);
     }
   });
 

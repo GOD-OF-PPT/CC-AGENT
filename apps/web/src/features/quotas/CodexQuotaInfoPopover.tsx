@@ -323,7 +323,7 @@ export function CodexQuotaInfoButton({
             <div className="v4-quota-info-empty-hint">
               <span>
                 {isLegacyHost
-                  ? `当前主机${hostName ? ` ${hostName}` : ''} 运行旧版 cc-host (v${hostVersion})，不支持采集订阅邮箱、重置卡及自定义通道识别；升级至 v0.3.8+ 后自动生效。`
+                  ? `当前主机${hostName ? ` ${hostName}` : ''} 运行旧版 cc-host (v${hostVersion})，不支持采集订阅邮箱、重置卡及自定义通道识别；升级至 v0.3.9+ 后自动生效。`
                   : '尚未通过宿主机 Codex RPC 采集重置卡与邮箱；点击刷新获取最新账户状态。'}
               </span>
               {onRefresh && (

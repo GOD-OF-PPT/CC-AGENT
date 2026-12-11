@@ -626,8 +626,142 @@ export class ExternalSessionService {
     return activeRows.length;
   }
 
+  private readonly releasedDeltaCooldown = new Map<string, number>();
+
   setSessionService(sessionService: SessionService): void {
     this.sessionService = sessionService;
+  }
+
+  /**
+   * Synchronizes new conversation turns written in local Codex Desktop while a task's
+   * cc-host writer lock was released (`sessions.status === 'released'`).
+   * Deduplicates cleanly by timestamp & message fingerprint so zero duplicate bubbles occur.
+   */
+  async syncReleasedTaskDelta(
+    task: TaskRow,
+    opts?: { force?: boolean; latestSession?: typeof sessions.$inferSelect | null },
+  ): Promise<number> {
+    if (task.harness !== 'codex') return 0;
+    if (!this.hub.isHostOnline(task.hostId)) return 0;
+
+    const nowMs = Date.now();
+    if (!opts?.force) {
+      const lastSync = this.releasedDeltaCooldown.get(task.id) ?? 0;
+      if (nowMs - lastSync < 15_000) return 0;
+    }
+
+    let latest = opts?.latestSession ?? null;
+    if (!latest) {
+      const [row] = await this.db
+        .select()
+        .from(sessions)
+        .where(eq(sessions.taskId, task.id))
+        .orderBy(desc(sessions.startedAt))
+        .limit(1);
+      latest = row ?? null;
+    }
+    if (!latest || latest.status !== 'released') return 0;
+
+    const threadId = (latest.externalThreadId || task.originExternalId || '').trim();
+    if (!threadId) return 0;
+
+    this.releasedDeltaCooldown.set(task.id, nowMs);
+
+    const [ext] = await this.db
+      .select()
+      .from(externalSessions)
+      .where(
+        and(
+          eq(externalSessions.hostId, task.hostId),
+          eq(externalSessions.harness, task.harness),
+          eq(externalSessions.externalId, threadId),
+        ),
+      )
+      .limit(1);
+    if (!ext) return 0;
+
+    const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, task.hostId)).limit(1);
+    if (!hostRow) return 0;
+
+    const readRes = await this.readExternalTranscript(ext, hostRow, undefined, {
+      maxBytes: 262_144,
+      skipSidecar: true,
+    }).catch(() => null);
+    if (!readRes || readRes.parsed.messages.length === 0) return 0;
+
+    const existingEvents = await this.db
+      .select({
+        eventType: hostEvents.eventType,
+        payloadJson: hostEvents.payloadJson,
+        createdAt: hostEvents.createdAt,
+      })
+      .from(hostEvents)
+      .where(eq(hostEvents.taskId, task.id))
+      .orderBy(desc(hostEvents.createdAt))
+      .limit(60);
+
+    let lastKnownMs =
+      latest.endedAt instanceof Date
+        ? latest.endedAt.getTime()
+        : latest.startedAt instanceof Date
+          ? latest.startedAt.getTime()
+          : 0;
+
+    const recentExisting: ExternalPreviewMessage[] = [];
+    for (const ev of existingEvents) {
+      const evMs = ev.createdAt instanceof Date ? ev.createdAt.getTime() : Date.parse(String(ev.createdAt)) || 0;
+      if (evMs > lastKnownMs) lastKnownMs = evMs;
+      if (ev.eventType !== 'message' || !ev.payloadJson || typeof ev.payloadJson !== 'object') continue;
+      const p = ev.payloadJson as Record<string, unknown>;
+      const role = p.role === 'user' || p.role === 'assistant' ? p.role : null;
+      const text = typeof p.text === 'string' ? p.text.trim() : '';
+      if (role && text) {
+        recentExisting.push({
+          id: `existing-${recentExisting.length}`,
+          role,
+          text,
+          timestamp: evMs > 0 ? new Date(evMs).toISOString() : undefined,
+        });
+      }
+    }
+
+    const toInsert = readRes.parsed.messages.filter((m) => {
+      if ((m.role !== 'user' && m.role !== 'assistant') || !m.text?.trim()) return false;
+      const mMs = m.timestamp ? Date.parse(m.timestamp) : Number.NaN;
+      if (!Number.isFinite(mMs)) return false;
+      if (lastKnownMs > 0 && mMs <= lastKnownMs - 2000) return false;
+      if (recentExisting.some((ex) => messagesRoughlyMatch(m, ex))) return false;
+      return true;
+    });
+
+    if (toInsert.length === 0) return 0;
+
+    const baseVirtualSeq = -Date.now() * 1000;
+    for (let idx = 0; idx < toInsert.length; idx++) {
+      const m = toInsert[idx]!;
+      const createdAt = m.timestamp && Number.isFinite(Date.parse(m.timestamp)) ? new Date(m.timestamp) : new Date();
+      await this.db.insert(hostEvents).values({
+        id: `hev_${crypto.randomUUID().replace(/-/g, '')}`,
+        hostId: task.hostId,
+        seq: baseVirtualSeq - idx - 1,
+        sessionId: latest.id,
+        taskId: task.id,
+        eventType: 'message',
+        payloadJson: {
+          role: m.role,
+          text: m.text,
+          syncedFromLocal: true,
+        },
+        createdAt,
+      });
+    }
+
+    await this.db
+      .update(tasks)
+      .set({ updatedAt: new Date() })
+      .where(eq(tasks.id, task.id));
+
+    return toInsert.length;
   }
 
   setQuotaService(quotaService: QuotaService): void {
