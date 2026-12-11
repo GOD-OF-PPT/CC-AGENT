@@ -260,31 +260,21 @@ export function SettingsPage({
             </div>
           )}
 
-          <div style={{ display: 'grid', gap: 8 }}>
+          <div className="cc-host-list">
             {hosts.length === 0 ? (
               <div style={{ color: 'var(--dim)', fontSize: 12.5 }}>尚未配对任何宿主机。</div>
             ) : (
               hosts.map((h) => (
-                <div
-                  key={h.id}
-                  style={{
-                    padding: '10px 12px',
-                    borderRadius: 8,
-                    border: '1px solid var(--hair)',
-                    background: 'var(--well)',
-                    display: 'grid',
-                    gap: 6,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div key={h.id} className="cc-host-card">
+                  <div className="cc-host-card-head">
+                    <div className="cc-host-card-identity">
                       <StatusDot status={h.revokedAt ? 'red' : h.online ? 'online' : 'offline'} />
-                      <strong style={{ color: 'var(--ink)' }}>{h.name}</strong>
+                      <strong className="cc-host-card-name">{h.name}</strong>
                       <Badge>{h.os}/{h.arch}</Badge>
                       {h.revokedAt && <Badge tone="red">已吊销</Badge>}
                     </div>
                     {!h.revokedAt && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <div className="cc-host-card-actions">
                         {h.online && (h.metrics?.activeSessions ?? 0) > 0 && (
                           <Button
                             type="button"
@@ -309,40 +299,30 @@ export function SettingsPage({
                       </div>
                     )}
                   </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--dim)' }} className="mono">
+                  <div className="cc-host-card-meta mono">
                     ID: {h.id} · v{h.version} · ack_seq={h.lastAckSeq} · sessions={h.metrics?.activeSessions ?? 0} · clone={h.cloneRoot || '—'}
                   </div>
                   {!h.revokedAt && isHostVersionBelow(h.version, LATEST_HOST_VERSION) && (
-                    <div
-                      style={{
-                        padding: '8px 10px',
-                        borderRadius: 6,
-                        background: 'var(--surface)',
-                        border: '1px solid var(--amberborder, var(--hair))',
-                        display: 'grid',
-                        gap: 6,
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                        <span style={{ fontSize: 11.5, color: 'var(--amber)' }}>
-                          宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（支持 Codex 会话锁空闲自动释放、一键交还本地、Windows 进程树防残留及自定义通道配额识别）
-                        </span>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          onClick={async () => {
-                            const origin = window.location.origin;
-                            const cmd = h.os.toLowerCase().includes('win')
-                              ? `$svc = Get-Service -Name 'CC-AGENT-Host' -ErrorAction SilentlyContinue; $hpids = @(Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id); $exe = (Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); if (-not $exe) { $exe = "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" }; $kids = if ($hpids.Count -gt 0) { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $hpids -contains $_.ParentProcessId } | Select-Object -ExpandProperty ProcessId) } else { @() }; if ($svc) { Stop-Service -Name 'CC-AGENT-Host' -Force -ErrorAction SilentlyContinue }; Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; foreach ($k in $kids) { taskkill /F /T /PID $k 2>$null | Out-Null }; Start-Sleep -Seconds 1; New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile $exe; if ($svc) { Start-Service -Name 'CC-AGENT-Host' } else { Start-Process $exe -ArgumentList "run" -WindowStyle Hidden }`
-                              : `curl -fsSL "${origin}/downloads/cc-host-darwin-${h.arch === 'arm64' ? 'arm64' : 'amd64'}" -o /usr/local/bin/cc-host && chmod +x /usr/local/bin/cc-host`;
-                            const ok = await copyTextToClipboard(cmd);
-                            setNotice(ok ? '已复制一键升级命令到剪贴板' : '复制失败，请手动复制升级命令');
-                          }}
-                        >
-                          <CopyIcon size={12} /> 复制一键升级命令
-                        </Button>
-                      </div>
+                    <div className="cc-host-upgrade-banner">
+                      <span className="cc-host-upgrade-text">
+                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（支持 Codex 会话锁空闲自动释放、一键交还本地、Windows 进程树防残留及自定义通道配额识别）
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        style={{ flexShrink: 0 }}
+                        onClick={async () => {
+                          const origin = window.location.origin;
+                          const cmd = h.os.toLowerCase().includes('win')
+                            ? `$svc = Get-Service -Name 'CC-AGENT-Host' -ErrorAction SilentlyContinue; $hpids = @(Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id); $exe = (Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); if (-not $exe) { $exe = "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" }; $kids = if ($hpids.Count -gt 0) { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $hpids -contains $_.ParentProcessId } | Select-Object -ExpandProperty ProcessId) } else { @() }; if ($svc) { Stop-Service -Name 'CC-AGENT-Host' -Force -ErrorAction SilentlyContinue }; Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; foreach ($k in $kids) { taskkill /F /T /PID $k 2>$null | Out-Null }; Start-Sleep -Seconds 1; New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile $exe; if ($svc) { Start-Service -Name 'CC-AGENT-Host' } else { Start-Process $exe -ArgumentList "run" -WindowStyle Hidden }`
+                            : `curl -fsSL "${origin}/downloads/cc-host-darwin-${h.arch === 'arm64' ? 'arm64' : 'amd64'}" -o /usr/local/bin/cc-host && chmod +x /usr/local/bin/cc-host`;
+                          const ok = await copyTextToClipboard(cmd);
+                          setNotice(ok ? '已复制一键升级命令到剪贴板' : '复制失败，请手动复制升级命令');
+                        }}
+                      >
+                        <CopyIcon size={12} /> 复制一键升级命令
+                      </Button>
                     </div>
                   )}
                   {h.clis && h.clis.length > 0 && (
@@ -392,7 +372,7 @@ export function SettingsPage({
                 启用夜间免打扰（DND，仅普通通知静默，审批请求保持可见）
               </label>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 10 }}>
               <label className="cc-field">
                 <span className="cc-label">开始时间</span>
                 <input
@@ -442,15 +422,18 @@ export function SettingsPage({
                 key={cr.id}
                 style={{
                   display: 'flex',
+                  flexWrap: 'wrap',
                   alignItems: 'center',
                   justifyContent: 'space-between',
+                  gap: 8,
                   padding: '8px 10px',
                   borderRadius: 8,
                   border: '1px solid var(--hair)',
                   background: 'var(--well)',
+                  minWidth: 0,
                 }}
               >
-                <div>
+                <div style={{ minWidth: 0, flex: '1 1 160px' }}>
                   <div style={{ color: 'var(--ink)', fontWeight: 500 }}>
                     {cr.label}{' '}
                     <Badge tone={cr.kind === 'passkey' ? 'blue' : 'default'}>{cr.kind}</Badge>
@@ -494,9 +477,11 @@ export function SettingsPage({
                     border: '1px solid var(--hair)',
                     background: 'var(--well)',
                     fontSize: 12,
+                    minWidth: 0,
+                    overflowWrap: 'anywhere',
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '2px 8px' }}>
                     <span className="mono" style={{ color: 'var(--blue)' }}>
                       {log.action}
                     </span>
