@@ -284,4 +284,27 @@ describe('Unified Desktop Web x Mobile Icon-First Architecture', () => {
     expect(tail).toContain('width: 100vw !important;');
     expect(tail).toContain('.v3-msg-actions.v5-icon-actions:not(.always-visible):not(.is-revealed):not(.open)');
   });
+
+  it('prevents zero-contrast inverted text/icons across all themes including Monochrome Light and Dark', () => {
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+
+    // Monochrome active harness chip must invert both count badge and icon via --on-primary
+    expect(css).toContain("[data-theme-preset='monochrome'] .v4-harness-chip.active .v4-harness-count");
+    expect(css).toContain("[data-theme-preset='monochrome'] .v4-harness-chip.active svg");
+
+    // No V5 block may pair a var(--accent) background with hardcoded #fff foreground (breaks Dark Monochrome where --accent is #fafafa)
+    const v5Idx = css.indexOf('V5 Unified Desktop Web × Mobile Icon-First Design System');
+    expect(v5Idx).toBeGreaterThan(0);
+    const v5Css = css.slice(v5Idx);
+    const blocks = [...v5Css.matchAll(/([^{}@]+)\{([^{}]+)\}/g)];
+    const badBlocks: string[] = [];
+    for (const [, sel, body] of blocks) {
+      const hasSolidAccentBg = /background(?:-color)?\s*:[^;]*var\(--(?:accent(?!-soft|-border)|primary(?!-hover))/.test(body);
+      const hasHardcodedWhiteFg = /(?:^|;)\s*color\s*:\s*(?:#fff|#ffffff|white)\b/i.test(body);
+      if (hasSolidAccentBg && hasHardcodedWhiteFg) {
+        badBlocks.push(sel!.trim());
+      }
+    }
+    expect(badBlocks).toEqual([]);
+  });
 });

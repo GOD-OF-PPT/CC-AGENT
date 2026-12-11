@@ -741,16 +741,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     return () => ro.disconnect();
   }, []);
 
-  // Close narrow overflow popover on outside pointerdown or Escape (iOS Safari compatible)
+  useBackDismiss(overflowOpen && isMobileTouch, () => setOverflowOpen(false), 'composer-deck-sheet');
+
+  // Close narrow overflow popover/sheet on outside pointerdown or Escape (iOS Safari compatible)
   useEffect(() => {
     if (!overflowOpen) return;
     const onDown = (e: PointerEvent) => {
       const target = e.target as Element | null;
+      if (overflowPopoverRef.current && target && overflowPopoverRef.current.contains(target)) {
+        return;
+      }
       if (overflowWrapRef.current && target && overflowWrapRef.current.contains(target)) {
         return;
       }
       // Keep overflow open if user is interacting with a portaled mobile child sheet (e.g. BaseBranchPicker)
-      if (target?.closest('.v3-branch-popover.is-mobile-sheet, .v3-model-sheet-backdrop')) {
+      if (target?.closest('.v3-branch-popover.is-mobile-sheet, .v5-composer-deck-sheet')) {
         return;
       }
       setOverflowOpen(false);
