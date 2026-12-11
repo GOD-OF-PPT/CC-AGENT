@@ -46,7 +46,7 @@ export function HarnessBadge({
   className?: string;
 }) {
   const { cls, label } = getHarnessMeta(harness);
-  const iconSize = size === 'xs' ? 10 : size === 'sm' ? 11 : 12;
+  const iconSize = size === 'xs' ? 11 : size === 'sm' ? 12 : 14;
   return (
     <span
       className={`v5-harness-badge h-${cls} size-${size}${className ? ` ${className}` : ''}`}

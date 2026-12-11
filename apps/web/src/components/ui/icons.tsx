@@ -1,476 +1,259 @@
-import type { SVGProps } from 'react';
+import type { ComponentType, SVGProps } from 'react';
+import type { IconProps as PhosphorIconProps, IconWeight } from '@phosphor-icons/react/dist/lib/types';
+import { Archive } from '@phosphor-icons/react/dist/csr/Archive';
+import { ArrowBendUpLeft } from '@phosphor-icons/react/dist/csr/ArrowBendUpLeft';
+import { ArrowLeft } from '@phosphor-icons/react/dist/csr/ArrowLeft';
+import { ArrowRight } from '@phosphor-icons/react/dist/csr/ArrowRight';
+import { ArrowUp } from '@phosphor-icons/react/dist/csr/ArrowUp';
+import { ArrowsClockwise } from '@phosphor-icons/react/dist/csr/ArrowsClockwise';
+import { At } from '@phosphor-icons/react/dist/csr/At';
+import { Brain } from '@phosphor-icons/react/dist/csr/Brain';
+import { CaretDown } from '@phosphor-icons/react/dist/csr/CaretDown';
+import { CaretLeft } from '@phosphor-icons/react/dist/csr/CaretLeft';
+import { CaretRight } from '@phosphor-icons/react/dist/csr/CaretRight';
+import { CaretUp } from '@phosphor-icons/react/dist/csr/CaretUp';
+import { Check } from '@phosphor-icons/react/dist/csr/Check';
+import { CheckCircle } from '@phosphor-icons/react/dist/csr/CheckCircle';
+import { Clock } from '@phosphor-icons/react/dist/csr/Clock';
+import { ClockCounterClockwise } from '@phosphor-icons/react/dist/csr/ClockCounterClockwise';
+import { Code } from '@phosphor-icons/react/dist/csr/Code';
+import { Command } from '@phosphor-icons/react/dist/csr/Command';
+import { Copy } from '@phosphor-icons/react/dist/csr/Copy';
+import { CornersIn } from '@phosphor-icons/react/dist/csr/CornersIn';
+import { DeviceMobile } from '@phosphor-icons/react/dist/csr/DeviceMobile';
+import { DotsThree } from '@phosphor-icons/react/dist/csr/DotsThree';
+import { DownloadSimple } from '@phosphor-icons/react/dist/csr/DownloadSimple';
+import { EyeSlash } from '@phosphor-icons/react/dist/csr/EyeSlash';
+import { FileCode } from '@phosphor-icons/react/dist/csr/FileCode';
+import { FileText } from '@phosphor-icons/react/dist/csr/FileText';
+import { FlowerLotus } from '@phosphor-icons/react/dist/csr/FlowerLotus';
+import { FolderSimple } from '@phosphor-icons/react/dist/csr/FolderSimple';
+import { FunnelSimple } from '@phosphor-icons/react/dist/csr/FunnelSimple';
+import { GearSix } from '@phosphor-icons/react/dist/csr/GearSix';
+import { GitBranch } from '@phosphor-icons/react/dist/csr/GitBranch';
+import { GitDiff } from '@phosphor-icons/react/dist/csr/GitDiff';
+import { GitFork } from '@phosphor-icons/react/dist/csr/GitFork';
+import { GlobeHemisphereWest } from '@phosphor-icons/react/dist/csr/GlobeHemisphereWest';
+import { HardDrives } from '@phosphor-icons/react/dist/csr/HardDrives';
+import { Images } from '@phosphor-icons/react/dist/csr/Images';
+import { Info } from '@phosphor-icons/react/dist/csr/Info';
+import { Key } from '@phosphor-icons/react/dist/csr/Key';
+import { Lightning } from '@phosphor-icons/react/dist/csr/Lightning';
+import { List } from '@phosphor-icons/react/dist/csr/List';
+import { ListChecks } from '@phosphor-icons/react/dist/csr/ListChecks';
+import { ListPlus } from '@phosphor-icons/react/dist/csr/ListPlus';
+import { LockOpen } from '@phosphor-icons/react/dist/csr/LockOpen';
+import { MagnifyingGlass } from '@phosphor-icons/react/dist/csr/MagnifyingGlass';
+import { Microphone } from '@phosphor-icons/react/dist/csr/Microphone';
+import { MoonStars } from '@phosphor-icons/react/dist/csr/MoonStars';
+import { NotePencil } from '@phosphor-icons/react/dist/csr/NotePencil';
+import { Paperclip } from '@phosphor-icons/react/dist/csr/Paperclip';
+import { PenNib } from '@phosphor-icons/react/dist/csr/PenNib';
+import { PencilSimple } from '@phosphor-icons/react/dist/csr/PencilSimple';
+import { Play } from '@phosphor-icons/react/dist/csr/Play';
+import { Plus } from '@phosphor-icons/react/dist/csr/Plus';
+import { Pulse } from '@phosphor-icons/react/dist/csr/Pulse';
+import { PushPin } from '@phosphor-icons/react/dist/csr/PushPin';
+import { Quotes } from '@phosphor-icons/react/dist/csr/Quotes';
+import { Shield } from '@phosphor-icons/react/dist/csr/Shield';
+import { ShieldWarning } from '@phosphor-icons/react/dist/csr/ShieldWarning';
+import { SidebarSimple } from '@phosphor-icons/react/dist/csr/SidebarSimple';
+import { SignOut } from '@phosphor-icons/react/dist/csr/SignOut';
+import { SlidersHorizontal } from '@phosphor-icons/react/dist/csr/SlidersHorizontal';
+import { SquareSplitHorizontal } from '@phosphor-icons/react/dist/csr/SquareSplitHorizontal';
+import { SquaresFour } from '@phosphor-icons/react/dist/csr/SquaresFour';
+import { Stack } from '@phosphor-icons/react/dist/csr/Stack';
+import { Stop } from '@phosphor-icons/react/dist/csr/Stop';
+import { Sun } from '@phosphor-icons/react/dist/csr/Sun';
+import { Swatches } from '@phosphor-icons/react/dist/csr/Swatches';
+import { TerminalWindow } from '@phosphor-icons/react/dist/csr/TerminalWindow';
+import { TextAlignLeft } from '@phosphor-icons/react/dist/csr/TextAlignLeft';
+import { TreeStructure } from '@phosphor-icons/react/dist/csr/TreeStructure';
+import { WarningCircle } from '@phosphor-icons/react/dist/csr/WarningCircle';
+import { WifiSlash } from '@phosphor-icons/react/dist/csr/WifiSlash';
+import { X } from '@phosphor-icons/react/dist/csr/X';
 
-type IconProps = SVGProps<SVGSVGElement> & { size?: number };
+type IconProps = SVGProps<SVGSVGElement> & {
+  size?: number;
+  weight?: IconWeight;
+};
 
-function Icon({ size = 16, children, ...props }: IconProps) {
+/**
+ * Optical size compensation: Phosphor's 256×256 grid includes generous 12.5% optical padding,
+ * so legacy 12–14px call sites scale gently upward (~+1.5–2px) to stay crisp, balanced, and readable.
+ */
+function opticalSize(size: number): number {
+  if (size <= 11) return size + 1;
+  if (size <= 15) return size + 2;
+  if (size <= 18) return size + 1;
+  return size;
+}
+
+function makePhosphor(
+  Comp: ComponentType<PhosphorIconProps>,
+  defaultWeight: IconWeight = 'duotone',
+  defaultSize = 16,
+  extraStyle?: SVGProps<SVGSVGElement>['style'],
+) {
+  return function PhosphorWrapped({
+    size = defaultSize,
+    weight = defaultWeight,
+    className,
+    style,
+    ...rest
+  }: IconProps) {
+    return (
+      <Comp
+        size={opticalSize(size)}
+        weight={weight}
+        aria-hidden="true"
+        className={className ? `cc-icon ${className}` : 'cc-icon'}
+        style={extraStyle ? { ...extraStyle, ...style } : style}
+        {...(rest as PhosphorIconProps)}
+      />
+    );
+  };
+}
+
+/* ── Core Workbench & System Icons (Phosphor Duotone Craft) ── */
+
+export const KeyIcon = makePhosphor(Key, 'duotone');
+export const ShieldIcon = makePhosphor(Shield, 'duotone');
+export const TerminalIcon = makePhosphor(TerminalWindow, 'duotone');
+export const SettingsIcon = makePhosphor(GearSix, 'duotone');
+export const ServerIcon = makePhosphor(HardDrives, 'duotone');
+export const SunIcon = makePhosphor(Sun, 'duotone');
+export const MoonIcon = makePhosphor(MoonStars, 'duotone');
+export const CopyIcon = makePhosphor(Copy, 'duotone');
+export const LogoutIcon = makePhosphor(SignOut, 'duotone');
+export const PhoneIcon = makePhosphor(DeviceMobile, 'duotone');
+export const RefreshIcon = makePhosphor(ArrowsClockwise, 'bold');
+export const BrainIcon = makePhosphor(Brain, 'duotone');
+export const FileTextIcon = makePhosphor(FileText, 'duotone');
+export const FileCodeIcon = makePhosphor(FileCode, 'duotone');
+export const FilePenIcon = makePhosphor(PenNib, 'duotone');
+export const ImageIcon = makePhosphor(Images, 'duotone');
+export const FolderIcon = makePhosphor(FolderSimple, 'duotone');
+export const PaperclipIcon = makePhosphor(Paperclip, 'regular');
+export const SearchIcon = makePhosphor(MagnifyingGlass, 'bold');
+export const GlobeIcon = makePhosphor(GlobeHemisphereWest, 'duotone');
+export const LayersIcon = makePhosphor(Stack, 'duotone');
+export const CheckIcon = makePhosphor(Check, 'bold');
+export const AlertCircleIcon = makePhosphor(WarningCircle, 'duotone');
+export const ReplyIcon = makePhosphor(ArrowBendUpLeft, 'bold');
+export const RewindIcon = makePhosphor(ClockCounterClockwise, 'duotone');
+export const GitForkIcon = makePhosphor(GitFork, 'duotone');
+export const ArrowUpIcon = makePhosphor(ArrowUp, 'bold');
+export const WrapTextIcon = makePhosphor(TextAlignLeft, 'duotone');
+export const PlayIcon = makePhosphor(Play, 'duotone');
+export const ChevronRightIcon = makePhosphor(CaretRight, 'bold');
+export const ZapIcon = makePhosphor(Lightning, 'duotone');
+export const SidebarIcon = makePhosphor(SidebarSimple, 'duotone');
+export const PanelRightIcon = makePhosphor(SidebarSimple, 'duotone', 16, {
+  transform: 'scaleX(-1)',
+});
+
+export function PinIcon({
+  filled,
+  size = 16,
+  className,
+  ...props
+}: IconProps & { filled?: boolean }) {
+  return (
+    <PushPin
+      size={opticalSize(size)}
+      weight={filled ? 'fill' : 'duotone'}
+      aria-hidden="true"
+      className={className ? `cc-icon ${className}` : 'cc-icon'}
+      {...(props as PhosphorIconProps)}
+    />
+  );
+}
+
+export const ClockIcon = makePhosphor(Clock, 'duotone');
+export const EditPenIcon = makePhosphor(PencilSimple, 'duotone');
+export const MicIcon = makePhosphor(Microphone, 'duotone');
+export const ColumnsIcon = makePhosphor(SquareSplitHorizontal, 'duotone');
+export const MoreHorizontalIcon = makePhosphor(DotsThree, 'bold');
+export const ArchiveIcon = makePhosphor(Archive, 'duotone');
+export const CommandIcon = makePhosphor(Command, 'regular');
+export const PlusIcon = makePhosphor(Plus, 'bold');
+export const CloseIcon = makePhosphor(X, 'bold');
+export const ChevronDownIcon = makePhosphor(CaretDown, 'bold');
+export const CodeBracketsIcon = makePhosphor(Code, 'bold');
+export const KanbanIcon = makePhosphor(SquaresFour, 'duotone');
+export const WorkflowIcon = makePhosphor(TreeStructure, 'duotone');
+export const SlidersIcon = makePhosphor(SlidersHorizontal, 'duotone');
+export const ContrastIcon = makePhosphor(Swatches, 'duotone');
+export const InfoIcon = makePhosphor(Info, 'duotone');
+export const UnlockIcon = makePhosphor(LockOpen, 'duotone');
+
+/* ── Unified Cross-Device Icon-First Glyphs ── */
+
+export const MenuIcon = makePhosphor(List, 'bold');
+export const NewChatIcon = makePhosphor(NotePencil, 'duotone');
+export const ArrowLeftIcon = makePhosphor(ArrowLeft, 'bold');
+export const ArrowRightIcon = makePhosphor(ArrowRight, 'bold');
+export const ChevronLeftIcon = makePhosphor(CaretLeft, 'bold');
+export const ChevronUpIcon = makePhosphor(CaretUp, 'bold');
+export const StopSquareIcon = makePhosphor(Stop, 'fill', 14);
+export const QueueAddIcon = makePhosphor(ListPlus, 'duotone');
+export const CompressIcon = makePhosphor(CornersIn, 'bold');
+export const WifiOffIcon = makePhosphor(WifiSlash, 'duotone');
+export const ShieldAlertIcon = makePhosphor(ShieldWarning, 'duotone');
+export const QuoteIcon = makePhosphor(Quotes, 'duotone');
+export const EyeOffIcon = makePhosphor(EyeSlash, 'duotone');
+export const LotusIcon = makePhosphor(FlowerLotus, 'duotone');
+export const DiffIcon = makePhosphor(GitDiff, 'duotone');
+export const ActivityIcon = makePhosphor(Pulse, 'duotone');
+export const GitBranchIcon = makePhosphor(GitBranch, 'duotone');
+export const PlanChecksIcon = makePhosphor(ListChecks, 'duotone');
+export const AtSignIcon = makePhosphor(At, 'bold');
+export const DownloadIcon = makePhosphor(DownloadSimple, 'duotone');
+export const FilterFunnelIcon = makePhosphor(FunnelSimple, 'bold');
+export const CheckCircleIcon = makePhosphor(CheckCircle, 'duotone');
+
+/** Duotone keycap slash icon matching Phosphor's 256×256 visual weight */
+export function SlashBoxIcon({ size = 16, className, ...props }: IconProps) {
+  const s = opticalSize(size);
   return (
     <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
+      width={s}
+      height={s}
+      viewBox="0 0 256 256"
       fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      strokeLinejoin="round"
       aria-hidden="true"
+      className={className ? `cc-icon ${className}` : 'cc-icon'}
       {...props}
     >
-      {children}
+      <rect x="36" y="36" width="184" height="184" rx="34" fill="currentColor" opacity="0.18" />
+      <rect
+        x="36"
+        y="36"
+        width="184"
+        height="184"
+        rx="34"
+        stroke="currentColor"
+        strokeWidth="16"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <line
+        x1="154"
+        y1="82"
+        x2="102"
+        y2="174"
+        stroke="currentColor"
+        strokeWidth="18"
+        strokeLinecap="round"
+      />
     </svg>
   );
 }
 
-export function KeyIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="7.5" cy="15.5" r="4.5" />
-      <path d="m21 2-9.6 9.6" />
-      <path d="m15.5 7.5 3 3L22 7l-3-3" />
-    </Icon>
-  );
-}
+/* ── Bespoke Brand & Theme Seals ── */
 
-export function ShieldIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-    </Icon>
-  );
-}
-
-export function TerminalIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polyline points="4 17 10 11 4 5" />
-      <line x1="12" y1="19" x2="20" y2="19" />
-    </Icon>
-  );
-}
-
-export function SettingsIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="12" cy="12" r="3" />
-      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-    </Icon>
-  );
-}
-
-export function ServerIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="2" y="3" width="20" height="8" rx="2" />
-      <rect x="2" y="13" width="20" height="8" rx="2" />
-      <line x1="6" y1="7" x2="6.01" y2="7" />
-      <line x1="6" y1="17" x2="6.01" y2="17" />
-    </Icon>
-  );
-}
-
-export function SunIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="12" cy="12" r="4" />
-      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-    </Icon>
-  );
-}
-
-export function MoonIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-    </Icon>
-  );
-}
-
-export function CopyIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="9" y="9" width="13" height="13" rx="2" />
-      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-    </Icon>
-  );
-}
-
-export function LogoutIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-      <polyline points="16 17 21 12 16 7" />
-      <line x1="21" y1="12" x2="9" y2="12" />
-    </Icon>
-  );
-}
-
-export function PhoneIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="5" y="2" width="14" height="20" rx="2" />
-      <line x1="12" y1="18" x2="12.01" y2="18" />
-    </Icon>
-  );
-}
-
-export function RefreshIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polyline points="23 4 23 10 17 10" />
-      <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-    </Icon>
-  );
-}
-
-export function BrainIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z" />
-      <path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z" />
-    </Icon>
-  );
-}
-
-export function FileTextIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-      <polyline points="14 2 14 8 20 8" />
-      <line x1="16" y1="13" x2="8" y2="13" />
-      <line x1="16" y1="17" x2="8" y2="17" />
-    </Icon>
-  );
-}
-
-export function FileCodeIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-      <polyline points="14 2 14 8 20 8" />
-      <polyline points="10 13 8 15 10 17" />
-      <polyline points="14 13 16 15 14 17" />
-    </Icon>
-  );
-}
-
-export function FilePenIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M12 20h9" />
-      <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-    </Icon>
-  );
-}
-
-export function ImageIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="3" y="3" width="18" height="18" rx="2" />
-      <circle cx="8.5" cy="8.5" r="1.5" />
-      <polyline points="21 15 16 10 5 21" />
-    </Icon>
-  );
-}
-
-export function FolderIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" />
-    </Icon>
-  );
-}
-
-export function PaperclipIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-    </Icon>
-  );
-}
-
-export function SearchIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="11" cy="11" r="8" />
-      <line x1="21" y1="21" x2="16.65" y2="16.65" />
-    </Icon>
-  );
-}
-
-export function GlobeIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="12" cy="12" r="10" />
-      <line x1="2" y1="12" x2="22" y2="12" />
-      <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-    </Icon>
-  );
-}
-
-export function LayersIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polygon points="12 2 2 7 12 12 22 7 12 2" />
-      <polyline points="2 17 12 22 22 17" />
-      <polyline points="2 12 12 17 22 12" />
-    </Icon>
-  );
-}
-
-export function CheckIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polyline points="20 6 9 17 4 12" />
-    </Icon>
-  );
-}
-
-export function AlertCircleIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="12" cy="12" r="10" />
-      <line x1="12" y1="8" x2="12" y2="12" />
-      <line x1="12" y1="16" x2="12.01" y2="16" />
-    </Icon>
-  );
-}
-
-export function ReplyIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polyline points="9 17 4 12 9 7" />
-      <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
-    </Icon>
-  );
-}
-
-export function RewindIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-      <path d="M3 3v5h5" />
-    </Icon>
-  );
-}
-
-export function GitForkIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="12" cy="18" r="3" />
-      <circle cx="6" cy="6" r="3" />
-      <circle cx="18" cy="6" r="3" />
-      <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
-      <path d="M12 12v3" />
-    </Icon>
-  );
-}
-
-export function ArrowUpIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <line x1="12" y1="19" x2="12" y2="5" />
-      <polyline points="5 12 12 5 19 12" />
-    </Icon>
-  );
-}
-
-export function WrapTextIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <line x1="3" y1="6" x2="21" y2="6" />
-      <path d="M3 12h15a3 3 0 1 1 0 6h-4" />
-      <polyline points="16 16 14 18 16 20" />
-      <line x1="3" y1="18" x2="10" y2="18" />
-    </Icon>
-  );
-}
-
-export function PlayIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polygon points="6 4 20 12 6 20 6 4" />
-    </Icon>
-  );
-}
-
-export function ChevronRightIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polyline points="9 18 15 12 9 6" />
-    </Icon>
-  );
-}
-
-export function ZapIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-    </Icon>
-  );
-}
-
-export function SidebarIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="3" y="3" width="18" height="18" rx="2" />
-      <line x1="9" y1="3" x2="9" y2="21" />
-    </Icon>
-  );
-}
-
-export function PanelRightIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="3" y="3" width="18" height="18" rx="2" />
-      <line x1="15" y1="3" x2="15" y2="21" />
-    </Icon>
-  );
-}
-
-export function PinIcon({ filled, ...props }: IconProps & { filled?: boolean }) {
-  return (
-    <Icon {...props} fill={filled ? 'currentColor' : 'none'}>
-      <path d="M12 17v5" />
-      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-    </Icon>
-  );
-}
-
-export function ClockIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="12" cy="12" r="10" />
-      <polyline points="12 6 12 12 16 14" />
-    </Icon>
-  );
-}
-
-export function EditPenIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-    </Icon>
-  );
-}
-
-export function MicIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
-      <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-      <line x1="12" y1="19" x2="12" y2="22" />
-    </Icon>
-  );
-}
-
-export function ColumnsIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="3" y="3" width="18" height="18" rx="2" />
-      <line x1="12" y1="3" x2="12" y2="21" />
-    </Icon>
-  );
-}
-
-export function MoreHorizontalIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="12" cy="12" r="1" fill="currentColor" />
-      <circle cx="19" cy="12" r="1" fill="currentColor" />
-      <circle cx="5" cy="12" r="1" fill="currentColor" />
-    </Icon>
-  );
-}
-
-export function ArchiveIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="2" y="4" width="20" height="5" rx="1" />
-      <path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9" />
-      <line x1="10" y1="13" x2="14" y2="13" />
-    </Icon>
-  );
-}
-
-export function CommandIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z" />
-    </Icon>
-  );
-}
-
-export function PlusIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <line x1="12" y1="5" x2="12" y2="19" />
-      <line x1="5" y1="12" x2="19" y2="12" />
-    </Icon>
-  );
-}
-
-export function CloseIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <line x1="18" y1="6" x2="6" y2="18" />
-      <line x1="6" y1="6" x2="18" y2="18" />
-    </Icon>
-  );
-}
-
-export function ChevronDownIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polyline points="6 9 12 15 18 9" />
-    </Icon>
-  );
-}
-
-export function CodeBracketsIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polyline points="16 18 22 12 16 6" />
-      <polyline points="8 6 2 12 8 18" />
-    </Icon>
-  );
-}
-
-export function KanbanIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="3" y="3" width="7" height="9" rx="1.5" />
-      <rect x="14" y="3" width="7" height="5" rx="1.5" />
-      <rect x="14" y="12" width="7" height="9" rx="1.5" />
-      <rect x="3" y="16" width="7" height="5" rx="1.5" />
-    </Icon>
-  );
-}
-
-export function WorkflowIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="18" cy="18" r="3" />
-      <circle cx="6" cy="6" r="3" />
-      <path d="M13 6h3a2 2 0 0 1 2 2v7" />
-      <line x1="6" y1="9" x2="6" y2="21" />
-    </Icon>
-  );
-}
-
-export function SlidersIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <line x1="4" y1="6" x2="20" y2="6" />
-      <line x1="4" y1="12" x2="20" y2="12" />
-      <line x1="4" y1="18" x2="20" y2="18" />
-      <circle cx="9" cy="6" r="2" fill="currentColor" stroke="none" />
-      <circle cx="15" cy="12" r="2" fill="currentColor" stroke="none" />
-      <circle cx="11" cy="18" r="2" fill="currentColor" stroke="none" />
-    </Icon>
-  );
-}
-
-export function PrecisionBrandIcon({ size = 14, ...props }: IconProps) {
+export function PrecisionBrandIcon({ size = 14, className, ...props }: IconProps) {
   return (
     <svg
       width={size}
@@ -478,6 +261,7 @@ export function PrecisionBrandIcon({ size = 14, ...props }: IconProps) {
       viewBox="0 0 16 16"
       fill="none"
       aria-hidden="true"
+      className={className ? `cc-icon ${className}` : 'cc-icon'}
       {...props}
     >
       <path
@@ -491,52 +275,25 @@ export function PrecisionBrandIcon({ size = 14, ...props }: IconProps) {
   );
 }
 
-export function ContrastIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="3" y="3" width="18" height="18" rx="3" />
-      <path d="M12 3v18" />
-      <path d="M12 3h6a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3h-6V3z" fill="currentColor" stroke="none" />
-    </Icon>
-  );
-}
-
-export function InfoIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="12" cy="12" r="9.5" />
-      <path d="M12 16v-4" />
-      <path d="M12 8h.01" />
-    </Icon>
-  );
-}
-
-export function UnlockIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="4" y="11" width="16" height="10" rx="2" />
-      <path d="M8 11V7a4 4 0 0 1 7.6-1.7" />
-    </Icon>
-  );
-}
-
 /** Eight-spoked Dharma Wheel lotus emblem (八辐法轮印) for Classic Dharma Light mode */
-export function DharmaWheelSealIcon({ size = 14, ...props }: IconProps) {
+export function DharmaWheelSealIcon({ size = 14, className, ...props }: IconProps) {
+  const s = opticalSize(size);
   return (
     <svg
-      width={size}
-      height={size}
+      width={s}
+      height={s}
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth={1.6}
+      strokeWidth={1.55}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
       data-icon="dharma-wheel-seal"
+      className={className ? `cc-icon ${className}` : 'cc-icon'}
       {...props}
     >
-      <circle cx="12" cy="12" r="7.4" />
+      <circle cx="12" cy="12" r="7.4" fill="currentColor" fillOpacity="0.14" />
       <circle cx="12" cy="12" r="2.2" />
       <line x1="12" y1="2.4" x2="12" y2="9.8" />
       <line x1="12" y1="14.2" x2="12" y2="21.6" />
@@ -546,281 +303,103 @@ export function DharmaWheelSealIcon({ size = 14, ...props }: IconProps) {
       <line x1="13.6" y1="13.6" x2="18.8" y2="18.8" />
       <line x1="18.8" y1="5.2" x2="13.6" y2="10.4" />
       <line x1="10.4" y1="13.6" x2="5.2" y2="18.8" />
-      <circle cx="12" cy="12" r="0.8" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="0.85" fill="currentColor" stroke="none" />
     </svg>
   );
 }
 
-/* ── Unified Cross-Device Icon-First Glyphs ── */
+/* ── High-Precision AI Harness Brand Marks (Solid Official-Grade Geometry) ── */
 
-export function MenuIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <line x1="4" y1="7" x2="20" y2="7" />
-      <line x1="4" y1="12" x2="16" y2="12" />
-      <line x1="4" y1="17" x2="20" y2="17" />
-    </Icon>
-  );
-}
-
-export function NewChatIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-      <path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4Z" />
-    </Icon>
-  );
-}
-
-export function ArrowLeftIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <line x1="19" y1="12" x2="5" y2="12" />
-      <polyline points="12 19 5 12 12 5" />
-    </Icon>
-  );
-}
-
-export function ArrowRightIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <line x1="5" y1="12" x2="19" y2="12" />
-      <polyline points="12 5 19 12 12 19" />
-    </Icon>
-  );
-}
-
-export function ChevronLeftIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polyline points="15 18 9 12 15 6" />
-    </Icon>
-  );
-}
-
-export function ChevronUpIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polyline points="18 15 12 9 6 15" />
-    </Icon>
-  );
-}
-
-export function StopSquareIcon({ size = 14, ...props }: IconProps) {
+/** OpenAI / Codex interlocking 6-petal blossom mark */
+export function CodexMarkIcon({ size = 14, className, ...props }: IconProps) {
   return (
     <svg
       width={size}
       height={size}
       viewBox="0 0 24 24"
       fill="currentColor"
-      stroke="none"
       aria-hidden="true"
+      className={className ? `cc-icon v5-harness-glyph ${className}` : 'cc-icon v5-harness-glyph'}
       {...props}
     >
-      <rect x="6" y="6" width="12" height="12" rx="2.5" />
+      <path d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365 2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z" />
     </svg>
   );
 }
 
-export function QueueAddIcon(props: IconProps) {
+/** Anthropic Claude authentic organic sunburst spark mark */
+export function ClaudeMarkIcon({ size = 14, className, ...props }: IconProps) {
   return (
-    <Icon {...props}>
-      <line x1="4" y1="6" x2="14" y2="6" />
-      <line x1="4" y1="12" x2="14" y2="12" />
-      <line x1="4" y1="18" x2="10" y2="18" />
-      <line x1="18" y1="13" x2="18" y2="19" />
-      <line x1="15" y1="16" x2="21" y2="16" />
-    </Icon>
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+      className={className ? `cc-icon v5-harness-glyph ${className}` : 'cc-icon v5-harness-glyph'}
+      {...props}
+    >
+      <path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 0 1-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z" />
+    </svg>
   );
 }
 
-export function CompressIcon(props: IconProps) {
+/** Factory Droid sleek precision geometric emblem (notched hex + diamond core) */
+export function DroidMarkIcon({ size = 14, className, ...props }: IconProps) {
   return (
-    <Icon {...props}>
-      <polyline points="4 14 10 14 10 20" />
-      <polyline points="20 10 14 10 14 4" />
-      <line x1="14" y1="10" x2="21" y2="3" />
-      <line x1="3" y1="21" x2="10" y2="14" />
-    </Icon>
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className={className ? `cc-icon v5-harness-glyph ${className}` : 'cc-icon v5-harness-glyph'}
+      {...props}
+    >
+      <path
+        d="M12 2.2 20.4 7v10L12 21.8 3.6 17V7L12 2.2Z"
+        fill="currentColor"
+        fillOpacity="0.16"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinejoin="round"
+      />
+      <path d="M12 6.8 16.5 12 12 17.2 7.5 12 12 6.8Z" fill="currentColor" />
+      <circle cx="12" cy="12" r="1.6" fill="var(--bg, #ffffff)" />
+    </svg>
   );
 }
 
-export function WifiOffIcon(props: IconProps) {
+/** Google Antigravity sleek ascending calligraphic arch + zenith spark */
+export function AntigravityMarkIcon({ size = 14, className, ...props }: IconProps) {
   return (
-    <Icon {...props}>
-      <line x1="2" y1="2" x2="22" y2="22" />
-      <path d="M8.5 16.5a5 5 0 0 1 7 0" />
-      <path d="M2 8.82a15 15 0 0 1 4.17-2.65" />
-      <path d="M10.66 5c4.01-.36 8.14.9 11.34 3.76" />
-      <path d="M16.85 11.25a10 10 0 0 1 2.22 1.68" />
-      <path d="M5 13a10 10 0 0 1 5.24-2.76" />
-      <line x1="12" y1="20" x2="12.01" y2="20" />
-    </Icon>
-  );
-}
-
-export function ShieldAlertIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-      <line x1="12" y1="8" x2="12" y2="12" />
-      <line x1="12" y1="16" x2="12.01" y2="16" />
-    </Icon>
-  );
-}
-
-export function QuoteIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z" />
-      <path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z" />
-    </Icon>
-  );
-}
-
-export function EyeOffIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
-      <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
-      <line x1="1" y1="1" x2="23" y2="23" />
-    </Icon>
-  );
-}
-
-export function LotusIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M12 4c2.4 3 3.2 6.2 3.2 9.2 0 2.5-1.4 4.3-3.2 4.3s-3.2-1.8-3.2-4.3C8.8 10.2 9.6 7 12 4z" />
-      <path d="M12 17.5c3.5 0 6.5-1.5 8-4.5-2.5-.5-5 .2-6.8 1.8" />
-      <path d="M12 17.5c-3.5 0-6.5-1.5-8-4.5 2.5-.5 5 .2 6.8 1.8" />
-      <line x1="6" y1="20.5" x2="18" y2="20.5" />
-    </Icon>
-  );
-}
-
-export function DiffIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M12 3v14" />
-      <path d="M5 10h14" />
-      <path d="M5 21h14" />
-    </Icon>
-  );
-}
-
-export function ActivityIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-    </Icon>
-  );
-}
-
-export function GitBranchIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <line x1="6" y1="3" x2="6" y2="15" />
-      <circle cx="18" cy="6" r="3" />
-      <circle cx="6" cy="18" r="3" />
-      <path d="M18 9a9 9 0 0 1-9 9" />
-    </Icon>
-  );
-}
-
-export function PlanChecksIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="m3 17 2 2 4-4" />
-      <path d="m3 7 2 2 4-4" />
-      <path d="M13 6h8" />
-      <path d="M13 12h8" />
-      <path d="M13 18h8" />
-    </Icon>
-  );
-}
-
-export function AtSignIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="12" cy="12" r="4" />
-      <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" />
-    </Icon>
-  );
-}
-
-export function SlashBoxIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="3" y="3" width="18" height="18" rx="4" />
-      <line x1="9" y1="17" x2="15" y2="7" />
-    </Icon>
-  );
-}
-
-export function DownloadIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-      <polyline points="7 10 12 15 17 10" />
-      <line x1="12" y1="15" x2="12" y2="3" />
-    </Icon>
-  );
-}
-
-export function FilterFunnelIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <line x1="4" y1="7" x2="20" y2="7" />
-      <line x1="7" y1="12" x2="17" y2="12" />
-      <line x1="10" y1="17" x2="14" y2="17" />
-    </Icon>
-  );
-}
-
-export function CheckCircleIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="12" cy="12" r="9" />
-      <polyline points="9 12.5 11.2 14.7 15.5 9.8" />
-    </Icon>
-  );
-}
-
-export function CodexMarkIcon(props: IconProps) {
-  return (
-    <Icon {...props} strokeWidth={1.9}>
-      <polygon points="12 2 20 6.5 20 17.5 12 22 4 17.5 4 6.5 12 2" />
-      <circle cx="12" cy="12" r="2.8" />
-    </Icon>
-  );
-}
-
-export function ClaudeMarkIcon(props: IconProps) {
-  return (
-    <Icon {...props} strokeWidth={1.9}>
-      <path d="M12 3v18M4.5 7.5l15 9M19.5 7.5l-15 9" />
-    </Icon>
-  );
-}
-
-export function DroidMarkIcon(props: IconProps) {
-  return (
-    <Icon {...props} strokeWidth={1.85}>
-      <rect x="5" y="7" width="14" height="11" rx="3" />
-      <line x1="9" y1="3" x2="10" y2="7" />
-      <line x1="15" y1="3" x2="14" y2="7" />
-      <circle cx="9.5" cy="12.5" r="1" fill="currentColor" stroke="none" />
-      <circle cx="14.5" cy="12.5" r="1" fill="currentColor" stroke="none" />
-    </Icon>
-  );
-}
-
-export function AntigravityMarkIcon(props: IconProps) {
-  return (
-    <Icon {...props} strokeWidth={1.9}>
-      <polygon points="12 3 21 19 12 15 3 19 12 3" />
-    </Icon>
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className={className ? `cc-icon v5-harness-glyph ${className}` : 'cc-icon v5-harness-glyph'}
+      {...props}
+    >
+      <path
+        d="M4.6 19.6C6.4 13.2 9.1 5.4 12 5.4c2.9 0 5.6 7.8 7.4 14.2"
+        stroke="currentColor"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+      />
+      <path
+        d="M7.6 14.8c2.6-1.4 6.2-1.4 8.8 0"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        opacity="0.55"
+      />
+      <path
+        d="M12 1.2l.85 2.15L15 4.2l-2.15.85L12 7.2l-.85-2.15L9 4.2l2.15-.85L12 1.2Z"
+        fill="currentColor"
+      />
+    </svg>
   );
 }
 
