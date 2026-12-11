@@ -86,6 +86,19 @@ function runCodex() {
           },
         });
         break;
+      case 'account/read':
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            account: {
+              type: 'chatgpt',
+              email: 'test@cc-agent.local',
+              planType: 'pro',
+            },
+          },
+        });
+        break;
       case 'account/rateLimits/read':
         send({
           jsonrpc: '2.0',

@@ -38,6 +38,7 @@ import {
   authApi,
   externalApi,
   hostsApi,
+  modelChannelsApi,
   modelsApi,
   projectsApi,
   quotasApi,
@@ -45,6 +46,7 @@ import {
   type AuthUser,
   type ExternalSessionItem,
   type HostItem,
+  type ModelChannelItem,
   type ProjectItem,
   type QuotaStateItem,
   type StoredHarnessCatalogItem,
@@ -163,6 +165,7 @@ export function App() {
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [externalSessions, setExternalSessions] = useState<ExternalSessionItem[]>([]);
   const [modelCatalogs, setModelCatalogs] = useState<StoredHarnessCatalogItem[]>([]);
+  const [modelChannels, setModelChannels] = useState<ModelChannelItem[]>([]);
   const [quotas, setQuotas] = useState<QuotaStateItem[]>([]);
   const [worktreeProgressByTask, setWorktreeProgressByTask] = useState<
     Record<string, WorktreeSetupProgressItem>
@@ -218,6 +221,7 @@ export function App() {
     opts?: {
       initialPrompt?: string;
       targetHarness?: HarnessKind;
+      targetChannelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -498,7 +502,7 @@ export function App() {
 
   const refreshWorkspace = useCallback(async () => {
     try {
-      const [hRes, pRes, tRes, aRes, extRes, mRes, qRes] = await Promise.all([
+      const [hRes, pRes, tRes, aRes, extRes, mRes, qRes, chRes] = await Promise.all([
         hostsApi.list(),
         projectsApi.list(),
         tasksApi.list(),
@@ -506,6 +510,7 @@ export function App() {
         externalApi.list(),
         modelsApi.list().catch(() => ({ items: [] as StoredHarnessCatalogItem[] })),
         quotasApi.get().catch(() => ({ items: [] as QuotaStateItem[], groups: [] })),
+        modelChannelsApi.list().catch(() => ({ items: [] as ModelChannelItem[] })),
       ]);
       setHosts(hRes.items);
       setProjects(pRes.items);
@@ -514,6 +519,7 @@ export function App() {
       setExternalSessions(extRes.items);
       setModelCatalogs(mRes.items);
       setQuotas(qRes.items);
+      setModelChannels(chRes.items);
       setSelectedHostId((prev) => {
         if (prev && hRes.items.some((h) => h.id === prev && !h.revokedAt)) return prev;
         return hRes.items.find((h) => h.online && !h.revokedAt)?.id ?? hRes.items[0]?.id ?? null;
@@ -799,6 +805,12 @@ export function App() {
           .then((qRes) => setQuotas(qRes.items))
           .catch(() => {});
       }
+      if (frame.type === 'channels.updated') {
+        void modelChannelsApi
+          .list()
+          .then((chRes) => setModelChannels(chRes.items))
+          .catch(() => {});
+      }
       if (frame.type === 'task.updated') {
         const p = (frame.payload ?? {}) as {
           taskId?: string;
@@ -1041,6 +1053,55 @@ export function App() {
     if (!takeoverConflict || !takeoverBackdropRef.current) return;
     return attachBackdropTouchLock(takeoverBackdropRef.current);
   }, [takeoverConflict]);
+
+  const handleRefreshChannels = useCallback(async () => {
+    try {
+      const chRes = await modelChannelsApi.list();
+      setModelChannels(chRes.items);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleProbeChannelModels = useCallback(
+    async (channelId: string) => {
+      try {
+        const current = modelChannels.find((c) => c.id === channelId);
+        const preferredHostId =
+          hosts.find((h) => h.id === selectedHostId && h.online)?.id ??
+          hosts.find((h) => h.online && !h.revokedAt)?.id;
+        const rep = await modelChannelsApi.probe({
+          channelId,
+          preferredHostId,
+          verifyInference: false,
+        });
+        if (rep.ok && rep.discoveredModels.length > 0 && current) {
+          const existingIds = new Set(current.models.map((m) => m.id));
+          const discoveredNew = rep.discoveredModels.filter((m) => !existingIds.has(m.id));
+          if (discoveredNew.length > 0) {
+            const merged = [
+              ...current.models,
+              ...discoveredNew.map((m, idx) => ({
+                id: m.id,
+                displayName: m.displayName || m.id,
+                isDefault: current.models.length === 0 && idx === 0,
+              })),
+            ].slice(0, 200);
+            await modelChannelsApi.update(channelId, { models: merged });
+          }
+        }
+        await handleRefreshChannels();
+        if (rep.ok) {
+          showToast(`已刷新渠道模型目录（共发现 ${rep.discoveredModels.length} 个模型 · ${rep.latencyMs}ms）`);
+        } else {
+          showToast(`渠道探测失败：${rep.error || '未知错误'}`);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '渠道探测失败');
+      }
+    },
+    [modelChannels, hosts, selectedHostId, handleRefreshChannels, showToast],
+  );
 
   const handleRefreshModels = useCallback(
     async (hostId?: string | null, harness?: HarnessKind) => {
@@ -1308,6 +1369,7 @@ export function App() {
     opts?: {
       initialPrompt?: string;
       targetHarness?: HarnessKind;
+      targetChannelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -1479,6 +1541,7 @@ export function App() {
           tasks={tasks}
           externalSessions={externalSessions}
           modelCatalogs={modelCatalogs}
+          modelChannels={modelChannels}
           modelsRefreshing={modelsRefreshing}
           quotas={quotas}
           customTitlesByKey={customTitlesByKey}
@@ -1513,6 +1576,8 @@ export function App() {
           themePreset={themePreset}
           onSelectHost={setSelectedHostId}
           onRefreshModels={handleRefreshModels}
+          onProbeChannelModels={handleProbeChannelModels}
+          onOpenChannelSettings={() => openSettingsModal('models')}
           onSelectSession={handleSelectSession}
           onRefreshWorkspace={refreshWorkspace}
           onRefreshDetail={() => refreshTaskDetail(selectedTaskId)}
@@ -1583,6 +1648,7 @@ export function App() {
         quotas={quotas}
         projects={projects}
         modelCatalogs={modelCatalogs}
+        modelChannels={modelChannels}
         modelsRefreshing={modelsRefreshing}
         wsSnapshot={wsSnapshot}
         theme={theme}
@@ -1598,6 +1664,7 @@ export function App() {
         }}
         onRefreshHosts={refreshWorkspace}
         onRefreshModels={handleRefreshModels}
+        onRefreshChannels={handleRefreshChannels}
         onUserUpdated={setUser}
         onToggleTheme={toggleTheme}
       />
@@ -1686,6 +1753,7 @@ export function App() {
               ) : secondaryView === 'automations' ? (
                 <AutomationsUsagePage
                   projects={projects}
+                  modelChannels={modelChannels}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
                     setSecondaryView(null);
@@ -1694,6 +1762,7 @@ export function App() {
               ) : secondaryView === 'workflows' ? (
                 <WorkflowPage
                   projects={projects}
+                  modelChannels={modelChannels}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
                     setSecondaryView(null);
@@ -1739,6 +1808,7 @@ export function App() {
         hosts={hosts}
         projects={projects}
         modelCatalogs={modelCatalogs}
+        modelChannels={modelChannels}
         modelsRefreshing={modelsRefreshing}
         onRefreshModels={handleRefreshModels}
         defaultHostId={selectedHostId}

@@ -13,6 +13,8 @@ import {
 } from './auth/middleware.js';
 import { createAuthRoutes } from './auth/routes.js';
 import type { ImageCapabilityService } from './capabilities/image.js';
+import { createModelChannelRoutes } from './channels/routes.js';
+import { ModelChannelService } from './channels/service.js';
 import type { ContextService } from './context/service.js';
 import type { DbHandle } from './db/index.js';
 import { createDharmaTtsRoutes, type DharmaTtsRouteOptions } from './dharma/tts.js';
@@ -45,6 +47,7 @@ export interface CloudAppOptions {
   pushService: PushService;
   quotaService: QuotaService;
   modelService?: ModelCatalogService;
+  channelService?: ModelChannelService;
   skillsService?: SkillsCatalogService;
   externalService: ExternalSessionService;
   githubService: GithubService;
@@ -148,6 +151,11 @@ export function createApp(options: CloudAppOptions): Hono {
   });
 
   // Protected API routes (authenticated + CSRF enforced on mutations)
+  const channelService =
+    options.channelService ??
+    new ModelChannelService(options.dbHandle.db, options.hub, options.sessionSecret);
+  options.sessionService.setChannelService(channelService);
+
   const protectedApi = new Hono<AuthEnv>();
   protectedApi.use('*', createAuthMiddleware(options.dbHandle.db));
   protectedApi.use('*', createCsrfMiddleware());
@@ -187,6 +195,7 @@ export function createApp(options: CloudAppOptions): Hono {
   protectedApi.route('/approvals', createApprovalRoutes(options.dbHandle.db, options.approvalService));
   protectedApi.route('/push', createPushRoutes(options.dbHandle.db, options.pushService));
   protectedApi.route('/quotas', createQuotaRoutes(options.dbHandle.db, options.hub, options.quotaService));
+  protectedApi.route('/model-channels', createModelChannelRoutes(channelService));
   if (options.modelService) {
     protectedApi.route('/models', createModelRoutes(options.dbHandle.db, options.hub, options.modelService));
   }

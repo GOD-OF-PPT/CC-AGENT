@@ -14,6 +14,7 @@ const stepDefSchema = z.object({
   name: z.string().min(1).max(80),
   role: z.string().max(60).optional(),
   harness: z.enum(HARNESS_KINDS),
+  channelId: z.string().max(80).nullable().optional(),
   model: z.string().max(120).default(''),
   effort: z.string().max(40).default('high'),
   permissionLevel: z.enum(PERMISSION_LEVELS).default('auto_in_worktree'),

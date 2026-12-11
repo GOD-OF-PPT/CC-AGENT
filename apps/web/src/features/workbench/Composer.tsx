@@ -23,17 +23,29 @@ import { createPortal } from 'react-dom';
 import {
   AlertCircleIcon,
   ArchiveIcon,
+  ArrowUpIcon,
+  AtSignIcon,
+  BrainIcon,
   CheckIcon,
   ChevronRightIcon,
   ClockIcon,
   CloseIcon,
+  CompressIcon,
   FileTextIcon,
   FolderIcon,
+  GitBranchIcon,
   MicIcon,
   PaperclipIcon,
+  PlanChecksIcon,
+  PlusIcon,
+  QueueAddIcon,
   RefreshIcon,
+  SignalBarsIcon,
+  SlashBoxIcon,
+  StopSquareIcon,
   ZapIcon,
 } from '../../components/ui/icons';
+import { getEffortSignalLevel } from '../../components/ui/IconFirst';
 import { Button } from '../../components/ui/primitives';
 import { useConfirmArm } from '../../components/ui/ConfirmArm';
 import {
@@ -49,6 +61,7 @@ import {
   type ComposerChipItem,
   type FileSearchMatch,
   type HostItem,
+  type ModelChannelItem,
   type QuotaStateItem,
   type SkillCatalogItem,
   type StoredHarnessCatalogItem,
@@ -58,6 +71,7 @@ import {
 } from '../../lib/api';
 import {
   EFFORT_LABELS,
+  resolveChannelModels,
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
 import {
@@ -98,7 +112,9 @@ import {
 } from './composer/stashStore';
 import { TextPreviewModal, type TextPreviewTarget } from './timeline/TextPreviewModal';
 
-export const PASTE_ATTACHMENT_BYTE_THRESHOLD = 32 * 1024;
+const PASTE_ATTACHMENT_BYTE_THRESHOLD_INTERNAL = 32 * 1024;
+export const PASTE_ATTACHMENT_BYTE_THRESHOLD = PASTE_ATTACHMENT_BYTE_THRESHOLD_INTERNAL;
+const EMPTY_MODEL_CHANNELS: ModelChannelItem[] = [];
 const RUNNING_ENTER_MODE_KEY = 'cc_running_enter_v3';
 const TEXT_ATTACHMENT_EXT_RE =
   /\.(?:txt|md|log|json|csv|ts|tsx|js|jsx|mjs|cjs|py|go|rs|yaml|yml|css|html|xml|sql|sh|zsh|bash|ps1|toml|ini|env|diff|patch)$/i;
@@ -365,10 +381,14 @@ export interface ComposerProps {
   activeHost: HostItem | null;
   activeProjectId: string | null;
   modelCatalogs: StoredHarnessCatalogItem[];
+  modelChannels?: ModelChannelItem[];
   quotas?: QuotaStateItem[];
   modelsRefreshing?: boolean;
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
+  onProbeChannelModels?: (channelId: string) => Promise<void>;
+  onOpenChannelSettings?: () => void;
   currentHarness: HarnessKind;
+  currentChannelId?: string | null;
   currentModel: string;
   currentEffort: string;
   currentPerm: PermissionLevel;
@@ -380,7 +400,12 @@ export interface ComposerProps {
   contextUsage?: ContextUsageSummary | null;
   planMode?: boolean;
   onTogglePlanMode?: () => void;
-  onChangeDraftHarness: (next: HarnessKind, defaultModel: string, defaultEffort: string) => void;
+  onChangeDraftHarness: (
+    next: HarnessKind,
+    defaultModel: string,
+    defaultEffort: string,
+    channelId?: string | null,
+  ) => void;
   onChangeModel: (nextModel: string, nextEffort?: string) => void;
   onChangeEffort: (nextEffort: string) => void;
   onChangePerm: (nextPerm: PermissionLevel) => void;
@@ -422,6 +447,7 @@ export interface ComposerProps {
   onSubmit: (opts: {
     dispatchMode: 'auto' | 'queue' | 'steer';
     targetHarness?: HarnessKind;
+    targetChannelId?: string | null;
     targetModel?: string;
     targetEffort?: string;
   }) => Promise<void>;
@@ -429,6 +455,7 @@ export interface ComposerProps {
     targetHarness: HarnessKind,
     targetModel: string,
     targetEffort: string,
+    targetChannelId?: string | null,
   ) => Promise<void>;
   onInterrupt: () => Promise<void>;
   onOpenDiff: () => void;
@@ -447,10 +474,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     activeHost,
     activeProjectId,
     modelCatalogs,
+    modelChannels = EMPTY_MODEL_CHANNELS,
     quotas = [],
     modelsRefreshing = false,
     onRefreshModels,
+    onProbeChannelModels,
+    onOpenChannelSettings,
     currentHarness,
+    currentChannelId = null,
     currentModel,
     currentEffort,
     currentPerm,
@@ -554,8 +585,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   // Mod+Shift+V 1s force-inline paste bypass window
   const forceInlinePasteUntilRef = useRef<number>(0);
 
-  // Mid-thread cross-harness switch preview state (both task & external sessions)
+  // Mid-thread cross-harness / cross-channel switch preview state (both task & external sessions)
   const [pendingHarness, setPendingHarness] = useState<HarnessKind | null>(null);
+  const [pendingChannelId, setPendingChannelId] = useState<string | null | undefined>(undefined);
   const [pendingModel, setPendingModel] = useState('');
   const [pendingEffort, setPendingEffort] = useState('');
 
@@ -567,16 +599,25 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const isRunning = composerMode === 'task' && activeTask?.status === 'running';
   const pendingCrossHarness = Boolean(
     pendingHarness &&
-      ((composerMode === 'task' && activeTask && pendingHarness !== activeTask.harness) ||
-        (composerMode === 'external' && pendingHarness !== currentHarness)),
+      ((composerMode === 'task' &&
+        activeTask &&
+        (pendingHarness !== activeTask.harness ||
+          (pendingChannelId ?? null) !== (activeTask.channelId ?? null))) ||
+        (composerMode === 'external' &&
+          (pendingHarness !== currentHarness || Boolean(pendingChannelId)))),
   );
-  const effectiveHarness: HarnessKind = pendingCrossHarness && pendingHarness ? pendingHarness : currentHarness;
+  const effectiveHarness: HarnessKind =
+    pendingCrossHarness && pendingHarness ? pendingHarness : currentHarness;
+  const effectiveChannelId: string | null = pendingCrossHarness
+    ? (pendingChannelId ?? null)
+    : (currentChannelId ?? null);
   const effectiveModel = pendingCrossHarness ? pendingModel : currentModel;
   const effectiveEffort = pendingCrossHarness ? pendingEffort : currentEffort;
 
   // Reset cross-harness staging, history recall, queue edit & reload stash stack on thread switch
   useEffect(() => {
     setPendingHarness(null);
+    setPendingChannelId(undefined);
     setPendingModel('');
     setPendingEffort('');
     setStashes(listThreadStashes(threadKey));
@@ -588,7 +629,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setDismissedTriggerKey(null);
     setModelPickerOpen(false);
     setOverflowOpen(false);
-  }, [threadKey, activeTask?.id, activeTask?.harness, currentHarness]);
+  }, [threadKey, activeTask?.id, activeTask?.harness, activeTask?.channelId, currentHarness]);
 
   // Single consolidated auto-grow textarea effect reading computed CSS minHeight/maxHeight
   useLayoutEffect(() => {
@@ -774,10 +815,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }
 
-  const resolvedModelCatalog = useMemo(
-    () => resolveHarnessModels(modelCatalogs, activeHost?.id, effectiveHarness, effectiveModel),
-    [modelCatalogs, activeHost?.id, effectiveHarness, effectiveModel],
-  );
+  const resolvedModelCatalog = useMemo(() => {
+    if (effectiveChannelId) {
+      const ch = modelChannels.find((c) => c.id === effectiveChannelId);
+      return resolveChannelModels(ch, effectiveModel);
+    }
+    return resolveHarnessModels(modelCatalogs, activeHost?.id, effectiveHarness, effectiveModel);
+  }, [
+    effectiveChannelId,
+    modelChannels,
+    modelCatalogs,
+    activeHost?.id,
+    effectiveHarness,
+    effectiveModel,
+  ]);
 
   const supportedEfforts = useMemo(() => {
     const list = resolvedModelCatalog.effortsForModel(effectiveModel);
@@ -1305,6 +1356,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       ...(pendingCrossHarness && pendingHarness
         ? {
             targetHarness: pendingHarness,
+            targetChannelId: pendingChannelId ?? null,
             targetModel: pendingModel || undefined,
             targetEffort: pendingEffort || undefined,
           }
@@ -1322,6 +1374,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
     if (pendingCrossHarness) {
       setPendingHarness(null);
+      setPendingChannelId(undefined);
       setPendingModel('');
       setPendingEffort('');
     }
@@ -1529,10 +1582,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }
 
-  function handleModelPickerSelect(nextHarness: HarnessKind, nextModel: string, nextEffort: string) {
+  function handleModelPickerSelect(
+    nextHarness: HarnessKind,
+    nextModel: string,
+    nextEffort: string,
+    nextChannelId?: string | null,
+  ) {
+    const normChannelId = nextChannelId ?? null;
     if (composerMode === 'new') {
-      if (nextHarness !== currentHarness) {
-        onChangeDraftHarness(nextHarness, nextModel, nextEffort);
+      if (nextHarness !== currentHarness || normChannelId !== (currentChannelId ?? null)) {
+        onChangeDraftHarness(nextHarness, nextModel, nextEffort, normChannelId);
       } else {
         onChangeModel(nextModel, nextEffort);
       }
@@ -1540,13 +1599,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
     if ((composerMode === 'task' && activeTask) || composerMode === 'external') {
       const baseHarness = composerMode === 'task' && activeTask ? activeTask.harness : currentHarness;
-      if (nextHarness === baseHarness) {
+      const baseChannelId =
+        composerMode === 'task' && activeTask ? (activeTask.channelId ?? null) : null;
+      if (nextHarness === baseHarness && normChannelId === baseChannelId) {
         setPendingHarness(null);
+        setPendingChannelId(undefined);
         setPendingModel('');
         setPendingEffort('');
         onChangeModel(nextModel, nextEffort);
       } else {
         setPendingHarness(nextHarness);
+        setPendingChannelId(normChannelId);
         setPendingModel(nextModel);
         setPendingEffort(nextEffort);
       }
@@ -1558,7 +1621,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const isCompactBar = barWidth < 880;
   const isNarrowBar = barWidth < 560;
   const moveCtxRingToOverflow = (isNarrowBar && isRunning) || barWidth < 360;
-  const toolsInOverflow = isNarrowBar || (composerMode === 'new' ? barWidth < 960 : barWidth < 820);
+  const toolsInOverflow =
+    isMobileTouch || isNarrowBar || (composerMode === 'new' ? barWidth < 680 : barWidth < 580);
   const isMultiParallel = composerMode === 'new' && parallelChoices.length > 1;
   const showBaseBranch =
     composerMode === 'new' && (draftMode === 'worktree' || isMultiParallel) && Boolean(onChangeDraftBaseBranch);
@@ -1625,18 +1689,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {onTogglePlanMode && (
         <button
           type="button"
-          className={`cc-mini-btn v3-plan-mode-btn ${planMode ? 'active' : ''}`}
+          className={`cc-mini-btn v3-plan-mode-btn v5-icon-pill-btn ${planMode ? 'active' : ''}`}
           aria-pressed={planMode}
-          title="开启计划模式：发送时自动附加只读规划指令约束（按线程记忆）"
+          aria-label={planMode ? '关闭计划模式' : '开启计划模式'}
+          data-tip={planMode ? '计划模式已开启（点击关闭）' : '开启计划模式（先规划后改）'}
           onClick={onTogglePlanMode}
         >
-          {planMode ? (
-            <>
-              <CheckIcon size={11} /> 计划模式
-            </>
-          ) : (
-            '计划'
-          )}
+          <PlanChecksIcon size={14} />
         </button>
       )}
     </>
@@ -1646,8 +1705,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     <>
       <button
         type="button"
-        className="cc-mini-btn mono"
-        title="在光标处插入 @ 实时检索目录、文件与会话"
+        className="cc-mini-btn v5-icon-pill-btn"
+        aria-label="引用目录、文件与会话"
+        data-tip="引用文件 / 目录 / 会话"
+        data-kbd="@"
         onClick={() => {
           const pos = textareaRef.current?.selectionStart ?? prompt.length;
           const needsSpace = pos > 0 && !/\s/.test(prompt[pos - 1]!);
@@ -1657,12 +1718,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           setOverflowOpen(false);
         }}
       >
-        @
+        <AtSignIcon size={13} />
       </button>
       <button
         type="button"
-        className="cc-mini-btn mono"
-        title="打开 / 动态本地 Skills 与工作台命令"
+        className="cc-mini-btn v5-icon-pill-btn"
+        aria-label="打开斜杠技能命令"
+        data-tip="技能与斜杠命令"
+        data-kbd="/"
         onClick={() => {
           if (!prompt.trim()) {
             syncPromptAndCaret('/', 1);
@@ -1674,33 +1737,35 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           setOverflowOpen(false);
         }}
       >
-        /
+        <SlashBoxIcon size={13} />
       </button>
       <button
         type="button"
-        className={`cc-mini-btn v3-mic-btn ${isDictating ? 'recording' : ''}`}
+        className={`cc-mini-btn v5-icon-pill-btn v3-mic-btn ${isDictating ? 'recording' : ''}`}
         aria-pressed={isDictating}
-        title={isDictating ? '点击停止语音听写 (⌘⇧D)' : '语音听写输入 (⌘⇧D)'}
+        data-tip={isDictating ? '停止语音听写' : '语音听写输入'}
+        data-kbd="⌘⇧D"
         aria-label={isDictating ? '停止语音听写' : '开启语音听写'}
         onClick={() => {
           toggleVoiceDictation();
           setOverflowOpen(false);
         }}
       >
-        <MicIcon size={12} />
-        {isDictating ? ' 录音中' : ''}
+        <MicIcon size={13} />
       </button>
       <div className="v3-stash-wrap" ref={stashWrapRef}>
         <button
           type="button"
-          className={`cc-mini-btn ${stashes.length > 0 ? 'has-stash' : ''}`}
-          title={
+          className={`cc-mini-btn v5-icon-pill-btn ${stashes.length > 0 ? 'has-stash' : ''}`}
+          aria-label="暂存草稿"
+          data-tip={
             prompt.trim() || chips.length > 0
-              ? '压栈暂存当前草稿 (⌘S)'
+              ? '暂存当前草稿'
               : stashes.length > 0
-                ? `查看或恢复已暂存的 ${stashes.length} 条草稿 (⌘S 恢复最近一条)`
-                : '暂存当前草稿 (⌘S)'
+                ? `已暂存 ${stashes.length} 条草稿`
+                : '暂存草稿'
           }
+          data-kbd="⌘S"
           onClick={() => {
             if (prompt.trim() || chips.length > 0) {
               toggleDraftStash();
@@ -1713,17 +1778,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             }
           }}
         >
-          <ArchiveIcon size={12} />
-          {!isCompactBar && (
-            <span>
-              {prompt.trim() || chips.length > 0
-                ? '暂存'
-                : stashes.length > 0
-                  ? `暂存 (${stashes.length})`
-                  : '暂存'}
-            </span>
-          )}
-          {isCompactBar && stashes.length > 0 && <span className="mono">{stashes.length}</span>}
+          <ArchiveIcon size={13} />
+          {stashes.length > 0 && <span className="v5-stash-count mono">{stashes.length}</span>}
         </button>
         {stashMenuOpen && stashes.length > 0 && !stashUseSheet && (
           <div ref={stashPopoverRef} className="v3-stash-popover" role="dialog" aria-label="多槽位草稿暂存栈">
@@ -1815,11 +1871,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {composerMode === 'task' && (
         <button
           type="button"
-          className="cc-mini-btn mono"
-          title="切换运行中默认 Enter 发送策略（排队 vs 立即 Steer）"
+          className={`cc-mini-btn v5-icon-pill-btn ${runningEnterMode === 'steer' ? 'active' : ''}`}
+          aria-label={`运行中默认回车：${runningEnterMode === 'steer' ? '立即插队 Steer' : '加入排队'}`}
+          data-tip={`运行中回车策略：${runningEnterMode === 'steer' ? '立即插队 Steer' : '加入排队'}（点击切换）`}
           onClick={toggleRunningEnterMode}
         >
-          ⏎:{runningEnterMode === 'steer' ? 'Steer' : '排队'}
+          {runningEnterMode === 'steer' ? <ZapIcon size={13} /> : <QueueAddIcon size={13} />}
         </button>
       )}
     </>
@@ -1828,7 +1885,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const promptLineCount = useMemo(() => (prompt ? prompt.split('\n').length : 0), [prompt]);
   const isLongPrompt = prompt.length >= 1200 || promptLineCount >= 25;
   const isDeltaReturn = Boolean(
-    pendingCrossHarness && pendingHarness && activeTaskPriorHarnesses.includes(pendingHarness),
+    pendingCrossHarness &&
+      pendingHarness &&
+      !pendingChannelId &&
+      !(activeTask?.channelId) &&
+      activeTaskPriorHarnesses.includes(pendingHarness),
+  );
+  const pendingChannel = useMemo(
+    () => (pendingChannelId ? modelChannels.find((c) => c.id === pendingChannelId) ?? null : null),
+    [pendingChannelId, modelChannels],
   );
 
   return (
@@ -2160,13 +2225,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         />
       )}
 
-      {/* Mid-Thread Cross-Harness Portable Handoff Preview Strip (M3 Section 3.4) */}
+      {/* Mid-Thread Cross-Harness / Cross-Channel Portable Handoff Preview Strip (M3 Section 3.4) */}
       {pendingCrossHarness && pendingHarness && (activeTask || composerMode === 'external') && (
         <div className="v3-handoff-strip" role="status">
           <span className="v3-handoff-text">
             ⇄ 下条指令将通过 <strong>16k 动态预算 Portable Handoff</strong>
             {isDeltaReturn ? '（增量回切 · delta_since_target_last_seen）' : ''} 切换至{' '}
-            <strong className="mono">{HARNESS_DISPLAY[pendingHarness] ?? pendingHarness}</strong>
+            <strong className="mono">
+              {pendingChannel
+                ? `${pendingChannel.name} (${HARNESS_DISPLAY[pendingHarness] ?? pendingHarness})`
+                : HARNESS_DISPLAY[pendingHarness] ?? pendingHarness}
+            </strong>
             {pendingModel ? <span className="mono"> ({pendingModel})</span> : null}
           </span>
           <div className="v3-handoff-actions">
@@ -2179,8 +2248,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   pendingHarness,
                   pendingModel || resolvedModelCatalog.defaultModel,
                   pendingEffort || resolvedModelCatalog.defaultEffort,
+                  pendingChannelId ?? null,
                 );
                 setPendingHarness(null);
+                setPendingChannelId(undefined);
               }}
             >
               立即无指令切换
@@ -2190,6 +2261,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               className="cc-mini-btn"
               onClick={() => {
                 setPendingHarness(null);
+                setPendingChannelId(undefined);
                 setPendingModel('');
                 setPendingEffort('');
               }}
@@ -2505,10 +2577,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             composerMode={composerMode}
             activeHost={activeHost}
             modelCatalogs={modelCatalogs}
+            modelChannels={modelChannels}
             quotas={quotas}
             modelsRefreshing={modelsRefreshing}
             onRefreshModels={onRefreshModels}
+            onProbeChannelModels={onProbeChannelModels}
+            onOpenChannelSettings={onOpenChannelSettings}
             effectiveHarness={effectiveHarness}
+            effectiveChannelId={effectiveChannelId}
             effectiveModel={effectiveModel}
             effectiveEffort={effectiveEffort}
             pendingCrossHarness={pendingCrossHarness}
@@ -2530,36 +2606,32 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           />
           <button
             type="button"
-            className="cc-mini-btn"
-            title="上传截图或文件（也支持 Ctrl+V 粘贴或拖拽，≥32KiB 文本自动转附件，⌘⇧V 纯文本粘贴）"
+            className="cc-mini-btn v5-icon-pill-btn"
+            data-tip="上传截图或文件"
+            data-kbd="⌘V"
             aria-label="添加附件"
             onClick={() => fileInputRef.current?.click()}
           >
-            <PaperclipIcon size={12} />
-            {!isCompactBar && <span>附件</span>}
+            <PaperclipIcon size={13} />
           </button>
 
           {!toolsInOverflow && inlineToolButtons}
 
-          {/* Overflow Popover (tools at mid widths, secondary controls + tools at < 560px) */}
+          {/* Overflow Trigger: Desktop compact popover OR Mobile Portaled Visual Control-Deck Bottom Sheet */}
           {toolsInOverflow && (
             <div ref={overflowWrapRef} className="v3-overflow-wrap">
               <button
                 type="button"
-                className={`cc-mini-btn v3-overflow-trigger ${isNarrowBar && planMode ? 'has-badge' : ''}`}
+                className={`cc-mini-btn v5-icon-pill-btn v3-overflow-trigger ${isNarrowBar && planMode ? 'has-badge' : ''}`}
                 aria-haspopup="dialog"
                 aria-expanded={overflowOpen}
                 aria-label="更多发送选项"
-                title={
-                  isNarrowBar
-                    ? '更多选项（推理强度、权限、分支、计划模式、@ / 暂存）'
-                    : '更多工具（@ 引用、/ 命令、暂存草稿）'
-                }
+                data-tip="更多选项与工具"
                 onClick={() => setOverflowOpen((v) => !v)}
               >
-                …
+                <PlusIcon size={14} />
               </button>
-              {overflowOpen && (
+              {overflowOpen && !isMobileTouch && (
                 <div ref={overflowPopoverRef} className="v3-overflow-popover" role="dialog" aria-label="更多发送选项">
                   {isNarrowBar && <div className="v3-overflow-grid">{secondaryControls}</div>}
                   <div className={isNarrowBar ? 'v3-overflow-tools' : 'v3-overflow-tools no-border'}>
@@ -2587,136 +2659,381 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             />
           )}
           {historyIdx !== null && !isNarrowBar && (
-            <span className="mono v3-history-badge" title="使用 ↑/↓ 浏览历史，Esc 恢复当前草稿">
-              历史 #{historyIdx + 1}
-            </span>
-          )}
-          {prompt.length > 0 && !isLongPrompt && !isNarrowBar && (
-            <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
-              {prompt.length} 字
-            </span>
-          )}
-          {!isCompactBar && !isMobileTouch && (
-            <span className="mono v3-composer-hint">
-              {isRunning && !pendingCrossHarness
-                ? runningEnterMode === 'steer'
-                  ? '⏎ Steer · ⌘⏎ 排队 · ⇧⏎ 换行'
-                  : '⏎ 排队 · ⌘⏎ Steer · ⇧⏎ 换行'
-                : '⏎ 发送 · ⇧⏎ 换行 · ⌘S 暂存'}
+            <span className="mono v3-history-badge" data-tip="使用 ↑/↓ 浏览历史，Esc 恢复当前草稿">
+              #{historyIdx + 1}
             </span>
           )}
 
-          {composerMode === 'task' && isRunning && (
-            <Button
-              type="button"
-              size="sm"
-              variant="danger"
-              className="v3-interrupt-btn"
-              disabled={busy}
-              onClick={() => {
-                if (!isFinePointerDevice()) {
-                  interruptConfirm.trigger(() => onInterrupt());
-                } else {
-                  void onInterrupt();
-                }
-              }}
-            >
-              {interruptConfirm.armed ? '确认中断？' : '中断'}
-            </Button>
-          )}
+          {(() => {
+            const hasDraftContent = Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0);
+            const showMobileStopOnly = isMobileTouch && isRunning && !pendingCrossHarness && !hasDraftContent;
 
-          {composerMode === 'task' && isRunning && !pendingCrossHarness ? (
-            <>
-              <Button
-                type="button"
-                size="sm"
-                variant={runningEnterMode === 'queue' ? 'primary' : 'default'}
-                disabled={busy || (!prompt.trim() && attachments.length === 0 && chips.length === 0)}
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={() => void dispatchSubmit('queue')}
-                title={
-                  runningEnterMode === 'queue'
-                    ? '加入排队队列，当前回合结束后自动按序执行 (Enter)'
-                    : '加入排队队列，当前回合结束后自动按序执行 (⌘Enter)'
-                }
-              >
-                {busy
-                  ? '提交中…'
-                  : isNarrowBar || isMobileTouch
-                    ? '排队'
-                    : runningEnterMode === 'queue'
-                      ? '排队 ⏎'
-                      : '排队 ⌘⏎'}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={runningEnterMode === 'steer' ? 'primary' : 'default'}
-                disabled={busy || (!prompt.trim() && attachments.length === 0 && chips.length === 0)}
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={() => void dispatchSubmit('steer')}
-                aria-label="立即插队 Steer"
-                title={
-                  runningEnterMode === 'steer'
-                    ? '立即插队纠偏 (Enter)'
-                    : '立即插队纠偏 (⌘Enter)'
-                }
-              >
-                <ZapIcon size={12} />
-                {!isNarrowBar && !isMobileTouch && (
-                  <span>{runningEnterMode === 'steer' ? ' Steer ⏎' : ' Steer ⌘⏎'}</span>
-                )}
-              </Button>
-            </>
-          ) : composerMode === 'task' ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="primary"
-              disabled={busy}
-              onPointerDown={(e) => e.preventDefault()}
-              onClick={() => void dispatchSubmit('auto')}
-            >
-              {busy ? '发送中…' : pendingCrossHarness ? '交接并发送' : '发送'}
-            </Button>
-          ) : composerMode === 'external' ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="primary"
-              disabled={busy}
-              onPointerDown={(e) => e.preventDefault()}
-              onClick={() => void dispatchSubmit('auto')}
-            >
-              {busy
-                ? pendingCrossHarness
-                  ? '跨引擎交接中…'
-                  : '唤醒续聊中…'
-                : pendingCrossHarness
-                  ? '交接并发送'
-                  : '发送'}
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              size="sm"
-              variant="primary"
-              disabled={busy || !canCreateNew}
-              onPointerDown={(e) => e.preventDefault()}
-              onClick={() => void dispatchSubmit('auto')}
-            >
-              {busy
-                ? '创建中…'
-                : isMultiParallel
+            if (composerMode === 'task' && isRunning && !pendingCrossHarness) {
+              return (
+                <>
+                  <button
+                    type="button"
+                    className={`v5-composer-icon-cta danger ${showMobileStopOnly ? 'round' : ''} ${interruptConfirm.armed ? 'is-armed' : ''}`}
+                    disabled={busy}
+                    aria-label={interruptConfirm.armed ? '确认中断当前运行' : '中断当前运行'}
+                    data-tip={interruptConfirm.armed ? '再次点击确认中断' : '中断运行'}
+                    onClick={() => {
+                      if (!isFinePointerDevice()) {
+                        interruptConfirm.trigger(() => onInterrupt());
+                      } else {
+                        void onInterrupt();
+                      }
+                    }}
+                  >
+                    <StopSquareIcon size={12} />
+                    {interruptConfirm.armed && <span className="v5-arm-micro">确认?</span>}
+                  </button>
+                  {!showMobileStopOnly && (
+                    <>
+                      <button
+                        type="button"
+                        className={`v5-composer-icon-cta ${runningEnterMode === 'queue' ? 'primary' : 'soft'}`}
+                        disabled={busy || !hasDraftContent}
+                        onPointerDown={(e) => e.preventDefault()}
+                        onClick={() => void dispatchSubmit('queue')}
+                        aria-label="加入排队"
+                        data-tip="加入排队"
+                        data-kbd={runningEnterMode === 'queue' ? '⏎' : '⌘⏎'}
+                      >
+                        <QueueAddIcon size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`v5-composer-icon-cta ${runningEnterMode === 'steer' ? 'primary' : 'soft'}`}
+                        disabled={busy || !hasDraftContent}
+                        onPointerDown={(e) => e.preventDefault()}
+                        onClick={() => void dispatchSubmit('steer')}
+                        aria-label="立即插队 Steer"
+                        data-tip="立即插队 Steer"
+                        data-kbd={runningEnterMode === 'steer' ? '⏎' : '⌘⏎'}
+                      >
+                        <ZapIcon size={14} />
+                      </button>
+                    </>
+                  )}
+                </>
+              );
+            }
+
+            const sendDisabled = busy || (composerMode === 'new' && !canCreateNew);
+            const sendTip =
+              composerMode === 'new'
+                ? isMultiParallel
                   ? `并行创建 (${parallelChoices.length})`
-                  : isNarrowBar
-                    ? '创建'
-                    : '创建并发送'}
-            </Button>
-          )}
+                  : '创建并发送'
+                : pendingCrossHarness
+                  ? '跨引擎交接并发送'
+                  : '发送';
+
+            return (
+              <button
+                type="button"
+                className={`v5-composer-icon-cta primary round ${busy ? 'is-busy' : ''}`}
+                disabled={sendDisabled}
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => void dispatchSubmit('auto')}
+                aria-label={sendTip}
+                data-tip={sendTip}
+                data-kbd={isMobileTouch ? undefined : '⏎'}
+              >
+                {isMultiParallel ? (
+                  <span className="mono" style={{ fontSize: 11, fontWeight: 700 }}>
+                    {parallelChoices.length}↑
+                  </span>
+                ) : (
+                  <ArrowUpIcon size={16} />
+                )}
+              </button>
+            );
+          })()}
         </div>
       </div>
       </div>
+
+      {/* Portaled Mobile Visual Control-Deck Bottom Sheet for '+' Composer Options */}
+      {overflowOpen &&
+        isMobileTouch &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <>
+            <div
+              className="v3-model-sheet-backdrop"
+              aria-hidden="true"
+              onClick={() => setOverflowOpen(false)}
+            />
+            <div
+              ref={overflowPopoverRef}
+              className="v5-mobile-control-sheet v5-composer-deck-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label="输入与执行参数控制板"
+            >
+              <div className="v5-sheet-grabber" aria-hidden="true" />
+
+              {/* Top Row: 4 Quick-Insert Icon Buttons + Close */}
+              <div className="v5-deck-top-strip">
+                <button
+                  type="button"
+                  className="v5-cc-tile compact"
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    fileInputRef.current?.click();
+                  }}
+                >
+                  <PaperclipIcon size={16} />
+                  <span>附件</span>
+                </button>
+                <button
+                  type="button"
+                  className="v5-cc-tile compact"
+                  onClick={() => {
+                    const pos = textareaRef.current?.selectionStart ?? prompt.length;
+                    const needsSpace = pos > 0 && !/\s/.test(prompt[pos - 1]!);
+                    const ins = needsSpace ? ' @' : '@';
+                    const next = replaceRange(prompt, pos, pos, ins);
+                    syncPromptAndCaret(next.text, next.caret);
+                    setOverflowOpen(false);
+                  }}
+                >
+                  <AtSignIcon size={16} />
+                  <span>文件</span>
+                </button>
+                <button
+                  type="button"
+                  className="v5-cc-tile compact"
+                  onClick={() => {
+                    if (!prompt.trim()) {
+                      syncPromptAndCaret('/', 1);
+                    } else {
+                      const prefix = prompt.endsWith('\n') ? '' : '\n';
+                      const nextText = `${prompt}${prefix}/`;
+                      syncPromptAndCaret(nextText, nextText.length);
+                    }
+                    setOverflowOpen(false);
+                  }}
+                >
+                  <SlashBoxIcon size={16} />
+                  <span>技能</span>
+                </button>
+                <button
+                  type="button"
+                  className={`v5-cc-tile compact ${stashes.length > 0 ? 'accent' : ''}`}
+                  onClick={() => {
+                    if (prompt.trim() || chips.length > 0) {
+                      toggleDraftStash();
+                      setOverflowOpen(false);
+                    } else if (stashes.length > 0) {
+                      setOverflowOpen(false);
+                      setStashMenuOpen(true);
+                    } else {
+                      onNotice('输入框为空，暂无可暂存内容');
+                    }
+                  }}
+                >
+                  {stashes.length > 0 && <span className="v5-cc-tile-count mono">{stashes.length}</span>}
+                  <ArchiveIcon size={16} />
+                  <span>草稿</span>
+                </button>
+                <button
+                  type="button"
+                  className="v3-modal-close-btn"
+                  aria-label="关闭控制板"
+                  onClick={() => setOverflowOpen(false)}
+                >
+                  <CloseIcon size={15} />
+                </button>
+              </div>
+
+              {/* 2x2 Visual Control-Center Deck */}
+              <div className="v5-deck-grid-2">
+                {/* 1. Reasoning Effort Cycle Tile */}
+                <button
+                  type="button"
+                  className="v5-deck-tile"
+                  onClick={() => {
+                    if (supportedEfforts.length <= 1) return;
+                    const curIdx = supportedEfforts.indexOf(effectiveEffort);
+                    const nextEffort = supportedEfforts[(curIdx + 1) % supportedEfforts.length]!;
+                    if (pendingCrossHarness) setPendingEffort(nextEffort);
+                    else onChangeEffort(nextEffort);
+                  }}
+                >
+                  <span className="v5-deck-left">
+                    <span className="v5-deck-ic-box">
+                      <BrainIcon size={17} />
+                    </span>
+                    <span className="v5-deck-txt">
+                      <strong className="v5-deck-val">
+                        {(EFFORT_LABELS[effectiveEffort] ?? effectiveEffort ?? '中').replace(/^推理\s*·\s*/, '')}
+                      </strong>
+                      <span className="v5-deck-sub">推理</span>
+                    </span>
+                  </span>
+                  <SignalBarsIcon level={getEffortSignalLevel(effectiveEffort)} size={13} />
+                </button>
+
+                {/* 2. Permission / Worktree Mode Tile */}
+                <div className="v5-deck-tile">
+                  <span className="v5-deck-left">
+                    <span className="v5-deck-ic-box">
+                      <GitBranchIcon size={17} />
+                    </span>
+                    <span className="v5-deck-txt">
+                      <select
+                        className="v5-deck-select"
+                        value={currentPerm}
+                        aria-label="切换权限档位"
+                        onChange={(e) => onChangePerm(e.target.value as PermissionLevel)}
+                      >
+                        {supportedPermModes.map((perm) => (
+                          <option key={perm} value={perm}>
+                            {PERM_LABELS[perm] ?? perm}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="v5-deck-sub">权限</span>
+                    </span>
+                  </span>
+                </div>
+
+                {/* 3. Plan Mode Toggle Tile */}
+                {onTogglePlanMode && (
+                  <button
+                    type="button"
+                    className={`v5-deck-tile ${planMode ? 'active' : ''}`}
+                    aria-pressed={planMode}
+                    onClick={onTogglePlanMode}
+                  >
+                    <span className="v5-deck-left">
+                      <span className="v5-deck-ic-box">
+                        <PlanChecksIcon size={17} />
+                      </span>
+                      <span className="v5-deck-txt">
+                        <strong className="v5-deck-val">Plan</strong>
+                        <span className="v5-deck-sub">{planMode ? '已开启' : '未开启'}</span>
+                      </span>
+                    </span>
+                    <span className={`v5-toggle-pill ${planMode ? 'on' : ''}`} aria-hidden="true">
+                      <span className="v5-toggle-knob" />
+                    </span>
+                  </button>
+                )}
+
+                {/* 4. Context Ring & Compact OR Voice Dictation */}
+                {composerMode === 'task' && contextUsage ? (
+                  <div className="v5-deck-tile">
+                    <span className="v5-deck-left">
+                      <ContextUsageRing
+                        usage={contextUsage}
+                        busy={busy}
+                        onCompact={onResetContext ? () => void onResetContext('compact') : undefined}
+                      />
+                      <span className="v5-deck-txt">
+                        <strong className="v5-deck-val">上下文</strong>
+                        <span className="v5-deck-sub mono">{Math.round(contextUsage.percent ?? 0)}%</span>
+                      </span>
+                    </span>
+                    {onResetContext && (
+                      <button
+                        type="button"
+                        className="v4-rail-icon-btn"
+                        aria-label="压缩上下文"
+                        onClick={() => {
+                          setOverflowOpen(false);
+                          void onResetContext('compact');
+                        }}
+                      >
+                        <CompressIcon size={14} />
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className={`v5-deck-tile ${isDictating ? 'active' : ''}`}
+                    onClick={() => {
+                      toggleVoiceDictation();
+                      setOverflowOpen(false);
+                    }}
+                  >
+                    <span className="v5-deck-left">
+                      <span className="v5-deck-ic-box">
+                        <MicIcon size={17} />
+                      </span>
+                      <span className="v5-deck-txt">
+                        <strong className="v5-deck-val">语音</strong>
+                        <span className="v5-deck-sub">{isDictating ? '录音中' : '听写'}</span>
+                      </span>
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {/* Extra New-Mode Worktree / Base Branch / History Row */}
+              {(composerMode === 'new' || composerMode === 'task') && (
+                <div className="v5-deck-extra-row">
+                  {composerMode === 'new' && (
+                    <select
+                      className="cc-inline-select"
+                      value={isMultiParallel ? 'worktree' : draftMode}
+                      disabled={isMultiParallel}
+                      onChange={(e) => onChangeDraftMode(e.target.value as WorktreeMode)}
+                      aria-label="目录模式"
+                    >
+                      <option value="worktree">隔离 Worktree</option>
+                      <option value="main_dir">主目录直写</option>
+                    </select>
+                  )}
+                  {showBaseBranch && onChangeDraftBaseBranch && (
+                    <BaseBranchPicker
+                      projectId={activeProjectId}
+                      value={draftBaseBranch}
+                      onChange={onChangeDraftBaseBranch}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => {
+                      const history = getHistoryForThread(threadKey);
+                      if (history.length === 0) {
+                        onNotice('当前会话暂无历史提示词');
+                        return;
+                      }
+                      if (historyIdx === null) preRecallDraftRef.current = { prompt, chips };
+                      const nextIdx = stepHistoryIndex(historyIdx, 'up', history.length);
+                      if (nextIdx !== null && history[nextIdx]) {
+                        const target = history[nextIdx]!;
+                        setHistoryIdx(nextIdx);
+                        onChangeChips(target.chips);
+                        syncPromptAndCaret(target.prompt, target.prompt.length);
+                        setOverflowOpen(false);
+                      }
+                    }}
+                  >
+                    <ClockIcon size={12} /> 历史
+                  </button>
+                  {composerMode === 'task' && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={toggleRunningEnterMode}
+                    >
+                      {runningEnterMode === 'steer' ? <ZapIcon size={13} /> : <QueueAddIcon size={13} />}
+                      <span>回车：{runningEnterMode === 'steer' ? '插队 Steer' : '排队'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </>,
+          document.body,
+        )}
 
       {/* Portaled Mobile Bottom Sheet for Stash Stack (never clipped by overflow menu!) */}
       {stashMenuOpen &&

@@ -256,12 +256,69 @@ type Process struct {
 	err       error
 }
 
+// EnvOverrides specifies process-scoped environment mutations applied on top of DefaultEnv().
+type EnvOverrides struct {
+	Set   map[string]string
+	Unset []string
+}
+
+// MergeEnv returns a new environment slice with Unset keys removed (case-insensitive)
+// and Set keys replaced or appended in deterministic order.
+func MergeEnv(base []string, ov EnvOverrides) []string {
+	if len(ov.Set) == 0 && len(ov.Unset) == 0 {
+		out := make([]string, len(base))
+		copy(out, base)
+		return out
+	}
+	dropUpper := make(map[string]bool, len(ov.Unset)+len(ov.Set))
+	for _, k := range ov.Unset {
+		if tk := strings.TrimSpace(k); tk != "" {
+			dropUpper[strings.ToUpper(tk)] = true
+		}
+	}
+	setKeys := make([]string, 0, len(ov.Set))
+	for k := range ov.Set {
+		if tk := strings.TrimSpace(k); tk != "" {
+			dropUpper[strings.ToUpper(tk)] = true
+			setKeys = append(setKeys, tk)
+		}
+	}
+	// Deterministic ordering for reproducible tests
+	for i := 0; i < len(setKeys); i++ {
+		for j := i + 1; j < len(setKeys); j++ {
+			if setKeys[j] < setKeys[i] {
+				setKeys[i], setKeys[j] = setKeys[j], setKeys[i]
+			}
+		}
+	}
+	out := make([]string, 0, len(base)+len(setKeys))
+	for _, kv := range base {
+		eqIdx := strings.IndexByte(kv, '=')
+		if eqIdx <= 0 {
+			continue
+		}
+		keyUpper := strings.ToUpper(kv[:eqIdx])
+		if dropUpper[keyUpper] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for _, k := range setKeys {
+		out = append(out, k+"="+ov.Set[k])
+	}
+	return out
+}
+
 func Start(ctx context.Context, dir string, bin string, args ...string) (*Process, error) {
+	return StartWithEnv(ctx, dir, EnvOverrides{}, bin, args...)
+}
+
+func StartWithEnv(ctx context.Context, dir string, env EnvOverrides, bin string, args ...string) (*Process, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = DefaultEnv()
+	cmd.Env = MergeEnv(DefaultEnv(), env)
 	configureProcessTreeCmd(cmd)
 
 	var treeMu sync.Mutex

@@ -334,6 +334,9 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 		OnCommandOutput: onCmdOut,
 		EvaluatePolicy:  policyFn,
 		OnQuotaUpdate: func(item protocol.QuotaSnapshotItem) {
+			if cmd.Channel != nil && strings.TrimSpace(cmd.Channel.ChannelId) != "" {
+				item.ModelKey = "channel:" + strings.TrimSpace(cmd.Channel.ChannelId)
+			}
 			if m.onQuota != nil {
 				m.onQuota(item)
 			}
@@ -416,6 +419,7 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 		ResumeThreadID:    cmd.ResumeThreadId,
 		InitialPrompt:     cmd.InitialPrompt,
 		StagedFiles:       staged,
+		Channel:           cmd.Channel,
 	}, cb)
 	if err != nil {
 		as.markTurnFinished(m.inhibitor)
@@ -514,6 +518,9 @@ func (m *Manager) SetModel(cmd protocol.SessionSetModelCommand) error {
 	m.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("session %s is not active", cmd.SessionID)
+	}
+	if ch, ok := as.handle.(ChannelSetModelHandle); ok && cmd.Channel != nil {
+		return ch.SetModelWithChannel(cmd.Model, cmd.Effort, cmd.Channel)
 	}
 	return as.handle.SetModel(cmd.Model, cmd.Effort)
 }

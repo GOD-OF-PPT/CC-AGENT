@@ -1,8 +1,18 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "CC-AGENT Cross-Language Protocol",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "enums": {
+    "ChannelWireProtocol": [
+      "anthropic_messages",
+      "openai_responses",
+      "openai_chat_completions"
+    ],
+    "ChannelAuthMode": [
+      "bearer",
+      "x_api_key",
+      "none"
+    ],
     "HarnessKind": [
       "codex",
       "claude",
@@ -129,6 +139,9 @@
       "thread.checkpoint.created",
       "worktree.setup.progress",
       "approval.updated",
+      "channel.probe",
+      "channel.probe.report",
+      "channels.updated",
       "error"
     ]
   },
@@ -409,7 +422,8 @@
         { "name": "resumeThreadId", "type": "string", "required": false },
         { "name": "initialPrompt", "type": "string", "required": false },
         { "name": "attachments", "type": "AttachmentPayload[]", "required": false },
-        { "name": "collaborationMode", "type": "string", "required": false }
+        { "name": "collaborationMode", "type": "string", "required": false },
+        { "name": "channel", "type": "RuntimeChannelConfig", "required": false }
       ]
     },
     "SessionSendCommand": {
@@ -435,7 +449,8 @@
         { "name": "sessionId", "type": "string", "required": true },
         { "name": "taskId", "type": "string", "required": true },
         { "name": "model", "type": "string", "required": true },
-        { "name": "effort", "type": "string", "required": false }
+        { "name": "effort", "type": "string", "required": false },
+        { "name": "channel", "type": "RuntimeChannelConfig", "required": false }
       ]
     },
     "SessionSetPermissionCommand": {
@@ -904,6 +919,62 @@
       "description": "Branches returned by git.branches.list.",
       "fields": [
         { "name": "branches", "type": "GitBranchItem[]", "required": true }
+      ]
+    },
+    "ClaudeSlotMapping": {
+      "description": "Optional Claude Code model slot overrides for third-party Anthropic-compatible or bridged channels.",
+      "fields": [
+        { "name": "defaultModel", "type": "string", "required": false },
+        { "name": "opusModel", "type": "string", "required": false },
+        { "name": "sonnetModel", "type": "string", "required": false },
+        { "name": "haikuModel", "type": "string", "required": false },
+        { "name": "smallFastModel", "type": "string", "required": false }
+      ]
+    },
+    "ChannelHeaderEntry": {
+      "description": "Single custom HTTP header injected into upstream model channel requests.",
+      "fields": [
+        { "name": "key", "type": "string", "required": true },
+        { "name": "value", "type": "string", "required": true }
+      ]
+    },
+    "RuntimeChannelConfig": {
+      "description": "Ephemeral decrypted channel credentials delivered over WSS to cc-host memory for process-isolated execution.",
+      "fields": [
+        { "name": "channelId", "type": "string", "required": true },
+        { "name": "slug", "type": "string", "required": true },
+        { "name": "name", "type": "string", "required": true },
+        { "name": "wireProtocol", "type": "ChannelWireProtocol", "required": true },
+        { "name": "authMode", "type": "ChannelAuthMode", "required": true },
+        { "name": "baseUrl", "type": "string", "required": true },
+        { "name": "apiKey", "type": "string", "required": false },
+        { "name": "customHeaders", "type": "ChannelHeaderEntry[]", "required": false },
+        { "name": "claudeSlots", "type": "ClaudeSlotMapping", "required": false },
+        { "name": "maxOutputTokens", "type": "integer", "required": false }
+      ]
+    },
+    "ChannelProbeCommand": {
+      "description": "Request Host to discover /models and optionally test 1-token inference against a custom channel endpoint.",
+      "fields": [
+        { "name": "wireProtocol", "type": "ChannelWireProtocol", "required": true },
+        { "name": "authMode", "type": "ChannelAuthMode", "required": true },
+        { "name": "baseUrl", "type": "string", "required": true },
+        { "name": "apiKey", "type": "string", "required": false },
+        { "name": "customHeaders", "type": "ChannelHeaderEntry[]", "required": false },
+        { "name": "testModel", "type": "string", "required": false },
+        { "name": "verifyInference", "type": "boolean", "required": false }
+      ]
+    },
+    "ChannelProbeReportPayload": {
+      "description": "Result of probing a custom model channel endpoint from Host or Cloud.",
+      "fields": [
+        { "name": "ok", "type": "boolean", "required": true },
+        { "name": "latencyMs", "type": "integer", "required": true },
+        { "name": "discoveredModels", "type": "ModelCatalogEntry[]", "required": true },
+        { "name": "inferenceOk", "type": "boolean", "required": false },
+        { "name": "inferencePreview", "type": "string", "required": false },
+        { "name": "normalizedBaseUrl", "type": "string", "required": false },
+        { "name": "error", "type": "string", "required": false }
       ]
     }
   }

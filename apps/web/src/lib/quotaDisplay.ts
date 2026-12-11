@@ -383,6 +383,13 @@ function resolveCodexQuotaMeta(q: QuotaStateItem, nowMs: number): ResolvedCodexQ
 function resolveDisplayTargetLabel(q: QuotaStateItem): string {
   const rawKey = (q.modelKey ?? '').trim();
   const lowKey = rawKey.toLowerCase();
+  if (lowKey.startsWith('channel:')) {
+    const nameFromDetail =
+      typeof q.detail?.channelName === 'string' && q.detail.channelName.trim()
+        ? q.detail.channelName.trim()
+        : rawKey.slice('channel:'.length);
+    return `自定义渠道 · ${nameFromDetail}`;
+  }
   if (
     q.harness === 'codex' &&
     (!lowKey ||
@@ -408,6 +415,8 @@ function resolveQuotaSourceLabel(source: string): string {
       return '自定义通道元数据';
     case 'passive_event':
       return '限流事件感知';
+    case 'soft_budget':
+      return '渠道软预算监控';
     case 'manual':
       return '手动配置';
     default:
@@ -574,6 +583,7 @@ export function selectHostQuotasByHarness(
   const bestByHarness = new Map<HarnessKind, ResolvedQuotaDisplay>();
   for (const q of quotas) {
     if (hostId && q.hostId !== hostId) continue;
+    if ((q.modelKey ?? '').trim().toLowerCase().startsWith('channel:')) continue;
     if (
       q.status !== 'exhausted' &&
       q.status !== 'warning' &&
@@ -608,4 +618,29 @@ export function selectHostQuotasByHarness(
       (HARNESS_DISPLAY_ORDER[b.quota.harness] ?? 99)
     );
   });
+}
+
+export function selectChannelQuotaDisplay(
+  quotas: readonly QuotaStateItem[],
+  channelId: string,
+  hostId?: string | null,
+  nowMs: number = Date.now(),
+): ResolvedQuotaDisplay | null {
+  const targetKey = `channel:${channelId}`;
+  let best: ResolvedQuotaDisplay | null = null;
+  for (const q of quotas) {
+    if (hostId && q.hostId !== hostId) continue;
+    if ((q.modelKey ?? '').trim() !== targetKey) continue;
+    const disp = resolveQuotaDisplay(q, nowMs);
+    if (!best) {
+      best = disp;
+      continue;
+    }
+    const curRem = disp.effectiveRemainingPct ?? 101;
+    const prevRem = best.effectiveRemainingPct ?? 101;
+    if ((disp.exhausted && !best.exhausted) || (disp.exhausted === best.exhausted && curRem < prevRem)) {
+      best = disp;
+    }
+  }
+  return best;
 }

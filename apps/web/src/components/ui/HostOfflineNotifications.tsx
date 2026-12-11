@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertCircleIcon, CheckIcon, CloseIcon } from './icons';
+import { CheckIcon, CloseIcon, WifiOffIcon } from './icons';
 import { Button } from './primitives';
 
 export interface HostStatusSnapshot {
@@ -154,12 +154,6 @@ export function HostOfflineNotifications({
     const offlineItems = notifications.filter((n) => n.kind === 'offline');
     const primary = offlineItems[0] ?? notifications[0];
     const isOffline = offlineItems.length > 0;
-    const summaryText =
-      offlineItems.length > 1
-        ? `${offlineItems.length} 台远端主机已掉线（${offlineItems.map((i) => i.hostName).slice(0, 2).join('、')}…）`
-        : isOffline
-          ? `宿主机「${primary.hostName}」已掉线，等待重连`
-          : `宿主机「${primary.hostName}」已恢复在线`;
 
     return (
       <div
@@ -174,21 +168,26 @@ export function HostOfflineNotifications({
           data-host-notify-kind={isOffline ? 'offline' : 'recovered'}
         >
           <div className="v3-host-notify-icon" aria-hidden="true">
-            {isOffline ? <AlertCircleIcon size={15} /> : <CheckIcon size={15} />}
+            {isOffline ? <WifiOffIcon size={15} /> : <CheckIcon size={15} />}
           </div>
-          <span className="v3-host-notify-compact-text">{summaryText}</span>
-          {isOffline && (
-            <button
-              type="button"
-              className="cc-mini-btn"
-              onClick={() => {
-                for (const item of notifications) onDismiss(item);
-                onOpenHostSettings();
-              }}
-            >
-              主机状态
-            </button>
-          )}
+          <button
+            type="button"
+            className="v5-notify-compact-body"
+            onClick={() => {
+              if (!isOffline) return;
+              for (const item of notifications) onDismiss(item);
+              onOpenHostSettings();
+            }}
+          >
+            <strong className="v5-notify-compact-title">
+              {isOffline ? '远端主机已掉线' : '远端主机已恢复'}
+            </strong>
+            <span className="v5-notify-compact-host mono">
+              {offlineItems.length > 1
+                ? `${offlineItems.length} 台 · ${primary.hostName}…`
+                : primary.hostName}
+            </span>
+          </button>
           <button
             type="button"
             className="v3-modal-close-btn v3-host-notify-close"
@@ -223,7 +222,7 @@ export function HostOfflineNotifications({
             data-host-notify-kind={item.kind}
           >
             <div className="v3-host-notify-icon" aria-hidden="true">
-              {isOffline ? <AlertCircleIcon size={16} /> : <CheckIcon size={16} />}
+              {isOffline ? <WifiOffIcon size={16} /> : <CheckIcon size={16} />}
             </div>
             <div className="v3-host-notify-body">
               <div className="v3-host-notify-head">
@@ -232,10 +231,8 @@ export function HostOfflineNotifications({
                 </strong>
                 {timeStr && <span className="v3-host-notify-time mono">{timeStr}</span>}
               </div>
-              <div className="v3-host-notify-desc">
-                {isOffline
-                  ? `宿主机「${item.hostName}」连接已断开，新指令将暂缓或排队，正在等待自动重连。`
-                  : `宿主机「${item.hostName}」已重新建立连接，可继续操作。`}
+              <div className="v3-host-notify-desc mono">
+                {isOffline ? `${item.hostName} · 等待自动重连` : `${item.hostName} · 已重新连接`}
               </div>
               {isOffline && (
                 <div className="v3-host-notify-actions">

@@ -48,6 +48,7 @@ const issueToTaskSchema = z.object({
   url: z.string().max(500).optional(),
   comments: z.array(z.object({ author: z.string().optional(), body: z.string() })).optional(),
   harness: z.enum(HARNESS_KINDS).optional(),
+  channelId: z.string().max(80).nullable().optional(),
   model: z.string().max(120).optional(),
   effort: z.string().max(40).optional(),
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
@@ -70,6 +71,7 @@ const prFixTaskSchema = z.object({
     )
     .min(1),
   harness: z.enum(HARNESS_KINDS).optional(),
+  channelId: z.string().max(80).nullable().optional(),
   model: z.string().max(120).optional(),
   effort: z.string().max(40).optional(),
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
@@ -393,6 +395,7 @@ export class GithubService {
       url?: string;
       comments?: Array<{ author?: string; body: string }>;
       harness?: HarnessKind;
+      channelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -444,6 +447,7 @@ export class GithubService {
       title: `#${issueNumber} ${issueTitle}`,
       description,
       harness: input.harness,
+      channelId: input.channelId,
       model: input.model,
       effort: input.effort,
       permissionLevel: input.permissionLevel,
@@ -507,6 +511,7 @@ export class GithubService {
       baseRefName?: string;
       comments: Array<{ id?: string; author?: string; path?: string; line?: number; body: string }>;
       harness?: HarnessKind;
+      channelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -538,6 +543,7 @@ export class GithubService {
       description,
       baseBranch: input.headRefName,
       harness: input.harness,
+      channelId: input.channelId,
       model: input.model,
       effort: input.effort,
       permissionLevel: input.permissionLevel,

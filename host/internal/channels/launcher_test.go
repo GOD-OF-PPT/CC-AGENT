@@ -1,0 +1,142 @@
+package channels
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+
+	"cc-agent/host/internal/protocol"
+	"cc-agent/host/internal/redact"
+)
+
+func TestPrepareLaunchClaudeSlotsAndURLNormalization(t *testing.T) {
+	secret := "tok_" + "CLAUDE_SLOT_SECRET_1234"
+	launch, err := PrepareLaunch(protocol.HarnessKindClaude, "glm-5-coding", &protocol.RuntimeChannelConfig{
+		ChannelId:    "ch_glm",
+		Slug:         "glm",
+		Name:         "GLM Plan",
+		WireProtocol: protocol.ChannelWireProtocolAnthropicMessages,
+		AuthMode:     protocol.ChannelAuthModeBearer,
+		BaseUrl:      "https://api.example.com/anthropic/v1/",
+		ApiKey:       secret,
+		ClaudeSlots: &protocol.ClaudeSlotMapping{
+			HaikuModel: "glm-5-flash",
+		},
+	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch: %v", err)
+	}
+
+	// Trailing /v1/ stripped so Claude SDK won't request /v1/v1/messages
+	if got := launch.Env.Set["ANTHROPIC_BASE_URL"]; got != "https://api.example.com/anthropic" {
+		t.Fatalf("unexpected ANTHROPIC_BASE_URL: %s", got)
+	}
+	if got := launch.Env.Set["ANTHROPIC_DEFAULT_HAIKU_MODEL"]; got != "glm-5-flash" {
+		t.Fatalf("expected haiku slot override, got %s", got)
+	}
+	if got := launch.Env.Set["ANTHROPIC_DEFAULT_SONNET_MODEL"]; got != "glm-5-coding" {
+		t.Fatalf("expected unmapped sonnet slot to fall back to selected model, got %s", got)
+	}
+	if red := redact.String("leaked " + secret); strings.Contains(red, secret) {
+		t.Fatalf("expected secret registered in dynamic redactor while session active")
+	}
+
+	_ = launch.Close()
+	if red := redact.String("after close " + secret); !strings.Contains(red, secret) {
+		t.Fatalf("expected dynamic redactor entry cleaned up after Close()")
+	}
+}
+
+func TestPrepareLaunchCodexAndDroidZeroPlaintextSecrets(t *testing.T) {
+	secret := "tok_" + "ZERO_ARGV_SECRET_5678"
+
+	// 1. Codex with custom headers -> uses loopback bridge so zero secret or header token appears in ExtraArgs
+	codexLaunch, err := PrepareLaunch(protocol.HarnessKindCodex, "deepseek-reasoner", &protocol.RuntimeChannelConfig{
+		ChannelId:    "ch_ds",
+		Slug:         "deepseek",
+		Name:         "DeepSeek",
+		WireProtocol: protocol.ChannelWireProtocolOpenaiChatCompletions,
+		AuthMode:     protocol.ChannelAuthModeBearer,
+		BaseUrl:      "https://api.deepseek.com",
+		ApiKey:       secret,
+		CustomHeaders: []protocol.ChannelHeaderEntry{
+			{Key: "X-Custom-Secret", Value: "hdr_" + "HIDDEN_VALUE_9999"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch codex: %v", err)
+	}
+	joinedArgs := strings.Join(codexLaunch.ExtraArgs, " ")
+	if strings.Contains(joinedArgs, secret) || strings.Contains(joinedArgs, "HIDDEN_VALUE") {
+		t.Fatalf("secret leaked into CLI argv: %s", joinedArgs)
+	}
+	if codexLaunch.BridgeURL == "" {
+		t.Fatalf("expected loopback bridge started for chat_completions on codex")
+	}
+	_ = codexLaunch.Close()
+
+	// 2. Droid -> writes 0600 temp settings referencing ${CC_AGENT_CHANNEL_API_KEY} (no raw secret on disk) and deletes on Close()
+	droidLaunch, err := PrepareLaunch(protocol.HarnessKindDroid, "qwen3-coder-plus", &protocol.RuntimeChannelConfig{
+		ChannelId:    "ch_qwen",
+		Slug:         "qwen",
+		Name:         "Qwen",
+		WireProtocol: protocol.ChannelWireProtocolOpenaiChatCompletions,
+		AuthMode:     protocol.ChannelAuthModeBearer,
+		BaseUrl:      "https://dashscope.aliyuncs.com/compatible-mode/v1",
+		ApiKey:       secret,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch droid: %v", err)
+	}
+	if droidLaunch.EffectiveModel != "custom:qwen3-coder-plus" {
+		t.Fatalf("unexpected droid effective model: %s", droidLaunch.EffectiveModel)
+	}
+	if len(droidLaunch.ExtraArgs) != 2 || droidLaunch.ExtraArgs[0] != "--settings" {
+		t.Fatalf("expected --settings <path>, got %v", droidLaunch.ExtraArgs)
+	}
+	settingsPath := droidLaunch.ExtraArgs[1]
+	rawSettings, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatalf("read temp droid settings: %v", err)
+	}
+	if strings.Contains(string(rawSettings), secret) {
+		t.Fatalf("plaintext secret leaked to temp settings file!")
+	}
+	if !strings.Contains(string(rawSettings), "${CC_AGENT_CHANNEL_API_KEY}") {
+		t.Fatalf("expected env var placeholder in temp settings: %s", string(rawSettings))
+	}
+	_ = droidLaunch.Close()
+	if _, err := os.Stat(settingsPath); !os.IsNotExist(err) {
+		t.Fatalf("expected temp settings file deleted on Close()")
+	}
+}
+
+func TestProbeModelsAndInference(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-chat","display_name":"DeepSeek V3"},{"id":"deepseek-reasoner"}]}`))
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"OK"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res := Probe(context.Background(), protocol.ChannelProbeCommand{
+		WireProtocol:    protocol.ChannelWireProtocolOpenaiChatCompletions,
+		AuthMode:        protocol.ChannelAuthModeBearer,
+		BaseUrl:         srv.URL,
+		ApiKey:          "tok_" + "PROBE_KEY_1234",
+		VerifyInference: true,
+	})
+	if !res.Ok || !res.InferenceOk || len(res.DiscoveredModels) != 2 {
+		t.Fatalf("unexpected probe result: %+v", res)
+	}
+}

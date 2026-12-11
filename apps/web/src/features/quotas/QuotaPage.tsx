@@ -1,19 +1,56 @@
-import { useEffect, useRef, useState } from 'react';
-import { quotasApi, type HostItem, type ModelGroupItem, type QuotaStateItem } from '../../lib/api';
+import type { HarnessKind } from '@cc-agent/protocol';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  quotasApi,
+  type HostItem,
+  type ModelChannelItem,
+  type ModelGroupItem,
+  type QuotaStateItem,
+  type StoredHarnessCatalogItem,
+} from '../../lib/api';
 import { RefreshIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
+import {
+  EFFORT_LABELS,
+  EMERGENCY_BASELINES,
+  resolveChannelModels,
+  resolveHarnessModels,
+} from '../../lib/modelCatalog';
 import { resolveQuotaDisplay } from '../../lib/quotaDisplay';
 import { CodexQuotaInfoButton } from './CodexQuotaInfoPopover';
 
-export function QuotaPage({ hosts, liveQuotas }: { hosts: HostItem[]; liveQuotas?: QuotaStateItem[] }) {
+export function QuotaPage({
+  hosts,
+  liveQuotas,
+  modelChannels = [],
+  modelCatalogs = [],
+}: {
+  hosts: HostItem[];
+  liveQuotas?: QuotaStateItem[];
+  modelChannels?: ModelChannelItem[];
+  modelCatalogs?: StoredHarnessCatalogItem[];
+}) {
   const [items, setItems] = useState<QuotaStateItem[]>(() => liveQuotas ?? []);
   const [groups, setGroups] = useState<ModelGroupItem[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [addingSlug, setAddingSlug] = useState<string | null>(null);
+  const [addTargetKey, setAddTargetKey] = useState<string>('builtin:codex');
+  const [addModel, setAddModel] = useState<string>(EMERGENCY_BASELINES.codex.model);
+  const [addEffort, setAddEffort] = useState<string>('high');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const pollTimersRef = useRef<number[]>([]);
+
+  const channelById = useMemo(
+    () => new Map(modelChannels.map((ch) => [ch.id, ch])),
+    [modelChannels],
+  );
+  const enabledChannels = useMemo(
+    () => modelChannels.filter((ch) => ch.enabled),
+    [modelChannels],
+  );
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -72,18 +109,175 @@ export function QuotaPage({ hosts, liveQuotas }: { hosts: HostItem[]; liveQuotas
   const equivGroups = groups.filter((g) => g.slug !== 'default-fallback');
   const fallbackGroup = groups.find((g) => g.slug === 'default-fallback');
 
+  async function saveGroupMembers(slug: string, nextMembers: ModelGroupItem['members'], msg: string) {
+    setGroups((prev) => prev.map((g) => (g.slug === slug ? { ...g, members: nextMembers } : g)));
+    try {
+      await quotasApi.updateGroup(slug, nextMembers);
+      setNotice(msg);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存模型组失败');
+      await load();
+    }
+  }
+
   async function reorderFallback(fromIdx: number, toIdx: number) {
     if (!fallbackGroup || fromIdx === toIdx || toIdx < 0 || toIdx >= fallbackGroup.members.length) return;
     const next = [...fallbackGroup.members];
     const [moved] = next.splice(fromIdx, 1);
     next.splice(toIdx, 0, moved);
-    setGroups((prev) => prev.map((g) => (g.slug === 'default-fallback' ? { ...g, members: next } : g)));
-    try {
-      await quotasApi.updateGroup('default-fallback', next);
-      setNotice('已保存默认备选链排序');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '保存备选链失败');
+    await saveGroupMembers('default-fallback', next, '已保存默认备选链排序');
+  }
+
+  function handleSelectAddTarget(nextKey: string) {
+    setAddTargetKey(nextKey);
+    if (nextKey.startsWith('channel:')) {
+      const ch = channelById.get(nextKey.slice('channel:'.length));
+      const cat = resolveChannelModels(ch);
+      setAddModel(cat.defaultModel);
+      setAddEffort(cat.defaultEffort || 'high');
+    } else {
+      const h = (nextKey.replace(/^builtin:/, '') || 'codex') as HarnessKind;
+      const cat = resolveHarnessModels(modelCatalogs, hosts[0]?.id, h);
+      setAddModel(cat.defaultModel);
+      setAddEffort(cat.defaultEffort || 'high');
     }
+  }
+
+  async function handleAddMember(group: ModelGroupItem) {
+    const cleanModel = addModel.trim();
+    if (!cleanModel) return;
+    let nextMember: ModelGroupItem['members'][number];
+    if (addTargetKey.startsWith('channel:')) {
+      const cid = addTargetKey.slice('channel:'.length);
+      const ch = channelById.get(cid);
+      if (!ch) return;
+      nextMember = {
+        harness: ch.carrierHarness,
+        channelId: ch.id,
+        model: cleanModel,
+        effort: addEffort || 'high',
+      };
+    } else {
+      const h = (addTargetKey.replace(/^builtin:/, '') || 'codex') as HarnessKind;
+      nextMember = {
+        harness: h,
+        channelId: null,
+        model: cleanModel,
+        effort: addEffort || 'high',
+      };
+    }
+    const exists = group.members.some(
+      (m) =>
+        m.harness === nextMember.harness &&
+        (m.channelId ?? null) === (nextMember.channelId ?? null) &&
+        m.model === nextMember.model,
+    );
+    if (exists) {
+      setAddingSlug(null);
+      return;
+    }
+    setAddingSlug(null);
+    await saveGroupMembers(group.slug, [...group.members, nextMember], `已向「${group.name}」添加成员`);
+  }
+
+  function renderAddMemberBox(group: ModelGroupItem) {
+    if (addingSlug !== group.slug) {
+      return (
+        <div style={{ marginTop: 6 }}>
+          <button
+            type="button"
+            className="cc-mini-btn"
+            onClick={() => {
+              setAddingSlug(group.slug);
+              handleSelectAddTarget(enabledChannels[0] ? `channel:${enabledChannels[0].id}` : 'builtin:codex');
+            }}
+          >
+            + 添加成员（内置 CLI / 自定义渠道）
+          </button>
+        </div>
+      );
+    }
+
+    const activeAddCatalog = addTargetKey.startsWith('channel:')
+      ? resolveChannelModels(channelById.get(addTargetKey.slice('channel:'.length)), addModel)
+      : resolveHarnessModels(
+          modelCatalogs,
+          hosts[0]?.id,
+          (addTargetKey.replace(/^builtin:/, '') || 'codex') as HarnessKind,
+          addModel,
+        );
+
+    return (
+      <div
+        style={{
+          marginTop: 8,
+          padding: 10,
+          borderRadius: 8,
+          background: 'var(--surface)',
+          border: '1px solid var(--line)',
+          display: 'grid',
+          gap: 8,
+        }}
+      >
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 6 }}>
+          <select
+            className="cc-input"
+            aria-label="选择执行器或自定义渠道"
+            value={addTargetKey}
+            onChange={(e) => handleSelectAddTarget(e.target.value)}
+          >
+            <optgroup label="内置订阅 CLI">
+              <option value="builtin:codex">Codex (官方订阅)</option>
+              <option value="builtin:claude">Claude Code (官方订阅)</option>
+              <option value="builtin:droid">Factory Droid (官方订阅)</option>
+              <option value="builtin:antigravity">Antigravity</option>
+            </optgroup>
+            {enabledChannels.length > 0 && (
+              <optgroup label="自定义模型渠道">
+                {enabledChannels.map((ch) => (
+                  <option key={ch.id} value={`channel:${ch.id}`}>
+                    {ch.name} ({ch.carrierHarness})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+
+          <input
+            className="cc-input mono"
+            list={`quota-models-${group.slug}`}
+            value={addModel}
+            onChange={(e) => setAddModel(e.target.value)}
+            placeholder="模型 ID"
+          />
+          <datalist id={`quota-models-${group.slug}`}>
+            {activeAddCatalog.models.map((m) => (
+              <option key={m.id} value={m.id} />
+            ))}
+          </datalist>
+
+          <select
+            className="cc-input"
+            value={addEffort}
+            onChange={(e) => setAddEffort(e.target.value)}
+          >
+            {['low', 'medium', 'high', 'xhigh'].map((eff) => (
+              <option key={eff} value={eff}>
+                {EFFORT_LABELS[eff] ?? eff}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+          <Button type="button" size="sm" variant="ghost" onClick={() => setAddingSlug(null)}>
+            取消
+          </Button>
+          <Button type="button" size="sm" variant="primary" onClick={() => void handleAddMember(group)}>
+            确认添加
+          </Button>
+        </div>
+      </div>
+    );
   }
 
   const activeHosts = hosts.filter((h) => !h.revokedAt);
@@ -165,9 +359,11 @@ export function QuotaPage({ hosts, liveQuotas }: { hosts: HostItem[]; liveQuotas
                               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                                 <HarnessBadge kind={q.harness} />
                                 <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink)' }}>
-                                  {disp.displayTargetLabel}
+                                  {q.modelKey.startsWith('channel:')
+                                    ? `自定义渠道 · ${channelById.get(q.modelKey.slice('channel:'.length))?.name ?? q.modelKey.slice('channel:'.length)}`
+                                    : disp.displayTargetLabel}
                                 </span>
-                                {q.harness === 'codex' && (
+                                {q.harness === 'codex' && !q.modelKey.startsWith('channel:') && (
                                   <CodexQuotaInfoButton
                                     disp={disp}
                                     hostName={h.name}
@@ -188,15 +384,15 @@ export function QuotaPage({ hosts, liveQuotas }: { hosts: HostItem[]; liveQuotas
                                       : q.status}
                                   {disp.resetText ? ` · ${disp.resetText}` : ''}
                                 </Badge>
-                                {q.source === 'passive_event' && disp.exhausted && (
+                                {(q.source === 'passive_event' || q.source === 'soft_budget') && disp.exhausted && (
                                   <button
                                     type="button"
                                     className="cc-mini-btn"
-                                    title="清除被动限流告警标记"
+                                    title="清除被动限流或软预算锁定标记"
                                     onClick={async () => {
                                       try {
                                         await quotasApi.deleteState(q.id);
-                                        setNotice(`已清除 ${q.harness} 的被动限流状态`);
+                                        setNotice(`已清除 ${q.modelKey || q.harness} 的限流状态`);
                                         await load();
                                       } catch (err) {
                                         setError(err instanceof Error ? err.message : '清除失败');
@@ -252,90 +448,141 @@ export function QuotaPage({ hosts, liveQuotas }: { hosts: HostItem[]; liveQuotas
             <Card
               key={group.slug}
               title={group.name}
-              subtitle="同档模型限流时可一键无损跨平台切换"
+              subtitle="同档模型限流时可一键无损跨平台切换（支持自定义渠道）"
             >
               <div style={{ display: 'grid', gap: 8 }}>
-                {group.members.map((m, i) => (
-                  <div
-                    key={`${group.slug}-${m.harness}-${m.model}-${i}`}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '8px 10px',
-                      borderRadius: 8,
-                      background: 'var(--well)',
-                      border: '1px solid var(--hair)',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span className="mono" style={{ color: 'var(--quiet)' }}>0{i + 1}</span>
-                      <HarnessBadge kind={m.harness} />
-                      <code style={{ fontSize: 12 }}>{m.model}</code>
+                {group.members.map((m, i) => {
+                  const ch = m.channelId ? channelById.get(m.channelId) : undefined;
+                  return (
+                    <div
+                      key={`${group.slug}-${m.channelId ?? m.harness}-${m.model}-${i}`}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        background: 'var(--well)',
+                        border: '1px solid var(--hair)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                        <span className="mono" style={{ color: 'var(--quiet)' }}>0{i + 1}</span>
+                        <HarnessBadge kind={m.harness} />
+                        {m.channelId && (
+                          <Badge tone="purple">{ch?.name ?? `渠道 ${m.channelId}`}</Badge>
+                        )}
+                        <code style={{ fontSize: 12 }}>{m.model}</code>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <Badge>{m.effort}</Badge>
+                        {group.members.length > 1 && (
+                          <button
+                            type="button"
+                            className="cc-mini-btn"
+                            aria-label={`移除 ${m.model}`}
+                            onClick={() =>
+                              void saveGroupMembers(
+                                group.slug,
+                                group.members.filter((_, idx) => idx !== i),
+                                `已从「${group.name}」移除成员`,
+                              )
+                            }
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <Badge>{m.effort}</Badge>
-                  </div>
-                ))}
+                  );
+                })}
+                {renderAddMemberBox(group)}
               </div>
             </Card>
           ))}
 
           {fallbackGroup && (
-            <Card title={fallbackGroup.name} subtitle="支持拖拽排序或点击上/下移调整切换优先级">
+            <Card title={fallbackGroup.name} subtitle="支持拖拽排序、上/下移或加入自定义模型渠道作为限流兜底">
               <div role="list" style={{ display: 'grid', gap: 8 }}>
-                {fallbackGroup.members.map((m, i) => (
-                  <div
-                    key={`${m.harness}-${m.model}-${i}`}
-                    role="listitem"
-                    draggable
-                    onDragStart={() => setDragIdx(i)}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={() => {
-                      if (dragIdx !== null) {
-                        void reorderFallback(dragIdx, i);
-                        setDragIdx(null);
-                      }
-                    }}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '8px 10px',
-                      borderRadius: 8,
-                      background: 'var(--well)',
-                      border: '1px solid var(--hair)',
-                      cursor: 'grab',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span className="mono" style={{ color: 'var(--quiet)' }}>⋮⋮ 0{i + 1}</span>
-                      <HarnessBadge kind={m.harness} />
-                      <code style={{ fontSize: 12 }}>{m.model} · {m.effort}</code>
+                {fallbackGroup.members.map((m, i) => {
+                  const ch = m.channelId ? channelById.get(m.channelId) : undefined;
+                  return (
+                    <div
+                      key={`${m.channelId ?? m.harness}-${m.model}-${i}`}
+                      role="listitem"
+                      draggable
+                      onDragStart={() => setDragIdx(i)}
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={() => {
+                        if (dragIdx !== null) {
+                          void reorderFallback(dragIdx, i);
+                          setDragIdx(null);
+                        }
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        background: 'var(--well)',
+                        border: '1px solid var(--hair)',
+                        cursor: 'grab',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                        <span className="mono" style={{ color: 'var(--quiet)' }}>⋮⋮ 0{i + 1}</span>
+                        <HarnessBadge kind={m.harness} />
+                        {m.channelId && (
+                          <Badge tone="purple">{ch?.name ?? `渠道 ${m.channelId}`}</Badge>
+                        )}
+                        <code style={{ fontSize: 12 }}>{m.model} · {m.effort}</code>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`上移 ${m.model}`}
+                          disabled={i === 0}
+                          onClick={() => void reorderFallback(i, i - 1)}
+                        >
+                          ↑
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`下移 ${m.model}`}
+                          disabled={i === fallbackGroup.members.length - 1}
+                          onClick={() => void reorderFallback(i, i + 1)}
+                        >
+                          ↓
+                        </Button>
+                        {fallbackGroup.members.length > 1 && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            aria-label={`移除备选 ${m.model}`}
+                            onClick={() =>
+                              void saveGroupMembers(
+                                fallbackGroup.slug,
+                                fallbackGroup.members.filter((_, idx) => idx !== i),
+                                '已更新默认编码备选链',
+                              )
+                            }
+                          >
+                            ×
+                          </Button>
+                        )}
+                      </div>
                     </div>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        aria-label={`上移 ${m.model}`}
-                        disabled={i === 0}
-                        onClick={() => reorderFallback(i, i - 1)}
-                      >
-                        ↑
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        aria-label={`下移 ${m.model}`}
-                        disabled={i === fallbackGroup.members.length - 1}
-                        onClick={() => reorderFallback(i, i + 1)}
-                      >
-                        ↓
-                      </Button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
+                {renderAddMemberBox(fallbackGroup)}
               </div>
             </Card>
           )}

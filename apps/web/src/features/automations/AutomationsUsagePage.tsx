@@ -4,18 +4,25 @@ import {
   automationsApi,
   usageApi,
   type AutomationItem,
+  type ModelChannelItem,
   type ProjectItem,
   type UsageSummaryResponse,
 } from '../../lib/api';
 import { Badge, Banner, Button, Card, HarnessBadge } from '../../components/ui/primitives';
 import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { resolveChannelModels } from '../../lib/modelCatalog';
 
 interface AutomationsUsagePageProps {
   projects: ProjectItem[];
+  modelChannels?: ModelChannelItem[];
   onOpenTask: (taskId: string) => void;
 }
 
-export function AutomationsUsagePage({ projects, onOpenTask }: AutomationsUsagePageProps) {
+export function AutomationsUsagePage({
+  projects,
+  modelChannels = [],
+  onOpenTask,
+}: AutomationsUsagePageProps) {
   const [autos, setAutos] = useState<AutomationItem[]>([]);
   const [runs, setRuns] = useState<Array<{ id: string; automationId: string; taskId: string | null; status: string; note: string | null; triggeredAt: string }>>([]);
   const [usage, setUsage] = useState<UsageSummaryResponse | null>(null);
@@ -24,7 +31,10 @@ export function AutomationsUsagePage({ projects, onOpenTask }: AutomationsUsageP
   const [cronExpr, setCronExpr] = useState('0 9 * * *');
   const [prompt, setPrompt] = useState('');
   const [harness, setHarness] = useState<HarnessKind>('codex');
+  const [channelId, setChannelId] = useState<string | null>(null);
   const [offlinePolicy, setOfflinePolicy] = useState<'queue' | 'skip'>('queue');
+  const enabledChannels = modelChannels.filter((c) => c.enabled);
+  const channelById = new Map(modelChannels.map((c) => [c.id, c]));
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -56,12 +66,16 @@ export function AutomationsUsagePage({ projects, onOpenTask }: AutomationsUsageP
     setError(null);
     setNotice(null);
     try {
+      const selectedCh = channelId ? channelById.get(channelId) : undefined;
+      const chCat = selectedCh ? resolveChannelModels(selectedCh) : null;
       await automationsApi.create({
         projectId: pid,
         name: name.trim(),
         cronExpr: cronExpr.trim(),
         prompt: prompt.trim() || name.trim(),
         harness,
+        ...(channelId ? { channelId } : {}),
+        ...(chCat?.defaultModel ? { model: chCat.defaultModel, effort: chCat.defaultEffort } : {}),
         offlinePolicy,
       });
       setName('');
@@ -148,6 +162,46 @@ export function AutomationsUsagePage({ projects, onOpenTask }: AutomationsUsageP
               ))}
             </div>
           )}
+
+          {usage.byChannel && usage.byChannel.length > 0 && (
+            <div style={{ display: 'grid', gap: 6, marginTop: 10 }}>
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--dim)' }}>
+                自定义模型渠道用量明细
+              </div>
+              {usage.byChannel.map((row) => (
+                <div
+                  key={row.channelId}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    padding: '6px 10px',
+                    borderRadius: 8,
+                    background: 'var(--well)',
+                    border: '1px solid var(--hair)',
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <Badge tone="purple">{row.channelName}</Badge>
+                    <HarnessBadge kind={(row.carrierHarness as HarnessKind) || 'claude'} />
+                  </div>
+                  <span className="mono">{row.sessions} 会话</span>
+                  <span className="mono">
+                    In {row.inputTokens.toLocaleString()} / Out {row.outputTokens.toLocaleString()}
+                  </span>
+                  <span className="mono" style={{ color: 'var(--blue)' }}>
+                    ${row.estimatedCostUsd.toFixed(4)}
+                  </span>
+                  <span className="mono" style={{ color: row.rateLimits > 0 ? 'var(--amber)' : 'var(--dim)' }}>
+                    限流 {row.rateLimits}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </Card>
       )}
 
@@ -165,11 +219,39 @@ export function AutomationsUsagePage({ projects, onOpenTask }: AutomationsUsageP
             <input className="cc-input mono" value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} placeholder="0 9 * * *" />
           </div>
           <div className="cc-auto-form-grid">
-            <select className="cc-input" value={harness} onChange={(e) => setHarness(e.target.value as HarnessKind)}>
-              <option value="codex">Codex</option>
-              <option value="claude">Claude Code</option>
-              <option value="droid">Factory Droid</option>
-              <option value="antigravity">Antigravity</option>
+            <select
+              className="cc-input"
+              value={channelId ? `channel:${channelId}` : `builtin:${harness}`}
+              onChange={(e) => {
+                const raw = e.target.value;
+                if (raw.startsWith('channel:')) {
+                  const cid = raw.slice('channel:'.length);
+                  const ch = channelById.get(cid);
+                  if (ch) {
+                    setChannelId(ch.id);
+                    setHarness(ch.carrierHarness);
+                  }
+                } else {
+                  setChannelId(null);
+                  setHarness((raw.replace(/^builtin:/, '') || 'codex') as HarnessKind);
+                }
+              }}
+            >
+              <optgroup label="内置订阅 CLI">
+                <option value="builtin:codex">Codex</option>
+                <option value="builtin:claude">Claude Code</option>
+                <option value="builtin:droid">Factory Droid</option>
+                <option value="builtin:antigravity">Antigravity</option>
+              </optgroup>
+              {enabledChannels.length > 0 && (
+                <optgroup label="自定义模型渠道">
+                  {enabledChannels.map((ch) => (
+                    <option key={ch.id} value={`channel:${ch.id}`}>
+                      {ch.name} ({ch.carrierHarness})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
             <select className="cc-input" value={offlinePolicy} onChange={(e) => setOfflinePolicy(e.target.value as 'queue' | 'skip')}>
               <option value="queue">主机离线时：入离线队列等待上线补跑</option>
@@ -211,7 +293,7 @@ export function AutomationsUsagePage({ projects, onOpenTask }: AutomationsUsageP
                 <div>
                   <strong style={{ color: 'var(--ink)', fontSize: 13 }}>{a.name}</strong>
                   <div className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
-                    {a.cronExpr} · {a.harness} · 离线策略：{a.offlinePolicy}
+                    {a.cronExpr} · {a.channelId ? `${channelById.get(a.channelId)?.name ?? a.channelId} (${a.harness})` : a.harness} · 离线策略：{a.offlinePolicy}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>

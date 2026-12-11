@@ -16,6 +16,7 @@ import {
   type GithubPRItem,
   type GithubRepoItem,
   type HostItem,
+  type ModelChannelItem,
   type ProjectItem,
   type StoredHarnessCatalogItem,
   type TaskItem,
@@ -25,6 +26,7 @@ import {
   EFFORT_LABELS,
   EMERGENCY_BASELINES,
   formatModelOptionLabel,
+  resolveChannelModels,
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
 import { Banner, Button } from '../../components/ui/primitives';
@@ -34,6 +36,7 @@ interface NewTaskModalProps {
   hosts: HostItem[];
   projects: ProjectItem[];
   modelCatalogs?: StoredHarnessCatalogItem[];
+  modelChannels?: ModelChannelItem[];
   modelsRefreshing?: boolean;
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
   defaultHostId: string | null;
@@ -48,6 +51,7 @@ export function NewTaskModal({
   hosts,
   projects,
   modelCatalogs = [],
+  modelChannels = [],
   modelsRefreshing = false,
   onRefreshModels,
   defaultHostId,
@@ -80,6 +84,7 @@ export function NewTaskModal({
   const [teamTemplates, setTeamTemplates] = useState<TeamTemplateItem[]>([]);
   const [teamTemplateId, setTeamTemplateId] = useState<string>('tpl_default_coding_team');
   const [harness, setHarness] = useState<HarnessKind>('codex');
+  const [channelId, setChannelId] = useState<string | null>(null);
   const [model, setModel] = useState(EMERGENCY_BASELINES.codex.model);
   const [effort, setEffort] = useState(EMERGENCY_BASELINES.codex.effort);
   const [mode, setMode] = useState<WorktreeMode>('worktree');
@@ -141,12 +146,29 @@ export function NewTaskModal({
       .catch(() => {});
   }, [open, teamTemplateId]);
 
-  const resolvedCatalog = resolveHarnessModels(modelCatalogs, hostId, harness, model);
+  const enabledChannels = modelChannels.filter((c) => c.enabled);
+  const selectedChannel = channelId ? modelChannels.find((c) => c.id === channelId) ?? null : null;
+  const resolvedCatalog = selectedChannel
+    ? resolveChannelModels(selectedChannel, model)
+    : resolveHarnessModels(modelCatalogs, hostId, harness, model);
   const supportedEfforts = resolvedCatalog.effortsForModel(model);
 
   if (!open) return null;
 
-  function handleHarnessChange(next: HarnessKind) {
+  function handleExecutorTargetChange(raw: string) {
+    if (raw.startsWith('channel:')) {
+      const cid = raw.slice('channel:'.length);
+      const ch = modelChannels.find((c) => c.id === cid);
+      if (!ch) return;
+      setChannelId(ch.id);
+      setHarness(ch.carrierHarness);
+      const nextCat = resolveChannelModels(ch);
+      setModel(nextCat.defaultModel);
+      setEffort(nextCat.defaultEffort);
+      return;
+    }
+    const next = (raw.replace(/^builtin:/, '') || 'codex') as HarnessKind;
+    setChannelId(null);
     setHarness(next);
     const nextCat = resolveHarnessModels(modelCatalogs, hostId, next);
     setModel(nextCat.defaultModel);
@@ -246,6 +268,7 @@ export function NewTaskModal({
         url: issue.url,
         comments: issue.comments,
         harness,
+        ...(channelId ? { channelId } : {}),
         model,
         effort,
         permissionLevel,
@@ -294,6 +317,7 @@ export function NewTaskModal({
         baseRefName: selectedPr.baseRefName,
         comments: picked,
         harness,
+        ...(channelId ? { channelId } : {}),
         model,
         effort,
         permissionLevel,
@@ -356,6 +380,7 @@ export function NewTaskModal({
               description: description.trim(),
               mode,
               harness,
+              ...(channelId ? { channelId } : {}),
               model,
               effort,
               permissionLevel,
@@ -749,20 +774,35 @@ export function NewTaskModal({
           ) : (
             <div className="cc-nt-grid-3">
               <label className="cc-field">
-                <span className="cc-label">执行器</span>
-                <select className="cc-input" value={harness} onChange={(e) => handleHarnessChange(e.target.value as HarnessKind)}>
-                  <option value="codex">Codex</option>
-                  <option value="claude">Claude Code</option>
-                  <option value="droid">Factory Droid</option>
-                  <option value="antigravity">Antigravity</option>
+                <span className="cc-label">执行器 / 渠道</span>
+                <select
+                  className="cc-input"
+                  value={channelId ? `channel:${channelId}` : `builtin:${harness}`}
+                  onChange={(e) => handleExecutorTargetChange(e.target.value)}
+                >
+                  <optgroup label="内置订阅 CLI">
+                    <option value="builtin:codex">Codex</option>
+                    <option value="builtin:claude">Claude Code</option>
+                    <option value="builtin:droid">Factory Droid</option>
+                    <option value="builtin:antigravity">Antigravity</option>
+                  </optgroup>
+                  {enabledChannels.length > 0 && (
+                    <optgroup label="自定义模型渠道">
+                      {enabledChannels.map((ch) => (
+                        <option key={ch.id} value={`channel:${ch.id}`}>
+                          {ch.name} ({ch.carrierHarness})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                 </select>
               </label>
               <label className="cc-field">
                 <span className="cc-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span>
-                    模型{!resolvedCatalog.installed ? ' (未安装 CLI)' : ''}
+                    模型{!resolvedCatalog.installed ? (selectedChannel ? ' (渠道已停用)' : ' (未安装 CLI)') : ''}
                   </span>
-                  {onRefreshModels && (
+                  {onRefreshModels && !selectedChannel && (
                     <button
                       type="button"
                       className="cc-mini-btn"

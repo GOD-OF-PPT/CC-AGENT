@@ -13,6 +13,7 @@ import (
 
 	"cc-agent/host/internal/adapters"
 	"cc-agent/host/internal/adapters/acp"
+	"cc-agent/host/internal/channels"
 	"cc-agent/host/internal/protocol"
 	"cc-agent/host/internal/rpc"
 )
@@ -53,18 +54,44 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	if err != nil {
 		return nil, fmt.Errorf("droid binary not found: %w", err)
 	}
-	model := NormalizeModel(params.Model)
-	startWithModel := func(m string) (adapters.SessionHandle, error) {
+	model := params.Model
+	if params.Channel == nil {
+		model = NormalizeModel(params.Model)
+	}
+	buildDroidLaunch := func(nextM string, ch *protocol.RuntimeChannelConfig) (string, []string, rpc.EnvOverrides, func(), error) {
+		if ch == nil {
+			norm := NormalizeModel(nextM)
+			args := []string{"exec", "--output-format", "acp"}
+			if norm != "" {
+				args = append(args, "-m", norm)
+			}
+			return norm, args, rpc.EnvOverrides{}, nil, nil
+		}
+		launch, lerr := channels.PrepareLaunch(protocol.HarnessKindDroid, nextM, ch)
+		if lerr != nil {
+			return "", nil, rpc.EnvOverrides{}, nil, lerr
+		}
 		args := []string{"exec", "--output-format", "acp"}
-		if m != "" {
-			args = append(args, "-m", m)
+		args = append(args, launch.ExtraArgs...)
+		if launch.EffectiveModel != "" {
+			args = append(args, "-m", launch.EffectiveModel)
+		}
+		return launch.EffectiveModel, args, launch.Env, func() { _ = launch.Close() }, nil
+	}
+
+	startWithModel := func(m string) (adapters.SessionHandle, error) {
+		effM, args, env, cleanup, prepErr := buildDroidLaunch(m, params.Channel)
+		if prepErr != nil {
+			return nil, prepErr
 		}
 		return acp.StartSession(ctx, acp.Config{
 			Harness:     protocol.HarnessKindDroid,
 			Binary:      bin,
 			Args:        args,
+			Env:         env,
+			OnClose:     cleanup,
 			InitTimeout: 15 * time.Second,
-			Model:       m,
+			Model:       effM,
 			ModelNormalizer: func(nextM, _ string) string {
 				return NormalizeModel(nextM)
 			},
@@ -75,11 +102,12 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 				}
 				return a
 			},
+			PrepareReload: buildDroidLaunch,
 		}, params, cb)
 	}
 
 	handle, err := startWithModel(model)
-	if err != nil && model != "" && isInvalidModelErr(err) {
+	if err != nil && params.Channel == nil && model != "" && isInvalidModelErr(err) {
 		// Older droid CLIs (e.g. v0.188.0) reject newer model IDs like claude-opus-5-5;
 		// retry once without -m so droid uses the session's or local default supported model.
 		if retryHandle, retryErr := startWithModel(""); retryErr == nil {

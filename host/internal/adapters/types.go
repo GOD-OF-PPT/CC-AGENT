@@ -66,6 +66,7 @@ type StartParams struct {
 	ResumeThreadID    string
 	InitialPrompt     string
 	StagedFiles       []StagedFile
+	Channel           *protocol.RuntimeChannelConfig
 }
 
 type SessionCallbacks struct {
@@ -98,6 +99,12 @@ type SteerableHandle interface {
 // supporting native turn collaboration modes ("plan" | "default").
 type CollaborationModeHandle interface {
 	SetCollaborationMode(mode string)
+}
+
+// ChannelSetModelHandle is an optional interface for adapters that refresh channel-scoped
+// runtime settings / slot env vars when switching models inside the same custom channel.
+type ChannelSetModelHandle interface {
+	SetModelWithChannel(model, effort string, ch *protocol.RuntimeChannelConfig) error
 }
 
 type Adapter interface {

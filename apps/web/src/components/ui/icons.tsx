@@ -550,3 +550,298 @@ export function DharmaWheelSealIcon({ size = 14, ...props }: IconProps) {
     </svg>
   );
 }
+
+/* ── Unified Cross-Device Icon-First Glyphs ── */
+
+export function MenuIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <line x1="4" y1="7" x2="20" y2="7" />
+      <line x1="4" y1="12" x2="16" y2="12" />
+      <line x1="4" y1="17" x2="20" y2="17" />
+    </Icon>
+  );
+}
+
+export function NewChatIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+      <path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4Z" />
+    </Icon>
+  );
+}
+
+export function ArrowLeftIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <line x1="19" y1="12" x2="5" y2="12" />
+      <polyline points="12 19 5 12 12 5" />
+    </Icon>
+  );
+}
+
+export function ArrowRightIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <line x1="5" y1="12" x2="19" y2="12" />
+      <polyline points="12 5 19 12 12 19" />
+    </Icon>
+  );
+}
+
+export function ChevronLeftIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <polyline points="15 18 9 12 15 6" />
+    </Icon>
+  );
+}
+
+export function ChevronUpIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <polyline points="18 15 12 9 6 15" />
+    </Icon>
+  );
+}
+
+export function StopSquareIcon({ size = 14, ...props }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      stroke="none"
+      aria-hidden="true"
+      {...props}
+    >
+      <rect x="6" y="6" width="12" height="12" rx="2.5" />
+    </svg>
+  );
+}
+
+export function QueueAddIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <line x1="4" y1="6" x2="14" y2="6" />
+      <line x1="4" y1="12" x2="14" y2="12" />
+      <line x1="4" y1="18" x2="10" y2="18" />
+      <line x1="18" y1="13" x2="18" y2="19" />
+      <line x1="15" y1="16" x2="21" y2="16" />
+    </Icon>
+  );
+}
+
+export function CompressIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <polyline points="4 14 10 14 10 20" />
+      <polyline points="20 10 14 10 14 4" />
+      <line x1="14" y1="10" x2="21" y2="3" />
+      <line x1="3" y1="21" x2="10" y2="14" />
+    </Icon>
+  );
+}
+
+export function WifiOffIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <line x1="2" y1="2" x2="22" y2="22" />
+      <path d="M8.5 16.5a5 5 0 0 1 7 0" />
+      <path d="M2 8.82a15 15 0 0 1 4.17-2.65" />
+      <path d="M10.66 5c4.01-.36 8.14.9 11.34 3.76" />
+      <path d="M16.85 11.25a10 10 0 0 1 2.22 1.68" />
+      <path d="M5 13a10 10 0 0 1 5.24-2.76" />
+      <line x1="12" y1="20" x2="12.01" y2="20" />
+    </Icon>
+  );
+}
+
+export function ShieldAlertIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+      <line x1="12" y1="8" x2="12" y2="12" />
+      <line x1="12" y1="16" x2="12.01" y2="16" />
+    </Icon>
+  );
+}
+
+export function QuoteIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z" />
+      <path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z" />
+    </Icon>
+  );
+}
+
+export function EyeOffIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+      <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+      <line x1="1" y1="1" x2="23" y2="23" />
+    </Icon>
+  );
+}
+
+export function LotusIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M12 4c2.4 3 3.2 6.2 3.2 9.2 0 2.5-1.4 4.3-3.2 4.3s-3.2-1.8-3.2-4.3C8.8 10.2 9.6 7 12 4z" />
+      <path d="M12 17.5c3.5 0 6.5-1.5 8-4.5-2.5-.5-5 .2-6.8 1.8" />
+      <path d="M12 17.5c-3.5 0-6.5-1.5-8-4.5 2.5-.5 5 .2 6.8 1.8" />
+      <line x1="6" y1="20.5" x2="18" y2="20.5" />
+    </Icon>
+  );
+}
+
+export function DiffIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M12 3v14" />
+      <path d="M5 10h14" />
+      <path d="M5 21h14" />
+    </Icon>
+  );
+}
+
+export function ActivityIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+    </Icon>
+  );
+}
+
+export function GitBranchIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <line x1="6" y1="3" x2="6" y2="15" />
+      <circle cx="18" cy="6" r="3" />
+      <circle cx="6" cy="18" r="3" />
+      <path d="M18 9a9 9 0 0 1-9 9" />
+    </Icon>
+  );
+}
+
+export function PlanChecksIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="m3 17 2 2 4-4" />
+      <path d="m3 7 2 2 4-4" />
+      <path d="M13 6h8" />
+      <path d="M13 12h8" />
+      <path d="M13 18h8" />
+    </Icon>
+  );
+}
+
+export function AtSignIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" />
+    </Icon>
+  );
+}
+
+export function SlashBoxIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="3" y="3" width="18" height="18" rx="4" />
+      <line x1="9" y1="17" x2="15" y2="7" />
+    </Icon>
+  );
+}
+
+export function DownloadIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <polyline points="7 10 12 15 17 10" />
+      <line x1="12" y1="15" x2="12" y2="3" />
+    </Icon>
+  );
+}
+
+export function FilterFunnelIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <line x1="4" y1="7" x2="20" y2="7" />
+      <line x1="7" y1="12" x2="17" y2="12" />
+      <line x1="10" y1="17" x2="14" y2="17" />
+    </Icon>
+  );
+}
+
+export function CheckCircleIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <polyline points="9 12.5 11.2 14.7 15.5 9.8" />
+    </Icon>
+  );
+}
+
+export function CodexMarkIcon(props: IconProps) {
+  return (
+    <Icon {...props} strokeWidth={1.9}>
+      <polygon points="12 2 20 6.5 20 17.5 12 22 4 17.5 4 6.5 12 2" />
+      <circle cx="12" cy="12" r="2.8" />
+    </Icon>
+  );
+}
+
+export function ClaudeMarkIcon(props: IconProps) {
+  return (
+    <Icon {...props} strokeWidth={1.9}>
+      <path d="M12 3v18M4.5 7.5l15 9M19.5 7.5l-15 9" />
+    </Icon>
+  );
+}
+
+export function DroidMarkIcon(props: IconProps) {
+  return (
+    <Icon {...props} strokeWidth={1.85}>
+      <rect x="5" y="7" width="14" height="11" rx="3" />
+      <line x1="9" y1="3" x2="10" y2="7" />
+      <line x1="15" y1="3" x2="14" y2="7" />
+      <circle cx="9.5" cy="12.5" r="1" fill="currentColor" stroke="none" />
+      <circle cx="14.5" cy="12.5" r="1" fill="currentColor" stroke="none" />
+    </Icon>
+  );
+}
+
+export function AntigravityMarkIcon(props: IconProps) {
+  return (
+    <Icon {...props} strokeWidth={1.9}>
+      <polygon points="12 3 21 19 12 15 3 19 12 3" />
+    </Icon>
+  );
+}
+
+export function SignalBarsIcon({
+  level = 2,
+  size = 12,
+  className,
+}: {
+  level?: 1 | 2 | 3;
+  size?: number;
+  className?: string;
+}) {
+  return (
+    <span
+      className={`v5-signal-bars level-${level}${className ? ` ${className}` : ''}`}
+      style={{ height: size }}
+      aria-hidden="true"
+    >
+      <span className="v5-sig-b1 active" />
+      <span className={`v5-sig-b2 ${level >= 2 ? 'active' : ''}`} />
+      <span className={`v5-sig-b3 ${level >= 3 ? 'active' : ''}`} />
+    </span>
+  );
+}

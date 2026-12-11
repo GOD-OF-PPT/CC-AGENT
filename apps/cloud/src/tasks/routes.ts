@@ -49,6 +49,7 @@ const sendMessageSchema = z.object({
   dispatchMode: z.enum(['auto', 'queue', 'steer']).optional(),
   chips: z.array(composerChipSchema).max(24).optional(),
   targetHarness: z.enum(HARNESS_KINDS).optional(),
+  targetChannelId: z.string().max(80).nullable().optional(),
   targetModel: z.string().max(120).optional(),
   targetEffort: z.string().max(40).optional(),
   collaborationMode: z.enum(['plan', 'default']).optional(),
@@ -72,6 +73,7 @@ const patchQueueItemSchema = z.object({
 const patchTaskSettingsSchema = z.object({
   title: z.string().trim().min(1).max(160).optional(),
   harness: z.enum(HARNESS_KINDS).optional(),
+  channelId: z.string().max(80).nullable().optional(),
   model: z.string().max(120).optional(),
   effort: z.string().max(40).optional(),
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
@@ -124,6 +126,7 @@ const forkTaskSchema = z.object({
 
 const switchExecutorSchema = z.object({
   targetHarness: z.enum(HARNESS_KINDS),
+  targetChannelId: z.string().max(80).nullable().optional(),
   targetModel: z.string().max(120).optional(),
   targetEffort: z.string().max(40).optional(),
   reason: z.string().max(400).optional(),
@@ -136,6 +139,7 @@ const createTaskSchema = z.object({
   mode: z.enum(WORKTREE_MODES).optional(),
   baseBranch: z.string().max(120).optional(),
   harness: z.enum(HARNESS_KINDS).optional(),
+  channelId: z.string().max(80).nullable().optional(),
   model: z.string().max(120).optional(),
   effort: z.string().max(40).optional(),
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
@@ -203,6 +207,7 @@ const editImageSchema = z.object({
 
 const implementImageSchema = z.object({
   targetHarness: z.enum(HARNESS_KINDS).optional(),
+  targetChannelId: z.string().max(80).nullable().optional(),
   targetModel: z.string().max(120).optional(),
   targetEffort: z.string().max(40).optional(),
   prompt: z.string().max(10_000).optional(),
@@ -221,6 +226,7 @@ function formatTask(t: TaskRow) {
     worktreePath: t.worktreePath,
     baseBranch: t.baseBranch,
     harness: t.harness,
+    channelId: t.channelId ?? null,
     model: t.model,
     effort: t.effort,
     permissionLevel: t.permissionLevel,
@@ -233,6 +239,7 @@ function formatTask(t: TaskRow) {
     autoSwitchEnabled: t.autoSwitchEnabled,
     safeReturnEnabled: t.safeReturnEnabled,
     originalHarness: t.originalHarness,
+    originalChannelId: t.originalChannelId ?? null,
     originalModel: t.originalModel,
     imageBudgetLimit: t.imageBudgetLimit,
     parentTaskId: t.parentTaskId ?? null,
@@ -725,17 +732,24 @@ export function createTaskRoutes(
     if (!task) return c.json({ error: 'Task not found' }, 404);
 
     try {
-      // Mid-thread cross-harness switch with 16k dynamic Portable Handoff + follow-up prompt
-      if (parsed.data.targetHarness && parsed.data.targetHarness !== task.harness) {
+      // Mid-thread cross-harness or cross-channel switch with 16k dynamic Portable Handoff + follow-up prompt
+      const channelChanged =
+        parsed.data.targetChannelId !== undefined &&
+        (parsed.data.targetChannelId ?? null) !== (task.channelId ?? null);
+      const harnessChanged = Boolean(parsed.data.targetHarness && parsed.data.targetHarness !== task.harness);
+      if (harnessChanged || channelChanged) {
         const switched = await sessionService.switchExecutor(task, taskService, {
-          targetHarness: parsed.data.targetHarness,
+          targetHarness: (parsed.data.targetHarness ?? task.harness) as HarnessKind,
+          targetChannelId:
+            parsed.data.targetChannelId !== undefined ? parsed.data.targetChannelId : null,
           targetModel: parsed.data.targetModel,
           targetEffort: parsed.data.targetEffort,
+          forceFreshSession: channelChanged ? true : undefined,
           followUpPrompt: parsed.data.prompt,
           attachments: parsed.data.attachments,
           chips: parsed.data.chips,
           collaborationMode: parsed.data.collaborationMode,
-          reason: '会话中途切换执行器',
+          reason: channelChanged ? '会话中途切换模型渠道' : '会话中途切换执行器',
           actor: auth.user.username,
           ip: getClientIp(c),
           userAgent: c.req.header('user-agent'),
@@ -878,6 +892,7 @@ export function createTaskRoutes(
     const updates: Record<string, unknown> = { updatedAt: new Date() };
     if (parsed.data.title) updates.title = parsed.data.title;
     if (parsed.data.harness) updates.harness = parsed.data.harness;
+    if (parsed.data.channelId !== undefined) updates.channelId = parsed.data.channelId;
     if (parsed.data.model) updates.model = parsed.data.model;
     if (parsed.data.effort) updates.effort = parsed.data.effort;
     if (parsed.data.permissionLevel) updates.permissionLevel = parsed.data.permissionLevel;

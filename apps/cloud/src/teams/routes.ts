@@ -21,6 +21,7 @@ export type StandardRole = (typeof STANDARD_ROLES)[number];
 
 export interface RoleFallbackTarget {
   harness: HarnessKind;
+  channelId?: string | null;
   model: string;
   effort?: string;
 }
@@ -29,6 +30,7 @@ export interface RoleBinding {
   role: StandardRole;
   label: string;
   harness: HarnessKind;
+  channelId?: string | null;
   model: string;
   effort: string;
   permissionLevel: PermissionLevel;
@@ -38,6 +40,7 @@ export interface RoleBinding {
 export interface ResolvedRoleExecutor {
   role: StandardRole;
   harness: HarnessKind;
+  channelId: string | null;
   model: string;
   effort: string;
   permissionLevel: PermissionLevel;
@@ -111,10 +114,12 @@ export type FallbackResolverFn = (
   hostId: string,
   currentHarness: string,
   currentModel: string,
-) => Promise<{ harness: HarnessKind; model: string; effort: string; via: string } | null>;
+  currentChannelId?: string | null,
+) => Promise<{ harness: HarnessKind; channelId?: string | null; model: string; effort: string; via: string } | null>;
 
 const roleFallbackSchema = z.object({
   harness: z.enum(HARNESS_KINDS),
+  channelId: z.string().max(80).nullable().optional(),
   model: z.string().min(1).max(120),
   effort: z.string().max(40).optional(),
 });
@@ -123,6 +128,7 @@ const roleBindingSchema = z.object({
   role: z.enum(STANDARD_ROLES),
   label: z.string().min(1).max(40),
   harness: z.enum(HARNESS_KINDS),
+  channelId: z.string().max(80).nullable().optional(),
   model: z.string().min(1).max(120),
   effort: z.string().max(40).default('high'),
   permissionLevel: z.enum(PERMISSION_LEVELS).default('auto_in_worktree'),
@@ -238,17 +244,25 @@ export class TeamService {
       .select()
       .from(quotaStates)
       .where(eq(quotaStates.hostId, hostId));
-    const isExhausted = (harness: string) =>
-      quotas.some((q) => q.harness === harness && q.status === 'exhausted');
+    const isExhausted = (harness: string, channelId?: string | null) => {
+      const cid = channelId?.trim() ? channelId.trim() : null;
+      if (cid) {
+        return quotas.some((q) => q.modelKey === `channel:${cid}` && q.status === 'exhausted');
+      }
+      return quotas.some(
+        (q) => q.harness === harness && !q.modelKey.startsWith('channel:') && q.status === 'exhausted',
+      );
+    };
 
     // Enforce independent read_only permission on supervisor & reviewer by default (FR-ROLE-05)
     const defaultPerm: PermissionLevel =
       binding.permissionLevel ?? (role === 'supervisor' || role === 'reviewer' ? 'read_only' : 'auto_in_worktree');
 
-    if (!isExhausted(binding.harness)) {
+    if (!isExhausted(binding.harness, binding.channelId)) {
       return {
         role,
         harness: binding.harness,
+        channelId: binding.channelId?.trim() ? binding.channelId.trim() : null,
         model: binding.model,
         effort: binding.effort || 'high',
         permissionLevel: defaultPerm,
@@ -258,10 +272,11 @@ export class TeamService {
     }
 
     for (const fb of binding.fallbacks ?? []) {
-      if (!isExhausted(fb.harness)) {
+      if (!isExhausted(fb.harness, fb.channelId)) {
         return {
           role,
           harness: fb.harness,
+          channelId: fb.channelId?.trim() ? fb.channelId.trim() : null,
           model: fb.model,
           effort: fb.effort || binding.effort || 'high',
           permissionLevel: defaultPerm,
@@ -272,11 +287,17 @@ export class TeamService {
     }
 
     if (this.fallbackResolver) {
-      const globalFb = await this.fallbackResolver(hostId, binding.harness, binding.model);
+      const globalFb = await this.fallbackResolver(
+        hostId,
+        binding.harness,
+        binding.model,
+        binding.channelId ?? null,
+      );
       if (globalFb) {
         return {
           role,
           harness: globalFb.harness,
+          channelId: globalFb.channelId ?? null,
           model: globalFb.model,
           effort: globalFb.effort || binding.effort || 'high',
           permissionLevel: defaultPerm,
@@ -290,6 +311,7 @@ export class TeamService {
     return {
       role,
       harness: binding.harness,
+      channelId: binding.channelId?.trim() ? binding.channelId.trim() : null,
       model: binding.model,
       effort: binding.effort || 'high',
       permissionLevel: defaultPerm,

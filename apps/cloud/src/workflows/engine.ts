@@ -10,6 +10,7 @@ import { recordAudit } from '../audit/service.js';
 import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
 import {
+  modelChannels,
   modelGroups,
   projects,
   quotaStates,
@@ -30,6 +31,7 @@ export interface WorkflowStepDef {
   name: string;
   role?: string;
   harness: HarnessKind;
+  channelId?: string | null;
   model: string;
   effort: string;
   permissionLevel: PermissionLevel;
@@ -73,10 +75,12 @@ export async function evaluateSharedQuotaProtection(
 ): Promise<SharedQuotaDecision> {
   const normRole = role.toLowerCase();
   const priority = ROLE_PRIORITIES[normRole] ?? 3;
-  const rows = await db
-    .select()
-    .from(quotaStates)
-    .where(and(eq(quotaStates.hostId, hostId), eq(quotaStates.harness, harness)));
+  const rows = (
+    await db
+      .select()
+      .from(quotaStates)
+      .where(and(eq(quotaStates.hostId, hostId), eq(quotaStates.harness, harness)))
+  ).filter((r) => !r.modelKey.startsWith('channel:'));
 
   const worst = rows.find((r) => r.status === 'exhausted') ?? rows.find((r) => r.status === 'warning') ?? rows[0];
   const status = worst?.status ?? 'normal';
@@ -201,6 +205,9 @@ export class WorkflowEngine {
     this.contextService = contextService;
     this.push = push;
     this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
+    this.sessionService.onSoftBudgetExceeded(({ taskId, sessionId }) => {
+      void this.maybeAutoSwitch(taskId, sessionId).catch(() => {});
+    });
   }
 
   setTeamService(teamService: TeamService): void {
@@ -232,14 +239,33 @@ export class WorkflowEngine {
     hostId: string,
     currentHarness: string,
     currentModel: string,
-  ): Promise<{ harness: HarnessKind; model: string; effort: string; via: string } | null> {
-    const [groups, quotas] = await Promise.all([
+    currentChannelId: string | null = null,
+  ): Promise<{ harness: HarnessKind; channelId: string | null; model: string; effort: string; via: string } | null> {
+    const [groups, quotas, channels] = await Promise.all([
       this.db.select().from(modelGroups),
       this.db.select().from(quotaStates).where(eq(quotaStates.hostId, hostId)),
+      this.db.select().from(modelChannels),
     ]);
 
-    const isExhausted = (harness: string) =>
-      quotas.some((q) => q.harness === harness && q.status === 'exhausted');
+    const channelsById = new Map(channels.map((c) => [c.id, c]));
+    const hostSupportsChannels =
+      !this.hub.isHostOnline(hostId) || this.hub.hasHostCapability(hostId, 'channels.custom');
+
+    const isSameExec = (h: string, ch: string | null | undefined) =>
+      h === currentHarness && (ch ?? null) === (currentChannelId ?? null);
+
+    const isUnavailable = (harness: string, channelId?: string | null) => {
+      const cid = channelId ?? null;
+      if (cid) {
+        if (!hostSupportsChannels) return true;
+        const ch = channelsById.get(cid);
+        if (!ch || !ch.enabled) return true;
+        return quotas.some((q) => q.modelKey === `channel:${cid}` && q.status === 'exhausted');
+      }
+      return quotas.some(
+        (q) => q.harness === harness && !q.modelKey.startsWith('channel:') && q.status === 'exhausted',
+      );
+    };
 
     // 1. Same equivalence group first
     for (const grp of groups.filter((g) => g.kind === 'equivalence')) {
@@ -247,15 +273,21 @@ export class WorkflowEngine {
       const belongs = members.some(
         (m) =>
           m.harness === currentHarness &&
+          (m.channelId ?? null) === (currentChannelId ?? null) &&
           (m.model.toLowerCase() === currentModel.toLowerCase() ||
             currentModel.toLowerCase().includes('opus') ||
             m.model.toLowerCase().includes('opus')),
       );
       if (belongs) {
         for (const cand of members) {
-          if (cand.harness !== currentHarness && !isExhausted(cand.harness)) {
+          const candCh = cand.channelId ?? null;
+          const candHarness = candCh
+            ? ((channelsById.get(candCh)?.carrierHarness as HarnessKind | undefined) ?? (cand.harness as HarnessKind))
+            : (cand.harness as HarnessKind);
+          if (!isSameExec(candHarness, candCh) && !isUnavailable(candHarness, candCh)) {
             return {
-              harness: cand.harness as HarnessKind,
+              harness: candHarness,
+              channelId: candCh,
               model: cand.model,
               effort: cand.effort || 'high',
               via: `equivalence:${grp.slug}`,
@@ -269,9 +301,14 @@ export class WorkflowEngine {
     for (const grp of groups.filter((g) => g.kind === 'fallback_chain')) {
       const members = (grp.membersJson ?? []) as ModelGroupMember[];
       for (const cand of members) {
-        if (cand.harness !== currentHarness && !isExhausted(cand.harness)) {
+        const candCh = cand.channelId ?? null;
+        const candHarness = candCh
+          ? ((channelsById.get(candCh)?.carrierHarness as HarnessKind | undefined) ?? (cand.harness as HarnessKind))
+          : (cand.harness as HarnessKind);
+        if (!isSameExec(candHarness, candCh) && !isUnavailable(candHarness, candCh)) {
           return {
-            harness: cand.harness as HarnessKind,
+            harness: candHarness,
+            channelId: candCh,
             model: cand.model,
             effort: cand.effort || 'high',
             via: `fallback_chain:${grp.slug}`,
@@ -280,7 +317,7 @@ export class WorkflowEngine {
       }
     }
 
-    // 3. Any other non-exhausted harness
+    // 3. Any other non-exhausted built-in harness
     const defaults: Array<{ harness: HarnessKind; model: string; effort: string }> = [
       { harness: 'droid', model: 'claude-opus-5-5', effort: 'high' },
       { harness: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' },
@@ -288,8 +325,8 @@ export class WorkflowEngine {
       { harness: 'claude', model: 'opus', effort: 'high' },
     ];
     for (const d of defaults) {
-      if (d.harness !== currentHarness && !isExhausted(d.harness)) {
-        return { ...d, via: 'any_available' };
+      if (!isSameExec(d.harness, null) && !isUnavailable(d.harness, null)) {
+        return { ...d, channelId: null, via: 'any_available' };
       }
     }
     return null;
@@ -393,19 +430,21 @@ export class WorkflowEngine {
 
     // Resolve step executor from Team Template when task has teamTemplateId & step defines role (FR-ROLE-04)
     let chosenHarness: HarnessKind = step.harness;
+    let chosenChannelId: string | null = step.channelId ?? null;
     let chosenModel = step.model;
     let chosenEffort = step.effort;
     let chosenPerm: PermissionLevel = step.permissionLevel;
-    if (step.role && task.teamTemplateId && this.teamService) {
+    if (step.role && task.teamTemplateId && !chosenChannelId && this.teamService) {
       const resolved = await this.teamService.resolveRoleExecutor(task.hostId, task.teamTemplateId, step.role);
       chosenHarness = resolved.harness;
+      chosenChannelId = resolved.channelId ?? null;
       chosenModel = resolved.model;
       chosenEffort = resolved.effort;
       chosenPerm = step.permissionLevel ?? resolved.permissionLevel;
     }
 
     // Apply shared quota protection if applicable (FR-QUO-07)
-    if (step.role) {
+    if (step.role && !chosenChannelId) {
       const sq = await evaluateSharedQuotaProtection(this.db, task.hostId, chosenHarness, step.role);
       if (sq.active) {
         if (sq.downgradeModel) chosenModel = sq.downgradeModel;
@@ -421,6 +460,7 @@ export class WorkflowEngine {
       stepName: step.name,
       sessionId,
       harness: chosenHarness,
+      channelId: chosenChannelId,
       role: step.role ?? null,
       model: chosenModel,
       status: 'running',
@@ -447,6 +487,7 @@ export class WorkflowEngine {
       await this.sessionService.startSessionForTask(task, proj, {
         sessionId,
         harness: chosenHarness,
+        channelId: chosenChannelId,
         role: step.role ?? null,
         model: chosenModel,
         effort: chosenEffort,
@@ -497,7 +538,12 @@ export class WorkflowEngine {
     const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
     if (!task || !task.autoSwitchEnabled || !task.worktreePath) return;
 
-    const target = await this.selectFallbackTarget(task.hostId, task.harness, task.model);
+    const target = await this.selectFallbackTarget(
+      task.hostId,
+      task.harness,
+      task.model,
+      task.channelId ?? null,
+    );
     if (!target) return;
 
     this.switchingTasks.add(taskId);
@@ -508,6 +554,7 @@ export class WorkflowEngine {
           .update(tasks)
           .set({
             originalHarness: task.harness,
+            originalChannelId: task.channelId ?? null,
             originalModel: task.model,
             updatedAt: new Date(),
           })
@@ -516,6 +563,7 @@ export class WorkflowEngine {
 
       const sw = await this.sessionService.switchExecutor(task, this.taskService, {
         targetHarness: target.harness,
+        targetChannelId: target.channelId,
         targetModel: target.model,
         targetEffort: target.effort,
         reason: `额度自动切换 (${target.via})`,
@@ -530,7 +578,12 @@ export class WorkflowEngine {
           this.activeStepsBySession.set(sw.sessionId, tracker);
           await this.db
             .update(stepRuns)
-            .set({ sessionId: sw.sessionId, harness: target.harness, model: target.model })
+            .set({
+              sessionId: sw.sessionId,
+              harness: target.harness,
+              channelId: target.channelId,
+              model: target.model,
+            })
             .where(eq(stepRuns.id, tracker.stepRunId));
         }
       }
@@ -558,16 +611,23 @@ export class WorkflowEngine {
       !task ||
       !task.safeReturnEnabled ||
       !task.originalHarness ||
-      task.originalHarness === task.harness ||
+      (task.originalHarness === task.harness &&
+        (task.originalChannelId ?? null) === (task.channelId ?? null)) ||
       !task.worktreePath
     ) {
       return;
     }
 
-    const qRows = await this.db
+    const origCh = task.originalChannelId ?? null;
+    const allHostQuotas = await this.db
       .select()
       .from(quotaStates)
-      .where(and(eq(quotaStates.hostId, task.hostId), eq(quotaStates.harness, task.originalHarness)));
+      .where(eq(quotaStates.hostId, task.hostId));
+    const qRows = origCh
+      ? allHostQuotas.filter((q) => q.modelKey === `channel:${origCh}`)
+      : allHostQuotas.filter(
+          (q) => q.harness === task.originalHarness && !q.modelKey.startsWith('channel:'),
+        );
     const recovered =
       qRows.length > 0 &&
       qRows.every((q) => q.status === 'normal' || (q.resetAt && q.resetAt.getTime() <= Date.now()));
@@ -576,14 +636,16 @@ export class WorkflowEngine {
     this.switchingTasks.add(taskId);
     try {
       const targetHarness = task.originalHarness as HarnessKind;
+      const targetChannelId = task.originalChannelId ?? null;
       const targetModel = task.originalModel || undefined;
       await this.db
         .update(tasks)
-        .set({ originalHarness: null, originalModel: null, updatedAt: new Date() })
+        .set({ originalHarness: null, originalChannelId: null, originalModel: null, updatedAt: new Date() })
         .where(eq(tasks.id, task.id));
 
       await this.sessionService.switchExecutor(task, this.taskService, {
         targetHarness,
+        targetChannelId,
         targetModel,
         reason: '首选执行器额度已重置，安全点自动切回 (FR-QUO-06)',
         actor: 'system:safe_return',

@@ -597,6 +597,7 @@ export class HostHub {
         frame.type === 'models.report' ||
         frame.type === 'skills.report' ||
         frame.type === 'external.report' ||
+        frame.type === 'channel.probe.report' ||
         frame.type === 'gh.response') &&
       frame.id
     ) {

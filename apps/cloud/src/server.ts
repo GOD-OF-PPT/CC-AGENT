@@ -5,6 +5,7 @@ import { createApp } from './app.js';
 import { ApprovalService } from './approvals/routes.js';
 import { AutomationScheduler } from './automations/routes.js';
 import { ImageCapabilityService } from './capabilities/image.js';
+import { ModelChannelService } from './channels/service.js';
 import { ContextService } from './context/service.js';
 import { createDb, type DbHandle } from './db/index.js';
 import { ExternalSessionService } from './external/routes.js';
@@ -75,6 +76,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const quotaService = new QuotaService(dbHandle.db, hub, pushService);
   await quotaService.seedDefaults();
   const modelService = new ModelCatalogService(dbHandle.db, hub);
+  const channelService = new ModelChannelService(dbHandle.db, hub, sessionSecret);
   const skillsService = new SkillsCatalogService(dbHandle.db, hub);
   const externalService = new ExternalSessionService(dbHandle.db, hub);
   await externalService.clearAllStaleActiveWritingOnStartup();
@@ -85,6 +87,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const sessionService = new SessionService(dbHandle.db, hub, {
     offlineTaskGraceMs: options.offlineTaskGraceMs,
   });
+  sessionService.setChannelService(channelService);
   sessionService.onTaskTurnSettled(({ hostId }) => {
     void taskService.drainConcurrencyQueue(hostId).catch(() => {});
   });
@@ -101,8 +104,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const imageService = new ImageCapabilityService(dbHandle.db, hub, sessionService, contextService);
   const workflowEngine = new WorkflowEngine(dbHandle.db, hub, taskService, sessionService, contextService, pushService);
   workflowEngine.setTeamService(teamService);
-  teamService.setFallbackResolver((hostId, harness, model) =>
-    workflowEngine.selectFallbackTarget(hostId, harness, model),
+  teamService.setFallbackResolver((hostId, harness, model, channelId) =>
+    workflowEngine.selectFallbackTarget(hostId, harness, model, channelId),
   );
   await workflowEngine.seedBuiltins();
   const automationScheduler = new AutomationScheduler(dbHandle.db, hub, taskService, workflowEngine);
@@ -153,6 +156,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     pushService,
     quotaService,
     modelService,
+    channelService,
     skillsService,
     externalService,
     githubService,

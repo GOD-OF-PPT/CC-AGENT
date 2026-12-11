@@ -12,6 +12,7 @@ import {
   type ModelCatalogEntry,
   type ModelsReportPayload,
   type PermissionLevel,
+  type RuntimeChannelConfig,
   type SequencedEventEnvelope,
   type SessionCloseCommand,
   type SessionInterruptCommand,
@@ -29,6 +30,7 @@ import {
 } from '@cc-agent/protocol';
 import { and, asc, desc, eq, gt, inArray, isNull, ne } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
+import type { ModelChannelService } from '../channels/service.js';
 import { buildDynamicPortableHandoff } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
 import { sliceUtf8Bytes } from './wireProjection.js';
@@ -261,8 +263,10 @@ export interface SessionServiceOptions {
 export class SessionService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
+  private channelService: ModelChannelService | null = null;
   private readonly turnSettledListeners: TaskTurnSettledListener[] = [];
   private beforeReattachReleasedTask: ((task: TaskRow) => Promise<void>) | null = null;
+  private readonly softBudgetExceededListeners: Array<(info: { hostId: string; taskId: string; sessionId: string; channelId: string }) => Promise<void> | void> = [];
   private readonly offlineTaskGraceMs: number;
   private readonly offlineReconcileTimers = new Map<string, NodeJS.Timeout>();
 
@@ -634,12 +638,23 @@ export class SessionService {
     this.turnSettledListeners.push(listener);
   }
 
+  setChannelService(channelService: ModelChannelService): void {
+    this.channelService = channelService;
+  }
+
+  onSoftBudgetExceeded(
+    listener: (info: { hostId: string; taskId: string; sessionId: string; channelId: string }) => Promise<void> | void,
+  ): void {
+    this.softBudgetExceededListeners.push(listener);
+  }
+
   async startSessionForTask(
     task: TaskRow,
     project: ProjectRow,
     opts: {
       sessionId?: string;
       harness?: HarnessKind;
+      channelId?: string | null;
       role?: string | null;
       model?: string;
       effort?: string;
@@ -661,17 +676,31 @@ export class SessionService {
     }
 
     const sessionId = opts.sessionId ?? `ses_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const harness = (opts.harness ?? task.harness) as HarnessKind;
+    const channelId = opts.channelId !== undefined ? opts.channelId : (task.channelId ?? null);
+    let harness = (opts.harness ?? task.harness) as HarnessKind;
     const role = opts.role !== undefined ? opts.role : (task.role ?? null);
-    const model = opts.model !== undefined ? opts.model : task.model;
+    let model = opts.model !== undefined ? opts.model : task.model;
     const effort = opts.effort ?? task.effort;
     const permissionLevel = (opts.permissionLevel ?? task.permissionLevel) as PermissionLevel;
+
+    let runtimeChannel: RuntimeChannelConfig | undefined;
+    if (channelId) {
+      if (!this.channelService) {
+        throw new Error('Model channel service is not configured');
+      }
+      this.channelService.assertHostSupportsCustomChannels(task.hostId);
+      const resolved = await this.channelService.resolveRuntimeConfig(channelId, model);
+      harness = resolved.row.carrierHarness as HarnessKind;
+      model = resolved.effectiveModel;
+      runtimeChannel = resolved.runtime;
+    }
 
     await this.db.insert(sessions).values({
       id: sessionId,
       taskId: task.id,
       hostId: task.hostId,
       harness,
+      channelId,
       role,
       model,
       effort,
@@ -721,6 +750,7 @@ export class SessionService {
           initialPrompt: wireInitialPrompt,
           attachments: opts.attachments,
           ...(opts.collaborationMode ? { collaborationMode: opts.collaborationMode } : {}),
+          ...(runtimeChannel ? { channel: runtimeChannel } : {}),
         }),
         45_000,
       );
@@ -776,6 +806,7 @@ export class SessionService {
           .update(tasks)
           .set({
             harness,
+            channelId,
             model: effectiveModel,
             effort,
             permissionLevel,
@@ -1826,6 +1857,14 @@ export class SessionService {
     let forwarded = false;
     if (patch.model || patch.effort) {
       try {
+        let runtimeChannel: RuntimeChannelConfig | undefined;
+        const activeChannelId = latest.channelId ?? task.channelId ?? null;
+        if (activeChannelId && this.channelService) {
+          this.channelService.assertHostSupportsCustomChannels(task.hostId);
+          runtimeChannel = (
+            await this.channelService.resolveRuntimeConfig(activeChannelId, patch.model ?? latest.model)
+          ).runtime;
+        }
         await this.hub.requestHost(
           task.hostId,
           createWSFrame<SessionSetModelCommand>('session.set_model', {
@@ -1833,6 +1872,7 @@ export class SessionService {
             taskId: task.id,
             model: patch.model ?? latest.model,
             effort: patch.effort ?? latest.effort,
+            ...(runtimeChannel ? { channel: runtimeChannel } : {}),
           }),
           5_000,
         );
@@ -1870,6 +1910,7 @@ export class SessionService {
     taskService: TaskService,
     opts: {
       targetHarness: HarnessKind;
+      targetChannelId?: string | null;
       targetModel?: string;
       targetEffort?: string;
       reason?: string;
@@ -1926,6 +1967,11 @@ export class SessionService {
       ? formatPromptWithChips(opts.followUpPrompt, opts.chips, opts.targetHarness)
       : undefined;
 
+    const prevChannelId = task.channelId ?? null;
+    const nextChannelId = opts.targetChannelId ?? null;
+    const crossChannel = nextChannelId !== prevChannelId;
+    const effectiveForceFresh = Boolean(opts.forceFreshSession || crossChannel);
+
     const handoff = buildDynamicPortableHandoff({
       task,
       fromHarness: task.harness,
@@ -1940,7 +1986,7 @@ export class SessionService {
         payloadJson: e.payloadJson,
         createdAt: e.createdAt,
       })),
-      priorSessions: opts.forceFreshSession ? [] : priorSessions,
+      priorSessions: effectiveForceFresh ? [] : priorSessions,
       diffFiles: Array.isArray(diffSummary.files)
         ? (diffSummary.files as Array<{ path?: string; additions?: number; deletions?: number }>)
         : [],
@@ -1979,11 +2025,12 @@ export class SessionService {
 
     const newSession = await this.startSessionForTask(task, project, {
       harness: opts.targetHarness,
+      channelId: nextChannelId,
       model: nextModel,
       effort: nextEffort,
       initialPrompt: handoffPrompt,
       attachments: opts.attachments,
-      resumeThreadId: opts.forceFreshSession ? undefined : handoff.resumeExternalThreadId,
+      resumeThreadId: effectiveForceFresh ? undefined : handoff.resumeExternalThreadId,
       parentSessionId: prevSession?.id,
       handoffSummary: handoffMarkdown,
       chips: opts.chips,
@@ -1997,7 +2044,9 @@ export class SessionService {
       fromSessionId: prevSession?.id ?? null,
       toSessionId: newSession.id,
       fromHarness: task.harness,
-      toHarness: opts.targetHarness,
+      toHarness: newSession.harness,
+      fromChannelId: prevChannelId,
+      toChannelId: nextChannelId,
       reason,
       handoffMarkdown,
     });
@@ -2076,6 +2125,7 @@ export class SessionService {
     if (opts.action === 'compact') {
       const switched = await this.switchExecutor(task, taskService, {
         targetHarness: task.harness as HarnessKind,
+        targetChannelId: task.channelId ?? null,
         targetModel: task.model,
         targetEffort: task.effort,
         forceFreshSession: true,
@@ -2698,6 +2748,31 @@ export class SessionService {
         .update(sessions)
         .set({ tokenUsageJson: payload })
         .where(eq(sessions.id, env.sessionId));
+
+      if (this.channelService) {
+        const [ses] = await this.db
+          .select({ id: sessions.id, taskId: sessions.taskId, channelId: sessions.channelId })
+          .from(sessions)
+          .where(eq(sessions.id, env.sessionId))
+          .limit(1);
+        if (ses?.channelId) {
+          const budgetRes = await this.channelService
+            .evaluateSoftBudget(ses.channelId, hostId)
+            .catch(() => null);
+          if (budgetRes?.shouldAutoSwitch && ses.taskId) {
+            for (const fn of this.softBudgetExceededListeners) {
+              void Promise.resolve(
+                fn({
+                  hostId,
+                  taskId: ses.taskId,
+                  sessionId: ses.id,
+                  channelId: ses.channelId,
+                }),
+              ).catch(() => {});
+            }
+          }
+        }
+      }
     }
   }
 }

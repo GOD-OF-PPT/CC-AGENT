@@ -2,21 +2,30 @@ import type { GitDiffFile, HarnessKind } from '@cc-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { highlightCodeHtml } from '../../components/ui/CodeHighlight';
 import {
+  ArrowLeftIcon,
   CheckIcon,
+  ChevronLeftIcon,
   ChevronRightIcon,
   CloseIcon,
+  CodeBracketsIcon,
   ColumnsIcon,
+  CopyIcon,
+  DiffIcon,
   FileCodeIcon,
   FileTextIcon,
   FolderIcon,
   ImageIcon,
+  InfoIcon,
+  LayersIcon,
+  QuoteIcon,
   RefreshIcon,
   RewindIcon,
+  TerminalIcon,
 } from '../../components/ui/icons';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
-import { isFinePointerDevice, useIsMobileTouch } from '../../lib/mobileTouch';
+import { isFinePointerDevice, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
 import {
   externalApi,
   projectsApi,
@@ -268,6 +277,7 @@ export function RightInspectorDock({
   onSelectTask,
 }: RightInspectorDockProps) {
   const [treeOpen, setTreeOpen] = useState(true);
+  const [mobileFileView, setMobileFileView] = useState<'list' | 'detail'>('list');
   const [subPath, setSubPath] = useState('');
   const [rootPathLabel, setRootPathLabel] = useState('');
   const [entries, setEntries] = useState<ProjectFileEntry[]>([]);
@@ -1025,9 +1035,31 @@ export function RightInspectorDock({
     window.addEventListener('pointercancel', onUp);
   };
 
+  const isMobileDrillDetail = isMobileTouch && activeTab === 'files' && mobileFileView === 'detail' && Boolean(selectedFile);
+  useBackDismiss(
+    !hidden && isMobileDrillDetail,
+    () => setMobileFileView('list'),
+    'mobile-inspector-file-detail',
+  );
+
+  useEffect(() => {
+    if (selectedFile && requestedPreview?.path) {
+      setMobileFileView('detail');
+    }
+  }, [selectedFile, requestedPreview]);
+
+  const siblingFiles = useMemo(
+    () => visibleEntries.filter((e) => !e.isDir),
+    [visibleEntries],
+  );
+  const currentSiblingIdx = useMemo(
+    () => (selectedFile ? siblingFiles.findIndex((f) => f.path === selectedFile) : -1),
+    [siblingFiles, selectedFile],
+  );
+
   return (
     <aside
-      className={`cc-dock ${hidden ? 'is-hidden' : ''}`}
+      className={`cc-dock v5-icon-dock ${hidden ? 'is-hidden' : ''} ${isMobileDrillDetail ? 'is-mobile-detail' : ''}`}
       data-workspace-area="inspector"
       aria-label="右侧详情、Diff 审查与检查点面板"
       aria-hidden={hidden || undefined}
@@ -1038,106 +1070,195 @@ export function RightInspectorDock({
           role="separator"
           aria-orientation="vertical"
           aria-label="调整右侧检查器宽度"
-          title="拖拽调整右侧面板宽度（320px–780px）"
+          data-tip="拖拽调整宽度"
           onPointerDown={startResizeDock}
         />
       )}
-      <div className="cc-dock-header">
-        <div className="cc-dock-tabs">
+      <div className="cc-dock-header v5-dock-header">
+        {isMobileTouch && (
           <button
             type="button"
-            className={`cc-dock-tab ${activeTab === 'details' ? 'active' : ''}`}
-            onClick={() => onTabChange('details')}
+            className="cc-dock-close v5-dock-back-btn"
+            onClick={() => {
+              if (isMobileDrillDetail) {
+                setMobileFileView('list');
+              } else {
+                onCollapse();
+              }
+            }}
+            aria-label={isMobileDrillDetail ? '返回文件列表' : '返回对话'}
           >
-            详情
+            <ArrowLeftIcon size={17} />
           </button>
-          <button
-            type="button"
-            className={`cc-dock-tab ${activeTab === 'files' ? 'active' : ''}`}
-            onClick={() => onTabChange('files')}
-          >
-            文件
-          </button>
-          <button
-            type="button"
-            className={`cc-dock-tab ${activeTab === 'diff' ? 'active' : ''}`}
-            onClick={() => onTabChange('diff')}
-          >
-            Diff{unsentComments > 0 ? `(${unsentComments})` : ''}
-          </button>
-          <button
-            type="button"
-            className={`cc-dock-tab ${activeTab === 'artifacts' ? 'active' : ''}`}
-            onClick={() => onTabChange('artifacts')}
-          >
-            产物{artifactCount > 0 ? `(${artifactCount})` : ''}
-          </button>
-          <button
-            type="button"
-            className={`cc-dock-tab ${activeTab === 'subtasks' ? 'active' : ''}`}
-            onClick={() => onTabChange('subtasks')}
-          >
-            子任务{childTasks.length > 0 ? `(${childTasks.length})` : ''}
-          </button>
-          <button
-            type="button"
-            className={`cc-dock-tab ${activeTab === 'terminal' ? 'active' : ''}`}
-            onClick={() => onTabChange('terminal')}
-          >
-            终端
-          </button>
-        </div>
-        <div className="cc-dock-header-actions">
-          {onToggleDockWide && (
+        )}
+        <div className="cc-dock-tabs v5-dock-icon-tabs" role="tablist" aria-label="检视面板视图">
+          {!isMobileTouch && (
             <button
               type="button"
-              className={`cc-dock-close cc-dock-wide-btn ${dockWide ? 'active' : ''}`}
-              onClick={onToggleDockWide}
-              title={dockWide ? '退出宽屏审查模式' : '切换宽屏审查模式 (50%)'}
-              aria-label={dockWide ? '退出宽屏审查模式' : '切换宽屏审查模式'}
+              role="tab"
+              aria-selected={activeTab === 'details'}
+              aria-label="会话详情"
+              data-tip="会话详情"
+              className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'details' ? 'active' : ''}`}
+              onClick={() => onTabChange('details')}
             >
-              <ColumnsIcon size={13} />
+              <InfoIcon size={14} />
             </button>
           )}
           <button
             type="button"
-            className="cc-dock-close"
-            onClick={onCollapse}
-            title="收起右侧面板 (⌘\)"
-            aria-label="收起右侧面板"
+            role="tab"
+            aria-selected={activeTab === 'files'}
+            aria-label="文件目录"
+            data-tip="文件目录"
+            className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'files' ? 'active' : ''}`}
+            onClick={() => onTabChange('files')}
           >
-            <CloseIcon size={14} />
+            <FolderIcon size={14} />
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'diff'}
+            aria-label={`代码 Diff${diffFiles.length > 0 ? ` (${diffFiles.length})` : ''}`}
+            data-tip={`代码 Diff${unsentComments > 0 ? ` · ${unsentComments} 条批注` : ''}`}
+            className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'diff' ? 'active' : ''}`}
+            onClick={() => onTabChange('diff')}
+          >
+            <DiffIcon size={14} />
+            {(diffFiles.length > 0 || unsentComments > 0) && (
+              <span className="v5-dock-tab-badge mono">{unsentComments > 0 ? unsentComments : diffFiles.length}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'terminal'}
+            aria-label="宿主机终端"
+            data-tip="宿主机终端"
+            className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'terminal' ? 'active' : ''}`}
+            onClick={() => onTabChange('terminal')}
+          >
+            <TerminalIcon size={14} />
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'artifacts'}
+            aria-label={`产物画廊${artifactCount > 0 ? ` (${artifactCount})` : ''}`}
+            data-tip="产物画廊"
+            className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'artifacts' ? 'active' : ''}`}
+            onClick={() => onTabChange('artifacts')}
+          >
+            <ImageIcon size={14} />
+            {artifactCount > 0 && <span className="v5-dock-tab-badge mono">{artifactCount}</span>}
+          </button>
+          {childTasks.length > 0 && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'subtasks'}
+              aria-label={`协同子任务 (${childTasks.length})`}
+              data-tip={`协同子任务 (${childTasks.length})`}
+              className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'subtasks' ? 'active' : ''}`}
+              onClick={() => onTabChange('subtasks')}
+            >
+              <LayersIcon size={14} />
+              <span className="v5-dock-tab-badge mono">{childTasks.length}</span>
+            </button>
+          )}
+          {isMobileTouch && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'details'}
+              aria-label="会话详情"
+              className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'details' ? 'active' : ''}`}
+              onClick={() => onTabChange('details')}
+            >
+              <InfoIcon size={14} />
+            </button>
+          )}
+        </div>
+        <div className="cc-dock-header-actions">
+          {isMobileTouch ? (
+            <button
+              type="button"
+              className="cc-dock-close"
+              onClick={() => {
+                if (activeTab === 'files') {
+                  void loadDirectory(subPath);
+                } else {
+                  onRefreshDetail?.();
+                }
+              }}
+              aria-label="刷新"
+            >
+              <RefreshIcon size={15} className={filesLoading ? 'v5-spin' : undefined} />
+            </button>
+          ) : (
+            <>
+              {onToggleDockWide && (
+                <button
+                  type="button"
+                  className={`cc-dock-close cc-dock-wide-btn ${dockWide ? 'active' : ''}`}
+                  onClick={onToggleDockWide}
+                  data-tip={dockWide ? '退出宽屏审查' : '宽屏审查 (50%)'}
+                  aria-label={dockWide ? '退出宽屏审查模式' : '切换宽屏审查模式'}
+                >
+                  <ColumnsIcon size={13} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="cc-dock-close"
+                onClick={onCollapse}
+                data-tip="收起右侧面板"
+                data-kbd="⌘\"
+                aria-label="收起右侧面板"
+              >
+                <CloseIcon size={14} />
+              </button>
+            </>
+          )}
         </div>
       </div>
 
       {activeTab === 'files' ? (
         <div className="cc-dock-files-wrap">
-          <div className="cc-dock-files-bar">
-            <button
-              type="button"
-              className="cc-mini-btn"
-              onClick={() => setTreeOpen((v) => !v)}
-            >
-              <ChevronRightIcon size={11} className={`v3-chev-svg ${treeOpen ? 'open' : ''}`} />
-              <span>{treeOpen ? '收起目录' : '展开目录'}</span>
-            </button>
-            <span className="mono cc-dock-path" title={rootPathLabel || defaultRootLabel}>
-              {rootPathLabel || defaultRootLabel || '未绑定项目目录'}
-            </span>
-            <button
-              type="button"
-              className="cc-mini-btn"
-              disabled={filesLoading}
-              onClick={() => void loadDirectory(subPath)}
-              title="刷新目录"
-            >
-              {filesLoading ? '…' : '刷新'}
-            </button>
-          </div>
+          {!isMobileDrillDetail && (
+            <div className="cc-dock-files-bar">
+              {!isMobileTouch && (
+                <button
+                  type="button"
+                  className="cc-mini-btn v5-icon-pill-btn"
+                  aria-label={treeOpen ? '收起目录树' : '展开目录树'}
+                  data-tip={treeOpen ? '收起目录树' : '展开目录树'}
+                  onClick={() => setTreeOpen((v) => !v)}
+                >
+                  <ChevronRightIcon size={12} className={`v3-chev-svg ${treeOpen ? 'open' : ''}`} />
+                </button>
+              )}
+              <span className="mono cc-dock-path" data-tip={rootPathLabel || defaultRootLabel}>
+                {rootPathLabel || defaultRootLabel || '未绑定项目目录'}
+              </span>
+              <button
+                type="button"
+                className="cc-mini-btn v5-icon-pill-btn"
+                disabled={filesLoading}
+                onClick={() => void loadDirectory(subPath)}
+                aria-label="刷新目录"
+                data-tip="刷新目录"
+              >
+                <RefreshIcon size={12} className={filesLoading ? 'v5-spin' : undefined} />
+              </button>
+            </div>
+          )}
 
-          <div className={`cc-dock-files-split ${treeOpen ? '' : 'tree-collapsed'}`}>
-            {treeOpen && (
+          <div
+            className={`cc-dock-files-split ${treeOpen ? '' : 'tree-collapsed'} ${isMobileTouch ? (isMobileDrillDetail ? 'v5-mob-view-detail' : 'v5-mob-view-list') : ''}`}
+          >
+            {treeOpen && (!isMobileTouch || !isMobileDrillDetail) && (
               <div className="cc-dock-tree">
                 <input
                   className="cc-input cc-dock-filter"
@@ -1209,6 +1330,7 @@ export function RightInspectorDock({
                             if (entry.isDir) {
                               navigateFolder(entry.path);
                             } else {
+                              if (isMobileTouch) setMobileFileView('detail');
                               void loadFile(entry.path);
                             }
                           }}
@@ -1233,14 +1355,26 @@ export function RightInspectorDock({
               </div>
             )}
 
+            {(!isMobileTouch || isMobileDrillDetail) && (
             <div className="cc-dock-viewer">
               {selectedFile ? (
                 <>
                   <div className="cc-dock-viewer-head">
-                    <span className="mono cc-dock-viewer-path" title={selectedFile}>
-                      {selectedFile}
-                    </span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    {isMobileDrillDetail ? (
+                      <button
+                        type="button"
+                        className="v5-mob-crumb-back mono"
+                        onClick={() => setMobileFileView('list')}
+                      >
+                        <ChevronLeftIcon size={14} />
+                        <span>{selectedFile.split('/').pop() || selectedFile}</span>
+                      </button>
+                    ) : (
+                      <span className="mono cc-dock-viewer-path" data-tip={selectedFile}>
+                        {selectedFile}
+                      </span>
+                    )}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
                       {fileContent && (
                         <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
                           {formatBytes(fileContent.size)}
@@ -1249,42 +1383,50 @@ export function RightInspectorDock({
                       {(isMarkdownFile || isSvgFile) && (
                         <button
                           type="button"
-                          className="cc-mini-btn"
+                          className={`cc-mini-btn v5-icon-pill-btn ${!renderMd ? 'active' : ''}`}
+                          aria-label={renderMd ? '查看源码' : '查看渲染预览'}
+                          data-tip={renderMd ? '切换源码视图' : '切换渲染视图'}
                           onClick={() => setRenderMd((v) => !v)}
                         >
-                          {renderMd ? '源码' : '渲染'}
+                          <CodeBracketsIcon size={13} />
                         </button>
                       )}
-                      {codeSelectRange && codeSelectRange.filePath === selectedFile && onCiteFileRange && (
+                      {codeSelectRange && codeSelectRange.filePath === selectedFile && onCiteFileRange && !isMobileDrillDetail && (
                         <>
                           <button
                             type="button"
-                            className="cc-mini-btn v3-cite-range-btn"
+                            className="cc-mini-btn v3-cite-range-btn mono"
                             onClick={handleCiteSelectedCode}
-                            title="将选中的代码行范围及代码摘录挂载到输入框"
+                            data-tip="将选中代码行引用到对话"
+                            aria-label="引用选中代码行到对话"
                           >
-                            引用 {formatFileRangeChip(selectedFile, codeSelectRange.startLine, codeSelectRange.endLine).rangeText} 到对话
+                            <QuoteIcon size={12} />
+                            <span>{formatFileRangeChip(selectedFile, codeSelectRange.startLine, codeSelectRange.endLine).rangeText}</span>
                           </button>
                           <button
                             type="button"
-                            className="cc-mini-btn"
+                            className="cc-mini-btn v5-icon-pill-btn"
+                            aria-label="清除行选中"
+                            data-tip="清除选中"
                             onClick={() => setCodeSelectRange(null)}
                           >
-                            清除
+                            <CloseIcon size={12} />
                           </button>
                         </>
                       )}
                       {fileContent && !isBinaryImageFile && (
                         <button
                           type="button"
-                          className="cc-mini-btn"
+                          className={`cc-mini-btn v5-icon-pill-btn ${copied ? 'is-ok' : ''}`}
+                          aria-label="复制文件内容"
+                          data-tip={copied ? '已复制' : '复制文件内容'}
                           onClick={() => {
                             void navigator.clipboard?.writeText(fileContent.content);
                             setCopied(true);
                             window.setTimeout(() => setCopied(false), 1400);
                           }}
                         >
-                          {copied ? '已复制' : '复制'}
+                          {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
                         </button>
                       )}
                     </div>
@@ -1402,6 +1544,48 @@ export function RightInspectorDock({
                       </>
                     ) : null}
                   </div>
+                  {isMobileDrillDetail && (
+                    <div className="v5-mob-insp-foot">
+                      <button
+                        type="button"
+                        className="v5-mob-icon-btn"
+                        disabled={currentSiblingIdx <= 0}
+                        aria-label="上一个文件"
+                        onClick={() => {
+                          const prev = siblingFiles[currentSiblingIdx - 1];
+                          if (prev) void loadFile(prev.path);
+                        }}
+                      >
+                        <ChevronLeftIcon size={17} />
+                      </button>
+                      {codeSelectRange && codeSelectRange.filePath === selectedFile && onCiteFileRange ? (
+                        <button
+                          type="button"
+                          className="v5-mob-cite-pill mono"
+                          onClick={handleCiteSelectedCode}
+                        >
+                          <QuoteIcon size={13} />
+                          <span>{formatFileRangeChip(selectedFile, codeSelectRange.startLine, codeSelectRange.endLine).rangeText}</span>
+                        </button>
+                      ) : (
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                          {currentSiblingIdx >= 0 ? `${currentSiblingIdx + 1} / ${siblingFiles.length}` : ''}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="v5-mob-icon-btn"
+                        disabled={currentSiblingIdx < 0 || currentSiblingIdx >= siblingFiles.length - 1}
+                        aria-label="下一个文件"
+                        onClick={() => {
+                          const next = siblingFiles[currentSiblingIdx + 1];
+                          if (next) void loadFile(next.path);
+                        }}
+                      >
+                        <ChevronRightIcon size={17} />
+                      </button>
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="cc-dock-viewer-empty">
@@ -1409,6 +1593,7 @@ export function RightInspectorDock({
                 </div>
               )}
             </div>
+            )}
           </div>
         </div>
       ) : activeTab === 'diff' ? (

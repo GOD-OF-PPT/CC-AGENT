@@ -9,6 +9,7 @@ import {
 } from 'react';
 import type { DharmaVariant } from '../../lib/theme';
 import { attachTouchScrollGuard, isFinePointerDevice, useBackDismiss } from '../../lib/mobileTouch';
+import { LotusIcon } from '../ui/icons';
 import {
   DHARMA_VOICE_ENABLED_KEY,
   DHARMA_VOICE_ID_KEY,
@@ -1070,9 +1071,9 @@ export function DharmaWoodenFishWidget({
           title={`点击展开，按住可拖动位置（当前：${activeChapter.numLabel} · ${activeChapter.title}）`}
         >
           <span className="dharma-pill-glyph" aria-hidden="true">
-            ☸
+            <LotusIcon size={15} />
           </span>
-          <span>
+          <span className="dharma-muyu-pill-label">
             叩鱼诵经 · {activeChapter.numLabel}
           </span>
         </button>

@@ -220,7 +220,7 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
     expect(container.querySelector('[data-testid="dharma-scheme-switcher"]')).toBeNull();
     const presetBtn = container.querySelector('button[aria-label="切换视觉主题风格"]') as HTMLButtonElement;
     expect(presetBtn).toBeTruthy();
-    expect(presetBtn.title).toContain('敦煌金泥');
+    expect(presetBtn.getAttribute('data-tip') || presetBtn.title).toContain('敦煌金泥');
     act(() => {
       presetBtn.click();
     });
@@ -251,7 +251,7 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
       );
     });
     const fallbackBtn = container.querySelector('button[aria-label="切换视觉主题风格"]') as HTMLButtonElement;
-    expect(fallbackBtn.title).toContain('精密单色');
+    expect(fallbackBtn.getAttribute('data-tip') || fallbackBtn.title).toContain('精密单色');
     act(() => {
       fallbackBtn.click();
     });

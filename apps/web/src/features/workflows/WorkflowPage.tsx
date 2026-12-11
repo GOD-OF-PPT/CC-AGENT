@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import {
   teamsApi,
   workflowsApi,
+  type ModelChannelItem,
   type ProjectItem,
   type RoleBindingItem,
   type TeamTemplateItem,
@@ -10,14 +11,16 @@ import {
   type WorkflowRunItem,
 } from '../../lib/api';
 import { Badge, Banner, Button, Card, HarnessBadge } from '../../components/ui/primitives';
+import { resolveChannelModels } from '../../lib/modelCatalog';
 import { ROLE_META } from '../board/KanbanBoardPage';
 
 interface WorkflowPageProps {
   projects: ProjectItem[];
+  modelChannels?: ModelChannelItem[];
   onOpenTask: (taskId: string) => void;
 }
 
-export function WorkflowPage({ projects, onOpenTask }: WorkflowPageProps) {
+export function WorkflowPage({ projects, modelChannels = [], onOpenTask }: WorkflowPageProps) {
   const [items, setItems] = useState<WorkflowItem[]>([]);
   const [runs, setRuns] = useState<WorkflowRunItem[]>([]);
   const [teamTemplates, setTeamTemplates] = useState<TeamTemplateItem[]>([]);
@@ -66,6 +69,8 @@ export function WorkflowPage({ projects, onOpenTask }: WorkflowPageProps) {
   const activeWf = items.find((w) => w.id === selectedWfId) ?? items[0] ?? null;
   const activeTeam = teamTemplates.find((t) => t.id === selectedTeamId) ?? teamTemplates[0] ?? null;
   const rolesDraft = editingRoles ?? activeTeam?.roles ?? [];
+  const enabledChannels = modelChannels.filter((c) => c.enabled);
+  const channelById = new Map(modelChannels.map((c) => [c.id, c]));
 
   function handleSelectTeam(tpl: TeamTemplateItem) {
     setSelectedTeamId(tpl.id);
@@ -195,13 +200,40 @@ export function WorkflowPage({ projects, onOpenTask }: WorkflowPageProps) {
                     <select
                       className="cc-input"
                       style={{ height: 30, fontSize: 12 }}
-                      value={rb.harness}
-                      onChange={(e) => updateRoleField(idx, { harness: e.target.value as HarnessKind })}
+                      value={rb.channelId ? `channel:${rb.channelId}` : `builtin:${rb.harness}`}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (raw.startsWith('channel:')) {
+                          const cid = raw.slice('channel:'.length);
+                          const ch = channelById.get(cid);
+                          if (!ch) return;
+                          const cat = resolveChannelModels(ch);
+                          updateRoleField(idx, {
+                            harness: ch.carrierHarness,
+                            channelId: ch.id,
+                            ...(cat.defaultModel ? { model: cat.defaultModel } : {}),
+                          });
+                        } else {
+                          const nextH = (raw.replace(/^builtin:/, '') || 'claude') as HarnessKind;
+                          updateRoleField(idx, { harness: nextH, channelId: null });
+                        }
+                      }}
                     >
-                      <option value="claude">Claude Code</option>
-                      <option value="codex">Codex</option>
-                      <option value="droid">Factory Droid</option>
-                      <option value="antigravity">Antigravity</option>
+                      <optgroup label="内置订阅 CLI">
+                        <option value="builtin:claude">Claude Code</option>
+                        <option value="builtin:codex">Codex</option>
+                        <option value="builtin:droid">Factory Droid</option>
+                        <option value="builtin:antigravity">Antigravity</option>
+                      </optgroup>
+                      {enabledChannels.length > 0 && (
+                        <optgroup label="自定义模型渠道">
+                          {enabledChannels.map((ch) => (
+                            <option key={ch.id} value={`channel:${ch.id}`}>
+                              {ch.name} ({ch.carrierHarness})
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
                     </select>
                     <input
                       className="cc-input mono"
@@ -251,8 +283,11 @@ export function WorkflowPage({ projects, onOpenTask }: WorkflowPageProps) {
                     </strong>
                     {step.reviewGate && <Badge tone="blue">审查门禁</Badge>}
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     <HarnessBadge kind={step.harness as HarnessKind} />
+                    {step.channelId && (
+                      <Badge tone="purple">{channelById.get(step.channelId)?.name ?? step.channelId}</Badge>
+                    )}
                     <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
                       {step.model || 'default'}
                     </span>

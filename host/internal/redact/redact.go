@@ -2,8 +2,60 @@ package redact
 
 import (
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 )
+
+var (
+	dynamicMu      sync.RWMutex
+	dynamicSecrets = make(map[string]int)
+	dynamicSorted  []string
+)
+
+func rebuildDynamicSortedLocked() {
+	keys := make([]string, 0, len(dynamicSecrets))
+	for k, n := range dynamicSecrets {
+		if n > 0 && len(k) >= 8 {
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	dynamicSorted = keys
+}
+
+// RegisterDynamicSecret registers an in-memory runtime secret (e.g. custom channel API key
+// or header token) so arbitrary non-sk-* tokens are scrubbed from stderr and events.
+// Returns an idempotent unregister callback to release the secret on session close.
+func RegisterDynamicSecret(secret string) func() {
+	s := strings.TrimSpace(secret)
+	if len(s) < 8 {
+		return func() {}
+	}
+	dynamicMu.Lock()
+	dynamicSecrets[s]++
+	rebuildDynamicSortedLocked()
+	dynamicMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			dynamicMu.Lock()
+			if cur := dynamicSecrets[s]; cur <= 1 {
+				delete(dynamicSecrets, s)
+			} else {
+				dynamicSecrets[s] = cur - 1
+			}
+			rebuildDynamicSortedLocked()
+			dynamicMu.Unlock()
+		})
+	}
+}
 
 var secretPatterns = []*regexp.Regexp{
 	// OpenAI / Factory / Anthropic style sk- keys
@@ -22,9 +74,17 @@ var secretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`https?://\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:/[^\s"']*)?`),
 }
 
-// String redacts known secret tokens, JWTs, API keys, and raw IP endpoints.
+// String redacts known secret tokens, JWTs, API keys, dynamically registered channel secrets, and raw IP endpoints.
 func String(input string) string {
 	out := input
+	dynamicMu.RLock()
+	active := dynamicSorted
+	dynamicMu.RUnlock()
+	for _, s := range active {
+		if strings.Contains(out, s) {
+			out = strings.ReplaceAll(out, s, "[REDACTED]")
+		}
+	}
 	for i, re := range secretPatterns {
 		if i == 5 {
 			out = re.ReplaceAllString(out, `${1}"[REDACTED]"`)

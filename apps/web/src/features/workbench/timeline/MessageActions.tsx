@@ -5,6 +5,7 @@ import {
   CheckIcon,
   CopyIcon,
   GitForkIcon,
+  MoreHorizontalIcon,
   ReplyIcon,
   RewindIcon,
 } from '../../../components/ui/icons';
@@ -43,6 +44,7 @@ export function UserMessageActions({
   taskMode,
   isRunning,
   checkpoints,
+  isRevealed = false,
   onReply,
   onRewindAndEdit,
 }: {
@@ -54,6 +56,7 @@ export function UserMessageActions({
   taskMode?: WorktreeMode;
   isRunning: boolean;
   checkpoints: ReadonlyArray<ThreadCheckpointItem>;
+  isRevealed?: boolean;
   onReply?: (blockId: string, text: string) => void;
   onRewindAndEdit?: (
     turnSeq: number,
@@ -108,41 +111,47 @@ export function UserMessageActions({
   }
 
   return (
-    <div className={`v3-msg-actions user ${confirmOpen ? 'open' : ''}`}>
+    <div className={`v3-msg-actions user v5-icon-actions ${confirmOpen ? 'open' : ''} ${isRevealed ? 'is-revealed' : ''}`}>
       {text && (
         <button
           type="button"
-          className="v3-msg-act-btn"
-          title="复制用户消息"
-          onClick={async () => {
+          className={`v3-msg-act-btn v5-icon-act ${copyState === 'ok' ? 'is-ok' : copyState === 'fail' ? 'is-fail' : ''}`}
+          data-tip={copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}
+          aria-label="复制用户消息"
+          onClick={async (e) => {
+            e.stopPropagation();
             const ok = await copyTextToClipboard(text);
             setCopyState(ok ? 'ok' : 'fail');
             window.setTimeout(() => setCopyState('idle'), 1500);
           }}
         >
-          {copyState === 'ok' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-          <span>{copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}</span>
+          {copyState === 'ok' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
         </button>
       )}
       {text && onReply && (
         <button
           type="button"
-          className="v3-msg-act-btn"
-          title="引用此条消息并回复"
-          onClick={() => onReply(blockId, text)}
+          className="v3-msg-act-btn v5-icon-act"
+          data-tip="引用回复"
+          aria-label="引用回复"
+          onClick={(e) => {
+            e.stopPropagation();
+            onReply(blockId, text);
+          }}
         >
-          <ReplyIcon size={12} />
-          <span>回复</span>
+          <ReplyIcon size={13} />
         </button>
       )}
       {isTaskMode && onRewindAndEdit && (
         <div ref={rewindWrapRef} className="v3-rewind-inline-wrap">
           <button
             type="button"
-            className={`v3-msg-act-btn ${rewindDisabled ? 'is-disabled' : ''}`}
+            className={`v3-msg-act-btn v5-icon-act ${rewindDisabled ? 'is-disabled' : ''}`}
             aria-disabled={rewindDisabled}
-            title={rewindTitle}
-            onClick={() => {
+            data-tip={rewindTitle}
+            aria-label="回退重编"
+            onClick={(e) => {
+              e.stopPropagation();
               if (rewindDisabled) {
                 setDisabledHint(rewindTitle);
                 window.setTimeout(() => setDisabledHint(null), 2800);
@@ -152,8 +161,7 @@ export function UserMessageActions({
               setConfirmOpen((v) => !v);
             }}
           >
-            <RewindIcon size={12} />
-            <span>回退重编</span>
+            <RewindIcon size={13} />
           </button>
           {disabledHint && (
             <div className="v3-rewind-confirm-pop v3-rewind-disabled-tip" role="status">
@@ -208,6 +216,8 @@ export function AssistantMessageActions({
   text,
   isLatest,
   isTaskMode,
+  isRevealed = false,
+  isMobileTouch = false,
   dayTime,
   turnDuration,
   onReply,
@@ -218,6 +228,8 @@ export function AssistantMessageActions({
   text: string;
   isLatest: boolean;
   isTaskMode: boolean;
+  isRevealed?: boolean;
+  isMobileTouch?: boolean;
   dayTime?: DayAwareTime | null;
   turnDuration?: string | null;
   onReply?: (blockId: string, text: string) => void;
@@ -226,74 +238,106 @@ export function AssistantMessageActions({
 }) {
   const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
   const [forking, setForking] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const forkConfirm = useConfirmArm(3500);
 
+  const showSecondaryInline = !isMobileTouch || mobileMoreOpen;
+
   return (
-    <div className={`v3-msg-actions assistant ${isLatest ? 'always-visible' : ''}`}>
-      {text && (
-        <button
-          type="button"
-          className="v3-msg-act-btn"
-          title="复制本条回复"
-          onClick={async () => {
-            const ok = await copyTextToClipboard(text);
-            setCopyState(ok ? 'ok' : 'fail');
-            window.setTimeout(() => setCopyState('idle'), 1500);
-          }}
-        >
-          {copyState === 'ok' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-          <span>{copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}</span>
-        </button>
-      )}
-      {text && onReply && (
-        <button
-          type="button"
-          className="v3-msg-act-btn"
-          title="引用回复此条内容"
-          onClick={() => onReply(blockId, text)}
-        >
-          <ReplyIcon size={12} />
-          <span>回复</span>
-        </button>
-      )}
-      <button
-        type="button"
-        className="v3-msg-act-btn"
-        title="将本条回复滚动至视口顶部"
-        onClick={onScrollToTop}
-      >
-        <ArrowUpIcon size={12} />
-        <span>滚到顶部</span>
-      </button>
-      {isTaskMode && onForkFromEvent && (
-        <button
-          type="button"
-          className={`v3-msg-act-btn ${forkConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
-          disabled={forking}
-          title="从此条回复分叉出独立 Worktree 新会话"
-          onClick={() => {
-            const runFork = async () => {
-              setForking(true);
-              try {
-                await onForkFromEvent(blockId);
-              } finally {
-                setForking(false);
+    <div
+      className={`v3-msg-actions assistant v5-icon-actions ${isLatest ? 'always-visible' : ''} ${isRevealed ? 'is-revealed' : ''}`}
+    >
+      <div className="v5-msg-act-group">
+        {text && (
+          <button
+            type="button"
+            className={`v3-msg-act-btn v5-icon-act ${copyState === 'ok' ? 'is-ok' : copyState === 'fail' ? 'is-fail' : ''}`}
+            data-tip={copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制回复'}
+            aria-label="复制本条回复"
+            onClick={async (e) => {
+              e.stopPropagation();
+              const ok = await copyTextToClipboard(text);
+              setCopyState(ok ? 'ok' : 'fail');
+              window.setTimeout(() => setCopyState('idle'), 1500);
+            }}
+          >
+            {copyState === 'ok' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+          </button>
+        )}
+        {text && onReply && (
+          <button
+            type="button"
+            className="v3-msg-act-btn v5-icon-act"
+            data-tip="引用回复"
+            aria-label="引用回复此条内容"
+            onClick={(e) => {
+              e.stopPropagation();
+              onReply(blockId, text);
+            }}
+          >
+            <ReplyIcon size={13} />
+          </button>
+        )}
+        {showSecondaryInline && isTaskMode && onForkFromEvent && (
+          <button
+            type="button"
+            className={`v3-msg-act-btn v5-icon-act ${forkConfirm.armed ? 'v3-inline-confirm-danger has-arm-label' : ''}`}
+            disabled={forking}
+            data-tip="从此条回复分叉新会话"
+            aria-label="从此条回复分叉出独立 Worktree 新会话"
+            onClick={(e) => {
+              e.stopPropagation();
+              const runFork = async () => {
+                setForking(true);
+                try {
+                  await onForkFromEvent(blockId);
+                } finally {
+                  setForking(false);
+                }
+              };
+              if (!isFinePointerDevice()) {
+                forkConfirm.trigger(runFork);
+              } else {
+                void runFork();
               }
-            };
-            if (!isFinePointerDevice()) {
-              forkConfirm.trigger(runFork);
-            } else {
-              void runFork();
-            }
-          }}
-        >
-          <GitForkIcon size={12} />
-          <span>{forking ? '分叉中…' : forkConfirm.armed ? '确认分叉？' : '从此分叉'}</span>
-        </button>
-      )}
+            }}
+          >
+            <GitForkIcon size={13} />
+            {forkConfirm.armed && <span className="v5-arm-micro">确认?</span>}
+          </button>
+        )}
+        {showSecondaryInline && (
+          <button
+            type="button"
+            className="v3-msg-act-btn v5-icon-act"
+            data-tip="滚动至本条顶部"
+            aria-label="将本条回复滚动至视口顶部"
+            onClick={(e) => {
+              e.stopPropagation();
+              onScrollToTop();
+            }}
+          >
+            <ArrowUpIcon size={13} />
+          </button>
+        )}
+        {isMobileTouch && (
+          <button
+            type="button"
+            className={`v3-msg-act-btn v5-icon-act ${mobileMoreOpen ? 'active' : ''}`}
+            aria-expanded={mobileMoreOpen}
+            aria-label="更多回复操作"
+            onClick={(e) => {
+              e.stopPropagation();
+              setMobileMoreOpen((v) => !v);
+            }}
+          >
+            <MoreHorizontalIcon size={13} />
+          </button>
+        )}
+      </div>
       {(turnDuration || dayTime) && (
-        <span className="v3-msg-act-meta mono" title={dayTime?.full}>
-          {turnDuration ? `用时 ${turnDuration}` : null}
+        <span className="v3-msg-act-meta mono" data-tip={dayTime?.full}>
+          {turnDuration ? `${turnDuration}` : null}
           {turnDuration && dayTime ? ' · ' : null}
           {dayTime?.short}
         </span>

@@ -522,6 +522,7 @@ const takeoverSchema = z.object({
   projectId: z.string().min(1).optional(),
   initialPrompt: z.string().max(200_000).optional(),
   targetHarness: z.enum(HARNESS_KINDS).optional(),
+  targetChannelId: z.string().max(80).nullable().optional(),
   model: z.string().max(120).optional(),
   effort: z.string().max(40).optional(),
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
@@ -2861,6 +2862,7 @@ export class ExternalSessionService {
       projectId?: string;
       initialPrompt?: string;
       targetHarness?: HarnessKind;
+      targetChannelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -2915,6 +2917,7 @@ export class ExternalSessionService {
       projectId?: string;
       initialPrompt?: string;
       targetHarness?: HarnessKind;
+      targetChannelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -2937,7 +2940,8 @@ export class ExternalSessionService {
     const sourceHarness = ext.harness as HarnessKind;
     const targetHarness: HarnessKind =
       opts.targetHarness && opts.targetHarness !== 'pty' ? opts.targetHarness : sourceHarness;
-    const isCrossHarness = targetHarness !== sourceHarness;
+    const targetChannelId = opts.targetChannelId?.trim() ? opts.targetChannelId.trim() : null;
+    const isCrossHarness = targetHarness !== sourceHarness || Boolean(targetChannelId);
 
     const defaultModels: Record<HarnessKind, { model: string; effort: string }> = {
       codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
@@ -2975,7 +2979,10 @@ export class ExternalSessionService {
       }
       const followUp = opts.initialPrompt?.trim();
       let sessionId = '';
-      if (isCrossHarness && existingTask.harness !== targetHarness) {
+      if (
+        isCrossHarness &&
+        (existingTask.harness !== targetHarness || (existingTask.channelId ?? null) !== targetChannelId)
+      ) {
         const [projRow] = await this.db
           .select()
           .from(projects)
@@ -3039,20 +3046,22 @@ export class ExternalSessionService {
 
         const newSession = await this.sessionService.startSessionForTask(existingTask, projRow, {
           harness: targetHarness,
+          channelId: targetChannelId,
           model: nextModel,
           effort: nextEffort,
           permissionLevel: opts.permissionLevel ?? (existingTask.permissionLevel as PermissionLevel),
           initialPrompt: handoffPrompt,
           attachments: opts.attachments,
-          resumeThreadId: handoff.resumeExternalThreadId,
+          resumeThreadId: targetChannelId ? undefined : handoff.resumeExternalThreadId,
           parentSessionId: prevSession?.id,
           handoffSummary: handoff.markdown,
         });
         await this.db
           .update(tasks)
           .set({
-            harness: targetHarness,
-            model: nextModel,
+            harness: newSession.harness,
+            channelId: targetChannelId,
+            model: newSession.model,
             effort: nextEffort,
             status: 'running',
             updatedAt: new Date(),
@@ -3289,6 +3298,7 @@ export class ExternalSessionService {
       worktreePath: targetCwd,
       baseBranch: project.defaultBranch || 'main',
       harness: targetHarness,
+      channelId: targetChannelId,
       model: chosenModel,
       effort: chosenEffort,
       permissionLevel: chosenPermission,
@@ -3368,6 +3378,7 @@ export class ExternalSessionService {
     try {
       sessionRow = await this.sessionService.startSessionForTask(taskRow, project, {
         harness: targetHarness,
+        channelId: targetChannelId,
         model: chosenModel,
         effort: chosenEffort,
         permissionLevel: chosenPermission,

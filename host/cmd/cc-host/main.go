@@ -22,6 +22,7 @@ import (
 	"cc-agent/host/internal/adapters/claude"
 	"cc-agent/host/internal/adapters/codex"
 	"cc-agent/host/internal/adapters/droid"
+	"cc-agent/host/internal/channels"
 	"cc-agent/host/internal/config"
 	"cc-agent/host/internal/github"
 	"cc-agent/host/internal/gitops"
@@ -36,7 +37,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.3.9"
+const HostVersion = "0.4.0"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -55,6 +56,9 @@ var HostCapabilities = []string{
 	"tool.structured",
 	"quota.codex_meta",
 	"session.release_lock",
+	"channels.custom",
+	"channels.bridge",
+	"channels.probe",
 }
 
 func main() {
@@ -435,6 +439,32 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 					})
 					_ = client.SendFrame(protocol.WSFrame{
 						Type:    protocol.WSFrameTypeModelsReport,
+						ID:      frame.ID,
+						TS:      time.Now().UTC().Format(time.RFC3339Nano),
+						Payload: raw,
+					})
+				}()
+			case protocol.WSFrameTypeChannelProbe:
+				go func() {
+					var cmd protocol.ChannelProbeCommand
+					var report protocol.ChannelProbeReportPayload
+					if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+						report = protocol.ChannelProbeReportPayload{
+							Ok:               false,
+							LatencyMs:        0,
+							DiscoveredModels: []protocol.ModelCatalogEntry{},
+							Error:            err.Error(),
+						}
+					} else {
+						report = channels.Probe(cmdCtx, cmd)
+						if cmdCtx.Err() != nil {
+							return
+						}
+					}
+					data, _ := json.Marshal(report)
+					raw, _ := json.Marshal(protocol.GitResponsePayload{Ok: true, Data: data})
+					_ = client.SendFrame(protocol.WSFrame{
+						Type:    protocol.WSFrameTypeChannelProbeReport,
 						ID:      frame.ID,
 						TS:      time.Now().UTC().Format(time.RFC3339Nano),
 						Payload: raw,

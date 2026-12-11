@@ -1,8 +1,14 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { CheckIcon, ChevronDownIcon, CloseIcon, RefreshIcon } from '../../../components/ui/icons';
-import type { HostItem, QuotaStateItem, StoredHarnessCatalogItem } from '../../../lib/api';
+import { CheckIcon, ChevronDownIcon, CloseIcon, RefreshIcon, SignalBarsIcon } from '../../../components/ui/icons';
+import { getEffortSignalLevel, HarnessBadge as V5HarnessBadge } from '../../../components/ui/IconFirst';
+import type {
+  HostItem,
+  ModelChannelItem,
+  QuotaStateItem,
+  StoredHarnessCatalogItem,
+} from '../../../lib/api';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
@@ -10,16 +16,31 @@ import {
   useBackDismiss,
   useIsMobileTouch,
 } from '../../../lib/mobileTouch';
-import { formatModelOptionLabel, resolveHarnessModels } from '../../../lib/modelCatalog';
-import { selectHostQuotasByHarness, type ResolvedQuotaDisplay } from '../../../lib/quotaDisplay';
+import {
+  formatModelOptionLabel,
+  resolveChannelModels,
+  resolveHarnessModels,
+} from '../../../lib/modelCatalog';
+import {
+  selectChannelQuotaDisplay,
+  selectHostQuotasByHarness,
+  type ResolvedQuotaDisplay,
+} from '../../../lib/quotaDisplay';
 
 export interface ParallelModelChoice {
   harness: HarnessKind;
+  channelId?: string | null;
   model: string;
   effort: string;
 }
 
+type BrowsedTarget =
+  | { kind: 'builtin'; harness: HarnessKind }
+  | { kind: 'channel'; channelId: string };
+
 const HARNESS_ORDER: HarnessKind[] = ['codex', 'claude', 'droid', 'antigravity'];
+const EMPTY_MODEL_CHANNELS: ModelChannelItem[] = [];
+const EMPTY_QUOTAS: QuotaStateItem[] = [];
 
 const HARNESS_SHORT: Record<HarnessKind, string> = {
   codex: 'Codex',
@@ -35,16 +56,25 @@ export interface ModelPickerProps {
   composerMode: 'task' | 'external' | 'new';
   activeHost: HostItem | null;
   modelCatalogs: StoredHarnessCatalogItem[];
+  modelChannels?: ModelChannelItem[];
   quotas?: QuotaStateItem[];
   modelsRefreshing?: boolean;
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
+  onProbeChannelModels?: (channelId: string) => Promise<void>;
+  onOpenChannelSettings?: () => void;
   effectiveHarness: HarnessKind;
+  effectiveChannelId?: string | null;
   effectiveModel: string;
   effectiveEffort: string;
   pendingCrossHarness: boolean;
   parallelChoices: ParallelModelChoice[];
   onChangeParallelChoices: (next: ParallelModelChoice[]) => void;
-  onSelectModel: (harness: HarnessKind, model: string, defaultEffort: string) => void;
+  onSelectModel: (
+    harness: HarnessKind,
+    model: string,
+    defaultEffort: string,
+    channelId?: string | null,
+  ) => void;
 }
 
 export function ModelPicker({
@@ -53,10 +83,14 @@ export function ModelPicker({
   composerMode,
   activeHost,
   modelCatalogs,
-  quotas = [],
+  modelChannels = EMPTY_MODEL_CHANNELS,
+  quotas = EMPTY_QUOTAS,
   modelsRefreshing = false,
   onRefreshModels,
+  onProbeChannelModels,
+  onOpenChannelSettings,
   effectiveHarness,
+  effectiveChannelId = null,
   effectiveModel,
   effectiveEffort,
   pendingCrossHarness,
@@ -64,7 +98,12 @@ export function ModelPicker({
   onChangeParallelChoices,
   onSelectModel,
 }: ModelPickerProps) {
-  const [browsedHarness, setBrowsedHarness] = useState<HarnessKind>(effectiveHarness);
+  const [browsedTarget, setBrowsedTarget] = useState<BrowsedTarget>(() =>
+    effectiveChannelId
+      ? { kind: 'channel', channelId: effectiveChannelId }
+      : { kind: 'builtin', harness: effectiveHarness },
+  );
+  const [channelProbing, setChannelProbing] = useState(false);
   const [query, setQuery] = useState('');
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [touchMultiMode, setTouchMultiMode] = useState(false);
@@ -78,10 +117,29 @@ export function ModelPicker({
 
   useBackDismiss(open && isMobileSheet, () => onOpenChange(false), 'model-picker-sheet');
 
-  // Keep browsed harness synced whenever popover opens; avoid forcing virtual keyboard on touch devices
+  const enabledChannels = useMemo(
+    () => modelChannels.filter((c) => c.enabled),
+    [modelChannels],
+  );
+
+  const hasEffectiveChannel = useMemo(
+    () => Boolean(effectiveChannelId && modelChannels.some((c) => c.id === effectiveChannelId)),
+    [effectiveChannelId, modelChannels],
+  );
+
+  // Keep browsed target synced whenever popover opens; avoid forcing virtual keyboard on touch devices
   useEffect(() => {
     if (!open) return;
-    setBrowsedHarness(effectiveHarness);
+    setBrowsedTarget((prev) => {
+      if (effectiveChannelId && hasEffectiveChannel) {
+        return prev.kind === 'channel' && prev.channelId === effectiveChannelId
+          ? prev
+          : { kind: 'channel', channelId: effectiveChannelId };
+      }
+      return prev.kind === 'builtin' && prev.harness === effectiveHarness
+        ? prev
+        : { kind: 'builtin', harness: effectiveHarness };
+    });
     setQuery('');
     setHighlightIdx(0);
 
@@ -102,7 +160,7 @@ export function ModelPicker({
       activeEl.blur();
     }
     return undefined;
-  }, [open, effectiveHarness, isMobileSheet]);
+  }, [open, effectiveHarness, effectiveChannelId, hasEffectiveChannel, isMobileSheet]);
 
   // Lock background timeline touch gestures while mobile model bottom sheet is open
   useEffect(() => {
@@ -159,16 +217,48 @@ export function ModelPicker({
 
   const availableHarnesses: HarnessKind[] = HARNESS_ORDER;
 
-  const browsedCatalog = useMemo(
+  const browsedChannel = useMemo(
     () =>
-      resolveHarnessModels(
-        modelCatalogs,
-        activeHost?.id,
-        browsedHarness,
-        browsedHarness === effectiveHarness ? effectiveModel : undefined,
-      ),
-    [modelCatalogs, activeHost?.id, browsedHarness, effectiveHarness, effectiveModel],
+      browsedTarget.kind === 'channel'
+        ? modelChannels.find((c) => c.id === browsedTarget.channelId) ?? null
+        : null,
+    [browsedTarget, modelChannels],
   );
+  const browsedChannelId: string | null = browsedChannel ? browsedChannel.id : null;
+  const browsedHarness: HarnessKind = browsedChannel
+    ? browsedChannel.carrierHarness
+    : browsedTarget.kind === 'builtin'
+      ? browsedTarget.harness
+      : effectiveHarness;
+  const browsedLabel = browsedChannel
+    ? browsedChannel.name
+    : (HARNESS_SHORT[browsedHarness] ?? browsedHarness);
+
+  const browsedCatalog = useMemo(() => {
+    const isCurrentContext =
+      (effectiveChannelId ?? null) === browsedChannelId && browsedHarness === effectiveHarness;
+    if (browsedChannel) {
+      return resolveChannelModels(
+        browsedChannel,
+        isCurrentContext ? effectiveModel : undefined,
+      );
+    }
+    return resolveHarnessModels(
+      modelCatalogs,
+      activeHost?.id,
+      browsedHarness,
+      isCurrentContext ? effectiveModel : undefined,
+    );
+  }, [
+    browsedChannel,
+    browsedChannelId,
+    modelCatalogs,
+    activeHost?.id,
+    browsedHarness,
+    effectiveHarness,
+    effectiveChannelId,
+    effectiveModel,
+  ]);
 
   const filteredModels = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -182,15 +272,27 @@ export function ModelPicker({
 
   useEffect(() => {
     setHighlightIdx(0);
-  }, [browsedHarness, query]);
+  }, [browsedHarness, browsedChannelId, query]);
 
   function resolveEffortFor(modelId: string): string {
     const efforts = browsedCatalog.effortsForModel(modelId);
     const meta = browsedCatalog.models.find((x) => x.id === modelId);
-    if (browsedHarness === effectiveHarness && efforts.includes(effectiveEffort)) {
+    if (
+      (effectiveChannelId ?? null) === browsedChannelId &&
+      browsedHarness === effectiveHarness &&
+      efforts.includes(effectiveEffort)
+    ) {
       return effectiveEffort;
     }
     return meta?.defaultEffort || efforts[0] || browsedCatalog.defaultEffort;
+  }
+
+  function emitSelect(harness: HarnessKind, modelId: string, effort: string, channelId?: string | null) {
+    if (channelId) {
+      onSelectModel(harness, modelId, effort, channelId);
+    } else {
+      onSelectModel(harness, modelId, effort);
+    }
   }
 
   function handlePickRow(modelId: string, shiftKey: boolean) {
@@ -201,21 +303,39 @@ export function ModelPicker({
       const baseList: ParallelModelChoice[] =
         parallelChoices.length > 0
           ? parallelChoices
-          : [{ harness: effectiveHarness, model: effectiveModel, effort: effectiveEffort }];
+          : [
+              {
+                harness: effectiveHarness,
+                ...(effectiveChannelId ? { channelId: effectiveChannelId } : {}),
+                model: effectiveModel,
+                effort: effectiveEffort,
+              },
+            ];
 
       const existsIdx = baseList.findIndex(
-        (c) => c.harness === browsedHarness && c.model === modelId,
+        (c) =>
+          (c.channelId ?? null) === browsedChannelId &&
+          c.harness === browsedHarness &&
+          c.model === modelId,
       );
       let next: ParallelModelChoice[];
       if (existsIdx >= 0) {
         next = baseList.filter((_, i) => i !== existsIdx);
       } else {
-        next = [...baseList, { harness: browsedHarness, model: modelId, effort }].slice(0, 6);
+        next = [
+          ...baseList,
+          {
+            harness: browsedHarness,
+            ...(browsedChannelId ? { channelId: browsedChannelId } : {}),
+            model: modelId,
+            effort,
+          },
+        ].slice(0, 6);
       }
       if (next.length <= 1) {
         onChangeParallelChoices([]);
         if (next.length === 1) {
-          onSelectModel(next[0]!.harness, next[0]!.model, next[0]!.effort);
+          emitSelect(next[0]!.harness, next[0]!.model, next[0]!.effort, next[0]!.channelId);
         }
       } else {
         onChangeParallelChoices(next);
@@ -227,7 +347,7 @@ export function ModelPicker({
     if (parallelChoices.length > 0) {
       onChangeParallelChoices([]);
     }
-    onSelectModel(browsedHarness, modelId, effort);
+    emitSelect(browsedHarness, modelId, effort, browsedChannelId);
     onOpenChange(false);
   }
 
@@ -242,12 +362,21 @@ export function ModelPicker({
   const getHarnessQuotaMeta = (h: HarnessKind): ResolvedQuotaDisplay | null =>
     quotaByHarness.get(h) ?? null;
 
-  const browsedQuota = getHarnessQuotaMeta(browsedHarness);
+  const browsedQuota = browsedChannel
+    ? selectChannelQuotaDisplay(quotas, browsedChannel.id, activeHost?.id)
+    : getHarnessQuotaMeta(browsedHarness);
+
+  const activeChannel = useMemo(
+    () => (effectiveChannelId ? modelChannels.find((c) => c.id === effectiveChannelId) ?? null : null),
+    [effectiveChannelId, modelChannels],
+  );
 
   const isMulti = composerMode === 'new' && parallelChoices.length > 1;
   const triggerLabel = isMulti
     ? `并行 ${parallelChoices.length} 个模型`
-    : `${HARNESS_SHORT[effectiveHarness] ?? effectiveHarness} · ${effectiveModel || '未安装'}`;
+    : activeChannel
+      ? `${activeChannel.name} · ${effectiveModel || '未配置'}`
+      : `${HARNESS_SHORT[effectiveHarness] ?? effectiveHarness} · ${effectiveModel || '未安装'}`;
 
   const popoverContent = open ? (
     <div
@@ -274,13 +403,13 @@ export function ModelPicker({
         </div>
       )}
       <div className="v3-model-popover-body">
-        {/* Left Harness Rail */}
-        <div ref={railRef} className="v3-model-rail" role="tablist" aria-label="选择执行器">
+        {/* Left Harness & Custom Channel Rail */}
+        <div ref={railRef} className="v3-model-rail" role="tablist" aria-label="选择执行器或模型渠道">
           {availableHarnesses.map((h) => {
             const countInMulti = isMulti
-              ? parallelChoices.filter((c) => c.harness === h).length
+              ? parallelChoices.filter((c) => !c.channelId && c.harness === h).length
               : 0;
-            const isSelectedRail = browsedHarness === h;
+            const isSelectedRail = browsedTarget.kind === 'builtin' && browsedTarget.harness === h;
             const qMeta = getHarnessQuotaMeta(h);
             const cliInfo = activeHost?.clis?.find((c) => c.kind === h);
             const notInstalled = Boolean(cliInfo && cliInfo.installed === false);
@@ -291,7 +420,7 @@ export function ModelPicker({
                 role="tab"
                 aria-selected={isSelectedRail}
                 className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''} ${notInstalled ? 'is-missing' : ''}`}
-                onClick={() => setBrowsedHarness(h)}
+                onClick={() => setBrowsedTarget({ kind: 'builtin', harness: h })}
               >
                 <span className="v3-model-rail-name">{HARNESS_SHORT[h]}</span>
                 <span className="v3-model-rail-tags">
@@ -316,6 +445,74 @@ export function ModelPicker({
               </button>
             );
           })}
+
+          {enabledChannels.length > 0 && (
+            <>
+              <div className="v3-model-rail-divider" aria-hidden="true">
+                自定义渠道
+              </div>
+              {enabledChannels.map((ch) => {
+                const countInMulti = isMulti
+                  ? parallelChoices.filter((c) => c.channelId === ch.id).length
+                  : 0;
+                const isSelectedRail =
+                  browsedTarget.kind === 'channel' && browsedTarget.channelId === ch.id;
+                const chQuota = selectChannelQuotaDisplay(quotas, ch.id, activeHost?.id);
+                const budgetPct = ch.usageSummary?.budgetUsedPercent ?? null;
+                const isExhausted =
+                  Boolean(chQuota?.exhausted) || ch.usageSummary?.status === 'exhausted';
+                const isWarn =
+                  !isExhausted &&
+                  (Boolean(chQuota?.warning) || ch.usageSummary?.status === 'warning');
+                const cliInfo = activeHost?.clis?.find((c) => c.kind === ch.carrierHarness);
+                const notInstalled = Boolean(cliInfo && cliInfo.installed === false);
+
+                return (
+                  <button
+                    key={`ch:${ch.id}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelectedRail}
+                    title={`${ch.name} · 承载 CLI: ${HARNESS_SHORT[ch.carrierHarness]} · ${ch.baseUrl}`}
+                    className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''} ${notInstalled ? 'is-missing' : ''}`}
+                    onClick={() => setBrowsedTarget({ kind: 'channel', channelId: ch.id })}
+                  >
+                    <span className="v3-model-rail-name">{ch.name}</span>
+                    <span className="v3-model-rail-tags">
+                      {countInMulti > 0 && (
+                        <span className="v3-model-rail-badge mono">{countInMulti}</span>
+                      )}
+                      {isExhausted ? (
+                        <span className="v3-model-quota-tag mono danger">已耗尽</span>
+                      ) : budgetPct !== null ? (
+                        <span className={`v3-model-quota-tag mono ${isWarn ? 'warn' : ''}`}>
+                          {Math.max(0, Math.round(100 - budgetPct))}%
+                        </span>
+                      ) : (
+                        <span className="v3-model-rail-carrier-tag mono">
+                          {HARNESS_SHORT[ch.carrierHarness]}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </>
+          )}
+
+          {onOpenChannelSettings && (
+            <button
+              type="button"
+              className="v3-model-rail-add-btn"
+              title="打开设置添加或管理自定义模型渠道"
+              onClick={() => {
+                onOpenChange(false);
+                onOpenChannelSettings();
+              }}
+            >
+              + 渠道设置
+            </button>
+          )}
         </div>
 
         {/* Right Search + Model List */}
@@ -326,7 +523,7 @@ export function ModelPicker({
               type="text"
               className="v3-model-search-input"
               value={query}
-              placeholder={`搜索 ${HARNESS_SHORT[browsedHarness]} 模型…`}
+              placeholder={`搜索 ${browsedLabel} 模型…`}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -351,48 +548,101 @@ export function ModelPicker({
                 }
               }}
             />
-            {onRefreshModels && (
-              <button
-                type="button"
-                className="cc-mini-btn"
-                disabled={modelsRefreshing}
-                title={`实时刷新 ${HARNESS_SHORT[browsedHarness]} 模型目录`}
-                aria-label="刷新实时模型列表"
-                onClick={() => void onRefreshModels(activeHost?.id, browsedHarness)}
-              >
-                <RefreshIcon size={12} className={modelsRefreshing ? 'v3-spin-icon' : ''} />
-              </button>
+            {browsedChannel ? (
+              onProbeChannelModels && (
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  disabled={channelProbing}
+                  title={`探测并刷新 ${browsedChannel.name} 的 /models 列表`}
+                  aria-label="探测自定义渠道模型列表"
+                  onClick={async () => {
+                    setChannelProbing(true);
+                    try {
+                      await onProbeChannelModels(browsedChannel.id);
+                    } finally {
+                      setChannelProbing(false);
+                    }
+                  }}
+                >
+                  <RefreshIcon size={12} className={channelProbing ? 'v3-spin-icon' : ''} />
+                </button>
+              )
+            ) : (
+              onRefreshModels && (
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  disabled={modelsRefreshing}
+                  title={`实时刷新 ${HARNESS_SHORT[browsedHarness]} 模型目录`}
+                  aria-label="刷新实时模型列表"
+                  onClick={() => void onRefreshModels(activeHost?.id, browsedHarness)}
+                >
+                  <RefreshIcon size={12} className={modelsRefreshing ? 'v3-spin-icon' : ''} />
+                </button>
+              )
             )}
           </div>
 
-          {browsedQuota && (browsedQuota.exhausted || browsedQuota.remainingPct !== null) && (
+          {browsedChannel ? (
             <div
-              className={`v3-model-quota-strip mono ${browsedQuota.exhausted ? 'danger' : browsedQuota.warning ? 'warn' : ''}`}
+              className={`v3-model-quota-strip mono ${
+                browsedQuota?.exhausted || browsedChannel.usageSummary?.status === 'exhausted'
+                  ? 'danger'
+                  : browsedQuota?.warning || browsedChannel.usageSummary?.status === 'warning'
+                    ? 'warn'
+                    : ''
+              }`}
             >
               <span>
-                {HARNESS_SHORT[browsedHarness]} {browsedQuota.windowLabel}：
-                {browsedQuota.exhausted
-                  ? '已耗尽（建议切换其他引擎）'
-                  : `剩余 ${browsedQuota.remainingPct}%${browsedQuota.usedPct !== null ? `（已用 ${browsedQuota.usedPct}%）` : ''}`}
+                承载 CLI：{HARNESS_SHORT[browsedChannel.carrierHarness]} ·{' '}
+                {browsedQuota?.exhausted
+                  ? '触发限流/额度不足'
+                  : browsedChannel.usageSummary?.budgetUsedPercent !== null &&
+                      browsedChannel.usageSummary?.budgetUsedPercent !== undefined
+                    ? `软预算剩余 ${Math.max(0, Math.round(100 - browsedChannel.usageSummary.budgetUsedPercent))}%`
+                    : `${browsedChannel.models.length} 个模型可用`}
               </span>
-              {browsedQuota.resetText && <span>{browsedQuota.resetText} 后重置</span>}
+              <span>{browsedChannel.wireProtocol.replace('openai_', '').replace('anthropic_', '')}</span>
             </div>
+          ) : (
+            browsedQuota &&
+            (browsedQuota.exhausted || browsedQuota.remainingPct !== null) && (
+              <div
+                className={`v3-model-quota-strip mono ${browsedQuota.exhausted ? 'danger' : browsedQuota.warning ? 'warn' : ''}`}
+              >
+                <span>
+                  {HARNESS_SHORT[browsedHarness]} {browsedQuota.windowLabel}：
+                  {browsedQuota.exhausted
+                    ? '已耗尽（建议切换其他引擎或自定义渠道）'
+                    : `剩余 ${browsedQuota.remainingPct}%${browsedQuota.usedPct !== null ? `（已用 ${browsedQuota.usedPct}%）` : ''}`}
+                </span>
+                {browsedQuota.resetText && <span>{browsedQuota.resetText} 后重置</span>}
+              </div>
+            )
           )}
 
           <div ref={listRef} className="v3-model-list" role="listbox" aria-label="模型列表">
             {filteredModels.length === 0 ? (
               <div className="v3-model-empty">
                 {browsedCatalog.models.length === 0
-                  ? `宿主机未安装 ${HARNESS_SHORT[browsedHarness]} CLI`
+                  ? browsedChannel
+                    ? `渠道「${browsedChannel.name}」暂未配置模型`
+                    : `宿主机未安装 ${HARNESS_SHORT[browsedHarness]} CLI`
                   : '无匹配模型'}
               </div>
             ) : (
               filteredModels.map((m, idx) => {
                 const isChecked = isMulti
                   ? parallelChoices.some(
-                      (c) => c.harness === browsedHarness && c.model === m.id,
+                      (c) =>
+                        (c.channelId ?? null) === browsedChannelId &&
+                        c.harness === browsedHarness &&
+                        c.model === m.id,
                     )
-                  : browsedHarness === effectiveHarness && m.id === effectiveModel;
+                  : (effectiveChannelId ?? null) === browsedChannelId &&
+                    browsedHarness === effectiveHarness &&
+                    m.id === effectiveModel;
                 return (
                   <button
                     key={m.id}
@@ -462,18 +712,23 @@ export function ModelPicker({
     <div ref={wrapRef} className="v3-model-picker-wrap">
       <button
         type="button"
-        className={`cc-inline-select v3-model-picker-trigger mono ${pendingCrossHarness ? 'v3-select-pending' : ''} ${isMulti ? 'is-multi' : ''}`}
+        className={`cc-inline-select v3-model-picker-trigger v5-model-pill mono ${pendingCrossHarness ? 'v3-select-pending' : ''} ${isMulti ? 'is-multi' : ''}`}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label="切换执行器与模型"
-        title={
+        data-tip={
           isMulti
-            ? `已多选：${parallelChoices.map((c) => `${HARNESS_SHORT[c.harness]}:${c.model}`).join(', ')}`
-            : `切换执行器与模型 (⌘⇧M 或 /model) · 当前 ${HARNESS_SHORT[effectiveHarness]} / ${effectiveModel}`
+            ? `已多选 ${parallelChoices.length} 个模型`
+            : `${activeChannel ? `${activeChannel.name} (${HARNESS_SHORT[effectiveHarness]})` : HARNESS_SHORT[effectiveHarness]} · ${effectiveModel} · 推理 ${effectiveEffort}`
         }
+        data-kbd="⌘⇧M"
         onClick={() => onOpenChange(!open)}
       >
+        <V5HarnessBadge harness={effectiveHarness} size="xs" />
         <span className="v3-model-trigger-text">{triggerLabel}</span>
+        {effectiveEffort && !isMulti && (
+          <SignalBarsIcon level={getEffortSignalLevel(effectiveEffort)} size={10} />
+        )}
         <span className="v3-model-trigger-caret" aria-hidden="true">
           <ChevronDownIcon size={11} />
         </span>

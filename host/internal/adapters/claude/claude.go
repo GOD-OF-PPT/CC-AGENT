@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"cc-agent/host/internal/adapters"
+	"cc-agent/host/internal/channels"
 	"cc-agent/host/internal/protocol"
 	"cc-agent/host/internal/redact"
 	"cc-agent/host/internal/rpc"
@@ -214,6 +215,7 @@ type claudeSession struct {
 	ctx              context.Context
 	bin              string
 	proc             *rpc.Process
+	launch           *channels.PreparedLaunch
 	params           adapters.StartParams
 	cb               adapters.SessionCallbacks
 	mu               sync.Mutex
@@ -230,9 +232,17 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		return nil, fmt.Errorf("claude binary not found: %w", err)
 	}
 
-	model := params.Model
-	if model == "" || strings.EqualFold(model, "opus-5.5") {
+	model := strings.TrimSpace(params.Model)
+	if params.Channel == nil && (model == "" || strings.EqualFold(model, "opus-5.5")) {
 		model = "opus"
+	}
+
+	launch, err := channels.PrepareLaunch(protocol.HarnessKindClaude, model, params.Channel)
+	if err != nil {
+		return nil, err
+	}
+	if launch.EffectiveModel != "" {
+		model = launch.EffectiveModel
 	}
 
 	args := []string{
@@ -245,12 +255,14 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		"--permission-mode", mapPermissionMode(params.PermissionLevel),
 		"--model", model,
 	}
+	args = append(args, launch.ExtraArgs...)
 	if params.ResumeThreadID != "" {
 		args = append(args, "--resume", params.ResumeThreadID)
 	}
 
-	proc, err := rpc.Start(ctx, params.WorktreePath, bin, args...)
+	proc, err := rpc.StartWithEnv(ctx, params.WorktreePath, launch.Env, bin, args...)
 	if err != nil {
+		_ = launch.Close()
 		return nil, err
 	}
 
@@ -258,6 +270,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		ctx:       ctx,
 		bin:       bin,
 		proc:      proc,
+		launch:    launch,
 		params:    params,
 		cb:        cb,
 		sessionID: params.ResumeThreadID,
@@ -271,6 +284,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	if strings.TrimSpace(params.InitialPrompt) != "" {
 		if err := s.Send(ctx, params.InitialPrompt, params.StagedFiles); err != nil {
 			_ = proc.Close()
+			_ = launch.Close()
 			return nil, err
 		}
 	}
@@ -312,7 +326,17 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 	isErrorEnvelope := env.Type == "error" || env.Type == "rate_limit_event" || (env.Type == "result" && env.IsError)
 	if isErrorEnvelope {
 		lowRaw := strings.ToLower(string(msg.Raw))
-		if strings.Contains(lowRaw, "rate_limit") || strings.Contains(lowRaw, "rate limit") || strings.Contains(lowRaw, "overloaded") || strings.Contains(lowRaw, "quota exceeded") || strings.Contains(lowRaw, "too many requests") || strings.Contains(lowRaw, "(429)") {
+		if strings.Contains(lowRaw, "rate_limit") ||
+			strings.Contains(lowRaw, "rate limit") ||
+			strings.Contains(lowRaw, "overloaded") ||
+			strings.Contains(lowRaw, "quota exceeded") ||
+			strings.Contains(lowRaw, "insufficient_quota") ||
+			strings.Contains(lowRaw, "credit balance is too low") ||
+			strings.Contains(lowRaw, "insufficient balance") ||
+			strings.Contains(lowRaw, "payment required") ||
+			strings.Contains(lowRaw, "status 402") ||
+			strings.Contains(lowRaw, "too many requests") ||
+			strings.Contains(lowRaw, "(429)") {
 			if s.cb.OnQuotaUpdate != nil {
 				s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
 					Harness:     protocol.HarnessKindClaude,
@@ -582,6 +606,16 @@ func (s *claudeSession) respawnForModelLocked() error {
 		return nil
 	}
 	oldProc := s.proc
+	oldLaunch := s.launch
+
+	nextLaunch, err := channels.PrepareLaunch(protocol.HarnessKindClaude, s.model, s.params.Channel)
+	if err != nil {
+		return err
+	}
+	if nextLaunch.EffectiveModel != "" {
+		s.model = nextLaunch.EffectiveModel
+	}
+
 	args := []string{
 		"-p",
 		"--verbose",
@@ -591,17 +625,28 @@ func (s *claudeSession) respawnForModelLocked() error {
 		"--permission-prompt-tool", "stdio",
 		"--permission-mode", mapPermissionMode(s.permLevel),
 		"--model", s.model,
-		"--resume", s.sessionID,
 	}
-	nextProc, err := rpc.Start(s.ctx, s.params.WorktreePath, s.bin, args...)
+	args = append(args, nextLaunch.ExtraArgs...)
+	args = append(args, "--resume", s.sessionID)
+
+	nextProc, err := rpc.StartWithEnv(s.ctx, s.params.WorktreePath, nextLaunch.Env, s.bin, args...)
 	if err != nil {
+		_ = nextLaunch.Close()
 		return err
 	}
 	nextProc.SetLineHandler(s.handleLine)
 	s.proc = nextProc
+	s.launch = nextLaunch
 	s.reloadOnNextTurn = false
 	if oldProc != nil {
-		go func() { _ = oldProc.Close() }()
+		go func() {
+			_ = oldProc.Close()
+			if oldLaunch != nil {
+				_ = oldLaunch.Close()
+			}
+		}()
+	} else if oldLaunch != nil {
+		_ = oldLaunch.Close()
 	}
 	return nil
 }
@@ -651,10 +696,17 @@ func (s *claudeSession) Interrupt(_ context.Context) error {
 }
 
 func (s *claudeSession) SetModel(model, effort string) error {
+	return s.SetModelWithChannel(model, effort, s.params.Channel)
+}
+
+func (s *claudeSession) SetModelWithChannel(model, effort string, ch *protocol.RuntimeChannelConfig) error {
 	s.mu.Lock()
+	if ch != nil {
+		s.params.Channel = ch
+	}
 	if model != "" {
 		norm := strings.TrimSpace(model)
-		if strings.EqualFold(norm, "opus-5.5") {
+		if s.params.Channel == nil && strings.EqualFold(norm, "opus-5.5") {
 			norm = "opus"
 		}
 		if norm != s.model {
@@ -687,9 +739,15 @@ func (s *claudeSession) ExternalThreadID() string {
 func (s *claudeSession) Close() error {
 	s.mu.Lock()
 	proc := s.proc
+	launch := s.launch
+	s.launch = nil
 	s.mu.Unlock()
-	if proc == nil {
-		return nil
+	var err error
+	if proc != nil {
+		err = proc.Close()
 	}
-	return proc.Close()
+	if launch != nil {
+		_ = launch.Close()
+	}
+	return err
 }

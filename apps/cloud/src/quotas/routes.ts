@@ -14,6 +14,7 @@ import { evaluateSharedQuotaProtection } from '../workflows/engine.js';
 
 export interface ModelGroupMember {
   harness: string;
+  channelId?: string | null;
   model: string;
   effort: string;
 }
@@ -79,6 +80,9 @@ export function isBogusPassiveQuotaDetail(detail: unknown): boolean {
 
 export function normalizeQuotaModelKey(harness: string, modelKey: string): string {
   const trimmed = (modelKey ?? '').trim();
+  if (trimmed.toLowerCase().startsWith('channel:')) {
+    return trimmed;
+  }
   if (harness === 'codex') {
     const low = trimmed.toLowerCase();
     if (!low || low === 'gpt-6.2-sol' || low === 'codex' || low === 'codex-account' || low === 'account') {
@@ -618,6 +622,7 @@ const updateGroupSchema = z.object({
     .array(
       z.object({
         harness: z.string().min(1),
+        channelId: z.string().max(80).nullable().optional(),
         model: z.string().min(1),
         effort: z.string().default('high'),
       }),

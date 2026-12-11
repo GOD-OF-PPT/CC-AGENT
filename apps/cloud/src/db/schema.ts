@@ -174,6 +174,7 @@ export const tasks = pgTable(
     worktreePath: text('worktree_path'),
     baseBranch: text('base_branch').notNull().default('main'),
     harness: text('harness').notNull().default('codex'),
+    channelId: text('channel_id'),
     model: text('model').notNull().default('gpt-6.2-sol'),
     effort: text('effort').notNull().default('xhigh'),
     permissionLevel: text('permission_level').notNull().default('auto_in_worktree'),
@@ -186,6 +187,7 @@ export const tasks = pgTable(
     autoSwitchEnabled: boolean('auto_switch_enabled').notNull().default(false),
     safeReturnEnabled: boolean('safe_return_enabled').notNull().default(false),
     originalHarness: text('original_harness'),
+    originalChannelId: text('original_channel_id'),
     originalModel: text('original_model'),
     imageBudgetLimit: integer('image_budget_limit'),
     parentTaskId: text('parent_task_id'),
@@ -219,6 +221,7 @@ export const sessions = pgTable(
       .notNull()
       .references(() => hosts.id, { onDelete: 'cascade' }),
     harness: text('harness').notNull(),
+    channelId: text('channel_id'),
     role: text('role'),
     model: text('model').notNull().default(''),
     effort: text('effort').notNull().default(''),
@@ -373,6 +376,8 @@ export const executorSwitches = pgTable(
     toSessionId: text('to_session_id'),
     fromHarness: text('from_harness').notNull(),
     toHarness: text('to_harness').notNull(),
+    fromChannelId: text('from_channel_id'),
+    toChannelId: text('to_channel_id'),
     reason: text('reason').notNull(),
     handoffMarkdown: text('handoff_markdown').notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -449,6 +454,7 @@ export const stepRuns = pgTable(
     stepName: text('step_name').notNull(),
     sessionId: text('session_id'),
     harness: text('harness').notNull(),
+    channelId: text('channel_id'),
     role: text('role'),
     model: text('model').notNull().default(''),
     status: text('status').notNull().default('running'),
@@ -478,6 +484,7 @@ export const automations = pgTable(
     workflowId: text('workflow_id'),
     prompt: text('prompt').notNull().default(''),
     harness: text('harness').notNull().default('codex'),
+    channelId: text('channel_id'),
     model: text('model').notNull().default('gpt-6.2-sol'),
     effort: text('effort').notNull().default('high'),
     offlinePolicy: text('offline_policy').notNull().default('queue'),
@@ -613,6 +620,59 @@ export const threadCheckpoints = pgTable(
   ],
 );
 
+export interface ChannelModelDef {
+  id: string;
+  displayName?: string;
+  efforts?: string[];
+  defaultEffort?: string;
+  supportsImageInput?: boolean;
+  contextWindowTokens?: number;
+  inputPricePer1M?: number;
+  outputPricePer1M?: number;
+  isDefault?: boolean;
+}
+
+export interface ChannelSlotMappingDef {
+  defaultModel?: string;
+  opusModel?: string;
+  sonnetModel?: string;
+  haikuModel?: string;
+  smallFastModel?: string;
+}
+
+export interface ChannelBudgetDef {
+  period?: 'daily' | 'weekly' | 'monthly' | 'total';
+  maxTokens?: number | null;
+  maxCostUsd?: number | null;
+  warnAtPercent?: number;
+  autoSwitchOnExceed?: boolean;
+}
+
+export const modelChannels = pgTable('model_channels', {
+  id: text('id').primaryKey(),
+  slug: text('slug').notNull().unique(),
+  name: text('name').notNull(),
+  enabled: boolean('enabled').notNull().default(true),
+  wireProtocol: text('wire_protocol').notNull(), // 'anthropic_messages' | 'openai_responses' | 'openai_chat_completions'
+  carrierHarness: text('carrier_harness').notNull(), // 'claude' | 'codex' | 'droid'
+  authMode: text('auth_mode').notNull().default('bearer'), // 'bearer' | 'x_api_key' | 'none'
+  baseUrl: text('base_url').notNull(),
+  apiKeyEnc: text('api_key_enc'),
+  apiKeyMasked: text('api_key_masked').notNull().default(''),
+  customHeadersEnc: text('custom_headers_enc'),
+  customHeaderKeysJson: jsonb('custom_header_keys_json').$type<string[]>().notNull().default([]),
+  modelsJson: jsonb('models_json').$type<ChannelModelDef[]>().notNull().default([]),
+  slotMappingJson: jsonb('slot_mapping_json').$type<ChannelSlotMappingDef>().notNull().default({}),
+  budgetJson: jsonb('budget_json').$type<ChannelBudgetDef>().notNull().default({}),
+  maxOutputTokens: integer('max_output_tokens'),
+  sortOrder: integer('sort_order').notNull().default(0),
+  lastProbedAt: timestamp('last_probed_at', { withTimezone: true }),
+  lastProbeOk: boolean('last_probe_ok'),
+  lastProbeError: text('last_probe_error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const schema = {
   users,
   credentials,
@@ -630,6 +690,7 @@ export const schema = {
   approvals,
   pushSubscriptions,
   modelCatalogs,
+  modelChannels,
   modelGroups,
   quotaStates,
   executorSwitches,
@@ -662,4 +723,5 @@ export type SupervisorNoteRow = typeof supervisorNotes.$inferSelect;
 export type ThreadQueueItemRow = typeof threadQueueItems.$inferSelect;
 export type HostSkillsCatalogRow = typeof hostSkillsCatalog.$inferSelect;
 export type ThreadCheckpointRow = typeof threadCheckpoints.$inferSelect;
+export type ModelChannelRow = typeof modelChannels.$inferSelect;
 export { integer };

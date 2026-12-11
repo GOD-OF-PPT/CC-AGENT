@@ -1,5 +1,5 @@
 import type { CanonicalToolEventPayload, HarnessKind, ModelCatalogEntry } from '@cc-agent/protocol';
-import type { StoredHarnessCatalogItem } from './api';
+import type { ModelChannelItem, StoredHarnessCatalogItem } from './api';
 
 export const EMERGENCY_BASELINES: Record<HarnessKind, { model: string; effort: string }> = {
   codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
@@ -99,6 +99,69 @@ export function resolveHarnessModels(
   return {
     installed,
     source,
+    models: rawModels,
+    defaultModel,
+    defaultEffort,
+    effortsForModel,
+  };
+}
+
+export function resolveChannelModels(
+  channel: ModelChannelItem | null | undefined,
+  currentModel?: string,
+): ResolvedHarnessModels {
+  if (!channel) {
+    return {
+      installed: false,
+      source: 'custom_channel',
+      models: [],
+      defaultModel: '',
+      defaultEffort: 'high',
+      effortsForModel: () => ['low', 'medium', 'high', 'xhigh'],
+    };
+  }
+
+  const baseline = EMERGENCY_BASELINES[channel.carrierHarness] ?? EMERGENCY_BASELINES.claude;
+  const rawModels: ModelCatalogEntry[] = (channel.models ?? []).map((m) => ({
+    id: m.id,
+    displayName: m.displayName || m.id,
+    efforts: m.efforts && m.efforts.length > 0 ? m.efforts : ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: m.defaultEffort || baseline.effort,
+    supportsImageInput: m.supportsImageInput,
+    isDefault: m.isDefault,
+  }));
+
+  if (currentModel && currentModel.trim() && !rawModels.some((m) => m.id === currentModel)) {
+    rawModels.unshift({
+      id: currentModel,
+      displayName: currentModel,
+      efforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultEffort: baseline.effort,
+    });
+  }
+
+  const slotDefault = channel.slotMapping?.defaultModel?.trim();
+  const defaultModel =
+    (slotDefault && rawModels.some((m) => m.id === slotDefault) ? slotDefault : '') ||
+    rawModels.find((m) => m.isDefault)?.id ||
+    rawModels[0]?.id ||
+    slotDefault ||
+    '';
+
+  const defaultEffort =
+    rawModels.find((m) => m.id === defaultModel)?.defaultEffort || baseline.effort;
+
+  const effortsForModel = (modelId: string): string[] => {
+    const hit = rawModels.find((m) => m.id === modelId);
+    if (hit?.efforts && hit.efforts.length > 0) {
+      return hit.efforts;
+    }
+    return ['low', 'medium', 'high', 'xhigh'];
+  };
+
+  return {
+    installed: Boolean(channel.enabled),
+    source: 'custom_channel',
     models: rawModels,
     defaultModel,
     defaultEffort,

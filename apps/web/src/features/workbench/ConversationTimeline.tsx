@@ -39,7 +39,7 @@ import {
   normalizeLiveToolEvent,
 } from '../../lib/modelCatalog';
 import type { CloudWSClient } from '../../lib/ws';
-import { copyTextToClipboard } from '../../lib/mobileTouch';
+import { copyTextToClipboard, useIsMobileTouch } from '../../lib/mobileTouch';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
 import { AssistantMessageActions, UserMessageActions } from './timeline/MessageActions';
 import { MessageRail, type MessageRailItem } from './timeline/MessageRail';
@@ -1844,8 +1844,25 @@ export function ConversationTimeline({
   const isFollowingRef = useRef(isFollowing);
   isFollowingRef.current = isFollowing;
 
-  // Reset pagination locks when switching threads and mark initial scroll settled once content mounts
+  const isMobileTouch = useIsMobileTouch();
+  const [tappedActionBlockId, setTappedActionBlockId] = useState<string | null>(null);
+
+  const handleToggleMobileMessageActions = useCallback(
+    (blockId: string, target: EventTarget | null) => {
+      if (!isMobileTouch) return;
+      if (typeof window !== 'undefined' && window.getSelection()?.toString().trim()) return;
+      const el = target instanceof Element ? target : null;
+      if (el?.closest('a, button, input, textarea, select, pre, code, .v3-msg-actions, .cc-msg-img-card')) {
+        return;
+      }
+      setTappedActionBlockId((cur) => (cur === blockId ? null : blockId));
+    },
+    [isMobileTouch],
+  );
+
+  // Reset pagination locks & mobile tap reveal when switching threads
   useEffect(() => {
+    setTappedActionBlockId(null);
     hasSettledThreadRef.current = false;
     prependSnapshotRef.current = null;
     suspendFollowRef.current = false;
@@ -2484,9 +2501,11 @@ export function ConversationTimeline({
                   );
                 }
 
+                const userActionsRevealed = tappedActionBlockId === block.id;
                 return (
                   <div
-                    className={`v3-msg-user-wrap ${block.isDelegated ? 'delegated' : ''}`}
+                    className={`v3-msg-user-wrap ${block.isDelegated ? 'delegated' : ''} ${userActionsRevealed ? 'is-tap-revealed' : ''}`}
+                    onClick={(e) => handleToggleMobileMessageActions(block.id, e.target)}
                   >
                     <article
                       data-block-id={block.id}
@@ -2654,6 +2673,7 @@ export function ConversationTimeline({
                         taskMode={taskMode}
                         isRunning={isRunning}
                         checkpoints={checkpoints}
+                        isRevealed={userActionsRevealed}
                         onReply={onReplyMessage}
                         onRewindAndEdit={onRewindAndEdit}
                       />
@@ -2669,11 +2689,13 @@ export function ConversationTimeline({
 
               const isCommentary = block.phase === 'commentary';
               const isStreamingTail = isRunning && block.id === latestAssistantBlockId;
+              const assistantActionsRevealed = tappedActionBlockId === block.id;
 
               return (
                 <article
                   data-block-id={block.id}
-                  className={`v3-msg-assistant ${isCommentary ? 'is-commentary' : ''}`}
+                  className={`v3-msg-assistant ${isCommentary ? 'is-commentary' : ''} ${assistantActionsRevealed ? 'is-tap-revealed' : ''}`}
+                  onClick={(e) => handleToggleMobileMessageActions(block.id, e.target)}
                 >
                   {block.modelSwitchedFrom && (
                     <div className="v3-model-switch-pill">
@@ -2713,6 +2735,8 @@ export function ConversationTimeline({
                       text={block.text}
                       isLatest={block.id === latestAssistantBlockId}
                       isTaskMode={isTaskMode}
+                      isRevealed={assistantActionsRevealed}
+                      isMobileTouch={isMobileTouch}
                       dayTime={dayTime}
                       turnDuration={block.turnDuration}
                       onReply={onReplyMessage}

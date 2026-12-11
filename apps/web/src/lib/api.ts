@@ -1,6 +1,10 @@
 import type {
   ApprovalDecisionKind,
   CanonicalToolEventPayload,
+  ChannelAuthMode,
+  ChannelHeaderEntry,
+  ChannelProbeReportPayload,
+  ChannelWireProtocol,
   CLIProbeInfo,
   ComposerChipPayload,
   GitBranchItem,
@@ -346,10 +350,11 @@ export interface RoleBindingItem {
   role: StandardRole;
   label: string;
   harness: HarnessKind;
+  channelId?: string | null;
   model: string;
   effort: string;
   permissionLevel: PermissionLevel;
-  fallbacks: Array<{ harness: HarnessKind; model: string; effort?: string }>;
+  fallbacks: Array<{ harness: HarnessKind; channelId?: string | null; model: string; effort?: string }>;
 }
 
 export interface TeamTemplateItem {
@@ -375,6 +380,8 @@ export interface TaskItem {
   worktreePath: string | null;
   baseBranch: string;
   harness: HarnessKind;
+  channelId?: string | null;
+  originalChannelId?: string | null;
   model: string;
   effort: string;
   permissionLevel: PermissionLevel;
@@ -454,6 +461,7 @@ export interface TaskDetailResponse {
     id: string;
     harness: HarnessKind;
     role?: string | null;
+    channelId?: string | null;
     model: string;
     effort: string;
     status: string;
@@ -503,6 +511,8 @@ export interface TaskDetailResponse {
     id: string;
     fromHarness: HarnessKind;
     toHarness: HarnessKind;
+    fromChannelId?: string | null;
+    toChannelId?: string | null;
     reason: string;
     handoffMarkdown: string;
     createdAt: string;
@@ -631,6 +641,7 @@ export const tasksApi = {
     mode?: WorktreeMode;
     baseBranch?: string;
     harness?: HarnessKind;
+    channelId?: string | null;
     model?: string;
     effort?: string;
     permissionLevel?: PermissionLevel;
@@ -669,6 +680,7 @@ export const tasksApi = {
       chips?: ComposerChipItem[];
       dispatchMode?: 'auto' | 'queue' | 'steer';
       targetHarness?: HarnessKind;
+      targetChannelId?: string | null;
       targetModel?: string;
       targetEffort?: string;
       collaborationMode?: 'plan' | 'default';
@@ -691,6 +703,7 @@ export const tasksApi = {
         ...(options?.chips && options.chips.length > 0 ? { chips: options.chips } : {}),
         ...(options?.dispatchMode ? { dispatchMode: options.dispatchMode } : {}),
         ...(options?.targetHarness ? { targetHarness: options.targetHarness } : {}),
+        ...(options?.targetChannelId !== undefined ? { targetChannelId: options.targetChannelId } : {}),
         ...(options?.targetModel ? { targetModel: options.targetModel } : {}),
         ...(options?.targetEffort ? { targetEffort: options.targetEffort } : {}),
         ...(options?.collaborationMode ? { collaborationMode: options.collaborationMode } : {}),
@@ -791,6 +804,7 @@ export const tasksApi = {
     patch: {
       title?: string;
       harness?: HarnessKind;
+      channelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -902,7 +916,16 @@ export const tasksApi = {
       body: JSON.stringify(payload),
     });
   },
-  switchExecutor(id: string, payload: { targetHarness: HarnessKind; targetModel?: string; targetEffort?: string; reason?: string }) {
+  switchExecutor(
+    id: string,
+    payload: {
+      targetHarness: HarnessKind;
+      targetChannelId?: string | null;
+      targetModel?: string;
+      targetEffort?: string;
+      reason?: string;
+    },
+  ) {
     return apiFetch<{ ok: true; sessionId: string; handoffPath: string }>(
       `/api/tasks/${encodeURIComponent(id)}/switch-executor`,
       {
@@ -1167,7 +1190,7 @@ export interface ModelGroupItem {
   slug: string;
   name: string;
   kind: 'equivalence' | 'fallback_chain';
-  members: Array<{ harness: HarnessKind; model: string; effort: string }>;
+  members: Array<{ harness: HarnessKind; channelId?: string | null; model: string; effort: string }>;
 }
 
 export const quotasApi = {
@@ -1198,7 +1221,140 @@ export interface StoredHarnessCatalogItem extends HarnessModelCatalog {
   updatedAt: string;
 }
 
-export type { CanonicalToolEventPayload, ModelCatalogEntry };
+export type {
+  CanonicalToolEventPayload,
+  ChannelAuthMode,
+  ChannelHeaderEntry,
+  ChannelProbeReportPayload,
+  ChannelWireProtocol,
+  ModelCatalogEntry,
+};
+
+export type CarrierHarnessKind = 'claude' | 'codex' | 'droid';
+
+export interface ChannelModelDef {
+  id: string;
+  displayName?: string;
+  efforts?: string[];
+  defaultEffort?: string;
+  supportsImageInput?: boolean;
+  contextWindowTokens?: number;
+  inputPricePer1M?: number;
+  outputPricePer1M?: number;
+  isDefault?: boolean;
+}
+
+export interface ChannelSlotMappingDef {
+  defaultModel?: string;
+  opusModel?: string;
+  sonnetModel?: string;
+  haikuModel?: string;
+  smallFastModel?: string;
+}
+
+export interface ChannelBudgetDef {
+  period?: 'daily' | 'weekly' | 'monthly' | 'total';
+  maxTokens?: number | null;
+  maxCostUsd?: number | null;
+  warnAtPercent?: number;
+  autoSwitchOnExceed?: boolean;
+}
+
+export interface ModelChannelItem {
+  id: string;
+  slug: string;
+  name: string;
+  enabled: boolean;
+  wireProtocol: ChannelWireProtocol;
+  carrierHarness: CarrierHarnessKind;
+  authMode: ChannelAuthMode;
+  baseUrl: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  customHeaderKeys: string[];
+  models: ChannelModelDef[];
+  slotMapping: ChannelSlotMappingDef;
+  budget: ChannelBudgetDef;
+  maxOutputTokens: number | null;
+  sortOrder: number;
+  lastProbedAt: string | null;
+  lastProbeOk: boolean | null;
+  lastProbeError: string | null;
+  createdAt: string;
+  updatedAt: string;
+  usageSummary: {
+    period: 'daily' | 'weekly' | 'monthly' | 'total';
+    sessions: number;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    budgetUsedPercent: number | null;
+    status: 'normal' | 'warning' | 'exhausted';
+  };
+}
+
+export interface ModelChannelInput {
+  name: string;
+  slug?: string;
+  enabled?: boolean;
+  wireProtocol: ChannelWireProtocol;
+  carrierHarness: CarrierHarnessKind;
+  authMode?: ChannelAuthMode;
+  baseUrl: string;
+  apiKey?: string | null;
+  customHeaders?: ChannelHeaderEntry[];
+  models?: ChannelModelDef[];
+  slotMapping?: ChannelSlotMappingDef;
+  budget?: ChannelBudgetDef;
+  maxOutputTokens?: number | null;
+  sortOrder?: number;
+}
+
+export interface ChannelProbeRequest {
+  channelId?: string;
+  preferredHostId?: string | null;
+  wireProtocol?: ChannelWireProtocol;
+  authMode?: ChannelAuthMode;
+  baseUrl?: string;
+  apiKey?: string;
+  customHeaders?: ChannelHeaderEntry[];
+  testModel?: string;
+  verifyInference?: boolean;
+}
+
+export type ChannelProbeResult = ChannelProbeReportPayload & {
+  executedVia: string;
+};
+
+export const modelChannelsApi = {
+  list() {
+    return apiFetch<{ items: ModelChannelItem[] }>('/api/model-channels');
+  },
+  create(payload: ModelChannelInput) {
+    return apiFetch<ModelChannelItem>('/api/model-channels', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  update(id: string, patch: Partial<ModelChannelInput>) {
+    return apiFetch<ModelChannelItem>(`/api/model-channels/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  },
+  remove(id: string) {
+    return apiFetch<{ ok: true; id: string }>(`/api/model-channels/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+  probe(payload: ChannelProbeRequest) {
+    return apiFetch<ChannelProbeResult>('/api/model-channels/probe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+};
 
 export const modelsApi = {
   list(hostId?: string) {
@@ -1319,6 +1475,7 @@ export const externalApi = {
       projectId?: string;
       initialPrompt?: string;
       targetHarness?: HarnessKind;
+      targetChannelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -1401,6 +1558,7 @@ export const githubApi = {
       url?: string;
       comments?: Array<{ author?: string; body: string }>;
       harness?: HarnessKind;
+      channelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -1434,6 +1592,7 @@ export const githubApi = {
       baseRefName?: string;
       comments: Array<{ id?: string; author?: string; path?: string; line?: number; body: string }>;
       harness?: HarnessKind;
+      channelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
@@ -1450,6 +1609,7 @@ export interface WorkflowStepDef {
   name: string;
   role?: string;
   harness: HarnessKind;
+  channelId?: string | null;
   model: string;
   effort: string;
   permissionLevel: PermissionLevel;
@@ -1486,6 +1646,12 @@ export const workflowsApi = {
   list() {
     return apiFetch<{ items: WorkflowItem[] }>('/api/workflows');
   },
+  create(payload: { slug: string; name: string; description?: string; steps: WorkflowStepDef[] }) {
+    return apiFetch<WorkflowItem>('/api/workflows', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
   run(
     workflowId: string,
     payload: {
@@ -1517,6 +1683,7 @@ export interface AutomationItem {
   workflowId: string | null;
   prompt: string;
   harness: HarnessKind;
+  channelId?: string | null;
   model: string;
   effort: string;
   offlinePolicy: 'queue' | 'skip';
@@ -1543,6 +1710,18 @@ export interface UsageSummaryResponse {
     rateLimits: number;
     imageCalls: number;
   }>;
+  byChannel?: Array<{
+    channelId: string;
+    channelName: string;
+    carrierHarness: string;
+    wireProtocol: string;
+    sessions: number;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    rateLimits: number;
+  }>;
 }
 
 export const automationsApi = {
@@ -1558,6 +1737,9 @@ export const automationsApi = {
     cronExpr: string;
     prompt: string;
     harness?: HarnessKind;
+    channelId?: string | null;
+    model?: string;
+    effort?: string;
     offlinePolicy?: 'queue' | 'skip';
   }) {
     return apiFetch<AutomationItem>('/api/automations', {

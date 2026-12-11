@@ -12,12 +12,14 @@ import {
   projectsApi,
   type AuthUser,
   type HostItem,
+  type ModelChannelItem,
   type ProjectItem,
   type QuotaStateItem,
   type StoredHarnessCatalogItem,
   type WorktreeConfigInspectionItem,
 } from '../../lib/api';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
+import { ModelChannelsPanel } from '../channels/ModelChannelsPanel';
 import { AddToHomeScreenGuide } from '../pwa/AddToHomeScreenGuide';
 import { QuotaPage } from '../quotas/QuotaPage';
 import { SettingsPage } from '../settings/SettingsPage';
@@ -34,6 +36,7 @@ export interface SettingsModalProps {
   quotas?: QuotaStateItem[];
   projects?: ProjectItem[];
   modelCatalogs: StoredHarnessCatalogItem[];
+  modelChannels?: ModelChannelItem[];
   modelsRefreshing: boolean;
   wsSnapshot: WsPhaseSnapshot;
   theme: 'dark' | 'light';
@@ -42,6 +45,7 @@ export interface SettingsModalProps {
   onForceReconnectWs: () => void;
   onRefreshHosts: () => Promise<void>;
   onRefreshModels: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
+  onRefreshChannels?: () => Promise<void> | void;
   onUserUpdated: (user: AuthUser) => void;
   onToggleTheme: () => void;
   onSelectThemePreset?: (preset: ThemePreset) => void;
@@ -65,6 +69,7 @@ export function SettingsModal({
   quotas,
   projects = [],
   modelCatalogs,
+  modelChannels = [],
   modelsRefreshing,
   wsSnapshot,
   theme,
@@ -73,6 +78,7 @@ export function SettingsModal({
   onForceReconnectWs,
   onRefreshHosts,
   onRefreshModels,
+  onRefreshChannels,
   onUserUpdated,
   onToggleTheme,
   onSelectThemePreset,
@@ -148,7 +154,7 @@ export function SettingsModal({
             {(
               [
                 ['hosts', '宿主机与连接自愈'],
-                ['models', '引擎与实时模型目录'],
+                ['models', '模型渠道与实时目录'],
                 ['quotas', '配额与用量监控'],
                 ['security', '安全认证与审计'],
                 ['appearance', '外观、PWA 与快捷键'],
@@ -305,6 +311,12 @@ export function SettingsModal({
 
             {tab === 'models' && (
               <div>
+                <ModelChannelsPanel
+                  hosts={hosts}
+                  channels={modelChannels}
+                  onChanged={() => onRefreshChannels?.()}
+                />
+
                 <div
                   style={{
                     display: 'flex',
@@ -365,7 +377,14 @@ export function SettingsModal({
               </div>
             )}
 
-            {tab === 'quotas' && <QuotaPage hosts={hosts} liveQuotas={quotas} />}
+            {tab === 'quotas' && (
+              <QuotaPage
+                hosts={hosts}
+                liveQuotas={quotas}
+                modelChannels={modelChannels}
+                modelCatalogs={modelCatalogs}
+              />
+            )}
 
             {tab === 'security' && (
               <SettingsPage

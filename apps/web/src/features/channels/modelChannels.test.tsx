@@ -1,0 +1,314 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { HostItem, ModelChannelItem, QuotaStateItem } from '../../lib/api';
+import { selectChannelQuotaDisplay, selectHostQuotasByHarness } from '../../lib/quotaDisplay';
+import { ModelPicker } from '../workbench/composer/ModelPicker';
+import { describeChannelRouting, ModelChannelsPanel } from './ModelChannelsPanel';
+
+const NOW_ISO = '2026-12-11T01:00:00.000Z';
+
+const SAMPLE_HOST: HostItem = {
+  id: 'hst_mac',
+  name: 'MacStudio',
+  os: 'darwin',
+  arch: 'arm64',
+  version: '0.4.0',
+  capabilities: ['channels.custom', 'channels.bridge', 'channels.probe'],
+  online: true,
+  lastSeenAt: NOW_ISO,
+  lastAckSeq: 10,
+  metrics: {},
+  clis: [
+    { kind: 'codex', installed: true, version: '1.0.0' },
+    { kind: 'claude', installed: true, version: '2.0.0' },
+    { kind: 'droid', installed: true, version: '0.9.0' },
+    { kind: 'antigravity', installed: true, version: '2.0.0' },
+  ],
+  cloneRoot: '~/githome',
+  revokedAt: null,
+  createdAt: NOW_ISO,
+};
+
+const SAMPLE_CHANNELS: ModelChannelItem[] = [
+  {
+    id: 'ch_openrouter',
+    slug: 'openrouter',
+    name: 'OpenRouter',
+    enabled: true,
+    wireProtocol: 'openai_chat_completions',
+    carrierHarness: 'claude',
+    authMode: 'bearer',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    hasApiKey: true,
+    apiKeyMasked: 'sk-o••••89ab',
+    customHeaderKeys: ['X-Title'],
+    models: [
+      { id: 'deepseek/deepseek-r1', displayName: 'DeepSeek R1', isDefault: true },
+      { id: 'anthropic/claude-sonnet-4', displayName: 'Claude Sonnet 4 (OR)' },
+    ],
+    slotMapping: {},
+    budget: { period: 'monthly', maxCostUsd: 50, warnAtPercent: 80, autoSwitchOnExceed: true },
+    maxOutputTokens: null,
+    sortOrder: 0,
+    lastProbedAt: NOW_ISO,
+    lastProbeOk: true,
+    lastProbeError: null,
+    createdAt: NOW_ISO,
+    updatedAt: NOW_ISO,
+    usageSummary: {
+      period: 'monthly',
+      sessions: 4,
+      inputTokens: 40_000,
+      outputTokens: 10_000,
+      totalTokens: 50_000,
+      estimatedCostUsd: 12.5,
+      budgetUsedPercent: 25,
+      status: 'normal',
+    },
+  },
+  {
+    id: 'ch_disabled',
+    slug: 'disabled-relay',
+    name: '停用测试渠道',
+    enabled: false,
+    wireProtocol: 'anthropic_messages',
+    carrierHarness: 'claude',
+    authMode: 'x_api_key',
+    baseUrl: 'https://relay.example.com',
+    hasApiKey: false,
+    apiKeyMasked: '',
+    customHeaderKeys: [],
+    models: [{ id: 'claude-sonnet-4-6', isDefault: true }],
+    slotMapping: {},
+    budget: {},
+    maxOutputTokens: null,
+    sortOrder: 1,
+    lastProbedAt: null,
+    lastProbeOk: null,
+    lastProbeError: null,
+    createdAt: NOW_ISO,
+    updatedAt: NOW_ISO,
+    usageSummary: {
+      period: 'monthly',
+      sessions: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      budgetUsedPercent: null,
+      status: 'normal',
+    },
+  },
+];
+
+describe('Custom Model Channels Web UI & Quota Isolation', () => {
+  const origInnerWidth = window.innerWidth;
+
+  beforeEach(() => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 1440,
+    });
+  });
+
+  afterEach(() => {
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: origInnerWidth,
+    });
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('lists enabled custom channels as independent rail entries in ModelPicker, emits channelId on selection, and opens channel settings', () => {
+    const onOpenChange = vi.fn();
+    const onSelectModel = vi.fn();
+    const onOpenChannelSettings = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <ModelPicker
+          open={true}
+          onOpenChange={onOpenChange}
+          composerMode="task"
+          activeHost={SAMPLE_HOST}
+          modelCatalogs={[]}
+          modelChannels={SAMPLE_CHANNELS}
+          effectiveHarness="claude"
+          effectiveChannelId={null}
+          effectiveModel="claude-opus-4-6"
+          effectiveEffort="high"
+          pendingCrossHarness={false}
+          parallelChoices={[]}
+          onChangeParallelChoices={vi.fn()}
+          onOpenChannelSettings={onOpenChannelSettings}
+          onSelectModel={onSelectModel}
+        />,
+      );
+    });
+
+    const railTabs = Array.from(container.querySelectorAll('.v3-model-rail-btn')) as HTMLButtonElement[];
+    const tabLabels = railTabs.map((b) => b.querySelector('.v3-model-rail-name')?.textContent?.trim());
+    // Disabled channel is excluded from ModelPicker rail; enabled OpenRouter appears alongside built-ins
+    expect(tabLabels).toEqual(['Codex', 'Claude', 'Droid', 'Antigravity', 'OpenRouter']);
+
+    // Click OpenRouter in left rail and select DeepSeek R1
+    const openRouterTab = railTabs.find((b) => b.textContent?.includes('OpenRouter'))!;
+    act(() => {
+      openRouterTab.click();
+    });
+
+    const rows = Array.from(container.querySelectorAll('.v3-model-row')) as HTMLButtonElement[];
+    expect(rows.some((r) => r.textContent?.includes('DeepSeek R1'))).toBe(true);
+
+    act(() => {
+      rows[0]!.click();
+    });
+    expect(onSelectModel).toHaveBeenCalledWith(
+      'claude',
+      'deepseek/deepseek-r1',
+      'high',
+      'ch_openrouter',
+    );
+
+    // Re-render with effectiveChannelId active and verify trigger label shows channel name
+    act(() => {
+      root.render(
+        <ModelPicker
+          open={true}
+          onOpenChange={onOpenChange}
+          composerMode="task"
+          activeHost={SAMPLE_HOST}
+          modelCatalogs={[]}
+          modelChannels={SAMPLE_CHANNELS}
+          effectiveHarness="claude"
+          effectiveChannelId="ch_openrouter"
+          effectiveModel="deepseek/deepseek-r1"
+          effectiveEffort="high"
+          pendingCrossHarness={true}
+          parallelChoices={[]}
+          onChangeParallelChoices={vi.fn()}
+          onOpenChannelSettings={onOpenChannelSettings}
+          onSelectModel={onSelectModel}
+        />,
+      );
+    });
+
+    const triggerText = container.querySelector('.v3-model-trigger-text')?.textContent;
+    expect(triggerText).toBe('OpenRouter · deepseek/deepseek-r1');
+
+    const addChannelBtn = container.querySelector('.v3-model-rail-add-btn') as HTMLButtonElement;
+    expect(addChannelBtn).not.toBeNull();
+    act(() => {
+      addChannelBtn.click();
+    });
+    expect(onOpenChannelSettings).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('isolates channel:<id> quota states from built-in harness quotas while resolving channel quota displays', () => {
+    const quotas: QuotaStateItem[] = [
+      {
+        id: 'q_builtin_claude',
+        hostId: 'hst_mac',
+        harness: 'claude',
+        modelKey: 'claude-opus-4-6',
+        usedPercent: 20,
+        status: 'normal',
+        resetAt: null,
+        source: 'active_push',
+        updatedAt: NOW_ISO,
+      },
+      {
+        id: 'q_channel_exhausted',
+        hostId: 'hst_mac',
+        harness: 'claude',
+        modelKey: 'channel:ch_openrouter',
+        usedPercent: 100,
+        status: 'exhausted',
+        resetAt: null,
+        source: 'soft_budget',
+        updatedAt: NOW_ISO,
+      },
+    ];
+
+    const hostHarnessQuotas = selectHostQuotasByHarness(quotas, 'hst_mac');
+    expect(hostHarnessQuotas).toHaveLength(1);
+    expect(hostHarnessQuotas[0]?.quota.id).toBe('q_builtin_claude');
+    expect(hostHarnessQuotas[0]?.exhausted).toBe(false);
+    expect(hostHarnessQuotas[0]?.remainingPct).toBe(80);
+
+    const chDisp = selectChannelQuotaDisplay(quotas, 'ch_openrouter', 'hst_mac');
+    expect(chDisp?.exhausted).toBe(true);
+    expect(chDisp?.sourceLabel).toBe('渠道软预算监控');
+  });
+
+  it('renders ModelChannelsPanel cards with masked credentials, accurate bridge indicators, preset quick-fill, and two-step delete confirmation', () => {
+    expect(describeChannelRouting('anthropic_messages', 'claude', 'x_api_key', false).bridged).toBe(false);
+    expect(describeChannelRouting('openai_chat_completions', 'claude', 'bearer', false).bridged).toBe(true);
+    expect(describeChannelRouting('openai_responses', 'codex', 'bearer', false).bridged).toBe(false);
+    expect(describeChannelRouting('openai_chat_completions', 'codex', 'bearer', false).bridged).toBe(true);
+
+    const onChanged = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <ModelChannelsPanel
+          hosts={[SAMPLE_HOST]}
+          channels={SAMPLE_CHANNELS}
+          onChanged={onChanged}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('OpenRouter');
+    expect(container.textContent).toContain('sk-o••••89ab');
+    expect(container.textContent).toContain('宿主机本地协议桥接');
+
+    // Two-step arm-then-confirm on delete button
+    const card = container.querySelector('[data-testid="channel-card-openrouter"]')!;
+    const deleteBtn = Array.from(card.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '删除',
+    )!;
+    act(() => {
+      deleteBtn.click();
+    });
+    expect(deleteBtn.textContent?.trim()).toBe('确认删除？');
+
+    // Open create form and apply GLM preset
+    const addBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('+ 添加自定义渠道'),
+    )!;
+    act(() => {
+      addBtn.click();
+    });
+    const glmPresetBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('.v3-channel-preset-chips button'),
+    ).find((b) => b.textContent?.includes('GLM Coding Plan'))!;
+    act(() => {
+      glmPresetBtn.click();
+    });
+
+    const inputs = Array.from(container.querySelectorAll('form input')) as HTMLInputElement[];
+    expect(inputs.some((i) => i.value === 'https://open.bigmodel.cn/api/anthropic')).toBe(true);
+    expect(container.textContent).toContain('glm-4.7');
+
+    act(() => {
+      root.unmount();
+    });
+  });
+});

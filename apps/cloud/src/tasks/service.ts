@@ -31,6 +31,7 @@ export interface CreateTaskInput {
   mode?: WorktreeMode;
   baseBranch?: string;
   harness?: HarnessKind;
+  channelId?: string | null;
   model?: string;
   effort?: string;
   permissionLevel?: PermissionLevel;
@@ -133,21 +134,29 @@ export class TaskService {
 
     // Resolve role-based executor when teamTemplateId is supplied without explicit harness override (FR-ROLE-03)
     let resolvedHarness: HarnessKind = input.harness ?? 'codex';
+    let resolvedChannelId: string | null = input.channelId?.trim() ? input.channelId.trim() : null;
     let resolvedModel = input.model ?? 'gpt-6.2-sol';
     let resolvedEffort = input.effort ?? 'xhigh';
     let resolvedPermission: PermissionLevel = input.permissionLevel ?? 'auto_in_worktree';
     const effectiveRole = input.role ?? (input.teamTemplateId ? 'orchestrator' : null);
 
-    if (input.teamTemplateId && !input.harness && this.teamService && effectiveRole) {
+    if (input.teamTemplateId && !input.harness && !resolvedChannelId && this.teamService && effectiveRole) {
       const resolved = await this.teamService.resolveRoleExecutor(
         project.hostId,
         input.teamTemplateId,
         effectiveRole,
       );
       resolvedHarness = resolved.harness;
+      resolvedChannelId = resolved.channelId ?? null;
       resolvedModel = input.model ?? resolved.model;
       resolvedEffort = input.effort ?? resolved.effort;
       resolvedPermission = input.permissionLevel ?? resolved.permissionLevel;
+    }
+
+    if (resolvedChannelId && hostOnline && !this.hub.hasHostCapability(project.hostId, 'channels.custom')) {
+      throw new Error(
+        '目标宿主机 cc-host 版本过旧（缺少 channels.custom 能力），请升级宿主机 cc-host 至 v0.4.0+，以防静默回退扣取官方订阅额度',
+      );
     }
 
     // Guard against drainConcurrencyQueue double-dispatching this task while worktree/session init is in flight
@@ -163,6 +172,7 @@ export class TaskService {
         mode,
         baseBranch,
         harness: resolvedHarness,
+        channelId: resolvedChannelId,
         model: resolvedModel,
         effort: resolvedEffort,
         permissionLevel: resolvedPermission,
@@ -190,6 +200,7 @@ export class TaskService {
           projectId: project.id,
           hostId: project.hostId,
           harness: resolvedHarness,
+          channelId: resolvedChannelId,
           mode,
           role: effectiveRole,
           teamTemplateId: input.teamTemplateId ?? null,
@@ -276,7 +287,22 @@ export class TaskService {
     );
 
     if (autoStartSession && this.onTaskDispatched) {
-      await Promise.resolve(this.onTaskDispatched(updated, project)).catch(() => {});
+      try {
+        await Promise.resolve(this.onTaskDispatched(updated, project));
+      } catch {
+        const [failedRow] = await this.db
+          .update(tasks)
+          .set({ status: 'failed', updatedAt: new Date() })
+          .where(eq(tasks.id, updated.id))
+          .returning();
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', {
+            taskId: updated.id,
+            status: 'failed',
+          }),
+        );
+        if (failedRow) return failedRow;
+      }
     }
 
     return updated;

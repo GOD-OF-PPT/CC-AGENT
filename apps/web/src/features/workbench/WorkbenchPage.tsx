@@ -12,34 +12,50 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type ReactNode,
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
+  AlertCircleIcon,
+  ArchiveIcon,
+  ArrowRightIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
   ClockIcon,
   CloseIcon,
+  DiffIcon,
+  DownloadIcon,
   EditPenIcon,
+  EyeOffIcon,
   FileTextIcon,
   FolderIcon,
+  GitBranchIcon,
   GitForkIcon,
   LayersIcon,
+  LotusIcon,
   MoreHorizontalIcon,
+  NewChatIcon,
   PanelRightIcon,
   PinIcon,
   RefreshIcon,
   ReplyIcon,
   RewindIcon,
   SearchIcon,
-  SlidersIcon,
+  ShieldAlertIcon,
   TerminalIcon,
   UnlockIcon,
 } from '../../components/ui/icons';
+import { HarnessBadge as V5HarnessBadge } from '../../components/ui/IconFirst';
 import {
   attachBackdropTouchLock,
+  attachTouchScrollGuard,
   useBackDismiss,
+  useIsMobileTouch,
 } from '../../lib/mobileTouch';
 import { DharmaLotusBuddhaBackdrop } from '../../components/dharma/DharmaLotusBuddhaBackdrop';
 import { DharmaWoodenFishWidget } from '../../components/dharma/DharmaWoodenFishWidget';
-import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
+import { Banner, Badge, Button, StatusDot } from '../../components/ui/primitives';
 import {
   getDharmaVariant,
   isDharmaLightTheme,
@@ -54,6 +70,7 @@ import {
   type ExternalSessionItem,
   type ExternalSessionPreviewResponse,
   type HostItem,
+  type ModelChannelItem,
   type ProjectItem,
   type QuotaStateItem,
   type StoredHarnessCatalogItem,
@@ -67,6 +84,7 @@ import {
 import {
   EMERGENCY_BASELINES,
   isLegacyBootstrapNoise,
+  resolveChannelModels,
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
 import {
@@ -110,6 +128,7 @@ import {
 } from './WorkspaceInspectorDock';
 
 const DOCK_WIDTH_STORAGE_KEY = 'cc_dock_w_v3';
+const EMPTY_MODEL_CHANNELS: ModelChannelItem[] = [];
 
 const TASK_STATUS_LABEL: Record<string, string> = {
   running: '执行中',
@@ -231,6 +250,7 @@ function isEditableOrModalContext(target: EventTarget | null): boolean {
 export interface TakeoverSubmitOptions {
   initialPrompt?: string;
   targetHarness?: HarnessKind;
+  targetChannelId?: string | null;
   model?: string;
   effort?: string;
   permissionLevel?: PermissionLevel;
@@ -254,6 +274,7 @@ interface WorkbenchPageProps {
   tasks: TaskItem[];
   externalSessions: ExternalSessionItem[];
   modelCatalogs?: StoredHarnessCatalogItem[];
+  modelChannels?: ModelChannelItem[];
   modelsRefreshing?: boolean;
   quotas?: QuotaStateItem[];
   customTitlesByKey?: Record<string, string>;
@@ -279,6 +300,8 @@ interface WorkbenchPageProps {
   themePreset?: ThemePreset;
   onSelectHost: (hostId: string) => void;
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
+  onProbeChannelModels?: (channelId: string) => Promise<void>;
+  onOpenChannelSettings?: () => void;
   onSelectSession: (next: WorkbenchSelection) => void;
   onRefreshWorkspace: () => Promise<void>;
   onRefreshDetail: () => Promise<void>;
@@ -301,6 +324,7 @@ export function WorkbenchPage({
   tasks,
   externalSessions,
   modelCatalogs = [],
+  modelChannels = EMPTY_MODEL_CHANNELS,
   modelsRefreshing = false,
   quotas = [],
   customTitlesByKey = {},
@@ -323,6 +347,8 @@ export function WorkbenchPage({
   themePreset = 'song_zen',
   onSelectHost,
   onRefreshModels,
+  onProbeChannelModels,
+  onOpenChannelSettings,
   onSelectSession,
   onRefreshWorkspace,
   onRefreshDetail,
@@ -355,11 +381,15 @@ export function WorkbenchPage({
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
   const [viewFilterOpen, setViewFilterOpen] = useState(false);
+  const [mobileSessionSheetOpen, setMobileSessionSheetOpen] = useState(false);
   const [timelineFindOpen, setTimelineFindOpen] = useState(false);
+  const isMobileTouch = useIsMobileTouch();
   const [isMobileDockViewport, setIsMobileDockViewport] = useState<boolean>(
     () => typeof window !== 'undefined' && window.innerWidth <= 920,
   );
   const lightboxBackdropRef = useRef<HTMLDivElement | null>(null);
+  const sessionSheetBackdropRef = useRef<HTMLDivElement | null>(null);
+  const sessionSheetCardRef = useRef<HTMLDivElement | null>(null);
   const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
   const [headerTitleDraft, setHeaderTitleDraft] = useState('');
   const headerRenameSkipBlurRef = useRef(false);
@@ -416,6 +446,7 @@ export function WorkbenchPage({
   // Inline new-session & external-resume composer controls
   const [draftProjectId, setDraftProjectId] = useState<string>('');
   const [draftHarness, setDraftHarness] = useState<HarnessKind>('codex');
+  const [draftChannelId, setDraftChannelId] = useState<string | null>(null);
   const [draftModel, setDraftModel] = useState(EMERGENCY_BASELINES.codex.model);
   const [draftEffort, setDraftEffort] = useState(EMERGENCY_BASELINES.codex.effort);
   const [draftMode, setDraftMode] = useState<WorktreeMode>('worktree');
@@ -1185,6 +1216,7 @@ export function WorkbenchPage({
   async function handleComposerSubmit(opts: {
     dispatchMode: 'auto' | 'queue' | 'steer';
     targetHarness?: HarnessKind;
+    targetChannelId?: string | null;
     targetModel?: string;
     targetEffort?: string;
   }) {
@@ -1214,9 +1246,13 @@ export function WorkbenchPage({
         effectiveTargetHarness,
       );
       const apiAtts = stripAttachmentsForApi();
+      const sameTargetChannel =
+        opts.targetChannelId === undefined ||
+        (opts.targetChannelId ?? null) === (activeTask.channelId ?? null);
       const useOptimistic =
         opts.dispatchMode !== 'queue' &&
-        (!opts.targetHarness || opts.targetHarness === activeTask.harness);
+        (!opts.targetHarness || opts.targetHarness === activeTask.harness) &&
+        sameTargetChannel;
       const optimisticId = `opt-${Date.now()}`;
       if (useOptimistic) {
         setOptimisticTurn({
@@ -1240,6 +1276,7 @@ export function WorkbenchPage({
             chips: savedChips.length > 0 ? savedChips : undefined,
             dispatchMode: opts.dispatchMode,
             targetHarness: opts.targetHarness,
+            ...(opts.targetChannelId !== undefined ? { targetChannelId: opts.targetChannelId } : {}),
             targetModel: opts.targetModel,
             targetEffort: opts.targetEffort,
             collaborationMode,
@@ -1249,10 +1286,16 @@ export function WorkbenchPage({
           setQueueItems(res.items);
         }
         if (res.switched) {
+          const targetChannelName = opts.targetChannelId
+            ? modelChannels.find((c) => c.id === opts.targetChannelId)?.name
+            : null;
+          const switchLabel = targetChannelName
+            ? `${targetChannelName} (${opts.targetHarness})`
+            : opts.targetHarness;
           showTransientNotice(
             res.handoffMode === 'delta_since_target_last_seen'
-              ? `已通过增量回切切换至 ${opts.targetHarness} 并下发指令`
-              : `已通过 16k Portable Handoff 切换至 ${opts.targetHarness} 并下发指令`,
+              ? `已通过增量回切切换至 ${switchLabel} 并下发指令`
+              : `已通过 16k Portable Handoff 切换至 ${switchLabel} 并下发指令`,
           );
         } else if (opts.dispatchMode === 'queue') {
           showTransientNotice('指令已加入排队队列，当前回合结束后将自动下发');
@@ -1302,21 +1345,27 @@ export function WorkbenchPage({
       setError(null);
       try {
         const isCrossHarness = Boolean(
-          opts.targetHarness && opts.targetHarness !== selectedExternal.harness,
+          (opts.targetHarness && opts.targetHarness !== selectedExternal.harness) ||
+            opts.targetChannelId,
         );
         const effectiveTargetHarness = isCrossHarness
-          ? (opts.targetHarness as HarnessKind)
+          ? ((opts.targetHarness ?? selectedExternal.harness) as HarnessKind)
           : selectedExternal.harness;
         const { text: finalPrompt, collaborationMode } = applyPlanForHarness(
           formatPromptWithChips(prompt.trim(), chips, effectiveTargetHarness),
           effectiveTargetHarness,
         );
-        const resolvedResumeCatalog = resolveHarnessModels(
-          modelCatalogs,
-          selectedExternal.hostId,
-          effectiveTargetHarness,
-          isCrossHarness ? opts.targetModel : resumeModel,
-        );
+        const resolvedResumeCatalog = opts.targetChannelId
+          ? resolveChannelModels(
+              modelChannels.find((c) => c.id === opts.targetChannelId),
+              opts.targetModel,
+            )
+          : resolveHarnessModels(
+              modelCatalogs,
+              selectedExternal.hostId,
+              effectiveTargetHarness,
+              isCrossHarness ? opts.targetModel : resumeModel,
+            );
         const shouldSendExplicitModel =
           isCrossHarness ||
           resumeModelTouchedRef.current ||
@@ -1331,6 +1380,7 @@ export function WorkbenchPage({
         await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
           initialPrompt: finalPrompt || undefined,
           ...(isCrossHarness ? { targetHarness: effectiveTargetHarness } : {}),
+          ...(opts.targetChannelId !== undefined ? { targetChannelId: opts.targetChannelId } : {}),
           model: chosenModel,
           effort: chosenEffort,
           permissionLevel: resumePerm,
@@ -1338,8 +1388,11 @@ export function WorkbenchPage({
           attachments: stripAttachmentsForApi(),
         });
         if (isCrossHarness) {
+          const chName = opts.targetChannelId
+            ? modelChannels.find((c) => c.id === opts.targetChannelId)?.name
+            : null;
           showTransientNotice(
-            `已通过 16k Portable Handoff 将本地会话切换至 ${effectiveTargetHarness} 并下发指令`,
+            `已通过 16k Portable Handoff 将本地会话切换至 ${chName ? `${chName} (${effectiveTargetHarness})` : effectiveTargetHarness} 并下发指令`,
           );
         }
         setPrompt('');
@@ -1384,6 +1437,7 @@ export function WorkbenchPage({
             mode: 'worktree',
             ...(draftBaseBranch ? { baseBranch: draftBaseBranch } : {}),
             harness: choice.harness,
+            ...(choice.channelId ? { channelId: choice.channelId } : {}),
             model: choice.model,
             effort: choice.effort,
             permissionLevel: draftPerm,
@@ -1417,6 +1471,7 @@ export function WorkbenchPage({
         mode: draftMode,
         ...(draftMode === 'worktree' && draftBaseBranch ? { baseBranch: draftBaseBranch } : {}),
         harness: draftHarness,
+        ...(draftChannelId ? { channelId: draftChannelId } : {}),
         model: draftModel,
         effort: draftEffort,
         permissionLevel: draftPerm,
@@ -1444,18 +1499,24 @@ export function WorkbenchPage({
     targetHarness: HarnessKind,
     targetModel: string,
     targetEffort: string,
+    targetChannelId?: string | null,
   ) {
+    const chName = targetChannelId
+      ? modelChannels.find((c) => c.id === targetChannelId)?.name
+      : null;
+    const switchLabel = chName ? `${chName} (${targetHarness})` : targetHarness;
     if (composerMode === 'external' && selectedExternal) {
       setBusy(true);
       setError(null);
       try {
         await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
           targetHarness,
+          ...(targetChannelId !== undefined ? { targetChannelId } : {}),
           model: targetModel || undefined,
           effort: targetEffort || undefined,
           permissionLevel: resumePerm,
         });
-        showTransientNotice(`已通过 Portable Handoff 将本地会话切换至 ${targetHarness}`);
+        showTransientNotice(`已通过 Portable Handoff 将本地会话切换至 ${switchLabel}`);
       } catch (err) {
         setError(err instanceof Error ? err.message : '跨执行器切换失败');
       } finally {
@@ -1469,11 +1530,12 @@ export function WorkbenchPage({
     try {
       await tasksApi.switchExecutor(activeTask.id, {
         targetHarness,
+        ...(targetChannelId !== undefined ? { targetChannelId } : {}),
         targetModel: targetModel || undefined,
         targetEffort: targetEffort || undefined,
-        reason: '输入框中途一键切换执行器',
+        reason: '输入框中途一键切换执行器或模型渠道',
       });
-      showTransientNotice(`已通过 Portable Handoff 切换至 ${targetHarness}`);
+      showTransientNotice(`已通过 Portable Handoff 切换至 ${switchLabel}`);
       await onRefreshDetail();
       await onRefreshWorkspace();
     } catch (err) {
@@ -2228,6 +2290,13 @@ export function WorkbenchPage({
         ? selectedExternal.harness
         : draftHarness;
 
+  const currentChannelId: string | null =
+    composerMode === 'task' && activeTask
+      ? (activeTask.channelId ?? null)
+      : composerMode === 'external'
+        ? null
+        : draftChannelId;
+
   const currentModel =
     composerMode === 'task' && activeTask
       ? activeTask.model
@@ -2249,10 +2318,23 @@ export function WorkbenchPage({
         ? resumePerm
         : draftPerm;
 
-  const resolvedModelCatalog = useMemo(
-    () => resolveHarnessModels(modelCatalogs, activeHost?.id, currentHarness, currentModel),
-    [modelCatalogs, activeHost?.id, currentHarness, currentModel],
-  );
+  const resolvedModelCatalog = useMemo(() => {
+    if (currentChannelId) {
+      return resolveChannelModels(
+        modelChannels.find((c) => c.id === currentChannelId),
+        currentModel,
+      );
+    }
+    return resolveHarnessModels(modelCatalogs, activeHost?.id, currentHarness, currentModel);
+  }, [currentChannelId, modelChannels, modelCatalogs, activeHost?.id, currentHarness, currentModel]);
+
+  // Reset draftChannelId cleanly if the selected custom channel was deleted or disabled
+  useEffect(() => {
+    if (!draftChannelId) return;
+    if (!modelChannels.some((c) => c.id === draftChannelId && c.enabled)) {
+      setDraftChannelId(null);
+    }
+  }, [draftChannelId, modelChannels]);
 
   // Keep draftModel aligned when live catalogs arrive for the first time
   useEffect(() => {
@@ -2264,63 +2346,201 @@ export function WorkbenchPage({
     }
   }, [composerMode, resolvedModelCatalog.defaultModel, resolvedModelCatalog.defaultEffort, resolvedModelCatalog.models.length]);
 
-  function renderTimelineFilterBar() {
-    const activeOpt =
-      TIMELINE_VIEW_OPTIONS.find((opt) => opt.id === timelineMode) ?? TIMELINE_VIEW_OPTIONS[0]!;
-    const isFiltered = timelineMode !== 'showAll';
+  useBackDismiss(mobileSessionSheetOpen, () => setMobileSessionSheetOpen(false), 'mobile-session-sheet');
+
+  useEffect(() => {
+    if (!mobileSessionSheetOpen) return;
+    const detachBg = sessionSheetBackdropRef.current
+      ? attachBackdropTouchLock(sessionSheetBackdropRef.current)
+      : undefined;
+    const detachCard = sessionSheetCardRef.current
+      ? attachTouchScrollGuard(sessionSheetCardRef.current, { allowSelfVerticalScroll: true })
+      : undefined;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMobileSessionSheetOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      detachBg?.();
+      detachCard?.();
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [mobileSessionSheetOpen]);
+
+  // Close mobile session sheet when switching threads
+  useEffect(() => {
+    setMobileSessionSheetOpen(false);
+  }, [threadDraftKey]);
+
+  const otherPendingApprovalTask = useMemo(() => {
     return (
-      <div className="v3-session-more-wrap" ref={viewFilterRef}>
-        <button
-          type="button"
-          className={`v4-header-ghost-btn ${isFiltered || viewFilterOpen ? 'active' : ''}`}
-          aria-haspopup="menu"
-          aria-expanded={viewFilterOpen}
-          title={`对话降噪视图：${activeOpt.label}（${activeOpt.title}）`}
-          onClick={() => {
-            setViewFilterOpen((v) => !v);
-            setHeaderMoreOpen(false);
-          }}
-        >
-          <SlidersIcon size={13} />
-          <span>{isFiltered ? activeOpt.label : '视图'}</span>
-        </button>
-        {viewFilterOpen && (
-          <div className="v3-session-more-menu v4-view-filter-menu" role="menu" aria-label="对话降噪视图">
-            {TIMELINE_VIEW_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                role="menuitemradio"
-                aria-checked={timelineMode === opt.id}
-                className={`v3-session-more-item ${timelineMode === opt.id ? 'active' : ''}`}
-                title={opt.title}
-                onClick={() => {
-                  handleChangeTimelineMode(opt.id);
-                  setViewFilterOpen(false);
-                }}
-              >
-                <span style={{ flex: 1 }}>{opt.label}</span>
-                {timelineMode === opt.id && <CheckIcon size={12} style={{ color: 'var(--accent)' }} />}
-              </button>
-            ))}
-          </div>
-        )}
+      tasks.find(
+        (t) =>
+          (t.status === 'waiting_approval' || t.status === 'plan_review') &&
+          t.id !== activeTask?.id,
+      ) ?? null
+    );
+  }, [tasks, activeTask?.id]);
+
+  function renderTimelineFilterBar() {
+    const viewIcons: Record<TimelineViewMode, { icon: ReactNode; tip: string }> = {
+      showAll: { icon: <LayersIcon size={13} />, tip: '全部消息' },
+      hideSuccessful: { icon: <AlertCircleIcon size={13} />, tip: '仅看异常与待办' },
+      hideAll: { icon: <EyeOffIcon size={13} />, tip: '隐藏工具过程' },
+      zen: { icon: <LotusIcon size={13} />, tip: '禅意精简阅读' },
+    };
+    return (
+      <div className="v5-top-icon-seg" role="radiogroup" aria-label="对话降噪视图" ref={viewFilterRef}>
+        {TIMELINE_VIEW_OPTIONS.map((opt) => {
+          const meta = viewIcons[opt.id];
+          const isActive = timelineMode === opt.id;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              role="radio"
+              aria-checked={isActive}
+              aria-label={meta.tip}
+              data-tip={meta.tip}
+              className={`v5-seg-icon-btn ${isActive ? 'active' : ''}`}
+              onClick={() => handleChangeTimelineMode(opt.id)}
+            >
+              {meta.icon}
+            </button>
+          );
+        })}
       </div>
     );
   }
 
   function renderDockSegTrigger() {
+    const toggleTab = (tab: InspectorTab) => {
+      if (inspectorOpen && inspectorTab === tab) {
+        setInspectorOpen(false);
+      } else {
+        setInspectorTab(tab);
+        setInspectorOpen(true);
+      }
+    };
+    return (
+      <div className="v5-top-icon-seg" role="group" aria-label="右侧检视面板">
+        <button
+          type="button"
+          className={`v5-seg-icon-btn ${inspectorOpen && inspectorTab === 'files' ? 'active' : ''}`}
+          aria-pressed={inspectorOpen && inspectorTab === 'files'}
+          aria-label="文件目录"
+          data-tip="文件目录"
+          data-kbd="⌘\"
+          onClick={() => toggleTab('files')}
+        >
+          <FolderIcon size={13} />
+        </button>
+        <button
+          type="button"
+          className={`v5-seg-icon-btn ${inspectorOpen && inspectorTab === 'diff' ? 'active' : ''}`}
+          aria-pressed={inspectorOpen && inspectorTab === 'diff'}
+          aria-label="代码 Diff 检视"
+          data-tip="展开 Diff 检视"
+          data-kbd="⌘\"
+          onClick={() => toggleTab('diff')}
+        >
+          <DiffIcon size={13} />
+        </button>
+        <button
+          type="button"
+          className={`v5-seg-icon-btn ${inspectorOpen && inspectorTab === 'terminal' ? 'active' : ''}`}
+          aria-pressed={inspectorOpen && inspectorTab === 'terminal'}
+          aria-label="宿主机终端"
+          data-tip="宿主机终端"
+          onClick={() => toggleTab('terminal')}
+        >
+          <TerminalIcon size={13} />
+        </button>
+      </div>
+    );
+  }
+
+  function renderMobileAttentionStrip() {
+    if (!isMobileTouch || !otherPendingApprovalTask) return null;
     return (
       <button
         type="button"
-        className={`v4-header-ghost-btn ${inspectorOpen ? 'active' : ''}`}
-        title={inspectorOpen ? '收起右侧检视面板 (⌘\\)' : '展开右侧检视面板（Diff / 文件 / 终端，⌘\\）'}
-        aria-pressed={inspectorOpen}
-        onClick={() => setInspectorOpen((v) => !v)}
+        className="v5-mobile-attention-strip"
+        onClick={() => onSelectSession({ kind: 'task', id: otherPendingApprovalTask.id })}
+        aria-label={`跳转处理待审批会话：${otherPendingApprovalTask.title}`}
       >
-        <PanelRightIcon size={13} />
-        <span>检视面板</span>
+        <span className="v5-attn-left">
+          <ShieldAlertIcon size={14} className="v5-attn-ic" />
+          <span className="v5-attn-title">{otherPendingApprovalTask.title}</span>
+        </span>
+        <span className="v5-attn-go" aria-hidden="true">
+          <ArrowRightIcon size={13} />
+        </span>
       </button>
+    );
+  }
+
+  function renderMobileSessionBar(opts: {
+    title: string;
+    harness: HarnessKind;
+    repoLabel?: string;
+    branchLabel?: string | null;
+    statusTone?: 'accent' | 'amber' | 'green' | 'red' | 'muted';
+  }) {
+    return (
+      <header className="cc-session-bar v5-mobile-single-bar">
+        <button
+          type="button"
+          className={`v5-mob-title-trigger ${mobileSessionSheetOpen ? 'open' : ''}`}
+          aria-haspopup="dialog"
+          aria-expanded={mobileSessionSheetOpen}
+          onClick={() => setMobileSessionSheetOpen((v) => !v)}
+        >
+          <span className="v5-mob-title-row">
+            <span className="v5-mob-title-text">{opts.title}</span>
+            {mobileSessionSheetOpen ? (
+              <ChevronUpIcon size={13} className="v5-mob-title-chev" />
+            ) : (
+              <ChevronDownIcon size={13} className="v5-mob-title-chev" />
+            )}
+          </span>
+          <span className="v5-mob-sub-row">
+            {opts.statusTone && opts.statusTone !== 'muted' && (
+              <span className={`v4-status-dot tone-${opts.statusTone}`} />
+            )}
+            <V5HarnessBadge harness={opts.harness} size="xs" />
+            {opts.repoLabel && <span className="v5-mob-meta mono">{opts.repoLabel}</span>}
+            {opts.branchLabel && (
+              <span className="v5-mob-meta mono">
+                <GitBranchIcon size={10} />
+                {opts.branchLabel}
+              </span>
+            )}
+          </span>
+        </button>
+        <div className="v5-mob-bar-right">
+          <button
+            type="button"
+            className={`v5-mob-icon-btn ${inspectorOpen ? 'active' : ''}`}
+            aria-label="展开右侧检视面板"
+            aria-pressed={inspectorOpen}
+            onClick={() => setInspectorOpen((v) => !v)}
+          >
+            <PanelRightIcon size={17} />
+          </button>
+          <button
+            type="button"
+            className="v5-mob-icon-btn"
+            aria-label="新建会话"
+            onClick={() => onOpenNewTask(draftProject?.id ?? activeTask?.projectId ?? null)}
+          >
+            <NewChatIcon size={16} />
+          </button>
+        </div>
+      </header>
     );
   }
 
@@ -2420,9 +2640,30 @@ export function WorkbenchPage({
 
         {composerMode === 'task' && activeTask ? (
           <>
+            {isMobileTouch ? (
+              <>
+                {renderMobileSessionBar({
+                  title: activeTask.title,
+                  harness: activeTask.harness,
+                  repoLabel: activeTaskProject?.name || undefined,
+                  branchLabel: activeTask.branchName,
+                  statusTone:
+                    activeTask.status === 'waiting_approval' || activeTask.status === 'plan_review'
+                      ? 'amber'
+                      : activeTask.status === 'running'
+                        ? 'accent'
+                        : activeTask.status === 'completed'
+                          ? 'green'
+                          : activeTask.status === 'failed'
+                            ? 'red'
+                            : 'muted',
+                })}
+                {renderMobileAttentionStrip()}
+              </>
+            ) : (
             <header className="cc-session-bar">
               <div className="cc-session-bar-left">
-                <HarnessBadge kind={activeTask.harness} />
+                <V5HarnessBadge harness={activeTask.harness} size="md" />
                 {editingHeaderTitle ? (
                   <input
                     className="v3-session-title-input"
@@ -2538,7 +2779,7 @@ export function WorkbenchPage({
                   );
                 })()}
                 <span
-                  className={`v4-status-inline tone-${
+                  className={`v5-status-dot-pill tone-${
                     activeTask.status === 'waiting_approval' || activeTask.status === 'plan_review'
                       ? 'amber'
                       : activeTask.status === 'running'
@@ -2549,19 +2790,25 @@ export function WorkbenchPage({
                             ? 'red'
                             : 'muted'
                   }`}
-                  title={`状态：${activeTask.status}`}
+                  data-tip={`状态：${TASK_STATUS_LABEL[activeTask.status] ?? activeTask.status}`}
+                  aria-label={`状态：${TASK_STATUS_LABEL[activeTask.status] ?? activeTask.status}`}
                 >
                   <span className="v4-status-dot" />
-                  <span>{TASK_STATUS_LABEL[activeTask.status] ?? activeTask.status}</span>
                 </span>
                 {codexLockState === 'released' && (
                   <span
                     className="v4-lock-released-pill"
-                    title="已释放宿主机 Codex 写入锁：可直接在本地 Codex Desktop 继续对话；在此发消息将自动重新接管"
+                    data-tip="已释放宿主机 Codex 写入锁：可直接在本地 Codex Desktop 继续对话；在此发消息将自动重新接管"
                   >
                     <UnlockIcon size={11} />
                     <span>已交还本地</span>
                   </span>
+                )}
+                {activeTask.channelId && (
+                  <Badge tone="purple">
+                    {modelChannels.find((c) => c.id === activeTask.channelId)?.name ??
+                      `自定义渠道`}
+                  </Badge>
                 )}
               </div>
               <div className="cc-session-bar-right">
@@ -2581,8 +2828,8 @@ export function WorkbenchPage({
                 {checkpoints.length > 0 && (
                   <button
                     type="button"
-                    className="v4-header-ghost-btn mono"
-                    title="打开检查点与原子回退 (Rewind)"
+                    className="v4-header-ghost-btn v5-cp-icon-btn mono"
+                    data-tip={`检查点与原子回退 (${checkpoints.length})`}
                     aria-label="打开检查点与原子回退 (Rewind)"
                     onClick={() => {
                       setInspectorOpen(true);
@@ -2590,14 +2837,14 @@ export function WorkbenchPage({
                       setRewindRequestSeq((n) => n + 1);
                     }}
                   >
-                    <RewindIcon size={12} />
-                    <span>CP-{checkpoints.length}</span>
+                    <RewindIcon size={13} />
+                    <span>{checkpoints.length}</span>
                   </button>
                 )}
                 {renderTimelineFilterBar()}
                 {onOpenPlanApproval && activeTask.status === 'plan_review' && (
                   <Button type="button" size="sm" variant="primary" onClick={onOpenPlanApproval}>
-                    确认经理计划
+                    确认计划
                   </Button>
                 )}
                 {renderDockSegTrigger()}
@@ -2605,7 +2852,7 @@ export function WorkbenchPage({
                   <button
                     type="button"
                     className={`v3-session-more-btn ${headerMoreOpen ? 'active' : ''}`}
-                    title="更多会话操作"
+                    data-tip="更多会话操作"
                     aria-label="更多会话操作"
                     aria-expanded={headerMoreOpen}
                     onClick={() => setHeaderMoreOpen((v) => !v)}
@@ -2830,6 +3077,7 @@ export function WorkbenchPage({
                 </div>
               </div>
             </header>
+            )}
 
             {activeTask && worktreeProgressByTask[activeTask.id]?.requiresApproval && (
               <div className="v3-setup-gate-banner v3-security-surface" data-security-surface="true">
@@ -2941,10 +3189,20 @@ export function WorkbenchPage({
               const extHost = hosts.find((h) => h.id === extItem.hostId) ?? null;
               const extHostOnline = extHost ? extHost.online : true;
               const displayTitle = customTitlesByKey[`ext:${selectedExternal.id}`] ?? extItem.title;
-              return (
+              return isMobileTouch ? (
+                <>
+                  {renderMobileSessionBar({
+                    title: displayTitle,
+                    harness: extItem.harness,
+                    repoLabel: activeExternalProject?.name || undefined,
+                    statusTone: extItem.activeWriting && extHostOnline ? 'amber' : 'muted',
+                  })}
+                  {renderMobileAttentionStrip()}
+                </>
+              ) : (
                 <header className="cc-session-bar">
                   <div className="cc-session-bar-left">
-                    <HarnessBadge kind={extItem.harness} />
+                    <V5HarnessBadge harness={extItem.harness} size="md" />
                     {editingHeaderTitle ? (
                       <input
                         className="v3-session-title-input"
@@ -3029,7 +3287,7 @@ export function WorkbenchPage({
                       <button
                         type="button"
                         className="cc-path-pill mono"
-                        title={extItem.cwd || activeExternalProject?.repoPath}
+                        data-tip={extItem.cwd || activeExternalProject?.repoPath}
                         onClick={() => {
                           setInspectorOpen(true);
                           setInspectorTab('files');
@@ -3039,8 +3297,15 @@ export function WorkbenchPage({
                         <span>{activeExternalProject?.name || extItem.cwd}</span>
                       </button>
                     )}
-                    <Badge tone="default">本地续聊</Badge>
-                    {extItem.activeWriting && extHostOnline && <Badge tone="amber">活跃写入中</Badge>}
+                    {extItem.activeWriting && extHostOnline && (
+                      <span
+                        className="v5-status-dot-pill tone-amber"
+                        data-tip="宿主机活跃写入中"
+                        aria-label="宿主机活跃写入中"
+                      >
+                        <span className="v4-status-dot" />
+                      </span>
+                    )}
                   </div>
                   <div className="cc-session-bar-right">
                     {renderTimelineFilterBar()}
@@ -3048,7 +3313,7 @@ export function WorkbenchPage({
                     <button
                       type="button"
                       className="v3-session-more-btn"
-                      title="重新解析宿主机本地会话记录"
+                      data-tip="重新同步本地会话历史"
                       aria-label="刷新外部会话"
                       disabled={extLoading}
                       onClick={() => void loadExternalPreview(selectedExternal.id)}
@@ -3059,7 +3324,7 @@ export function WorkbenchPage({
                       <button
                         type="button"
                         className={`v3-session-more-btn ${headerMoreOpen ? 'active' : ''}`}
-                        title="更多会话操作"
+                        data-tip="更多会话操作"
                         aria-label="更多会话操作"
                         aria-expanded={headerMoreOpen}
                         onClick={() => setHeaderMoreOpen((v) => !v)}
@@ -3250,6 +3515,53 @@ export function WorkbenchPage({
           </>
         ) : (
           <>
+            {isMobileTouch ? (
+              <>
+                <header className="cc-session-bar v5-mobile-single-bar">
+                  <div className="v5-mob-new-select-wrap">
+                    <FolderIcon size={14} className="v5-mob-new-ic" />
+                    <select
+                      className="cc-inline-select v5-mob-project-select"
+                      value={draftProject?.id ?? ''}
+                      onChange={(e) => {
+                        setDraftProjectId(e.target.value);
+                        onSelectSession({ kind: 'new', projectId: e.target.value || null });
+                      }}
+                      aria-label="选择目标项目"
+                    >
+                      {projects.length === 0 ? (
+                        <option value="">选择项目…</option>
+                      ) : (
+                        projects.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+                  <div className="v5-mob-bar-right">
+                    <button
+                      type="button"
+                      className={`v5-mob-icon-btn ${inspectorOpen ? 'active' : ''}`}
+                      aria-label="展开右侧检视面板"
+                      onClick={() => setInspectorOpen((v) => !v)}
+                    >
+                      <PanelRightIcon size={17} />
+                    </button>
+                    <button
+                      type="button"
+                      className="v5-mob-icon-btn"
+                      aria-label="团队编排或 GitHub 导入"
+                      onClick={() => onOpenNewTask(draftProject?.id ?? null)}
+                    >
+                      <LayersIcon size={16} />
+                    </button>
+                  </div>
+                </header>
+                {renderMobileAttentionStrip()}
+              </>
+            ) : (
             <header className="cc-session-bar">
               <div className="cc-session-bar-left">
                 <strong style={{ color: 'var(--ink)', fontSize: 13.5, whiteSpace: 'nowrap', flexShrink: 0 }}>
@@ -3291,12 +3603,19 @@ export function WorkbenchPage({
                 )}
               </div>
               <div className="cc-session-bar-right">
-                <Button type="button" size="sm" variant="ghost" onClick={() => onOpenNewTask(draftProject?.id ?? null)}>
-                  团队编排 / GitHub 导入
-                </Button>
+                <button
+                  type="button"
+                  className="v4-header-ghost-btn"
+                  data-tip="团队编排 / GitHub 仓库导入"
+                  aria-label="团队编排或 GitHub 导入"
+                  onClick={() => onOpenNewTask(draftProject?.id ?? null)}
+                >
+                  <LayersIcon size={13} />
+                </button>
                 {renderDockSegTrigger()}
               </div>
             </header>
+            )}
 
             {error && (
               <div style={{ padding: '8px 16px 0' }}>
@@ -3351,10 +3670,14 @@ export function WorkbenchPage({
                 : (draftProject?.id ?? null)
           }
           modelCatalogs={modelCatalogs}
+          modelChannels={modelChannels}
           quotas={quotas}
           modelsRefreshing={modelsRefreshing}
           onRefreshModels={onRefreshModels}
+          onProbeChannelModels={onProbeChannelModels}
+          onOpenChannelSettings={onOpenChannelSettings}
           currentHarness={currentHarness}
+          currentChannelId={currentChannelId}
           currentModel={currentModel}
           currentEffort={currentEffort}
           currentPerm={currentPerm}
@@ -3372,8 +3695,9 @@ export function WorkbenchPage({
               return next;
             });
           }}
-          onChangeDraftHarness={(next, defaultModel, defaultEffort) => {
+          onChangeDraftHarness={(next, defaultModel, defaultEffort, channelId) => {
             setDraftHarness(next);
+            setDraftChannelId(channelId ?? null);
             setDraftModel(defaultModel);
             setDraftEffort(defaultEffort);
           }}
@@ -3515,6 +3839,229 @@ export function WorkbenchPage({
           isTightCorner={dharmaCornerMode === 'tight-corner'}
         />
       )}
+
+      {/* Portaled Mobile Control-Center Session Sheet */}
+      {mobileSessionSheetOpen &&
+        (activeTask || selectedExternal) &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <>
+            <div
+              ref={sessionSheetBackdropRef}
+              className="v3-model-sheet-backdrop"
+              aria-hidden="true"
+              onClick={() => setMobileSessionSheetOpen(false)}
+            />
+            <div
+              ref={sessionSheetCardRef}
+              className="v5-mobile-control-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label="会话快捷控制板"
+            >
+              <div className="v5-sheet-grabber" aria-hidden="true" />
+              <div className="v5-sheet-head">
+                <div className="v5-sheet-title-col">
+                  <strong className="v5-sheet-title">
+                    {activeTask
+                      ? activeTask.title
+                      : customTitlesByKey[`ext:${selectedExternal!.id}`] ?? selectedExternal!.title}
+                  </strong>
+                  <div className="v5-sheet-sub mono">
+                    <V5HarnessBadge
+                      harness={activeTask ? activeTask.harness : selectedExternal!.harness}
+                      size="xs"
+                    />
+                    <span>
+                      {activeTask
+                        ? activeTaskProject?.name || activeTask.mode
+                        : activeExternalProject?.name || selectedExternal!.cwd || '本地会话'}
+                    </span>
+                    {activeTask?.branchName && (
+                      <span className="v5-sheet-branch">
+                        <GitBranchIcon size={10} />
+                        {activeTask.branchName}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="v3-modal-close-btn"
+                  aria-label="关闭会话控制板"
+                  onClick={() => setMobileSessionSheetOpen(false)}
+                >
+                  <CloseIcon size={15} />
+                </button>
+              </div>
+
+              {/* 4-Icon View Mode Segmented Strip */}
+              <div className="v5-sheet-seg-4" role="radiogroup" aria-label="对话降噪视图">
+                {(
+                  [
+                    { id: 'showAll', label: '全部', icon: <LayersIcon size={16} /> },
+                    { id: 'hideSuccessful', label: '异常', icon: <AlertCircleIcon size={16} /> },
+                    { id: 'hideAll', label: '精简', icon: <EyeOffIcon size={16} /> },
+                    { id: 'zen', label: '禅', icon: <LotusIcon size={16} /> },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={timelineMode === m.id}
+                    className={`v5-sheet-seg-btn ${timelineMode === m.id ? 'active' : ''}`}
+                    onClick={() => {
+                      handleChangeTimelineMode(m.id);
+                      setMobileSessionSheetOpen(false);
+                    }}
+                  >
+                    {m.icon}
+                    <span>{m.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              {/* 2x4 Control-Center Icon Grid */}
+              <div className="v5-sheet-tile-grid-4">
+                <button
+                  type="button"
+                  className="v5-cc-tile"
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    setTimelineFindOpen(true);
+                  }}
+                >
+                  <SearchIcon size={18} />
+                  <span>搜索</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`v5-cc-tile ${checkpoints.length > 0 ? 'accent' : ''}`}
+                  disabled={!activeTask}
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    setInspectorOpen(true);
+                    setInspectorTab('diff');
+                    setRewindRequestSeq((n) => n + 1);
+                  }}
+                >
+                  {checkpoints.length > 0 && (
+                    <span className="v5-cc-tile-count mono">{checkpoints.length}</span>
+                  )}
+                  <RewindIcon size={18} />
+                  <span>回退</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="v5-cc-tile"
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    if (selectedExternal) {
+                      void loadExternalPreview(selectedExternal.id);
+                    } else {
+                      void onRefreshDetail();
+                    }
+                  }}
+                >
+                  <RefreshIcon size={18} />
+                  <span>同步</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`v5-cc-tile ${activeSessionItem?.pinned ? 'accent' : ''}`}
+                  disabled={!activeSessionItem || !onTogglePinSession}
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    if (activeSessionItem && onTogglePinSession) {
+                      onTogglePinSession(activeSessionItem);
+                    }
+                  }}
+                >
+                  <PinIcon size={18} filled={activeSessionItem?.pinned} />
+                  <span>{activeSessionItem?.pinned ? '取消置顶' : '置顶'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="v5-cc-tile"
+                  disabled={!onRenameSession}
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    const curTitle = activeTask
+                      ? activeTask.title
+                      : customTitlesByKey[`ext:${selectedExternal!.id}`] ?? selectedExternal!.title;
+                    const next = window.prompt('重命名会话', curTitle)?.trim();
+                    if (next && next !== curTitle && onRenameSession) {
+                      onRenameSession(
+                        activeTask
+                          ? { kind: 'task', id: activeTask.id, key: `task:${activeTask.id}`, title: curTitle }
+                          : {
+                              kind: 'external',
+                              id: selectedExternal!.id,
+                              key: `ext:${selectedExternal!.id}`,
+                              title: curTitle,
+                            },
+                        next,
+                      );
+                    }
+                  }}
+                >
+                  <EditPenIcon size={18} />
+                  <span>改名</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="v5-cc-tile"
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    handleExportMarkdown();
+                  }}
+                >
+                  <DownloadIcon size={18} />
+                  <span>导出</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="v5-cc-tile"
+                  disabled={!activeSessionItem || !onToggleSettleSession}
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    if (activeSessionItem && onToggleSettleSession) {
+                      onToggleSettleSession(activeSessionItem);
+                    }
+                  }}
+                >
+                  <ArchiveIcon size={18} />
+                  <span>{activeSessionItem?.lifecycleState === 'settled' ? '恢复' : '归档'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="v5-cc-tile"
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    if (activeTask) {
+                      void handleForkFromEvent();
+                    } else {
+                      setInspectorOpen(true);
+                      setInspectorTab('diff');
+                    }
+                  }}
+                >
+                  {activeTask ? <GitForkIcon size={18} /> : <DiffIcon size={18} />}
+                  <span>{activeTask ? '分叉' : 'Diff'}</span>
+                </button>
+              </div>
+            </div>
+          </>,
+          document.body,
+        )}
 
       {/* Full-Screen Image Lightbox Modal */}
       {lightbox && (

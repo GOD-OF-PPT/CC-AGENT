@@ -20,15 +20,19 @@ type Config struct {
 	Harness         protocol.HarnessKind
 	Binary          string
 	Args            []string
+	Env             rpc.EnvOverrides
+	OnClose         func()
 	InitTimeout     time.Duration
 	Model           string
 	ModelNormalizer func(model, effort string) string
 	ArgsForModel    func(model string) []string
+	PrepareReload   func(model string, ch *protocol.RuntimeChannelConfig) (effectiveModel string, args []string, env rpc.EnvOverrides, cleanup func(), err error)
 }
 
 type Session struct {
 	ctx              context.Context
 	proc             *rpc.Process
+	cleanup          func()
 	cfg              Config
 	params           adapters.StartParams
 	cb               adapters.SessionCallbacks
@@ -44,8 +48,11 @@ type Session struct {
 // StartSession launches a pure-Go ACP JSON-RPC 2.0 client (D36: zero Python sidecar)
 // shared by Factory Droid (`droid exec --output-format acp`) and Antigravity (`agy acp --stdio`).
 func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, cb adapters.SessionCallbacks) (*Session, error) {
-	proc, err := rpc.Start(ctx, params.WorktreePath, cfg.Binary, cfg.Args...)
+	proc, err := rpc.StartWithEnv(ctx, params.WorktreePath, cfg.Env, cfg.Binary, cfg.Args...)
 	if err != nil {
+		if cfg.OnClose != nil {
+			cfg.OnClose()
+		}
 		return nil, err
 	}
 
@@ -57,6 +64,7 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 	s := &Session{
 		ctx:       ctx,
 		proc:      proc,
+		cleanup:   cfg.OnClose,
 		cfg:       cfg,
 		params:    params,
 		cb:        cb,
@@ -79,6 +87,9 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		"clientInfo":         map[string]any{"name": "cc-agent", "version": "0.2.0"},
 	}); err != nil {
 		_ = proc.Close()
+		if s.cleanup != nil {
+			s.cleanup()
+		}
 		return nil, fmt.Errorf("%s acp initialize: %w", cfg.Harness, err)
 	}
 
@@ -90,6 +101,9 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		}
 		if _, err := proc.Call(initCtx, "session/load", loadParams); err != nil {
 			_ = proc.Close()
+			if s.cleanup != nil {
+				s.cleanup()
+			}
 			return nil, fmt.Errorf("%s acp session/load: %w", cfg.Harness, err)
 		}
 		s.acpSessionID = params.ResumeThreadID
@@ -104,6 +118,9 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		resp, err := proc.Call(initCtx, "session/new", newParams)
 		if err != nil {
 			_ = proc.Close()
+			if s.cleanup != nil {
+				s.cleanup()
+			}
 			return nil, fmt.Errorf("%s acp session/new: %w", cfg.Harness, err)
 		}
 		var out struct {
@@ -256,6 +273,12 @@ func isGenuineRateLimitError(raw string) bool {
 		"rate limit",
 		"ratelimit",
 		"quota exceeded",
+		"insufficient_quota",
+		"credit balance is too low",
+		"insufficient balance",
+		"payment required",
+		"status 402",
+		"(402)",
 		"usage limit",
 		"usage_limit",
 		"too many requests",
@@ -336,11 +359,27 @@ func (s *Session) reloadForModelLocked() error {
 		return nil
 	}
 	args := s.cfg.Args
-	if s.cfg.ArgsForModel != nil {
+	env := s.cfg.Env
+	var nextCleanup func()
+	if s.cfg.PrepareReload != nil {
+		effM, prepArgs, prepEnv, prepCleanup, prepErr := s.cfg.PrepareReload(s.model, s.params.Channel)
+		if prepErr != nil {
+			return prepErr
+		}
+		if effM != "" {
+			s.model = effM
+		}
+		args = prepArgs
+		env = prepEnv
+		nextCleanup = prepCleanup
+	} else if s.cfg.ArgsForModel != nil {
 		args = s.cfg.ArgsForModel(s.model)
 	}
-	nextProc, err := rpc.Start(s.ctx, s.params.WorktreePath, s.cfg.Binary, args...)
+	nextProc, err := rpc.StartWithEnv(s.ctx, s.params.WorktreePath, env, s.cfg.Binary, args...)
 	if err != nil {
+		if nextCleanup != nil {
+			nextCleanup()
+		}
 		return err
 	}
 	nextProc.SetServerRequestHandler(s.handleServerRequest)
@@ -358,6 +397,9 @@ func (s *Session) reloadForModelLocked() error {
 		"clientInfo":         map[string]any{"name": "cc-agent", "version": "0.2.0"},
 	}); err != nil {
 		_ = nextProc.Close()
+		if nextCleanup != nil {
+			nextCleanup()
+		}
 		return err
 	}
 	loadParams := map[string]any{
@@ -370,14 +412,30 @@ func (s *Session) reloadForModelLocked() error {
 	}
 	if _, err := nextProc.Call(initCtx, "session/load", loadParams); err != nil {
 		_ = nextProc.Close()
+		if nextCleanup != nil {
+			nextCleanup()
+		}
 		return err
 	}
 	nextProc.SetLineHandler(s.handleUpdate)
 	oldProc := s.proc
+	oldCleanup := s.cleanup
 	s.proc = nextProc
+	if nextCleanup != nil {
+		s.cleanup = nextCleanup
+	} else {
+		oldCleanup = nil
+	}
 	s.reloadOnNextTurn = false
 	if oldProc != nil {
-		go func() { _ = oldProc.Close() }()
+		go func() {
+			_ = oldProc.Close()
+			if oldCleanup != nil {
+				oldCleanup()
+			}
+		}()
+	} else if oldCleanup != nil {
+		oldCleanup()
 	}
 	return nil
 }
@@ -486,14 +544,21 @@ func (s *Session) Interrupt(_ context.Context) error {
 }
 
 func (s *Session) SetModel(model, effort string) error {
+	return s.SetModelWithChannel(model, effort, s.params.Channel)
+}
+
+func (s *Session) SetModelWithChannel(model, effort string, ch *protocol.RuntimeChannelConfig) error {
 	s.mu.Lock()
+	if ch != nil {
+		s.params.Channel = ch
+	}
 	eff := effort
 	if eff == "" {
 		eff = s.effort
 	}
 	if model != "" {
 		next := strings.TrimSpace(model)
-		if s.cfg.ModelNormalizer != nil {
+		if s.params.Channel == nil && s.cfg.ModelNormalizer != nil {
 			next = s.cfg.ModelNormalizer(next, eff)
 		}
 		if next != s.model {
@@ -522,9 +587,15 @@ func (s *Session) ExternalThreadID() string { return s.acpSessionID }
 func (s *Session) Close() error {
 	s.mu.Lock()
 	proc := s.proc
+	cleanup := s.cleanup
+	s.cleanup = nil
 	s.mu.Unlock()
-	if proc == nil {
-		return nil
+	var err error
+	if proc != nil {
+		err = proc.Close()
 	}
-	return proc.Close()
+	if cleanup != nil {
+		cleanup()
+	}
+	return err
 }

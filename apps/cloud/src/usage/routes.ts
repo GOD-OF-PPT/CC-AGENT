@@ -2,7 +2,7 @@ import { desc } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { AuthEnv } from '../auth/middleware.js';
 import type { AppDb } from '../db/index.js';
-import { artifacts, hostEvents, quotaStates, sessions, tasks } from '../db/schema.js';
+import { artifacts, hostEvents, modelChannels, quotaStates, sessions, tasks } from '../db/schema.js';
 
 const USAGE_DISCLAIMER =
   '基于适配器上报数据尽力统计，不保证与官方账单完全一致';
@@ -31,16 +31,54 @@ export function createUsageRoutes(db: AppDb): Hono<AuthEnv> {
     const days = Math.max(1, Math.min(Number(c.req.query('days') ?? 30) || 30, 365));
     const cutoff = Date.now() - days * 86_400_000;
 
-    const [allTasks, allSessions, allArtifacts, allEvents, allQuotas] = await Promise.all([
+    const [allTasks, allSessions, allArtifacts, allEvents, allQuotas, allChannels] = await Promise.all([
       db.select().from(tasks),
       db.select().from(sessions).orderBy(desc(sessions.startedAt)),
       db.select().from(artifacts),
       db.select().from(hostEvents).orderBy(desc(hostEvents.createdAt)).limit(2000),
       db.select().from(quotaStates),
+      db.select().from(modelChannels),
     ]);
 
     const taskProjectMap = new Map(allTasks.map((t) => [t.id, t.projectId]));
     const sessionHarnessMap = new Map(allSessions.map((s) => [s.id, s.harness]));
+    const sessionChannelMap = new Map(allSessions.map((s) => [s.id, s.channelId ?? null]));
+    const channelRowMap = new Map(allChannels.map((c) => [c.id, c]));
+
+    const byChannel: Record<
+      string,
+      {
+        channelId: string;
+        channelName: string;
+        carrierHarness: string;
+        wireProtocol: string;
+        sessions: number;
+        inputTokens: number;
+        outputTokens: number;
+        totalTokens: number;
+        estimatedCostUsd: number;
+        rateLimits: number;
+      }
+    > = {};
+
+    const ensureChannelBucket = (cid: string) => {
+      if (!byChannel[cid]) {
+        const chRow = channelRowMap.get(cid);
+        byChannel[cid] = {
+          channelId: cid,
+          channelName: chRow?.name ?? cid,
+          carrierHarness: chRow?.carrierHarness ?? 'unknown',
+          wireProtocol: chRow?.wireProtocol ?? 'unknown',
+          sessions: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          estimatedCostUsd: 0,
+          rateLimits: 0,
+        };
+      }
+      return byChannel[cid];
+    };
 
     const byHarness: Record<
       string,
@@ -72,6 +110,23 @@ export function createUsageRoutes(db: AppDb): Hono<AuthEnv> {
       b.outputTokens += tok.output;
       totalInput += tok.input;
       totalOutput += tok.output;
+
+      if (s.channelId) {
+        const cb = ensureChannelBucket(s.channelId);
+        cb.sessions += 1;
+        cb.inputTokens += tok.input;
+        cb.outputTokens += tok.output;
+        cb.totalTokens += tok.input + tok.output;
+        const chRow = channelRowMap.get(s.channelId);
+        const mMeta = (chRow?.modelsJson ?? []).find(
+          (m) => m && typeof m.id === 'string' && m.id.toLowerCase() === (s.model ?? '').toLowerCase(),
+        );
+        if (mMeta) {
+          cb.estimatedCostUsd +=
+            (tok.input / 1_000_000) * (mMeta.inputPricePer1M ?? 0) +
+            (tok.output / 1_000_000) * (mMeta.outputPricePer1M ?? 0);
+        }
+      }
     }
 
     let totalRateLimits = 0;
@@ -83,6 +138,10 @@ export function createUsageRoutes(db: AppDb): Hono<AuthEnv> {
       const h = (ev.sessionId && sessionHarnessMap.get(ev.sessionId)) || 'unknown';
       if (harnessFilter && h !== harnessFilter) continue;
       ensureBucket(h).rateLimits += 1;
+      const evCid = ev.sessionId ? sessionChannelMap.get(ev.sessionId) : null;
+      if (evCid) {
+        ensureChannelBucket(evCid).rateLimits += 1;
+      }
       totalRateLimits += 1;
     }
 
@@ -109,6 +168,10 @@ export function createUsageRoutes(db: AppDb): Hono<AuthEnv> {
         imageCalls: totalImageCalls,
       },
       byHarness: Object.values(byHarness),
+      byChannel: Object.values(byChannel).map((x) => ({
+        ...x,
+        estimatedCostUsd: Math.round(x.estimatedCostUsd * 10_000) / 10_000,
+      })),
       quotas: allQuotas,
     });
   });

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"cc-agent/host/internal/adapters"
+	"cc-agent/host/internal/channels"
 	"cc-agent/host/internal/gitops"
 	"cc-agent/host/internal/protocol"
 	"cc-agent/host/internal/redact"
@@ -709,11 +710,14 @@ func (a *Adapter) PollQuota(ctx context.Context, cwd string) ([]protocol.QuotaSn
 		customProv = readCodexConfigCustomProviderFromFile(filepath.Join(resolvedCodexHome, "config.toml"))
 	}
 
-	// Best-effort account metadata lookup on the same app-server process (~5ms)
+	// Best-effort account metadata lookup on the same app-server process (~5ms);
+	// bound with a short sub-timeout so older CLIs that ignore unknown methods never starve rateLimits/read.
 	var rpcAcct *codexAccountMeta
-	if acctResp, acctErr := proc.Call(pCtx, "account/read", map[string]any{"refreshToken": false}); acctErr == nil {
+	acctCtx, acctCancel := context.WithTimeout(pCtx, 2500*time.Millisecond)
+	if acctResp, acctErr := proc.Call(acctCtx, "account/read", map[string]any{"refreshToken": false}); acctErr == nil {
 		rpcAcct = parseCodexAccountRead(acctResp.Result)
 	}
+	acctCancel()
 	acctMeta := mergeCodexAccountMeta(rpcAcct, readLocalCodexAuthMeta(resolvedCodexHome))
 
 	if customProv != nil {
@@ -1184,6 +1188,7 @@ func parseCodexRateLimitsWithAccount(raw json.RawMessage, source string, acct *c
 type codexSession struct {
 	ctx                   context.Context
 	proc                  *rpc.Process
+	launch                *channels.PreparedLaunch
 	params                adapters.StartParams
 	cb                    adapters.SessionCallbacks
 	mu                    sync.Mutex
@@ -1231,17 +1236,30 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		return nil, fmt.Errorf("codex binary not found: %w", err)
 	}
 
-	proc, err := rpc.Start(ctx, params.WorktreePath, bin, "app-server")
+	launch, err := channels.PrepareLaunch(protocol.HarnessKindCodex, params.Model, params.Channel)
 	if err != nil {
 		return nil, err
+	}
+
+	args := append([]string{"app-server"}, launch.ExtraArgs...)
+	proc, err := rpc.StartWithEnv(ctx, params.WorktreePath, launch.Env, bin, args...)
+	if err != nil {
+		_ = launch.Close()
+		return nil, err
+	}
+
+	effectiveModel := params.Model
+	if launch.EffectiveModel != "" {
+		effectiveModel = launch.EffectiveModel
 	}
 
 	s := &codexSession{
 		ctx:               ctx,
 		proc:              proc,
+		launch:            launch,
 		params:            params,
 		cb:                cb,
-		model:             params.Model,
+		model:             effectiveModel,
 		effort:            params.Effort,
 		permLevel:         params.PermissionLevel,
 		collaborationMode: normalizeCollaborationMode(params.CollaborationMode),
@@ -1266,6 +1284,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 			"clientInfo": map[string]any{"name": "cc-agent", "version": "0.3.0"},
 		}); fallbackErr != nil {
 			_ = proc.Close()
+			_ = launch.Close()
 			return nil, fmt.Errorf("codex initialize: %w", err)
 		}
 	}
@@ -1302,6 +1321,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	}
 	if err != nil {
 		_ = proc.Close()
+		_ = launch.Close()
 		return nil, fmt.Errorf("codex thread start/resume: %w", err)
 	}
 
@@ -1318,6 +1338,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		s.threadID = tsOut.ThreadID
 	} else if forkedFromThreadID != "" {
 		_ = proc.Close()
+		_ = launch.Close()
 		return nil, fmt.Errorf("codex thread/fork returned empty threadId for %s", params.ResumeThreadID)
 	} else {
 		s.threadID = params.ResumeThreadID
@@ -1674,6 +1695,9 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 	case "thread/tokenUsage/updated":
 		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeUsage, json.RawMessage(msg.Params))
 	case "account/rateLimits/updated":
+		if s.params.Channel != nil {
+			return
+		}
 		items := parseCodexRateLimits(msg.Params, "active_push")
 		for _, item := range items {
 			if s.cb.OnQuotaUpdate != nil {
@@ -1695,6 +1719,12 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 			strings.Contains(rawStr, "rate limit") ||
 			strings.Contains(rawStr, "ratelimit") ||
 			strings.Contains(rawStr, "quota") ||
+			strings.Contains(rawStr, "insufficient_quota") ||
+			strings.Contains(rawStr, "credit balance") ||
+			strings.Contains(rawStr, "insufficient balance") ||
+			strings.Contains(rawStr, "payment required") ||
+			strings.Contains(rawStr, "status 402") ||
+			strings.Contains(rawStr, "(402)") ||
 			strings.Contains(rawStr, "usage_limit") ||
 			strings.Contains(rawStr, "usagelimit") ||
 			strings.Contains(rawStr, "too many requests") ||
@@ -1996,30 +2026,34 @@ func (s *codexSession) ExternalThreadID() string {
 }
 
 // Close gracefully unsubscribes the active Codex thread (immediately releasing Codex's
-// single-writer lock on the thread SQLite/rollout) before tearing down the app-server process tree.
+// single-writer lock on the thread SQLite/rollout) before tearing down the app-server process tree
+// and any custom channel bridge/launcher resources.
 func (s *codexSession) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		tid := s.threadID
 		proc := s.proc
+		launch := s.launch
 		s.mu.Unlock()
 
-		if proc == nil {
-			return
-		}
-		if tid != "" {
-			select {
-			case <-proc.Done():
-			default:
-				uCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-				_, _ = proc.Call(uCtx, "thread/unsubscribe", map[string]any{
-					"threadId": tid,
-				})
-				cancel()
+		if proc != nil {
+			if tid != "" {
+				select {
+				case <-proc.Done():
+				default:
+					uCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+					_, _ = proc.Call(uCtx, "thread/unsubscribe", map[string]any{
+						"threadId": tid,
+					})
+					cancel()
+				}
 			}
+			closeErr = proc.Close()
 		}
-		closeErr = proc.Close()
+		if launch != nil {
+			_ = launch.Close()
+		}
 	})
 	return closeErr
 }

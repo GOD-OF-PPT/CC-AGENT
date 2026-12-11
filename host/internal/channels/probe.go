@@ -1,0 +1,312 @@
+package channels
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"cc-agent/host/internal/bridge"
+	"cc-agent/host/internal/protocol"
+	"cc-agent/host/internal/redact"
+)
+
+func applyProbeHeaders(req *http.Request, cmd protocol.ChannelProbeCommand) {
+	req.Header.Set("Accept", "application/json")
+	apiKey := strings.TrimSpace(cmd.ApiKey)
+	if apiKey != "" && cmd.AuthMode != protocol.ChannelAuthModeNone {
+		switch cmd.AuthMode {
+		case protocol.ChannelAuthModeXApiKey:
+			req.Header.Set("x-api-key", apiKey)
+		default:
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+	if cmd.WireProtocol == protocol.ChannelWireProtocolAnthropicMessages {
+		req.Header.Set("anthropic-version", "2023-06-01")
+	}
+	for _, h := range cmd.CustomHeaders {
+		if k := strings.TrimSpace(h.Key); k != "" {
+			req.Header.Set(k, h.Value)
+		}
+	}
+}
+
+func parseModelsListResponse(raw []byte, wire protocol.ChannelWireProtocol) []protocol.ModelCatalogEntry {
+	var wrapper struct {
+		Data   []map[string]any `json:"data"`
+		Models []map[string]any `json:"models"`
+	}
+	items := wrapper.Data
+	if json.Unmarshal(raw, &wrapper) == nil {
+		if len(wrapper.Data) > 0 {
+			items = wrapper.Data
+		} else if len(wrapper.Models) > 0 {
+			items = wrapper.Models
+		}
+	}
+	if len(items) == 0 {
+		var direct []map[string]any
+		if json.Unmarshal(raw, &direct) == nil {
+			items = direct
+		}
+	}
+
+	provider := "custom"
+	switch wire {
+	case protocol.ChannelWireProtocolAnthropicMessages:
+		provider = "anthropic"
+	case protocol.ChannelWireProtocolOpenaiResponses:
+		provider = "openai"
+	}
+
+	seen := map[string]bool{}
+	out := make([]protocol.ModelCatalogEntry, 0, len(items))
+	for _, item := range items {
+		id, _ := item["id"].(string)
+		if id == "" {
+			id, _ = item["name"].(string)
+		}
+		if id == "" {
+			id, _ = item["model"].(string)
+		}
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		// Strip Google/OpenRouter models/ prefix only if format is "models/xxx" without org slash
+		low := strings.ToLower(id)
+		if seen[low] {
+			continue
+		}
+		seen[low] = true
+		disp, _ := item["display_name"].(string)
+		if disp == "" {
+			disp, _ = item["displayName"].(string)
+		}
+		if disp == "" {
+			disp, _ = item["name"].(string)
+		}
+		if disp == "" {
+			disp = id
+		}
+		desc, _ := item["description"].(string)
+		out = append(out, protocol.ModelCatalogEntry{
+			ID:                 id,
+			DisplayName:        disp,
+			Provider:           provider,
+			Description:        desc,
+			Efforts:            []string{"low", "medium", "high"},
+			DefaultEffort:      "high",
+			SupportsImageInput: true,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	if len(out) > 0 {
+		out[0].IsDefault = true
+	}
+	return out
+}
+
+// Probe discovers available models from `{baseUrl}/models` and optionally executes a minimal
+// 1-token inference request against the configured wire protocol to verify credentials end-to-end.
+func Probe(ctx context.Context, cmd protocol.ChannelProbeCommand) protocol.ChannelProbeReportPayload {
+	start := time.Now()
+	var cleanups []func()
+	if strings.TrimSpace(cmd.ApiKey) != "" {
+		cleanups = append(cleanups, redact.RegisterDynamicSecret(cmd.ApiKey))
+	}
+	for _, h := range cmd.CustomHeaders {
+		if strings.TrimSpace(h.Value) != "" {
+			cleanups = append(cleanups, redact.RegisterDynamicSecret(h.Value))
+		}
+	}
+	defer func() {
+		for _, fn := range cleanups {
+			fn()
+		}
+	}()
+
+	base := strings.TrimSpace(cmd.BaseUrl)
+	if base == "" {
+		return protocol.ChannelProbeReportPayload{
+			Ok:               false,
+			LatencyMs:        0,
+			DiscoveredModels: []protocol.ModelCatalogEntry{},
+			Error:            "Base URL 不能为空",
+		}
+	}
+
+	normBase := ResolveOpenAIBase(base)
+	var modelEndpoints []string
+	if cmd.WireProtocol == protocol.ChannelWireProtocolAnthropicMessages {
+		normBase = bridge.ResolveAnthropicBase(base)
+		modelEndpoints = []string{
+			normBase + "/v1/models",
+			ResolveOpenAIBase(base) + "/models",
+		}
+	} else {
+		modelEndpoints = []string{
+			bridge.ResolveOpenAIEndpoint(base, "/models"),
+		}
+	}
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	var discovered []protocol.ModelCatalogEntry
+	var lastModelsErr string
+	modelsHTTPReached := false
+
+	for _, ep := range modelEndpoints {
+		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, ep, nil)
+		if err != nil {
+			cancel()
+			lastModelsErr = err.Error()
+			continue
+		}
+		applyProbeHeaders(httpReq, cmd)
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			cancel()
+			lastModelsErr = err.Error()
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			modelsHTTPReached = true
+			discovered = parseModelsListResponse(raw, cmd.WireProtocol)
+			if len(discovered) > 0 {
+				break
+			}
+		} else if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return protocol.ChannelProbeReportPayload{
+				Ok:                false,
+				LatencyMs:         time.Since(start).Milliseconds(),
+				DiscoveredModels:  []protocol.ModelCatalogEntry{},
+				NormalizedBaseUrl: normBase,
+				Error:             redact.String(fmt.Sprintf("鉴权失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))),
+			}
+		} else {
+			lastModelsErr = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+	}
+
+	testModel := strings.TrimSpace(cmd.TestModel)
+	if testModel == "" && len(discovered) > 0 {
+		testModel = discovered[0].ID
+	}
+
+	var inferenceOk *bool
+	inferencePreview := ""
+	var inferenceErr string
+
+	if (cmd.VerifyInference || !modelsHTTPReached) && testModel != "" {
+		okVal, preview, errStr := runMinimalInferenceProbe(ctx, client, cmd, testModel)
+		inferenceOk = &okVal
+		inferencePreview = preview
+		inferenceErr = errStr
+	}
+
+	latency := time.Since(start).Milliseconds()
+	overallOk := modelsHTTPReached || (inferenceOk != nil && *inferenceOk)
+	if cmd.VerifyInference && inferenceOk != nil && !*inferenceOk {
+		overallOk = false
+	}
+
+	errMsg := ""
+	if !overallOk {
+		if inferenceErr != "" {
+			errMsg = redact.String(inferenceErr)
+		} else if lastModelsErr != "" {
+			errMsg = redact.String(lastModelsErr)
+		} else {
+			errMsg = "未能获取模型列表（若该网关不提供 /models 接口，请手动填写一个模型 ID 后点击测试推理）"
+		}
+	}
+
+	res := protocol.ChannelProbeReportPayload{
+		Ok:                overallOk,
+		LatencyMs:         latency,
+		DiscoveredModels:  discovered,
+		InferencePreview:  redact.String(inferencePreview),
+		NormalizedBaseUrl: normBase,
+		Error:             errMsg,
+	}
+	if inferenceOk != nil {
+		res.InferenceOk = *inferenceOk
+	}
+	return res
+}
+
+func runMinimalInferenceProbe(
+	ctx context.Context,
+	client *http.Client,
+	cmd protocol.ChannelProbeCommand,
+	model string,
+) (bool, string, string) {
+	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	var endpoint string
+	var body map[string]any
+	switch cmd.WireProtocol {
+	case protocol.ChannelWireProtocolAnthropicMessages:
+		endpoint = bridge.ResolveAnthropicBase(cmd.BaseUrl) + "/v1/messages"
+		body = map[string]any{
+			"model":      model,
+			"max_tokens": 8,
+			"messages": []map[string]any{
+				{"role": "user", "content": "Reply OK"},
+			},
+		}
+	case protocol.ChannelWireProtocolOpenaiResponses:
+		endpoint = bridge.ResolveOpenAIEndpoint(cmd.BaseUrl, "/responses")
+		body = map[string]any{
+			"model":             model,
+			"max_output_tokens": 16,
+			"input":             "Reply OK",
+		}
+	default:
+		endpoint = bridge.ResolveOpenAIEndpoint(cmd.BaseUrl, "/chat/completions")
+		body = map[string]any{
+			"model":      model,
+			"max_tokens": 8,
+			"messages": []map[string]any{
+				{"role": "user", "content": "Reply OK"},
+			},
+		}
+	}
+
+	rawReq, _ := json.Marshal(body)
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(rawReq))
+	if err != nil {
+		return false, "", err.Error()
+	}
+	applyProbeHeaders(httpReq, cmd)
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return false, "", err.Error()
+	}
+	defer resp.Body.Close()
+	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, "", fmt.Sprintf("推理测试失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+	}
+	preview := strings.TrimSpace(string(rawResp))
+	if len(preview) > 160 {
+		preview = preview[:160] + "..."
+	}
+	return true, preview, ""
+}
