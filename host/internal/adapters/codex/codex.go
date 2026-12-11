@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -272,12 +273,242 @@ type codexAccountMeta struct {
 	SubscriptionActiveUntil string
 }
 
-func readLocalCodexAuthMeta() *codexAccountMeta {
+type codexCustomProviderMeta struct {
+	ID          string
+	Name        string
+	BaseURLHost string
+	WireAPI     string
+}
+
+func resolveCodexHomeDir(hint string) string {
+	if h := strings.TrimSpace(hint); h != "" {
+		return h
+	}
+	if env := strings.TrimSpace(os.Getenv("CODEX_HOME")); env != "" {
+		return env
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".codex")
+}
+
+// sanitizeProviderBaseHost extracts only scheme://host from a configured base_url
+// so query parameters, path tokens, or embedded credentials can never leak.
+func sanitizeProviderBaseHost(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return scheme + "://" + u.Host
+}
+
+func isOfficialOpenAIHost(sanitizedBaseHost string) bool {
+	if sanitizedBaseHost == "" {
+		return false
+	}
+	u, err := url.Parse(sanitizedBaseHost)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return h == "openai.com" || strings.HasSuffix(h, ".openai.com") ||
+		h == "chatgpt.com" || strings.HasSuffix(h, ".chatgpt.com")
+}
+
+func parseCodexConfigReadCustomProvider(raw json.RawMessage) *codexCustomProviderMeta {
+	if len(raw) == 0 {
 		return nil
 	}
-	return readCodexAuthMetaFromFile(filepath.Join(home, ".codex", "auth.json"))
+	var resp struct {
+		Config *struct {
+			ModelProvider  string `json:"model_provider"`
+			OpenAIBaseURL  string `json:"openai_base_url"`
+			ModelProviders map[string]struct {
+				Name    string `json:"name"`
+				BaseURL string `json:"base_url"`
+				WireAPI string `json:"wire_api"`
+			} `json:"model_providers"`
+		} `json:"config"`
+	}
+	if json.Unmarshal(raw, &resp) != nil || resp.Config == nil {
+		return nil
+	}
+	mpID := strings.TrimSpace(resp.Config.ModelProvider)
+	if mpID != "" && !strings.EqualFold(mpID, "openai") {
+		out := &codexCustomProviderMeta{ID: mpID}
+		if def, ok := resp.Config.ModelProviders[mpID]; ok {
+			out.Name = strings.TrimSpace(def.Name)
+			out.BaseURLHost = sanitizeProviderBaseHost(def.BaseURL)
+			out.WireAPI = strings.TrimSpace(def.WireAPI)
+		}
+		if out.BaseURLHost == "" || !isOfficialOpenAIHost(out.BaseURLHost) {
+			return out
+		}
+	}
+	if oaiHost := sanitizeProviderBaseHost(resp.Config.OpenAIBaseURL); oaiHost != "" && !isOfficialOpenAIHost(oaiHost) {
+		return &codexCustomProviderMeta{
+			ID:          "openai",
+			Name:        "Custom OpenAI Base URL",
+			BaseURLHost: oaiHost,
+		}
+	}
+	return nil
+}
+
+// readCodexConfigCustomProviderFromFile provides a lightweight, non-secret fallback
+// parser for ~/.codex/config.toml when an older Codex CLI lacks `config/read`.
+func readCodexConfigCustomProviderFromFile(configPath string) *codexCustomProviderMeta {
+	raw, err := os.ReadFile(configPath)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	unquote := func(v string) string {
+		v = strings.TrimSpace(v)
+		if idx := strings.Index(v, " #"); idx >= 0 {
+			v = strings.TrimSpace(v[:idx])
+		}
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			return strings.TrimSpace(v[1 : len(v)-1])
+		}
+		return v
+	}
+
+	section := ""
+	modelProvider := ""
+	openAIBaseURL := ""
+	providers := map[string]*codexCustomProviderMeta{}
+
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.TrimSpace(line[1 : len(line)-1])
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:eq])
+		val := unquote(line[eq+1:])
+		if section == "" {
+			switch key {
+			case "model_provider":
+				modelProvider = val
+			case "openai_base_url":
+				openAIBaseURL = val
+			}
+			continue
+		}
+		if strings.HasPrefix(section, "model_providers.") {
+			pid := strings.TrimSpace(strings.TrimPrefix(section, "model_providers."))
+			pid = strings.Trim(pid, `"'`)
+			if pid == "" || strings.Contains(pid, ".") {
+				continue
+			}
+			entry := providers[pid]
+			if entry == nil {
+				entry = &codexCustomProviderMeta{ID: pid}
+				providers[pid] = entry
+			}
+			switch key {
+			case "name":
+				entry.Name = val
+			case "base_url":
+				entry.BaseURLHost = sanitizeProviderBaseHost(val)
+			case "wire_api":
+				entry.WireAPI = val
+			}
+		}
+	}
+
+	if modelProvider != "" && !strings.EqualFold(modelProvider, "openai") {
+		entry := providers[modelProvider]
+		if entry == nil {
+			entry = &codexCustomProviderMeta{ID: modelProvider}
+		}
+		if entry.BaseURLHost == "" || !isOfficialOpenAIHost(entry.BaseURLHost) {
+			return entry
+		}
+	}
+	if oaiHost := sanitizeProviderBaseHost(openAIBaseURL); oaiHost != "" && !isOfficialOpenAIHost(oaiHost) {
+		return &codexCustomProviderMeta{
+			ID:          "openai",
+			Name:        "Custom OpenAI Base URL",
+			BaseURLHost: oaiHost,
+		}
+	}
+	return nil
+}
+
+func buildCodexCustomProviderMetaSnapshot(customProv *codexCustomProviderMeta, localAcct *codexAccountMeta) []protocol.QuotaSnapshotItem {
+	if customProv == nil {
+		return nil
+	}
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	provMap := map[string]any{
+		"id": customProv.ID,
+	}
+	if customProv.Name != "" {
+		provMap["name"] = customProv.Name
+	}
+	if customProv.BaseURLHost != "" {
+		provMap["baseUrlHost"] = customProv.BaseURLHost
+	}
+	if customProv.WireAPI != "" {
+		provMap["wireApi"] = customProv.WireAPI
+	}
+	detailMap := map[string]any{
+		"providerMode":         "custom",
+		"customProvider":       provMap,
+		"accountMetaSampledAt": nowISO,
+	}
+	if localAcct != nil && (localAcct.Email != "" || localAcct.PlanType != "" || localAcct.AccountType != "") {
+		localMap := map[string]any{}
+		if localAcct.Email != "" {
+			localMap["email"] = localAcct.Email
+		}
+		if localAcct.PlanType != "" {
+			localMap["planType"] = localAcct.PlanType
+		}
+		if localAcct.AccountType != "" {
+			localMap["accountType"] = localAcct.AccountType
+		}
+		if localAcct.WorkspaceName != "" {
+			localMap["workspaceName"] = localAcct.WorkspaceName
+		}
+		detailMap["localChatgptAuth"] = localMap
+	}
+	detailRaw, _ := json.Marshal(detailMap)
+	return []protocol.QuotaSnapshotItem{
+		{
+			Harness:  protocol.HarnessKindCodex,
+			ModelKey: "codex-account",
+			Status:   protocol.QuotaStatusNormal,
+			Source:   "provider_meta",
+			Detail:   detailRaw,
+		},
+	}
+}
+
+func readLocalCodexAuthMeta(codexHomeHint string) *codexAccountMeta {
+	codexHome := resolveCodexHomeDir(codexHomeHint)
+	if codexHome == "" {
+		return nil
+	}
+	return readCodexAuthMetaFromFile(filepath.Join(codexHome, "auth.json"))
 }
 
 // readCodexAuthMetaFromFile decodes ONLY non-secret display metadata (email, plan type,
@@ -444,24 +675,50 @@ func (a *Adapter) PollQuota(ctx context.Context, cwd string) ([]protocol.QuotaSn
 	}
 	defer func() { _ = proc.Close() }()
 
-	if _, err := proc.Call(pCtx, "initialize", map[string]any{
+	initResp, initErr := proc.Call(pCtx, "initialize", map[string]any{
 		"clientInfo":   map[string]any{"name": "cc-agent", "version": "0.3.0"},
 		"capabilities": map[string]any{"experimentalApi": true},
-	}); err != nil {
-		if _, fbErr := proc.Call(pCtx, "initialize", map[string]any{
+	})
+	if initErr != nil {
+		initResp, initErr = proc.Call(pCtx, "initialize", map[string]any{
 			"clientInfo": map[string]any{"name": "cc-agent", "version": "0.2.0"},
-		}); fbErr != nil {
-			return nil, fbErr
+		})
+		if initErr != nil {
+			return nil, initErr
 		}
 	}
 	_ = proc.Notify("initialized", map[string]any{})
+
+	codexHome := ""
+	var initMeta struct {
+		CodexHome string `json:"codexHome"`
+	}
+	if json.Unmarshal(initResp.Result, &initMeta) == nil {
+		codexHome = strings.TrimSpace(initMeta.CodexHome)
+	}
+	resolvedCodexHome := resolveCodexHomeDir(codexHome)
+
+	// Detect custom model_provider / non-OpenAI base_url before querying chatgpt.com/wham/usage.
+	// Codex's `account/rateLimits/read` always queries chatgpt.com using ~/.codex/auth.json
+	// even when turns route to a custom provider gateway; reporting that unrelated auth.json
+	// account (often Free) would overwrite the real gateway Pro/ProLite rate limits.
+	var customProv *codexCustomProviderMeta
+	if cfgResp, cfgErr := proc.Call(pCtx, "config/read", map[string]any{}); cfgErr == nil {
+		customProv = parseCodexConfigReadCustomProvider(cfgResp.Result)
+	} else if resolvedCodexHome != "" {
+		customProv = readCodexConfigCustomProviderFromFile(filepath.Join(resolvedCodexHome, "config.toml"))
+	}
 
 	// Best-effort account metadata lookup on the same app-server process (~5ms)
 	var rpcAcct *codexAccountMeta
 	if acctResp, acctErr := proc.Call(pCtx, "account/read", map[string]any{"refreshToken": false}); acctErr == nil {
 		rpcAcct = parseCodexAccountRead(acctResp.Result)
 	}
-	acctMeta := mergeCodexAccountMeta(rpcAcct, readLocalCodexAuthMeta())
+	acctMeta := mergeCodexAccountMeta(rpcAcct, readLocalCodexAuthMeta(resolvedCodexHome))
+
+	if customProv != nil {
+		return buildCodexCustomProviderMetaSnapshot(customProv, acctMeta), nil
+	}
 
 	resp, err := proc.Call(pCtx, "account/rateLimits/read", map[string]any{
 		"excludeResetCreditDetails": false,
@@ -904,6 +1161,7 @@ func parseCodexRateLimitsWithAccount(raw json.RawMessage, source string, acct *c
 
 	if source == "active_rpc" {
 		detailMap["accountMetaSampledAt"] = nowISO
+		detailMap["providerMode"] = "native"
 	}
 
 	detailRaw, err := json.Marshal(detailMap)

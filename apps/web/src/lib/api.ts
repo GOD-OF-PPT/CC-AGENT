@@ -1064,6 +1064,29 @@ export interface CodexExtraBucketSnapshot {
   secondaryResetAt?: string | null;
 }
 
+export interface CodexCustomProviderMeta {
+  id: string;
+  name?: string | null;
+  baseUrlHost?: string | null;
+  wireApi?: string | null;
+}
+
+export interface CodexLocalChatgptAuthMeta {
+  email?: string | null;
+  planType?: string | null;
+  accountType?: string | null;
+  workspaceName?: string | null;
+}
+
+export interface CodexRpcMismatchMeta {
+  reason?: string;
+  ignoredPlanType?: string;
+  ignoredUsedPercent?: number;
+  ignoredWindowDurationMins?: number;
+  ignoredAccountEmail?: string;
+  detectedAt?: string;
+}
+
 export interface QuotaStateItem {
   id: string;
   hostId: string;
@@ -1076,6 +1099,10 @@ export interface QuotaStateItem {
   detail?: {
     sampledAt?: string;
     accountMetaSampledAt?: string;
+    providerMode?: 'native' | 'custom' | string;
+    customProvider?: CodexCustomProviderMeta;
+    localChatgptAuth?: CodexLocalChatgptAuthMeta;
+    rpcMismatch?: CodexRpcMismatchMeta;
     planType?: string;
     limitId?: string;
     limitName?: string;

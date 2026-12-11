@@ -28,6 +28,8 @@ function formatDateTime(iso?: string | null): string {
 export interface CodexQuotaInfoButtonProps {
   disp: ResolvedQuotaDisplay;
   hostName?: string;
+  hostVersion?: string;
+  hostCapabilities?: string[];
   onRefresh?: () => Promise<void>;
   refreshing?: boolean;
 }
@@ -35,6 +37,8 @@ export interface CodexQuotaInfoButtonProps {
 export function CodexQuotaInfoButton({
   disp,
   hostName,
+  hostVersion,
+  hostCapabilities,
   onRefresh,
   refreshing = false,
 }: CodexQuotaInfoButtonProps) {
@@ -142,6 +146,10 @@ export function CodexQuotaInfoButton({
   if (!meta) return null;
 
   const availResetCards = meta.resetCredits?.availableCount ?? 0;
+  const isCustomProvider = Boolean(meta.customProvider || meta.providerMode === 'custom');
+  const hostSupportsCodexMeta =
+    Boolean(hostCapabilities?.includes('quota.codex_meta')) || Boolean(meta.accountMetaSampledAt);
+  const isLegacyHost = !hostSupportsCodexMeta && Boolean(hostVersion);
 
   const content = (
     <div
@@ -170,37 +178,79 @@ export function CodexQuotaInfoButton({
       </div>
 
       <div className="v4-quota-info-body">
+        {meta.rpcMismatch && (
+          <div className="v4-quota-info-warn-box" role="status">
+            <strong>已拦截不一致的 Free 账户上报</strong>
+            <span>
+              宿主机官方接口返回了 {meta.rpcMismatch.ignoredPlanLabel}
+              {meta.rpcMismatch.ignoredAccountEmail ? ` (${meta.rpcMismatch.ignoredAccountEmail})` : ''}
+              ，与当前活跃的 {meta.planLabel} 会话冲突（通常因为 Codex 配置了自定义网关/中转通道，而本机
+              auth.json 登录的是另一个 Free 账号）；系统已自动保留真实付费配额。
+            </span>
+          </div>
+        )}
+
+        {meta.customProvider && (
+          <section className="v4-quota-info-section">
+            <div className="v4-quota-info-sec-head">
+              <span className="v4-quota-info-sec-title">自定义通道（Custom Provider）</span>
+              <Badge tone="default">{meta.customProvider.id}</Badge>
+            </div>
+            <div className="v4-quota-info-kv-list">
+              {meta.customProvider.baseUrlHost && (
+                <div className="v4-quota-info-kv">
+                  <span className="v4-quota-info-k">网关域名</span>
+                  <span className="v4-quota-info-v mono">{meta.customProvider.baseUrlHost}</span>
+                </div>
+              )}
+              {meta.customProvider.wireApi && (
+                <div className="v4-quota-info-kv">
+                  <span className="v4-quota-info-k">接口协议</span>
+                  <span className="v4-quota-info-v mono">{meta.customProvider.wireApi}</span>
+                </div>
+              )}
+            </div>
+            <div className="v4-quota-info-muted" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+              当前 Codex 对话与配额由自定义网关实时响应头透传，OpenAI 官方 /wham/usage 无法查询该通道的订阅邮箱与重置卡。
+            </div>
+          </section>
+        )}
+
         {/* Section 1: Subscription & Account */}
         <section className="v4-quota-info-section">
           <div className="v4-quota-info-sec-title">订阅账户</div>
           <div className="v4-quota-info-kv-list">
-            <div className="v4-quota-info-kv">
-              <span className="v4-quota-info-k">账户邮箱</span>
-              <span className="v4-quota-info-v">
-                {meta.accountEmail ? (
-                  <span className="v4-quota-info-email-row">
-                    <span className="mono">{meta.accountEmail}</span>
-                    <button
-                      type="button"
-                      className="v4-quota-info-copy-btn"
-                      title="复制邮箱"
-                      aria-label="复制订阅账户邮箱"
-                      onClick={async () => {
-                        const ok = await copyTextToClipboard(meta.accountEmail!);
-                        if (ok) {
-                          setCopiedEmail(true);
-                          window.setTimeout(() => setCopiedEmail(false), 1500);
-                        }
-                      }}
-                    >
-                      {copiedEmail ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
-                    </button>
-                  </span>
-                ) : (
-                  <span className="v4-quota-info-muted">暂未采集</span>
-                )}
-              </span>
-            </div>
+            {!isCustomProvider && (
+              <div className="v4-quota-info-kv">
+                <span className="v4-quota-info-k">账户邮箱</span>
+                <span className="v4-quota-info-v">
+                  {meta.accountEmail ? (
+                    <span className="v4-quota-info-email-row">
+                      <span className="mono">{meta.accountEmail}</span>
+                      <button
+                        type="button"
+                        className="v4-quota-info-copy-btn"
+                        title="复制邮箱"
+                        aria-label="复制订阅账户邮箱"
+                        onClick={async () => {
+                          const ok = await copyTextToClipboard(meta.accountEmail!);
+                          if (ok) {
+                            setCopiedEmail(true);
+                            window.setTimeout(() => setCopiedEmail(false), 1500);
+                          }
+                        }}
+                      >
+                        {copiedEmail ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
+                      </button>
+                    </span>
+                  ) : (
+                    <span className="v4-quota-info-muted">
+                      {isLegacyHost ? `需升级 cc-host (当前 v${hostVersion})` : '暂未采集'}
+                    </span>
+                  )}
+                </span>
+              </div>
+            )}
 
             <div className="v4-quota-info-kv">
               <span className="v4-quota-info-k">订阅方案</span>
@@ -234,6 +284,19 @@ export function CodexQuotaInfoButton({
                 </span>
               </div>
             )}
+
+            {isCustomProvider && meta.localChatgptAuth && (
+              <div className="v4-quota-info-kv">
+                <span className="v4-quota-info-k">本机 ChatGPT 登录</span>
+                <span className="v4-quota-info-v v4-quota-info-muted">
+                  {meta.localChatgptAuth.email ? <span className="mono">{meta.localChatgptAuth.email}</span> : null}
+                  {meta.localChatgptAuth.planLabel
+                    ? `${meta.localChatgptAuth.email ? ' · ' : ''}${meta.localChatgptAuth.planLabel}`
+                    : ''}
+                  （未用于当前通道）
+                </span>
+              </div>
+            )}
           </div>
         </section>
 
@@ -241,7 +304,9 @@ export function CodexQuotaInfoButton({
         <section className="v4-quota-info-section">
           <div className="v4-quota-info-sec-head">
             <span className="v4-quota-info-sec-title">重置卡（Reset Credits）</span>
-            {meta.resetCredits !== null ? (
+            {isCustomProvider ? (
+              <Badge tone="default">自定义通道不适用</Badge>
+            ) : meta.resetCredits !== null ? (
               <Badge tone={meta.resetCredits.availableCount > 0 ? 'green' : 'default'}>
                 可用 {meta.resetCredits.availableCount} 张
               </Badge>
@@ -250,13 +315,22 @@ export function CodexQuotaInfoButton({
             )}
           </div>
 
-          {meta.resetCredits === null ? (
+          {isCustomProvider ? (
+            <div className="v4-quota-info-muted" style={{ fontSize: 12 }}>
+              仅原生 ChatGPT 订阅直连支持查询重置卡；当前主机使用自定义网关通道，已跳过官方账号覆盖。
+            </div>
+          ) : meta.resetCredits === null ? (
             <div className="v4-quota-info-empty-hint">
-              <span>尚未通过宿主机 Codex RPC 采集重置卡与邮箱；点击刷新获取最新账户状态（需新版 cc-host）。</span>
+              <span>
+                {isLegacyHost
+                  ? `当前主机${hostName ? ` ${hostName}` : ''} 运行旧版 cc-host (v${hostVersion})，不支持采集订阅邮箱、重置卡及自定义通道识别；升级至 v0.3.8+ 后自动生效。`
+                  : '尚未通过宿主机 Codex RPC 采集重置卡与邮箱；点击刷新获取最新账户状态。'}
+              </span>
               {onRefresh && (
                 <button
                   type="button"
                   className="cc-mini-btn"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
                   disabled={refreshing}
                   onClick={() => void onRefresh()}
                 >
@@ -419,9 +493,11 @@ export function CodexQuotaInfoButton({
         aria-haspopup="dialog"
         aria-expanded={open}
         title={
-          meta.accountEmail
-            ? `订阅账户：${meta.accountEmail}${meta.resetCredits ? ` · 重置卡 ${meta.resetCredits.availableCount} 张` : ''}（点击查看详情）`
-            : '查看 Codex 订阅账户邮箱、重置卡与额外积分详情'
+          meta.customProvider
+            ? `自定义通道：${meta.customProvider.baseUrlHost || meta.customProvider.id}（点击查看详情）`
+            : meta.accountEmail
+              ? `订阅账户：${meta.accountEmail}${meta.resetCredits ? ` · 重置卡 ${meta.resetCredits.availableCount} 张` : ''}（点击查看详情）`
+              : '查看 Codex 订阅账户邮箱、重置卡与额外积分详情'
         }
         onClick={(e) => {
           e.stopPropagation();
@@ -429,9 +505,11 @@ export function CodexQuotaInfoButton({
         }}
       >
         <InfoIcon size={13.5} />
-        {availResetCards > 0 && (
+        {availResetCards > 0 ? (
           <span className="v4-quota-info-card-badge mono">重置卡 ×{availResetCards}</span>
-        )}
+        ) : meta.customProvider ? (
+          <span className="v4-quota-info-provider-badge">自定义通道</span>
+        ) : null}
       </button>
 
       {open &&

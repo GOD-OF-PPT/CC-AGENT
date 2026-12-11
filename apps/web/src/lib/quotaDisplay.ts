@@ -42,6 +42,31 @@ export interface ResolvedCodexExtraBucket {
   secondaryResetText: string | null;
 }
 
+export interface ResolvedCodexCustomProvider {
+  id: string;
+  name: string | null;
+  baseUrlHost: string | null;
+  wireApi: string | null;
+}
+
+export interface ResolvedCodexLocalChatgptAuth {
+  email: string | null;
+  planType: string | null;
+  planLabel: string | null;
+  accountType: string | null;
+  workspaceName: string | null;
+}
+
+export interface ResolvedCodexRpcMismatch {
+  reason: string;
+  ignoredPlanType: string;
+  ignoredPlanLabel: string;
+  ignoredUsedPercent: number;
+  ignoredWindowDurationMins: number | null;
+  ignoredAccountEmail: string | null;
+  detectedAt: string | null;
+}
+
 export interface ResolvedCodexQuotaMeta {
   accountEmail: string | null;
   accountType: string | null;
@@ -68,6 +93,10 @@ export interface ResolvedCodexQuotaMeta {
     resetsAt: string | null;
   } | null;
   extraBuckets: ResolvedCodexExtraBucket[];
+  providerMode: string | null;
+  customProvider: ResolvedCodexCustomProvider | null;
+  localChatgptAuth: ResolvedCodexLocalChatgptAuth | null;
+  rpcMismatch: ResolvedCodexRpcMismatch | null;
   accountMetaSampledAt: string | null;
   hasRpcAccountData: boolean;
 }
@@ -264,11 +293,63 @@ function resolveCodexQuotaMeta(q: QuotaStateItem, nowMs: number): ResolvedCodexQ
     }
   }
 
+  const providerMode = pickStr(d?.providerMode);
+  let customProvider: ResolvedCodexCustomProvider | null = null;
+  if (d?.customProvider && typeof d.customProvider === 'object' && !Array.isArray(d.customProvider)) {
+    const id = pickStr(d.customProvider.id);
+    if (id) {
+      customProvider = {
+        id,
+        name: pickStr(d.customProvider.name),
+        baseUrlHost: pickStr(d.customProvider.baseUrlHost),
+        wireApi: pickStr(d.customProvider.wireApi),
+      };
+    }
+  }
+
+  let localChatgptAuth: ResolvedCodexLocalChatgptAuth | null = null;
+  if (
+    d?.localChatgptAuth &&
+    typeof d.localChatgptAuth === 'object' &&
+    !Array.isArray(d.localChatgptAuth)
+  ) {
+    const email = pickStr(d.localChatgptAuth.email);
+    const localPlan = pickStr(d.localChatgptAuth.planType);
+    const localType = pickStr(d.localChatgptAuth.accountType);
+    const localWs = pickStr(d.localChatgptAuth.workspaceName);
+    if (email || localPlan || localType || localWs) {
+      localChatgptAuth = {
+        email,
+        planType: localPlan,
+        planLabel: localPlan ? resolveCodexPlanLabel(localPlan) : null,
+        accountType: localType,
+        workspaceName: localWs,
+      };
+    }
+  }
+
+  let rpcMismatch: ResolvedCodexRpcMismatch | null = null;
+  if (d?.rpcMismatch && typeof d.rpcMismatch === 'object' && !Array.isArray(d.rpcMismatch)) {
+    const ignoredPlan = pickStr(d.rpcMismatch.ignoredPlanType) ?? 'free';
+    const rawUsed = Number(d.rpcMismatch.ignoredUsedPercent ?? 0);
+    const rawWin = d.rpcMismatch.ignoredWindowDurationMins;
+    rpcMismatch = {
+      reason: pickStr(d.rpcMismatch.reason) ?? 'paid_session_contradicts_free_rpc',
+      ignoredPlanType: ignoredPlan,
+      ignoredPlanLabel: resolveCodexPlanLabel(ignoredPlan),
+      ignoredUsedPercent: Number.isFinite(rawUsed) ? Math.min(100, Math.max(0, Math.round(rawUsed))) : 0,
+      ignoredWindowDurationMins: typeof rawWin === 'number' && Number.isFinite(rawWin) ? rawWin : null,
+      ignoredAccountEmail: pickStr(d.rpcMismatch.ignoredAccountEmail),
+      detectedAt: pickStr(d.rpcMismatch.detectedAt),
+    };
+  }
+
   const hasRpcAccountData = Boolean(
     accountEmail ||
       workspaceName ||
       subscriptionActiveUntil ||
       resetCredits !== null ||
+      customProvider !== null ||
       accountMetaSampledAt,
   );
 
@@ -290,6 +371,10 @@ function resolveCodexQuotaMeta(q: QuotaStateItem, nowMs: number): ResolvedCodexQ
     resetCredits,
     individualLimit,
     extraBuckets,
+    providerMode,
+    customProvider,
+    localChatgptAuth,
+    rpcMismatch,
     accountMetaSampledAt,
     hasRpcAccountData,
   };
@@ -319,6 +404,8 @@ function resolveQuotaSourceLabel(source: string): string {
       return '会话实时推送';
     case 'active_rpc':
       return '主动 RPC 采集';
+    case 'provider_meta':
+      return '自定义通道元数据';
     case 'passive_event':
       return '限流事件感知';
     case 'manual':

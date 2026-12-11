@@ -1580,6 +1580,7 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         user={user}
         hosts={hosts}
+        quotas={quotas}
         projects={projects}
         modelCatalogs={modelCatalogs}
         modelsRefreshing={modelsRefreshing}

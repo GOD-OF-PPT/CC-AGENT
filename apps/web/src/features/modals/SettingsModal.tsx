@@ -13,6 +13,7 @@ import {
   type AuthUser,
   type HostItem,
   type ProjectItem,
+  type QuotaStateItem,
   type StoredHarnessCatalogItem,
   type WorktreeConfigInspectionItem,
 } from '../../lib/api';
@@ -30,6 +31,7 @@ export interface SettingsModalProps {
   onClose: () => void;
   user: AuthUser;
   hosts: HostItem[];
+  quotas?: QuotaStateItem[];
   projects?: ProjectItem[];
   modelCatalogs: StoredHarnessCatalogItem[];
   modelsRefreshing: boolean;
@@ -60,6 +62,7 @@ export function SettingsModal({
   onClose,
   user,
   hosts,
+  quotas,
   projects = [],
   modelCatalogs,
   modelsRefreshing,
@@ -362,7 +365,7 @@ export function SettingsModal({
               </div>
             )}
 
-            {tab === 'quotas' && <QuotaPage hosts={hosts} />}
+            {tab === 'quotas' && <QuotaPage hosts={hosts} liveQuotas={quotas} />}
 
             {tab === 'security' && (
               <SettingsPage

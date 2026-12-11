@@ -271,3 +271,105 @@ func TestParseCodexAccountAndResetCreditsAndAuthMeta(t *testing.T) {
 		t.Fatalf("unexpected extraBuckets: %+v", parsed.ExtraBuckets)
 	}
 }
+
+func TestCodexCustomProviderSkipsFreeRateLimitAndRedactsSecrets(t *testing.T) {
+	// 1. Parse config/read response with custom gateway + secret token in URL query & bearer field
+	cfgRaw := json.RawMessage(`{
+		"config": {
+			"model_provider": "custom",
+			"openai_base_url": null,
+			"model_providers": {
+				"custom": {
+					"name": "OpenAI",
+					"base_url": "https://user:pass@aihub.seasungame.com/aidirect/v1?api_key=SECRET_URL_KEY",
+					"wire_api": "responses",
+					"experimental_bearer_token": "SECRET_BEARER_MUST_NEVER_LEAK"
+				}
+			}
+		}
+	}`)
+	prov := parseCodexConfigReadCustomProvider(cfgRaw)
+	if prov == nil {
+		t.Fatal("expected custom provider to be detected")
+	}
+	if prov.ID != "custom" || prov.BaseURLHost != "https://aihub.seasungame.com" || prov.WireAPI != "responses" {
+		t.Fatalf("unexpected custom provider: %+v", prov)
+	}
+
+	// Native OpenAI config must NOT be flagged as custom
+	nativeRaw := json.RawMessage(`{
+		"config": {
+			"model_provider": "openai",
+			"openai_base_url": "https://api.openai.com/v1"
+		}
+	}`)
+	if got := parseCodexConfigReadCustomProvider(nativeRaw); got != nil {
+		t.Fatalf("expected nil for native openai provider, got %+v", got)
+	}
+
+	// Fallback config.toml parser
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.toml")
+	tomlText := `
+model = "gpt-6.2-sol"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "OpenAI"
+base_url = "https://aihub.seasungame.com/aidirect/v1"
+wire_api = "responses"
+experimental_bearer_token = "SECRET_TOML_BEARER"
+`
+	if err := os.WriteFile(cfgPath, []byte(tomlText), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+	fromFile := readCodexConfigCustomProviderFromFile(cfgPath)
+	if fromFile == nil || fromFile.ID != "custom" || fromFile.BaseURLHost != "https://aihub.seasungame.com" {
+		t.Fatalf("unexpected fallback file provider: %+v", fromFile)
+	}
+
+	// Build provider_meta snapshot with an unrelated local Free ChatGPT login
+	localFree := &codexAccountMeta{
+		Email:       "personal-free@example.com",
+		PlanType:    "free",
+		AccountType: "chatgpt",
+	}
+	items := buildCodexCustomProviderMetaSnapshot(prov, localFree)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 provider_meta item, got %d", len(items))
+	}
+	if items[0].Source != "provider_meta" || items[0].ModelKey != "codex-account" {
+		t.Fatalf("unexpected snapshot metadata: %+v", items[0])
+	}
+	detailStr := string(items[0].Detail)
+	if strings.Contains(detailStr, "SECRET_") || strings.Contains(detailStr, "pass@") || strings.Contains(detailStr, "aidirect") {
+		t.Fatalf("secret or path leaked into detail: %s", detailStr)
+	}
+	var parsed struct {
+		ProviderMode         string `json:"providerMode"`
+		PlanType             string `json:"planType"`
+		AccountEmail         string `json:"accountEmail"`
+		AccountMetaSampledAt string `json:"accountMetaSampledAt"`
+		CustomProvider       struct {
+			ID          string `json:"id"`
+			BaseURLHost string `json:"baseUrlHost"`
+			WireAPI     string `json:"wireApi"`
+		} `json:"customProvider"`
+		LocalChatgptAuth struct {
+			Email    string `json:"email"`
+			PlanType string `json:"planType"`
+		} `json:"localChatgptAuth"`
+	}
+	if err := json.Unmarshal(items[0].Detail, &parsed); err != nil {
+		t.Fatalf("unmarshal provider_meta detail: %v", err)
+	}
+	if parsed.PlanType != "" || parsed.AccountEmail != "" {
+		t.Fatalf("provider_meta must NOT set top-level planType/accountEmail (would overwrite gateway prolite): %+v", parsed)
+	}
+	if parsed.ProviderMode != "custom" || parsed.CustomProvider.BaseURLHost != "https://aihub.seasungame.com" {
+		t.Fatalf("unexpected customProvider payload: %+v", parsed)
+	}
+	if parsed.LocalChatgptAuth.Email != "personal-free@example.com" || parsed.LocalChatgptAuth.PlanType != "free" {
+		t.Fatalf("expected separated localChatgptAuth metadata: %+v", parsed)
+	}
+}

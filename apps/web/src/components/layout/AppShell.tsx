@@ -553,7 +553,11 @@ export function AppShell({
           {topQuotas.map((disp) => {
             const toneCls = disp.exhausted ? 'danger' : disp.warning ? 'warn' : '';
             const extraHintParts: string[] = [];
-            if (disp.codexMeta?.accountEmail) {
+            if (disp.codexMeta?.customProvider) {
+              extraHintParts.push(
+                `自定义通道 ${disp.codexMeta.customProvider.baseUrlHost || disp.codexMeta.customProvider.id}`,
+              );
+            } else if (disp.codexMeta?.accountEmail) {
               extraHintParts.push(disp.codexMeta.accountEmail);
             }
             if (disp.codexMeta?.resetCredits) {

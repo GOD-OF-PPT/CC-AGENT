@@ -36,7 +36,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.3.7"
+const HostVersion = "0.3.8"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -53,6 +53,7 @@ var HostCapabilities = []string{
 	"worktree.config",
 	"git.branches",
 	"tool.structured",
+	"quota.codex_meta",
 }
 
 func main() {

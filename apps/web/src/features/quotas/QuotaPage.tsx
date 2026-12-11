@@ -1,23 +1,38 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { quotasApi, type HostItem, type ModelGroupItem, type QuotaStateItem } from '../../lib/api';
 import { RefreshIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import { resolveQuotaDisplay } from '../../lib/quotaDisplay';
 import { CodexQuotaInfoButton } from './CodexQuotaInfoPopover';
 
-export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
-  const [items, setItems] = useState<QuotaStateItem[]>([]);
+export function QuotaPage({ hosts, liveQuotas }: { hosts: HostItem[]; liveQuotas?: QuotaStateItem[] }) {
+  const [items, setItems] = useState<QuotaStateItem[]>(() => liveQuotas ?? []);
   const [groups, setGroups] = useState<ModelGroupItem[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const pollTimersRef = useRef<number[]>([]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const id of pollTimersRef.current) window.clearTimeout(id);
+      pollTimersRef.current = [];
+    };
+  }, []);
+
+  // Sync live WebSocket quota updates from App without waiting for manual reload
+  useEffect(() => {
+    if (liveQuotas && liveQuotas.length > 0) {
+      setItems(liveQuotas);
+    }
+  }, [liveQuotas]);
 
   async function load() {
     try {
@@ -36,10 +51,17 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
   async function handleRefresh() {
     setBusy(true);
     setNotice(null);
+    for (const id of pollTimersRef.current) window.clearTimeout(id);
+    pollTimersRef.current = [];
     try {
       const res = await quotasApi.refresh();
       setNotice(`已向 ${res.polledHosts} 台在线主机发起实时额度采集`);
-      setTimeout(() => void load(), 1200);
+      void load();
+      // Windows codex.cmd app-server can take 5-9s to respond; follow up twice
+      pollTimersRef.current = [
+        window.setTimeout(() => void load(), 2000),
+        window.setTimeout(() => void load(), 7000),
+      ];
     } catch (err) {
       setError(err instanceof Error ? err.message : '刷新失败');
     } finally {
@@ -149,6 +171,8 @@ export function QuotaPage({ hosts }: { hosts: HostItem[] }) {
                                   <CodexQuotaInfoButton
                                     disp={disp}
                                     hostName={h.name}
+                                    hostVersion={h.version}
+                                    hostCapabilities={h.capabilities}
                                     onRefresh={handleRefresh}
                                     refreshing={busy}
                                   />

@@ -155,4 +155,73 @@ describe('CodexQuotaInfoButton', () => {
       root.unmount();
     });
   });
+
+  it('displays custom provider info and rpc mismatch guard explanation cleanly', () => {
+    const q: QuotaStateItem = {
+      id: 'qst_custom',
+      hostId: 'h1',
+      harness: 'codex',
+      modelKey: 'codex-account',
+      usedPercent: 13,
+      status: 'normal',
+      resetAt: '2026-12-17T21:33:26Z',
+      source: 'local_transcript',
+      detail: {
+        planType: 'prolite',
+        primaryUsedPercent: 13,
+        windowDurationMins: 10080,
+        providerMode: 'custom',
+        customProvider: {
+          id: 'custom',
+          name: 'OpenAI',
+          baseUrlHost: 'https://aihub.seasungame.com',
+          wireApi: 'responses',
+        },
+        localChatgptAuth: {
+          email: 'free-personal@example.com',
+          planType: 'free',
+          accountType: 'chatgpt',
+        },
+        rpcMismatch: {
+          reason: 'paid_session_contradicts_free_rpc',
+          ignoredPlanType: 'free',
+          ignoredUsedPercent: 0,
+        },
+      },
+      updatedAt: '2026-12-11T00:50:00Z',
+    };
+    const disp = resolveQuotaDisplay(q, Date.parse('2026-12-11T00:55:00Z'));
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <CodexQuotaInfoButton
+          disp={disp}
+          hostName="DESKTOP-Q6CO5U9"
+          hostVersion="0.3.8"
+          hostCapabilities={['quota.codex_meta']}
+        />,
+      );
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>('.v4-quota-info-btn')!;
+    expect(trigger.textContent).toContain('自定义通道');
+
+    act(() => {
+      trigger.click();
+    });
+    const dialog = document.body.querySelector<HTMLElement>('.v4-quota-info-popover');
+    expect(dialog?.textContent).toContain('https://aihub.seasungame.com');
+    expect(dialog?.textContent).toContain('已拦截不一致的 Free 账户上报');
+    expect(dialog?.textContent).toContain('free-personal@example.com');
+    expect(dialog?.textContent).toContain('未用于当前通道');
+    expect(dialog?.textContent).toContain('自定义通道不适用');
+
+    act(() => {
+      root.unmount();
+    });
+  });
 });
