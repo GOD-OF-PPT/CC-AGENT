@@ -1230,6 +1230,25 @@ func isCodexActiveWriterError(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "already has an active writer")
 }
 
+// formatTOMLString formats a string as a TOML literal string ('...') whenever safe.
+// Using single quotes avoids embedded double quotes (") and backslash escaping, which
+// also prevents Windows cmd.exe batch wrappers from corrupting quoted argv tokens.
+func formatTOMLString(s string) string {
+	if !strings.ContainsAny(s, "'\r\n") {
+		return "'" + s + "'"
+	}
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func formatTOMLStringArray(items []string) string {
+	parts := make([]string, len(items))
+	for i, item := range items {
+		parts[i] = formatTOMLString(item)
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
 func applyCodexMCPConfig(mcp *adapters.SessionMCPConfig, args []string, env *rpc.EnvOverrides) []string {
 	if mcp == nil || strings.TrimSpace(mcp.Command) == "" {
 		return args
@@ -1238,12 +1257,10 @@ func applyCodexMCPConfig(mcp *adapters.SessionMCPConfig, args []string, env *rpc
 	if name == "" {
 		name = "cc_agent"
 	}
-	cmdJSON, _ := json.Marshal(mcp.Command)
-	argsJSON, _ := json.Marshal(mcp.Args)
 
 	out := append(args,
-		"-c", fmt.Sprintf("mcp_servers.%s.command=%s", name, string(cmdJSON)),
-		"-c", fmt.Sprintf("mcp_servers.%s.args=%s", name, string(argsJSON)),
+		"-c", fmt.Sprintf("mcp_servers.%s.command=%s", name, formatTOMLString(mcp.Command)),
+		"-c", fmt.Sprintf("mcp_servers.%s.args=%s", name, formatTOMLStringArray(mcp.Args)),
 	)
 
 	if len(mcp.Env) > 0 {
@@ -1260,8 +1277,7 @@ func applyCodexMCPConfig(mcp *adapters.SessionMCPConfig, args []string, env *rpc
 		}
 		sort.Strings(keys)
 		if len(keys) > 0 {
-			keysJSON, _ := json.Marshal(keys)
-			out = append(out, "-c", fmt.Sprintf("mcp_servers.%s.env_vars=%s", name, string(keysJSON)))
+			out = append(out, "-c", fmt.Sprintf("mcp_servers.%s.env_vars=%s", name, formatTOMLStringArray(keys)))
 		}
 	}
 	return out

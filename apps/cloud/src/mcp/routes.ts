@@ -90,10 +90,21 @@ export function createHostMcpRoute(db: AppDb, mcpService: McpOrchestrationServic
       return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
     }
 
+    const reqObj = body as { method?: unknown; params?: { name?: unknown } };
+    const methodName = typeof reqObj?.method === 'string' ? reqObj.method : '';
+    const toolName = typeof reqObj?.params?.name === 'string' ? reqObj.params.name : '';
+    const taskIdHeader = c.req.header('x-cc-task-id') || undefined;
+    const sessionIdHeader = c.req.header('x-cc-session-id') || undefined;
+    if (methodName === 'initialize' || methodName === 'tools/list' || methodName === 'tools/call') {
+      console.log(
+        `[cc-cloud] mcp.host host=${host.id} method=${methodName}${toolName ? ` tool=${toolName}` : ''} task=${taskIdHeader ?? '-'}`,
+      );
+    }
+
     const resp = await mcpService.handleJsonRpc(body, {
       hostId: host.id,
-      taskId: c.req.header('x-cc-task-id') || undefined,
-      sessionId: c.req.header('x-cc-session-id') || undefined,
+      taskId: taskIdHeader,
+      sessionId: sessionIdHeader,
       actor: `host:${host.name}`,
     });
     return c.json(resp);

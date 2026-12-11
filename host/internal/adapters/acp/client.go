@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cc-agent/host/internal/adapters"
@@ -44,10 +46,86 @@ type Session struct {
 	effort           string
 	permLevel        protocol.PermissionLevel
 	reloadOnNextTurn bool
+	mcpReadyCh       chan struct{}
+	mcpReadyPath     string
+}
+
+var mcpReadyFileSeq atomic.Uint64
+
+func allocateMCPReadyFile(sessionID string) string {
+	cleanID := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(sessionID))
+	if len(cleanID) > 24 {
+		cleanID = cleanID[:24]
+	}
+	if cleanID == "" {
+		cleanID = "acp"
+	}
+	p := filepath.Join(os.TempDir(), fmt.Sprintf("cc-mcp-ready-%s-%d-%d.flag", cleanID, os.Getpid(), mcpReadyFileSeq.Add(1)))
+	_ = os.Remove(p)
+	return p
+}
+
+// startMCPReadyWatcher waits in the background until `cc-host mcp-stdio` finishes `tools/list`
+// and creates `readyFile` (plus a short settle window so ACP hosts like Factory Droid finish
+// registering all MCP tools into their toolRegistry), then closes the returned channel.
+func startMCPReadyWatcher(
+	ctx context.Context,
+	procDone <-chan struct{},
+	readyFile string,
+	timeout time.Duration,
+	settle time.Duration,
+) chan struct{} {
+	ch := make(chan struct{})
+	if strings.TrimSpace(readyFile) == "" {
+		close(ch)
+		return ch
+	}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	go func() {
+		defer close(ch)
+		defer func() { _ = os.Remove(readyFile) }()
+
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+
+		for {
+			if _, err := os.Stat(readyFile); err == nil {
+				if settle > 0 {
+					settleTimer := time.NewTimer(settle)
+					select {
+					case <-settleTimer.C:
+					case <-procDone:
+					case <-ctx.Done():
+					}
+					settleTimer.Stop()
+				}
+				return
+			}
+			select {
+			case <-ticker.C:
+			case <-deadline.C:
+				return
+			case <-procDone:
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return ch
 }
 
 // buildACPMCPServers constructs the ACP stdio `mcpServers` array for `session/new` and `session/load`.
-func buildACPMCPServers(mcp *adapters.SessionMCPConfig) []any {
+func buildACPMCPServers(mcp *adapters.SessionMCPConfig, readyFile string) []any {
 	if mcp == nil || strings.TrimSpace(mcp.Command) == "" {
 		return []any{}
 	}
@@ -55,19 +133,27 @@ func buildACPMCPServers(mcp *adapters.SessionMCPConfig) []any {
 	if name == "" {
 		name = "cc_agent"
 	}
-	envList := make([]map[string]string, 0, len(mcp.Env))
-	if len(mcp.Env) > 0 {
-		keys := make([]string, 0, len(mcp.Env))
-		for k := range mcp.Env {
-			if strings.TrimSpace(k) != "" {
-				keys = append(keys, k)
-			}
+	mergedEnv := make(map[string]string, len(mcp.Env)+1)
+	for k, v := range mcp.Env {
+		if strings.TrimSpace(k) != "" {
+			mergedEnv[k] = v
+		}
+	}
+	if rf := strings.TrimSpace(readyFile); rf != "" {
+		mergedEnv["CC_MCP_READY_FILE"] = rf
+	}
+
+	envList := make([]map[string]string, 0, len(mergedEnv))
+	if len(mergedEnv) > 0 {
+		keys := make([]string, 0, len(mergedEnv))
+		for k := range mergedEnv {
+			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
 			envList = append(envList, map[string]string{
 				"name":  k,
-				"value": mcp.Env[k],
+				"value": mergedEnv[k],
 			})
 		}
 	}
@@ -133,7 +219,12 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		return nil, fmt.Errorf("%s acp initialize: %w", cfg.Harness, err)
 	}
 
-	mcpServers := buildACPMCPServers(params.MCP)
+	readyFile := ""
+	if params.MCP != nil && strings.TrimSpace(params.MCP.Command) != "" {
+		readyFile = allocateMCPReadyFile(params.SessionID)
+	}
+	mcpServers := buildACPMCPServers(params.MCP, readyFile)
+	mcpAttached := len(mcpServers) > 0
 	if params.ResumeThreadID != "" {
 		loadParams := map[string]any{
 			"sessionId":  params.ResumeThreadID,
@@ -142,10 +233,14 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		}
 		if _, err := proc.Call(initCtx, "session/load", loadParams); err != nil {
 			if len(mcpServers) > 0 {
+				mcpAttached = false
 				loadParams["mcpServers"] = []any{}
 				_, err = proc.Call(initCtx, "session/load", loadParams)
 			}
 			if err != nil {
+				if readyFile != "" {
+					_ = os.Remove(readyFile)
+				}
 				_ = proc.Close()
 				if s.cleanup != nil {
 					s.cleanup()
@@ -164,10 +259,14 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		}
 		resp, err := proc.Call(initCtx, "session/new", newParams)
 		if err != nil && len(mcpServers) > 0 {
+			mcpAttached = false
 			newParams["mcpServers"] = []any{}
 			resp, err = proc.Call(initCtx, "session/new", newParams)
 		}
 		if err != nil {
+			if readyFile != "" {
+				_ = os.Remove(readyFile)
+			}
 			_ = proc.Close()
 			if s.cleanup != nil {
 				s.cleanup()
@@ -179,6 +278,13 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		}
 		_ = json.Unmarshal(resp.Result, &out)
 		s.acpSessionID = out.SessionID
+	}
+
+	if mcpAttached && readyFile != "" {
+		s.mcpReadyPath = readyFile
+		s.mcpReadyCh = startMCPReadyWatcher(ctx, proc.Done(), readyFile, 25*time.Second, 350*time.Millisecond)
+	} else if readyFile != "" {
+		_ = os.Remove(readyFile)
 	}
 
 	// Register update handler only after session/load finishes so ACP history replay
@@ -273,9 +379,15 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 	s.mu.Unlock()
 
 	policyTool := strings.TrimSpace(p.ToolCall.Kind)
-	if policyTool == "" || strings.EqualFold(policyTool, "other") || strings.EqualFold(policyTool, "mcp") {
-		if t := strings.TrimSpace(p.ToolCall.Title); t != "" {
-			policyTool = t
+	titleTrim := strings.TrimSpace(p.ToolCall.Title)
+	lowTitle := strings.ToLower(titleTrim)
+	if titleTrim != "" && (strings.Contains(lowTitle, "cc_agent") || strings.Contains(lowTitle, "cc-agent")) {
+		// Droid classifies e.g. `cc_agent___submit_plan` as kind="think" or `edit_image` as kind="edit";
+		// always preserve the MCP tool title so Layer 0.75 policy recognizes cc_agent control tools.
+		policyTool = titleTrim
+	} else if policyTool == "" || strings.EqualFold(policyTool, "other") || strings.EqualFold(policyTool, "mcp") {
+		if titleTrim != "" {
+			policyTool = titleTrim
 		}
 	}
 
@@ -460,7 +572,12 @@ func (s *Session) reloadForModelLocked() error {
 		}
 		return err
 	}
-	reloadMCP := buildACPMCPServers(s.params.MCP)
+	reloadReadyFile := ""
+	if s.params.MCP != nil && strings.TrimSpace(s.params.MCP.Command) != "" {
+		reloadReadyFile = allocateMCPReadyFile(s.params.SessionID)
+	}
+	reloadMCP := buildACPMCPServers(s.params.MCP, reloadReadyFile)
+	reloadMCPAttached := len(reloadMCP) > 0
 	loadParams := map[string]any{
 		"sessionId":  s.acpSessionID,
 		"cwd":        s.params.WorktreePath,
@@ -471,10 +588,14 @@ func (s *Session) reloadForModelLocked() error {
 	}
 	if _, err := nextProc.Call(initCtx, "session/load", loadParams); err != nil {
 		if len(reloadMCP) > 0 {
+			reloadMCPAttached = false
 			loadParams["mcpServers"] = []any{}
 			_, err = nextProc.Call(initCtx, "session/load", loadParams)
 		}
 		if err != nil {
+			if reloadReadyFile != "" {
+				_ = os.Remove(reloadReadyFile)
+			}
 			_ = nextProc.Close()
 			if nextCleanup != nil {
 				nextCleanup()
@@ -485,7 +606,21 @@ func (s *Session) reloadForModelLocked() error {
 	nextProc.SetLineHandler(s.handleUpdate)
 	oldProc := s.proc
 	oldCleanup := s.cleanup
+	oldReadyPath := s.mcpReadyPath
 	s.proc = nextProc
+	if reloadMCPAttached && reloadReadyFile != "" {
+		s.mcpReadyPath = reloadReadyFile
+		s.mcpReadyCh = startMCPReadyWatcher(s.ctx, nextProc.Done(), reloadReadyFile, 25*time.Second, 350*time.Millisecond)
+	} else {
+		if reloadReadyFile != "" {
+			_ = os.Remove(reloadReadyFile)
+		}
+		s.mcpReadyPath = ""
+		s.mcpReadyCh = nil
+	}
+	if oldReadyPath != "" {
+		_ = os.Remove(oldReadyPath)
+	}
 	if nextCleanup != nil {
 		s.cleanup = nextCleanup
 	} else {
@@ -514,6 +649,7 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 		}
 	}
 	proc := s.proc
+	readyCh := s.mcpReadyCh
 	s.mu.Unlock()
 
 	select {
@@ -553,6 +689,18 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 
 		callCtx, cancel := context.WithTimeout(s.ctx, 10*time.Minute)
 		defer cancel()
+
+		// Wait for background ACP MCP merge (e.g. Droid's async startMcpServerMerge)
+		// to finish connecting `cc_agent` and registering its tools before sending Turn 1.
+		if readyCh != nil {
+			select {
+			case <-readyCh:
+			case <-proc.Done():
+				return
+			case <-callCtx.Done():
+				return
+			}
+		}
 
 		_, err := proc.Call(callCtx, "session/prompt", map[string]any{
 			"sessionId": s.acpSessionID,
@@ -653,7 +801,9 @@ func (s *Session) Close() error {
 	s.mu.Lock()
 	proc := s.proc
 	cleanup := s.cleanup
+	readyPath := s.mcpReadyPath
 	s.cleanup = nil
+	s.mcpReadyPath = ""
 	s.mu.Unlock()
 	var err error
 	if proc != nil {
@@ -661,6 +811,9 @@ func (s *Session) Close() error {
 	}
 	if cleanup != nil {
 		cleanup()
+	}
+	if readyPath != "" {
+		_ = os.Remove(readyPath)
 	}
 	return err
 }

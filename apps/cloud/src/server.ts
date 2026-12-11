@@ -151,7 +151,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
           : '';
         initialPrompt = [
           `[TEAM_ORCHESTRATOR] 你正在以「编排者 (orchestrator)」身份统筹任务 ${task.id}（团队模板：${tpl?.name ?? task.teamTemplateId}）。`,
-          '当前会话已自动注入 `cc_agent` MCP 编排工具：',
+          '当前会话已自动注入 `cc_agent` MCP 编排工具（如当前 CLI 启用了延迟工具加载，请先通过 `ToolSearch` 搜索 `cc_agent` 或 `submit_plan`）：',
           '- `list_agents`：查看可用订阅 CLI、自定义渠道与实时额度',
           '- `submit_plan`：提交多步骤拆解计划（含 role 与 dependsOn）供用户确认后自动派发',
           '- `dispatch` / `wait_result`：按角色派发独立 worktree 子任务并追踪进度',

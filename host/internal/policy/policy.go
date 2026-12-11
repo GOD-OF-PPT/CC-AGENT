@@ -164,6 +164,12 @@ func isCCAgentControlTool(toolName string) bool {
 	}
 	return strings.HasPrefix(low, "mcp__cc_agent__") ||
 		strings.HasPrefix(low, "mcp__cc-agent__") ||
+		strings.HasPrefix(low, "mcp_cc_agent_") ||
+		strings.HasPrefix(low, "mcp_cc-agent_") ||
+		strings.HasPrefix(low, "cc_agent___") ||
+		strings.HasPrefix(low, "cc-agent___") ||
+		strings.HasPrefix(low, "[mcp] cc_agent:") ||
+		strings.HasPrefix(low, "[mcp] cc-agent:") ||
 		strings.HasPrefix(low, "cc_agent:") ||
 		strings.HasPrefix(low, "cc_agent/") ||
 		strings.HasPrefix(low, "cc-agent:") ||

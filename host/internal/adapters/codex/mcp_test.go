@@ -27,13 +27,16 @@ func TestApplyCodexMCPConfigKeepsSecretsOutOfCLIArgs(t *testing.T) {
 	if strings.Contains(joined, secret) {
 		t.Fatalf("secret device token leaked into codex CLI args: %s", joined)
 	}
-	if !strings.Contains(joined, `mcp_servers.cc_agent.command=`) {
+	if strings.Contains(joined, `"`) {
+		t.Fatalf("expected TOML literal single-quoted overrides with zero double quotes for Windows cmd safety, got: %s", joined)
+	}
+	if !strings.Contains(joined, `mcp_servers.cc_agent.command='C:\Users\dev\AppData\Local\cc-agent\cc-host.exe'`) {
 		t.Fatalf("missing codex mcp command override: %s", joined)
 	}
-	if !strings.Contains(joined, `mcp_servers.cc_agent.args=["mcp-stdio","--config"`) {
+	if !strings.Contains(joined, `mcp_servers.cc_agent.args=['mcp-stdio','--config','C:\Users\dev\.cc-agent\host.json','--task','t-555','--session','ses-666']`) {
 		t.Fatalf("missing codex mcp args override: %s", joined)
 	}
-	if !strings.Contains(joined, `mcp_servers.cc_agent.env_vars=["CC_CLOUD_URL","CC_HOST_TOKEN","CC_SESSION_ID","CC_TASK_ID"]`) {
+	if !strings.Contains(joined, `mcp_servers.cc_agent.env_vars=['CC_CLOUD_URL','CC_HOST_TOKEN','CC_SESSION_ID','CC_TASK_ID']`) {
 		t.Fatalf("missing codex mcp env_vars override: %s", joined)
 	}
 	if env.Set["CC_HOST_TOKEN"] != secret || env.Set["CC_TASK_ID"] != "t-555" || env.Set["CC_SESSION_ID"] != "ses-666" {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -68,15 +70,20 @@ func TestMcpStdioRoundtrip(t *testing.T) {
 		"",
 	}, "\n")
 
+	readyFile := filepath.Join(t.TempDir(), "mcp-ready.flag")
 	var out bytes.Buffer
 	err := runMcpStdioLoop(strings.NewReader(input), &out, mcpStdioOptions{
 		CloudHTTPURL: srv.URL,
 		DeviceToken:  "tok_test_host",
 		TaskID:       "t-parent123",
+		ReadyFile:    readyFile,
 		Client:       srv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("runMcpStdioLoop failed: %v", err)
+	}
+	if _, statErr := os.Stat(readyFile); statErr != nil {
+		t.Fatalf("expected tools/list to create ready sentinel file %s: %v", readyFile, statErr)
 	}
 	if seenAuth != "Bearer tok_test_host" {
 		t.Fatalf("expected Bearer auth header, got %q", seenAuth)

@@ -21,6 +21,7 @@ type mcpStdioOptions struct {
 	DeviceToken  string
 	TaskID       string
 	SessionID    string
+	ReadyFile    string
 	Client       *http.Client
 }
 
@@ -42,6 +43,7 @@ func cmdMcpStdio(args []string) error {
 	cfgPath := fs.String("config", config.DefaultPath(), "Path to host.json config file")
 	taskFlag := fs.String("task", os.Getenv("CC_TASK_ID"), "Default taskId context")
 	sessionFlag := fs.String("session", os.Getenv("CC_SESSION_ID"), "Default sessionId context")
+	readyFlag := fs.String("ready-file", os.Getenv("CC_MCP_READY_FILE"), "Optional sentinel file written after tools/list succeeds")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -70,6 +72,7 @@ func cmdMcpStdio(args []string) error {
 		DeviceToken:  token,
 		TaskID:       strings.TrimSpace(*taskFlag),
 		SessionID:    strings.TrimSpace(*sessionFlag),
+		ReadyFile:    strings.TrimSpace(*readyFlag),
 		Client:       &http.Client{Timeout: 30 * time.Second},
 	})
 }
@@ -86,6 +89,7 @@ func runMcpStdioLoop(in io.Reader, out io.Writer, opts mcpStdioOptions) error {
 
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	readySignaled := false
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -105,6 +109,12 @@ func runMcpStdioLoop(in io.Reader, out io.Writer, opts mcpStdioOptions) error {
 			}
 			enc, _ := json.Marshal(resp)
 			_, _ = out.Write(append(enc, '\n'))
+			continue
+		}
+
+		// JSON-RPC notifications (no id, e.g. notifications/initialized) expect no response line.
+		// Handle locally without incurring an unnecessary Cloud HTTP round-trip.
+		if peek.ID == nil && strings.TrimSpace(peek.Method) != "" {
 			continue
 		}
 
@@ -130,11 +140,6 @@ func runMcpStdioLoop(in io.Reader, out io.Writer, opts mcpStdioOptions) error {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 
-		// JSON-RPC notifications (no id) expect no response line
-		if peek.ID == nil && strings.HasPrefix(peek.Method, "notifications/") {
-			continue
-		}
-
 		if readErr != nil {
 			writeMcpError(out, peek.ID, -32000, readErr.Error())
 			continue
@@ -152,6 +157,13 @@ func runMcpStdioLoop(in io.Reader, out io.Writer, opts mcpStdioOptions) error {
 			_, _ = out.Write(append(compact.Bytes(), '\n'))
 		} else {
 			_, _ = out.Write(append(trimmed, '\n'))
+		}
+
+		// Signal parent ACP adapter once `tools/list` has been served so async MCP merges
+		// (like Factory Droid's background startMcpServerMerge) finish before Turn 1 starts.
+		if !readySignaled && opts.ReadyFile != "" && peek.Method == "tools/list" && resp.StatusCode < 400 {
+			readySignaled = true
+			_ = os.WriteFile(opts.ReadyFile, []byte("ready\n"), 0o600)
 		}
 	}
 

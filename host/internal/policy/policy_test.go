@@ -88,6 +88,9 @@ func TestPolicyFourTierMatrixAndHardGuard(t *testing.T) {
 			"mcp__cc_agent__dispatch",
 			"mcp__cc_agent__post_note",
 			"mcp__cc_agent__request_changes",
+			"cc_agent___submit_plan",
+			"mcp_cc_agent_list_agents",
+			"[MCP] cc_agent:post_note",
 			"cc_agent:get_diff",
 		} {
 			res := Evaluate(lvl, wt, nil, tool, "", "")

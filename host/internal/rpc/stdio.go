@@ -314,7 +314,15 @@ func Start(ctx context.Context, dir string, bin string, args ...string) (*Proces
 }
 
 func StartWithEnv(ctx context.Context, dir string, env EnvOverrides, bin string, args ...string) (*Process, error) {
-	cmd := exec.CommandContext(ctx, bin, args...)
+	launchBin := bin
+	launchArgs := args
+	if runtime.GOOS == "windows" {
+		if unwrappedBin, unwrappedArgs, ok := unwrapWindowsCmdShim(bin, args, exec.LookPath); ok {
+			launchBin = unwrappedBin
+			launchArgs = unwrappedArgs
+		}
+	}
+	cmd := exec.CommandContext(ctx, launchBin, launchArgs...)
 	if dir != "" {
 		cmd.Dir = dir
 	}

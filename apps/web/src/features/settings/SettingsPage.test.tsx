@@ -67,7 +67,7 @@ describe('SettingsPage host upgrade command button', () => {
     expect(webVer).toBe(hostVer);
   });
 
-  it('shows upgrade banner for v0.4.0 hosts and keeps copy upgrade command button available even on latest v0.4.1 hosts', async () => {
+  it('shows upgrade banner for v0.4.1 hosts and keeps copy upgrade command button available even on latest v0.4.2 hosts', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -76,7 +76,7 @@ describe('SettingsPage host upgrade command button', () => {
       root.render(
         <SettingsPage
           user={MOCK_USER}
-          hosts={[makeHost('0.4.0'), makeHost('0.4.1')]}
+          hosts={[makeHost('0.4.1'), makeHost('0.4.2')]}
           onRefreshHosts={vi.fn(async () => {})}
           onUserUpdated={vi.fn()}
         />,
@@ -86,12 +86,12 @@ describe('SettingsPage host upgrade command button', () => {
     const cards = Array.from(container.querySelectorAll('.cc-host-card'));
     expect(cards).toHaveLength(2);
 
-    // Older v0.4.0 host shows prominent upgrade banner with one-click copy command
+    // Older v0.4.1 host shows prominent upgrade banner with one-click copy command
     expect(cards[0]!.querySelector('.cc-host-upgrade-banner')).toBeTruthy();
     expect(cards[0]!.textContent).toContain('复制一键升级命令');
-    expect(cards[0]!.textContent).toContain('v0.4.1');
+    expect(cards[0]!.textContent).toContain('v0.4.2');
 
-    // Already-latest v0.4.1 host hides banner but STILL keeps a copy upgrade command button in actions
+    // Already-latest v0.4.2 host hides banner but STILL keeps a copy upgrade command button in actions
     expect(cards[1]!.querySelector('.cc-host-upgrade-banner')).toBeNull();
     expect(cards[1]!.querySelector('.cc-host-card-actions')?.textContent).toContain('复制升级命令');
 
