@@ -121,6 +121,7 @@ type Manager struct {
 	onCommandOutput       func(delta protocol.CommandOutputDeltaPayload)
 	onQuota               func(item protocol.QuotaSnapshotItem)
 	policyFn              PolicyEvaluator
+	mcpBridge             *MCPBridgeConfig
 	codexIdleReleaseDelay time.Duration
 	catalogMu             sync.RWMutex
 	cachedCatalogs        []protocol.HarnessModelCatalog
@@ -298,6 +299,13 @@ func (m *Manager) SetCommandOutputEmitter(fn func(delta protocol.CommandOutputDe
 	m.mu.Unlock()
 }
 
+func (m *Manager) SetMCPBridgeConfig(cfg MCPBridgeConfig) {
+	copyCfg := cfg
+	m.mu.Lock()
+	m.mcpBridge = &copyCfg
+	m.mu.Unlock()
+}
+
 func (m *Manager) ActiveCount() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -309,6 +317,7 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 	adapter, ok := m.adapters[cmd.Harness]
 	policyFn := m.policyFn
 	onCmdOut := m.onCommandOutput
+	mcpBridge := m.mcpBridge
 	m.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("adapter %q is not registered", cmd.Harness)
@@ -420,6 +429,7 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 		InitialPrompt:     cmd.InitialPrompt,
 		StagedFiles:       staged,
 		Channel:           cmd.Channel,
+		MCP:               BuildSessionMCP(mcpBridge, cmd.TaskID, cmd.SessionID),
 	}, cb)
 	if err != nil {
 		as.markTurnFinished(m.inhibitor)

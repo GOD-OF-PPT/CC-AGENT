@@ -3,24 +3,34 @@ import { useEffect, useState } from 'react';
 import {
   teamsApi,
   workflowsApi,
+  type HostItem,
   type ModelChannelItem,
   type ProjectItem,
   type RoleBindingItem,
+  type StoredHarnessCatalogItem,
   type TeamTemplateItem,
   type WorkflowItem,
   type WorkflowRunItem,
 } from '../../lib/api';
 import { Badge, Banner, Button, Card, HarnessBadge } from '../../components/ui/primitives';
-import { resolveChannelModels } from '../../lib/modelCatalog';
+import { resolveChannelModels, resolveHarnessModels } from '../../lib/modelCatalog';
 import { ROLE_META } from '../board/KanbanBoardPage';
 
 interface WorkflowPageProps {
   projects: ProjectItem[];
+  hosts?: HostItem[];
+  modelCatalogs?: StoredHarnessCatalogItem[];
   modelChannels?: ModelChannelItem[];
   onOpenTask: (taskId: string) => void;
 }
 
-export function WorkflowPage({ projects, modelChannels = [], onOpenTask }: WorkflowPageProps) {
+export function WorkflowPage({
+  projects,
+  hosts = [],
+  modelCatalogs = [],
+  modelChannels = [],
+  onOpenTask,
+}: WorkflowPageProps) {
   const [items, setItems] = useState<WorkflowItem[]>([]);
   const [runs, setRuns] = useState<WorkflowRunItem[]>([]);
   const [teamTemplates, setTeamTemplates] = useState<TeamTemplateItem[]>([]);
@@ -30,6 +40,7 @@ export function WorkflowPage({ projects, modelChannels = [], onOpenTask }: Workf
   const [projectId, setProjectId] = useState(projects[0]?.id || '');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+  const [useTeamBindings, setUseTeamBindings] = useState(true);
   const [autoSwitch, setAutoSwitch] = useState(true);
   const [safeReturn, setSafeReturn] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -71,6 +82,14 @@ export function WorkflowPage({ projects, modelChannels = [], onOpenTask }: Workf
   const rolesDraft = editingRoles ?? activeTeam?.roles ?? [];
   const enabledChannels = modelChannels.filter((c) => c.enabled);
   const channelById = new Map(modelChannels.map((c) => [c.id, c]));
+  const selectedProject = projects.find((p) => p.id === projectId) ?? projects[0] ?? null;
+  const targetHostId = selectedProject?.hostId ?? hosts.find((h) => h.online && !h.revokedAt)?.id ?? null;
+  const targetHost = targetHostId ? hosts.find((h) => h.id === targetHostId) ?? null : null;
+  const hostNeedsMcpUpgrade =
+    Boolean(targetHost?.online) &&
+    Array.isArray(targetHost?.capabilities) &&
+    !targetHost!.capabilities!.includes('mcp.inject');
+  const roleBindingByRole = new Map(rolesDraft.map((r) => [r.role, r]));
 
   function handleSelectTeam(tpl: TeamTemplateItem) {
     setSelectedTeamId(tpl.id);
@@ -115,10 +134,13 @@ export function WorkflowPage({ projects, modelChannels = [], onOpenTask }: Workf
         projectId: pid,
         title: title.trim() || `${activeWf.name} 任务`,
         description: description.trim() || title.trim() || '按标准工作流执行研发任务',
+        teamTemplateId: useTeamBindings && activeTeam ? activeTeam.id : null,
         autoSwitchEnabled: autoSwitch,
         safeReturnEnabled: safeReturn,
       });
-      setNotice(`已启动工作流运行 ${res.runId}（任务 ${res.taskId}），各步骤将共享同一 worktree`);
+      setNotice(
+        `已启动工作流运行 ${res.runId}（任务 ${res.taskId}），各步骤将共享同一 worktree${useTeamBindings && activeTeam ? ` 并按团队模板「${activeTeam.name}」调度` : ''}`,
+      );
       setTitle('');
       setDescription('');
       await refresh();
@@ -145,6 +167,13 @@ export function WorkflowPage({ projects, modelChannels = [], onOpenTask }: Workf
 
       {error && <Banner tone="error">{error}</Banner>}
       {notice && <Banner tone="green">{notice}</Banner>}
+      {hostNeedsMcpUpgrade && targetHost && (
+        <Banner tone="amber">
+          宿主机「{targetHost.name}」当前版本（v{targetHost.version}）尚未启用{' '}
+          <code className="mono">mcp.inject</code> 自动注入，升级至 <code className="mono">cc-host v0.4.1+</code>{' '}
+          后所有 CLI（Claude / Codex / Droid / Antigravity）将自动挂载 <code className="mono">cc_agent</code> MCP 编排与只读监督工具。
+        </Banner>
+      )}
 
       {activeTeam && (
         <Card
@@ -215,7 +244,12 @@ export function WorkflowPage({ projects, modelChannels = [], onOpenTask }: Workf
                           });
                         } else {
                           const nextH = (raw.replace(/^builtin:/, '') || 'claude') as HarnessKind;
-                          updateRoleField(idx, { harness: nextH, channelId: null });
+                          const liveCat = resolveHarnessModels(modelCatalogs, targetHostId, nextH);
+                          updateRoleField(idx, {
+                            harness: nextH,
+                            channelId: null,
+                            ...(liveCat.defaultModel ? { model: liveCat.defaultModel } : {}),
+                          });
                         }
                       }}
                     >
@@ -238,9 +272,18 @@ export function WorkflowPage({ projects, modelChannels = [], onOpenTask }: Workf
                     <input
                       className="cc-input mono"
                       style={{ height: 30, fontSize: 11.5 }}
+                      list={`cc-role-models-${rb.role}`}
                       value={rb.model}
                       onChange={(e) => updateRoleField(idx, { model: e.target.value })}
                     />
+                    <datalist id={`cc-role-models-${rb.role}`}>
+                      {(rb.channelId && channelById.get(rb.channelId)
+                        ? resolveChannelModels(channelById.get(rb.channelId)!, rb.model).models
+                        : resolveHarnessModels(modelCatalogs, targetHostId, rb.harness, rb.model).models
+                      ).map((m) => (
+                        <option key={m.id} value={m.id} />
+                      ))}
+                    </datalist>
                   </div>
 
                   <div style={{ fontSize: 11, color: 'var(--dim)' }}>
@@ -260,48 +303,74 @@ export function WorkflowPage({ projects, modelChannels = [], onOpenTask }: Workf
         <Card
           title={activeWf.name}
           subtitle={activeWf.description}
-          action={activeWf.isBuiltin ? <Badge tone="purple">内置模板</Badge> : <Badge>自定义</Badge>}
+          action={
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+              {items.length > 1 &&
+                items.map((wf) => (
+                  <Button
+                    key={wf.id}
+                    type="button"
+                    size="sm"
+                    variant={wf.id === activeWf.id ? 'primary' : 'ghost'}
+                    onClick={() => setSelectedWfId(wf.id)}
+                  >
+                    {wf.name}
+                  </Button>
+                ))}
+              {activeWf.isBuiltin ? <Badge tone="purple">内置模板</Badge> : <Badge>自定义</Badge>}
+            </div>
+          }
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '8px 0' }}>
-            {activeWf.steps.map((step, idx) => (
-              <div key={`${step.name}-${idx}`} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                {idx > 0 && <span style={{ color: 'var(--quiet)', fontWeight: 600 }}>→</span>}
-                <div
-                  style={{
-                    padding: '10px 12px',
-                    borderRadius: 10,
-                    background: 'var(--well)',
-                    border: '1px solid var(--line)',
-                    minWidth: 148,
-                    display: 'grid',
-                    gap: 5,
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                    <strong style={{ color: 'var(--ink)', fontSize: 13 }}>
-                      {String(idx + 1).padStart(2, '0')} {step.name}
-                    </strong>
-                    {step.reviewGate && <Badge tone="blue">审查门禁</Badge>}
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <HarnessBadge kind={step.harness as HarnessKind} />
-                    {step.channelId && (
-                      <Badge tone="purple">{channelById.get(step.channelId)?.name ?? step.channelId}</Badge>
-                    )}
-                    <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
-                      {step.model || 'default'}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                    {step.outputArtifact
-                      ? `产物：.agents/task/${step.outputArtifact}`
-                      : typeof step.loopBackToStep === 'number'
-                        ? `循环回到步骤 ${String(step.loopBackToStep + 1).padStart(2, '0')}`
-                        : `权限：${step.permissionLevel}`}
+            {activeWf.steps.map((step, idx) => {
+              const roleBind =
+                useTeamBindings && step.role && !step.channelId
+                  ? roleBindingByRole.get(step.role as RoleBindingItem['role'])
+                  : undefined;
+              const effHarness = (roleBind?.harness ?? step.harness) as HarnessKind;
+              const effChannelId = roleBind ? (roleBind.channelId ?? null) : (step.channelId ?? null);
+              const effModel = roleBind?.model || step.model || 'default';
+              return (
+                <div key={`${step.name}-${idx}`} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  {idx > 0 && <span style={{ color: 'var(--quiet)', fontWeight: 600 }}>→</span>}
+                  <div
+                    data-testid={`workflow-step-${idx}`}
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 10,
+                      background: 'var(--well)',
+                      border: '1px solid var(--line)',
+                      minWidth: 148,
+                      display: 'grid',
+                      gap: 5,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                      <strong style={{ color: 'var(--ink)', fontSize: 13 }}>
+                        {String(idx + 1).padStart(2, '0')} {step.name}
+                      </strong>
+                      {step.reviewGate && <Badge tone="blue">审查门禁</Badge>}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <HarnessBadge kind={effHarness} />
+                      {effChannelId && (
+                        <Badge tone="purple">{channelById.get(effChannelId)?.name ?? effChannelId}</Badge>
+                      )}
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                        {effModel}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                      {step.outputArtifact
+                        ? `产物：.agents/task/${step.outputArtifact}`
+                        : typeof step.loopBackToStep === 'number'
+                          ? `循环回到步骤 ${String(step.loopBackToStep + 1).padStart(2, '0')}`
+                          : `权限：${step.permissionLevel}`}
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <div
@@ -357,7 +426,17 @@ export function WorkflowPage({ projects, modelChannels = [], onOpenTask }: Workf
               placeholder="输入详细任务目标（将注入 {{task_goal}} 供规划步骤使用）…"
             />
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-              <div style={{ display: 'flex', gap: 14, fontSize: 12, color: 'var(--text)' }}>
+              <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 12, color: 'var(--text)' }}>
+                {activeTeam && (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={useTeamBindings}
+                      onChange={(e) => setUseTeamBindings(e.target.checked)}
+                    />
+                    使用团队模板「{activeTeam.name}」角色模型绑定（支持自定义渠道）
+                  </label>
+                )}
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                   <input type="checkbox" checked={autoSwitch} onChange={(e) => setAutoSwitch(e.target.checked)} />
                   限流/故障自动切换执行器 (FR-QUO-05)

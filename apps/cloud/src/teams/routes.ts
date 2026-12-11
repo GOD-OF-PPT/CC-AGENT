@@ -7,7 +7,7 @@ import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
-import { quotaStates, teamTemplates, type TeamTemplateRow } from '../db/schema.js';
+import { hosts, modelCatalogs, modelChannels, quotaStates, teamTemplates, type TeamTemplateRow } from '../db/schema.js';
 
 export const STANDARD_ROLES = [
   'orchestrator',
@@ -152,6 +152,94 @@ const updateTeamTemplateSchema = z.object({
   roles: z.array(roleBindingSchema).min(1).max(10).optional(),
 });
 
+export interface LiveCatalogEntry {
+  id: string;
+  isDefault?: boolean;
+  defaultEffort?: string;
+}
+
+export function isHarnessInstalledOnHost(clisJson: unknown, harness: string): boolean {
+  if (!Array.isArray(clisJson) || clisJson.length === 0) return true;
+  const entry = clisJson.find(
+    (c) =>
+      c &&
+      typeof c === 'object' &&
+      String((c as { kind?: unknown }).kind ?? '').toLowerCase() === harness.toLowerCase(),
+  ) as { installed?: unknown } | undefined;
+  if (!entry) return true;
+  return entry.installed !== false;
+}
+
+/**
+ * Maps a requested model against the host's live `model_catalogs` snapshot for built-in CLIs.
+ * If the requested model (e.g. a legacy placeholder like `gpt-6.2-sol`) is not present in the
+ * host's live catalog, substitutes the catalog's default model so workflows/teams run cleanly
+ * on real machines while preserving exact mock/live matches.
+ */
+export async function resolveLiveHarnessModel(
+  db: AppDb,
+  hostId: string,
+  harness: HarnessKind,
+  requestedModel: string,
+  requestedEffort: string,
+): Promise<{ model: string; effort: string }> {
+  const reqM = (requestedModel ?? '').trim();
+  const reqE = (requestedEffort ?? '').trim() || 'high';
+  if (harness === 'pty') return { model: reqM, effort: reqE };
+
+  const catalogs = await db
+    .select()
+    .from(modelCatalogs)
+    .where(eq(modelCatalogs.hostId, hostId));
+  const row = catalogs.find((c) => c.harness === harness);
+  const rawItems: unknown[] = Array.isArray(row?.modelsJson) ? row.modelsJson : [];
+  const liveModels = rawItems.filter(
+    (m): m is LiveCatalogEntry =>
+      Boolean(m) &&
+      typeof m === 'object' &&
+      typeof (m as { id?: unknown }).id === 'string' &&
+      ((m as { id: string }).id).trim() !== '',
+  );
+  if (liveModels.length === 0) {
+    return { model: reqM, effort: reqE };
+  }
+
+  const normReq = reqM.toLowerCase();
+  const matchesLive = liveModels.some((m) => {
+    const lid = m.id.trim().toLowerCase();
+    if (lid === normReq) return true;
+    // Antigravity effort-suffixed IDs (`gemini4-carbon` -> `gemini-4-carbon-high`)
+    if (harness === 'antigravity') {
+      const compactReq = normReq.replace(/-/g, '');
+      const compactLive = lid.replace(/-/g, '');
+      if (compactLive === compactReq || compactLive.startsWith(compactReq)) return true;
+    }
+    return false;
+  });
+
+  if (reqM && matchesLive) {
+    return { model: reqM, effort: reqE };
+  }
+  // Claude CLI always accepts its canonical aliases (`opus`, `sonnet`, `haiku`)
+  if (harness === 'claude' && ['opus', 'sonnet', 'haiku'].includes(normReq)) {
+    return { model: reqM, effort: reqE };
+  }
+
+  const metaEntry = rawItems.find(
+    (m): m is { __catalogMeta?: { defaultModel?: string; defaultEffort?: string } } =>
+      Boolean(m) && typeof m === 'object' && '__catalogMeta' in (m as Record<string, unknown>),
+  );
+  const metaDefault = metaEntry?.__catalogMeta?.defaultModel?.trim();
+  const def =
+    (metaDefault ? liveModels.find((m) => m.id.trim().toLowerCase() === metaDefault.toLowerCase()) : undefined) ??
+    liveModels.find((m) => m.isDefault) ??
+    liveModels[0];
+  return {
+    model: def.id.trim(),
+    effort: reqE || def.defaultEffort || metaEntry?.__catalogMeta?.defaultEffort || 'high',
+  };
+}
+
 export function formatTeamTemplate(row: TeamTemplateRow) {
   return {
     id: row.id,
@@ -240,49 +328,88 @@ export class TeamService {
       DEFAULT_CODING_TEAM_ROLES.find((r) => r.role === role) ??
       DEFAULT_CODING_TEAM_ROLES[2];
 
-    const quotas = await this.db
-      .select()
-      .from(quotaStates)
-      .where(eq(quotaStates.hostId, hostId));
-    const isExhausted = (harness: string, channelId?: string | null) => {
+    const [quotas, [hostRow], allChannels] = await Promise.all([
+      this.db.select().from(quotaStates).where(eq(quotaStates.hostId, hostId)),
+      this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1),
+      this.db.select().from(modelChannels),
+    ]);
+    const channelsById = new Map(allChannels.map((c) => [c.id, c]));
+    const isUnavailable = (harness: string, channelId?: string | null) => {
       const cid = channelId?.trim() ? channelId.trim() : null;
       if (cid) {
+        const ch = channelsById.get(cid);
+        if (!ch || !ch.enabled) return true;
+        if (!isHarnessInstalledOnHost(hostRow?.clisJson, ch.carrierHarness)) return true;
         return quotas.some((q) => q.modelKey === `channel:${cid}` && q.status === 'exhausted');
       }
+      if (!isHarnessInstalledOnHost(hostRow?.clisJson, harness)) return true;
       return quotas.some(
         (q) => q.harness === harness && !q.modelKey.startsWith('channel:') && q.status === 'exhausted',
       );
+    };
+
+    const finalize = async (
+      harness: HarnessKind,
+      channelId: string | null,
+      model: string,
+      effort: string,
+      usedFallback: boolean,
+      via: string,
+    ): Promise<ResolvedRoleExecutor> => {
+      const cleanCid = channelId?.trim() ? channelId.trim() : null;
+      const effectiveHarness = cleanCid
+        ? ((channelsById.get(cleanCid)?.carrierHarness as HarnessKind | undefined) ?? harness)
+        : harness;
+      if (cleanCid) {
+        return {
+          role,
+          harness: effectiveHarness,
+          channelId: cleanCid,
+          model,
+          effort: effort || 'high',
+          permissionLevel: defaultPerm,
+          usedFallback,
+          via,
+        };
+      }
+      const live = await resolveLiveHarnessModel(this.db, hostId, effectiveHarness, model, effort || 'high');
+      return {
+        role,
+        harness: effectiveHarness,
+        channelId: null,
+        model: live.model,
+        effort: live.effort,
+        permissionLevel: defaultPerm,
+        usedFallback,
+        via,
+      };
     };
 
     // Enforce independent read_only permission on supervisor & reviewer by default (FR-ROLE-05)
     const defaultPerm: PermissionLevel =
       binding.permissionLevel ?? (role === 'supervisor' || role === 'reviewer' ? 'read_only' : 'auto_in_worktree');
 
-    if (!isExhausted(binding.harness, binding.channelId)) {
-      return {
-        role,
-        harness: binding.harness,
-        channelId: binding.channelId?.trim() ? binding.channelId.trim() : null,
-        model: binding.model,
-        effort: binding.effort || 'high',
-        permissionLevel: defaultPerm,
-        usedFallback: false,
-        via: `role:${role}:primary`,
-      };
+    if (!isUnavailable(binding.harness, binding.channelId)) {
+      return finalize(
+        binding.harness,
+        binding.channelId ?? null,
+        binding.model,
+        binding.effort || 'high',
+        false,
+        `role:${role}:primary`,
+      );
     }
 
     for (const fb of binding.fallbacks ?? []) {
-      if (!isExhausted(fb.harness, fb.channelId)) {
-        return {
-          role,
-          harness: fb.harness,
-          channelId: fb.channelId?.trim() ? fb.channelId.trim() : null,
-          model: fb.model,
-          effort: fb.effort || binding.effort || 'high',
-          permissionLevel: defaultPerm,
-          usedFallback: true,
-          via: `role:${role}:fallback`,
-        };
+      if (!isUnavailable(fb.harness, fb.channelId)) {
+        return finalize(
+          fb.harness,
+          fb.channelId ?? null,
+          fb.model,
+          fb.effort || binding.effort || 'high',
+          true,
+          `role:${role}:fallback`,
+        );
       }
     }
 
@@ -294,30 +421,26 @@ export class TeamService {
         binding.channelId ?? null,
       );
       if (globalFb) {
-        return {
-          role,
-          harness: globalFb.harness,
-          channelId: globalFb.channelId ?? null,
-          model: globalFb.model,
-          effort: globalFb.effort || binding.effort || 'high',
-          permissionLevel: defaultPerm,
-          usedFallback: true,
-          via: globalFb.via,
-        };
+        return finalize(
+          globalFb.harness,
+          globalFb.channelId ?? null,
+          globalFb.model,
+          globalFb.effort || binding.effort || 'high',
+          true,
+          globalFb.via,
+        );
       }
     }
 
     // All candidates exhausted — return primary so caller can report or queue transparently
-    return {
-      role,
-      harness: binding.harness,
-      channelId: binding.channelId?.trim() ? binding.channelId.trim() : null,
-      model: binding.model,
-      effort: binding.effort || 'high',
-      permissionLevel: defaultPerm,
-      usedFallback: false,
-      via: `role:${role}:primary_exhausted`,
-    };
+    return finalize(
+      binding.harness,
+      binding.channelId ?? null,
+      binding.model,
+      binding.effort || 'high',
+      false,
+      `role:${role}:primary_exhausted`,
+    );
   }
 }
 

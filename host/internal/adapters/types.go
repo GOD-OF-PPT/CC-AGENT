@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"strings"
 
 	"cc-agent/host/internal/protocol"
 )
@@ -54,6 +55,78 @@ type PolicyEvaluator func(
 
 type EventEmitter func(sessionID, taskID string, eventType protocol.UnifiedEventType, payload any)
 
+// MCPBridgeConfig stores host-level parameters used to spawn `cc-host mcp-stdio`
+// as a session-scoped MCP server inside coding CLI harnesses (zero global config pollution).
+type MCPBridgeConfig struct {
+	HostBinary  string
+	CloudURL    string
+	DeviceToken string
+	ConfigPath  string
+}
+
+// SessionMCPConfig describes the resolved `cc_agent` MCP stdio server entry for one session.
+type SessionMCPConfig struct {
+	ServerName string
+	Command    string
+	Args       []string
+	Env        map[string]string
+}
+
+// BuildSessionMCP builds a session-scoped `cc_agent` MCP stdio server config with
+// taskId/sessionId headers propagated via args/env and zero plaintext token on CLI args.
+func BuildSessionMCP(cfg *MCPBridgeConfig, taskID, sessionID string) *SessionMCPConfig {
+	if cfg == nil {
+		return nil
+	}
+	bin := strings.TrimSpace(cfg.HostBinary)
+	if bin == "" {
+		return nil
+	}
+	cloudURL := strings.TrimRight(strings.TrimSpace(cfg.CloudURL), "/")
+	if strings.HasPrefix(cloudURL, "wss://") {
+		cloudURL = "https://" + strings.TrimPrefix(cloudURL, "wss://")
+	} else if strings.HasPrefix(cloudURL, "ws://") {
+		cloudURL = "http://" + strings.TrimPrefix(cloudURL, "ws://")
+	}
+	token := strings.TrimSpace(cfg.DeviceToken)
+	cfgPath := strings.TrimSpace(cfg.ConfigPath)
+	if (cloudURL == "" || token == "") && cfgPath == "" {
+		return nil
+	}
+
+	args := []string{"mcp-stdio"}
+	if cfgPath != "" {
+		args = append(args, "--config", cfgPath)
+	}
+	if t := strings.TrimSpace(taskID); t != "" {
+		args = append(args, "--task", t)
+	}
+	if s := strings.TrimSpace(sessionID); s != "" {
+		args = append(args, "--session", s)
+	}
+
+	env := make(map[string]string, 4)
+	if cloudURL != "" {
+		env["CC_CLOUD_URL"] = cloudURL
+	}
+	if token != "" {
+		env["CC_HOST_TOKEN"] = token
+	}
+	if t := strings.TrimSpace(taskID); t != "" {
+		env["CC_TASK_ID"] = t
+	}
+	if s := strings.TrimSpace(sessionID); s != "" {
+		env["CC_SESSION_ID"] = s
+	}
+
+	return &SessionMCPConfig{
+		ServerName: "cc_agent",
+		Command:    bin,
+		Args:       args,
+		Env:        env,
+	}
+}
+
 type StartParams struct {
 	SessionID         string
 	TaskID            string
@@ -67,6 +140,7 @@ type StartParams struct {
 	InitialPrompt     string
 	StagedFiles       []StagedFile
 	Channel           *protocol.RuntimeChannelConfig
+	MCP               *SessionMCPConfig
 }
 
 type SessionCallbacks struct {

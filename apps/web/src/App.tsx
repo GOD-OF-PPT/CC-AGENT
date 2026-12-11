@@ -1763,6 +1763,8 @@ export function App() {
               ) : secondaryView === 'workflows' ? (
                 <WorkflowPage
                   projects={projects}
+                  hosts={hosts}
+                  modelCatalogs={modelCatalogs}
                   modelChannels={modelChannels}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });

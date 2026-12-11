@@ -141,8 +141,34 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
         ref?.collaborationMode === 'plan' || ref?.collaborationMode === 'default'
           ? ref.collaborationMode
           : undefined;
+      let initialPrompt: string | undefined;
+      if (task.teamTemplateId && task.role === 'orchestrator' && !task.parentTaskId) {
+        const tpl = await teamService.getTemplate(task.teamTemplateId).catch(() => null);
+        const rosterLines = Array.isArray(tpl?.rolesJson)
+          ? (tpl.rolesJson as Array<{ role: string; label?: string; harness: string; channelId?: string | null; model: string }>)
+              .map((r) => `- ${r.role}${r.label ? ` (${r.label})` : ''}: ${r.harness}/${r.model}${r.channelId ? ` [channel:${r.channelId}]` : ''}`)
+              .join('\n')
+          : '';
+        initialPrompt = [
+          `[TEAM_ORCHESTRATOR] 你正在以「编排者 (orchestrator)」身份统筹任务 ${task.id}（团队模板：${tpl?.name ?? task.teamTemplateId}）。`,
+          '当前会话已自动注入 `cc_agent` MCP 编排工具：',
+          '- `list_agents`：查看可用订阅 CLI、自定义渠道与实时额度',
+          '- `submit_plan`：提交多步骤拆解计划（含 role 与 dependsOn）供用户确认后自动派发',
+          '- `dispatch` / `wait_result`：按角色派发独立 worktree 子任务并追踪进度',
+          '- `get_diff` / `get_artifact` / `ask_human`：检查子任务代码 Diff、读写 `.agents/task/` 产物或向用户发起确认',
+          rosterLines ? `当前团队角色映射：\n${rosterLines}` : '',
+          '',
+          '请先分析需求，复杂多角色任务优先调用 `submit_plan` 提交拆解计划并等待确认；简单任务可直接推进。',
+          '',
+          '## 用户任务目标',
+          task.description.trim(),
+        ]
+          .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+          .join('\n');
+      }
       await sessionService.startSessionForTask(task, project, {
         ...(collaborationMode ? { collaborationMode } : {}),
+        ...(initialPrompt ? { initialPrompt } : {}),
       });
     }
   });

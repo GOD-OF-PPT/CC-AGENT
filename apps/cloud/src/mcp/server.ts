@@ -17,6 +17,7 @@ import {
   approvals,
   artifacts,
   hosts,
+  modelChannels,
   projects,
   quotaStates,
   sessions,
@@ -38,6 +39,7 @@ export interface PlanStepItem {
   role: StandardRole;
   goal: string;
   harness?: HarnessKind;
+  channelId?: string | null;
   model?: string;
   effort?: string;
   dependsOn: number[];
@@ -101,6 +103,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
               role: { type: 'string', enum: [...STANDARD_ROLES] },
               goal: { type: 'string' },
               harness: { type: 'string', enum: [...HARNESS_KINDS] },
+              channelId: { type: 'string' },
               model: { type: 'string' },
               effort: { type: 'string' },
               dependsOn: { type: 'array', items: { type: 'integer' } },
@@ -140,6 +143,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
         title: { type: 'string' },
         goal: { type: 'string' },
         harness: { type: 'string', enum: [...HARNESS_KINDS] },
+        channelId: { type: 'string' },
         model: { type: 'string' },
         effort: { type: 'string' },
         designArtifactId: { type: 'string' },
@@ -421,14 +425,24 @@ export class McpOrchestrationService {
       case 'list_agents': {
         const hostId = (typeof args.hostId === 'string' && args.hostId) || ctx.hostId;
         const tplId = typeof args.teamTemplateId === 'string' ? args.teamTemplateId : undefined;
-        const [quotas, tpl] = await Promise.all([
+        const [quotas, tpl, channels] = await Promise.all([
           hostId
             ? db.select().from(quotaStates).where(eq(quotaStates.hostId, hostId))
             : db.select().from(quotaStates),
           this.deps.teamService.getTemplate(tplId),
+          db.select().from(modelChannels),
         ]);
         return {
           harnesses: HARNESS_KINDS.filter((h) => h !== 'pty'),
+          customChannels: channels
+            .filter((ch) => ch.enabled)
+            .map((ch) => ({
+              id: ch.id,
+              name: ch.name,
+              carrierHarness: ch.carrierHarness,
+              wireProtocol: ch.wireProtocol,
+              models: Array.isArray(ch.modelsJson) ? ch.modelsJson : [],
+            })),
           teamTemplate: tpl
             ? { id: tpl.id, name: tpl.name, roles: tpl.rolesJson }
             : null,
@@ -487,6 +501,7 @@ export class McpOrchestrationService {
           title,
           goal,
           harness: typeof args.harness === 'string' ? (args.harness as HarnessKind) : undefined,
+          channelId: typeof args.channelId === 'string' ? args.channelId : undefined,
           model: typeof args.model === 'string' ? args.model : undefined,
           effort: typeof args.effort === 'string' ? args.effort : undefined,
           designArtifactId:
@@ -653,6 +668,7 @@ export class McpOrchestrationService {
         role,
         goal: (s.goal || s.title || '').trim(),
         harness: (s.harness as HarnessKind) || resolved.harness,
+        channelId: s.channelId !== undefined ? s.channelId : resolved.channelId,
         model: s.model || resolved.model,
         effort: s.effort || resolved.effort,
         dependsOn: Array.isArray(s.dependsOn)
@@ -771,6 +787,7 @@ export class McpOrchestrationService {
       role: (STANDARD_ROLES.includes(s.role as StandardRole) ? s.role : 'implementer') as StandardRole,
       goal: (s.goal || '').trim(),
       harness: s.harness,
+      channelId: s.channelId ?? null,
       model: s.model,
       effort: s.effort,
       dependsOn: Array.isArray(s.dependsOn)
@@ -832,6 +849,7 @@ export class McpOrchestrationService {
           title: step.title,
           goal: step.goal,
           harness: step.harness,
+          channelId: step.channelId ?? undefined,
           model: step.model,
           effort: step.effort,
           designArtifactId: step.designArtifactId,
@@ -944,6 +962,7 @@ export class McpOrchestrationService {
     title: string;
     goal: string;
     harness?: HarnessKind;
+    channelId?: string | null;
     model?: string;
     effort?: string;
     designArtifactId?: string;
@@ -962,6 +981,8 @@ export class McpOrchestrationService {
       opts.role,
     );
     const chosenHarness = opts.harness ?? resolved.harness;
+    const chosenChannelId =
+      opts.channelId !== undefined ? (opts.channelId?.trim() || null) : resolved.channelId;
     const chosenModel = opts.model ?? resolved.model;
     const chosenEffort = opts.effort ?? resolved.effort;
     const chosenPerm = resolved.permissionLevel;
@@ -974,6 +995,7 @@ export class McpOrchestrationService {
       mode: 'worktree',
       baseBranch: parent.baseBranch,
       harness: chosenHarness,
+      channelId: chosenChannelId,
       model: chosenModel,
       effort: chosenEffort,
       permissionLevel: chosenPerm,
@@ -1032,6 +1054,7 @@ export class McpOrchestrationService {
 
       const ses = await this.deps.sessionService.startSessionForTask(child, proj, {
         harness: chosenHarness,
+        channelId: chosenChannelId,
         role: opts.role,
         model: chosenModel,
         effort: chosenEffort,
@@ -1049,6 +1072,7 @@ export class McpOrchestrationService {
       sessionId,
       role: opts.role,
       harness: chosenHarness,
+      channelId: chosenChannelId,
       model: chosenModel,
       effort: chosenEffort,
       status: freshChild?.status ?? child.status,
@@ -1105,6 +1129,7 @@ export class McpOrchestrationService {
       // Stateless resume wakeup: startSessionForTask with resumeThreadId or sendMessage
       const created = await this.deps.sessionService.startSessionForTask(parentTask, proj, {
         harness: orchSession.harness as HarnessKind,
+        channelId: orchSession.channelId ?? parentTask.channelId ?? null,
         role: 'orchestrator',
         model: orchSession.model,
         effort: orchSession.effort,
@@ -1186,6 +1211,7 @@ export class McpOrchestrationService {
               title: st.title,
               goal: st.goal,
               harness: st.harness,
+              channelId: st.channelId ?? undefined,
               model: st.model,
               effort: st.effort,
               designArtifactId: st.designArtifactId,

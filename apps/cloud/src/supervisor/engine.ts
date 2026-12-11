@@ -345,11 +345,12 @@ export class SupervisorEngine implements SupervisorToolHandler {
 
     const prompt =
       `[SUPERVISOR_WAKE] reason=${reason}${triggerNote ? ` note="${triggerNote}"` : ''}\n` +
-      `你是独立只读监督者（不得修改业务代码）。请基于以下精简进度摘要评估进展、风险和是否需要纠偏：\n\n` +
+      `你是独立只读监督者（不得修改业务代码）。你可通过已注入的 \`cc_agent\` MCP 工具（\`post_note\` / \`request_changes\` / \`pause_task\` / \`escalate\` / \`approve_milestone\` / \`get_diff\` / \`get_artifact\`）记录进度、发出纠偏或上报阻塞。请基于以下精简进度摘要评估进展、风险和是否需要纠偏：\n\n` +
       digest.digestMarkdown;
 
     const supSession = await this.deps.sessionService.startSessionForTask(rootTask, proj, {
       harness: resolved.harness,
+      channelId: resolved.channelId ?? null,
       role: 'supervisor',
       model: chosenModel,
       effort: chosenEffort,

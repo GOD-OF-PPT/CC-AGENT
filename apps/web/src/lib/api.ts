@@ -1658,6 +1658,7 @@ export const workflowsApi = {
       projectId: string;
       title: string;
       description?: string;
+      teamTemplateId?: string | null;
       autoSwitchEnabled?: boolean;
       safeReturnEnabled?: boolean;
     },
@@ -1770,6 +1771,7 @@ export interface PlanStepItem {
   role: StandardRole;
   goal: string;
   harness?: HarnessKind;
+  channelId?: string | null;
   model?: string;
   effort?: string;
   dependsOn: number[];

@@ -51,6 +51,17 @@ func Evaluate(
 		}
 	}
 
+	// Layer 0.75: CC-AGENT built-in cloud MCP orchestration & supervisor tools are authenticated,
+	// audited, and plan-approval gated on Cloud; allow them even in read_only supervisor/planner sessions
+	// without relaxing local filesystem/shell write protections.
+	if isCCAgentControlTool(toolName) {
+		return adapters.PolicyDecision{
+			Action:   "allow",
+			Category: "cc_agent_mcp",
+			Reason:   "audited cc_agent cloud MCP orchestration tool",
+		}
+	}
+
 	// Layer 1: High-risk operation classification (FR-PRM-03)
 	highRiskCat, highRiskReason := classifyHighRisk(worktreeRoot, cmd, path)
 
@@ -144,6 +155,19 @@ func isInteractiveQuestionTool(toolName string) bool {
 	default:
 		return false
 	}
+}
+
+func isCCAgentControlTool(toolName string) bool {
+	low := strings.ToLower(strings.TrimSpace(toolName))
+	if low == "" {
+		return false
+	}
+	return strings.HasPrefix(low, "mcp__cc_agent__") ||
+		strings.HasPrefix(low, "mcp__cc-agent__") ||
+		strings.HasPrefix(low, "cc_agent:") ||
+		strings.HasPrefix(low, "cc_agent/") ||
+		strings.HasPrefix(low, "cc-agent:") ||
+		strings.HasPrefix(low, "cc-agent/")
 }
 
 func isReadOnlyTool(toolName, cmd string) bool {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -31,13 +32,14 @@ import (
 	"cc-agent/host/internal/power"
 	"cc-agent/host/internal/protocol"
 	hostpty "cc-agent/host/internal/pty"
+	"cc-agent/host/internal/redact"
 	"cc-agent/host/internal/scanner"
 	"cc-agent/host/internal/service"
 	"cc-agent/host/internal/sysinfo"
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.4.0"
+const HostVersion = "0.4.1"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -59,6 +61,7 @@ var HostCapabilities = []string{
 	"channels.custom",
 	"channels.bridge",
 	"channels.probe",
+	"mcp.inject",
 }
 
 func main() {
@@ -201,15 +204,25 @@ func cmdRun(args []string) error {
 		return err
 	}
 
+	absCfgPath := strings.TrimSpace(*cfgPath)
+	if abs, absErr := filepath.Abs(absCfgPath); absErr == nil {
+		absCfgPath = abs
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	return service.RunMaybeAsService(ctx, func(runCtx context.Context) error {
-		return runAgentLoop(runCtx, cfg)
+		return runAgentLoop(runCtx, cfg, absCfgPath)
 	})
 }
 
-func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
+func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) error {
+	if strings.TrimSpace(cfg.DeviceToken) != "" {
+		unregToken := redact.RegisterDynamicSecret(cfg.DeviceToken)
+		defer unregToken()
+	}
+
 	inhibitor := power.NewInhibitor(10 * time.Minute)
 	defer func() { _ = inhibitor.ForceRelease() }()
 
@@ -254,6 +267,14 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig) error {
 		},
 	)
 	adapterMgr.SetPolicyEvaluator(policy.Evaluate)
+	if exePath, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exePath) != "" {
+		adapterMgr.SetMCPBridgeConfig(adapters.MCPBridgeConfig{
+			HostBinary:  exePath,
+			CloudURL:    cfg.CloudURL,
+			DeviceToken: cfg.DeviceToken,
+			ConfigPath:  cfgPath,
+		})
+	}
 	adapterMgr.SetCommandOutputEmitter(func(delta protocol.CommandOutputDeltaPayload) {
 		if client == nil {
 			return

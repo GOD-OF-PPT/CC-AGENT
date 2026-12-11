@@ -25,7 +25,10 @@ import type { PushService } from '../push/service.js';
 import type { ModelGroupMember } from '../quotas/routes.js';
 import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from '../tasks/service.js';
-import type { TeamService } from '../teams/routes.js';
+import {
+  resolveLiveHarnessModel,
+  type TeamService,
+} from '../teams/routes.js';
 
 export interface WorkflowStepDef {
   name: string;
@@ -337,6 +340,7 @@ export class WorkflowEngine {
     projectId: string;
     title: string;
     description?: string;
+    teamTemplateId?: string | null;
     autoSwitchEnabled?: boolean;
     safeReturnEnabled?: boolean;
     actor: string;
@@ -344,28 +348,65 @@ export class WorkflowEngine {
     userAgent?: string;
   }) {
     await this.seedBuiltins();
-    const [wf] = await this.db
-      .select()
-      .from(workflows)
-      .where(eq(workflows.id, input.workflowId))
-      .limit(1);
+    const [[wf], [proj]] = await Promise.all([
+      this.db.select().from(workflows).where(eq(workflows.id, input.workflowId)).limit(1),
+      this.db.select().from(projects).where(eq(projects.id, input.projectId)).limit(1),
+    ]);
     if (!wf) throw new Error('Workflow not found');
+    if (!proj) throw new Error('Project not found');
 
     const steps = (wf.stepsJson ?? []) as WorkflowStepDef[];
     if (steps.length === 0) throw new Error('Workflow has no steps');
 
     const first = steps[0];
+    const effectiveTeamTemplateId = input.teamTemplateId?.trim() ? input.teamTemplateId.trim() : null;
+    let firstHarness: HarnessKind = first.harness;
+    let firstChannelId: string | null = first.channelId ?? null;
+    let firstModel = first.model;
+    let firstEffort = first.effort;
+    let firstPerm: PermissionLevel = first.permissionLevel;
+
+    if (first.role && effectiveTeamTemplateId && !firstChannelId && this.teamService) {
+      const resolved = await this.teamService.resolveRoleExecutor(
+        proj.hostId,
+        effectiveTeamTemplateId,
+        first.role,
+      );
+      firstHarness = resolved.harness;
+      firstChannelId = resolved.channelId ?? null;
+      firstModel = resolved.model;
+      firstEffort = resolved.effort;
+      firstPerm = first.permissionLevel ?? resolved.permissionLevel;
+    } else if (!firstChannelId) {
+      const live = await resolveLiveHarnessModel(
+        this.db,
+        proj.hostId,
+        firstHarness,
+        firstModel,
+        firstEffort,
+      );
+      firstModel = live.model;
+      firstEffort = live.effort;
+    }
+
     const task = await this.taskService.createTask({
       projectId: input.projectId,
       title: input.title,
       description: input.description ?? input.title,
-      harness: first.harness,
-      model: first.model,
-      effort: first.effort,
-      permissionLevel: first.permissionLevel,
+      harness: firstHarness,
+      channelId: firstChannelId,
+      model: firstModel,
+      effort: firstEffort,
+      permissionLevel: firstPerm,
+      role: first.role ?? undefined,
+      teamTemplateId: effectiveTeamTemplateId,
       autoStart: false,
       source: 'workflow',
-      sourceRefJson: { workflowId: wf.id, workflowSlug: wf.slug },
+      sourceRefJson: {
+        workflowId: wf.id,
+        workflowSlug: wf.slug,
+        ...(effectiveTeamTemplateId ? { teamTemplateId: effectiveTeamTemplateId } : {}),
+      },
       actor: input.actor,
       ip: input.ip,
       userAgent: input.userAgent,
@@ -441,6 +482,16 @@ export class WorkflowEngine {
       chosenModel = resolved.model;
       chosenEffort = resolved.effort;
       chosenPerm = step.permissionLevel ?? resolved.permissionLevel;
+    } else if (!chosenChannelId) {
+      const live = await resolveLiveHarnessModel(
+        this.db,
+        task.hostId,
+        chosenHarness,
+        chosenModel,
+        chosenEffort,
+      );
+      chosenModel = live.model;
+      chosenEffort = live.effort;
     }
 
     // Apply shared quota protection if applicable (FR-QUO-07)
@@ -451,6 +502,32 @@ export class WorkflowEngine {
         if (sq.downgradeEffort) chosenEffort = sq.downgradeEffort;
       }
     }
+
+    // Sync active task executor metadata so the Workbench header & sidebar reflect the current workflow step
+    await this.db
+      .update(tasks)
+      .set({
+        harness: chosenHarness,
+        channelId: chosenChannelId,
+        model: chosenModel,
+        effort: chosenEffort,
+        role: step.role ?? task.role,
+        updatedAt: new Date(),
+      })
+      .where(eq(tasks.id, task.id));
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId: task.id,
+        harness: chosenHarness,
+        channelId: chosenChannelId,
+        model: chosenModel,
+        effort: chosenEffort,
+        role: step.role ?? task.role,
+        workflowRunId,
+        stepIndex,
+        stepName: step.name,
+      }),
+    );
 
     const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     await this.db.insert(stepRuns).values({

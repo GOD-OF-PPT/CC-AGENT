@@ -1230,6 +1230,43 @@ func isCodexActiveWriterError(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "already has an active writer")
 }
 
+func applyCodexMCPConfig(mcp *adapters.SessionMCPConfig, args []string, env *rpc.EnvOverrides) []string {
+	if mcp == nil || strings.TrimSpace(mcp.Command) == "" {
+		return args
+	}
+	name := strings.TrimSpace(mcp.ServerName)
+	if name == "" {
+		name = "cc_agent"
+	}
+	cmdJSON, _ := json.Marshal(mcp.Command)
+	argsJSON, _ := json.Marshal(mcp.Args)
+
+	out := append(args,
+		"-c", fmt.Sprintf("mcp_servers.%s.command=%s", name, string(cmdJSON)),
+		"-c", fmt.Sprintf("mcp_servers.%s.args=%s", name, string(argsJSON)),
+	)
+
+	if len(mcp.Env) > 0 {
+		if env.Set == nil {
+			env.Set = make(map[string]string, len(mcp.Env))
+		}
+		keys := make([]string, 0, len(mcp.Env))
+		for k, v := range mcp.Env {
+			if strings.TrimSpace(k) == "" {
+				continue
+			}
+			env.Set[k] = v
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if len(keys) > 0 {
+			keysJSON, _ := json.Marshal(keys)
+			out = append(out, "-c", fmt.Sprintf("mcp_servers.%s.env_vars=%s", name, string(keysJSON)))
+		}
+	}
+	return out
+}
+
 func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams, cb adapters.SessionCallbacks) (adapters.SessionHandle, error) {
 	bin, err := rpc.ResolveBinary("CC_BIN_CODEX", "codex")
 	if err != nil {
@@ -1242,6 +1279,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	}
 
 	args := append([]string{"app-server"}, launch.ExtraArgs...)
+	args = applyCodexMCPConfig(params.MCP, args, &launch.Env)
 	proc, err := rpc.StartWithEnv(ctx, params.WorktreePath, launch.Env, bin, args...)
 	if err != nil {
 		_ = launch.Close()
@@ -1415,11 +1453,14 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 	}
 
 	var p struct {
-		Command        any    `json:"command"`
-		ParsedCmd      string `json:"parsedCmd"`
-		FilePath       string `json:"filePath"`
-		Path           string `json:"path"`
-		Reason         string `json:"reason"`
+		Command   any    `json:"command"`
+		ParsedCmd string `json:"parsedCmd"`
+		FilePath  string `json:"filePath"`
+		Path      string `json:"path"`
+		Reason    string `json:"reason"`
+		Server    string `json:"server"`
+		Tool      string `json:"tool"`
+		ToolName  string `json:"toolName"`
 	}
 	_ = json.Unmarshal(msg.Params, &p)
 
@@ -1441,12 +1482,23 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 		targetPath = p.Path
 	}
 
+	policyToolName := msg.Method
+	if strings.TrimSpace(p.Server) != "" {
+		tName := strings.TrimSpace(p.Tool)
+		if tName == "" {
+			tName = strings.TrimSpace(p.ToolName)
+		}
+		policyToolName = fmt.Sprintf("mcp__%s__%s", strings.TrimSpace(p.Server), tName)
+	} else if strings.TrimSpace(p.ToolName) != "" {
+		policyToolName = strings.TrimSpace(p.ToolName)
+	}
+
 	s.mu.Lock()
 	level := s.permLevel
 	s.mu.Unlock()
 
 	if s.cb.EvaluatePolicy != nil {
-		pol := s.cb.EvaluatePolicy(level, s.params.WorktreePath, s.params.SafeCommands, msg.Method, cmdText, targetPath)
+		pol := s.cb.EvaluatePolicy(level, s.params.WorktreePath, s.params.SafeCommands, policyToolName, cmdText, targetPath)
 		switch pol.Action {
 		case "allow":
 			return map[string]any{"decision": acceptVal}, nil

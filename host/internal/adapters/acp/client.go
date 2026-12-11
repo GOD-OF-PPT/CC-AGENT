@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,45 @@ type Session struct {
 	effort           string
 	permLevel        protocol.PermissionLevel
 	reloadOnNextTurn bool
+}
+
+// buildACPMCPServers constructs the ACP stdio `mcpServers` array for `session/new` and `session/load`.
+func buildACPMCPServers(mcp *adapters.SessionMCPConfig) []any {
+	if mcp == nil || strings.TrimSpace(mcp.Command) == "" {
+		return []any{}
+	}
+	name := strings.TrimSpace(mcp.ServerName)
+	if name == "" {
+		name = "cc_agent"
+	}
+	envList := make([]map[string]string, 0, len(mcp.Env))
+	if len(mcp.Env) > 0 {
+		keys := make([]string, 0, len(mcp.Env))
+		for k := range mcp.Env {
+			if strings.TrimSpace(k) != "" {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			envList = append(envList, map[string]string{
+				"name":  k,
+				"value": mcp.Env[k],
+			})
+		}
+	}
+	args := mcp.Args
+	if args == nil {
+		args = []string{}
+	}
+	return []any{
+		map[string]any{
+			"name":    name,
+			"command": mcp.Command,
+			"args":    args,
+			"env":     envList,
+		},
+	}
 }
 
 // StartSession launches a pure-Go ACP JSON-RPC 2.0 client (D36: zero Python sidecar)
@@ -93,29 +133,40 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		return nil, fmt.Errorf("%s acp initialize: %w", cfg.Harness, err)
 	}
 
+	mcpServers := buildACPMCPServers(params.MCP)
 	if params.ResumeThreadID != "" {
 		loadParams := map[string]any{
 			"sessionId":  params.ResumeThreadID,
 			"cwd":        params.WorktreePath,
-			"mcpServers": []any{},
+			"mcpServers": mcpServers,
 		}
 		if _, err := proc.Call(initCtx, "session/load", loadParams); err != nil {
-			_ = proc.Close()
-			if s.cleanup != nil {
-				s.cleanup()
+			if len(mcpServers) > 0 {
+				loadParams["mcpServers"] = []any{}
+				_, err = proc.Call(initCtx, "session/load", loadParams)
 			}
-			return nil, fmt.Errorf("%s acp session/load: %w", cfg.Harness, err)
+			if err != nil {
+				_ = proc.Close()
+				if s.cleanup != nil {
+					s.cleanup()
+				}
+				return nil, fmt.Errorf("%s acp session/load: %w", cfg.Harness, err)
+			}
 		}
 		s.acpSessionID = params.ResumeThreadID
 	} else {
 		newParams := map[string]any{
 			"cwd":        params.WorktreePath,
-			"mcpServers": []any{},
+			"mcpServers": mcpServers,
 		}
 		if s.model != "" {
 			newParams["model"] = s.model
 		}
 		resp, err := proc.Call(initCtx, "session/new", newParams)
+		if err != nil && len(mcpServers) > 0 {
+			newParams["mcpServers"] = []any{}
+			resp, err = proc.Call(initCtx, "session/new", newParams)
+		}
 		if err != nil {
 			_ = proc.Close()
 			if s.cleanup != nil {
@@ -221,8 +272,15 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 	level := s.permLevel
 	s.mu.Unlock()
 
+	policyTool := strings.TrimSpace(p.ToolCall.Kind)
+	if policyTool == "" || strings.EqualFold(policyTool, "other") || strings.EqualFold(policyTool, "mcp") {
+		if t := strings.TrimSpace(p.ToolCall.Title); t != "" {
+			policyTool = t
+		}
+	}
+
 	if s.cb.EvaluatePolicy != nil {
-		pol := s.cb.EvaluatePolicy(level, s.params.WorktreePath, s.params.SafeCommands, p.ToolCall.Kind, cmdText, targetPath)
+		pol := s.cb.EvaluatePolicy(level, s.params.WorktreePath, s.params.SafeCommands, policyTool, cmdText, targetPath)
 		switch pol.Action {
 		case "allow":
 			return pickOption(true), nil
@@ -402,20 +460,27 @@ func (s *Session) reloadForModelLocked() error {
 		}
 		return err
 	}
+	reloadMCP := buildACPMCPServers(s.params.MCP)
 	loadParams := map[string]any{
 		"sessionId":  s.acpSessionID,
 		"cwd":        s.params.WorktreePath,
-		"mcpServers": []any{},
+		"mcpServers": reloadMCP,
 	}
 	if s.model != "" {
 		loadParams["model"] = s.model
 	}
 	if _, err := nextProc.Call(initCtx, "session/load", loadParams); err != nil {
-		_ = nextProc.Close()
-		if nextCleanup != nil {
-			nextCleanup()
+		if len(reloadMCP) > 0 {
+			loadParams["mcpServers"] = []any{}
+			_, err = nextProc.Call(initCtx, "session/load", loadParams)
 		}
-		return err
+		if err != nil {
+			_ = nextProc.Close()
+			if nextCleanup != nil {
+				nextCleanup()
+			}
+			return err
+		}
 	}
 	nextProc.SetLineHandler(s.handleUpdate)
 	oldProc := s.proc

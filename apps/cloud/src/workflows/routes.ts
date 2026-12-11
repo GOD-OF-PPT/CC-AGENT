@@ -36,6 +36,7 @@ const runWorkflowSchema = z.object({
   projectId: z.string().min(1),
   title: z.string().min(1).max(200),
   description: z.string().max(20_000).optional(),
+  teamTemplateId: z.string().max(80).nullable().optional(),
   autoSwitchEnabled: z.boolean().optional(),
   safeReturnEnabled: z.boolean().optional(),
 });

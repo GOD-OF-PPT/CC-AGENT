@@ -15,6 +15,7 @@ const planStepSchema = z.object({
   role: z.enum(STANDARD_ROLES),
   goal: z.string().max(10_000).default(''),
   harness: z.enum(HARNESS_KINDS).optional(),
+  channelId: z.string().max(80).nullable().optional(),
   model: z.string().max(120).optional(),
   effort: z.string().max(40).optional(),
   dependsOn: z.array(z.number().int().min(1)).default([]),

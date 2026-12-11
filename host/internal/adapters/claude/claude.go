@@ -216,6 +216,7 @@ type claudeSession struct {
 	bin              string
 	proc             *rpc.Process
 	launch           *channels.PreparedLaunch
+	mcpCleanup       func()
 	params           adapters.StartParams
 	cb               adapters.SessionCallbacks
 	mu               sync.Mutex
@@ -224,6 +225,45 @@ type claudeSession struct {
 	effort           string
 	permLevel        protocol.PermissionLevel
 	reloadOnNextTurn bool
+}
+
+func prepareClaudeMCPConfig(mcp *adapters.SessionMCPConfig) (string, func(), error) {
+	if mcp == nil || strings.TrimSpace(mcp.Command) == "" {
+		return "", nil, nil
+	}
+	name := strings.TrimSpace(mcp.ServerName)
+	if name == "" {
+		name = "cc_agent"
+	}
+	entry := map[string]any{
+		"command": mcp.Command,
+		"args":    mcp.Args,
+	}
+	if len(mcp.Env) > 0 {
+		entry["env"] = mcp.Env
+	}
+	payload := map[string]any{
+		"mcpServers": map[string]any{
+			name: entry,
+		},
+	}
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return "", nil, err
+	}
+	tmpFile, err := os.CreateTemp("", "cc-claude-mcp-*.json")
+	if err != nil {
+		return "", nil, fmt.Errorf("create claude mcp config: %w", err)
+	}
+	tmpPath := filepath.Clean(tmpFile.Name())
+	_ = tmpFile.Chmod(0o600)
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", nil, err
+	}
+	_ = tmpFile.Close()
+	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
 }
 
 func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams, cb adapters.SessionCallbacks) (adapters.SessionHandle, error) {
@@ -245,6 +285,12 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		model = launch.EffectiveModel
 	}
 
+	mcpPath, mcpCleanup, mcpErr := prepareClaudeMCPConfig(params.MCP)
+	if mcpErr != nil {
+		_ = launch.Close()
+		return nil, mcpErr
+	}
+
 	args := []string{
 		"-p",
 		"--verbose",
@@ -255,6 +301,9 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		"--permission-mode", mapPermissionMode(params.PermissionLevel),
 		"--model", model,
 	}
+	if mcpPath != "" {
+		args = append(args, "--mcp-config", mcpPath)
+	}
 	args = append(args, launch.ExtraArgs...)
 	if params.ResumeThreadID != "" {
 		args = append(args, "--resume", params.ResumeThreadID)
@@ -262,21 +311,25 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 
 	proc, err := rpc.StartWithEnv(ctx, params.WorktreePath, launch.Env, bin, args...)
 	if err != nil {
+		if mcpCleanup != nil {
+			mcpCleanup()
+		}
 		_ = launch.Close()
 		return nil, err
 	}
 
 	s := &claudeSession{
-		ctx:       ctx,
-		bin:       bin,
-		proc:      proc,
-		launch:    launch,
-		params:    params,
-		cb:        cb,
-		sessionID: params.ResumeThreadID,
-		model:     model,
-		effort:    params.Effort,
-		permLevel: params.PermissionLevel,
+		ctx:        ctx,
+		bin:        bin,
+		proc:       proc,
+		launch:     launch,
+		mcpCleanup: mcpCleanup,
+		params:     params,
+		cb:         cb,
+		sessionID:  params.ResumeThreadID,
+		model:      model,
+		effort:     params.Effort,
+		permLevel:  params.PermissionLevel,
 	}
 
 	proc.SetLineHandler(s.handleLine)
@@ -284,6 +337,9 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	if strings.TrimSpace(params.InitialPrompt) != "" {
 		if err := s.Send(ctx, params.InitialPrompt, params.StagedFiles); err != nil {
 			_ = proc.Close()
+			if mcpCleanup != nil {
+				mcpCleanup()
+			}
 			_ = launch.Close()
 			return nil, err
 		}
@@ -607,6 +663,7 @@ func (s *claudeSession) respawnForModelLocked() error {
 	}
 	oldProc := s.proc
 	oldLaunch := s.launch
+	oldMCPCleanup := s.mcpCleanup
 
 	nextLaunch, err := channels.PrepareLaunch(protocol.HarnessKindClaude, s.model, s.params.Channel)
 	if err != nil {
@@ -614,6 +671,12 @@ func (s *claudeSession) respawnForModelLocked() error {
 	}
 	if nextLaunch.EffectiveModel != "" {
 		s.model = nextLaunch.EffectiveModel
+	}
+
+	mcpPath, nextMCPCleanup, mcpErr := prepareClaudeMCPConfig(s.params.MCP)
+	if mcpErr != nil {
+		_ = nextLaunch.Close()
+		return mcpErr
 	}
 
 	args := []string{
@@ -626,27 +689,42 @@ func (s *claudeSession) respawnForModelLocked() error {
 		"--permission-mode", mapPermissionMode(s.permLevel),
 		"--model", s.model,
 	}
+	if mcpPath != "" {
+		args = append(args, "--mcp-config", mcpPath)
+	}
 	args = append(args, nextLaunch.ExtraArgs...)
 	args = append(args, "--resume", s.sessionID)
 
 	nextProc, err := rpc.StartWithEnv(s.ctx, s.params.WorktreePath, nextLaunch.Env, s.bin, args...)
 	if err != nil {
+		if nextMCPCleanup != nil {
+			nextMCPCleanup()
+		}
 		_ = nextLaunch.Close()
 		return err
 	}
 	nextProc.SetLineHandler(s.handleLine)
 	s.proc = nextProc
 	s.launch = nextLaunch
+	s.mcpCleanup = nextMCPCleanup
 	s.reloadOnNextTurn = false
 	if oldProc != nil {
 		go func() {
 			_ = oldProc.Close()
+			if oldMCPCleanup != nil {
+				oldMCPCleanup()
+			}
 			if oldLaunch != nil {
 				_ = oldLaunch.Close()
 			}
 		}()
-	} else if oldLaunch != nil {
-		_ = oldLaunch.Close()
+	} else {
+		if oldMCPCleanup != nil {
+			oldMCPCleanup()
+		}
+		if oldLaunch != nil {
+			_ = oldLaunch.Close()
+		}
 	}
 	return nil
 }
@@ -740,11 +818,16 @@ func (s *claudeSession) Close() error {
 	s.mu.Lock()
 	proc := s.proc
 	launch := s.launch
+	mcpCleanup := s.mcpCleanup
 	s.launch = nil
+	s.mcpCleanup = nil
 	s.mu.Unlock()
 	var err error
 	if proc != nil {
 		err = proc.Close()
+	}
+	if mcpCleanup != nil {
+		mcpCleanup()
 	}
 	if launch != nil {
 		_ = launch.Close()

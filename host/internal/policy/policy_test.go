@@ -76,4 +76,24 @@ func TestPolicyFourTierMatrixAndHardGuard(t *testing.T) {
 			}
 		}
 	}
+
+	// 7. CC-AGENT built-in cloud MCP orchestration & supervisor tools are allowed even in read_only & approve_writes
+	for _, lvl := range []protocol.PermissionLevel{
+		protocol.PermissionLevelReadOnly,
+		protocol.PermissionLevelApproveWrites,
+		protocol.PermissionLevelAutoInWorktree,
+	} {
+		for _, tool := range []string{
+			"mcp__cc_agent__submit_plan",
+			"mcp__cc_agent__dispatch",
+			"mcp__cc_agent__post_note",
+			"mcp__cc_agent__request_changes",
+			"cc_agent:get_diff",
+		} {
+			res := Evaluate(lvl, wt, nil, tool, "", "")
+			if res.Action != "allow" || res.Category != "cc_agent_mcp" {
+				t.Fatalf("level=%s tool=%s: expected allow/cc_agent_mcp, got %+v", lvl, tool, res)
+			}
+		}
+	}
 }
