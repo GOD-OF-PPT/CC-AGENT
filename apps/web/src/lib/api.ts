@@ -622,6 +622,12 @@ export const projectsApi = {
   },
 };
 
+export const SCRATCH_CHAT_PROJECT_PREFIX = 'proj_chat_';
+
+export function isScratchChatProject(project: { id: string } | null | undefined): boolean {
+  return Boolean(project?.id?.startsWith(SCRATCH_CHAT_PROJECT_PREFIX));
+}
+
 export const tasksApi = {
   list(params?: { q?: string; hostId?: string; projectId?: string; status?: string; role?: string; parentTaskId?: string }) {
     const sp = new URLSearchParams();
@@ -635,9 +641,11 @@ export const tasksApi = {
     return apiFetch<{ items: TaskItem[] }>(`/api/tasks${qs}`);
   },
   create(payload: {
-    projectId: string;
-    title: string;
+    projectId?: string | null;
+    hostId?: string | null;
+    title?: string;
     description?: string;
+    chatOnly?: boolean;
     mode?: WorktreeMode;
     baseBranch?: string;
     harness?: HarnessKind;

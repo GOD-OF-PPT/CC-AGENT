@@ -10,6 +10,7 @@ import {
   type ThemePreset,
 } from '../../lib/theme';
 import {
+  isScratchChatProject,
   projectsApi,
   type AuthUser,
   type HostItem,
@@ -97,9 +98,11 @@ export function SettingsModal({
     return attachBackdropTouchLock(backdropRef.current);
   }, [open]);
 
+  const realProjects = projects.filter((p) => !isScratchChatProject(p));
+
   useEffect(() => {
     if (!open || tab !== 'hosts') return;
-    const pid = wtProjId && projects.some((p) => p.id === wtProjId) ? wtProjId : (projects[0]?.id ?? '');
+    const pid = wtProjId && realProjects.some((p) => p.id === wtProjId) ? wtProjId : (realProjects[0]?.id ?? '');
     if (pid !== wtProjId) setWtProjId(pid);
     if (!pid) {
       setWtConfig(null);
@@ -225,10 +228,10 @@ export function SettingsModal({
                         }}
                         aria-label="选择要检查配置的项目"
                       >
-                        {projects.length === 0 ? (
+                        {realProjects.length === 0 ? (
                           <option value="">暂无已登记项目</option>
                         ) : (
-                          projects.map((p) => (
+                          realProjects.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name}
                             </option>

@@ -8,6 +8,7 @@ import {
 } from '../../lib/mobileTouch';
 import {
   githubApi,
+  isScratchChatProject,
   projectsApi,
   tasksApi,
   teamsApi,
@@ -62,8 +63,10 @@ export function NewTaskModal({
 }: NewTaskModalProps) {
   const activeHosts = hosts.filter((h) => !h.revokedAt);
   const [hostId, setHostId] = useState(defaultHostId || activeHosts[0]?.id || '');
-  const hostProjects = projects.filter((p) => !hostId || p.hostId === hostId);
-  const [projectId, setProjectId] = useState(hostProjects[0]?.id || '');
+  const hostProjects = projects.filter(
+    (p) => !isScratchChatProject(p) && (!hostId || p.hostId === hostId),
+  );
+  const [projectId, setProjectId] = useState(defaultProjectId || '');
   const [showNewProj, setShowNewProj] = useState(false);
   const [showGithubClone, setShowGithubClone] = useState(false);
   const [ghRepos, setGhRepos] = useState<GithubRepoItem[]>([]);
@@ -124,18 +127,23 @@ export function NewTaskModal({
 
   useEffect(() => {
     if (!open) return;
+    setError(null);
     if (defaultProjectId) {
-      const targetProj = projects.find((p) => p.id === defaultProjectId);
+      const targetProj = projects.find((p) => p.id === defaultProjectId && !isScratchChatProject(p));
       if (targetProj) {
         setHostId(targetProj.hostId);
         setProjectId(targetProj.id);
         return;
       }
     }
-    const nextHost = defaultHostId || activeHosts[0]?.id || '';
+    const nextHost =
+      defaultHostId ||
+      activeHosts.find((h) => h.online)?.id ||
+      activeHosts[0]?.id ||
+      '';
     if (nextHost) setHostId(nextHost);
-    const firstProj = projects.find((p) => !nextHost || p.hostId === nextHost);
-    setProjectId(firstProj?.id || '');
+    // Default to free-chat ('') unless a concrete project was explicitly requested
+    setProjectId('');
   }, [open, defaultHostId, defaultProjectId, projects]);
 
   useEffect(() => {
@@ -239,8 +247,15 @@ export function NewTaskModal({
 
   async function handleSwitchSourceMode(next: 'manual' | 'issue' | 'pr') {
     setSourceMode(next);
+    if (next === 'manual') return;
     const pid = projectId || hostProjects[0]?.id;
-    if (!pid || next === 'manual') return;
+    if (!pid) {
+      setError('导入 GitHub Issue / PR 需要先选择一个已登记的 Git 仓库项目。');
+      return;
+    }
+    if (!projectId && pid) {
+      setProjectId(pid);
+    }
     setSourceLoading(true);
     setError(null);
     try {
@@ -360,9 +375,14 @@ export function NewTaskModal({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    const pid = projectId || hostProjects[0]?.id;
-    if (!pid) {
-      setError('请先选择一个项目，或点击「登记本地仓库」添加项目。');
+    const pid = projectId.trim() || null;
+    const isFreeChat = !pid;
+    if (isFreeChat && !hostId) {
+      setError('请先选择一台宿主机，或在「设置」中配对宿主机。');
+      return;
+    }
+    if (dispatchMode === 'team' && isFreeChat) {
+      setError('多角色团队模板编排需要绑定一个目标项目，请在上方「项目」中选择仓库。');
       return;
     }
     setBusy(true);
@@ -371,7 +391,7 @@ export function NewTaskModal({
       const created = await tasksApi.create(
         dispatchMode === 'team'
           ? {
-              projectId: pid,
+              projectId: pid!,
               title: title.trim() || description.trim().slice(0, 48) || '团队协同编码任务',
               description: description.trim(),
               mode,
@@ -380,10 +400,10 @@ export function NewTaskModal({
               role: 'orchestrator',
             }
           : {
-              projectId: pid,
-              title: title.trim() || description.trim().slice(0, 48) || '新编码任务',
+              ...(pid ? { projectId: pid } : { hostId, chatOnly: true }),
+              title: title.trim() || description.trim().slice(0, 48) || (isFreeChat ? '自由对话' : '新会话'),
               description: description.trim(),
-              mode,
+              mode: isFreeChat ? 'main_dir' : mode,
               harness,
               ...(channelId ? { channelId } : {}),
               model,
@@ -396,20 +416,21 @@ export function NewTaskModal({
       setDescription('');
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '创建任务失败');
+      setError(err instanceof Error ? err.message : '创建会话失败');
     } finally {
       setBusy(false);
     }
   }
 
   const selectedHost = activeHosts.find((h) => h.id === hostId);
+  const isFreeChat = !projectId;
 
   return (
     <div
       ref={backdropRef}
       role="dialog"
       aria-modal="true"
-      aria-label="新建任务"
+      aria-label={isFreeChat ? '新建对话' : '新建会话与任务'}
       className="v3-modal-backdrop v3-new-task-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -418,11 +439,15 @@ export function NewTaskModal({
       <div ref={cardRef} className="v3-modal-card v3-new-task-card">
         <div className="v3-modal-head v3-new-task-head">
           <div style={{ minWidth: 0, flex: '1 1 auto' }}>
-            <h2 className="cc-card-title" style={{ margin: 0 }}>新建编码任务</h2>
+            <h2 className="cc-card-title" style={{ margin: 0 }}>
+              {isFreeChat ? '新建对话' : '新建会话 / 编码任务'}
+            </h2>
             <p className="cc-card-subtitle" style={{ margin: '2px 0 0' }}>
               {selectedHost?.online
-                ? `将在 ${selectedHost.name} 创建隔离 worktree 并立即执行`
-                : '目标主机当前离线，任务将进入离线排队并在重连后自动派发'}
+                ? isFreeChat
+                  ? `将在 ${selectedHost.name} 直接开启自由对话（无需 Git 仓库或 Worktree）`
+                  : `将在 ${selectedHost.name} 启动会话（Git 仓库支持隔离 worktree，非 Git 目录自动直连）`
+                : '目标主机当前离线，会话将进入离线排队并在重连后自动就绪'}
             </p>
           </div>
           <button
@@ -476,16 +501,20 @@ export function NewTaskModal({
                   </button>
                 </span>
               </div>
-              <select className="cc-input" value={projectId || hostProjects[0]?.id || ''} onChange={(e) => setProjectId(e.target.value)}>
-                {hostProjects.length === 0 ? (
-                  <option value="">请先登记项目</option>
-                ) : (
-                  hostProjects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))
-                )}
+              <select
+                className="cc-input"
+                value={projectId}
+                onChange={(e) => {
+                  setProjectId(e.target.value);
+                  setError(null);
+                }}
+              >
+                <option value="">自由对话（暂不绑定项目，无需 Git 仓库）</option>
+                {hostProjects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
               </select>
             </div>
           </div>
@@ -731,13 +760,12 @@ export function NewTaskModal({
           ) : (
             <>
           <label className="cc-field">
-            <span className="cc-label">任务标题</span>
+            <span className="cc-label">会话标题（选填）</span>
             <input
               className="cc-input"
-              required
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="例如：修复 Passkey 回调过期校验并补回归测试"
+              placeholder="留空则默认「自由对话」，并在发送首条消息后自动命名"
             />
           </label>
 
@@ -790,93 +818,111 @@ export function NewTaskModal({
               </div>
             </div>
           ) : (
-            <div className="cc-nt-grid-3">
-              <label className="cc-field">
-                <span className="cc-label">执行器 / 渠道</span>
-                <select
-                  className="cc-input"
-                  value={channelId ? `channel:${channelId}` : `builtin:${harness}`}
-                  onChange={(e) => handleExecutorTargetChange(e.target.value)}
-                >
-                  <optgroup label="内置订阅 CLI">
-                    <option value="builtin:codex">Codex</option>
-                    <option value="builtin:claude">Claude Code</option>
-                    <option value="builtin:droid">Factory Droid</option>
-                    <option value="builtin:antigravity">Antigravity</option>
-                  </optgroup>
-                  {enabledChannels.length > 0 && (
-                    <optgroup label="自定义模型渠道">
-                      {enabledChannels.map((ch) => (
-                        <option key={ch.id} value={`channel:${ch.id}`}>
-                          {ch.name} ({ch.carrierHarness})
-                        </option>
-                      ))}
+            <div style={{ display: 'grid', gap: 10 }}>
+              <div className="cc-nt-grid-3">
+                <label className="cc-field">
+                  <span className="cc-label">模型来源（CLI / 渠道）</span>
+                  <select
+                    className="cc-input"
+                    value={channelId ? `channel:${channelId}` : `builtin:${harness}`}
+                    onChange={(e) => handleExecutorTargetChange(e.target.value)}
+                  >
+                    <optgroup label="内置订阅 CLI">
+                      <option value="builtin:codex">Codex</option>
+                      <option value="builtin:claude">Claude Code</option>
+                      <option value="builtin:droid">Factory Droid</option>
+                      <option value="builtin:antigravity">Antigravity</option>
                     </optgroup>
-                  )}
-                </select>
-              </label>
-              <label className="cc-field">
-                <span className="cc-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>
-                    模型{!resolvedCatalog.installed ? (selectedChannel ? ' (渠道已停用)' : ' (未安装 CLI)') : ''}
+                    {enabledChannels.length > 0 && (
+                      <optgroup label="自定义模型渠道">
+                        {enabledChannels.map((ch) => (
+                          <option key={ch.id} value={`channel:${ch.id}`}>
+                            {ch.name} (默认 {ch.carrierHarness})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                </label>
+                <label className="cc-field">
+                  <span className="cc-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span>
+                      模型{!resolvedCatalog.installed ? (selectedChannel ? ' (渠道已停用)' : ' (未安装 CLI)') : ''}
+                    </span>
+                    {onRefreshModels && !selectedChannel && (
+                      <button
+                        type="button"
+                        className="cc-mini-btn"
+                        disabled={modelsRefreshing}
+                        onClick={() => void onRefreshModels(hostId, harness)}
+                        title="从宿主机实时刷新模型目录"
+                      >
+                        {modelsRefreshing ? '刷新中…' : '↻ 刷新'}
+                      </button>
+                    )}
                   </span>
-                  {onRefreshModels && !selectedChannel && (
-                    <button
-                      type="button"
-                      className="cc-mini-btn"
-                      disabled={modelsRefreshing}
-                      onClick={() => void onRefreshModels(hostId, harness)}
-                      title="从宿主机实时刷新模型目录"
-                    >
-                      {modelsRefreshing ? '刷新中…' : '↻ 刷新'}
-                    </button>
-                  )}
-                </span>
-                <select
-                  className="cc-input mono"
-                  value={model}
-                  disabled={!resolvedCatalog.installed && resolvedCatalog.models.length === 0}
-                  onChange={(e) => {
-                    const nextM = e.target.value;
-                    setModel(nextM);
-                    const effs = resolvedCatalog.effortsForModel(nextM);
-                    if (effs.length > 0 && !effs.includes(effort)) {
-                      setEffort(resolvedCatalog.models.find((x) => x.id === nextM)?.defaultEffort || effs[0]);
-                    }
-                  }}
-                >
-                  {resolvedCatalog.models.length === 0 ? (
-                    <option value="">宿主机未安装 {harness} CLI</option>
-                  ) : (
-                    resolvedCatalog.models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {formatModelOptionLabel(m)}
+                  <select
+                    className="cc-input mono"
+                    value={model}
+                    disabled={!resolvedCatalog.installed && resolvedCatalog.models.length === 0}
+                    onChange={(e) => {
+                      const nextM = e.target.value;
+                      setModel(nextM);
+                      const effs = resolvedCatalog.effortsForModel(nextM);
+                      if (effs.length > 0 && !effs.includes(effort)) {
+                        setEffort(resolvedCatalog.models.find((x) => x.id === nextM)?.defaultEffort || effs[0]);
+                      }
+                    }}
+                  >
+                    {resolvedCatalog.models.length === 0 ? (
+                      <option value="">宿主机未安装 {harness} CLI</option>
+                    ) : (
+                      resolvedCatalog.models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {formatModelOptionLabel(m)}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </label>
+                <label className="cc-field">
+                  <span className="cc-label">推理强度</span>
+                  <select className="cc-input" value={effort} onChange={(e) => setEffort(e.target.value)}>
+                    {(supportedEfforts.includes(effort) ? supportedEfforts : [effort, ...supportedEfforts]).map((eff) => (
+                      <option key={eff} value={eff}>
+                        {EFFORT_LABELS[eff] ?? eff}
                       </option>
-                    ))
-                  )}
-                </select>
-              </label>
-              <label className="cc-field">
-                <span className="cc-label">推理强度</span>
-                <select className="cc-input" value={effort} onChange={(e) => setEffort(e.target.value)}>
-                  {(supportedEfforts.includes(effort) ? supportedEfforts : [effort, ...supportedEfforts]).map((eff) => (
-                    <option key={eff} value={eff}>
-                      {EFFORT_LABELS[eff] ?? eff}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {selectedChannel && (
+                <label className="cc-field">
+                  <span className="cc-label">会话落于 Harness（通过宿主机本地桥接支持任意承载 CLI）</span>
+                  <select
+                    className="cc-input"
+                    value={harness === 'codex' || harness === 'claude' || harness === 'droid' ? harness : selectedChannel.carrierHarness}
+                    onChange={(e) => setHarness(e.target.value as HarnessKind)}
+                  >
+                    <option value="codex">Codex CLI</option>
+                    <option value="claude">Claude Code</option>
+                    <option value="droid">Factory Droid</option>
+                  </select>
+                </label>
+              )}
             </div>
           )}
 
           <div className="cc-nt-grid-2">
-            <label className="cc-field">
-              <span className="cc-label">工作目录隔离</span>
-              <select className="cc-input" value={mode} onChange={(e) => setMode(e.target.value as WorktreeMode)}>
-                <option value="worktree">隔离 Worktree（默认，可并发）</option>
-                <option value="main_dir">主目录模式（单任务直写）</option>
-              </select>
-            </label>
+            {!isFreeChat && (
+              <label className="cc-field">
+                <span className="cc-label">工作目录隔离</span>
+                <select className="cc-input" value={mode} onChange={(e) => setMode(e.target.value as WorktreeMode)}>
+                  <option value="worktree">隔离 Worktree（Git 仓库默认，非 Git 自动直连）</option>
+                  <option value="main_dir">主目录模式（单任务直写）</option>
+                </select>
+              </label>
+            )}
             <label className="cc-field">
               <span className="cc-label">权限档位</span>
               <select
@@ -894,7 +940,7 @@ export function NewTaskModal({
 
           <label className="cc-field">
             <span className="cc-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>任务指令</span>
+              <span>初始消息 / 任务指令（选填）</span>
               <Button type="button" size="sm" variant="ghost" onClick={triggerVoiceInput}>
                 {listening ? '正在听写…' : '语音输入'}
               </Button>
@@ -904,12 +950,18 @@ export function NewTaskModal({
               style={{ height: 96, padding: 10, resize: 'vertical' }}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="描述要完成的功能、修复细节和验收标准…"
+              placeholder="留空则直接进入空白对话页随时开聊；或先写下你的问题/任务目标…"
             />
           </label>
 
           <Button type="submit" variant="primary" block disabled={busy}>
-            {busy ? '正在创建…' : selectedHost?.online ? '创建并开始执行' : '加入离线任务队列'}
+            {busy
+              ? '正在创建…'
+              : !selectedHost?.online
+                ? '加入离线队列'
+                : description.trim()
+                  ? '创建并发送'
+                  : '立即进入对话'}
           </Button>
             </>
           )}

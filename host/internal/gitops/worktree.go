@@ -154,7 +154,14 @@ func CreateWorktreeWithOptions(
 		return nil, fmt.Errorf("repository directory not found: %s", absRepo)
 	}
 	if _, err := runGit(absRepo, "rev-parse", "--is-inside-work-tree"); err != nil {
-		return nil, fmt.Errorf("not a git repository: %w", err)
+		// Non-Git directory: bind directory directly so users can chat or work without git init
+		emit("ready", "非 Git 目录，已直接绑定工作目录", 100, "", false)
+		return &WorktreeResult{
+			WorktreePath: absRepo,
+			BranchName:   "",
+			BaseBranch:   "",
+			Mode:         "main_dir",
+		}, nil
 	}
 
 	baseBranch := opts.BaseBranch

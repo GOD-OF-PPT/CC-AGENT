@@ -133,9 +133,11 @@ const switchExecutorSchema = z.object({
 });
 
 const createTaskSchema = z.object({
-  projectId: z.string().min(1),
-  title: z.string().min(1).max(200),
+  projectId: z.string().min(1).nullable().optional(),
+  hostId: z.string().min(1).nullable().optional(),
+  title: z.string().max(200).optional(),
   description: z.string().max(200_000).optional(),
+  chatOnly: z.boolean().optional(),
   mode: z.enum(WORKTREE_MODES).optional(),
   baseBranch: z.string().max(120).optional(),
   harness: z.enum(HARNESS_KINDS).optional(),

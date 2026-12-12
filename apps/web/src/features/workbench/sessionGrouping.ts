@@ -1,5 +1,11 @@
 import type { HarnessKind, TaskStatus } from '@cc-agent/protocol';
-import type { ExternalSessionItem, ProjectItem, TaskItem } from '../../lib/api';
+import {
+  isScratchChatProject,
+  SCRATCH_CHAT_PROJECT_PREFIX,
+  type ExternalSessionItem,
+  type ProjectItem,
+  type TaskItem,
+} from '../../lib/api';
 
 export type WorkbenchSelection =
   | { kind: 'task'; id: string }
@@ -60,7 +66,7 @@ export function matchExternalToProject(
   ext: ExternalSessionItem,
   projects: ProjectItem[],
 ): { project: ProjectItem | null; isWorktree: boolean } {
-  const hostProjects = projects.filter((p) => p.hostId === ext.hostId);
+  const hostProjects = projects.filter((p) => p.hostId === ext.hostId && !isScratchChatProject(p));
   const cwdNorm = normalizeComparePath(ext.cwd);
   if (!cwdNorm) return { project: null, isWorktree: false };
 
@@ -203,10 +209,12 @@ export function buildUnifiedSessions(
       id: t.id,
       hostId: t.hostId,
       projectId: t.projectId,
-      projectLabel: proj?.name ?? '未归类项目',
+      projectLabel:
+        proj?.name ??
+        (t.projectId.startsWith(SCRATCH_CHAT_PROJECT_PREFIX) ? '自由对话' : '未归类项目'),
       harness: t.harness,
       title: customTitle || t.title.replace(/^\[接管\]\s*/, ''),
-      subtitle: t.branchName || t.status,
+      subtitle: t.branchName || (t.source === 'chat' ? '自由对话' : t.status),
       updatedAt: updatedIso,
       status: t.status,
       lifecycleState: t.lifecycleState === 'settled' ? 'settled' : 'active',

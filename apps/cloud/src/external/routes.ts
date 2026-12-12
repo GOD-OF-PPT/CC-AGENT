@@ -385,11 +385,12 @@ export function matchProjectForCwd<T extends { id: string; name: string; repoPat
   isWin: boolean,
 ): T | undefined {
   if (!cwd || !cwd.trim()) return undefined;
+  const candidates = hostProjects.filter((p) => !p.id.startsWith('proj_chat_'));
   const targetKey = normalizePathKey(cwd, isWin);
   // 1. Exact or most-specific (longest) subdirectory match against repoPath
   let bestDirect: T | undefined;
   let bestLen = -1;
-  for (const p of hostProjects) {
+  for (const p of candidates) {
     const pk = normalizePathKey(p.repoPath, isWin);
     if (pk && (targetKey === pk || targetKey.startsWith(`${pk}/`))) {
       if (pk.length > bestLen) {
@@ -404,7 +405,7 @@ export function matchProjectForCwd<T extends { id: string; name: string; repoPat
   if (targetKey.includes('/.codex/worktrees/') || targetKey.includes('/.worktrees/')) {
     const base = baseNameOfPath(cwd).toLowerCase();
     if (base) {
-      const byName = hostProjects.find((p) => p.name.trim().toLowerCase() === base);
+      const byName = candidates.find((p) => p.name.trim().toLowerCase() === base);
       if (byName) return byName;
     }
   }

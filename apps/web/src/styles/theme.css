@@ -8780,6 +8780,151 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   color: var(--red);
 }
 
+.v3-model-channel-strip {
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.v3-channel-carrier-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.v3-channel-carrier-label {
+  font-size: 10.5px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+.v3-channel-carrier-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--hair);
+}
+
+.v3-channel-carrier-pill {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.v3-channel-carrier-pill.active {
+  background: var(--accent-soft, rgba(58, 102, 97, 0.14));
+  color: var(--accent, var(--ink));
+  font-weight: 600;
+}
+
+.v3-channel-carrier-meta {
+  font-size: 10px;
+  color: var(--quiet);
+  white-space: nowrap;
+}
+
+/* New-Chat Hero Model-Source & Landing-Harness Picker */
+.cc-new-harness-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--well);
+  border: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-new-harness-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.cc-new-harness-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--dim);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cc-new-harness-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.cc-new-harness-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--hair);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 100%;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.cc-new-harness-pill.compact {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+
+.cc-new-harness-pill.active {
+  border-color: var(--accent-border, rgba(58, 102, 97, 0.42));
+  background: var(--accent-soft, rgba(58, 102, 97, 0.13));
+  color: var(--accent, var(--ink));
+  font-weight: 600;
+}
+
+.cc-new-harness-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-new-model-summary {
+  font-size: 11px;
+  color: var(--dim);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 160px;
+}
+
 .v3-stash-wrap {
   position: relative;
   display: inline-flex;

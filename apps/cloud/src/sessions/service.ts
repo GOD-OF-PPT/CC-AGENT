@@ -60,6 +60,8 @@ import type { TaskService } from '../tasks/service.js';
 
 const TEXT_ATTACHMENT_EXT_RE = /\.(?:txt|md|log|json|csv|ts|tsx|js|py|go)$/i;
 const MAX_SAVED_TEXT_ATTACHMENT_BYTES = 64 * 1024;
+const SUPPORTED_CHANNEL_CARRIER_HARNESSES = new Set<HarnessKind>(['codex', 'claude', 'droid']);
+const PLACEHOLDER_CHAT_TITLES = new Set(['自由对话', '新对话', '新会话']);
 
 export function isCodexActiveWriterError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err ?? '');
@@ -690,7 +692,11 @@ export class SessionService {
       }
       this.channelService.assertHostSupportsCustomChannels(task.hostId);
       const resolved = await this.channelService.resolveRuntimeConfig(channelId, model);
-      harness = resolved.row.carrierHarness as HarnessKind;
+      // Respect user-selected landing harness (codex / claude / droid) since host PrepareLaunch
+      // supports local protocol bridging across all three; fall back to channel default otherwise.
+      harness = SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(harness)
+        ? harness
+        : (resolved.row.carrierHarness as HarnessKind);
       model = resolved.effectiveModel;
       runtimeChannel = resolved.runtime;
     }
@@ -857,6 +863,29 @@ export class SessionService {
       .where(eq(projects.id, task.projectId))
       .limit(1);
     if (!project) throw new Error('Project not found');
+
+    // Auto-title placeholder free-chat sessions from the user's first message
+    const trimmedPrompt = prompt.trim();
+    if (
+      trimmedPrompt &&
+      (task.title === '自由对话' || task.title === '新对话' || task.title === '新会话')
+    ) {
+      const firstLine = trimmedPrompt
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.length > 0);
+      if (firstLine) {
+        const autoTitle = firstLine.slice(0, 48);
+        await this.db
+          .update(tasks)
+          .set({ title: autoTitle, updatedAt: new Date() })
+          .where(eq(tasks.id, task.id));
+        task = { ...task, title: autoTitle };
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', { taskId: task.id, title: autoTitle }),
+        );
+      }
+    }
 
     const latest = await this.getLatestSession(task.id);
     if (
@@ -1560,6 +1589,13 @@ export class SessionService {
     task: TaskRow,
     opts: { sessionId?: string | null; turnSeq?: number; label?: string } = {},
   ): Promise<ThreadCheckpointPayload | null> {
+    const ref =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    if (ref?.freeChat === true || ref?.nonGitFallback === true) {
+      return null;
+    }
     if (!task.worktreePath || !this.hub.isHostOnline(task.hostId)) {
       return null;
     }
@@ -1972,6 +2008,104 @@ export class SessionService {
     const crossChannel = nextChannelId !== prevChannelId;
     const effectiveForceFresh = Boolean(opts.forceFreshSession || crossChannel);
 
+    const defaultModels: Record<HarnessKind, { model: string; effort: string }> = {
+      codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
+      claude: { model: 'opus', effort: 'high' },
+      droid: { model: 'claude-opus-5-5', effort: 'high' },
+      antigravity: { model: 'gemini4-carbon', effort: 'high' },
+      pty: { model: '', effort: '' },
+    };
+
+    const nextModel = opts.targetModel?.trim() || defaultModels[opts.targetHarness].model;
+    const nextEffort = opts.targetEffort?.trim() || defaultModels[opts.targetHarness].effort;
+
+    // Fast path: blank chat session with zero turns yet — no handoff file or handoff wrapper needed!
+    if (!prevSession && recentEvents.length === 0) {
+      let resolvedNextTitle = task.title;
+      if (followUp && PLACEHOLDER_CHAT_TITLES.has(task.title)) {
+        const firstLine = followUp
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.length > 0);
+        if (firstLine) resolvedNextTitle = firstLine.slice(0, 48);
+      }
+
+      if (!followUp) {
+        let effectiveHarness: HarnessKind = opts.targetHarness;
+        let effectiveModel = nextModel;
+        if (nextChannelId && this.channelService) {
+          const resolved = await this.channelService.resolveRuntimeConfig(nextChannelId, nextModel);
+          effectiveHarness = SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(opts.targetHarness)
+            ? opts.targetHarness
+            : (resolved.row.carrierHarness as HarnessKind);
+          effectiveModel = resolved.effectiveModel;
+        }
+        await this.db
+          .update(tasks)
+          .set({
+            harness: effectiveHarness,
+            channelId: nextChannelId,
+            model: effectiveModel,
+            effort: nextEffort,
+            updatedAt: new Date(),
+          })
+          .where(eq(tasks.id, task.id));
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', {
+            taskId: task.id,
+            harness: effectiveHarness,
+            channelId: nextChannelId,
+            model: effectiveModel,
+            switchedFrom: task.harness,
+          }),
+        );
+        return {
+          sessionId: '',
+          handoffPath: '',
+          handoffMarkdown: '',
+          handoffMode: 'full_portable_handoff',
+          estimatedTokens: 0,
+        };
+      }
+
+      if (resolvedNextTitle !== task.title) {
+        await this.db
+          .update(tasks)
+          .set({ title: resolvedNextTitle, updatedAt: new Date() })
+          .where(eq(tasks.id, task.id));
+        task = { ...task, title: resolvedNextTitle };
+      }
+
+      const freshSession = await this.startSessionForTask(task, project, {
+        harness: opts.targetHarness,
+        channelId: nextChannelId,
+        model: nextModel,
+        effort: nextEffort,
+        initialPrompt: followUp,
+        attachments: opts.attachments,
+        chips: opts.chips,
+        collaborationMode: opts.collaborationMode,
+      });
+
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', {
+          taskId: task.id,
+          title: task.title,
+          harness: freshSession.harness,
+          channelId: nextChannelId,
+          model: freshSession.model,
+          switchedFrom: task.harness,
+        }),
+      );
+      return {
+        sessionId: freshSession.id,
+        handoffPath: '',
+        handoffMarkdown: '',
+        handoffMode: 'full_portable_handoff',
+        estimatedTokens: 0,
+      };
+    }
+
     const handoff = buildDynamicPortableHandoff({
       task,
       fromHarness: task.harness,
@@ -1995,33 +2129,32 @@ export class SessionService {
     });
     const handoffMarkdown = handoff.markdown;
 
-    const writeRes = await this.hub.requestHost<{ path: string }>(
-      task.hostId,
-      createWSFrame<WriteHandoffCommand>('git.write_handoff', {
-        worktreePath: task.worktreePath,
-        content: handoffMarkdown,
-      }),
-    );
-
-    const defaultModels: Record<HarnessKind, { model: string; effort: string }> = {
-      codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
-      claude: { model: 'opus', effort: 'high' },
-      droid: { model: 'claude-opus-5-5', effort: 'high' },
-      antigravity: { model: 'gemini4-carbon', effort: 'high' },
-      pty: { model: '', effort: '' },
-    };
-
-    const nextModel = opts.targetModel?.trim() || defaultModels[opts.targetHarness].model;
-    const nextEffort = opts.targetEffort?.trim() || defaultModels[opts.targetHarness].effort;
+    let handoffPath = '';
+    try {
+      const writeRes = await this.hub.requestHost<{ path: string }>(
+        task.hostId,
+        createWSFrame<WriteHandoffCommand>('git.write_handoff', {
+          worktreePath: task.worktreePath,
+          content: handoffMarkdown,
+        }),
+      );
+      handoffPath = writeRes.path;
+    } catch {
+      handoffPath = '';
+    }
 
     const modeHint =
       handoff.mode === 'delta_since_target_last_seen'
         ? `增量回切（仅补发自上次离开后的 ${handoff.includedEventCount} 条增量事件，约 ${handoff.estimatedTokens} tokens）`
         : `动态预算便携交接（约 ${handoff.estimatedTokens} / 16000 tokens）`;
 
-    const handoffPrompt = followUp
-      ? `你正在接手任务 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness} · ${modeHint}，沿用同一 worktree）。请先阅读 \`.agents/task/handoff.md\`，并直接执行用户的最新指令：\n\n${followUp}`
-      : `你正在接手任务 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness} · ${modeHint}，沿用同一 worktree）。请先阅读 \`.agents/task/handoff.md\` 了解上下文与当前改动，并继续完成任务：${task.title}`;
+    const handoffPrompt = handoffPath
+      ? followUp
+        ? `你正在接手会话 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness} · ${modeHint}）。请先阅读 \`.agents/task/handoff.md\`，并直接执行用户的最新指令：\n\n${followUp}`
+        : `你正在接手会话 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness} · ${modeHint}）。请先阅读 \`.agents/task/handoff.md\` 了解上下文与当前改动，并继续处理：${task.title}`
+      : followUp
+        ? `以下是此前对话的便携交接摘要（由 ${task.harness} 切换至 ${opts.targetHarness}）：\n\n${handoffMarkdown.slice(0, 12_000)}\n\n请基于以上上下文直接回复用户最新消息：\n\n${followUp}`
+        : `以下是此前对话的便携交接摘要（由 ${task.harness} 切换至 ${opts.targetHarness}）：\n\n${handoffMarkdown.slice(0, 12_000)}\n\n请基于以上上下文继续处理：${task.title}`;
 
     const newSession = await this.startSessionForTask(task, project, {
       harness: opts.targetHarness,
@@ -2056,8 +2189,8 @@ export class SessionService {
       taskId: task.id,
       sessionId: newSession.id,
       kind: 'handoff',
-      title: `交接摘要 (${task.harness} → ${opts.targetHarness} · ${handoff.mode === 'delta_since_target_last_seen' ? '增量回切' : '动态交接'})`,
-      filePath: '.agents/task/handoff.md',
+      title: `交接摘要 (${task.harness} → ${newSession.harness} · ${handoff.mode === 'delta_since_target_last_seen' ? '增量回切' : '动态交接'})`,
+      filePath: handoffPath || '.agents/task/handoff.md',
       mimeType: 'text/markdown',
       contentText: handoffMarkdown,
       metaJson: {
@@ -2074,10 +2207,11 @@ export class SessionService {
       targetId: task.id,
       detail: {
         fromHarness: task.harness,
-        toHarness: opts.targetHarness,
-        toModel: nextModel,
+        toHarness: newSession.harness,
+        toChannelId: nextChannelId,
+        toModel: newSession.model,
         reason,
-        handoffPath: writeRes.path,
+        handoffPath,
         handoffMode: handoff.mode,
         estimatedTokens: handoff.estimatedTokens,
       },
@@ -2088,8 +2222,9 @@ export class SessionService {
     this.hub.broadcastToClients(
       createWSFrame('task.updated', {
         taskId: task.id,
-        harness: opts.targetHarness,
-        model: nextModel,
+        harness: newSession.harness,
+        channelId: nextChannelId,
+        model: newSession.model,
         switchedFrom: task.harness,
         handoffMode: handoff.mode,
       }),
@@ -2097,7 +2232,7 @@ export class SessionService {
 
     return {
       sessionId: newSession.id,
-      handoffPath: writeRes.path,
+      handoffPath,
       handoffMarkdown,
       handoffMode: handoff.mode,
       estimatedTokens: handoff.estimatedTokens,

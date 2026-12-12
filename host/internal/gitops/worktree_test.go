@@ -119,3 +119,24 @@ func TestConcurrentWorktreesDiffAndMerge(t *testing.T) {
 		t.Fatalf("discard wt3 failed: %v", err)
 	}
 }
+
+func TestCreateWorktreeNonGitFallback(t *testing.T) {
+	plainDir := filepath.Join(t.TempDir(), "keyboard-logger")
+	if err := os.MkdirAll(plainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	wt, err := CreateWorktree(plainDir, "t-chat-1", "main", "worktree")
+	if err != nil {
+		t.Fatalf("expected non-git directory to fall back gracefully, got error: %v", err)
+	}
+	if wt.Mode != "main_dir" {
+		t.Fatalf("expected Mode main_dir, got %q", wt.Mode)
+	}
+	if wt.WorktreePath != plainDir {
+		t.Fatalf("expected WorktreePath %q, got %q", plainDir, wt.WorktreePath)
+	}
+	if wt.BranchName != "" {
+		t.Fatalf("expected empty BranchName on non-git fallback, got %q", wt.BranchName)
+	}
+}

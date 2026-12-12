@@ -39,6 +39,7 @@ type BrowsedTarget =
   | { kind: 'channel'; channelId: string };
 
 const HARNESS_ORDER: HarnessKind[] = ['codex', 'claude', 'droid', 'antigravity'];
+const CHANNEL_CARRIER_HARNESSES: Array<'codex' | 'claude' | 'droid'> = ['codex', 'claude', 'droid'];
 const EMPTY_MODEL_CHANNELS: ModelChannelItem[] = [];
 const EMPTY_QUOTAS: QuotaStateItem[] = [];
 
@@ -103,6 +104,9 @@ export function ModelPicker({
       ? { kind: 'channel', channelId: effectiveChannelId }
       : { kind: 'builtin', harness: effectiveHarness },
   );
+  const [channelCarrierOverrides, setChannelCarrierOverrides] = useState<
+    Record<string, 'codex' | 'claude' | 'droid'>
+  >({});
   const [channelProbing, setChannelProbing] = useState(false);
   const [query, setQuery] = useState('');
   const [highlightIdx, setHighlightIdx] = useState(0);
@@ -140,6 +144,17 @@ export function ModelPicker({
         ? prev
         : { kind: 'builtin', harness: effectiveHarness };
     });
+    if (
+      effectiveChannelId &&
+      hasEffectiveChannel &&
+      (effectiveHarness === 'codex' || effectiveHarness === 'claude' || effectiveHarness === 'droid')
+    ) {
+      setChannelCarrierOverrides((prev) =>
+        prev[effectiveChannelId] === effectiveHarness
+          ? prev
+          : { ...prev, [effectiveChannelId]: effectiveHarness },
+      );
+    }
     setQuery('');
     setHighlightIdx(0);
 
@@ -226,7 +241,7 @@ export function ModelPicker({
   );
   const browsedChannelId: string | null = browsedChannel ? browsedChannel.id : null;
   const browsedHarness: HarnessKind = browsedChannel
-    ? browsedChannel.carrierHarness
+    ? (channelCarrierOverrides[browsedChannel.id] ?? browsedChannel.carrierHarness)
     : browsedTarget.kind === 'builtin'
       ? browsedTarget.harness
       : effectiveHarness;
@@ -375,7 +390,7 @@ export function ModelPicker({
   const triggerLabel = isMulti
     ? `并行 ${parallelChoices.length} 个模型`
     : activeChannel
-      ? `${activeChannel.name} · ${effectiveModel || '未配置'}`
+      ? `${activeChannel.name}${effectiveHarness !== activeChannel.carrierHarness ? ` (${HARNESS_SHORT[effectiveHarness]})` : ''} · ${effectiveModel || '未配置'}`
       : `${HARNESS_SHORT[effectiveHarness] ?? effectiveHarness} · ${effectiveModel || '未安装'}`;
 
   const popoverContent = open ? (
@@ -586,7 +601,7 @@ export function ModelPicker({
 
           {browsedChannel ? (
             <div
-              className={`v3-model-quota-strip mono ${
+              className={`v3-model-quota-strip v3-model-channel-strip mono ${
                 browsedQuota?.exhausted || browsedChannel.usageSummary?.status === 'exhausted'
                   ? 'danger'
                   : browsedQuota?.warning || browsedChannel.usageSummary?.status === 'warning'
@@ -594,16 +609,40 @@ export function ModelPicker({
                     : ''
               }`}
             >
-              <span>
-                承载 CLI：{HARNESS_SHORT[browsedChannel.carrierHarness]} ·{' '}
+              <div className="v3-channel-carrier-row">
+                <span className="v3-channel-carrier-label">落于 Harness：</span>
+                <div className="v3-channel-carrier-pills" role="group" aria-label="选择自定义渠道落地的 Harness">
+                  {CHANNEL_CARRIER_HARNESSES.map((carrier) => {
+                    const active = browsedHarness === carrier;
+                    return (
+                      <button
+                        key={carrier}
+                        type="button"
+                        className={`v3-channel-carrier-pill ${active ? 'active' : ''}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          setChannelCarrierOverrides((prev) => ({
+                            ...prev,
+                            [browsedChannel.id]: carrier,
+                          }));
+                        }}
+                      >
+                        {HARNESS_SHORT[carrier]}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <span className="v3-channel-carrier-meta">
                 {browsedQuota?.exhausted
                   ? '触发限流/额度不足'
                   : browsedChannel.usageSummary?.budgetUsedPercent !== null &&
                       browsedChannel.usageSummary?.budgetUsedPercent !== undefined
-                    ? `软预算剩余 ${Math.max(0, Math.round(100 - browsedChannel.usageSummary.budgetUsedPercent))}%`
-                    : `${browsedChannel.models.length} 个模型可用`}
+                    ? `软预算余 ${Math.max(0, Math.round(100 - browsedChannel.usageSummary.budgetUsedPercent))}%`
+                    : `${browsedChannel.models.length} 模型`}
+                {' · '}
+                {browsedChannel.wireProtocol.replace('openai_', '').replace('anthropic_', '')}
               </span>
-              <span>{browsedChannel.wireProtocol.replace('openai_', '').replace('anthropic_', '')}</span>
             </div>
           ) : (
             browsedQuota &&

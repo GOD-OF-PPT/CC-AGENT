@@ -10,7 +10,7 @@ import {
   type WorktreeMode,
   type WorktreeReadFileCommand,
 } from '@cc-agent/protocol';
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
 import { hosts, projects, tasks, type ProjectRow, type TaskRow } from '../db/schema.js';
@@ -25,9 +25,11 @@ import type { TeamService } from '../teams/routes.js';
 export type TaskDispatchedHook = (task: TaskRow, project: ProjectRow) => Promise<void> | void;
 
 export interface CreateTaskInput {
-  projectId: string;
-  title: string;
+  projectId?: string | null;
+  hostId?: string | null;
+  title?: string;
   description?: string;
+  chatOnly?: boolean;
   mode?: WorktreeMode;
   baseBranch?: string;
   harness?: HarnessKind;
@@ -53,6 +55,40 @@ export interface CreateTaskInput {
 }
 
 const ACTIVE_CONCURRENCY_STATUSES = ['running', 'waiting_approval', 'plan_review'] as const;
+
+export const SCRATCH_CHAT_PROJECT_PREFIX = 'proj_chat_';
+
+export function isNotGitRepoError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /not a git repository|is not a git repository|not inside a work tree/i.test(msg);
+}
+
+function parentDirOfHostPath(raw: string): string | null {
+  const trimmed = raw.trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return null;
+  // Windows drive root (e.g. E: or E:/)
+  if (/^[a-zA-Z]:$/.test(trimmed)) return `${trimmed}/`;
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (idx <= 0) return null;
+  const parent = trimmed.slice(0, idx);
+  if (/^[a-zA-Z]:$/.test(parent)) return `${parent}/`;
+  return parent;
+}
+
+function deriveDefaultTaskTitle(
+  explicitTitle: string | undefined,
+  description: string | undefined,
+  isFreeChat: boolean,
+): string {
+  const cleanTitle = explicitTitle?.trim();
+  if (cleanTitle) return cleanTitle.slice(0, 200);
+  const firstLine = (description ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (firstLine) return firstLine.slice(0, 48);
+  return isFreeChat ? '自由对话' : '新会话';
+}
 
 export class TaskService {
   private readonly db: AppDb;
@@ -109,19 +145,98 @@ export class TaskService {
     return true;
   }
 
-  async createTask(input: CreateTaskInput): Promise<TaskRow> {
-    const [project] = await this.db
+  /**
+   * Resolves or creates a lightweight per-host scratch workspace project so users
+   * can launch instant free-form chat sessions without binding to a Git repository
+   * or deciding on a concrete project upfront.
+   */
+  async resolveOrCreateChatProject(preferredHostId?: string | null): Promise<ProjectRow> {
+    const activeHosts = await this.db
       .select()
-      .from(projects)
-      .where(eq(projects.id, input.projectId))
-      .limit(1);
-    if (!project) {
-      throw new Error('Project not found');
+      .from(hosts)
+      .where(isNull(hosts.revokedAt))
+      .orderBy(asc(hosts.createdAt));
+
+    if (activeHosts.length === 0) {
+      throw new Error('暂无已配对的宿主机，请先在「设置」中配对一台在线主机后再开启对话。');
     }
 
-    const mode: WorktreeMode = input.mode ?? 'worktree';
+    const host =
+      (preferredHostId ? activeHosts.find((h) => h.id === preferredHostId) : undefined) ??
+      activeHosts.find((h) => this.hub.isHostOnline(h.id)) ??
+      activeHosts[0]!;
+
+    const scratchId = `${SCRATCH_CHAT_PROJECT_PREFIX}${host.id}`;
+    const [existing] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, scratchId))
+      .limit(1);
+    if (existing) {
+      return existing;
+    }
+
+    const hostProjects = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.hostId, host.id))
+      .orderBy(asc(projects.createdAt));
+    const firstRealProj = hostProjects.find((p) => !p.id.startsWith(SCRATCH_CHAT_PROJECT_PREFIX));
+
+    const repoPath =
+      host.cloneRoot?.trim() ||
+      (firstRealProj ? parentDirOfHostPath(firstRealProj.repoPath) : null) ||
+      firstRealProj?.repoPath?.trim() ||
+      '.';
+
+    await this.db
+      .insert(projects)
+      .values({
+        id: scratchId,
+        hostId: host.id,
+        name: '自由对话',
+        repoPath,
+        defaultBranch: 'main',
+      })
+      .onConflictDoNothing();
+
+    const [created] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, scratchId))
+      .limit(1);
+    if (!created) {
+      throw new Error('无法初始化自由对话工作区');
+    }
+    return created;
+  }
+
+  async createTask(input: CreateTaskInput): Promise<TaskRow> {
+    const explicitProjectId = input.projectId?.trim() || null;
+    let project: ProjectRow | undefined;
+    if (explicitProjectId) {
+      const [found] = await this.db
+        .select()
+        .from(projects)
+        .where(eq(projects.id, explicitProjectId))
+        .limit(1);
+      project = found;
+      if (!project) {
+        throw new Error('Project not found');
+      }
+    } else {
+      project = await this.resolveOrCreateChatProject(input.hostId);
+    }
+
+    const isFreeChat =
+      Boolean(input.chatOnly) ||
+      !explicitProjectId ||
+      project.id.startsWith(SCRATCH_CHAT_PROJECT_PREFIX);
+
+    const mode: WorktreeMode = isFreeChat ? 'main_dir' : (input.mode ?? 'worktree');
     const baseBranch = input.baseBranch?.trim() || project.defaultBranch || 'main';
     const taskId = `t-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+    const resolvedTitle = deriveDefaultTaskTitle(input.title, input.description, isFreeChat);
 
     // Compute queue order
     const existingQueued = await this.db
@@ -166,7 +281,7 @@ export class TaskService {
         id: taskId,
         projectId: project.id,
         hostId: project.hostId,
-        title: input.title,
+        title: resolvedTitle,
         description: input.description ?? '',
         status: 'queued',
         mode,
@@ -184,9 +299,10 @@ export class TaskService {
         parentTaskId: input.parentTaskId ?? null,
         role: effectiveRole,
         teamTemplateId: input.teamTemplateId ?? null,
-        source: input.source ?? 'manual',
+        source: input.source ?? (isFreeChat ? 'chat' : 'manual'),
         sourceRefJson: {
           ...(input.sourceRefJson ?? {}),
+          ...(isFreeChat ? { freeChat: true } : {}),
           ...(input.collaborationMode ? { collaborationMode: input.collaborationMode } : {}),
         },
       });
@@ -229,10 +345,16 @@ export class TaskService {
         return created;
       }
 
-      return await this.dispatchTask(created, project, input.autoStart !== false, {
-        approveSetupHash: input.approveSetupHash,
-        skipSetupScript: input.skipSetupScript,
-      });
+      try {
+        return await this.dispatchTask(created, project, input.autoStart !== false, {
+          approveSetupHash: input.approveSetupHash,
+          skipSetupScript: input.skipSetupScript,
+        });
+      } catch (dispatchErr) {
+        // Avoid leaving dead ghost rows in `queued` status when immediate dispatch fails
+        await this.db.delete(tasks).where(eq(tasks.id, taskId)).catch(() => {});
+        throw dispatchErr;
+      }
     } finally {
       this.dispatchingTasks.delete(taskId);
     }
@@ -244,22 +366,71 @@ export class TaskService {
     autoStartSession = true,
     worktreeOpts?: { approveSetupHash?: string; skipSetupScript?: boolean },
   ): Promise<TaskRow> {
-    const wtRes = await this.hub.requestHost<{
-      worktreePath: string;
-      branchName: string;
-      baseBranch: string;
-      mode: string;
-    }>(
-      task.hostId,
-      createWSFrame<WorktreeCreateCommand>('git.worktree.create', {
-        taskId: task.id,
-        repoPath: project.repoPath,
-        baseBranch: task.baseBranch,
-        mode: (task.mode as WorktreeMode) || 'worktree',
-        ...(worktreeOpts?.approveSetupHash ? { approveSetupHash: worktreeOpts.approveSetupHash } : {}),
-        ...(worktreeOpts?.skipSetupScript ? { skipSetupScript: true } : {}),
-      }),
-    );
+    const existingRef =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : {};
+    const isFreeChat =
+      task.source === 'chat' ||
+      existingRef.freeChat === true ||
+      project.id.startsWith(SCRATCH_CHAT_PROJECT_PREFIX);
+
+    let resolvedWorktreePath: string;
+    let resolvedBranchName: string | null;
+    let resolvedBaseBranch: string = task.baseBranch;
+    let resolvedMode: WorktreeMode = (task.mode as WorktreeMode) || 'worktree';
+    let nextSourceRef: Record<string, unknown> = existingRef;
+
+    if (isFreeChat) {
+      resolvedWorktreePath = project.repoPath;
+      resolvedBranchName = null;
+      resolvedMode = 'main_dir';
+      nextSourceRef = { ...existingRef, freeChat: true };
+    } else {
+      try {
+        const wtRes = await this.hub.requestHost<{
+          worktreePath: string;
+          branchName: string;
+          baseBranch: string;
+          mode: string;
+        }>(
+          task.hostId,
+          createWSFrame<WorktreeCreateCommand>('git.worktree.create', {
+            taskId: task.id,
+            repoPath: project.repoPath,
+            baseBranch: task.baseBranch,
+            mode: resolvedMode,
+            ...(worktreeOpts?.approveSetupHash ? { approveSetupHash: worktreeOpts.approveSetupHash } : {}),
+            ...(worktreeOpts?.skipSetupScript ? { skipSetupScript: true } : {}),
+          }),
+        );
+        resolvedWorktreePath = wtRes.worktreePath;
+        resolvedBranchName = wtRes.branchName?.trim() || null;
+        resolvedBaseBranch = wtRes.baseBranch?.trim() || task.baseBranch;
+        if (wtRes.mode === 'main_dir' || wtRes.mode === 'worktree') {
+          resolvedMode = wtRes.mode;
+        }
+        if (!resolvedBranchName && resolvedMode === 'main_dir') {
+          nextSourceRef = { ...existingRef, nonGitFallback: true };
+        }
+      } catch (err) {
+        if (!isNotGitRepoError(err)) {
+          throw err;
+        }
+        // Gracefully bind non-Git directories directly in main_dir mode instead of blocking chat/task startup
+        resolvedWorktreePath = project.repoPath;
+        resolvedBranchName = null;
+        resolvedMode = 'main_dir';
+        nextSourceRef = { ...existingRef, nonGitFallback: true };
+        await recordAudit(this.db, {
+          actor: 'system',
+          action: 'task.non_git_fallback',
+          targetType: 'task',
+          targetId: task.id,
+          detail: { repoPath: project.repoPath, requestedMode: task.mode },
+        }).catch(() => {});
+      }
+    }
 
     const now = new Date();
     const shouldStart = autoStartSession && Boolean(this.onTaskDispatched) && task.description.trim() !== '';
@@ -267,9 +438,11 @@ export class TaskService {
     await this.db
       .update(tasks)
       .set({
-        worktreePath: wtRes.worktreePath,
-        branchName: wtRes.branchName,
-        baseBranch: wtRes.baseBranch,
+        mode: resolvedMode,
+        worktreePath: resolvedWorktreePath,
+        branchName: resolvedBranchName,
+        baseBranch: resolvedBaseBranch,
+        sourceRefJson: nextSourceRef,
         status: nextStatus,
         queuedOffline: false,
         updatedAt: now,
@@ -374,20 +547,31 @@ export class TaskService {
   }
 
   async getDiff(task: TaskRow) {
-    if (!task.worktreePath) {
+    const ref =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    if (!task.worktreePath || ref?.freeChat === true || ref?.nonGitFallback === true) {
       return { files: [], totalAdditions: 0, totalDeletions: 0 };
     }
-    return this.hub.requestHost<{
-      files: unknown[];
-      totalAdditions: number;
-      totalDeletions: number;
-    }>(
-      task.hostId,
-      createWSFrame<WorktreeDiffCommand>('git.worktree.diff', {
-        worktreePath: task.worktreePath,
-        baseBranch: task.baseBranch,
-      }),
-    );
+    try {
+      return await this.hub.requestHost<{
+        files: unknown[];
+        totalAdditions: number;
+        totalDeletions: number;
+      }>(
+        task.hostId,
+        createWSFrame<WorktreeDiffCommand>('git.worktree.diff', {
+          worktreePath: task.worktreePath,
+          baseBranch: task.baseBranch,
+        }),
+      );
+    } catch (err) {
+      if (isNotGitRepoError(err)) {
+        return { files: [], totalAdditions: 0, totalDeletions: 0 };
+      }
+      throw err;
+    }
   }
 
   async listFiles(task: TaskRow, subPath?: string) {

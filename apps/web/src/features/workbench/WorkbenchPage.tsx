@@ -63,6 +63,7 @@ import {
 } from '../../lib/theme';
 import {
   externalApi,
+  isScratchChatProject,
   projectsApi,
   tasksApi,
   type ComposerChipItem,
@@ -228,6 +229,12 @@ const QUICK_PROMPTS = [
   '梳理当前项目的整体目录架构、核心入口与构建脚本',
   '检查当前仓库的未提交改动与潜在问题，给出改进建议',
   '运行当前项目的测试套件，分析并修复存在的错误',
+];
+
+const FREE_CHAT_QUICK_PROMPTS = [
+  '帮我一起梳理一个想法的方案思路与关键权衡',
+  '把接下来的需求拆分成清晰可执行的阶段与任务清单',
+  '帮我审阅一段文案或技术设计，指出潜在盲点',
 ];
 
 function isEditableOrModalContext(target: EventTarget | null): boolean {
@@ -683,16 +690,21 @@ export function WorkbenchPage({
     [selection, externalSessions],
   );
 
-  // Sync draftProjectId when selection is 'new' or projects change
+  const selectableProjects = useMemo(
+    () => projects.filter((p) => !isScratchChatProject(p)),
+    [projects],
+  );
+
+  // Sync draftProjectId when selection is 'new': keep free-chat ('') when projectId is null
   useEffect(() => {
     if (selection.kind === 'new') {
-      if (selection.projectId && projects.some((p) => p.id === selection.projectId)) {
+      if (selection.projectId && selectableProjects.some((p) => p.id === selection.projectId)) {
         setDraftProjectId(selection.projectId);
-      } else if (!draftProjectId || !projects.some((p) => p.id === draftProjectId)) {
-        setDraftProjectId(projects[0]?.id ?? '');
+      } else {
+        setDraftProjectId('');
       }
     }
-  }, [selection, projects, draftProjectId]);
+  }, [selection, selectableProjects]);
 
   // Reset draftBaseBranch when selected new-session project changes
   useEffect(() => {
@@ -1040,7 +1052,9 @@ export function WorkbenchPage({
     return matchExternalToProject(selectedExternal, projects).project;
   }, [selectedExternal, extPreview?.projectId, projects]);
 
-  const draftProject = projects.find((p) => p.id === draftProjectId) ?? projects[0] ?? null;
+  const draftProject = draftProjectId
+    ? (selectableProjects.find((p) => p.id === draftProjectId) ?? null)
+    : null;
 
   const inspectorTarget: InspectorTarget = useMemo(() => {
     if (selection.kind === 'task' && matchedDetail && activeTask) {
@@ -1407,12 +1421,17 @@ export function WorkbenchPage({
       return;
     }
 
-    const pid = draftProject?.id;
-    if (!pid) {
-      setError('请先选择或登记一个本地项目目录。');
+    const pid = draftProject?.id ?? null;
+    const isFreeChat = !pid;
+    if (isFreeChat && !activeHost) {
+      setError('暂无已配对的宿主机，请先在设置中配对一台在线主机。');
       return;
     }
-    const baseTitle = (prompt.trim() || attachments[0]?.name || '新编码任务').slice(0, 56);
+    const baseTitle = (
+      prompt.trim().split(/\r?\n/)[0]?.trim() ||
+      attachments[0]?.name ||
+      (isFreeChat ? '自由对话' : '新会话')
+    ).slice(0, 56);
     const hasParallel = parallelChoices.length > 1;
     const sampleText = formatPromptWithChips(prompt.trim(), chips, draftHarness);
     if (!sampleText && attachments.length === 0) {
@@ -1431,11 +1450,11 @@ export function WorkbenchPage({
             choice.harness,
           );
           const created = await tasksApi.create({
-            projectId: pid,
+            ...(pid ? { projectId: pid } : { hostId: activeHost!.id, chatOnly: true }),
             title: `${baseTitle.slice(0, 42)} · ${choice.model}`.slice(0, 64),
             description: perHarnessText,
-            mode: 'worktree',
-            ...(draftBaseBranch ? { baseBranch: draftBaseBranch } : {}),
+            mode: isFreeChat ? 'main_dir' : 'worktree',
+            ...(!isFreeChat && draftBaseBranch ? { baseBranch: draftBaseBranch } : {}),
             harness: choice.harness,
             ...(choice.channelId ? { channelId: choice.channelId } : {}),
             model: choice.model,
@@ -1458,18 +1477,22 @@ export function WorkbenchPage({
         if (createdList[0]) {
           onTaskCreated(createdList[0]);
         }
-        showTransientNotice(`已并行创建 ${createdList.length} 个独立 Worktree 会话`);
+        showTransientNotice(
+          isFreeChat
+            ? `已并行开启 ${createdList.length} 个自由对话会话`
+            : `已并行创建 ${createdList.length} 个独立 Worktree 会话`,
+        );
         await onRefreshWorkspace();
         return;
       }
 
       const { text, collaborationMode } = applyPlanForHarness(sampleText, draftHarness);
       const created = await tasksApi.create({
-        projectId: pid,
+        ...(pid ? { projectId: pid } : { hostId: activeHost!.id, chatOnly: true }),
         title: baseTitle,
         description: text || '请查看附件图片/文件',
-        mode: draftMode,
-        ...(draftMode === 'worktree' && draftBaseBranch ? { baseBranch: draftBaseBranch } : {}),
+        mode: isFreeChat ? 'main_dir' : draftMode,
+        ...(!isFreeChat && draftMode === 'worktree' && draftBaseBranch ? { baseBranch: draftBaseBranch } : {}),
         harness: draftHarness,
         ...(draftChannelId ? { channelId: draftChannelId } : {}),
         model: draftModel,
@@ -2279,6 +2302,7 @@ export function WorkbenchPage({
         h.id ===
         (activeTask?.hostId ?? selectedExternal?.hostId ?? draftProject?.hostId ?? selectedHostId),
     ) ??
+    hosts.find((h) => !h.revokedAt && h.online) ??
     hosts.find((h) => !h.revokedAt) ??
     null;
 
@@ -2539,7 +2563,7 @@ export function WorkbenchPage({
             type="button"
             className="v5-mob-icon-btn"
             aria-label="新建会话"
-            onClick={() => onOpenNewTask(draftProject?.id ?? activeTask?.projectId ?? null)}
+            onClick={() => onSelectSession({ kind: 'new', projectId: null })}
           >
             <NewChatIcon size={16} />
           </button>
@@ -3531,17 +3555,14 @@ export function WorkbenchPage({
                         setDraftProjectId(e.target.value);
                         onSelectSession({ kind: 'new', projectId: e.target.value || null });
                       }}
-                      aria-label="选择目标项目"
+                      aria-label="选择对话上下文或项目"
                     >
-                      {projects.length === 0 ? (
-                        <option value="">选择项目…</option>
-                      ) : (
-                        projects.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                          </option>
-                        ))
-                      )}
+                      <option value="">自由对话（不绑定项目）</option>
+                      {selectableProjects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
                     </select>
                   </div>
                   <div className="v5-mob-bar-right">
@@ -3573,23 +3594,20 @@ export function WorkbenchPage({
                 </strong>
                 <select
                   className="cc-inline-select"
-                  style={{ maxWidth: 180 }}
+                  style={{ maxWidth: 210 }}
                   value={draftProject?.id ?? ''}
                   onChange={(e) => {
                     setDraftProjectId(e.target.value);
                     onSelectSession({ kind: 'new', projectId: e.target.value || null });
                   }}
-                  aria-label="选择目标项目"
+                  aria-label="选择对话上下文或项目"
                 >
-                  {projects.length === 0 ? (
-                    <option value="">暂无已登记项目（点击左侧 + 登记）</option>
-                  ) : (
-                    projects.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))
-                  )}
+                  <option value="">自由对话（暂不绑定项目）</option>
+                  {selectableProjects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
                 </select>
                 {draftProject && (
                   <span
@@ -3632,16 +3650,130 @@ export function WorkbenchPage({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <StatusDot status={activeHost?.online ? 'online' : 'offline'} />
                   <strong style={{ fontSize: 15, color: 'var(--ink)' }}>
-                    {draftProject ? `在 ${draftProject.name} 启动 AI 编码会话` : '开始你的多 Harness 协同工作台'}
+                    {draftProject
+                      ? `在 ${draftProject.name} 启动 AI 会话`
+                      : '自由对话 · 随时开始讨论'}
                   </strong>
                 </div>
                 <p style={{ margin: 0, fontSize: 12.5, color: 'var(--dim)' }}>
                   {draftProject
-                    ? `右侧已同步挂载 ${draftProject.repoPath} 的实时目录树；下方支持切换执行器/模型/权限、粘贴长文案与 Ctrl+V 截图、/ 斜杠命令与 @ 检索文件。`
-                    : '请点击顶部「同步」自动发现宿主机本地项目，或点击左侧「+」登记本地目录。'}
+                    ? `右侧已同步挂载 ${draftProject.repoPath} 的实时目录树；下方支持切换执行器/模型/权限、粘贴长文案与 Ctrl+V 截图、/ 斜杠命令与 @ 检索文件（非 Git 目录自动直连，不强制 Worktree）。`
+                    : activeHost
+                      ? `无需提前确定任务或绑定 Git 仓库，直接选择模型来源与落地的 Harness 即可在 ${activeHost.name} 开始对话；后续随时可在上方切换具体项目或点击右上角进入高级任务/团队编排。`
+                      : '请先在左侧「设置」中配对一台宿主机，配对后即可直接开始自由对话或绑定本地仓库。'}
                 </p>
+
+                {/* Quick Model-Source & Landing-Harness Picker for instant chat */}
+                {(() => {
+                  const enabledCustomChannels = modelChannels.filter((c) => c.enabled);
+                  const activeDraftCh = draftChannelId
+                    ? enabledCustomChannels.find((c) => c.id === draftChannelId) ?? null
+                    : null;
+                  const builtinTargets: Array<{ kind: HarnessKind; label: string }> = [
+                    { kind: 'codex', label: 'Codex' },
+                    { kind: 'claude', label: 'Claude' },
+                    { kind: 'droid', label: 'Droid' },
+                    { kind: 'antigravity', label: 'Antigravity' },
+                  ];
+                  const carrierTargets: Array<{ kind: 'codex' | 'claude' | 'droid'; label: string }> = [
+                    { kind: 'codex', label: 'Codex' },
+                    { kind: 'claude', label: 'Claude' },
+                    { kind: 'droid', label: 'Droid' },
+                  ];
+                  return (
+                    <div className="cc-new-harness-panel">
+                      <div className="cc-new-harness-row">
+                        <span className="cc-new-harness-label">模型来源</span>
+                        <div className="cc-new-harness-pills" role="group" aria-label="选择聊天模型来源">
+                          {builtinTargets.map((t) => {
+                            const active = !draftChannelId && draftHarness === t.kind;
+                            return (
+                              <button
+                                key={t.kind}
+                                type="button"
+                                className={`cc-new-harness-pill ${active ? 'active' : ''}`}
+                                aria-pressed={active}
+                                onClick={() => {
+                                  const cat = resolveHarnessModels(modelCatalogs, activeHost?.id, t.kind);
+                                  setDraftChannelId(null);
+                                  setDraftHarness(t.kind);
+                                  setDraftModel(cat.defaultModel);
+                                  setDraftEffort(cat.defaultEffort);
+                                }}
+                              >
+                                <V5HarnessBadge harness={t.kind} size="xs" />
+                                <span>{t.label}</span>
+                              </button>
+                            );
+                          })}
+                          {enabledCustomChannels.map((ch) => {
+                            const active = draftChannelId === ch.id;
+                            return (
+                              <button
+                                key={`ch:${ch.id}`}
+                                type="button"
+                                className={`cc-new-harness-pill is-channel ${active ? 'active' : ''}`}
+                                aria-pressed={active}
+                                onClick={() => {
+                                  const cat = resolveChannelModels(ch);
+                                  const keepCarrier =
+                                    active &&
+                                    (draftHarness === 'codex' || draftHarness === 'claude' || draftHarness === 'droid')
+                                      ? draftHarness
+                                      : ch.carrierHarness;
+                                  setDraftChannelId(ch.id);
+                                  setDraftHarness(keepCarrier);
+                                  setDraftModel(cat.defaultModel);
+                                  setDraftEffort(cat.defaultEffort);
+                                }}
+                              >
+                                <V5HarnessBadge harness={active ? draftHarness : ch.carrierHarness} size="xs" />
+                                <span>{ch.name}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {activeDraftCh && (
+                        <div className="cc-new-harness-row">
+                          <span className="cc-new-harness-label">落于 Harness</span>
+                          <div className="cc-new-harness-pills" role="group" aria-label="选择自定义渠道落地的 Harness">
+                            {carrierTargets.map((c) => {
+                              const active = draftHarness === c.kind;
+                              return (
+                                <button
+                                  key={c.kind}
+                                  type="button"
+                                  className={`cc-new-harness-pill compact ${active ? 'active' : ''}`}
+                                  aria-pressed={active}
+                                  onClick={() => setDraftHarness(c.kind)}
+                                >
+                                  <span>{c.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="cc-new-harness-footer">
+                        <span className="mono cc-new-model-summary">
+                          当前：{activeDraftCh ? `${activeDraftCh.name} → ${draftHarness.toUpperCase()}` : draftHarness.toUpperCase()} · {draftModel || '待选模型'}
+                        </span>
+                        <button
+                          type="button"
+                          className="cc-mini-btn"
+                          onClick={() => composerApiRef.current?.openModelPicker()}
+                        >
+                          选择模型 ▾
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
                 <div className="cc-quick-prompts">
-                  {QUICK_PROMPTS.map((qp) => (
+                  {(draftProject ? QUICK_PROMPTS : FREE_CHAT_QUICK_PROMPTS).map((qp) => (
                     <button
                       key={qp}
                       type="button"

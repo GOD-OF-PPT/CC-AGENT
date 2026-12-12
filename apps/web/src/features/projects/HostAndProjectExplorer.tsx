@@ -3,6 +3,7 @@ import { FileTextIcon, FolderIcon } from '../../components/ui/icons';
 import { Banner, Badge, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import {
   externalApi,
+  isScratchChatProject,
   projectsApi,
   type ExternalPreviewMessage,
   type ExternalSessionItem,
@@ -87,7 +88,7 @@ export function HostExplorerView({
   const [harnessFilter, setHarnessFilter] = useState<string>('all');
 
   const hostProjects = useMemo(
-    () => (host ? projects.filter((p) => p.hostId === host.id) : []),
+    () => (host ? projects.filter((p) => p.hostId === host.id && !isScratchChatProject(p)) : []),
     [host, projects],
   );
   const hostTasks = useMemo(

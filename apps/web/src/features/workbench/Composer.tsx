@@ -1649,7 +1649,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     isMobileTouch || isNarrowBar || (composerMode === 'new' ? barWidth < 680 : barWidth < 580);
   const isMultiParallel = composerMode === 'new' && parallelChoices.length > 1;
   const showBaseBranch =
-    composerMode === 'new' && (draftMode === 'worktree' || isMultiParallel) && Boolean(onChangeDraftBaseBranch);
+    composerMode === 'new' &&
+    Boolean(activeProjectId) &&
+    (draftMode === 'worktree' || isMultiParallel) &&
+    Boolean(onChangeDraftBaseBranch);
 
   const secondaryControls = (
     <>
@@ -1688,7 +1691,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         ))}
       </select>
 
-      {composerMode === 'new' && (
+      {composerMode === 'new' && Boolean(activeProjectId) && (
         <select
           className="cc-inline-select"
           value={isMultiParallel ? 'worktree' : draftMode}
@@ -3030,7 +3033,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               {/* Extra New-Mode Worktree / Base Branch / History Row */}
               {(composerMode === 'new' || composerMode === 'task') && (
                 <div className="v5-deck-extra-row">
-                  {composerMode === 'new' && (
+                  {composerMode === 'new' && Boolean(activeProjectId) && (
                     <select
                       className="cc-inline-select"
                       value={isMultiParallel ? 'worktree' : draftMode}

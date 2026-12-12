@@ -1512,7 +1512,7 @@ export function App() {
         onRestartThread={(item) => handleRestartThread(item)}
         onDiscoverProjects={() => void handleDiscoverWorkspace()}
         onProjectCreated={(p) => setProjects((prev) => [p, ...prev])}
-        onOpenNewTask={() => openNewTaskModal(null)}
+        onOpenNewTask={() => handleSelectSession({ kind: 'new', projectId: null })}
         onOpenSettings={openSettingsModal}
         onOpenJumpPalette={() => {
           setJumpMode('all');
