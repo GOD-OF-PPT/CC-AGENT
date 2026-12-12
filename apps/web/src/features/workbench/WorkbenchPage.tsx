@@ -1487,6 +1487,7 @@ export function WorkbenchPage({
       }
 
       const { text, collaborationMode } = applyPlanForHarness(sampleText, draftHarness);
+      const hasFollowupAtts = Boolean(apiAtts && apiAtts.length > 0);
       const created = await tasksApi.create({
         ...(pid ? { projectId: pid } : { hostId: activeHost!.id, chatOnly: true }),
         title: baseTitle,
@@ -1499,8 +1500,9 @@ export function WorkbenchPage({
         effort: draftEffort,
         permissionLevel: draftPerm,
         collaborationMode,
+        ...(!hasFollowupAtts ? { asyncStart: true } : {}),
       });
-      if (apiAtts && apiAtts.length > 0) {
+      if (hasFollowupAtts) {
         await tasksApi
           .sendMessage(created.id, text || '请查看附件图片/文件', apiAtts, { collaborationMode })
           .catch(() => {});
@@ -1510,7 +1512,7 @@ export function WorkbenchPage({
       setChips([]);
       setAttachments([]);
       onTaskCreated(created);
-      await onRefreshWorkspace();
+      void onRefreshWorkspace();
     } catch (err) {
       setError(err instanceof Error ? err.message : '创建任务失败');
     } finally {

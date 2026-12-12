@@ -262,4 +262,70 @@ describe('Free-chat session creation & non-Git directory fallback', () => {
       await dbHandle.close();
     }
   });
+
+  it('asyncStart returns running task immediately without waiting for slow host CLI boot and surfaces async failures', async () => {
+    const dbHandle = await createDb();
+    await dbHandle.ensureSchema();
+    const { db } = dbHandle;
+    try {
+      await db.insert(hosts).values({
+        id: 'h_async_1',
+        name: 'Win-Async',
+        os: 'windows',
+        arch: 'amd64',
+        version: '0.4.5',
+        tokenHash: 'hash',
+        cloneRoot: 'E:/githome',
+        online: true,
+      });
+
+      const frames: WSFrame[] = [];
+      const fakeHub = {
+        onHostEvent() {},
+        onHostOnline() {},
+        onHostOffline() {},
+        isHostOnline() {
+          return true;
+        },
+        hasHostCapability() {
+          return true;
+        },
+        broadcastToClients(f: WSFrame) {
+          frames.push(f);
+        },
+        async requestHost() {
+          throw new Error('should not call git.worktree.create for freeChat');
+        },
+      } as unknown as HostHub;
+
+      let rejectStart!: (err: Error) => void;
+      const startDone = new Promise<void>((_res, rej) => {
+        rejectStart = rej;
+      });
+      const taskService = new TaskService(db, fakeHub);
+      taskService.setOnTaskDispatched(() => startDone);
+
+      const created = await taskService.createTask({
+        hostId: 'h_async_1',
+        chatOnly: true,
+        description: 'hi',
+        harness: 'droid',
+        model: 'qwen4-heretic-ud-iq4-xs-v2',
+        asyncStart: true,
+        actor: 'gordon',
+      });
+      // Returned immediately before onTaskDispatched settled!
+      expect(created.status).toBe('running');
+
+      // Now simulate background host session boot failure -> must flip task to failed & emit error frame
+      rejectStart(new Error('droid acp session/set_model failed'));
+      await new Promise((r) => setTimeout(r, 30));
+
+      const [after] = await db.select().from(tasks).where(eq(tasks.id, created.id)).limit(1);
+      expect(after?.status).toBe('failed');
+      expect(frames.some((f) => f.type === 'host.event' && (f.payload as { eventType?: string }).eventType === 'error')).toBe(true);
+    } finally {
+      await dbHandle.close();
+    }
+  });
 });

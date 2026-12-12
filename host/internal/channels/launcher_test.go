@@ -127,7 +127,8 @@ func TestPrepareLaunchCodexAndDroidZeroPlaintextSecrets(t *testing.T) {
 	}
 	_ = officialCodex.Close()
 
-	// 2. Droid -> writes 0600 temp settings referencing ${CC_AGENT_CHANNEL_API_KEY} (no raw secret on disk) and deletes on Close()
+	// 2. Droid -> routes via loopback bridge with ephemeral local token (zero real secret on disk!),
+	// writes explicit id/index + sessionDefaultSettings.model, and deletes temp file on Close()
 	droidLaunch, err := PrepareLaunch(protocol.HarnessKindDroid, "qwen3-coder-plus", &protocol.RuntimeChannelConfig{
 		ChannelId:    "ch_qwen",
 		Slug:         "qwen",
@@ -143,6 +144,9 @@ func TestPrepareLaunchCodexAndDroidZeroPlaintextSecrets(t *testing.T) {
 	if droidLaunch.EffectiveModel != "custom:qwen3-coder-plus" {
 		t.Fatalf("unexpected droid effective model: %s", droidLaunch.EffectiveModel)
 	}
+	if droidLaunch.BridgeURL == "" {
+		t.Fatalf("expected loopback bridge started for droid custom channel so apiKey never needs env interpolation")
+	}
 	if len(droidLaunch.ExtraArgs) != 2 || droidLaunch.ExtraArgs[0] != "--settings" {
 		t.Fatalf("expected --settings <path>, got %v", droidLaunch.ExtraArgs)
 	}
@@ -154,8 +158,34 @@ func TestPrepareLaunchCodexAndDroidZeroPlaintextSecrets(t *testing.T) {
 	if strings.Contains(string(rawSettings), secret) {
 		t.Fatalf("plaintext secret leaked to temp settings file!")
 	}
-	if !strings.Contains(string(rawSettings), "${CC_AGENT_CHANNEL_API_KEY}") {
-		t.Fatalf("expected env var placeholder in temp settings: %s", string(rawSettings))
+	var parsedDroid struct {
+		CustomModels []struct {
+			ID       string `json:"id"`
+			Index    int    `json:"index"`
+			Model    string `json:"model"`
+			BaseURL  string `json:"baseUrl"`
+			APIKey   string `json:"apiKey"`
+			Provider string `json:"provider"`
+		} `json:"customModels"`
+		SessionDefaultSettings struct {
+			Model string `json:"model"`
+		} `json:"sessionDefaultSettings"`
+	}
+	if err := json.Unmarshal(rawSettings, &parsedDroid); err != nil {
+		t.Fatalf("unmarshal temp droid settings: %v", err)
+	}
+	if len(parsedDroid.CustomModels) != 1 {
+		t.Fatalf("expected 1 customModel entry, got %d", len(parsedDroid.CustomModels))
+	}
+	cm := parsedDroid.CustomModels[0]
+	if cm.ID != "custom:qwen3-coder-plus" || cm.Model != "qwen3-coder-plus" || cm.Provider != "anthropic" {
+		t.Fatalf("unexpected customModel fields: %+v", cm)
+	}
+	if cm.BaseURL != droidLaunch.BridgeURL || !strings.HasPrefix(cm.APIKey, "cc_local_") {
+		t.Fatalf("expected loopback bridge URL and ephemeral local token in settings, got baseUrl=%s apiKey=%s", cm.BaseURL, cm.APIKey)
+	}
+	if parsedDroid.SessionDefaultSettings.Model != "custom:qwen3-coder-plus" {
+		t.Fatalf("expected sessionDefaultSettings.model set to custom:qwen3-coder-plus, got %q", parsedDroid.SessionDefaultSettings.Model)
 	}
 	_ = droidLaunch.Close()
 	if _, err := os.Stat(settingsPath); !os.IsNotExist(err) {

@@ -658,6 +658,7 @@ export const tasksApi = {
     parentTaskId?: string | null;
     approveSetupHash?: string;
     skipSetupScript?: boolean;
+    asyncStart?: boolean;
     collaborationMode?: 'plan' | 'default';
   }) {
     return apiFetch<TaskItem>('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });

@@ -1586,7 +1586,7 @@ export function App() {
           onDecideApproval={handleDecideApproval}
           onTakeoverExternal={(ext, opts) => handleTakeoverExternal(ext, false, opts)}
           onTaskCreated={(t) => {
-            setTasks((prev) => [t, ...prev]);
+            setTasks((prev) => [t, ...prev.filter((x) => x.id !== t.id)]);
             handleSelectSession({ kind: 'task', id: t.id });
           }}
           onOpenDiffReview={() => setSecondaryView('diff')}
@@ -1820,9 +1820,9 @@ export function App() {
           setNewTaskOpen(false);
           setNewTaskDefaultProjectId(null);
         }}
-        onProjectCreated={(p) => setProjects((prev) => [p, ...prev])}
+        onProjectCreated={(p) => setProjects((prev) => [p, ...prev.filter((x) => x.id !== p.id)])}
         onTaskCreated={(t) => {
-          setTasks((prev) => [t, ...prev]);
+          setTasks((prev) => [t, ...prev.filter((x) => x.id !== t.id)]);
           handleSelectSession({ kind: 'task', id: t.id });
         }}
       />

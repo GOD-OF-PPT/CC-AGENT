@@ -466,4 +466,32 @@ describe('sessionGrouping unified Thread model & Jump Palette ranking', () => {
     expect(working?.rows.map((r) => r.id)).toEqual(['ext_online_host']);
     expect(active?.rows.map((r) => r.id)).toEqual(['ext_offline_host']);
   });
+
+  it('deduplicates identical running task IDs so concurrent WS refresh and optimistic prepend never show duplicate rows', () => {
+    const runningTask: TaskItem = {
+      id: 't-dup-running',
+      projectId: 'proj_chat_h_1',
+      hostId: 'h_1',
+      title: 'hi',
+      description: 'hi',
+      status: 'running',
+      mode: 'main_dir',
+      branchName: null,
+      worktreePath: 'E:/githome',
+      baseBranch: 'main',
+      harness: 'droid',
+      model: 'qwen4-heretic-ud-iq4-xs-v2',
+      effort: 'high',
+      permissionLevel: 'auto_in_worktree',
+      queueOrder: 1,
+      queuedOffline: false,
+      lifecycleState: 'active',
+      createdAt: '2026-12-12T13:36:15Z',
+      updatedAt: '2026-12-12T13:36:15Z',
+    };
+    const unified = buildUnifiedSessions([runningTask, { ...runningTask }], [], PROJECTS);
+    expect(unified.filter((u) => u.id === 't-dup-running')).toHaveLength(1);
+    const buckets = partitionLifecycleBuckets(unified);
+    expect(buckets.find((b) => b.key === 'working')?.rows.map((r) => r.id)).toEqual(['t-dup-running']);
+  });
 });

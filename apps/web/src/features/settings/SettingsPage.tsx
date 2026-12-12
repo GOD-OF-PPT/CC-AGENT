@@ -14,7 +14,7 @@ import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../comp
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 
-const LATEST_HOST_VERSION = '0.4.4';
+const LATEST_HOST_VERSION = '0.4.5';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
   return h.os.toLowerCase().includes('win')
@@ -329,7 +329,7 @@ export function SettingsPage({
                   {needsUpgrade && (
                     <div className="cc-host-upgrade-banner">
                       <span className="cc-host-upgrade-text">
-                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（修复自定义渠道落地 Codex 注入 ChatGPT Cloud Apps 工具导致上下文暴涨超限与后台记忆误请求、支持非 Git 目录自由对话）
+                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（修复 Droid ACP 未调用 session/set_model 导致自定义模型静默回退官方 Claude、全量经本地桥接鉴权及自定义渠道 Codex 上下文优化）
                       </span>
                       <Button
                         type="button"

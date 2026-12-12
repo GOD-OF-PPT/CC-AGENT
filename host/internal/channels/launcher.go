@@ -232,52 +232,45 @@ func PrepareLaunch(
 		}
 		out.EffectiveModel = "custom:" + rawModel
 
-		droidProvider := "generic-chat-completion-api"
-		targetBaseURL := ResolveOpenAIBase(ch.BaseUrl)
-
-		// Use loopback bridge when custom headers or x-api-key override on non-anthropic is needed
-		if len(ch.CustomHeaders) > 0 || (ch.AuthMode == protocol.ChannelAuthModeBearer && ch.WireProtocol == protocol.ChannelWireProtocolAnthropicMessages) {
-			srv, err := bridge.NewServer(bridge.ServerConfig{Channel: *ch})
-			if err != nil {
-				_ = out.Close()
-				return nil, err
-			}
-			out.BridgeURL = srv.BaseURL()
-			out.cleanups = append(out.cleanups, func() { _ = srv.Close() })
-			droidProvider = "anthropic"
-			targetBaseURL = srv.BaseURL()
-			out.Env.Set["CC_AGENT_CHANNEL_API_KEY"] = srv.LocalToken()
-		} else {
-			switch ch.WireProtocol {
-			case protocol.ChannelWireProtocolAnthropicMessages:
-				droidProvider = "anthropic"
-				targetBaseURL = bridge.ResolveAnthropicBase(ch.BaseUrl)
-			case protocol.ChannelWireProtocolOpenaiResponses:
-				droidProvider = "openai"
-				targetBaseURL = ResolveOpenAIBase(ch.BaseUrl)
-			default:
-				droidProvider = "generic-chat-completion-api"
-				targetBaseURL = ResolveOpenAIBase(ch.BaseUrl)
-			}
-			out.Env.Set["CC_AGENT_CHANNEL_API_KEY"] = firstNonEmpty(ch.ApiKey, "cc-local-no-auth")
+		// Always route Droid custom channels through the ephemeral 127.0.0.1 loopback bridge:
+		// 1) Factory Droid sends customModels[].apiKey verbatim (it does NOT expand ${ENV_VAR}),
+		//    so using the bridge's ephemeral session-scoped LocalToken keeps zero real upstream
+		//    secrets on disk while authenticating cleanly regardless of upstream auth mode.
+		// 2) Bridging via Anthropic Messages -> channel WireProtocol translates flat function tools
+		//    cleanly for openai_responses, openai_chat_completions, and anthropic_messages upstreams.
+		srv, err := bridge.NewServer(bridge.ServerConfig{Channel: *ch})
+		if err != nil {
+			_ = out.Close()
+			return nil, err
 		}
+		out.BridgeURL = srv.BaseURL()
+		out.cleanups = append(out.cleanups, func() { _ = srv.Close() })
+		droidProvider := "anthropic"
+		targetBaseURL := srv.BaseURL()
+		out.Env.Set["CC_AGENT_CHANNEL_API_KEY"] = srv.LocalToken()
 
 		maxOut := 16384
 		if ch.MaxOutputTokens > 0 {
 			maxOut = int(ch.MaxOutputTokens)
 		}
 
-		// Write ephemeral 0600 runtime settings referencing ${CC_AGENT_CHANNEL_API_KEY} (zero plaintext secret on disk!)
+		// Write ephemeral 0600 runtime settings with explicit id/index and sessionDefaultSettings.model
+		// (only the ephemeral 127.0.0.1 LocalToken is written; zero real upstream secrets touch disk).
 		settingsPayload := map[string]any{
 			"customModels": []map[string]any{
 				{
+					"id":              out.EffectiveModel,
+					"index":           0,
 					"model":           rawModel,
 					"displayName":     fmt.Sprintf("%s (%s)", rawModel, firstNonEmpty(ch.Name, ch.Slug)),
 					"baseUrl":         targetBaseURL,
-					"apiKey":          "${CC_AGENT_CHANNEL_API_KEY}",
+					"apiKey":          srv.LocalToken(),
 					"provider":        droidProvider,
 					"maxOutputTokens": maxOut,
 				},
+			},
+			"sessionDefaultSettings": map[string]any{
+				"model": out.EffectiveModel,
 			},
 		}
 		rawJSON, err := json.MarshalIndent(settingsPayload, "", "  ")

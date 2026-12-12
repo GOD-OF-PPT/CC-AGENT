@@ -398,6 +398,7 @@ export function NewTaskModal({
               permissionLevel,
               teamTemplateId,
               role: 'orchestrator',
+              asyncStart: true,
             }
           : {
               ...(pid ? { projectId: pid } : { hostId, chatOnly: true }),
@@ -409,6 +410,7 @@ export function NewTaskModal({
               model,
               effort,
               permissionLevel,
+              asyncStart: true,
             },
       );
       onTaskCreated(created);

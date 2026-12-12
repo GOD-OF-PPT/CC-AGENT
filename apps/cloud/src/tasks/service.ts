@@ -13,7 +13,7 @@ import {
 import { and, asc, eq, inArray, isNull } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
-import { hosts, projects, tasks, type ProjectRow, type TaskRow } from '../db/schema.js';
+import { hostEvents, hosts, projects, tasks, type ProjectRow, type TaskRow } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import {
   resolveCodexWorktreesDir,
@@ -38,6 +38,7 @@ export interface CreateTaskInput {
   effort?: string;
   permissionLevel?: PermissionLevel;
   autoStart?: boolean;
+  asyncStart?: boolean;
   autoSwitchEnabled?: boolean;
   safeReturnEnabled?: boolean;
   imageBudgetLimit?: number | null;
@@ -349,6 +350,7 @@ export class TaskService {
         return await this.dispatchTask(created, project, input.autoStart !== false, {
           approveSetupHash: input.approveSetupHash,
           skipSetupScript: input.skipSetupScript,
+          asyncStart: input.asyncStart,
         });
       } catch (dispatchErr) {
         // Avoid leaving dead ghost rows in `queued` status when immediate dispatch fails
@@ -364,7 +366,7 @@ export class TaskService {
     task: TaskRow,
     project: ProjectRow,
     autoStartSession = true,
-    worktreeOpts?: { approveSetupHash?: string; skipSetupScript?: boolean },
+    worktreeOpts?: { approveSetupHash?: string; skipSetupScript?: boolean; asyncStart?: boolean },
   ): Promise<TaskRow> {
     const existingRef =
       task.sourceRefJson && typeof task.sourceRefJson === 'object'
@@ -460,22 +462,58 @@ export class TaskService {
     );
 
     if (autoStartSession && this.onTaskDispatched) {
-      try {
-        await Promise.resolve(this.onTaskDispatched(updated, project));
-      } catch {
-        const [failedRow] = await this.db
-          .update(tasks)
-          .set({ status: 'failed', updatedAt: new Date() })
-          .where(eq(tasks.id, updated.id))
-          .returning();
-        this.hub.broadcastToClients(
-          createWSFrame('task.updated', {
-            taskId: updated.id,
-            status: 'failed',
-          }),
-        );
-        if (failedRow) return failedRow;
+      const runStart = async (): Promise<TaskRow> => {
+        try {
+          await Promise.resolve(this.onTaskDispatched!(updated, project));
+          return updated;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err ?? '启动会话失败');
+          const errSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
+          await this.db
+            .insert(hostEvents)
+            .values({
+              id: `uev_err_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+              hostId: updated.hostId,
+              seq: errSeq,
+              sessionId: null,
+              taskId: updated.id,
+              eventType: 'error',
+              payloadJson: { message: errMsg },
+            })
+            .catch(() => {});
+          this.hub.broadcastToClients(
+            createWSFrame('host.event', {
+              seq: errSeq,
+              hostId: updated.hostId,
+              sessionId: null,
+              taskId: updated.id,
+              eventType: 'error',
+              ts: new Date().toISOString(),
+              payload: { message: errMsg },
+            }),
+          );
+          const [failedRow] = await this.db
+            .update(tasks)
+            .set({ status: 'failed', updatedAt: new Date() })
+            .where(eq(tasks.id, updated.id))
+            .returning();
+          this.hub.broadcastToClients(
+            createWSFrame('task.updated', {
+              taskId: updated.id,
+              status: 'failed',
+            }),
+          );
+          return failedRow ?? updated;
+        }
+      };
+
+      if (worktreeOpts?.asyncStart) {
+        // Return the running task immediately so the Web UI jumps into the live thread without
+        // blocking 2–6s on host CLI boot (while WS streams the user prompt, output, or any error).
+        void runStart();
+        return updated;
       }
+      return await runStart();
     }
 
     return updated;

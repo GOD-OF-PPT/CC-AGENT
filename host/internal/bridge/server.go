@@ -1643,6 +1643,7 @@ func (s *Server) callResponsesUpstream(
 		"model":  req.Model,
 		"input":  inputItems,
 		"stream": true,
+		"store":  false,
 	}
 	if strings.TrimSpace(req.System) != "" {
 		payload["instructions"] = req.System
@@ -1673,6 +1674,8 @@ func (s *Server) callResponsesUpstream(
 
 	stopReason := "end_turn"
 	startedTools := map[int]bool{}
+	toolSawArgsDelta := map[int]bool{}
+	sawTextDelta := false
 	err = readSSEStream(resp.Body, func(evName, data string) error {
 		trimmed := strings.TrimSpace(data)
 		if trimmed == "" || trimmed == "[DONE]" {
@@ -1688,6 +1691,10 @@ func (s *Server) callResponsesUpstream(
 				CallID    string `json:"call_id"`
 				Name      string `json:"name"`
 				Arguments string `json:"arguments"`
+				Content   []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
 			} `json:"item"`
 			Response *struct {
 				Error *struct {
@@ -1707,9 +1714,12 @@ func (s *Server) callResponsesUpstream(
 			t = evName
 		}
 		switch t {
-		case "response.reasoning_summary_text.delta":
+		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 			return emit(CanonicalStreamEvent{Type: EventThinkingDelta, Text: env.Delta})
 		case "response.output_text.delta":
+			if env.Delta != "" {
+				sawTextDelta = true
+			}
 			return emit(CanonicalStreamEvent{Type: EventTextDelta, Text: env.Delta})
 		case "response.output_item.added":
 			if env.Item != nil && env.Item.Type == "function_call" {
@@ -1727,12 +1737,50 @@ func (s *Server) callResponsesUpstream(
 				})
 			}
 		case "response.function_call_arguments.delta":
+			if env.Delta != "" {
+				toolSawArgsDelta[env.OutputIndex] = true
+			}
 			return emit(CanonicalStreamEvent{
 				Type:      EventToolArgsDelta,
 				ToolIndex: env.OutputIndex,
 				Text:      env.Delta,
 			})
 		case "response.output_item.done":
+			if env.Item != nil && env.Item.Type == "function_call" {
+				if !startedTools[env.OutputIndex] {
+					stopReason = "tool_use"
+					startedTools[env.OutputIndex] = true
+					callID := env.Item.CallID
+					if callID == "" {
+						callID = env.Item.ID
+					}
+					if err := emit(CanonicalStreamEvent{
+						Type:       EventToolStart,
+						ToolIndex:  env.OutputIndex,
+						ToolCallID: callID,
+						ToolName:   env.Item.Name,
+					}); err != nil {
+						return err
+					}
+				}
+				if !toolSawArgsDelta[env.OutputIndex] && env.Item.Arguments != "" {
+					if err := emit(CanonicalStreamEvent{
+						Type:      EventToolArgsDelta,
+						ToolIndex: env.OutputIndex,
+						Text:      env.Item.Arguments,
+					}); err != nil {
+						return err
+					}
+				}
+			} else if env.Item != nil && env.Item.Type == "message" && !sawTextDelta {
+				for _, part := range env.Item.Content {
+					if part.Text != "" {
+						if err := emit(CanonicalStreamEvent{Type: EventTextDelta, Text: part.Text}); err != nil {
+							return err
+						}
+					}
+				}
+			}
 			if startedTools[env.OutputIndex] {
 				delete(startedTools, env.OutputIndex)
 				return emit(CanonicalStreamEvent{Type: EventToolEnd, ToolIndex: env.OutputIndex})

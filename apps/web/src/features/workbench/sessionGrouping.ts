@@ -175,8 +175,13 @@ export function buildUnifiedSessions(
   const customTitleMap = localMeta?.customTitlesByKey ?? {};
   const offlineHostIds = localMeta?.offlineHostIds;
   const out: UnifiedSessionItem[] = [];
+  const seenTaskIds = new Set<string>();
 
   for (const t of tasks) {
+    if (seenTaskIds.has(t.id)) {
+      continue;
+    }
+    seenTaskIds.add(t.id);
     const extId = extractTaskExternalId(t);
     if (extId) {
       const extKey = `${t.hostId}::${t.harness}::${extId}`;

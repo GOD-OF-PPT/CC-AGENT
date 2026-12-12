@@ -280,6 +280,22 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		s.acpSessionID = out.SessionID
 	}
 
+	// ACP servers (e.g. Factory Droid `droid exec --output-format acp`) ignore `model` in
+	// `session/new` / `session/load` and CLI `-m`, defaulting to `~/.factory/settings.json`'s
+	// built-in model (e.g. Claude Opus 5). Explicitly apply `session/set_model` right after
+	// session initialization, and fail loudly on custom channels so we never silently fall back
+	// to official subscription models.
+	if err := applyACPSessionModel(initCtx, proc, s.cfg.Harness, s.acpSessionID, s.model, params.Channel != nil); err != nil {
+		if readyFile != "" {
+			_ = os.Remove(readyFile)
+		}
+		_ = proc.Close()
+		if s.cleanup != nil {
+			s.cleanup()
+		}
+		return nil, err
+	}
+
 	if mcpAttached && readyFile != "" {
 		s.mcpReadyPath = readyFile
 		s.mcpReadyCh = startMCPReadyWatcher(ctx, proc.Done(), readyFile, 25*time.Second, 350*time.Millisecond)
@@ -603,6 +619,16 @@ func (s *Session) reloadForModelLocked() error {
 			return err
 		}
 	}
+	if err := applyACPSessionModel(initCtx, nextProc, s.cfg.Harness, s.acpSessionID, s.model, s.params.Channel != nil); err != nil {
+		if reloadReadyFile != "" {
+			_ = os.Remove(reloadReadyFile)
+		}
+		_ = nextProc.Close()
+		if nextCleanup != nil {
+			nextCleanup()
+		}
+		return err
+	}
 	nextProc.SetLineHandler(s.handleUpdate)
 	oldProc := s.proc
 	oldCleanup := s.cleanup
@@ -756,15 +782,60 @@ func (s *Session) Interrupt(_ context.Context) error {
 	return nil
 }
 
+func isACPMethodNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "method not found") || strings.Contains(low, "-32601")
+}
+
+func applyACPSessionModel(
+	ctx context.Context,
+	proc *rpc.Process,
+	harness protocol.HarnessKind,
+	sessionID string,
+	model string,
+	strictCustomChannel bool,
+) error {
+	m := strings.TrimSpace(model)
+	sid := strings.TrimSpace(sessionID)
+	if m == "" || sid == "" {
+		return nil
+	}
+	_, err := proc.Call(ctx, "session/set_model", map[string]any{
+		"sessionId": sid,
+		"modelId":   m,
+	})
+	if err == nil {
+		return nil
+	}
+	if strictCustomChannel {
+		return fmt.Errorf("%s acp session/set_model (%s) failed (refusing silent fallback to official model): %w", harness, m, err)
+	}
+	if isACPMethodNotFoundErr(err) {
+		return nil
+	}
+	return fmt.Errorf("%s acp session/set_model (%s): %w", harness, m, err)
+}
+
 func (s *Session) SetModel(model, effort string) error {
 	return s.SetModelWithChannel(model, effort, s.params.Channel)
 }
 
 func (s *Session) SetModelWithChannel(model, effort string, ch *protocol.RuntimeChannelConfig) error {
 	s.mu.Lock()
-	if ch != nil {
-		s.params.Channel = ch
+	prevChID := ""
+	if s.params.Channel != nil {
+		prevChID = s.params.Channel.ChannelId
 	}
+	nextChID := ""
+	if ch != nil {
+		nextChID = ch.ChannelId
+	}
+	channelChanged := prevChID != nextChID
+	s.params.Channel = ch
+
 	eff := effort
 	if eff == "" {
 		eff = s.effort
@@ -774,12 +845,14 @@ func (s *Session) SetModelWithChannel(model, effort string, ch *protocol.Runtime
 		if s.params.Channel == nil && s.cfg.ModelNormalizer != nil {
 			next = s.cfg.ModelNormalizer(next, eff)
 		}
-		if next != s.model {
+		if next != s.model || channelChanged {
 			s.model = next
 			if s.acpSessionID != "" {
 				s.reloadOnNextTurn = true
 			}
 		}
+	} else if channelChanged && s.acpSessionID != "" {
+		s.reloadOnNextTurn = true
 	}
 	if effort != "" {
 		s.effort = effort

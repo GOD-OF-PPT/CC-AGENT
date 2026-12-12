@@ -146,6 +146,7 @@ const createTaskSchema = z.object({
   effort: z.string().max(40).optional(),
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
   autoStart: z.boolean().optional(),
+  asyncStart: z.boolean().optional(),
   autoSwitchEnabled: z.boolean().optional(),
   safeReturnEnabled: z.boolean().optional(),
   imageBudgetLimit: z.number().int().min(1).nullable().optional(),
