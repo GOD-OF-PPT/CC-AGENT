@@ -109,7 +109,12 @@ export function NewTaskModal({
     const cleanups: Array<() => void> = [];
     if (backdropRef.current) cleanups.push(attachBackdropTouchLock(backdropRef.current));
     if (cardRef.current) {
-      cleanups.push(attachTouchScrollGuard(cardRef.current, { allowSelfVerticalScroll: true }));
+      cleanups.push(
+        attachTouchScrollGuard(cardRef.current, {
+          verticalScrollSelectors: ['.v3-new-task-body'],
+          allowSelfVerticalScroll: true,
+        }),
+      );
     }
     return () => {
       window.removeEventListener('keydown', onKey);
@@ -587,13 +592,15 @@ export function NewTaskModal({
                       background: 'var(--well)',
                       border: '1px solid var(--hair)',
                       display: 'flex',
+                      flexWrap: 'wrap',
                       justifyContent: 'space-between',
                       alignItems: 'center',
-                      gap: 10,
+                      gap: 8,
+                      minWidth: 0,
                     }}
                   >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, color: 'var(--ink)', fontWeight: 500 }}>
+                    <div style={{ minWidth: 0, flex: '1 1 160px' }}>
+                      <div style={{ fontSize: 12.5, color: 'var(--ink)', fontWeight: 500, overflowWrap: 'anywhere' }}>
                         #{iss.number} {iss.title}
                       </div>
                       <div style={{ fontSize: 11, color: 'var(--dim)', marginTop: 2 }}>
@@ -622,12 +629,23 @@ export function NewTaskModal({
                         type="button"
                         className="cc-nav-item"
                         onClick={() => void handleSelectPr(pr)}
-                        style={{ justifyContent: 'space-between', background: 'var(--well)', border: '1px solid var(--hair)' }}
+                        style={{ justifyContent: 'space-between', minWidth: 0, background: 'var(--well)', border: '1px solid var(--hair)' }}
                       >
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           #{pr.number} {pr.title}
                         </span>
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: 11,
+                            color: 'var(--dim)',
+                            maxWidth: '42%',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            flexShrink: 0,
+                          }}
+                        >
                           {pr.headRefName}
                         </span>
                       </button>
@@ -636,8 +654,8 @@ export function NewTaskModal({
                 </div>
               ) : (
                 <div style={{ display: 'grid', gap: 8 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                    <strong style={{ fontSize: 12.5, color: 'var(--ink)', minWidth: 0, overflowWrap: 'anywhere' }}>
                       PR #{selectedPr.number} ({selectedPr.headRefName})
                     </strong>
                     <div style={{ display: 'flex', gap: 6 }}>

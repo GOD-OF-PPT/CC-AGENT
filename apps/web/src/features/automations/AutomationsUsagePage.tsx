@@ -90,9 +90,9 @@ export function AutomationsUsagePage({
   }
 
   return (
-    <div style={{ display: 'grid', gap: 14 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-        <div>
+        <div style={{ minWidth: 0, flex: '1 1 220px' }}>
           <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>定时自动化与用量统计</h1>
           <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
             标准 5 段 Cron 云端调度（支持主机离线排队或跳过）· 多平台 Token 与限流趋势统计
@@ -112,7 +112,7 @@ export function AutomationsUsagePage({
           subtitle={usage.disclaimer}
           action={<Badge tone="blue">{usage.totals.sessions} 会话</Badge>}
         >
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10, marginBottom: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(140px, 100%), 1fr))', gap: 10, marginBottom: 12 }}>
             <div className="cc-code-block">
               <div style={{ fontSize: 11, color: 'var(--dim)' }}>总输入 Token</div>
               <strong style={{ fontSize: 18, color: 'var(--ink)' }}>{usage.totals.inputTokens.toLocaleString()}</strong>
@@ -142,6 +142,7 @@ export function AutomationsUsagePage({
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
+                    flexWrap: 'wrap',
                     gap: 8,
                     padding: '6px 10px',
                     borderRadius: 8,
@@ -283,14 +284,16 @@ export function AutomationsUsagePage({
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
+                  flexWrap: 'wrap',
                   gap: 10,
                   padding: '8px 10px',
                   borderRadius: 8,
                   background: 'var(--well)',
                   border: '1px solid var(--hair)',
+                  minWidth: 0,
                 }}
               >
-                <div>
+                <div style={{ minWidth: 0, flex: '1 1 180px', overflowWrap: 'anywhere' }}>
                   <strong style={{ color: 'var(--ink)', fontSize: 13 }}>{a.name}</strong>
                   <div className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
                     {a.cronExpr} · {a.channelId ? `${channelById.get(a.channelId)?.name ?? a.channelId} (${a.harness})` : a.harness} · 离线策略：{a.offlinePolicy}
@@ -347,13 +350,16 @@ export function AutomationsUsagePage({
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 8,
                   padding: '6px 8px',
                   borderRadius: 6,
                   background: 'var(--well)',
                   fontSize: 12,
+                  minWidth: 0,
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: '1 1 160px', overflowWrap: 'anywhere' }}>
                   <Badge tone={r.status === 'dispatched' ? 'green' : r.status === 'queued_offline' ? 'amber' : 'default'}>
                     {r.status}
                   </Badge>

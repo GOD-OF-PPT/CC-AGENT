@@ -152,7 +152,7 @@ export function WorkflowPage({
   }
 
   return (
-    <div style={{ display: 'grid', gap: 14 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14, minWidth: 0 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
         <div>
           <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>多 Agent 确定性工作流</h1>
@@ -180,7 +180,7 @@ export function WorkflowPage({
           title="5 角色团队模板 (FR-ROLE-01~05)"
           subtitle="统一映射编排者 / 设计者 / 实施者 / 审查者 / 监督者到订阅 CLI 执行器，限流时按备选链自动切换；审查者与监督者默认独立只读会话"
           action={
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
               {teamTemplates.map((tpl) => (
                 <Button
                   key={tpl.id}
@@ -213,8 +213,8 @@ export function WorkflowPage({
                     gap: 8,
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                       <span className="cc-role-avatar" style={{ background: meta.bg, color: meta.fg }}>
                         {meta.short}
                       </span>
@@ -225,10 +225,10 @@ export function WorkflowPage({
                     </Badge>
                   </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                  <div className="cc-wf-role-grid">
                     <select
                       className="cc-input"
-                      style={{ height: 30, fontSize: 12 }}
+                      style={{ minHeight: 32, fontSize: 12 }}
                       value={rb.channelId ? `channel:${rb.channelId}` : `builtin:${rb.harness}`}
                       onChange={(e) => {
                         const raw = e.target.value;
@@ -271,7 +271,7 @@ export function WorkflowPage({
                     </select>
                     <input
                       className="cc-input mono"
-                      style={{ height: 30, fontSize: 11.5 }}
+                      style={{ minHeight: 32, fontSize: 11.5 }}
                       list={`cc-role-models-${rb.role}`}
                       value={rb.model}
                       onChange={(e) => updateRoleField(idx, { model: e.target.value })}
@@ -286,7 +286,7 @@ export function WorkflowPage({
                     </datalist>
                   </div>
 
-                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}>
                     备选链：
                     {rb.fallbacks && rb.fallbacks.length > 0
                       ? rb.fallbacks.map((f) => `${f.harness}/${f.model}`).join(' → ')
@@ -397,7 +397,7 @@ export function WorkflowPage({
               gap: 10,
             }}
           >
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.6fr', gap: 10 }}>
+            <div className="cc-wf-launch-grid">
               <label className="cc-field">
                 <span className="cc-label">目标项目</span>
                 <select className="cc-input" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
@@ -464,19 +464,22 @@ export function WorkflowPage({
                 key={r.id}
                 style={{
                   display: 'flex',
+                  flexWrap: 'wrap',
                   alignItems: 'center',
                   justifyContent: 'space-between',
+                  gap: 8,
                   padding: '8px 10px',
                   borderRadius: 8,
                   background: 'var(--well)',
                   border: '1px solid var(--hair)',
+                  minWidth: 0,
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0, flex: '1 1 180px' }}>
                   <Badge tone={r.status === 'completed' ? 'green' : r.status === 'failed' ? 'red' : 'blue'}>
                     {r.status}
                   </Badge>
-                  <span className="mono" style={{ fontSize: 12, color: 'var(--ink)' }}>
+                  <span className="mono" style={{ fontSize: 12, color: 'var(--ink)', overflowWrap: 'anywhere' }}>
                     {r.id}
                   </span>
                   <span style={{ fontSize: 12, color: 'var(--dim)' }}>

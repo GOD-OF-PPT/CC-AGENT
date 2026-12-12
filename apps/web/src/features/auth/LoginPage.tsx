@@ -164,7 +164,7 @@ export function LoginPage({
             ))}
           </div>
 
-          <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 14 }}>
             <Button
               type="button"
               onClick={() => void copyTextToClipboard(recoveryCodes.join('\n'))}
@@ -278,9 +278,10 @@ export function LoginPage({
 
               <div className="cc-field">
                 <span className="cc-label">2. （可选）立即绑定当前设备 Passkey</span>
-                <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                   <input
                     className="cc-input"
+                    style={{ flex: '1 1 150px', minWidth: 0 }}
                     value={passkeyLabel}
                     onChange={(e) => setPasskeyLabel(e.target.value)}
                     placeholder="设备名称（如 MacBook Touch ID）"

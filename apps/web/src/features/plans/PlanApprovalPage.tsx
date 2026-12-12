@@ -129,13 +129,13 @@ export function PlanApprovalPage({
   const editable = plan?.status === 'pending_review' || plan?.status === 'rejected';
 
   return (
-    <div style={{ display: 'grid', gap: 14 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, minWidth: 0, flex: '1 1 220px' }}>
           <Button type="button" size="sm" variant="ghost" onClick={onBack}>
             ← 返回工作台
           </Button>
-          <div>
+          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
             <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>经理计划确认 · {task.title}</h1>
             <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--dim)' }}>
               审批并按需调整子任务角色、执行器与前置依赖后，系统将并行派发就绪子任务并在完成时无状态 resume 唤醒编排者
@@ -294,8 +294,14 @@ export function PlanApprovalPage({
                         />
                       </label>
                       {st.subtaskId && (
-                        <Button type="button" size="sm" variant="ghost" onClick={() => onOpenSubtask(st.subtaskId!)}>
-                          查看子任务 {st.subtaskId} →
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          title={st.subtaskId}
+                          onClick={() => onOpenSubtask(st.subtaskId!)}
+                        >
+                          查看子任务 {st.subtaskId.slice(0, 10)} →
                         </Button>
                       )}
                     </div>
@@ -305,7 +311,7 @@ export function PlanApprovalPage({
             })}
           </div>
 
-          <div style={{ display: 'grid', gap: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, minWidth: 0 }}>
             <Card title="依赖与派发概览" subtitle={`共 ${steps.length} 个子任务步骤`}>
               <div style={{ display: 'grid', gap: 6, fontSize: 12, color: 'var(--text)' }}>
                 <div>

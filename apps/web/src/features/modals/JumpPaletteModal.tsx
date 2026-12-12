@@ -511,10 +511,21 @@ export function JumpPaletteModal({
                     >
                       {t.title}
                     </span>
-                    <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 11,
+                        color: 'var(--quiet)',
+                        maxWidth: '34%',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        flexShrink: 1,
+                      }}
+                    >
                       {t.projectLabel}
                     </span>
-                    <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                    <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)', flexShrink: 0 }}>
                       {formatShortTime(t.updatedAt)}
                     </span>
                     {idx < 6 && <span className="v3-kbd">⌘{idx + 1}</span>}
@@ -571,7 +582,7 @@ export function JumpPaletteModal({
                     <span style={{ color: 'var(--blue)', display: 'inline-flex' }}>
                       <PlusIcon size={13} />
                     </span>
-                    <span style={{ flex: 1 }}>
+                    <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
                       以「{entry.prompt.slice(0, 42)}
                       {entry.prompt.length > 42 ? '…' : ''}」新建会话
                     </span>
@@ -592,7 +603,7 @@ export function JumpPaletteModal({
                   <span style={{ color: 'var(--quiet)', display: 'inline-flex' }}>
                     <CommandIcon size={12} />
                   </span>
-                  <span style={{ flex: 1 }}>{entry.label}</span>
+                  <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{entry.label}</span>
                   <span className={/^[⌘⌥⇧⌃]|^Esc$|^⏎$/.test(entry.hint) ? 'v3-kbd' : 'v3-meta-tag'}>
                     {entry.hint}
                   </span>

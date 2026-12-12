@@ -219,7 +219,7 @@ export function QuotaPage({
           gap: 8,
         }}
       >
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 6 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(140px, 100%), 1fr))', gap: 6 }}>
           <select
             className="cc-input"
             aria-label="选择执行器或自定义渠道"
@@ -283,9 +283,9 @@ export function QuotaPage({
   const activeHosts = hosts.filter((h) => !h.revokedAt);
 
   return (
-    <div style={{ display: 'grid', gap: 16, maxWidth: 1120 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-        <div>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16, maxWidth: 1120 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+        <div style={{ minWidth: 0, flex: '1 1 220px' }}>
           <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>执行器额度与切换策略</h1>
           <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
             主动窗口额度采集 + 多平台被动限流感知，支持跨引擎等价模型组无损互通与拖拽重排备选链
@@ -300,7 +300,7 @@ export function QuotaPage({
       {notice && <Banner tone="green">{notice}</Banner>}
 
       <div className="cc-settings-grid">
-        <div style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, alignContent: 'start', minWidth: 0 }}>
           {activeHosts.length === 0 ? (
             <Card title="暂无已配对主机">
               <p style={{ margin: 0, color: 'var(--dim)' }}>配对主机后将自动上报各 CLI 额度状态。</p>
@@ -374,7 +374,7 @@ export function QuotaPage({
                                   />
                                 )}
                               </div>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', maxWidth: '100%' }}>
                                 <Badge tone={primaryExhausted ? 'red' : primaryWarning ? 'amber' : 'green'}>
                                   {disp.windowLabel} ·{' '}
                                   {primaryExhausted
@@ -443,7 +443,7 @@ export function QuotaPage({
           )}
         </div>
 
-        <div style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, alignContent: 'start', minWidth: 0 }}>
           {equivGroups.map((group) => (
             <Card
               key={group.slug}
@@ -460,22 +460,24 @@ export function QuotaPage({
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
+                        flexWrap: 'wrap',
                         gap: 8,
                         padding: '8px 10px',
                         borderRadius: 8,
                         background: 'var(--well)',
                         border: '1px solid var(--hair)',
+                        minWidth: 0,
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: '1 1 160px' }}>
                         <span className="mono" style={{ color: 'var(--quiet)' }}>0{i + 1}</span>
                         <HarnessBadge kind={m.harness} />
                         {m.channelId && (
                           <Badge tone="purple">{ch?.name ?? `渠道 ${m.channelId}`}</Badge>
                         )}
-                        <code style={{ fontSize: 12 }}>{m.model}</code>
+                        <code style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{m.model}</code>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                         <Badge>{m.effort}</Badge>
                         {group.members.length > 1 && (
                           <button
@@ -524,23 +526,25 @@ export function QuotaPage({
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
+                        flexWrap: 'wrap',
                         gap: 8,
                         padding: '8px 10px',
                         borderRadius: 8,
                         background: 'var(--well)',
                         border: '1px solid var(--hair)',
                         cursor: 'grab',
+                        minWidth: 0,
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: '1 1 160px' }}>
                         <span className="mono" style={{ color: 'var(--quiet)' }}>⋮⋮ 0{i + 1}</span>
                         <HarnessBadge kind={m.harness} />
                         {m.channelId && (
                           <Badge tone="purple">{ch?.name ?? `渠道 ${m.channelId}`}</Badge>
                         )}
-                        <code style={{ fontSize: 12 }}>{m.model} · {m.effort}</code>
+                        <code style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{m.model} · {m.effort}</code>
                       </div>
-                      <div style={{ display: 'flex', gap: 6 }}>
+                      <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
                         <Button
                           type="button"
                           size="sm"

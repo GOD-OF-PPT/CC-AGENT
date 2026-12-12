@@ -139,11 +139,11 @@ export function HostOfflineNotifications({
   onOpenHostSettings,
 }: HostOfflineNotificationsProps) {
   const [isCompact, setIsCompact] = useState<boolean>(
-    () => typeof window !== 'undefined' && window.innerWidth <= 640,
+    () => typeof window !== 'undefined' && window.innerWidth <= 860,
   );
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const sync = () => setIsCompact(window.innerWidth <= 640);
+    const sync = () => setIsCompact(window.innerWidth <= 860);
     window.addEventListener('resize', sync);
     return () => window.removeEventListener('resize', sync);
   }, []);

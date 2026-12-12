@@ -91,20 +91,20 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
       : 0;
 
   return (
-    <div style={{ display: 'grid', gap: 14 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, minWidth: 0, flex: '1 1 220px' }}>
           <Button type="button" size="sm" variant="ghost" onClick={onBack}>
             ← 返回工作台
           </Button>
-          <div>
+          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
             <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>任务时间线与监督者视图</h1>
             <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--dim)' }}>
               {task.title} · 独立只读监督者 · 精简摘要注入 · 共享额度自动保护 (FR-QUO-07)
             </p>
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <Button type="button" size="sm" onClick={() => void load()}>
             刷新
           </Button>
@@ -139,20 +139,26 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
                       border: '1px solid var(--hair)',
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, minWidth: 0, flex: '1 1 160px' }}>
                         <Badge tone={item.tone}>{item.kind}</Badge>
-                        <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{item.title}</strong>
+                        <strong style={{ fontSize: 13, color: 'var(--ink)', overflowWrap: 'anywhere' }}>{item.title}</strong>
                       </div>
-                      <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)', flexShrink: 0 }}>
                         {new Date(item.ts).toLocaleTimeString()}
                       </span>
                     </div>
-                    <div style={{ fontSize: 12, color: 'var(--text)', lineHeight: 1.45 }}>{item.detail}</div>
+                    <div style={{ fontSize: 12, color: 'var(--text)', lineHeight: 1.45, overflowWrap: 'anywhere' }}>{item.detail}</div>
                     {subtaskId && (
                       <div>
-                        <Button type="button" size="sm" variant="ghost" onClick={() => onOpenSubtask(subtaskId)}>
-                          打开子任务 {subtaskId} →
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          title={subtaskId}
+                          onClick={() => onOpenSubtask(subtaskId)}
+                        >
+                          打开子任务 {subtaskId.slice(0, 10)} →
                         </Button>
                       </div>
                     )}
@@ -162,7 +168,7 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
             </div>
           </Card>
 
-          <div style={{ display: 'grid', gap: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, minWidth: 0 }}>
             <Card
               title="监督者状态卡片"
               subtitle={`计划进度：${timeline.progress.completedSteps} / ${timeline.progress.totalSteps} 步 (${pct}%)`}

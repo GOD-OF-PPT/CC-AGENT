@@ -77,6 +77,7 @@ export function DockedQuestionTray({
     if (collapsed || !trayRef.current) return;
     return attachTouchScrollGuard(trayRef.current, {
       verticalScrollSelectors: ['.v3-question-list'],
+      horizontalScrollSelectors: ['.v3-q-stepper'],
       allowSelfVerticalScroll: false,
     });
   }, [collapsed, question.key]);

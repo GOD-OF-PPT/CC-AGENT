@@ -1,5 +1,6 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { TaskDetailResponse } from '../../../lib/api';
 
 export interface ContextUsageSummary {
@@ -145,11 +146,41 @@ export function ContextUsageRing({
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [popPos, setPopPos] = useState<{ left: number; top: number; openBelow: boolean } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!open || !wrapRef.current || typeof window === 'undefined') {
+      setPopPos(null);
+      return;
+    }
+    const update = () => {
+      if (!wrapRef.current) return;
+      const rect = wrapRef.current.getBoundingClientRect();
+      const popW = Math.min(220, window.innerWidth - 20);
+      const left = Math.max(10, Math.min(window.innerWidth - popW - 10, rect.right - popW));
+      const openBelow = rect.top < 150;
+      const top = openBelow ? Math.min(window.innerHeight - 130, rect.bottom + 6) : Math.max(10, rect.top - 6);
+      setPopPos({ left, top, openBelow });
+    };
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        wrapRef.current &&
+        !wrapRef.current.contains(target) &&
+        (!popoverRef.current || !popoverRef.current.contains(target))
+      ) {
         setOpen(false);
       }
     };
@@ -207,36 +238,53 @@ export function ContextUsageRing({
         <span className="mono v3-ctx-ring-pct">{usage.percent}%</span>
       </button>
 
-      {open && (
-        <div className="v3-ctx-ring-popover" role="dialog" aria-label="上下文窗口占用详情">
-          <div className="v3-ctx-ring-title">上下文占用</div>
-          <div className="v3-ctx-ring-stats mono">
-            已用 {usedLabel} / {windowLabel} ({usage.percent}%)
-          </div>
-          {usage.isWarning && (
-            <div className="v3-ctx-ring-warn">占用已达 80%+，建议执行压缩以防截断。</div>
-          )}
-          {onCompact && (
-            <button
-              type="button"
-              className="cc-mini-btn v3-ctx-compact-btn"
-              disabled={busy}
-              onClick={() => {
-                setOpen(false);
-                if (
-                  window.confirm(
-                    '确认执行 /compact？将生成 Portable Handoff 摘要并开启压缩后的新上下文。',
-                  )
-                ) {
-                  onCompact();
-                }
-              }}
-            >
-              执行 /compact
-            </button>
-          )}
-        </div>
-      )}
+      {open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            className="v3-ctx-ring-popover is-fixed-portal"
+            role="dialog"
+            aria-label="上下文窗口占用详情"
+            style={
+              popPos
+                ? {
+                    left: popPos.left,
+                    top: popPos.top,
+                    transform: popPos.openBelow ? undefined : 'translateY(-100%)',
+                  }
+                : { visibility: 'hidden' }
+            }
+          >
+            <div className="v3-ctx-ring-title">上下文占用</div>
+            <div className="v3-ctx-ring-stats mono">
+              已用 {usedLabel} / {windowLabel} ({usage.percent}%)
+            </div>
+            {usage.isWarning && (
+              <div className="v3-ctx-ring-warn">占用已达 80%+，建议执行压缩以防截断。</div>
+            )}
+            {onCompact && (
+              <button
+                type="button"
+                className="cc-mini-btn v3-ctx-compact-btn"
+                disabled={busy}
+                onClick={() => {
+                  setOpen(false);
+                  if (
+                    window.confirm(
+                      '确认执行 /compact？将生成 Portable Handoff 摘要并开启压缩后的新上下文。',
+                    )
+                  ) {
+                    onCompact();
+                  }
+                }}
+              >
+                执行 /compact
+              </button>
+            )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

@@ -351,7 +351,7 @@
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .cc-session-bar {
   position: relative;
-  z-index: 16;
+  z-index: 30;
   background: var(--dharma-topbar-bg);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -1188,8 +1188,10 @@
 
 .dharma-sp-grid-label {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  gap: 4px 8px;
   font-size: 10.5px;
   color: var(--quiet);
   margin-bottom: 5px;
@@ -1203,7 +1205,7 @@
 
 .dharma-sp-ch-grid {
   display: grid;
-  grid-template-columns: repeat(8, 1fr);
+  grid-template-columns: repeat(8, minmax(0, 1fr));
   gap: 4px;
   margin-bottom: 10px;
 }
@@ -1241,9 +1243,10 @@
 
 .dharma-sp-voice-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
   margin-bottom: 8px;
   padding-top: 7px;
   border-top: 1px dashed var(--line);
@@ -1546,7 +1549,16 @@
     left: 0;
     right: auto;
   }
+}
 
+@media (max-width: 860px) {
+  :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-shell {
+    background-color: var(--bg);
+    background-image: none;
+  }
+}
+
+@media (max-width: 860px), (max-height: 560px) {
   .dharma-sutra-popover,
   .dharma-sutra-popover.is-popover-align-left,
   .dharma-sutra-popover.is-popover-open-down {
@@ -1554,13 +1566,22 @@
     top: auto;
     left: 12px;
     right: 12px;
-    bottom: calc(var(--dharma-composer-h, 108px) + 4px);
+    bottom: calc(var(--composer-h, var(--dharma-composer-h, 108px)) + 4px);
     width: auto;
     max-width: none;
     max-height: calc(100dvh - var(--dharma-composer-h, 108px) - 58px - env(safe-area-inset-top, 0px));
+    max-height: calc(var(--vvh, 100dvh) - var(--composer-h, var(--dharma-composer-h, 108px)) - 58px - env(safe-area-inset-top, 0px));
     overflow-y: auto;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
+  }
+}
+
+@media (max-width: 640px) {
+  .dharma-muyu-root.is-popover-align-left .dharma-sutra-plume {
+    left: 0;
+    right: auto;
+    align-items: flex-start;
   }
 }
 
@@ -1642,18 +1663,18 @@
   }
 
   .dharma-sp-close {
-    width: 40px;
-    height: 40px;
+    width: 34px;
+    height: 34px;
   }
 
   .dharma-sp-ch-btn {
-    min-height: 44px;
-    font-size: 12px;
+    min-height: 32px;
+    font-size: 11px;
   }
 
   .dharma-sp-chip,
   .dharma-sp-voice-btn {
-    min-height: 44px;
+    min-height: 32px;
   }
 
   /* Suppress sticky hover lift on touch and add tactile :active feedback */

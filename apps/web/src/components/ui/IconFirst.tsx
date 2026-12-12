@@ -109,7 +109,8 @@ export function DesktopTooltipLayer() {
       }
       const preferBottom = rect.top < 54;
       const rawLeft = rect.left + rect.width / 2;
-      const clampedLeft = Math.max(88, Math.min(window.innerWidth - 88, rawLeft));
+      const maxHalf = Math.min(144, Math.max(88, Math.floor(window.innerWidth / 2) - 12));
+      const clampedLeft = Math.max(maxHalf, Math.min(window.innerWidth - maxHalf, rawLeft));
       const top = preferBottom ? rect.bottom + 7 : rect.top - 7;
       setTip({
         text,

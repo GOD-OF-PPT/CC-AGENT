@@ -72,8 +72,10 @@ export function TextPreviewModal({
             style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
             title={target.name}
           >
-            <FileTextIcon size={13} />
-            <span>{target.name}</span>
+            <FileTextIcon size={13} style={{ flexShrink: 0 }} />
+            <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {target.name}
+            </span>
           </span>
           <div style={{ display: 'flex', gap: 6, flexShrink: 0, alignItems: 'center' }}>
             {target.onInsertInline && (

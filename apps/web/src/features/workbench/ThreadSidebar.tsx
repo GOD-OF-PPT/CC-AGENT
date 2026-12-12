@@ -976,8 +976,10 @@ export function ThreadSidebar({
                 data-tip={`${h.name} (${h.online ? '在线' : '离线'})`}
                 onClick={() => onChangeHostFilter(hostFilterId === h.id ? null : h.id)}
               >
-                <span className={`cc-dot ${h.online ? 'cc-dot-online' : 'cc-dot-offline'}`} />
-                <span>{h.name}</span>
+                <span className={`cc-dot ${h.online ? 'cc-dot-online' : 'cc-dot-offline'}`} style={{ flexShrink: 0 }} />
+                <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {h.name}
+                </span>
               </button>
             ))}
           </div>
@@ -987,7 +989,7 @@ export function ThreadSidebar({
           <form onSubmit={handleQuickAddProject} className="cc-rail-add-form">
             <input
               className="cc-input"
-              style={{ height: 28, fontSize: 12 }}
+              style={{ minHeight: 30, fontSize: 12 }}
               required
               value={newProjName}
               onChange={(e) => setNewProjName(e.target.value)}
@@ -995,7 +997,7 @@ export function ThreadSidebar({
             />
             <input
               className="cc-input mono"
-              style={{ height: 28, fontSize: 11.5 }}
+              style={{ minHeight: 30, fontSize: 11.5 }}
               required
               value={newProjPath}
               onChange={(e) => setNewProjPath(e.target.value)}
@@ -1345,11 +1347,13 @@ export function ThreadSidebar({
             setPressureOpen(true);
           }}
         >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            <AlertCircleIcon size={13} />
-            <span>{hostPressure.summary}</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0, flex: 1 }}>
+            <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
+            <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {hostPressure.summary}
+            </span>
           </span>
-          <span style={{ textDecoration: 'underline', fontSize: 11 }}>详情</span>
+          <span style={{ textDecoration: 'underline', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap' }}>详情</span>
         </button>
       )}
 

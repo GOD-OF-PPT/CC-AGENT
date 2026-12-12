@@ -1684,7 +1684,7 @@ export function App() {
         >
           <div className="v3-modal-card xl">
             <div className="v3-modal-head">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, overflowX: 'auto' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: '1 1 0%', minWidth: 0, overflowX: 'auto' }}>
                 {secondaryView === 'board' ||
                 secondaryView === 'automations' ||
                 secondaryView === 'workflows' ? (

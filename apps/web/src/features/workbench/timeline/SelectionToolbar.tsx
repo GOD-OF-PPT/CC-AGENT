@@ -61,11 +61,15 @@ export function SelectionToolbar({
       const x = Math.min(Math.max(rect.left + rect.width / 2, 96), window.innerWidth - 96);
       const isTouch = !isFinePointerDevice();
       const vh = window.visualViewport?.height ?? window.innerHeight;
+      const headerRect = document.querySelector('.cc-session-bar')?.getBoundingClientRect();
+      const composerRect = document.querySelector('.cc-ide-composer')?.getBoundingClientRect();
+      const safeTop = Math.max(64, (headerRect?.bottom ?? 52) + 52);
+      const safeBottom = Math.min(vh - 56, (composerRect?.top ?? vh) - 52);
       // On touch devices, place toolbar BELOW selection so it doesn't collide with iOS/Android native callout menu
-      const below = isTouch && rect.bottom + 56 < vh;
+      const below = isTouch && rect.bottom + 56 < safeBottom;
       const y = below
-        ? Math.min(rect.bottom + 12, vh - 56)
-        : Math.max(rect.top - 10, 64);
+        ? Math.min(rect.bottom + 12, Math.max(safeTop, safeBottom))
+        : Math.max(rect.top - 10, safeTop);
       setCopyState('idle');
       setSel({ blockId, text, x, y, below });
     };

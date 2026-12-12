@@ -171,9 +171,9 @@ export function HostExplorerView({
   const installedClis = (host.clis ?? []).filter((c) => c.installed);
 
   return (
-    <div style={{ display: 'grid', gap: 16 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16 }}>
       {/* Host Header Card */}
-      <div className="cc-card" style={{ display: 'grid', gap: 12 }}>
+      <div className="cc-card" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12 }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
             <StatusDot status={host.online ? 'online' : 'offline'} />
@@ -187,7 +187,7 @@ export function HostExplorerView({
                   {host.os}/{host.arch} · v{host.version}
                 </span>
               </div>
-              <div className="mono" style={{ fontSize: 12, color: 'var(--dim)', marginTop: 2 }}>
+              <div className="mono" style={{ fontSize: 12, color: 'var(--dim)', marginTop: 2, overflowWrap: 'anywhere' }}>
                 托管根目录：{host.cloneRoot || '未设置（可在设置与主机中配置）'}
               </div>
             </div>
@@ -261,7 +261,7 @@ export function HostExplorerView({
             }}
           >
             <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>手动登记宿主机本地目录</strong>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr auto', gap: 8 }}>
+            <div className="cc-explorer-add-grid">
               <input
                 className="cc-input"
                 required
@@ -288,7 +288,7 @@ export function HostExplorerView({
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
         <input
           className="cc-input"
-          style={{ maxWidth: 320 }}
+          style={{ width: '100%', maxWidth: 320 }}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="筛选项目名称、路径或外部会话标题…"
@@ -300,7 +300,7 @@ export function HostExplorerView({
 
       {/* Local Projects Grid */}
       <section style={{ display: 'grid', gap: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
           <h3 style={{ margin: 0, fontSize: 14, color: 'var(--ink)' }}>
             本地项目工作区 ({filteredProjects.length})
           </h3>
@@ -316,7 +316,7 @@ export function HostExplorerView({
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(min(260px, 100%), 1fr))',
               gap: 12,
             }}
           >
@@ -362,7 +362,7 @@ export function HostExplorerView({
                   >
                     {proj.repoPath}
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 2 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginTop: 2 }}>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       <Badge tone="default">任务 {pTasks.length}</Badge>
                       <Badge tone="default">CLI 会话 {pExts.length}</Badge>
@@ -429,12 +429,13 @@ export function HostExplorerView({
                   padding: '10px 14px',
                   cursor: 'pointer',
                   display: 'flex',
+                  flexWrap: 'wrap',
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: 12,
                 }}
               >
-                <div style={{ minWidth: 0, flex: 1, display: 'grid', gap: 3 }}>
+                <div style={{ minWidth: 0, flex: '1 1 200px', display: 'grid', gap: 3 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <HarnessBadge kind={ext.harness} />
                     <strong style={{ color: 'var(--ink)', fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -691,11 +692,11 @@ export function ProjectDetailView({
   }
 
   return (
-    <div style={{ display: 'grid', gap: 14 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14 }}>
       {/* Project Header */}
-      <div className="cc-card" style={{ display: 'grid', gap: 10 }}>
+      <div className="cc-card" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 10 }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, minWidth: 0, flex: '1 1 220px' }}>
             <Button type="button" size="sm" variant="ghost" onClick={onBackToHost}>
               ← {host?.name || '返回宿主机'}
             </Button>
@@ -709,7 +710,7 @@ export function ProjectDetailView({
                   {project.defaultBranch}
                 </span>
               </div>
-              <div className="mono" style={{ fontSize: 12, color: 'var(--dim)', marginTop: 2 }}>
+              <div className="mono" style={{ fontSize: 12, color: 'var(--dim)', marginTop: 2, overflowWrap: 'anywhere' }}>
                 {project.repoPath}
               </div>
             </div>
@@ -756,14 +757,7 @@ export function ProjectDetailView({
       </div>
 
       {subTab === 'files' ? (
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'minmax(240px, 320px) minmax(0, 1fr)',
-            gap: 12,
-            alignItems: 'start',
-          }}
-        >
+        <div className="cc-explorer-split">
           {/* Left: Directory Tree */}
           <div className="cc-card" style={{ padding: 12, display: 'grid', gap: 8 }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, fontSize: 12 }}>
@@ -868,6 +862,7 @@ export function ProjectDetailView({
                           alignItems: 'center',
                           gap: 6,
                           fontSize: 12,
+                          minWidth: 0,
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
@@ -980,13 +975,14 @@ export function ProjectDetailView({
                   padding: '10px 14px',
                   cursor: 'pointer',
                   display: 'flex',
+                  flexWrap: 'wrap',
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: 10,
                 }}
               >
-                <div style={{ display: 'grid', gap: 3, minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ display: 'grid', gap: 3, minWidth: 0, flex: '1 1 180px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                     <HarnessBadge kind={t.harness} />
                     <strong style={{ color: 'var(--ink)', fontSize: 13.5 }}>{t.title}</strong>
                     <Badge tone={t.status === 'running' ? 'green' : t.status === 'waiting_approval' ? 'amber' : 'default'}>
@@ -1028,12 +1024,13 @@ export function ProjectDetailView({
                   padding: '10px 14px',
                   cursor: 'pointer',
                   display: 'flex',
+                  flexWrap: 'wrap',
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: 10,
                 }}
               >
-                <div style={{ display: 'grid', gap: 3, minWidth: 0 }}>
+                <div style={{ display: 'grid', gap: 3, minWidth: 0, flex: '1 1 180px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <HarnessBadge kind={ext.harness} />
                     <strong style={{ color: 'var(--ink)', fontSize: 13.5 }}>{ext.title}</strong>
@@ -1184,11 +1181,11 @@ export function ExternalSessionPreviewView({
   const messages: ExternalPreviewMessage[] = preview?.messages ?? [];
 
   return (
-    <div style={{ display: 'grid', gap: 14 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14 }}>
       {/* Header */}
-      <div className="cc-card" style={{ display: 'grid', gap: 10 }}>
+      <div className="cc-card" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 10 }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, minWidth: 0, flex: '1 1 220px' }}>
             <Button type="button" size="sm" variant="ghost" onClick={onBack}>
               ← 返回
             </Button>
@@ -1219,6 +1216,9 @@ export function ExternalSessionPreviewView({
                         padding: '1px 8px',
                         fontSize: 11.5,
                         cursor: 'pointer',
+                        maxWidth: '100%',
+                        overflowWrap: 'anywhere',
+                        textAlign: 'left',
                       }}
                     >
                       <FolderIcon size={12} />

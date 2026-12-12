@@ -2512,11 +2512,15 @@ export function WorkbenchPage({
               <span className={`v4-status-dot tone-${opts.statusTone}`} />
             )}
             <V5HarnessBadge harness={opts.harness} size="xs" />
-            {opts.repoLabel && <span className="v5-mob-meta mono">{opts.repoLabel}</span>}
+            {opts.repoLabel && (
+              <span className="v5-mob-meta mono">
+                <span>{opts.repoLabel}</span>
+              </span>
+            )}
             {opts.branchLabel && (
               <span className="v5-mob-meta mono">
-                <GitBranchIcon size={10} />
-                {opts.branchLabel}
+                <GitBranchIcon size={10} style={{ flexShrink: 0 }} />
+                <span>{opts.branchLabel}</span>
               </span>
             )}
           </span>
@@ -3081,7 +3085,7 @@ export function WorkbenchPage({
 
             {activeTask && worktreeProgressByTask[activeTask.id]?.requiresApproval && (
               <div className="v3-setup-gate-banner v3-security-surface" data-security-surface="true">
-                <span>
+                <span style={{ minWidth: 0, overflowWrap: 'anywhere', flex: '1 1 180px' }}>
                   {worktreeProgressByTask[activeTask.id].message}
                   {worktreeProgressByTask[activeTask.id].setupHash && (
                     <span className="mono" style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--quiet)' }}>
@@ -4075,7 +4079,19 @@ export function WorkbenchPage({
         >
           <div className="cc-lightbox-inner" onClick={(e) => e.stopPropagation()}>
             <div className="cc-lightbox-bar">
-              <span className="mono" style={{ fontSize: 12, color: 'var(--ink)' }}>
+              <span
+                className="mono"
+                style={{
+                  fontSize: 12,
+                  color: 'var(--ink)',
+                  flex: 1,
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+                title={lightbox.alt || '图片预览'}
+              >
                 {lightbox.alt || '图片预览'}
               </span>
               <button

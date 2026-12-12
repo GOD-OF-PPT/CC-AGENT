@@ -317,7 +317,10 @@ export function DharmaWoodenFishWidget({
 
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     const defaultMobileCollapsed =
-      typeof window !== 'undefined' && window.innerWidth <= 640;
+      typeof window !== 'undefined' &&
+      (window.innerWidth <= 860 ||
+        window.innerHeight <= 560 ||
+        Boolean(window.matchMedia?.('(pointer: coarse)')?.matches));
     return readStoredFlag(DHARMA_COLLAPSED_KEY, defaultMobileCollapsed);
   });
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readStoredFlag(DHARMA_SOUND_KEY, false));

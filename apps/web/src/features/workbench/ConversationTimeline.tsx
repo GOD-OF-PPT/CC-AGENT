@@ -1374,7 +1374,13 @@ function ToolStepRow({
           {inlineDiff && inlineDiff.length > 0 ? (
             <div className="v3-inline-diff">
               <div className="v3-inline-diff-bar">
-                <span className="mono">{meta?.filePath || 'diff'}</span>
+                <span
+                  className="mono"
+                  style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                  title={meta?.filePath || 'diff'}
+                >
+                  {meta?.filePath || 'diff'}
+                </span>
                 <button
                   type="button"
                   className="cc-mini-btn"

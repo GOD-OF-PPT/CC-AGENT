@@ -1,5 +1,6 @@
 import type { WorktreeMode } from '@cc-agent/protocol';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowUpIcon,
   CheckIcon,
@@ -69,6 +70,31 @@ export function UserMessageActions({
   const [disabledHint, setDisabledHint] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const rewindWrapRef = useRef<HTMLDivElement | null>(null);
+  const rewindPopRef = useRef<HTMLDivElement | null>(null);
+  const [popPos, setPopPos] = useState<{ left: number; top: number; openBelow: boolean } | null>(null);
+
+  useLayoutEffect(() => {
+    if ((!confirmOpen && !disabledHint) || !rewindWrapRef.current || typeof window === 'undefined') {
+      setPopPos(null);
+      return;
+    }
+    const update = () => {
+      if (!rewindWrapRef.current) return;
+      const rect = rewindWrapRef.current.getBoundingClientRect();
+      const popW = Math.min(280, window.innerWidth - 20);
+      const left = Math.max(10, Math.min(window.innerWidth - popW - 10, rect.right - popW));
+      const openBelow = rect.top < 200;
+      const top = openBelow ? Math.min(window.innerHeight - 160, rect.bottom + 6) : Math.max(10, rect.top - 6);
+      setPopPos({ left, top, openBelow });
+    };
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
+    };
+  }, [confirmOpen, disabledHint]);
 
   useEffect(() => {
     if (!confirmOpen) return;
@@ -79,7 +105,12 @@ export function UserMessageActions({
       }
     };
     const onPointerDown = (e: PointerEvent) => {
-      if (rewindWrapRef.current && !rewindWrapRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        rewindWrapRef.current &&
+        !rewindWrapRef.current.contains(target) &&
+        (!rewindPopRef.current || !rewindPopRef.current.contains(target))
+      ) {
         setConfirmOpen(false);
       }
     };
@@ -163,48 +194,82 @@ export function UserMessageActions({
           >
             <RewindIcon size={13} />
           </button>
-          {disabledHint && (
-            <div className="v3-rewind-confirm-pop v3-rewind-disabled-tip" role="status">
-              {disabledHint}
-            </div>
-          )}
-          {confirmOpen && targetCp && (
-            <div className="v3-rewind-confirm-pop" role="dialog" aria-label="确认从此消息回退重编">
-              <div className="v3-rewind-confirm-title">
-                回退至 #{targetCp.turnSeq}（{targetCp.label || '前置快照'}）并回填草稿？
-              </div>
-              {taskMode !== 'worktree' && (
-                <div className="v3-rewind-confirm-note">主目录直写模式仅支持回退对话，禁止回滚文件</div>
-              )}
-              <div className="v3-rewind-confirm-btns">
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  disabled={busy}
-                  onClick={() => void runRewind(false)}
-                >
-                  仅回退对话
-                </button>
-                <button
-                  type="button"
-                  className="cc-mini-btn v3-danger-mini"
-                  disabled={busy || taskMode !== 'worktree'}
-                  title={taskMode !== 'worktree' ? '主目录直写模式禁止回滚文件' : '同时恢复工作区文件至该检查点'}
-                  onClick={() => void runRewind(true)}
-                >
-                  对话 + 文件
-                </button>
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  disabled={busy}
-                  onClick={() => setConfirmOpen(false)}
-                >
-                  取消
-                </button>
-              </div>
-            </div>
-          )}
+          {disabledHint &&
+            typeof document !== 'undefined' &&
+            createPortal(
+              <div
+                ref={rewindPopRef}
+                className="v3-rewind-confirm-pop v3-rewind-disabled-tip is-fixed-portal"
+                role="status"
+                style={
+                  popPos
+                    ? {
+                        left: popPos.left,
+                        top: popPos.top,
+                        transform: popPos.openBelow ? undefined : 'translateY(-100%)',
+                      }
+                    : { visibility: 'hidden' }
+                }
+              >
+                {disabledHint}
+              </div>,
+              document.body,
+            )}
+          {confirmOpen &&
+            targetCp &&
+            typeof document !== 'undefined' &&
+            createPortal(
+              <div
+                ref={rewindPopRef}
+                className="v3-rewind-confirm-pop is-fixed-portal"
+                role="dialog"
+                aria-label="确认从此消息回退重编"
+                style={
+                  popPos
+                    ? {
+                        left: popPos.left,
+                        top: popPos.top,
+                        transform: popPos.openBelow ? undefined : 'translateY(-100%)',
+                      }
+                    : { visibility: 'hidden' }
+                }
+              >
+                <div className="v3-rewind-confirm-title">
+                  回退至 #{targetCp.turnSeq}（{targetCp.label || '前置快照'}）并回填草稿？
+                </div>
+                {taskMode !== 'worktree' && (
+                  <div className="v3-rewind-confirm-note">主目录直写模式仅支持回退对话，禁止回滚文件</div>
+                )}
+                <div className="v3-rewind-confirm-btns">
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    disabled={busy}
+                    onClick={() => void runRewind(false)}
+                  >
+                    仅回退对话
+                  </button>
+                  <button
+                    type="button"
+                    className="cc-mini-btn v3-danger-mini"
+                    disabled={busy || taskMode !== 'worktree'}
+                    title={taskMode !== 'worktree' ? '主目录直写模式禁止回滚文件' : '同时恢复工作区文件至该检查点'}
+                    onClick={() => void runRewind(true)}
+                  >
+                    对话 + 文件
+                  </button>
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    disabled={busy}
+                    onClick={() => setConfirmOpen(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>,
+              document.body,
+            )}
         </div>
       )}
     </div>

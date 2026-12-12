@@ -779,4 +779,48 @@ describe('iPhone Safari & mobile responsive layout', () => {
       root.unmount();
     });
   });
+
+  it('prevents systemic mobile popover clipping, z-index inversion, scroll-lock traps, and narrow grid overflows', () => {
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+    const dharmaCss = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8');
+    const newTaskSrc = fs.readFileSync(path.resolve(__dirname, '../../features/tasks/NewTaskModal.tsx'), 'utf8');
+    const dockSrc = fs.readFileSync(path.resolve(__dirname, '../../features/workbench/RightInspectorDock.tsx'), 'utf8');
+    const qTraySrc = fs.readFileSync(path.resolve(__dirname, '../../features/workbench/composer/DockedQuestionTray.tsx'), 'utf8');
+
+    // Theme preset popover anchors cleanly inside sidebar footer / mobile dock (no off-screen overflow)
+    expect(css).toMatch(/\.v4-rail-util-row,\s*\.v4-sidebar-footer-slot,\s*\.v5-mobile-icon-dock\s*\{[^}]*position:\s*relative/);
+    expect(css).toMatch(/\.v4-theme-preset-popover\s*\{[^}]*right:\s*0/);
+
+    // Mobile Control-Deck sheet sits below nested ModelPicker / BaseBranchPicker child sheets (119 < 124/125)
+    expect(css).toMatch(/\.v5-mobile-control-sheet\s*\{[^}]*z-index:\s*119/);
+    expect(css).toMatch(/\.v3-model-sheet-backdrop\.is-child-sheet\s*\{[^}]*z-index:\s*124/);
+    expect(css).toMatch(/\.v3-branch-popover\.is-mobile-sheet,\s*\.v3-stash-popover\.is-mobile-sheet\s*\{[^}]*z-index:\s*125 !important/);
+
+    // V5 mobile sheets & dock drill-down extend to coarse-pointer viewports >860px (Pro Max landscape / iPad)
+    expect(css).toContain('@media (max-width: 860px), (hover: none), (pointer: coarse)');
+    expect(css).toContain('@media (max-width: 920px), (hover: none), (pointer: coarse)');
+
+    // DockedQuestionTray does not double-subtract --kb-inset from --vvh and supports horizontal stepper swipe
+    expect(css).not.toContain('calc(var(--vvh, 100dvh) - var(--kb-inset, 0px) - 180px)');
+    expect(qTraySrc).toContain("horizontalScrollSelectors: ['.v3-q-stepper']");
+
+    // Fixed portals prevent timeline/composer clipping of rewind popover and context ring tooltip
+    expect(css).toContain('.v3-rewind-confirm-pop.is-fixed-portal');
+    expect(css).toContain('.v3-ctx-ring-popover.is-fixed-portal');
+
+    // NewTaskModal explicitly whitelists its scrollable body for touch-scroll guard
+    expect(newTaskSrc).toContain("verticalScrollSelectors: ['.v3-new-task-body']");
+
+    // RightInspectorDock switches to detail panel on mobile when requestedPreview opens a file
+    expect(dockSrc).toContain("setMobileFileView('detail');");
+
+    // Dharma sutra popover uses fixed mobile sheet on <=860px / short landscape and keeps fallback max-height
+    expect(dharmaCss).toContain('@media (max-width: 860px), (max-height: 560px)');
+    expect(dharmaCss).toContain('z-index: 30;');
+
+    // Responsive grid & badge wrap helpers exist
+    expect(css).toContain('.cc-wf-role-grid');
+    expect(css).toContain('.cc-explorer-split');
+    expect(css).toContain('.v3-channel-price-inputs');
+  });
 });

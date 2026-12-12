@@ -576,7 +576,7 @@ export function TerminalView({
           ))}
         </div>
 
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }} aria-label="终端快捷控制键">
+        <div className="v3-terminal-keys-row" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }} aria-label="终端快捷控制键">
           {MOBILE_KEYS.map((k) => (
             <Button
               key={k.label}

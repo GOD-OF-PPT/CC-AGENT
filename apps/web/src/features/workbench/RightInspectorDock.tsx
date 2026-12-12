@@ -278,6 +278,7 @@ export function RightInspectorDock({
 }: RightInspectorDockProps) {
   const [treeOpen, setTreeOpen] = useState(true);
   const [mobileFileView, setMobileFileView] = useState<'list' | 'detail'>('list');
+  const isMobileTouch = useIsMobileTouch(920);
   const [subPath, setSubPath] = useState('');
   const [rootPathLabel, setRootPathLabel] = useState('');
   const [entries, setEntries] = useState<ProjectFileEntry[]>([]);
@@ -601,7 +602,10 @@ export function RightInspectorDock({
   useEffect(() => {
     if (!requestedPreview?.path) return;
     onTabChange('files');
-    setTreeOpen(false);
+    setMobileFileView('detail');
+    if (!isMobileTouch) {
+      setTreeOpen(false);
+    }
     if (requestedPreview.line && requestedPreview.line > 0) {
       setRenderMd(false);
       setPendingScrollLine(requestedPreview.line);
@@ -610,7 +614,7 @@ export function RightInspectorDock({
     }
     void loadFile(requestedPreview.path);
     onClearRequestedPreview?.();
-  }, [requestedPreview, loadFile, onTabChange, onClearRequestedPreview]);
+  }, [requestedPreview, loadFile, onTabChange, onClearRequestedPreview, isMobileTouch]);
 
   // Scroll & highlight target line once file content finishes loading
   useEffect(() => {
@@ -954,7 +958,6 @@ export function RightInspectorDock({
     [diffFiles, hideNoiseFiles],
   );
 
-  const isMobileTouch = useIsMobileTouch(920);
   const deleteNoteConfirm = useKeyedConfirmArm(3500);
 
   const handleCodeLineClick = (lineNum: number, shiftKey: boolean) => {
@@ -1442,10 +1445,12 @@ export function RightInspectorDock({
                             <button
                               type="button"
                               className="cc-mini-btn"
+                              style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
                               onClick={() => {
                                 const clean = selectedFile.replace(/\\/g, '/');
                                 const base = clean.slice(clean.lastIndexOf('/') + 1);
                                 setTreeOpen(true);
+                                setMobileFileView('list');
                                 setFileFilter(base);
                               }}
                             >
@@ -1782,7 +1787,7 @@ export function RightInspectorDock({
                   </div>
                   <input
                     className="cc-input"
-                    style={{ height: 30, fontSize: 12 }}
+                    style={{ minHeight: 30, fontSize: 12 }}
                     value={commitMessage}
                     onChange={(e) => setCommitMessage(e.target.value)}
                     placeholder={`feat: ${activeTask.title}（留空则自动生成提交说明）`}
@@ -1812,7 +1817,7 @@ export function RightInspectorDock({
                   </div>
                   <input
                     className="cc-input"
-                    style={{ height: 30, fontSize: 12 }}
+                    style={{ minHeight: 30, fontSize: 12 }}
                     value={prTitle}
                     onChange={(e) => setPrTitle(e.target.value)}
                     placeholder="PR 标题"
@@ -2331,10 +2336,10 @@ export function RightInspectorDock({
               </div>
 
               {rulesSyncDiff && (
-                <div className="cc-card" style={{ padding: 10, display: 'grid', gap: 6, borderColor: 'var(--blueborder)' }}>
+                <div className="cc-card" style={{ padding: 10, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 6, borderColor: 'var(--blueborder)' }}>
                   <strong style={{ fontSize: 12, color: 'var(--ink)' }}>AGENTS.md → CLAUDE.md Diff 预览</strong>
                   {rulesSyncDiff.files.map((f) => (
-                    <div key={f.targetFile}>
+                    <div key={f.targetFile} style={{ minWidth: 0 }}>
                       <div className="mono" style={{ fontSize: 11, color: 'var(--blue)' }}>
                         {f.targetFile} ({f.changed ? '有变更' : '已一致'})
                       </div>
@@ -2388,6 +2393,7 @@ export function RightInspectorDock({
                         className="cc-md-file-chip mono"
                         onClick={() => {
                           onTabChange('files');
+                          setMobileFileView('detail');
                           void loadFile(art.filePath!);
                         }}
                       >
@@ -2460,17 +2466,17 @@ export function RightInspectorDock({
                       }}
                       onClick={() => onSelectTask(sub.id)}
                     >
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0 }}>
                           <HarnessBadge kind={sub.harness} />
                           {sub.role && <Badge tone="purple">{sub.role}</Badge>}
-                          <span style={{ fontSize: 12.5, color: 'var(--ink)' }}>{sub.title}</span>
+                          <span style={{ fontSize: 12.5, color: 'var(--ink)', overflowWrap: 'anywhere' }}>{sub.title}</span>
                         </div>
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)', overflowWrap: 'anywhere' }}>
                           {sub.status} · {sub.model}
                         </span>
                       </div>
-                      <span style={{ color: 'var(--blue)', fontSize: 12 }}>进入 →</span>
+                      <span style={{ color: 'var(--blue)', fontSize: 12, flexShrink: 0, whiteSpace: 'nowrap' }}>进入 →</span>
                     </button>
                   ))
                 )}
@@ -2521,11 +2527,11 @@ export function RightInspectorDock({
             </div>
 
             {targetHost && (
-              <div className="cc-card" style={{ padding: 12, display: 'grid', gap: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div className="cc-card" style={{ padding: 12, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '4px 8px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                     <StatusDot status={targetHost.online ? 'online' : 'offline'} />
-                    <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>{targetHost.name}</strong>
+                    <strong style={{ fontSize: 12.5, color: 'var(--ink)', overflowWrap: 'anywhere' }}>{targetHost.name}</strong>
                   </div>
                   <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
                     {targetHost.os}/{targetHost.arch} · v{targetHost.version}

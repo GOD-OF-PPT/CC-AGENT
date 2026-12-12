@@ -740,7 +740,7 @@ export function ModelPicker({
               <>
                 <div
                   ref={backdropRef}
-                  className="v3-model-sheet-backdrop"
+                  className="v3-model-sheet-backdrop is-child-sheet"
                   aria-hidden="true"
                   onClick={() => onOpenChange(false)}
                 />

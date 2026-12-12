@@ -256,16 +256,16 @@ export function DiffReviewView({ task, comments, onRefresh, onBack }: DiffReview
   }
 
   return (
-    <div style={{ display: 'grid', gap: 14 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14, minWidth: 0 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ minWidth: 0, flex: '1 1 200px' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
             {onBack && (
               <Button type="button" size="sm" onClick={onBack}>
                 ← 返回工作台
               </Button>
             )}
-            <strong style={{ color: 'var(--ink)', fontSize: 16 }}>Diff 审查：{task.title}</strong>
+            <strong style={{ color: 'var(--ink)', fontSize: 16, overflowWrap: 'anywhere' }}>Diff 审查：{task.title}</strong>
           </div>
           <div style={{ fontSize: 12, color: 'var(--dim)', marginTop: 3 }} className="mono">
             {task.branchName || 'main'} → {task.baseBranch} · {files.length} 个文件 ·{' '}
@@ -311,16 +311,16 @@ export function DiffReviewView({ task, comments, onRefresh, onBack }: DiffReview
       ) : (
         <div className="cc-review-grid">
           <Card title={`变更文件 (${files.length})`} className="cc-review-tree">
-            <div style={{ display: 'grid', gap: 4 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 4, minWidth: 0 }}>
               {files.map((f, idx) => (
                 <button
                   key={f.path}
                   type="button"
                   className={`cc-nav-item ${idx === selectedIdx ? 'active' : ''}`}
                   onClick={() => setSelectedIdx(idx)}
-                  style={{ justifyContent: 'space-between' }}
+                  style={{ justifyContent: 'space-between', minWidth: 0 }}
                 >
-                  <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
+                  <span className="mono" style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
                     {f.path}
                   </span>
                   <span className="mono" style={{ fontSize: 11, flexShrink: 0 }}>
@@ -338,10 +338,23 @@ export function DiffReviewView({ task, comments, onRefresh, onBack }: DiffReview
             action={activeFile ? <Badge>{activeFile.status}</Badge> : null}
           >
             {activeFile && (
-              <div className="cc-diff-table" style={mode === 'split' ? { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1, background: 'var(--hair)' } : undefined}>
+              <div
+                className="cc-diff-table"
+                style={
+                  mode === 'split'
+                    ? {
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(2, minmax(260px, 1fr))',
+                        gap: 1,
+                        background: 'var(--hair)',
+                        overflowX: 'auto',
+                      }
+                    : undefined
+                }
+              >
                 {mode === 'split' ? (
                   <>
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       {activeFile.lines
                         .filter((l) => l.kind !== 'add')
                         .map((line, i) => {

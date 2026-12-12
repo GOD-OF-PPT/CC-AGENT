@@ -241,30 +241,30 @@ export function SettingsModal({
                         {wtBusy ? (
                           <span style={{ fontSize: 12, color: 'var(--dim)' }}>正在从宿主机探测 Worktree 配置…</span>
                         ) : wtConfig ? (
-                          <div style={{ display: 'grid', gap: 5, fontSize: 12, width: '100%' }}>
+                          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 5, fontSize: 12, width: '100%', minWidth: 0, overflowWrap: 'anywhere' }}>
                             <div>
                               <span style={{ color: 'var(--dim)' }}>命中配置源：</span>
                               <span className="mono">{wtConfig.configSource || '（未配置，使用默认干净 Worktree）'}</span>
                             </div>
-                            {wtConfig.sharedDirectories.length > 0 && (
+                            {(wtConfig.sharedDirectories ?? []).length > 0 && (
                               <div>
                                 <span style={{ color: 'var(--dim)' }}>共享目录：</span>
-                                <span className="mono">{wtConfig.sharedDirectories.join(', ')}</span>
+                                <span className="mono">{(wtConfig.sharedDirectories ?? []).join(', ')}</span>
                               </div>
                             )}
-                            {wtConfig.includePatterns.length > 0 && (
+                            {(wtConfig.includePatterns ?? []).length > 0 && (
                               <div>
                                 <span style={{ color: 'var(--dim)' }}>私有复制 (.worktreeinclude)：</span>
-                                <span className="mono">{wtConfig.includePatterns.join(', ')}</span>
+                                <span className="mono">{(wtConfig.includePatterns ?? []).join(', ')}</span>
                               </div>
                             )}
-                            {wtConfig.setupCommands.length > 0 && (
-                              <div style={{ display: 'grid', gap: 4 }}>
+                            {(wtConfig.setupCommands ?? []).length > 0 && (
+                              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 4, minWidth: 0 }}>
                                 <div>
                                   <span style={{ color: 'var(--dim)' }}>Setup 脚本：</span>
-                                  <code className="mono">{wtConfig.setupCommands.join(' && ')}</code>
+                                  <code className="mono">{(wtConfig.setupCommands ?? []).join(' && ')}</code>
                                 </div>
-                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                                   <span className="mono" style={{ fontSize: 10.5, color: wtConfig.setupApproved ? 'var(--green)' : 'var(--amber)' }}>
                                     SHA-256 {(wtConfig.setupHash || '').slice(0, 14)}… · {wtConfig.setupApproved ? '已批准' : '待人工批准'}
                                   </span>
@@ -465,21 +465,21 @@ export function SettingsModal({
                           当前：{theme === 'dark' ? activePresetDef.darkLabel : activePresetDef.lightLabel} · 切换
                         </Button>
                       </div>
-                      <div className="v3-settings-row">
+                      <div className="v3-settings-row v3-kbd-only">
                         <div>
                           <div style={{ fontWeight: 500, color: 'var(--ink)' }}>全局跳转与搜索</div>
                           <div style={{ fontSize: 12, color: 'var(--quiet)' }}>冻结优先序，支持 ⌘1–6 秒切会话</div>
                         </div>
                         <span className="v3-kbd">⌘J / ⌘K</span>
                       </div>
-                      <div className="v3-settings-row">
+                      <div className="v3-settings-row v3-kbd-only">
                         <div>
                           <div style={{ fontWeight: 500, color: 'var(--ink)' }}>独立设置弹窗</div>
                           <div style={{ fontSize: 12, color: 'var(--quiet)' }}>任意页面呼出设置与宿主机控制</div>
                         </div>
                         <span className="v3-kbd">⌘,</span>
                       </div>
-                      <div className="v3-settings-row">
+                      <div className="v3-settings-row v3-kbd-only">
                         <div>
                           <div style={{ fontWeight: 500, color: 'var(--ink)' }}>撤销结案 / 置顶</div>
                           <div style={{ fontSize: 12, color: 'var(--quiet)' }}>操作后 5 秒内一键撤回</div>

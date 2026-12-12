@@ -226,7 +226,7 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
               <>
                 <div
                   ref={backdropRef}
-                  className="v3-model-sheet-backdrop"
+                  className="v3-model-sheet-backdrop is-child-sheet"
                   aria-hidden="true"
                   onClick={() => setOpen(false)}
                 />

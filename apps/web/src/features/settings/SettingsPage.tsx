@@ -204,9 +204,9 @@ export function SettingsPage({
   const loginFactorCount = credentials.filter((c) => c.kind === 'passkey' || c.kind === 'totp').length;
 
   return (
-    <div style={{ display: 'grid', gap: 16, maxWidth: 1120 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-        <div>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16, maxWidth: 1120 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+        <div style={{ minWidth: 0, flex: '1 1 200px' }}>
           <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>设置与安全中心</h1>
           <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
             管理宿主机配对、默认代码仓库根目录、Passkey 凭证、免打扰时段与只读审计日志
@@ -452,7 +452,7 @@ export function SettingsPage({
                 }}
               >
                 <div style={{ minWidth: 0, flex: '1 1 160px' }}>
-                  <div style={{ color: 'var(--ink)', fontWeight: 500 }}>
+                  <div style={{ color: 'var(--ink)', fontWeight: 500, overflowWrap: 'anywhere' }}>
                     {cr.label}{' '}
                     <Badge tone={cr.kind === 'passkey' ? 'blue' : 'default'}>{cr.kind}</Badge>
                   </div>

@@ -126,11 +126,11 @@ export function MermaidBlock({
   return (
     <div className="cc-md-codewrap v3-mermaid-wrap">
       <div className="cc-md-codebar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 8px', minWidth: 0 }}>
           <span className="mono">mermaid</span>
           {error && <span className="v3-mermaid-err-pill">渲染失败 · 已回退源码</span>}
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           {svg && mode === 'diagram' && onZoomImage && (
             <button
               type="button"

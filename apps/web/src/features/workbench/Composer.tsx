@@ -572,6 +572,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const stashPopoverRef = useRef<HTMLDivElement | null>(null);
   const stashBackdropRef = useRef<HTMLDivElement | null>(null);
   const overflowPopoverRef = useRef<HTMLDivElement | null>(null);
+  const overflowBackdropRef = useRef<HTMLDivElement | null>(null);
   const completionPopoverRef = useRef<HTMLDivElement | null>(null);
   const contextConfirmTimerRef = useRef<number | null>(null);
 
@@ -746,6 +747,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   // Close narrow overflow popover/sheet on outside pointerdown or Escape (iOS Safari compatible)
   useEffect(() => {
     if (!overflowOpen) return;
+    if (isMobileTouch && typeof document !== 'undefined') {
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      document.body.classList.add('v3-model-sheet-open');
+    }
     const onDown = (e: PointerEvent) => {
       const target = e.target as Element | null;
       if (overflowPopoverRef.current && target && overflowPopoverRef.current.contains(target)) {
@@ -755,7 +762,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         return;
       }
       // Keep overflow open if user is interacting with a portaled mobile child sheet (e.g. BaseBranchPicker)
-      if (target?.closest('.v3-branch-popover.is-mobile-sheet, .v5-composer-deck-sheet')) {
+      if (
+        target?.closest(
+          '.v3-branch-popover.is-mobile-sheet, .v3-model-popover.is-mobile-sheet, .v3-stash-popover.is-mobile-sheet, .v3-model-sheet-backdrop.is-child-sheet, .v5-composer-deck-sheet',
+        )
+      ) {
         return;
       }
       setOverflowOpen(false);
@@ -765,6 +776,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     };
     document.addEventListener('pointerdown', onDown);
     window.addEventListener('keydown', onKey);
+    const detachBackdrop =
+      isMobileTouch && overflowBackdropRef.current
+        ? attachBackdropTouchLock(overflowBackdropRef.current)
+        : undefined;
     const detachTouch = overflowPopoverRef.current
       ? attachTouchScrollGuard(overflowPopoverRef.current, {
           verticalScrollSelectors: ['.v3-stash-popover-list', '.v3-branch-list'],
@@ -774,9 +789,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     return () => {
       document.removeEventListener('pointerdown', onDown);
       window.removeEventListener('keydown', onKey);
+      detachBackdrop?.();
       detachTouch?.();
+      if (isMobileTouch && typeof document !== 'undefined') {
+        document.body.classList.remove('v3-model-sheet-open');
+      }
     };
-  }, [overflowOpen]);
+  }, [overflowOpen, isMobileTouch]);
 
   // Keep caretPos within bounds if prompt changes externally (e.g. thread switch / rewind / clear)
   useEffect(() => {
@@ -2313,10 +2332,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {/* Multi-slot Stashed Draft Quick-Restore Pill (`Cmd+S` restore) */}
       {stashes.length > 0 && !prompt.trim() && chips.length === 0 && (
         <div className="v3-stash-pill">
-          <span className="v3-stash-label">
-            <ArchiveIcon size={12} /> 已暂存 {stashes.length} 条草稿（最新：{stashes[0]!.prompt.slice(0, 38)}
-            {stashes[0]!.prompt.length > 38 ? '…' : ''}
-            {stashes[0]!.chips.length > 0 ? ` · ${stashes[0]!.chips.length} 引用` : ''}）
+          <span className="v3-stash-label" style={{ minWidth: 0, flex: '1 1 160px' }}>
+            <ArchiveIcon size={12} style={{ flexShrink: 0 }} />
+            <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              已暂存 {stashes.length} 条草稿（最新：{stashes[0]!.prompt.slice(0, 38)}
+              {stashes[0]!.prompt.length > 38 ? '…' : ''}
+              {stashes[0]!.chips.length > 0 ? ` · ${stashes[0]!.chips.length} 引用` : ''}）
+            </span>
           </span>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button type="button" className="cc-mini-btn" onClick={toggleDraftStash}>
@@ -2554,7 +2576,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         onPaste={handlePaste}
         onKeyDown={handleComposerKeyDown}
         placeholder={
-          isNarrowBar
+          isNarrowBar || isMobileTouch
             ? isRunning && !pendingCrossHarness
               ? 'AI 正在运行：输入排队或纠偏指令…'
               : composerMode === 'external'
@@ -2598,7 +2620,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             onSelectModel={handleModelPickerSelect}
           />
 
-          {!isNarrowBar && secondaryControls}
+          {!(isNarrowBar || isMobileTouch) && secondaryControls}
 
           {/* File Attach (always directly accessible) */}
           <input
@@ -2767,6 +2789,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         createPortal(
           <>
             <div
+              ref={overflowBackdropRef}
               className="v3-model-sheet-backdrop"
               aria-hidden="true"
               onClick={() => setOverflowOpen(false)}
@@ -2933,14 +2956,39 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 {composerMode === 'task' && contextUsage ? (
                   <div className="v5-deck-tile">
                     <span className="v5-deck-left">
-                      <ContextUsageRing
-                        usage={contextUsage}
-                        busy={busy}
-                        onCompact={onResetContext ? () => void onResetContext('compact') : undefined}
-                      />
+                      <span
+                        className="v5-deck-ic-box"
+                        style={
+                          contextUsage.isWarning
+                            ? { color: 'var(--amber)', borderColor: 'var(--amberline)' }
+                            : undefined
+                        }
+                        aria-hidden="true"
+                      >
+                        <svg width="18" height="18" viewBox="0 0 18 18">
+                          <circle cx="9" cy="9" r="6.5" fill="none" stroke="var(--line)" strokeWidth="2.2" />
+                          <circle
+                            cx="9"
+                            cy="9"
+                            r="6.5"
+                            fill="none"
+                            stroke={contextUsage.isWarning ? 'var(--amber)' : 'currentColor'}
+                            strokeWidth="2.2"
+                            strokeDasharray={2 * Math.PI * 6.5}
+                            strokeDashoffset={
+                              2 * Math.PI * 6.5 * (1 - Math.max(0.02, Math.min(100, contextUsage.percent ?? 0) / 100))
+                            }
+                            strokeLinecap="round"
+                            transform="rotate(-90 9 9)"
+                          />
+                        </svg>
+                      </span>
                       <span className="v5-deck-txt">
                         <strong className="v5-deck-val">上下文</strong>
-                        <span className="v5-deck-sub mono">{Math.round(contextUsage.percent ?? 0)}%</span>
+                        <span className="v5-deck-sub mono">
+                          {Math.round(contextUsage.percent ?? 0)}%
+                          {contextUsage.isWarning ? ' · 建议压缩' : ''}
+                        </span>
                       </span>
                     </span>
                     {onResetContext && (

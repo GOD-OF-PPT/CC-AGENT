@@ -14,7 +14,7 @@ export function AddToHomeScreenGuide() {
   const currentUrl = typeof window !== 'undefined' ? window.location.origin : '';
 
   return (
-    <div style={{ display: 'grid', gap: 16, maxWidth: 720 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16, maxWidth: 720 }}>
       <div>
         <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>添加到 iOS 主屏幕 (PWA)</h1>
         <p style={{ margin: '3px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
@@ -38,8 +38,8 @@ export function AddToHomeScreenGuide() {
         <ol style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 12, color: 'var(--text)' }}>
           <li>
             <strong style={{ color: 'var(--ink)' }}>用 iPhone Safari 打开控制台地址</strong>
-            <div style={{ marginTop: 6, display: 'flex', gap: 8, alignItems: 'center' }}>
-              <div className="cc-code-block" style={{ flex: 1 }}>
+            <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <div className="cc-code-block" style={{ flex: '1 1 180px', minWidth: 0, overflowWrap: 'anywhere' }}>
                 {currentUrl}
               </div>
               <Button

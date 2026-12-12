@@ -1088,7 +1088,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <input
                         className="cc-input mono"
-                        style={{ maxWidth: 260, height: 30, fontSize: 12 }}
+                        style={{ flex: '1 1 180px', maxWidth: 260, minWidth: 0, minHeight: 32, fontSize: 12 }}
                         value={discoveredFilter}
                         onChange={(e) => setDiscoveredFilter(e.target.value)}
                         placeholder={`筛选发现的 ${probeDiscoveredModels.length} 个模型…`}
@@ -1112,8 +1112,10 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                             className={`cc-mini-btn mono ${added ? 'active' : ''}`}
                             onClick={() => importDiscoveredModel(m.id, m.displayName)}
                           >
-                            {added ? '✓ ' : '+ '}
-                            {m.id}
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
+                              {added ? '✓ ' : '+ '}
+                              {m.id}
+                            </span>
                           </button>
                         );
                       })}
@@ -1129,10 +1131,10 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
             <div className="cc-label" style={{ marginBottom: 6 }}>
               可用模型列表（点击「默认」设定该渠道首选模型，可选填百万 Token 单价用于软预算估算）
             </div>
-            <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 8, minWidth: 0 }}>
               <input
                 className="cc-input mono"
-                style={{ flex: 1 }}
+                style={{ flex: '1 1 180px', minWidth: 0 }}
                 value={manualModelInput}
                 onChange={(e) => setManualModelInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -1165,7 +1167,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                     >
                       {m.isDefault ? '★ 默认' : '设为默认'}
                     </button>
-                    <code className="mono" style={{ fontSize: 12, color: 'var(--ink)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    <code className="mono" style={{ fontSize: 12, color: 'var(--ink)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {m.id}
                     </code>
                     <div className="v3-channel-price-inputs">
@@ -1321,7 +1323,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                       onChange={(e) => setBudgetWarnPercent(e.target.value)}
                     />
                   </label>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5, paddingTop: 16 }}>
+                  <label className="v3-channel-checkbox-field" style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5, paddingTop: 16 }}>
                     <input
                       type="checkbox"
                       checked={budgetAutoSwitch}
