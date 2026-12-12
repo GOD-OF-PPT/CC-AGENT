@@ -77,7 +77,55 @@ func TestPrepareLaunchCodexAndDroidZeroPlaintextSecrets(t *testing.T) {
 	if codexLaunch.BridgeURL == "" {
 		t.Fatalf("expected loopback bridge started for chat_completions on codex")
 	}
+	for _, wantFlag := range []string{
+		`features.apps=false`,
+		`features.memories=false`,
+		`web_search="disabled"`,
+	} {
+		if !strings.Contains(joinedArgs, wantFlag) {
+			t.Fatalf("expected Codex custom channel ExtraArgs to contain %q, got: %s", wantFlag, joinedArgs)
+		}
+	}
 	_ = codexLaunch.Close()
+
+	// 1b. Codex direct openai_responses channel (e.g. Ninfer/Qwen) -> no bridge, still disables OpenAI cloud apps/memories/web_search
+	directCodex, err := PrepareLaunch(protocol.HarnessKindCodex, "qwen4-heretic-ud-iq4-xs-v2", &protocol.RuntimeChannelConfig{
+		ChannelId:    "ch_qwen_resp",
+		Slug:         "qwen",
+		Name:         "qwen",
+		WireProtocol: protocol.ChannelWireProtocolOpenaiResponses,
+		AuthMode:     protocol.ChannelAuthModeBearer,
+		BaseUrl:      "https://ninfer.example.com/v1",
+		ApiKey:       secret,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch direct codex: %v", err)
+	}
+	if directCodex.BridgeURL != "" {
+		t.Fatalf("expected direct openai_responses channel without custom headers to bypass bridge, got %s", directCodex.BridgeURL)
+	}
+	directArgs := strings.Join(directCodex.ExtraArgs, " ")
+	for _, wantFlag := range []string{
+		`model_provider="cc_ch"`,
+		`features.apps=false`,
+		`features.memories=false`,
+		`web_search="disabled"`,
+	} {
+		if !strings.Contains(directArgs, wantFlag) {
+			t.Fatalf("expected direct Codex custom channel ExtraArgs to contain %q, got: %s", wantFlag, directArgs)
+		}
+	}
+	_ = directCodex.Close()
+
+	// 1c. Official Codex (nil channel) -> keeps default OpenAI apps/memories untouched
+	officialCodex, err := PrepareLaunch(protocol.HarnessKindCodex, "gpt-6.2-sol", nil)
+	if err != nil {
+		t.Fatalf("PrepareLaunch official codex: %v", err)
+	}
+	if len(officialCodex.ExtraArgs) != 0 {
+		t.Fatalf("expected official Codex launch to have no ExtraArgs, got: %v", officialCodex.ExtraArgs)
+	}
+	_ = officialCodex.Close()
 
 	// 2. Droid -> writes 0600 temp settings referencing ${CC_AGENT_CHANNEL_API_KEY} (no raw secret on disk) and deletes on Close()
 	droidLaunch, err := PrepareLaunch(protocol.HarnessKindDroid, "qwen3-coder-plus", &protocol.RuntimeChannelConfig{

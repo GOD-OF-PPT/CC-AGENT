@@ -207,6 +207,18 @@ func PrepareLaunch(
 			"-c", fmt.Sprintf("model_providers.cc_ch.base_url=%s", tomlQuote(targetBaseURL)),
 			"-c", `model_providers.cc_ch.env_key="CC_AGENT_CHANNEL_API_KEY"`,
 			"-c", `model_providers.cc_ch.wire_api="responses"`,
+			// Disable OpenAI-only cloud features on third-party custom channels:
+			// 1) features.apps=false prevents Codex from inlining hundreds of ChatGPT Cloud App
+			//    Connector schemas (mcp__codex_apps__*, ~950KB / ~370k tokens) on non-OpenAI models
+			//    that lack OpenAI's server-side deferred tool search, which otherwise blows past
+			//    engine max_context (e.g. 393,216) and triggers immediate compaction loops.
+			// 2) features.memories=false prevents background Memory Writing Agents from firing
+			//    unsolicited requests with hardcoded OpenAI model IDs (gpt-6-*) at 3P endpoints
+			//    and avoids injecting OpenAI-account memories into unrelated 3P sessions.
+			// 3) web_search="disabled" drops OpenAI's server-side built-in web_search tool.
+			"-c", "features.apps=false",
+			"-c", "features.memories=false",
+			"-c", `web_search="disabled"`,
 		}
 		return out, nil
 
