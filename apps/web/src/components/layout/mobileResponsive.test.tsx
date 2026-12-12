@@ -540,4 +540,133 @@ describe('iPhone Safari & mobile responsive layout', () => {
     });
     branchesSpy.mockRestore();
   });
+
+  it('keeps sidebar Restart chip compact on mobile with isolated touch handling and drawer auto-close', async () => {
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+
+    // Restart chip must NOT be stretched to 44px tall inside the 16px sidebar sub-row;
+    // instead it renders at 24px visually with an invisible ::after touch hit cushion
+    expect(css).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.v3-restart-chip:hover:not\(:disabled\)/);
+    expect(css).toMatch(/\.v3-restart-chip \{\s*height: 24px !important;\s*min-height: 24px !important;/);
+    expect(css).toMatch(/\.v3-restart-chip::after \{\s*content: '';\s*position: absolute;/);
+    expect(css).toContain('.v3-restart-chip:active:not(:disabled)');
+
+    const onSelectSession = vi.fn();
+    let resolveRestart: (() => void) | null = null;
+    const onRestartThread = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRestart = resolve;
+        }),
+    );
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <AppShell
+          user={{
+            id: 'u1',
+            username: 'gordon',
+            displayName: 'Gordon',
+            preferences: {
+              theme: 'light',
+              defaultCloneRootWindows: 'E:/githome',
+              defaultCloneRootMac: '~/githome',
+              dndEnabled: false,
+              dndStart: '23:00',
+              dndEnd: '08:00',
+            },
+            createdAt: new Date().toISOString(),
+          }}
+          theme="light"
+          themePreset="song_zen"
+          wsSnapshot={{ connected: true, phase: 'connected', rttMs: 42, attempt: 0, degraded: false }}
+          hosts={[]}
+          projects={[]}
+          unifiedSessions={[
+            {
+              key: 'task:t-failed',
+              kind: 'task',
+              id: 't-failed',
+              hostId: 'h1',
+              harness: 'codex',
+              title: 'Failed Codex task',
+              subtitle: 'cc-agent',
+              projectId: null,
+              projectLabel: 'cc-agent',
+              status: 'failed',
+              activeWriting: false,
+              pinned: false,
+              pinOrder: 0,
+              unread: false,
+              lifecycleState: 'active',
+              snoozedUntil: null,
+              updatedAt: new Date().toISOString(),
+              originKind: 'managed',
+            },
+          ]}
+          pendingApprovalCount={0}
+          selectedHostId={null}
+          selection={{ kind: 'new', projectId: null }}
+          onSelectHost={vi.fn()}
+          onSelectSession={onSelectSession}
+          onRestartThread={onRestartThread}
+          onTogglePin={vi.fn()}
+          onToggleSettle={vi.fn()}
+          onOpenNewTask={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenJumpPalette={vi.fn()}
+          onOpenSecondaryView={vi.fn()}
+          onProbeOrReconnect={vi.fn()}
+          onToggleTheme={vi.fn()}
+          onLogout={vi.fn()}
+        >
+          <div>workspace</div>
+        </AppShell>,
+      );
+    });
+
+    const expandBtn = container.querySelector('button[aria-label="展开左侧会话轨"]') as HTMLButtonElement;
+    act(() => {
+      expandBtn.click();
+    });
+    const sidebar = container.querySelector('aside.v3-sidebar') as HTMLElement;
+    expect(sidebar.className).not.toContain('collapsed');
+
+    const restartBtn = container.querySelector('.v3-restart-chip') as HTMLButtonElement;
+    expect(restartBtn).toBeTruthy();
+    expect(restartBtn.textContent).toBe('Restart');
+
+    // Touching Restart must not bubble into parent row long-press or select-row
+    act(() => {
+      restartBtn.dispatchEvent(new Event('touchstart', { bubbles: true }));
+      restartBtn.click();
+    });
+
+    expect(onRestartThread).toHaveBeenCalledTimes(1);
+    expect(onSelectSession).not.toHaveBeenCalled();
+    expect(sidebar.className).toContain('collapsed');
+    expect(restartBtn.disabled).toBe(true);
+    expect(restartBtn.textContent).toBe('Restart…');
+
+    // Second rapid tap while in flight is ignored
+    act(() => {
+      restartBtn.click();
+    });
+    expect(onRestartThread).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveRestart?.();
+      await Promise.resolve();
+    });
+    expect(restartBtn.disabled).toBe(false);
+    expect(restartBtn.textContent).toBe('Restart');
+
+    act(() => {
+      root.unmount();
+    });
+  });
 });

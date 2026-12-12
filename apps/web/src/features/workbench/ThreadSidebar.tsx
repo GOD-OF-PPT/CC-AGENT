@@ -80,7 +80,7 @@ export interface ThreadSidebarProps {
   onSnoozeSession?: (item: UnifiedSessionItem, untilMs: number | null) => void;
   onBatchSettleCompleted?: (items: UnifiedSessionItem[]) => void;
   onDropFilesOnSession?: (item: UnifiedSessionItem, files: File[]) => void;
-  onRestartThread?: (item: UnifiedSessionItem) => void;
+  onRestartThread?: (item: UnifiedSessionItem) => void | Promise<void>;
   onDiscoverProjects?: () => void;
   onProjectCreated?: (project: ProjectItem) => void;
   onOpenNewTask?: () => void;
@@ -151,6 +151,7 @@ export function ThreadSidebar({
   const [pressureOpen, setPressureOpen] = useState(false);
   const [pressureDismissedUntil, setPressureDismissedUntil] = useState(0);
   const [actionSheetItem, setActionSheetItem] = useState<UnifiedSessionItem | null>(null);
+  const [restartingKey, setRestartingKey] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const actionSheetBackdropRef = useRef<HTMLDivElement | null>(null);
@@ -611,12 +612,25 @@ export function ThreadSidebar({
               <button
                 type="button"
                 className="v3-restart-chip"
+                disabled={restartingKey === item.key}
+                aria-label={`重启并恢复会话「${item.title}」`}
+                onTouchStart={(e) => {
+                  e.stopPropagation();
+                  cancelRowLongPress();
+                }}
+                onTouchEnd={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onRestartThread(item);
+                  if (restartingKey === item.key) return;
+                  setRestartingKey(item.key);
+                  onCloseMobileDrawer?.();
+                  void Promise.resolve(onRestartThread(item)).finally(() => {
+                    setRestartingKey((cur) => (cur === item.key ? null : cur));
+                  });
                 }}
               >
-                Restart
+                {restartingKey === item.key ? 'Restart…' : 'Restart'}
               </button>
             )}
           </div>
@@ -641,6 +655,11 @@ export function ThreadSidebar({
               className="v3-thread-touch-more-btn"
               aria-label={`操作会话「${item.title}」`}
               title="会话操作（重命名 / 置顶 / 延后 / 结案）"
+              onTouchStart={(e) => {
+                e.stopPropagation();
+                cancelRowLongPress();
+              }}
+              onTouchEnd={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
                 setActionSheetItem(item);

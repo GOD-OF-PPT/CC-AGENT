@@ -3492,10 +3492,13 @@ pre,
   margin-top: 2px;
   font-size: 11px;
   color: var(--quiet);
-  overflow: hidden;
+  min-width: 0;
+  overflow: visible;
 }
 
 .v3-thread-project {
+  flex: 1 1 0;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3514,19 +3517,36 @@ pre,
 }
 
 .v3-restart-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  font-family: var(--font-sans);
   font-size: 10px;
-  padding: 1px 6px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 0 6px;
   border-radius: 4px;
   border: 1px solid var(--line-strong);
   background: var(--bg);
   color: var(--dim);
+  white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
+  transition: background 100ms, color 100ms, border-color 100ms;
 }
 
-.v3-restart-chip:hover {
-  color: var(--ink);
-  background: var(--raised);
+@media (hover: hover) and (pointer: fine) {
+  .v3-restart-chip:hover:not(:disabled) {
+    color: var(--ink);
+    background: var(--raised);
+  }
+}
+
+.v3-restart-chip:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .v3-thread-actions {
@@ -14286,13 +14306,32 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   .v3-model-row,
   .v4-kanban-filter-chip,
   .v3-settings-nav button,
-  .v3-restart-chip,
   .v3-jump-mode-chip,
   .v4-sidebar-more-btn,
   .cc-segment button {
     min-height: 44px !important;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Keep inline Restart chip visually proportionate to the sidebar metadata sub-row
+     while giving it an invisible 44px vertical touch cushion via ::after */
+  .v3-restart-chip {
+    height: 24px !important;
+    min-height: 24px !important;
+    padding: 0 8px !important;
+    border-radius: 999px;
+    font-size: 11px;
+    line-height: 1;
+    margin-left: auto;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .v3-restart-chip::after {
+    content: '';
+    position: absolute;
+    inset: -10px -4px;
   }
 
   .cc-dock-tab,
@@ -14399,7 +14438,12 @@ body.v3-mobile-dock-open .v3-timeline-scroll {
   .v3-model-rail-btn:active,
   .v3-tool-row:active,
   .v3-thread-row:active,
+  .v3-restart-chip:active:not(:disabled),
   .v4-kanban-filter-chip:active,
+  .v3-settings-nav button:active {
+    background: var(--hover) !important;
+  }
+
   .v3-question-opt {
     min-height: 44px;
     padding: 9px 11px;

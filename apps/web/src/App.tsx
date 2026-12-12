@@ -1509,7 +1509,7 @@ export function App() {
         onSnoozeSession={handleSnoozeSession}
         onBatchSettleCompleted={handleBatchSettleCompleted}
         onDropFilesOnSession={handleDropFilesOnSession}
-        onRestartThread={(item) => void handleRestartThread(item)}
+        onRestartThread={(item) => handleRestartThread(item)}
         onDiscoverProjects={() => void handleDiscoverWorkspace()}
         onProjectCreated={(p) => setProjects((prev) => [p, ...prev])}
         onOpenNewTask={() => openNewTaskModal(null)}

@@ -95,7 +95,7 @@ interface AppShellProps {
   onSnoozeSession?: (item: UnifiedSessionItem, untilMs: number | null) => void;
   onBatchSettleCompleted?: (items: UnifiedSessionItem[]) => void;
   onDropFilesOnSession?: (item: UnifiedSessionItem, files: File[]) => void;
-  onRestartThread?: (item: UnifiedSessionItem) => void;
+  onRestartThread?: (item: UnifiedSessionItem) => void | Promise<void>;
   onDiscoverProjects?: () => void;
   onProjectCreated?: (project: ProjectItem) => void;
   onOpenNewTask: () => void;
