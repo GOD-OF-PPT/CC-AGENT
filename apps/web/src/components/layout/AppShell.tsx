@@ -269,6 +269,7 @@ export function AppShell({
   const mobileDrawerOpen = isMobileViewport && !sidebarCollapsed;
 
   useBackDismiss(mobileDrawerOpen, toggleSidebar, 'mobile-sidebar-drawer');
+  useBackDismiss(hostMenuOpen, () => setHostMenuOpen(false), 'host-status-popover');
 
   // Lock background timeline touch scrolling, inert main content, & handle Escape while mobile drawer is open
   useEffect(() => {
@@ -519,6 +520,7 @@ export function AppShell({
                       data-tip="宿主机设置"
                       onClick={() => {
                         setHostMenuOpen(false);
+                        closeMobileSidebarIfOpen();
                         onOpenSettings('hosts');
                       }}
                     >
@@ -549,15 +551,15 @@ export function AppShell({
                             setHostMenuOpen(false);
                           }}
                         >
-                          <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
-                          <div style={{ flex: 1, minWidth: 0 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <strong style={{ fontSize: 12, color: 'var(--ink)' }}>{h.name}</strong>
-                              <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                          <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} style={{ flexShrink: 0 }} />
+                          <div className="v5-host-row-body">
+                            <div className="v5-host-row-top">
+                              <strong className="v5-host-row-name">{h.name}</strong>
+                              <span className="mono v5-host-row-meta">
                                 {h.os}/{h.arch} · v{h.version}
                               </span>
                             </div>
-                            <div className="mono" style={{ fontSize: 10.5, color: 'var(--dim)', marginTop: 2 }}>
+                            <div className="mono v5-host-row-sub">
                               {memPct !== null ? `RAM ${memPct}% · ` : ''}
                               {installedClis.length > 0 ? installedClis.join(' / ') : h.online ? '在线' : '离线'}
                             </div>

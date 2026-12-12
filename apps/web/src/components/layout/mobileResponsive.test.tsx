@@ -669,4 +669,114 @@ describe('iPhone Safari & mobile responsive layout', () => {
       root.unmount();
     });
   });
+
+  it('anchors mobile host status popover to full sidebar brand-row width without horizontal overflow', () => {
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+
+    // Host inline wrapper must be position:static so .v4-rail-popover anchors to full-width .v4-brand-row
+    expect(css).toMatch(/\.v3-header-popover-wrap\.v5-host-inline-wrap\s*\{[^}]*position:\s*static/);
+    // Must NOT have the broken <=640px fixed 286px override that caused massive right-edge overflow/clipping
+    expect(css).not.toContain('width: min(286px, calc(100vw - 36px)) !important;');
+    expect(css).toContain('.v5-host-row-top');
+    expect(css).toContain('.v5-host-popover-quotas .v4-quota-pct');
+
+    const onOpenSettings = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <AppShell
+          user={{
+            id: 'u1',
+            username: 'gordon',
+            displayName: 'Gordon',
+            preferences: {
+              theme: 'light',
+              defaultCloneRootWindows: 'E:/githome',
+              defaultCloneRootMac: '~/githome',
+              dndEnabled: false,
+              dndStart: '23:00',
+              dndEnd: '08:00',
+            },
+            createdAt: new Date().toISOString(),
+          }}
+          theme="light"
+          themePreset="song_zen"
+          wsSnapshot={{ connected: true, phase: 'connected', rttMs: 42, attempt: 0, degraded: false }}
+          hosts={[
+            {
+              id: 'h1',
+              name: 'DESKTOP-Q6CO5U9-SUPER-LONG-HOSTNAME',
+              os: 'windows',
+              arch: 'amd64',
+              version: '0.4.3',
+              online: true,
+              lastSeenAt: new Date().toISOString(),
+              lastAckSeq: 123,
+              metrics: { memTotalBytes: 32_000_000_000, memUsedBytes: 18_000_000_000, activeSessions: 2 },
+              clis: [
+                { kind: 'codex', installed: true, version: '0.171.0' },
+                { kind: 'claude', installed: true, version: '2.1.0' },
+                { kind: 'droid', installed: true, version: '1.0.0' },
+                { kind: 'antigravity', installed: true, version: '1.0.0' },
+              ],
+              cloneRoot: 'E:/githome',
+              revokedAt: null,
+              createdAt: new Date().toISOString(),
+            },
+          ]}
+          projects={[]}
+          unifiedSessions={[]}
+          pendingApprovalCount={0}
+          selectedHostId="h1"
+          selection={{ kind: 'new', projectId: null }}
+          onSelectHost={vi.fn()}
+          onSelectSession={vi.fn()}
+          onTogglePin={vi.fn()}
+          onToggleSettle={vi.fn()}
+          onOpenNewTask={vi.fn()}
+          onOpenSettings={onOpenSettings}
+          onOpenJumpPalette={vi.fn()}
+          onOpenSecondaryView={vi.fn()}
+          onProbeOrReconnect={vi.fn()}
+          onToggleTheme={vi.fn()}
+          onLogout={vi.fn()}
+        >
+          <div>workspace</div>
+        </AppShell>,
+      );
+    });
+
+    // Open mobile sidebar drawer then tap the host status chip
+    const expandBtn = container.querySelector('button[aria-label="展开左侧会话轨"]') as HTMLButtonElement;
+    act(() => {
+      expandBtn.click();
+    });
+    const hostChip = container.querySelector('.v5-host-chip') as HTMLButtonElement;
+    expect(hostChip).toBeTruthy();
+    act(() => {
+      hostChip.click();
+    });
+
+    const popover = container.querySelector('.v4-rail-popover[role="dialog"]') as HTMLElement;
+    expect(popover).toBeTruthy();
+    expect(popover.querySelector('.v5-host-row-top')).toBeTruthy();
+    expect(popover.querySelector('.v5-host-row-sub')?.textContent).toContain('codex / claude / droid / antigravity');
+
+    // Clicking settings button closes both host popover and mobile sidebar drawer
+    const settingsBtn = popover.querySelector('button[aria-label="管理宿主机"]') as HTMLButtonElement;
+    expect(settingsBtn).toBeTruthy();
+    act(() => {
+      settingsBtn.click();
+    });
+    expect(onOpenSettings).toHaveBeenCalledWith('hosts');
+    expect(container.querySelector('.v4-rail-popover[role="dialog"]')).toBeNull();
+    expect(container.querySelector('aside.v3-sidebar')?.className).toContain('collapsed');
+
+    act(() => {
+      root.unmount();
+    });
+  });
 });
