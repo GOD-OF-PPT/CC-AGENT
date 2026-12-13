@@ -48,6 +48,7 @@ type Session struct {
 	reloadOnNextTurn bool
 	mcpReadyCh       chan struct{}
 	mcpReadyPath     string
+	interrupted      atomic.Bool
 }
 
 var mcpReadyFileSeq atomic.Uint64
@@ -318,7 +319,18 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 
 	if strings.TrimSpace(params.InitialPrompt) != "" {
 		go func() {
-			_ = s.Send(ctx, params.InitialPrompt, params.StagedFiles)
+			if err := s.Send(ctx, params.InitialPrompt, params.StagedFiles); err != nil && cb.Emit != nil {
+				redacted := redact.String(err.Error())
+				cb.Emit(params.SessionID, params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
+					"message": redacted,
+				})
+				cb.Emit(params.SessionID, params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+					"status": "failed",
+					"turn":   "failed",
+					"reason": "send_failed",
+					"error":  redacted,
+				})
+			}
 		}()
 	}
 
@@ -700,6 +712,8 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 	}
 	blocks = append(blocks, map[string]any{"type": "text", "text": prompt})
 
+	s.interrupted.Store(false)
+
 	go func() {
 		s.turnMu.Lock()
 		defer s.turnMu.Unlock()
@@ -722,8 +736,32 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 			select {
 			case <-readyCh:
 			case <-proc.Done():
+				if s.ctx.Err() == nil && s.cb.Emit != nil {
+					msg := fmt.Sprintf("%s acp process exited before prompt dispatch", s.cfg.Harness)
+					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
+						"message": msg,
+					})
+					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+						"status": "failed",
+						"turn":   "failed",
+						"reason": "process_exited",
+						"error":  msg,
+					})
+				}
 				return
 			case <-callCtx.Done():
+				if s.ctx.Err() == nil && s.cb.Emit != nil {
+					msg := fmt.Sprintf("%s acp prompt timed out waiting for MCP readiness", s.cfg.Harness)
+					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
+						"message": msg,
+					})
+					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+						"status": "failed",
+						"turn":   "failed",
+						"reason": "timeout",
+						"error":  msg,
+					})
+				}
 				return
 			}
 		}
@@ -733,9 +771,23 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 			"prompt":    blocks,
 		})
 		if err != nil {
-			if isGenuineRateLimitError(err.Error()) {
+			if s.ctx.Err() != nil {
+				return
+			}
+			if s.interrupted.Swap(false) {
+				if s.cb.Emit != nil {
+					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+						"status": "idle",
+						"turn":   "interrupted",
+					})
+				}
+				return
+			}
+			redactedErr := redact.String(err.Error())
+			isRateLimit := isGenuineRateLimitError(err.Error())
+			if isRateLimit {
 				detailJSON, _ := json.Marshal(map[string]any{
-					"error": redact.String(err.Error()),
+					"error": redactedErr,
 				})
 				if s.cb.OnQuotaUpdate != nil {
 					s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
@@ -749,12 +801,25 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 				}
 				if s.cb.Emit != nil {
 					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, map[string]any{
-						"message": redact.String(err.Error()),
+						"message":    redactedErr,
+						"turnFailed": true,
 					})
 				}
 			} else if s.cb.Emit != nil {
 				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
-					"message": redact.String(err.Error()),
+					"message": redactedErr,
+				})
+			}
+			if s.cb.Emit != nil {
+				reason := "prompt_error"
+				if isRateLimit {
+					reason = "rate_limit"
+				}
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+					"status": "failed",
+					"turn":   "failed",
+					"reason": reason,
+					"error":  redactedErr,
 				})
 			}
 			return
@@ -772,6 +837,7 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 }
 
 func (s *Session) Interrupt(_ context.Context) error {
+	s.interrupted.Store(true)
 	s.mu.Lock()
 	proc := s.proc
 	s.mu.Unlock()

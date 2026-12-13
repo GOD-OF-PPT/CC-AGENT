@@ -1869,13 +1869,41 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 		if s.cb.OnTurnFinished != nil {
 			s.cb.OnTurnFinished()
 		}
-		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
-			"status": "idle",
-			"turn":   "completed",
-		})
+		var tc struct {
+			Turn struct {
+				Status string `json:"status"`
+				Error  *struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			} `json:"turn"`
+		}
+		_ = json.Unmarshal(msg.Params, &tc)
+		if strings.EqualFold(strings.TrimSpace(tc.Turn.Status), "failed") {
+			payload := map[string]any{
+				"status": "failed",
+				"turn":   "failed",
+			}
+			if tc.Turn.Error != nil && strings.TrimSpace(tc.Turn.Error.Message) != "" {
+				payload["error"] = redact.String(tc.Turn.Error.Message)
+			}
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, payload)
+		} else {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+				"status": "idle",
+				"turn":   "completed",
+			})
+		}
 	case "error":
+		var errMeta struct {
+			WillRetry      *bool `json:"willRetry"`
+			WillRetrySnake *bool `json:"will_retry"`
+		}
+		_ = json.Unmarshal(msg.Params, &errMeta)
+		willRetryFalse := (errMeta.WillRetry != nil && !*errMeta.WillRetry) ||
+			(errMeta.WillRetrySnake != nil && !*errMeta.WillRetrySnake)
+
 		rawStr := strings.ToLower(string(msg.Params))
-		if strings.Contains(rawStr, "rate_limit") ||
+		isRateLimit := strings.Contains(rawStr, "rate_limit") ||
 			strings.Contains(rawStr, "rate limit") ||
 			strings.Contains(rawStr, "ratelimit") ||
 			strings.Contains(rawStr, "quota") ||
@@ -1890,7 +1918,8 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 			strings.Contains(rawStr, "too many requests") ||
 			strings.Contains(rawStr, "status 429") ||
 			strings.Contains(rawStr, "http 429") ||
-			strings.Contains(rawStr, "(429)") {
+			strings.Contains(rawStr, "(429)")
+		if isRateLimit {
 			if s.cb.OnQuotaUpdate != nil {
 				s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
 					Harness:  protocol.HarnessKindCodex,
@@ -1903,6 +1932,20 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Params))
 		} else {
 			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, json.RawMessage(msg.Params))
+		}
+		if willRetryFalse {
+			if s.cb.OnTurnFinished != nil {
+				s.cb.OnTurnFinished()
+			}
+			reason := "error"
+			if isRateLimit {
+				reason = "rate_limit"
+			}
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+				"status": "failed",
+				"turn":   "failed",
+				"reason": reason,
+			})
 		}
 	}
 }

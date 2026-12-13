@@ -313,6 +313,39 @@ export function classifyTimelineError(rawText: string): ClassifiedTimelineError 
     };
   }
 
+  const upstreamCodeMatch = cleaned.match(/\b(500|502|503|504|520|521|522|524)\b/);
+  const isUpstreamUnavailable =
+    Boolean(upstreamCodeMatch) ||
+    lower.includes('tunnel unavailable') ||
+    lower.includes('service unavailable') ||
+    lower.includes('bad gateway') ||
+    lower.includes('gateway timeout') ||
+    lower.includes('overloaded_error') ||
+    lower.includes('econnreset') ||
+    lower.includes('econnrefused');
+  if (isUpstreamUnavailable) {
+    const code = upstreamCodeMatch?.[1];
+    const reasonLabel = lower.includes('tunnel unavailable')
+      ? 'Tunnel Unavailable'
+      : lower.includes('bad gateway')
+        ? 'Bad Gateway'
+        : lower.includes('gateway timeout')
+          ? 'Gateway Timeout'
+          : lower.includes('service unavailable')
+            ? 'Service Unavailable'
+            : lower.includes('overloaded')
+              ? 'Overloaded'
+              : null;
+    const tag = code && reasonLabel ? `${code} - ${reasonLabel}` : code ? `HTTP ${code}` : reasonLabel;
+    return {
+      headline: tag
+        ? `上游模型服务暂时不可用（${tag}），可点击重试或切换模型`
+        : '上游模型服务暂时不可用，可点击重试或切换模型',
+      detail: cleaned,
+      kind: 'general',
+    };
+  }
+
   const concise = firstLine.length > 130 ? `${firstLine.slice(0, 130)}…` : firstLine;
   return {
     headline: concise,

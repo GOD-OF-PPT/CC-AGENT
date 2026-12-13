@@ -262,6 +262,33 @@ export interface SessionServiceOptions {
   offlineTaskGraceMs?: number;
 }
 
+export function isTerminalHostErrorPayload(
+  eventType: string,
+  payload: Record<string, unknown> | null | undefined,
+): boolean {
+  const p = payload ?? {};
+  if (p.blocked === true) return false;
+  if (p.willRetry === true || p.will_retry === true) return false;
+  if (eventType === 'error') return true;
+  if (eventType === 'rate_limit') {
+    if (p.turnFailed === true) return true;
+    const msg = typeof p.message === 'string' ? p.message : '';
+    // Legacy cc-host <= 0.4.3 ACP `session/prompt` 429 errors emit only `rate_limit` without a trailing `status` frame.
+    if (msg.includes('rpc error for session/prompt')) return true;
+  }
+  return false;
+}
+
+function isMissingResumeSessionError(errMsg: string): boolean {
+  const low = errMsg.toLowerCase();
+  return (
+    low.includes('session not found') ||
+    low.includes('unknown session') ||
+    low.includes('no such session') ||
+    low.includes('thread not found')
+  );
+}
+
 export class SessionService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
@@ -271,6 +298,7 @@ export class SessionService {
   private readonly softBudgetExceededListeners: Array<(info: { hostId: string; taskId: string; sessionId: string; channelId: string }) => Promise<void> | void> = [];
   private readonly offlineTaskGraceMs: number;
   private readonly offlineReconcileTimers = new Map<string, NodeJS.Timeout>();
+  private readonly hostEventChains = new Map<string, Promise<void>>();
 
   constructor(db: AppDb, hub: HostHub, options: SessionServiceOptions = {}) {
     this.db = db;
@@ -609,16 +637,55 @@ export class SessionService {
     }
 
     // Reconcile surviving tasks stuck at 'running' whose sessions have all ended
+    // or whose latest live session ended with an unhandled terminal error event (e.g. legacy ACP 503).
     let reconciledStatuses = 0;
     for (const t of survivingTasks) {
       if (droppedTaskIds.has(t.id)) continue;
       if (t.status !== 'running') continue;
       const taskSessions = sessionsByTask.get(t.id) ?? [];
       if (taskSessions.length === 0) continue;
-      const hasLiveSession = taskSessions.some((s) => LIVE_SESSION_STATUSES.has(s.status));
+
+      for (const s of taskSessions) {
+        if (s.role === 'supervisor' || !LIVE_SESSION_STATUSES.has(s.status)) continue;
+        const sesEvents = await this.db
+          .select({
+            seq: hostEvents.seq,
+            eventType: hostEvents.eventType,
+            payloadJson: hostEvents.payloadJson,
+            createdAt: hostEvents.createdAt,
+          })
+          .from(hostEvents)
+          .where(eq(hostEvents.sessionId, s.id));
+        if (sesEvents.length === 0) continue;
+        sesEvents.sort((a, b) => {
+          const aMs = a.createdAt instanceof Date ? a.createdAt.getTime() : Date.parse(String(a.createdAt)) || 0;
+          const bMs = b.createdAt instanceof Date ? b.createdAt.getTime() : Date.parse(String(b.createdAt)) || 0;
+          if (aMs !== bMs) return aMs - bMs;
+          // Synthetic user messages have negative seq; positive host events on the same ms come after
+          return a.seq - b.seq;
+        });
+        const lastEv = sesEvents[sesEvents.length - 1];
+        if (
+          lastEv &&
+          isTerminalHostErrorPayload(
+            lastEv.eventType,
+            (lastEv.payloadJson ?? {}) as Record<string, unknown>,
+          )
+        ) {
+          await this.db
+            .update(sessions)
+            .set({ status: 'failed' })
+            .where(eq(sessions.id, s.id));
+          s.status = 'failed';
+        }
+      }
+
+      const primarySessions = taskSessions.filter((s) => s.role !== 'supervisor');
+      const inspectSessions = primarySessions.length > 0 ? primarySessions : taskSessions;
+      const hasLiveSession = inspectSessions.some((s) => LIVE_SESSION_STATUSES.has(s.status));
       if (hasLiveSession) continue;
 
-      const sortedSessions = [...taskSessions].sort((a, b) => {
+      const sortedSessions = [...inspectSessions].sort((a, b) => {
         const aMs = a.startedAt instanceof Date ? a.startedAt.getTime() : Date.parse(String(a.startedAt)) || 0;
         const bMs = b.startedAt instanceof Date ? b.startedAt.getTime() : Date.parse(String(b.startedAt)) || 0;
         return bMs - aMs;
@@ -781,6 +848,11 @@ export class SessionService {
           );
           effectiveResumeThreadId = undefined;
           resp = await requestSessionStart(effectiveModel, undefined, fallbackWirePrompt);
+        } else if (effectiveResumeThreadId && isMissingResumeSessionError(errMsg)) {
+          // Turn-1 upstream failure (e.g. 503) may leave an ACP/CLI session ID unpersisted on disk;
+          // start a fresh session cleanly so "Retry last message" succeeds seamlessly.
+          effectiveResumeThreadId = undefined;
+          resp = await requestSessionStart(effectiveModel, undefined, prompt || undefined);
         } else {
           const fallback =
             harness === 'droid' ? pickFallbackDroidModelFromError(effectiveModel, errMsg) : null;
@@ -2734,24 +2806,165 @@ export class SessionService {
     );
   }
 
-  private async handleHostEvent(hostId: string, env: SequencedEventEnvelope): Promise<void> {
+  private async isLatestPrimarySession(taskId: string, sessionId?: string): Promise<boolean> {
+    if (!sessionId) return true;
+    const rows = await this.db
+      .select({ id: sessions.id, role: sessions.role })
+      .from(sessions)
+      .where(eq(sessions.taskId, taskId))
+      .orderBy(desc(sessions.startedAt), desc(sessions.id));
+    const latestPrimary = rows.find((r) => r.role !== 'supervisor');
+    if (!latestPrimary) return true;
+    return latestPrimary.id === sessionId;
+  }
+
+  private async settleFailedTurn(
+    hostId: string,
+    env: SequencedEventEnvelope,
+    sessionRow: { role: string | null; harness: string | null; status: string } | null,
+    opts?: { reason?: string },
+  ): Promise<void> {
+    // Idempotent guard: never overwrite an already interrupted/released/failed session or fire duplicate listeners.
+    if (
+      sessionRow &&
+      (sessionRow.status === 'failed' ||
+        sessionRow.status === 'interrupted' ||
+        sessionRow.status === 'released')
+    ) {
+      return;
+    }
+
+    if (env.sessionId) {
+      await this.db
+        .update(sessions)
+        .set({ status: 'failed' })
+        .where(eq(sessions.id, env.sessionId));
+    }
+
+    if (!env.taskId) return;
+
+    if (env.sessionId) {
+      await this.recordSessionWatermark(env.taskId, env.sessionId).catch(() => {});
+    }
+
+    const sessionRole = sessionRow?.role ?? null;
+    if (sessionRole !== 'supervisor') {
+      const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
+      if (isLatest) {
+        const [currentTask] = await this.db
+          .select({ status: tasks.status, autoSwitchEnabled: tasks.autoSwitchEnabled })
+          .from(tasks)
+          .where(eq(tasks.id, env.taskId))
+          .limit(1);
+
+        if (!sessionRow && currentTask?.status === 'failed') {
+          return;
+        }
+
+        if (
+          currentTask &&
+          currentTask.status !== 'plan_review' &&
+          currentTask.status !== 'completed' &&
+          currentTask.status !== 'cancelled'
+        ) {
+          if (currentTask.status !== 'failed') {
+            await this.db
+              .update(tasks)
+              .set({ status: 'failed', updatedAt: new Date() })
+              .where(eq(tasks.id, env.taskId));
+            this.hub.broadcastToClients(
+              createWSFrame('task.updated', { taskId: env.taskId, status: 'failed' }),
+            );
+          }
+
+          if (!(opts?.reason === 'rate_limit' && currentTask.autoSwitchEnabled)) {
+            await this.pauseQueuedItems(env.taskId).catch(() => {});
+          }
+        }
+      }
+    }
+
+    for (const listener of this.turnSettledListeners) {
+      void Promise.resolve(
+        listener({
+          hostId,
+          taskId: env.taskId,
+          sessionId: env.sessionId,
+          sessionRole,
+          status: 'failed',
+        }),
+      ).catch(() => {});
+    }
+  }
+
+  private handleHostEvent(hostId: string, env: SequencedEventEnvelope): Promise<void> {
+    if (!env.sessionId && !env.taskId) return Promise.resolve();
+    const chainKey = env.sessionId ? `ses:${env.sessionId}` : `task:${env.taskId}`;
+    const prev = this.hostEventChains.get(chainKey) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => this.processHostEvent(hostId, env));
+    this.hostEventChains.set(chainKey, next);
+    void next.finally(() => {
+      if (this.hostEventChains.get(chainKey) === next) {
+        this.hostEventChains.delete(chainKey);
+      }
+    });
+    return next;
+  }
+
+  private async processHostEvent(hostId: string, env: SequencedEventEnvelope): Promise<void> {
     if (!env.sessionId && !env.taskId) return;
     const payload = (env.payload ?? {}) as Record<string, unknown>;
+
+    const needsSessionMeta =
+      env.eventType === 'status' || isTerminalHostErrorPayload(env.eventType, payload);
+    let sessionRow: { role: string | null; harness: string | null; status: string } | null = null;
+    if (needsSessionMeta && env.sessionId) {
+      const [row] = await this.db
+        .select({ role: sessions.role, harness: sessions.harness, status: sessions.status })
+        .from(sessions)
+        .where(eq(sessions.id, env.sessionId))
+        .limit(1);
+      sessionRow = row ?? null;
+    }
 
     if (env.eventType === 'status') {
       const extThread = typeof payload.externalThreadId === 'string' ? payload.externalThreadId : undefined;
       const statusStr = typeof payload.status === 'string' ? payload.status : undefined;
+      const sessionRole = sessionRow?.role ?? null;
+      const sessionHarness = sessionRow?.harness ?? null;
 
-      let sessionRole: string | null = null;
-      let sessionHarness: string | null = null;
-      if (env.sessionId) {
-        const [sesRow] = await this.db
-          .select({ role: sessions.role, harness: sessions.harness })
-          .from(sessions)
-          .where(eq(sessions.id, env.sessionId))
-          .limit(1);
-        sessionRole = sesRow?.role ?? null;
-        sessionHarness = sesRow?.harness ?? null;
+      if (statusStr === 'failed') {
+        if (env.sessionId && extThread) {
+          await this.db
+            .update(sessions)
+            .set({ externalThreadId: extThread })
+            .where(eq(sessions.id, env.sessionId));
+        }
+        await this.settleFailedTurn(hostId, env, sessionRow, {
+          reason: typeof payload.reason === 'string' ? payload.reason : undefined,
+        });
+        return;
+      }
+
+      // If this session already ended in failed/interrupted/released, ignore a trailing legacy
+      // `status: idle` (e.g. Claude CLI emitting `error` followed immediately by `status: idle`)
+      // so we don't flip a failed turn back to `review` and drain queued follow-ups.
+      if (
+        statusStr === 'idle' &&
+        sessionRow &&
+        (sessionRow.status === 'failed' ||
+          sessionRow.status === 'interrupted' ||
+          sessionRow.status === 'released')
+      ) {
+        if (env.sessionId && extThread) {
+          await this.db
+            .update(sessions)
+            .set({ externalThreadId: extThread })
+            .where(eq(sessions.id, env.sessionId));
+        }
+        return;
       }
 
       if (statusStr === 'idle' && payload.turn === 'completed' && sessionHarness) {
@@ -2784,7 +2997,6 @@ export class SessionService {
         const upd: Record<string, unknown> = {};
         if (extThread) upd.externalThreadId = extThread;
         if (statusStr === 'idle') upd.status = 'idle';
-        if (statusStr === 'failed') upd.status = 'failed';
         if (statusStr === 'released') {
           upd.status = 'released';
           upd.endedAt = new Date();
@@ -2796,16 +3008,19 @@ export class SessionService {
 
       if (env.taskId && statusStr === 'released') {
         if (sessionRole !== 'supervisor') {
-          const [currentTask] = await this.db
-            .select({ status: tasks.status })
-            .from(tasks)
-            .where(eq(tasks.id, env.taskId))
-            .limit(1);
-          if (currentTask && currentTask.status === 'running') {
-            await this.db
-              .update(tasks)
-              .set({ status: 'review', updatedAt: new Date() })
-              .where(eq(tasks.id, env.taskId));
+          const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
+          if (isLatest) {
+            const [currentTask] = await this.db
+              .select({ status: tasks.status })
+              .from(tasks)
+              .where(eq(tasks.id, env.taskId))
+              .limit(1);
+            if (currentTask && currentTask.status === 'running') {
+              await this.db
+                .update(tasks)
+                .set({ status: 'review', updatedAt: new Date() })
+                .where(eq(tasks.id, env.taskId));
+            }
           }
           this.hub.broadcastToClients(
             createWSFrame('task.updated', {
@@ -2818,36 +3033,33 @@ export class SessionService {
         }
       }
 
-      if (env.taskId && (statusStr === 'idle' || statusStr === 'failed')) {
+      if (env.taskId && statusStr === 'idle') {
         if (env.sessionId) {
           await this.recordSessionWatermark(env.taskId, env.sessionId).catch(() => {});
         }
         // Never overwrite task status when an independent read-only supervisor session finishes,
         // or if the task has already transitioned to plan_review / completed / cancelled.
         if (sessionRole !== 'supervisor') {
-          const [currentTask] = await this.db
-            .select({ status: tasks.status })
-            .from(tasks)
-            .where(eq(tasks.id, env.taskId))
-            .limit(1);
-          const nextStatus = statusStr === 'failed' ? 'failed' : 'review';
-          if (
-            currentTask &&
-            currentTask.status !== 'plan_review' &&
-            currentTask.status !== 'completed' &&
-            currentTask.status !== 'cancelled'
-          ) {
-            await this.db
-              .update(tasks)
-              .set({ status: nextStatus, updatedAt: new Date() })
-              .where(eq(tasks.id, env.taskId));
-            this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: env.taskId, status: nextStatus }));
-          }
+          const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
+          if (isLatest) {
+            const [currentTask] = await this.db
+              .select({ status: tasks.status })
+              .from(tasks)
+              .where(eq(tasks.id, env.taskId))
+              .limit(1);
+            if (
+              currentTask &&
+              currentTask.status !== 'plan_review' &&
+              currentTask.status !== 'completed' &&
+              currentTask.status !== 'cancelled'
+            ) {
+              await this.db
+                .update(tasks)
+                .set({ status: 'review', updatedAt: new Date() })
+                .where(eq(tasks.id, env.taskId));
+              this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: env.taskId, status: 'review' }));
+            }
 
-          // Auto-pause queued follow-ups on turn failure, or capture checkpoint + auto-drain head item on clean idle
-          if (statusStr === 'failed') {
-            await this.pauseQueuedItems(env.taskId).catch(() => {});
-          } else if (statusStr === 'idle') {
             if (this.hub.hasHostCapability(hostId, 'git.checkpoints')) {
               const [fullTask] = await this.db
                 .select()
@@ -2871,11 +3083,19 @@ export class SessionService {
               taskId: env.taskId,
               sessionId: env.sessionId,
               sessionRole,
-              status: statusStr === 'failed' ? 'failed' : 'idle',
+              status: 'idle',
             }),
           ).catch(() => {});
         }
       }
+      return;
+    }
+
+    if (isTerminalHostErrorPayload(env.eventType, payload)) {
+      await this.settleFailedTurn(hostId, env, sessionRow, {
+        reason: env.eventType === 'rate_limit' ? 'rate_limit' : 'error',
+      });
+      return;
     }
 
     if (env.eventType === 'usage' && env.sessionId) {

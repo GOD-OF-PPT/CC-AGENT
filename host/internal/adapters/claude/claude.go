@@ -456,14 +456,21 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeUsage, json.RawMessage(env.Usage))
 			}
 			if env.IsError {
+				redacted := redact.String(env.Result)
 				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
-					"message": redact.String(env.Result),
+					"message": redacted,
+				})
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+					"status": "failed",
+					"turn":   "failed",
+					"error":  redacted,
+				})
+			} else {
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+					"status": "idle",
+					"turn":   "completed",
 				})
 			}
-			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
-				"status": "idle",
-				"turn":   "completed",
-			})
 		}
 	}
 }

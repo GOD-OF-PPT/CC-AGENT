@@ -127,5 +127,12 @@ describe('timelineFormat helpers (P0/P1)', () => {
     expect(longErr.kind).toBe('general');
     expect(longErr.headline).toBe('Line 1 failure');
     expect(longErr.detail).toContain('Stack trace line 2');
+
+    const upstream503 = classifyTimelineError(
+      'rpc error for session/prompt: {"code":-32603,"message":"Internal error: Agent error","data":"503 {\\"error\\":{\\"message\\":\\"503 - Tunnel Unavailable\\",\\"type\\":\\"api_error\\"}}"}',
+    );
+    expect(upstream503.kind).toBe('general');
+    expect(upstream503.headline).toContain('503 - Tunnel Unavailable');
+    expect(upstream503.detail).toContain('rpc error for session/prompt');
   });
 });

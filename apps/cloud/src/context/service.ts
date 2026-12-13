@@ -358,6 +358,14 @@ export class ContextService {
       rev.collectedText.push(p.text);
     }
 
+    if (
+      (env.eventType === 'status' && p.status === 'failed') ||
+      (env.eventType === 'error' && p.blocked !== true && p.willRetry !== true && p.will_retry !== true)
+    ) {
+      this.activeReviews.delete(env.sessionId);
+      return;
+    }
+
     if (env.eventType === 'status' && p.status === 'idle') {
       this.activeReviews.delete(env.sessionId);
       const reviewBody =
