@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildRawImageResponse,
+  resolveCliGeneratedMediaDirs,
   resolveCodexWorktreesDir,
   resolveWorkspaceFileTargets,
   WorkspacePathForbiddenError,
@@ -171,5 +173,81 @@ describe('resolveCodexWorktreesDir', () => {
     ).toBe('/Users/gordon/.codex/worktrees');
 
     expect(resolveCodexWorktreesDir([], false)).toBeNull();
+  });
+});
+
+describe('resolveCliGeneratedMediaDirs & buildRawImageResponse', () => {
+  it('allows Factory Droid generated-images while keeping .factory credentials strictly blocked', () => {
+    const mediaDirs = resolveCliGeneratedMediaDirs(
+      [
+        { kind: 'droid', credentialDir: 'C:\\Users\\KSG\\.factory' },
+        { kind: 'codex', credentialDir: 'C:\\Users\\KSG\\.codex' },
+      ],
+      true,
+    );
+    expect(mediaDirs).toContain('C:\\Users\\KSG\\.factory\\generated-images');
+    expect(mediaDirs).toContain('C:\\Users\\KSG\\.codex\\generated-images');
+
+    const ok = resolveWorkspaceFileTargets(
+      'C:\\Users\\KSG\\.factory\\generated-images\\generated-1797124109921-33a15c4e.png',
+      {
+        relativeRoots: ['E:\\githome'],
+        allowedAbsoluteRoots: mediaDirs,
+        isWin: true,
+      },
+    );
+    expect(ok.isAbsolute).toBe(true);
+    expect(ok.attempts).toEqual([
+      {
+        rootPath: 'C:\\Users\\KSG\\.factory\\generated-images',
+        relPath: 'generated-1797124109921-33a15c4e.png',
+      },
+    ]);
+
+    // Credential files inside .factory / .codex MUST remain strictly forbidden!
+    expect(() =>
+      resolveWorkspaceFileTargets('C:\\Users\\KSG\\.factory\\settings.json', {
+        relativeRoots: ['E:\\githome'],
+        allowedAbsoluteRoots: mediaDirs,
+        isWin: true,
+      }),
+    ).toThrow(WorkspacePathForbiddenError);
+  });
+
+  it('infers .factory/generated-images even when only a sibling CLI credentialDir is present', () => {
+    const mediaDirs = resolveCliGeneratedMediaDirs(
+      [{ kind: 'claude', credentialDir: '/Users/gordon/.claude' }],
+      false,
+    );
+    expect(mediaDirs).toContain('/Users/gordon/.factory/generated-images');
+  });
+
+  it('builds safe binary/SVG responses and rejects non-image files', async () => {
+    const pngBase64 = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64');
+    const pngResp = buildRawImageResponse({
+      path: 'generated-123.png',
+      content: pngBase64,
+      isBase64: true,
+      mimeType: 'image/png',
+    });
+    expect(pngResp).not.toBeNull();
+    expect(pngResp?.headers.get('content-type')).toBe('image/png');
+    expect(pngResp?.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(Buffer.from(await pngResp!.arrayBuffer())).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    const svgResp = buildRawImageResponse({
+      path: 'diagram.svg',
+      content: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+      isBase64: false,
+    });
+    expect(svgResp?.headers.get('content-type')).toContain('image/svg+xml');
+    expect(svgResp?.headers.get('content-security-policy')).toContain('sandbox');
+
+    const txtResp = buildRawImageResponse({
+      path: 'notes.txt',
+      content: 'hello',
+      isBase64: false,
+    });
+    expect(txtResp).toBeNull();
   });
 });

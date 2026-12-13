@@ -21,6 +21,7 @@ import type { ImageCapabilityService } from '../capabilities/image.js';
 import type { ContextService } from '../context/service.js';
 import type { ExternalSessionService } from '../external/routes.js';
 import type { GithubService } from '../github/routes.js';
+import { buildRawImageResponse } from '../lib/workspaceFilePath.js';
 import { mountPlanRoutes } from '../mcp/routes.js';
 import type { McpOrchestrationService } from '../mcp/server.js';
 import {
@@ -651,6 +652,24 @@ export function createTaskRoutes(
     try {
       const file = await taskService.readFile(task, relPath);
       return c.json(file);
+    } catch (err) {
+      const code = (err as { status?: number }).status;
+      const status = code === 403 ? 403 : code === 404 ? 404 : code === 409 ? 409 : 400;
+      return c.json({ error: (err as Error).message }, status);
+    }
+  });
+
+  router.get('/:id/file-raw', async (c) => {
+    const id = c.req.param('id');
+    const relPath = c.req.query('path')?.trim();
+    if (!relPath) return c.json({ error: 'path query param required' }, 400);
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const file = await taskService.readFile(task, relPath);
+      const imgResp = buildRawImageResponse(file);
+      if (!imgResp) return c.json({ error: '仅支持图片文件预览' }, 415);
+      return imgResp;
     } catch (err) {
       const code = (err as { status?: number }).status;
       const status = code === 403 ? 403 : code === 404 ? 404 : code === 409 ? 409 : 400;

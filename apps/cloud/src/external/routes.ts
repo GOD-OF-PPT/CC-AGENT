@@ -39,6 +39,8 @@ import type { HostHub } from '../hosts/hub.js';
 import type { QuotaService } from '../quotas/routes.js';
 import { classifySessionError, type SessionService } from '../sessions/service.js';
 import {
+  buildRawImageResponse,
+  resolveCliGeneratedMediaDirs,
   resolveCodexWorktreesDir,
   resolveWorkspaceFileTargets,
   WorkspaceFileNotFoundError,
@@ -2733,6 +2735,9 @@ export class ExternalSessionService {
       pushUnique(allowedAbsoluteRoots, absSeen, p.repoPath);
     }
     pushUnique(allowedAbsoluteRoots, absSeen, resolveCodexWorktreesDir(hostRow?.clisJson, isWin));
+    for (const mediaDir of resolveCliGeneratedMediaDirs(hostRow?.clisJson, isWin)) {
+      pushUnique(allowedAbsoluteRoots, absSeen, mediaDir);
+    }
 
     return {
       relativeRoots,
@@ -3616,6 +3621,34 @@ export function createExternalSessionRoutes(
         return c.json({ error: 'External session not found' }, 404);
       }
       return c.json(res);
+    } catch (err) {
+      if (err instanceof WorkspacePathForbiddenError) {
+        return c.json({ error: err.message }, 403);
+      }
+      if (err instanceof WorkspaceFileNotFoundError) {
+        return c.json({ error: err.message }, 404);
+      }
+      const status = (err as { status?: number }).status === 409 ? 409 : 400;
+      return c.json({ error: (err as Error).message }, status);
+    }
+  });
+
+  router.get('/:id/file-raw', async (c) => {
+    const id = c.req.param('id');
+    const filePath = c.req.query('path')?.trim();
+    if (!filePath) {
+      return c.json({ error: 'Missing path query parameter' }, 400);
+    }
+    try {
+      const res = await extService.readSessionFile(id, filePath);
+      if (!res) {
+        return c.json({ error: 'External session not found' }, 404);
+      }
+      const imgResp = buildRawImageResponse(res);
+      if (!imgResp) {
+        return c.json({ error: '仅支持图片文件预览' }, 415);
+      }
+      return imgResp;
     } catch (err) {
       if (err instanceof WorkspacePathForbiddenError) {
         return c.json({ error: err.message }, 403);

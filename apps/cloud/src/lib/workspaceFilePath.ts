@@ -295,3 +295,120 @@ export function resolveCodexWorktreesDir(
   const sep = codexDir.includes('\\') || (isWin && !codexDir.includes('/')) ? '\\' : '/';
   return `${codexDir.replace(/[\\/]+$/, '')}${sep}worktrees`;
 }
+
+/**
+ * Derives safe CLI generated-media subdirectories (e.g. `~/.factory/generated-images`,
+ * `~/.codex/generated-images`, `~/.claude/generated-images`) from host CLI metadata so
+ * images created by built-in CLI tools (`GenerateImage`, etc.) can be previewed inline
+ * without ever exposing credential root directories (`.factory`, `.codex`, `.claude`, `.gemini`).
+ */
+export function resolveCliGeneratedMediaDirs(
+  clisJson: unknown[] | null | undefined,
+  isWin: boolean,
+): string[] {
+  if (!Array.isArray(clisJson)) return [];
+  const byKind = new Map<string, string>();
+  let inferredHome: string | null = null;
+
+  for (const raw of clisJson) {
+    const cli = raw as HostCliLike | null;
+    if (!cli || typeof cli.credentialDir !== 'string' || !cli.credentialDir.trim()) continue;
+    const cleaned = cli.credentialDir.trim().replace(/[\\/]+$/, '');
+    const kind = String(cli.kind ?? cli.harness ?? '').toLowerCase();
+    if (kind) {
+      byKind.set(kind, cleaned);
+    }
+    if (!inferredHome) {
+      const m = cleaned.match(/^(.*)[\\/]\.(?:claude|codex|factory|gemini)$/i);
+      if (m?.[1]) {
+        inferredHome = m[1];
+      }
+    }
+  }
+
+  const joinChild = (base: string, child: string): string => {
+    const sep = base.includes('\\') || (isWin && !base.includes('/')) ? '\\' : '/';
+    return `${base.replace(/[\\/]+$/, '')}${sep}${child}`;
+  };
+
+  const candidates: string[] = [];
+  const factoryDir = byKind.get('droid') ?? (inferredHome ? joinChild(inferredHome, '.factory') : null);
+  const codexDir = byKind.get('codex') ?? (inferredHome ? joinChild(inferredHome, '.codex') : null);
+  const claudeDir = byKind.get('claude') ?? (inferredHome ? joinChild(inferredHome, '.claude') : null);
+  const geminiDir = byKind.get('antigravity') ?? (inferredHome ? joinChild(inferredHome, '.gemini') : null);
+
+  if (factoryDir) {
+    candidates.push(joinChild(factoryDir, 'generated-images'));
+    candidates.push(joinChild(factoryDir, 'artifacts'));
+  }
+  if (codexDir) {
+    candidates.push(joinChild(codexDir, 'generated-images'));
+  }
+  if (claudeDir) {
+    candidates.push(joinChild(claudeDir, 'generated-images'));
+  }
+  if (geminiDir) {
+    candidates.push(joinChild(geminiDir, 'generated-images'));
+  }
+
+  return dedupeRoots(candidates, isWin);
+}
+
+/**
+ * Converts a host-read file payload into a safe binary/SVG HTTP Response for `<img>` tags.
+ * Returns null if the file is not an allowed previewable image.
+ */
+export function buildRawImageResponse(file: {
+  path: string;
+  content: string;
+  isBase64?: boolean;
+  mimeType?: string;
+}): Response | null {
+  if (file.isBase64) {
+    const mime = (file.mimeType ?? '').trim().toLowerCase();
+    const safeMime = mime.startsWith('image/') && mime !== 'image/svg+xml'
+      ? mime
+      : /\.png$/i.test(file.path)
+        ? 'image/png'
+        : /\.jpe?g$/i.test(file.path)
+          ? 'image/jpeg'
+          : /\.gif$/i.test(file.path)
+            ? 'image/gif'
+            : /\.webp$/i.test(file.path)
+              ? 'image/webp'
+              : /\.bmp$/i.test(file.path)
+                ? 'image/bmp'
+                : /\.ico$/i.test(file.path)
+                  ? 'image/x-icon'
+                  : null;
+    if (!safeMime) return null;
+    const buf = Buffer.from(file.content, 'base64');
+    return new Response(buf, {
+      status: 200,
+      headers: {
+        'content-type': safeMime,
+        'content-length': String(buf.byteLength),
+        'cache-control': 'private, max-age=300',
+        'x-content-type-options': 'nosniff',
+        'content-disposition': 'inline',
+      },
+    });
+  }
+
+  if (/\.svg$/i.test(file.path)) {
+    const buf = Buffer.from(file.content, 'utf8');
+    return new Response(buf, {
+      status: 200,
+      headers: {
+        'content-type': 'image/svg+xml; charset=utf-8',
+        'content-length': String(buf.byteLength),
+        'cache-control': 'private, max-age=300',
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        'content-disposition': 'inline',
+      },
+    });
+  }
+
+  return null;
+}

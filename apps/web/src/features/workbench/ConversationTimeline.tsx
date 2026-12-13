@@ -1587,6 +1587,7 @@ function DelegatedUserBlock({
   forceExpand,
   onOpenFilePath,
   onZoomImage,
+  resolveLocalImageUrl,
   onRunCommandInTerminal,
   onToggleExpand,
 }: {
@@ -1594,7 +1595,8 @@ function DelegatedUserBlock({
   text: string;
   forceExpand: boolean;
   onOpenFilePath: (filePath: string, line?: number) => void;
-  onZoomImage: (src: string, alt?: string) => void;
+  onZoomImage: (src: string, alt?: string, filePath?: string) => void;
+  resolveLocalImageUrl?: (filePath: string) => string | null;
   onRunCommandInTerminal?: (command: string) => void;
   onToggleExpand?: () => void;
 }) {
@@ -1633,6 +1635,7 @@ function DelegatedUserBlock({
             text={text}
             onOpenFilePath={onOpenFilePath}
             onZoomImage={onZoomImage}
+            resolveLocalImageUrl={resolveLocalImageUrl}
             onRunCommandInTerminal={onRunCommandInTerminal}
           />
         </div>
@@ -1647,6 +1650,7 @@ function CollapsibleUserBody({
   forceExpand,
   onOpenFilePath,
   onZoomImage,
+  resolveLocalImageUrl,
   onRunCommandInTerminal,
   onToggleExpand,
 }: {
@@ -1654,7 +1658,8 @@ function CollapsibleUserBody({
   text: string;
   forceExpand: boolean;
   onOpenFilePath: (filePath: string, line?: number) => void;
-  onZoomImage: (src: string, alt?: string) => void;
+  onZoomImage: (src: string, alt?: string, filePath?: string) => void;
+  resolveLocalImageUrl?: (filePath: string) => string | null;
   onRunCommandInTerminal?: (command: string) => void;
   onToggleExpand?: () => void;
 }) {
@@ -1673,6 +1678,7 @@ function CollapsibleUserBody({
           text={text}
           onOpenFilePath={onOpenFilePath}
           onZoomImage={onZoomImage}
+          resolveLocalImageUrl={resolveLocalImageUrl}
           onRunCommandInTerminal={onRunCommandInTerminal}
         />
       </div>
@@ -1720,7 +1726,8 @@ export interface ConversationTimelineProps {
   onOpenFilePath: (filePath: string, line?: number) => void;
   onSelectThread?: (taskId: string) => void;
   onOpenTurnDiff?: (turnSeq: number) => void;
-  onZoomImage: (src: string, alt?: string) => void;
+  onZoomImage: (src: string, alt?: string, filePath?: string) => void;
+  resolveLocalImageUrl?: (filePath: string) => string | null;
   onQuoteText?: (snippet: string, blockId?: string) => void;
   onReplyMessage?: (blockId: string, text: string) => void;
   onRewindAndEdit?: (
@@ -1766,6 +1773,7 @@ export function ConversationTimeline({
   onSelectThread,
   onOpenTurnDiff,
   onZoomImage,
+  resolveLocalImageUrl,
   onQuoteText,
   onReplyMessage,
   onRewindAndEdit,
@@ -2400,6 +2408,7 @@ export function ConversationTimeline({
                       forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
+                      resolveLocalImageUrl={resolveLocalImageUrl}
                       onRunCommandInTerminal={onRunCommandInTerminal}
                       onSendDirect={onSendDirect}
                       onQuoteText={onQuoteText}
@@ -2501,6 +2510,7 @@ export function ConversationTimeline({
                       forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
+                      resolveLocalImageUrl={resolveLocalImageUrl}
                       onRunCommandInTerminal={onRunCommandInTerminal}
                       onToggleExpand={detachFollow}
                     />
@@ -2610,6 +2620,7 @@ export function ConversationTimeline({
                       forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
+                      resolveLocalImageUrl={resolveLocalImageUrl}
                       onRunCommandInTerminal={onRunCommandInTerminal}
                       onToggleExpand={detachFollow}
                     />
@@ -2716,6 +2727,7 @@ export function ConversationTimeline({
                         text={block.text}
                         onOpenFilePath={onOpenFilePath}
                         onZoomImage={onZoomImage}
+                        resolveLocalImageUrl={resolveLocalImageUrl}
                         onRunCommandInTerminal={onRunCommandInTerminal}
                       />
                     </div>

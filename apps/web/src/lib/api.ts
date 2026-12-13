@@ -572,6 +572,9 @@ export const projectsApi = {
       mimeType?: string;
     }>(`/api/projects/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`);
   },
+  rawFileUrl(id: string, filePath: string) {
+    return `/api/projects/${encodeURIComponent(id)}/file-raw?path=${encodeURIComponent(filePath)}`;
+  },
   create(payload: { hostId: string; name: string; repoPath: string; defaultBranch?: string; safeCommands?: string[] }) {
     return apiFetch<ProjectItem>('/api/projects', {
       method: 'POST',
@@ -807,6 +810,9 @@ export const tasksApi = {
       isBase64?: boolean;
       mimeType?: string;
     }>(`/api/tasks/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`);
+  },
+  rawFileUrl(id: string, filePath: string) {
+    return `/api/tasks/${encodeURIComponent(id)}/file-raw?path=${encodeURIComponent(filePath)}`;
   },
   updateSettings(
     id: string,
@@ -1476,6 +1482,9 @@ export const externalApi = {
       isBase64?: boolean;
       mimeType?: string;
     }>(`/api/external-sessions/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`);
+  },
+  rawFileUrl(id: string, filePath: string) {
+    return `/api/external-sessions/${encodeURIComponent(id)}/file-raw?path=${encodeURIComponent(filePath)}`;
   },
   takeover(
     id: string,

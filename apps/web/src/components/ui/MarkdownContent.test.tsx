@@ -74,4 +74,32 @@ describe('MarkdownContent P1 GFM & code toolbar enhancements', () => {
     expect(html).toContain('class="cc-md-inline-code cc-md-local-ref" title="mailto:dev@example.com"');
     expect(html).toContain('class="cc-md-inline-code cc-md-local-ref" title="#summary"');
   });
+
+  it('renders inline image previews for local generated-images backtick refs and local Markdown images', () => {
+    const md = `已生成一张人体解剖示意图。\n\n文件位置：\`C:\\Users\\KSG\\.factory\\generated-images\\generated-1797124109921-33a15c4e.png\``;
+    const html = renderToStaticMarkup(
+      <MarkdownContent
+        text={md}
+        onOpenFilePath={() => {}}
+        onZoomImage={() => {}}
+        resolveLocalImageUrl={(fp) => `/api/tasks/t-1/file-raw?path=${encodeURIComponent(fp)}`}
+      />,
+    );
+    expect(html).toContain('class="cc-md-local-img-gallery"');
+    expect(html).toContain('/api/tasks/t-1/file-raw?path=');
+    expect(html).toContain('generated-1797124109921-33a15c4e.png');
+    expect(html).toContain('点击放大预览图片：');
+
+    const mdImg = `![预览图](C:/Users/KSG/.factory/generated-images/body.png)`;
+    const imgHtml = renderToStaticMarkup(
+      <MarkdownContent
+        text={mdImg}
+        onZoomImage={() => {}}
+        resolveLocalImageUrl={(fp) => `/api/tasks/t-1/file-raw?path=${encodeURIComponent(fp)}`}
+      />,
+    );
+    // Explicit Markdown image renders inline without duplicating a gallery strip
+    expect(imgHtml).toContain('class="cc-md-local-img-card"');
+    expect(imgHtml).not.toContain('class="cc-md-local-img-gallery"');
+  });
 });

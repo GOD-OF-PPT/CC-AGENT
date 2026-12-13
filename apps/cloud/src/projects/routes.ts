@@ -22,6 +22,8 @@ import { hosts, projects, tasks } from '../db/schema.js';
 import type { ExternalSessionService } from '../external/routes.js';
 import type { HostHub } from '../hosts/hub.js';
 import {
+  buildRawImageResponse,
+  resolveCliGeneratedMediaDirs,
   resolveCodexWorktreesDir,
   resolveWorkspaceFileTargets,
   WorkspaceFileNotFoundError,
@@ -399,6 +401,7 @@ export function createProjectRoutes(
           ...hostProjects.map((p) => p.repoPath),
           hostRow?.cloneRoot,
           resolveCodexWorktreesDir(hostRow?.clisJson, isWin),
+          ...resolveCliGeneratedMediaDirs(hostRow?.clisJson, isWin),
         ],
         isWin,
       });
@@ -415,6 +418,64 @@ export function createProjectRoutes(
         projectId: project.id,
         ...res,
       });
+    } catch (err) {
+      if (err instanceof WorkspacePathForbiddenError) {
+        return c.json({ error: err.message }, 403);
+      }
+      if (err instanceof WorkspaceFileNotFoundError) {
+        return c.json({ error: err.message }, 404);
+      }
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.get('/:id/file-raw', async (c) => {
+    const id = c.req.param('id');
+    const filePath = c.req.query('path')?.trim();
+    if (!filePath) {
+      return c.json({ error: 'Missing path query parameter' }, 400);
+    }
+    const [project] = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
+    if (!project) {
+      return c.json({ error: 'Project not found' }, 404);
+    }
+    if (!hub || !hub.isHostOnline(project.hostId)) {
+      return c.json({ error: '宿主机当前离线，无法预览文件内容' }, 409);
+    }
+    try {
+      const [hostRow] = await db
+        .select()
+        .from(hosts)
+        .where(eq(hosts.id, project.hostId))
+        .limit(1);
+      const isWin = hostRow?.os?.toLowerCase().includes('win') ?? false;
+      const hostProjects = await db
+        .select()
+        .from(projects)
+        .where(eq(projects.hostId, project.hostId));
+      const resolved = resolveWorkspaceFileTargets(filePath, {
+        relativeRoots: [project.repoPath],
+        allowedAbsoluteRoots: [
+          ...hostProjects.map((p) => p.repoPath),
+          hostRow?.cloneRoot,
+          resolveCodexWorktreesDir(hostRow?.clisJson, isWin),
+          ...resolveCliGeneratedMediaDirs(hostRow?.clisJson, isWin),
+        ],
+        isWin,
+      });
+      const res = await readWorkspaceFileWithFallback({
+        hub,
+        hostId: project.hostId,
+        requestedPath: filePath,
+        attempts: resolved.attempts,
+        allowSearchFallback: !resolved.isAbsolute,
+        isWin,
+      });
+      const imgResp = buildRawImageResponse(res);
+      if (!imgResp) {
+        return c.json({ error: '仅支持图片文件预览' }, 415);
+      }
+      return imgResp;
     } catch (err) {
       if (err instanceof WorkspacePathForbiddenError) {
         return c.json({ error: err.message }, 403);

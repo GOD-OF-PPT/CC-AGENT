@@ -18,8 +18,175 @@ export { parseFileLineRef };
 interface MarkdownContentProps {
   text: string;
   onOpenFilePath?: (filePath: string, line?: number) => void;
-  onZoomImage?: (src: string, alt?: string) => void;
+  onZoomImage?: (src: string, alt?: string, filePath?: string) => void;
   onRunCommandInTerminal?: (command: string) => void;
+  resolveLocalImageUrl?: (filePath: string) => string | null;
+}
+
+export const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|ico|svg)$/i;
+
+export function isImageFilePath(filePath: string): boolean {
+  const clean = filePath.trim().replace(/[?#].*$/, '');
+  return IMAGE_FILE_EXT_RE.test(clean);
+}
+
+function getFileBasename(filePath: string): string {
+  const parts = filePath.replace(/\\/g, '/').split('/').filter(Boolean);
+  return parts[parts.length - 1] || filePath;
+}
+
+function LocalImagePreviewCard({
+  src,
+  alt,
+  filePath,
+  onZoomImage,
+  onOpenFilePath,
+}: {
+  src: string;
+  alt: string;
+  filePath: string;
+  onZoomImage?: (src: string, alt?: string, filePath?: string) => void;
+  onOpenFilePath?: (filePath: string) => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
+  const effectiveSrc = retryTick > 0 ? `${src}${src.includes('?') ? '&' : '?'}_r=${retryTick}` : src;
+  const label = alt || getFileBasename(filePath);
+
+  if (failed) {
+    return (
+      <div className="cc-md-local-img-fallback">
+        <ImageIcon size={13} />
+        <span className="mono">{getFileBasename(filePath)}</span>
+        <button
+          type="button"
+          className="cc-mini-btn"
+          onClick={() => {
+            setFailed(false);
+            setRetryTick((n) => n + 1);
+          }}
+        >
+          重试加载
+        </button>
+        {onOpenFilePath && (
+          <button
+            type="button"
+            className="cc-mini-btn"
+            onClick={() => onOpenFilePath(filePath)}
+          >
+            右侧打开
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="cc-md-local-img-card"
+      onClick={() => {
+        if (onZoomImage) {
+          onZoomImage(effectiveSrc, filePath, filePath);
+        } else {
+          onOpenFilePath?.(filePath);
+        }
+      }}
+      title={`点击放大查看：${filePath}`}
+    >
+      <img
+        src={effectiveSrc}
+        alt={label}
+        className="cc-md-local-img"
+        loading="lazy"
+        onError={() => setFailed(true)}
+      />
+      <span className="cc-md-local-img-caption mono">{getFileBasename(filePath)}</span>
+    </button>
+  );
+}
+
+/**
+ * Collects unique local image paths referenced via backtick file chips or Markdown links
+ * (outside fenced code blocks and `<details>` blocks, and excluding images already rendered
+ * inline by explicit `![alt](path)` syntax) so messages can show automatic inline thumbnails.
+ */
+export function extractReferencedLocalImages(markdown: string): Array<{ path: string; label: string }> {
+  if (!markdown) return [];
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  const explicitImageKeys = new Set<string>();
+  const collected: Array<{ path: string; label: string }> = [];
+  const seenKeys = new Set<string>();
+
+  const normKey = (p: string) => {
+    const slash = p.trim().replace(/\\/g, '/');
+    return /^[A-Za-z]:\//.test(slash) ? slash.toLowerCase() : slash;
+  };
+
+  let inFence = false;
+  let inDetails = false;
+  const tokenRe =
+    /(!\[[^\]]*\]\((?:[^()\s]|\([^()\s]*\))+\)|`[^`\n]+`|\[(?:[^[\]\n]|\[[^[\]\n]*\])+\]\((?:[^()\s]|\([^()\s]*\))+\))/g;
+
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (/^\s*<details(?:\s[^>]*)?>\s*$/i.test(line)) {
+      inDetails = true;
+      continue;
+    }
+    if (/^\s*<\/details>\s*$/i.test(line)) {
+      inDetails = false;
+      continue;
+    }
+    if (inDetails) continue;
+
+    tokenRe.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tokenRe.exec(line)) !== null) {
+      const tok = match[0];
+      if (tok.startsWith('![')) {
+        const im = tok.match(/^!\[([^\]]*)\]\((.+)\)$/);
+        if (im) {
+          const src = im[2].trim();
+          const { openPath } = compactLocalLinkLabel(im[1] || src, src);
+          if (openPath && isImageFilePath(openPath)) {
+            explicitImageKeys.add(normKey(openPath));
+          }
+        }
+      } else if (tok.startsWith('`') && tok.endsWith('`')) {
+        const inner = tok.slice(1, -1);
+        const ref = extractClickableFileRef(inner);
+        if (ref && !ref.line && isImageFilePath(ref.path)) {
+          const k = normKey(ref.path);
+          if (!seenKeys.has(k)) {
+            seenKeys.add(k);
+            collected.push({ path: ref.path, label: getFileBasename(ref.path) });
+          }
+        }
+      } else if (tok.startsWith('[')) {
+        const lm = tok.match(/^\[((?:[^[\]\n]|\[[^[\]\n]*\])+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)$/);
+        if (lm && !/^https?:\/\//i.test(lm[2])) {
+          const plainLabel = lm[1].replace(/^`(.+)`$/, '$1');
+          const { openPath, openLine } = compactLocalLinkLabel(plainLabel, lm[2]);
+          if (openPath && !openLine && isImageFilePath(openPath)) {
+            const k = normKey(openPath);
+            if (!seenKeys.has(k)) {
+              seenKeys.add(k);
+              collected.push({ path: openPath, label: plainLabel || getFileBasename(openPath) });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return collected
+    .filter((item) => !explicitImageKeys.has(normKey(item.path)))
+    .slice(0, 6);
 }
 
 const SHELL_LANG_RE = /^(?:sh|bash|zsh|fish|shell|powershell|pwsh)$/i;
@@ -155,8 +322,9 @@ function renderInline(
   line: string,
   keyPrefix: string,
   onOpenFilePath?: (filePath: string, line?: number) => void,
-  onZoomImage?: (src: string, alt?: string) => void,
+  onZoomImage?: (src: string, alt?: string, filePath?: string) => void,
   depth = 0,
+  resolveLocalImageUrl?: (filePath: string) => string | null,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   // Tokenize Markdown images, inline code, bold, italic, strikethrough, balanced [label](target) links, and bare URLs
@@ -191,7 +359,19 @@ function renderInline(
           );
         } else {
           const { display, fullPath, openPath, isCodeLabel } = compactLocalLinkLabel(alt || src, src);
-          if (openPath && onOpenFilePath) {
+          const resolvedImgUrl = openPath && isImageFilePath(openPath) ? resolveLocalImageUrl?.(openPath) ?? null : null;
+          if (openPath && resolvedImgUrl) {
+            nodes.push(
+              <LocalImagePreviewCard
+                key={`${keyPrefix}-limg-${idx++}`}
+                src={resolvedImgUrl}
+                alt={alt}
+                filePath={openPath}
+                onZoomImage={onZoomImage}
+                onOpenFilePath={onOpenFilePath}
+              />,
+            );
+          } else if (openPath && onOpenFilePath) {
             nodes.push(
               <button
                 key={`${keyPrefix}-imgchip-${idx++}`}
@@ -233,21 +413,43 @@ function renderInline(
           </span>,
         );
       } else {
-        const fileCandidate = onOpenFilePath ? extractClickableFileRef(inner) : null;
-        if (fileCandidate && onOpenFilePath) {
-          const isImgFile = /\.(?:png|jpg|jpeg|gif|webp|svg)$/i.test(fileCandidate.path);
-          nodes.push(
-            <button
-              key={`${keyPrefix}-f-${idx++}`}
-              type="button"
-              className="cc-md-file-chip mono"
-              title={`点击在右侧文件预览中打开 ${fileCandidate.path}${fileCandidate.line ? ` 第 ${fileCandidate.line} 行` : ''}`}
-              onClick={() => onOpenFilePath(fileCandidate.path, fileCandidate.line)}
-            >
-              {isImgFile ? <ImageIcon size={12} /> : <FileCodeIcon size={12} />}
-              <span>{inner}</span>
-            </button>,
-          );
+        const fileCandidate = onOpenFilePath || resolveLocalImageUrl ? extractClickableFileRef(inner) : null;
+        if (fileCandidate && (onOpenFilePath || resolveLocalImageUrl)) {
+          const isImgFile = isImageFilePath(fileCandidate.path);
+          const resolvedImgUrl = isImgFile && !fileCandidate.line ? resolveLocalImageUrl?.(fileCandidate.path) ?? null : null;
+          if (resolvedImgUrl && onZoomImage) {
+            nodes.push(
+              <button
+                key={`${keyPrefix}-f-${idx++}`}
+                type="button"
+                className="cc-md-file-chip mono"
+                title={`点击放大预览图片：${fileCandidate.path}`}
+                onClick={() => onZoomImage(resolvedImgUrl, fileCandidate.path, fileCandidate.path)}
+              >
+                <ImageIcon size={12} />
+                <span>{inner}</span>
+              </button>,
+            );
+          } else if (onOpenFilePath) {
+            nodes.push(
+              <button
+                key={`${keyPrefix}-f-${idx++}`}
+                type="button"
+                className="cc-md-file-chip mono"
+                title={`点击在右侧文件预览中打开 ${fileCandidate.path}${fileCandidate.line ? ` 第 ${fileCandidate.line} 行` : ''}`}
+                onClick={() => onOpenFilePath(fileCandidate.path, fileCandidate.line)}
+              >
+                {isImgFile ? <ImageIcon size={12} /> : <FileCodeIcon size={12} />}
+                <span>{inner}</span>
+              </button>,
+            );
+          } else {
+            nodes.push(
+              <code key={`${keyPrefix}-c-${idx++}`} className="cc-md-inline-code">
+                {inner}
+              </code>,
+            );
+          }
         } else {
           nodes.push(
             <code key={`${keyPrefix}-c-${idx++}`} className="cc-md-inline-code">
@@ -260,21 +462,21 @@ function renderInline(
       const inner = tok.slice(2, -2);
       nodes.push(
         <strong key={`${keyPrefix}-b-${idx++}`} className="cc-md-strong">
-          {depth < 2 ? renderInline(inner, `${keyPrefix}-b-${idx}`, onOpenFilePath, onZoomImage, depth + 1) : inner}
+          {depth < 2 ? renderInline(inner, `${keyPrefix}-b-${idx}`, onOpenFilePath, onZoomImage, depth + 1, resolveLocalImageUrl) : inner}
         </strong>,
       );
     } else if (tok.startsWith('~~') && tok.endsWith('~~')) {
       const inner = tok.slice(2, -2);
       nodes.push(
         <del key={`${keyPrefix}-del-${idx++}`} style={{ opacity: 0.72 }}>
-          {depth < 2 ? renderInline(inner, `${keyPrefix}-del-${idx}`, onOpenFilePath, onZoomImage, depth + 1) : inner}
+          {depth < 2 ? renderInline(inner, `${keyPrefix}-del-${idx}`, onOpenFilePath, onZoomImage, depth + 1, resolveLocalImageUrl) : inner}
         </del>,
       );
     } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
       const inner = tok.slice(1, -1);
       nodes.push(
         <em key={`${keyPrefix}-em-${idx++}`}>
-          {depth < 2 ? renderInline(inner, `${keyPrefix}-em-${idx}`, onOpenFilePath, onZoomImage, depth + 1) : inner}
+          {depth < 2 ? renderInline(inner, `${keyPrefix}-em-${idx}`, onOpenFilePath, onZoomImage, depth + 1, resolveLocalImageUrl) : inner}
         </em>,
       );
     } else if (tok.startsWith('[')) {
@@ -297,8 +499,23 @@ function renderInline(
         } else {
           const plainLabel = linkLabel.replace(/^`(.+)`$/, '$1');
           const { display, fullPath, openPath, openLine, isCodeLabel } = compactLocalLinkLabel(plainLabel, linkTarget);
-          const isImgFile = /\.(?:png|jpg|jpeg|gif|webp|svg)$/i.test(openPath ?? fullPath);
-          if (openPath && onOpenFilePath) {
+          const isImgFile = isImageFilePath(openPath ?? fullPath);
+          const resolvedImgUrl =
+            isImgFile && openPath && !openLine ? resolveLocalImageUrl?.(openPath) ?? null : null;
+          if (openPath && resolvedImgUrl && onZoomImage) {
+            nodes.push(
+              <button
+                key={`${keyPrefix}-lf-${idx++}`}
+                type="button"
+                className={`cc-md-file-chip${isCodeLabel ? ' mono' : ''}`}
+                title={`点击放大预览图片：${fullPath}`}
+                onClick={() => onZoomImage(resolvedImgUrl, fullPath, openPath)}
+              >
+                <ImageIcon size={12} />
+                <span>{display}</span>
+              </button>,
+            );
+          } else if (openPath && onOpenFilePath) {
             nodes.push(
               <button
                 key={`${keyPrefix}-lf-${idx++}`}
@@ -543,6 +760,7 @@ export function MarkdownContent({
   onOpenFilePath,
   onZoomImage,
   onRunCommandInTerminal,
+  resolveLocalImageUrl,
 }: MarkdownContentProps) {
   if (!text) return null;
 
@@ -578,6 +796,7 @@ export function MarkdownContent({
               onOpenFilePath={onOpenFilePath}
               onZoomImage={onZoomImage}
               onRunCommandInTerminal={onRunCommandInTerminal}
+              resolveLocalImageUrl={resolveLocalImageUrl}
             />
           </div>
         </details>,
@@ -643,7 +862,7 @@ export function MarkdownContent({
             <thead>
               <tr>
                 {headers.map((h, hi) => (
-                  <th key={hi}>{renderInline(h, `${keyBase}-h-${hi}`, onOpenFilePath, onZoomImage)}</th>
+                  <th key={hi}>{renderInline(h, `${keyBase}-h-${hi}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl)}</th>
                 ))}
               </tr>
             </thead>
@@ -652,7 +871,7 @@ export function MarkdownContent({
                 <tr key={ri}>
                   {headers.map((_, ci) => (
                     <td key={ci}>
-                      {renderInline(row[ci] ?? '', `${keyBase}-r-${ri}-${ci}`, onOpenFilePath, onZoomImage)}
+                      {renderInline(row[ci] ?? '', `${keyBase}-r-${ri}-${ci}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl)}
                     </td>
                   ))}
                 </tr>
@@ -668,7 +887,7 @@ export function MarkdownContent({
     const heading = line.match(/^(#{1,6})\s+(.+)$/);
     if (heading) {
       const level = heading[1]!.length;
-      const content = renderInline(heading[2]!, `h-${blockIdx}`, onOpenFilePath, onZoomImage);
+      const content = renderInline(heading[2]!, `h-${blockIdx}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl);
       const levelCls = `h-lv${Math.min(level, 4)}`;
       blocks.push(
         <div
@@ -700,7 +919,7 @@ export function MarkdownContent({
           <div key={keyBase} className={`cc-md-callout ${tone}`}>
             <div className="cc-md-callout-title">{kind}</div>
             {bodyLines.map((ql, qi) => (
-              <div key={qi}>{renderInline(ql, `${keyBase}-${qi}`, onOpenFilePath, onZoomImage)}</div>
+              <div key={qi}>{renderInline(ql, `${keyBase}-${qi}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl)}</div>
             ))}
           </div>,
         );
@@ -708,7 +927,7 @@ export function MarkdownContent({
         blocks.push(
           <blockquote key={keyBase} className="cc-md-quote">
             {quoteLines.map((ql, qi) => (
-              <div key={qi}>{renderInline(ql, `${keyBase}-${qi}`, onOpenFilePath, onZoomImage)}</div>
+              <div key={qi}>{renderInline(ql, `${keyBase}-${qi}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl)}</div>
             ))}
           </blockquote>,
         );
@@ -727,7 +946,7 @@ export function MarkdownContent({
       blocks.push(
         <div key={keyBase} className="cc-md-callout amber">
           {calloutLines.map((cl, ci) => (
-            <div key={ci}>{renderInline(cl, `${keyBase}-${ci}`, onOpenFilePath, onZoomImage)}</div>
+            <div key={ci}>{renderInline(cl, `${keyBase}-${ci}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl)}</div>
           ))}
         </div>,
       );
@@ -832,7 +1051,7 @@ export function MarkdownContent({
                 <span className={`cc-md-marker bullet lv-${it.indent}`} aria-hidden="true" />
               )}
               <div className="cc-md-nested-body">
-                <span>{renderInline(it.text, `${keyBase}-${li}`, onOpenFilePath, onZoomImage)}</span>
+                <span>{renderInline(it.text, `${keyBase}-${li}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl)}</span>
                 {it.codeBlocks && it.codeBlocks.length > 0 && (
                   <div className="cc-md-nested-codes">
                     {it.codeBlocks.map((cb, cbi) =>
@@ -881,12 +1100,39 @@ export function MarkdownContent({
         {paraLines.map((pl, pi) => (
           <Fragment key={pi}>
             {pi > 0 && <br />}
-            {renderInline(pl, `${keyBase}-${pi}`, onOpenFilePath, onZoomImage)}
+            {renderInline(pl, `${keyBase}-${pi}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl)}
           </Fragment>
         ))}
       </p>,
     );
   }
 
-  return <div className="cc-md">{blocks}</div>;
+  const referencedImages = resolveLocalImageUrl
+    ? extractReferencedLocalImages(text)
+        .map((item) => {
+          const url = resolveLocalImageUrl(item.path);
+          return url ? { ...item, url } : null;
+        })
+        .filter((x): x is { path: string; label: string; url: string } => x !== null)
+    : [];
+
+  return (
+    <div className="cc-md">
+      {blocks}
+      {referencedImages.length > 0 && (
+        <div className="cc-md-local-img-gallery" aria-label="图片预览">
+          {referencedImages.map((img) => (
+            <LocalImagePreviewCard
+              key={img.path}
+              src={img.url}
+              alt={img.label}
+              filePath={img.path}
+              onZoomImage={onZoomImage}
+              onOpenFilePath={onOpenFilePath}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }

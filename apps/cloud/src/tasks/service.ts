@@ -16,6 +16,7 @@ import type { AppDb } from '../db/index.js';
 import { hostEvents, hosts, projects, tasks, type ProjectRow, type TaskRow } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import {
+  resolveCliGeneratedMediaDirs,
   resolveCodexWorktreesDir,
   resolveWorkspaceFileTargets,
 } from '../lib/workspaceFilePath.js';
@@ -641,11 +642,8 @@ export class TaskService {
       ...hostProjects.map((p) => p.repoPath),
       hostRow?.cloneRoot,
       resolveCodexWorktreesDir(hostRow?.clisJson, isWin),
+      ...resolveCliGeneratedMediaDirs(hostRow?.clisJson, isWin),
     ];
-
-    if (!task.worktreePath && !taskProject?.repoPath) {
-      throw new Error('Task worktree is not initialized yet');
-    }
 
     const resolved = resolveWorkspaceFileTargets(requestedPath, {
       relativeRoots,

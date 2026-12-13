@@ -47,6 +47,7 @@ import {
   UnlockIcon,
 } from '../../components/ui/icons';
 import { HarnessBadge as V5HarnessBadge } from '../../components/ui/IconFirst';
+import { isImageFilePath } from '../../components/ui/MarkdownContent';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
@@ -410,7 +411,12 @@ export function WorkbenchPage({
   const [busy, setBusy] = useState(false);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
+  const [lightbox, setLightbox] = useState<{
+    src: string;
+    alt?: string;
+    filePath?: string;
+    loadError?: boolean;
+  } | null>(null);
   const [centerWidthBand, setCenterWidthBand] = useState<'normal' | 'compact' | 'tight'>(() => {
     if (typeof window === 'undefined') return 'normal';
     if (window.innerWidth <= 560) return 'tight';
@@ -1083,11 +1089,42 @@ export function WorkbenchPage({
     setWorkspaceFiles(paths);
   }, []);
 
-  const handleOpenFileFromChat = useCallback((filePath: string, line?: number) => {
+  const resolveLocalImageUrl = useCallback(
+    (filePath: string): string | null => {
+      if (!filePath.trim()) return null;
+      if (selection.kind === 'task' && activeTask) {
+        return tasksApi.rawFileUrl(activeTask.id, filePath);
+      }
+      if (selection.kind === 'external' && selectedExternal) {
+        return externalApi.rawFileUrl(selectedExternal.id, filePath);
+      }
+      if (draftProject) {
+        return projectsApi.rawFileUrl(draftProject.id, filePath);
+      }
+      return null;
+    },
+    [selection.kind, activeTask?.id, selectedExternal?.id, draftProject?.id],
+  );
+
+  const handleOpenFileInInspector = useCallback((filePath: string, line?: number) => {
     setInspectorOpen(true);
     setInspectorTab('files');
     setRequestedPreview(line ? { path: filePath, line } : { path: filePath });
   }, []);
+
+  const handleOpenFileFromChat = useCallback(
+    (filePath: string, line?: number) => {
+      if (!line && isImageFilePath(filePath)) {
+        const rawUrl = resolveLocalImageUrl(filePath);
+        if (rawUrl) {
+          setLightbox({ src: rawUrl, alt: filePath, filePath, loadError: false });
+          return;
+        }
+      }
+      handleOpenFileInInspector(filePath, line);
+    },
+    [resolveLocalImageUrl, handleOpenFileInInspector],
+  );
 
   const handleJumpToBlock = useCallback((blockId: string) => {
     const root = timelineScrollRef.current;
@@ -1100,8 +1137,8 @@ export function WorkbenchPage({
     window.setTimeout(() => target.classList.remove('v3-block-flash'), 1800);
   }, []);
 
-  const handleZoomImage = useCallback((src: string, alt?: string) => {
-    setLightbox({ src, alt });
+  const handleZoomImage = useCallback((src: string, alt?: string, filePath?: string) => {
+    setLightbox({ src, alt, filePath, loadError: false });
   }, []);
 
   const handleQuoteText = useCallback(
@@ -3194,6 +3231,7 @@ export function WorkbenchPage({
                   setRequestedTurnSeq((prev) => ({ turnSeq, seq: (prev?.seq ?? 0) + 1 }));
                 }}
                 onZoomImage={handleZoomImage}
+                resolveLocalImageUrl={resolveLocalImageUrl}
                 onQuoteText={handleQuoteText}
                 onReplyMessage={handleReplyMessage}
                 onRewindAndEdit={handleRewindAndEdit}
@@ -3528,6 +3566,7 @@ export function WorkbenchPage({
                 onOpenFilePath={handleOpenFileFromChat}
                 onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}
                 onZoomImage={handleZoomImage}
+                resolveLocalImageUrl={resolveLocalImageUrl}
                 onQuoteText={handleQuoteText}
                 onReplyMessage={handleReplyMessage}
                 onSendDirect={handleSendDirect}
@@ -4228,17 +4267,99 @@ export function WorkbenchPage({
               >
                 {lightbox.alt || '图片预览'}
               </span>
-              <button
-                type="button"
-                className="v3-modal-close-btn"
-                title="关闭 (Esc)"
-                aria-label="关闭"
-                onClick={() => setLightbox(null)}
-              >
-                <CloseIcon size={15} />
-              </button>
+              <div className="cc-lightbox-actions">
+                {lightbox.filePath && (
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    title="在右侧文件面板打开"
+                    onClick={() => {
+                      const fp = lightbox.filePath!;
+                      setLightbox(null);
+                      handleOpenFileInInspector(fp);
+                    }}
+                  >
+                    <PanelRightIcon size={13} />
+                    <span>右侧打开</span>
+                  </button>
+                )}
+                <a
+                  href={lightbox.src}
+                  download={
+                    (lightbox.filePath || lightbox.alt || 'image.png')
+                      .replace(/\\/g, '/')
+                      .split('/')
+                      .filter(Boolean)
+                      .pop() || 'image.png'
+                  }
+                  className="cc-mini-btn"
+                  title="下载原图"
+                >
+                  <DownloadIcon size={13} />
+                  <span>下载</span>
+                </a>
+                <button
+                  type="button"
+                  className="v3-modal-close-btn"
+                  title="关闭 (Esc)"
+                  aria-label="关闭"
+                  onClick={() => setLightbox(null)}
+                >
+                  <CloseIcon size={15} />
+                </button>
+              </div>
             </div>
-            <img src={lightbox.src} alt={lightbox.alt || 'preview'} className="cc-lightbox-img" />
+            {lightbox.loadError ? (
+              <div className="cc-lightbox-error">
+                <div style={{ fontSize: 13, color: 'var(--ink)', fontWeight: 500 }}>
+                  图片暂时无法加载
+                </div>
+                <div className="mono" style={{ fontSize: 11.5, color: 'var(--dim)', wordBreak: 'break-all' }}>
+                  {lightbox.filePath || lightbox.alt || lightbox.src}
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() =>
+                      setLightbox((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              loadError: false,
+                              src: `${prev.src.replace(/([?&])_r=\d+/, '$1').replace(/[?&]$/, '')}${prev.src.includes('?') ? '&' : '?'}_r=${Date.now()}`,
+                            }
+                          : null,
+                      )
+                    }
+                  >
+                    <RefreshIcon size={12} /> 重试
+                  </button>
+                  {lightbox.filePath && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={() => {
+                        const fp = lightbox.filePath!;
+                        setLightbox(null);
+                        handleOpenFileInInspector(fp);
+                      }}
+                    >
+                      <PanelRightIcon size={12} /> 在右侧查看详情
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <img
+                src={lightbox.src}
+                alt={lightbox.alt || 'preview'}
+                className="cc-lightbox-img"
+                onError={() =>
+                  setLightbox((prev) => (prev ? { ...prev, loadError: true } : null))
+                }
+              />
+            )}
           </div>
         </div>
       )}

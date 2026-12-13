@@ -469,26 +469,11 @@ export function RightInspectorDock({
       setCopied(false);
       try {
         if (target.kind === 'task') {
-          if (target.task.worktreePath) {
-            const res = await tasksApi.readFile(target.task.id, relPath);
-            if (fileReqSeqRef.current !== reqSeq) return;
-            if (res.path) setSelectedFile(res.path);
-            if (res.rootPath) setRootPathLabel(res.rootPath);
-            setFileContent(res);
-          } else if (target.project) {
-            const res = await projectsApi.readFile(target.project.id, relPath);
-            if (fileReqSeqRef.current !== reqSeq) return;
-            if (res.path) setSelectedFile(res.path);
-            if (res.rootPath) setRootPathLabel(res.rootPath);
-            setFileContent({
-              path: res.path,
-              content: res.content,
-              size: res.size,
-              truncated: res.truncated,
-              isBase64: res.isBase64,
-              mimeType: res.mimeType,
-            });
-          }
+          const res = await tasksApi.readFile(target.task.id, relPath);
+          if (fileReqSeqRef.current !== reqSeq) return;
+          if (res.path) setSelectedFile(res.path);
+          if (res.rootPath) setRootPathLabel(res.rootPath);
+          setFileContent(res);
         } else if (target.kind === 'external') {
           const res = await externalApi.readFile(target.session.id, relPath);
           if (fileReqSeqRef.current !== reqSeq) return;

@@ -155,6 +155,7 @@ export function ProposedPlanCard({
   forceExpand = false,
   onOpenFilePath,
   onZoomImage,
+  resolveLocalImageUrl,
   onRunCommandInTerminal,
   onSendDirect,
   onQuoteText,
@@ -164,7 +165,8 @@ export function ProposedPlanCard({
   isTaskMode: boolean;
   forceExpand?: boolean;
   onOpenFilePath: (filePath: string, line?: number) => void;
-  onZoomImage: (src: string, alt?: string) => void;
+  onZoomImage: (src: string, alt?: string, filePath?: string) => void;
+  resolveLocalImageUrl?: (filePath: string) => string | null;
   onRunCommandInTerminal?: (command: string) => void;
   onSendDirect?: (text: string) => Promise<void>;
   onQuoteText?: (snippet: string, blockId?: string) => void;
@@ -252,6 +254,7 @@ export function ProposedPlanCard({
           text={planMarkdown}
           onOpenFilePath={onOpenFilePath}
           onZoomImage={onZoomImage}
+          resolveLocalImageUrl={resolveLocalImageUrl}
           onRunCommandInTerminal={onRunCommandInTerminal}
         />
       </div>
