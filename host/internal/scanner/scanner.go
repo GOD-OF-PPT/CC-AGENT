@@ -166,6 +166,9 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 		if err != nil || fi.IsDir() {
 			continue
 		}
+		if isCodexSubagentOrInternalRollout(filePath) {
+			continue
+		}
 		meta, hasMeta := indexByID[lowerID]
 		extID := lowerID
 		if hasMeta && meta.id != "" {
@@ -303,6 +306,125 @@ func inspectCodexRolloutState(filePath string, baseUpd time.Time, now time.Time)
 	return upd, now.Sub(upd) < activeWriteWindow
 }
 
+// isCodexSubagentOrInternalRollout inspects the opening session_meta line of a Codex
+// rollout JSONL file and returns true when the thread is a spawned subagent (e.g. Ultra /
+// spawn_agent / review / compact) or internal background worker (memory_consolidation /
+// guardian) rather than a top-level user conversation. Manual user /fork threads keep a
+// top-level source ("vscode" / "cli") and are NOT filtered.
+func isCodexSubagentOrInternalRollout(filePath string) bool {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	br := bufio.NewReaderSize(f, 32*1024)
+	for i := 0; i < 3; i++ {
+		line, rerr := br.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var rec struct {
+				Type    string          `json:"type"`
+				Payload json.RawMessage `json:"payload"`
+			}
+			if json.Unmarshal(trimmed, &rec) == nil && rec.Type == "session_meta" && len(rec.Payload) > 0 {
+				return isCodexSubagentPayload(rec.Payload)
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	return false
+}
+
+func isCodexSubagentPayload(raw json.RawMessage) bool {
+	var payload struct {
+		Source         json.RawMessage `json:"source"`
+		ParentThreadID string          `json:"parent_thread_id"`
+		ParentCamel    string          `json:"parentThreadId"`
+		AgentNickname  string          `json:"agent_nickname"`
+		AgentNickCamel string          `json:"agentNickname"`
+		AgentRole      string          `json:"agent_role"`
+		AgentRoleCamel string          `json:"agentRole"`
+		AgentPath      string          `json:"agent_path"`
+		AgentPathCamel string          `json:"agentPath"`
+		IsSubagent     bool            `json:"is_subagent"`
+		IsSubCamel     bool            `json:"isSubagent"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return false
+	}
+	if payload.IsSubagent || payload.IsSubCamel ||
+		strings.TrimSpace(payload.ParentThreadID) != "" ||
+		strings.TrimSpace(payload.ParentCamel) != "" ||
+		strings.TrimSpace(payload.AgentNickname) != "" ||
+		strings.TrimSpace(payload.AgentNickCamel) != "" ||
+		strings.TrimSpace(payload.AgentRole) != "" ||
+		strings.TrimSpace(payload.AgentRoleCamel) != "" ||
+		strings.TrimSpace(payload.AgentPath) != "" ||
+		strings.TrimSpace(payload.AgentPathCamel) != "" {
+		return true
+	}
+	srcTrimmed := bytes.TrimSpace(payload.Source)
+	if len(srcTrimmed) == 0 {
+		return false
+	}
+	if srcTrimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(srcTrimmed, &s) == nil {
+			switch strings.ToLower(strings.TrimSpace(s)) {
+			case "subagent", "sub_agent", "internal", "memory_consolidation", "guardian", "compact", "review":
+				return true
+			}
+		}
+		return false
+	}
+	if srcTrimmed[0] == '{' {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(srcTrimmed, &obj) == nil {
+			for k := range obj {
+				switch strings.ToLower(strings.TrimSpace(k)) {
+				case "subagent", "sub_agent", "internal", "thread_spawn", "threadspawn":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isClaudeSubagentFile(filePath, fileName string) bool {
+	if strings.Contains(strings.ToLower(filepath.ToSlash(filePath)), "/subagents/") {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(fileName), "agent-") {
+		return true
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	br := bufio.NewReaderSize(f, 8*1024)
+	for i := 0; i < 3; i++ {
+		line, rerr := br.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var rec struct {
+				IsSidechain bool `json:"isSidechain"`
+			}
+			if json.Unmarshal(trimmed, &rec) == nil && rec.IsSidechain {
+				return true
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	return false
+}
+
 func scanClaude(home string, now time.Time) []protocol.ExternalSessionSummary {
 	root := filepath.Join(home, ".claude", "projects")
 	if _, err := os.Stat(root); err != nil {
@@ -311,6 +433,9 @@ func scanClaude(home string, now time.Time) []protocol.ExternalSessionSummary {
 	var out []protocol.ExternalSessionSummary
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
+			return nil
+		}
+		if isClaudeSubagentFile(p, d.Name()) {
 			return nil
 		}
 		info, ierr := d.Info()
@@ -850,7 +975,7 @@ func ReadTranscript(cmd protocol.ExternalReadCommand) (map[string]any, error) {
 		truncated = hasMoreBefore
 
 		if hasMoreBefore {
-			headCap := int64(64 * 1024)
+			headCap := int64(128 * 1024)
 			if headCap > startOffset {
 				headCap = startOffset
 			}

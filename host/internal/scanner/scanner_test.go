@@ -386,3 +386,78 @@ func TestReadTranscriptBackwardByteRangePagination(t *testing.T) {
 		}
 	}
 }
+
+func TestScanCodexAndClaudeFilterSubagentRollouts(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CC_SCAN_HOME", home)
+
+	dayDir := filepath.Join(home, ".codex", "sessions", "2026", "12", "14")
+	if err := os.MkdirAll(dayDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rootID := "01a27356-bf6d-7141-816e-732e26ed8dc9"
+	forkID := "01a2735c-1111-7222-8333-444455556666"
+	subSpawnID := "01a2735c-5527-7690-a3a5-2689d2f517bb"
+	subReviewID := "01a2735c-79de-7442-82d1-bdc39d0dbfce"
+	internalID := "01a2735c-eb25-7b71-934e-821a5c95dd0f"
+
+	writeRollout := func(id, metaLine string) {
+		p := filepath.Join(dayDir, "rollout-2026-12-14T15-02-40-"+id+".jsonl")
+		body := metaLine + "\n" + `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"/goal gameplay"}]}}` + "\n"
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Root Codex Desktop session -> MUST be kept
+	writeRollout(rootID, `{"type":"session_meta","payload":{"id":"`+rootID+`","cwd":"E:\\githome\\chenyuan-v3","source":"vscode"}}`)
+	// 2. Manual user /fork thread (has forked_from_id, but top-level source:"vscode") -> MUST be kept
+	writeRollout(forkID, `{"type":"session_meta","payload":{"id":"`+forkID+`","forked_from_id":"`+rootID+`","cwd":"E:\\githome\\chenyuan-v3","source":"vscode"}}`)
+	// 3. Ultra / spawn_agent subagent -> MUST be skipped
+	writeRollout(subSpawnID, `{"type":"session_meta","payload":{"id":"`+subSpawnID+`","forked_from_id":"`+rootID+`","cwd":"E:\\githome\\chenyuan-v3","source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+rootID+`","depth":1,"agent_nickname":"actors"}}}}}`)
+	// 4. Review subagent -> MUST be skipped
+	writeRollout(subReviewID, `{"type":"session_meta","payload":{"id":"`+subReviewID+`","cwd":"E:\\githome\\chenyuan-v3","source":{"subagent":"review"}}}`)
+	// 5. Internal background worker -> MUST be skipped
+	writeRollout(internalID, `{"type":"session_meta","payload":{"id":"`+internalID+`","cwd":"E:\\githome\\chenyuan-v3","source":{"internal":"memory_consolidation"}}}`)
+
+	// Claude sessions: top-level kept, subagents/ and sidechain skipped
+	claudeProj := filepath.Join(home, ".claude", "projects", "demo")
+	claudeSub := filepath.Join(claudeProj, "root-claude", "subagents")
+	if err := os.MkdirAll(claudeSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claudeProj, "root-claude.jsonl"), []byte(`{"type":"user","cwd":"/repo/demo","message":{"role":"user","content":"Main Claude chat"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claudeSub, "agent-abc123.jsonl"), []byte(`{"type":"user","isSidechain":true,"cwd":"/repo/demo","message":{"role":"user","content":"Subagent task"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claudeProj, "sidechain-only.jsonl"), []byte(`{"type":"user","isSidechain":true,"cwd":"/repo/demo","message":{"role":"user","content":"Sidechain prompt"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	items := ScanAll()
+	gotIDs := make(map[string]bool)
+	for _, it := range items {
+		gotIDs[string(it.Harness)+":"+it.ExternalId] = true
+	}
+
+	if !gotIDs["codex:"+rootID] {
+		t.Fatalf("expected root codex session %s to be kept, got %+v", rootID, gotIDs)
+	}
+	if !gotIDs["codex:"+forkID] {
+		t.Fatalf("expected manual /fork codex session %s to be kept, got %+v", forkID, gotIDs)
+	}
+	for _, hidden := range []string{"codex:" + subSpawnID, "codex:" + subReviewID, "codex:" + internalID} {
+		if gotIDs[hidden] {
+			t.Fatalf("expected subagent/internal codex session %s to be filtered out, got %+v", hidden, gotIDs)
+		}
+	}
+	if !gotIDs["claude:root-claude"] {
+		t.Fatalf("expected root claude session to be kept, got %+v", gotIDs)
+	}
+	if gotIDs["claude:agent-abc123"] || gotIDs["claude:sidechain-only"] {
+		t.Fatalf("expected claude subagent/sidechain sessions to be filtered out, got %+v", gotIDs)
+	}
+}

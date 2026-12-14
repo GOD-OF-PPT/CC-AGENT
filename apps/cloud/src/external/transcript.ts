@@ -6,7 +6,7 @@ import type {
   ToolQuestionOption,
 } from '@cc-agent/protocol';
 
-export const TRANSCRIPT_PARSER_VERSION = 6;
+export const TRANSCRIPT_PARSER_VERSION = 7;
 
 export interface ExternalPreviewImage {
   mimeType: string;
@@ -28,6 +28,93 @@ export interface ExternalContextMeta {
   shell?: string;
   detectedModel?: string;
   detectedEffort?: string;
+  isSubagent?: boolean;
+  parentThreadId?: string;
+  agentNickname?: string;
+}
+
+const CODEX_SUBAGENT_SOURCE_STRINGS = new Set([
+  'subagent',
+  'sub_agent',
+  'internal',
+  'memory_consolidation',
+  'guardian',
+  'compact',
+  'review',
+]);
+
+const CODEX_SUBAGENT_SOURCE_KEYS = new Set([
+  'subagent',
+  'sub_agent',
+  'internal',
+  'thread_spawn',
+  'threadspawn',
+]);
+
+export function applyCodexSessionMetaSubagent(
+  payload: Record<string, unknown>,
+  contextMeta: ExternalContextMeta,
+): boolean {
+  let isSub = false;
+
+  const pickNonEmpty = (...vals: unknown[]): string | undefined => {
+    for (const v of vals) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+
+  const parentDirect = pickNonEmpty(payload.parent_thread_id, payload.parentThreadId);
+  if (parentDirect) {
+    isSub = true;
+    contextMeta.parentThreadId = parentDirect;
+  }
+
+  const nickDirect = pickNonEmpty(payload.agent_nickname, payload.agentNickname);
+  if (nickDirect) {
+    isSub = true;
+    contextMeta.agentNickname = nickDirect;
+  }
+
+  if (
+    payload.is_subagent === true ||
+    payload.isSubagent === true ||
+    Boolean(pickNonEmpty(payload.agent_role, payload.agentRole, payload.agent_path, payload.agentPath))
+  ) {
+    isSub = true;
+  }
+
+  const src = payload.source;
+  if (typeof src === 'string') {
+    if (CODEX_SUBAGENT_SOURCE_STRINGS.has(src.trim().toLowerCase())) {
+      isSub = true;
+    }
+  } else if (src && typeof src === 'object' && !Array.isArray(src)) {
+    const srcObj = src as Record<string, unknown>;
+    for (const [k, val] of Object.entries(srcObj)) {
+      const low = k.trim().toLowerCase();
+      if (!CODEX_SUBAGENT_SOURCE_KEYS.has(low)) continue;
+      isSub = true;
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        const inner = val as Record<string, unknown>;
+        const spawn =
+          inner.thread_spawn && typeof inner.thread_spawn === 'object' && !Array.isArray(inner.thread_spawn)
+            ? (inner.thread_spawn as Record<string, unknown>)
+            : inner.threadSpawn && typeof inner.threadSpawn === 'object' && !Array.isArray(inner.threadSpawn)
+              ? (inner.threadSpawn as Record<string, unknown>)
+              : inner;
+        const pId = pickNonEmpty(spawn.parent_thread_id, spawn.parentThreadId);
+        if (pId && !contextMeta.parentThreadId) contextMeta.parentThreadId = pId;
+        const nick = pickNonEmpty(spawn.agent_nickname, spawn.agentNickname);
+        if (nick && !contextMeta.agentNickname) contextMeta.agentNickname = nick;
+      }
+    }
+  }
+
+  if (isSub) {
+    contextMeta.isSubagent = true;
+  }
+  return isSub;
 }
 
 export interface ParsedTranscript {
@@ -1835,6 +1922,9 @@ export function parseExternalTranscript(
     // DeepSeek Harness (dsh) SessionEvent JSONL format
     if (type === 'session' && typeof obj.version === 'number' && typeof obj.id === 'string') {
       if (typeof obj.cwd === 'string') setCwd(obj.cwd);
+      if (typeof obj.origin === 'string' && obj.origin.trim().toLowerCase() === 'subagent') {
+        contextMeta.isSubagent = true;
+      }
       if (!inferredTitle && typeof obj.title === 'string') {
         const cand = cleanTitleCandidate(obj.title);
         if (cand) inferredTitle = cand;
@@ -2074,6 +2164,7 @@ export function parseExternalTranscript(
       if (typeof payload.model === 'string' && payload.model.trim()) {
         contextMeta.detectedModel = payload.model.trim();
       }
+      applyCodexSessionMetaSubagent(payload, contextMeta);
       return;
     }
     if (type === 'turn_context' && obj.payload && typeof obj.payload === 'object') {
@@ -2298,6 +2389,7 @@ export function parseExternalTranscript(
   }
 
   const records: Record<string, unknown>[] = [];
+  let sidechainCount = 0;
   for (const line of rawText.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -2306,6 +2398,7 @@ export function parseExternalTranscript(
       if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
         const rec = obj as Record<string, unknown>;
         records.push(rec);
+        if (rec.isSidechain === true) sidechainCount++;
         if (
           !hasCodexItemCompleted &&
           rec.type === 'event_msg' &&
@@ -2318,15 +2411,31 @@ export function parseExternalTranscript(
         }
       }
     } catch {
-      // Ignore malformed/partial lines (e.g., if truncated)
+      // If a huge Codex session_meta line was truncated at headCap on an older host,
+      // recover subagent provenance from the opening JSON prefix (where `source` appears first).
+      if (/"type"\s*:\s*"session_meta"/.test(trimmed)) {
+        if (
+          /"source"\s*:\s*(?:"(?:subagent|sub_agent|internal|memory_consolidation|guardian|compact|review)"|\{\s*"(?:subagent|subAgent|sub_agent|internal|thread_spawn|threadSpawn)"\s*:)/i.test(
+            trimmed,
+          ) ||
+          /"(?:parent_thread_id|parentThreadId|agent_nickname|agentNickname|agent_role|agentRole|agent_path|agentPath)"\s*:\s*"[^"]+"/i.test(
+            trimmed,
+          )
+        ) {
+          contextMeta.isSubagent = true;
+        }
+      }
     }
+  }
+
+  if (harness === 'claude' && records.length > 0 && sidechainCount === records.length) {
+    contextMeta.isSubagent = true;
   }
 
   for (const rec of records) {
     processRecord(rec);
   }
 
-  void harness;
   return {
     messages: finalizeMessages(),
     inferredTitle,

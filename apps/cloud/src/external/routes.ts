@@ -220,6 +220,12 @@ function isConfirmedEmptyDroidSummary(
   return isEmptyDroidProbeSession(harness, title, 0, activeWriting);
 }
 
+function isConfirmedSubagentSummary(summary: Record<string, unknown>): boolean {
+  const ctx = summary.contextMeta;
+  if (!ctx || typeof ctx !== 'object' || Array.isArray(ctx)) return false;
+  return (ctx as Record<string, unknown>).isSubagent === true;
+}
+
 interface CodexIndexMeta {
   id: string;
   title: string;
@@ -589,6 +595,7 @@ export class ExternalSessionService {
   >();
   private readonly takeoverLocks = new Map<string, Promise<void>>();
   private readonly transcriptChunkCache = new Map<string, CachedTranscriptChunk>();
+  private readonly knownSubagentKeys = new Set<string>();
   private pollTimer: NodeJS.Timeout | null = null;
 
   constructor(db: AppDb, hub: HostHub) {
@@ -874,6 +881,9 @@ export class ExternalSessionService {
         continue;
       }
       const key = `${raw.harness}::${raw.externalId.trim().toLowerCase()}`;
+      if (this.knownSubagentKeys.has(`${hostId}::${key}`)) {
+        continue;
+      }
       const parsedMs = Date.parse(raw.updatedAt);
       const updatedMs = Number.isFinite(parsedMs) ? parsedMs : now.getTime();
       const prev = dedupMap.get(key);
@@ -1009,6 +1019,15 @@ export class ExternalSessionService {
       upserted++;
     }
     return { upserted, changed };
+  }
+
+  private rememberSubagentKey(hostId: string, lowerRowKey: string): void {
+    const full = `${hostId}::${lowerRowKey}`;
+    if (this.knownSubagentKeys.size > 4096) {
+      const oldest = this.knownSubagentKeys.values().next().value;
+      if (oldest) this.knownSubagentKeys.delete(oldest);
+    }
+    this.knownSubagentKeys.add(full);
   }
 
   private getCachedChunk(
@@ -1668,6 +1687,12 @@ export class ExternalSessionService {
           stateChanged = true;
           continue;
         }
+        if (!isTakenOver && isConfirmedSubagentSummary(rowSummary)) {
+          this.rememberSubagentKey(hostId, lowerRowKey);
+          await this.db.delete(externalSessions).where(eq(externalSessions.id, row.id));
+          stateChanged = true;
+          continue;
+        }
         const rowUpdatedMs =
           row.updatedAtExt instanceof Date ? row.updatedAtExt.getTime() : Date.parse(String(row.updatedAtExt)) || 0;
         const canPruneCodex =
@@ -1810,7 +1835,20 @@ export class ExternalSessionService {
           }
         }
         const lowerId = ext.externalId.trim().toLowerCase();
+        const lowerRowKey = `${ext.harness}::${lowerId}`;
+        const isTakenOver =
+          Boolean(typeof summary.takenOverTaskId === 'string' && summary.takenOverTaskId.trim()) ||
+          takenOverExtKeys.has(lowerRowKey);
         const idxMeta = ext.harness === 'codex' ? directCodex.indexByLowerId.get(lowerId) : undefined;
+
+        // Prune spawned Codex / Claude / DSH subagent & internal background worker sessions
+        if (!isTakenOver && parsed.contextMeta.isSubagent) {
+          this.rememberSubagentKey(hostId, lowerRowKey);
+          await this.db.delete(externalSessions).where(eq(externalSessions.id, ext.id));
+          deletedIds.add(ext.id);
+          stateChanged = true;
+          return;
+        }
 
         let nextTitle = ext.title;
         if (idxMeta?.title && !isGenericExternalTitle(idxMeta.title)) {
