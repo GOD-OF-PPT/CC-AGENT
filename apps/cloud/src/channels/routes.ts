@@ -6,7 +6,7 @@ import { getClientIp } from '../auth/session.js';
 import { SsrfBlockedError } from '../lib/ssrf.js';
 import type { ModelChannelService } from './service.js';
 
-const CARRIER_HARNESSES = ['claude', 'codex', 'droid'] as const;
+const CARRIER_HARNESSES = ['claude', 'codex', 'droid', 'dsh'] as const;
 
 const headerEntrySchema = z.object({
   key: z.string().trim().min(1).max(120),

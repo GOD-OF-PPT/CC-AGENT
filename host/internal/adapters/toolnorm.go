@@ -378,8 +378,9 @@ func humanizeCodexToolName(rawName string, argsMap map[string]any, rawInput stri
 func classifyToolCategory(name string) string {
 	low := strings.ToLower(strings.TrimSpace(name))
 	switch {
-	case strings.Contains(low, "bash"), strings.Contains(low, "shell"), strings.Contains(low, "command"),
-		strings.Contains(low, "exec"), strings.Contains(low, "terminal"), low == "execute":
+	case strings.Contains(low, "bash"), strings.Contains(low, "pwsh"), strings.Contains(low, "shell"),
+		strings.Contains(low, "command"), strings.Contains(low, "exec"), strings.Contains(low, "terminal"),
+		low == "execute":
 		return "command"
 	case strings.Contains(low, "read"), strings.Contains(low, "view"), strings.Contains(low, "cat"),
 		strings.Contains(low, "list"), strings.Contains(low, "ls"):
@@ -895,7 +896,14 @@ func NormalizeACPToolUpdate(raw json.RawMessage) protocol.CanonicalToolEventPayl
 	u := env.Update
 	toolName := strings.TrimSpace(u.Name)
 	if toolName == "" {
-		toolName = strings.TrimSpace(u.Kind)
+		k := strings.TrimSpace(u.Kind)
+		if k != "" && !strings.EqualFold(k, "other") {
+			toolName = k
+		} else if t := strings.TrimSpace(u.Title); t != "" {
+			toolName = t
+		} else {
+			toolName = k
+		}
 	}
 	if toolName == "" {
 		toolName = "tool"
@@ -905,24 +913,44 @@ func NormalizeACPToolUpdate(raw json.RawMessage) protocol.CanonicalToolEventPayl
 	if len(inputMap) == 0 {
 		inputMap = u.Args
 	}
-	cmd := redact.String(extractMapField(inputMap, "CommandLine", "command", "cmd"))
-	filePath := extractMapField(inputMap, "file_path", "path", "Path", "TargetFile", "target_file")
+	cmd := redact.String(extractMapField(inputMap, "CommandLine", "command", "cmd", "script"))
+	filePath := extractMapField(inputMap, "file_path", "path", "Path", "TargetFile", "target_file", "filePath")
 
 	output := ""
 	if len(u.RawOutput) > 0 && string(u.RawOutput) != "null" {
 		output = redact.String(strings.Trim(string(u.RawOutput), `"`))
 	} else if s, ok := u.Content.(string); ok {
 		output = redact.String(s)
+	} else if arr, ok := u.Content.([]any); ok {
+		var parts []string
+		for _, item := range arr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if txt, ok := m["text"].(string); ok && strings.TrimSpace(txt) != "" {
+				parts = append(parts, txt)
+				continue
+			}
+			if nested, ok := m["content"].(map[string]any); ok {
+				if txt, ok := nested["text"].(string); ok && strings.TrimSpace(txt) != "" {
+					parts = append(parts, txt)
+				}
+			}
+		}
+		if len(parts) > 0 {
+			output = redact.String(strings.Join(parts, "\n"))
+		}
 	}
 
 	category := classifyToolCategory(toolName + " " + u.Kind)
 	summary := strings.TrimSpace(u.Title)
-	if summary == "" {
+	if summary == "" || strings.EqualFold(summary, toolName) {
 		if cmd != "" {
 			summary = truncateText(cmd, 140)
 		} else if filePath != "" {
 			summary = fmt.Sprintf("%s · %s", toolName, truncateText(filePath, 120))
-		} else {
+		} else if summary == "" {
 			summary = toolName
 		}
 	}

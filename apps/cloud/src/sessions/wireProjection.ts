@@ -292,7 +292,7 @@ export function sortAndFilterTaskEvents<
         : null;
     if (!p || p.status !== 'ready') continue;
     const h = typeof p.harness === 'string' ? p.harness.toLowerCase() : (taskHarness ?? '').toLowerCase();
-    if (h !== 'droid' && h !== 'antigravity') continue;
+    if (h !== 'droid' && h !== 'antigravity' && h !== 'dsh') continue;
     const prev = readySeqBySession.get(row.sessionId);
     if (prev === undefined || seqNum < prev) {
       readySeqBySession.set(row.sessionId, seqNum);

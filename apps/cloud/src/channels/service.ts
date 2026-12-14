@@ -29,7 +29,7 @@ import type { HostHub } from '../hosts/hub.js';
 import { decryptSecret, encryptSecret, maskSecret } from '../lib/crypto.js';
 import { assertSafePublicEndpoint } from '../lib/ssrf.js';
 
-export type CarrierHarnessKind = 'claude' | 'codex' | 'droid';
+export type CarrierHarnessKind = 'claude' | 'codex' | 'droid' | 'dsh';
 
 export interface PublicModelChannelItem {
   id: string;

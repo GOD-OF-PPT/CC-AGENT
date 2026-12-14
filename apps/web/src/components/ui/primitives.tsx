@@ -74,6 +74,7 @@ const HARNESS_META: Record<HarnessKind, { label: string; cls: string }> = {
   codex: { label: 'Codex', cls: 'co' },
   droid: { label: 'Droid', cls: 'dr' },
   antigravity: { label: 'Antigravity', cls: 'an' },
+  dsh: { label: 'DSH', cls: 'ds' },
   pty: { label: 'PTY', cls: 'co' },
 };
 

@@ -23,6 +23,7 @@ import (
 	"cc-agent/host/internal/adapters/claude"
 	"cc-agent/host/internal/adapters/codex"
 	"cc-agent/host/internal/adapters/droid"
+	"cc-agent/host/internal/adapters/dsh"
 	"cc-agent/host/internal/channels"
 	"cc-agent/host/internal/config"
 	"cc-agent/host/internal/github"
@@ -39,7 +40,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.4.5"
+const HostVersion = "0.4.6"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -294,6 +295,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 	adapterMgr.Register(claude.New())
 	adapterMgr.Register(droid.New())
 	adapterMgr.Register(antigravity.New())
+	adapterMgr.Register(dsh.New())
 	defer adapterMgr.CloseAll()
 
 	ptyMgr = hostpty.NewManager(cfg.HostID, inhibitor, func(ev protocol.PtyOutputEvent) {

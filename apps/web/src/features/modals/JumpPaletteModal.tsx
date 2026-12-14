@@ -495,7 +495,9 @@ export function JumpPaletteModal({
                             ? 'dr'
                             : t.harness === 'antigravity'
                               ? 'an'
-                              : 'co'
+                              : t.harness === 'dsh'
+                                ? 'ds'
+                                : 'co'
                       }`}
                     >
                       {t.harness === 'antigravity' ? 'AGY' : t.harness.toUpperCase()}

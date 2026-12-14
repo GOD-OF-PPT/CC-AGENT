@@ -1245,7 +1245,7 @@ export type {
   ModelCatalogEntry,
 };
 
-export type CarrierHarnessKind = 'claude' | 'codex' | 'droid';
+export type CarrierHarnessKind = 'claude' | 'codex' | 'droid' | 'dsh';
 
 export interface ChannelModelDef {
   id: string;

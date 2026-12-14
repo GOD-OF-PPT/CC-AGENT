@@ -632,7 +632,7 @@ const updateGroupSchema = z.object({
 
 const upsertQuotaStateSchema = z.object({
   hostId: z.string().min(1),
-  harness: z.enum(['codex', 'claude', 'droid', 'antigravity', 'pty']),
+  harness: z.enum(['codex', 'claude', 'droid', 'antigravity', 'dsh', 'pty']),
   modelKey: z.string().min(1),
   usedPercent: z.number().min(0).max(100).optional(),
   status: z.enum(['normal', 'warning', 'exhausted', 'unknown']),

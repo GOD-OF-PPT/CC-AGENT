@@ -394,7 +394,7 @@ export function HostExplorerView({
             本机 CLI 历史会话 ({filteredExternals.length})
           </h3>
           <div className="cc-segment">
-            {(['all', 'claude', 'codex', 'droid', 'antigravity'] as const).map((k) => (
+            {(['all', 'claude', 'codex', 'droid', 'antigravity', 'dsh'] as const).map((k) => (
               <button
                 key={k}
                 type="button"

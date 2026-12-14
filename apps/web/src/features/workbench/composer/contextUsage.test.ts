@@ -48,4 +48,24 @@ describe('Stage 7 ContextUsageRing extractContextUsage', () => {
     });
     expect(extractContextUsage({}, 'droid')).toBeNull();
   });
+
+  it('parses DSH ACP usage_update { update: { used, size } } payload accurately', () => {
+    const res = extractContextUsage(
+      {
+        sessionId: 'dsh_ses_1',
+        update: {
+          sessionUpdate: 'usage_update',
+          used: 32_768,
+          size: 131_072,
+        },
+      },
+      'dsh',
+    );
+    expect(res).toEqual({
+      usedTokens: 32_768,
+      windowTokens: 131_072,
+      percent: 25,
+      isWarning: false,
+    });
+  });
 });

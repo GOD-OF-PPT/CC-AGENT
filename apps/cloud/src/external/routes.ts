@@ -476,6 +476,7 @@ function resolveCliCredentialDir(
     codex: '.codex',
     droid: '.factory',
     antigravity: '.gemini',
+    dsh: '.dsh',
   };
   const folder = folderMap[harness];
   return folder ? joinHostPath(home, folder, isWin) : null;
@@ -1163,6 +1164,8 @@ export class ExternalSessionService {
       baseDir = joinHostPath(credDir, 'sessions', isWin);
     } else if (ext.harness === 'antigravity') {
       baseDir = joinHostPath(credDir, 'antigravity-cli/conversations', isWin);
+    } else if (ext.harness === 'dsh') {
+      baseDir = joinHostPath(credDir, 'sessions', isWin);
     }
 
     const tryRead = async (
@@ -2954,6 +2957,7 @@ export class ExternalSessionService {
       claude: { model: 'opus', effort: 'high' },
       droid: { model: 'claude-opus-4-6', effort: 'high' },
       antigravity: { model: 'gemini4-carbon', effort: 'high' },
+      dsh: { model: 'deepseek-official/deepseek-v4-flash', effort: 'high' },
       pty: { model: '', effort: '' },
     };
 

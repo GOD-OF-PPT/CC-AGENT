@@ -169,9 +169,13 @@ func ScanSkillsWithHome(homeDir, repoPath string, filterHarness protocol.Harness
 			{".claude/skills", "claude"},
 			{".codex/skills", "codex"},
 			{".gemini/antigravity/skills", "antigravity"},
+			{".dsh/skills", "dsh"},
 		}
 		for _, r := range globalRoots {
 			scanSkillRoot(filepath.Join(homeDir, filepath.FromSlash(r.rel)), "global_skill", r.harness, byTrigger, true)
+		}
+		if dshHome := strings.TrimSpace(os.Getenv("DSH_HOME")); dshHome != "" {
+			scanSkillRoot(filepath.Join(dshHome, "skills"), "global_skill", "dsh", byTrigger, true)
 		}
 	}
 
@@ -183,6 +187,7 @@ func ScanSkillsWithHome(homeDir, repoPath string, filterHarness protocol.Harness
 			{".agents/skills", "all"},
 			{".claude/skills", "claude"},
 			{".codex/skills", "codex"},
+			{".dsh/skills", "dsh"},
 		}
 		for _, r := range projRoots {
 			scanSkillRoot(filepath.Join(repoPath, filepath.FromSlash(r.rel)), "project_skill", r.harness, byTrigger, true)

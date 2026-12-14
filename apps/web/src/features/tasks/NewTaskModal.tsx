@@ -834,6 +834,7 @@ export function NewTaskModal({
                       <option value="builtin:claude">Claude Code</option>
                       <option value="builtin:droid">Factory Droid</option>
                       <option value="builtin:antigravity">Antigravity</option>
+                      <option value="builtin:dsh">DeepSeek (dsh)</option>
                     </optgroup>
                     {enabledChannels.length > 0 && (
                       <optgroup label="自定义模型渠道">

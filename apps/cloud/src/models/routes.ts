@@ -379,7 +379,7 @@ export class ModelCatalogService {
 
     const targets: HarnessKind[] = filterHarness
       ? [filterHarness]
-      : ['codex', 'claude', 'droid', 'antigravity'];
+      : ['codex', 'claude', 'droid', 'antigravity', 'dsh'];
     const nowIso = new Date().toISOString();
     const out: HarnessModelCatalog[] = [];
 
@@ -597,6 +597,21 @@ export class ModelCatalogService {
             { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', provider: 'google', efforts: ['high'], defaultEffort: 'high', supportsImageInput: true, isDefault: true },
             { id: 'gemini-4-neon-xhigh', displayName: 'Gemini 4 Neon (XHigh)', provider: 'google', efforts: ['xhigh'], defaultEffort: 'xhigh', supportsImageInput: true },
             { id: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)', provider: 'anthropic', efforts: ['high'], defaultEffort: 'high', supportsImageInput: true },
+          ],
+          probedAt: nowIso,
+        });
+      } else if (harness === 'dsh') {
+        out.push({
+          harness: 'dsh',
+          installed: true,
+          authenticated: Boolean(cli?.credentialPresent),
+          source: 'local_config',
+          defaultModel: 'deepseek-official/deepseek-v4-flash',
+          defaultEffort: 'high',
+          models: [
+            { id: 'deepseek-official/deepseek-v4-flash', displayName: 'DeepSeek V4 Flash · DeepSeek API', provider: 'deepseek-official', efforts: ['low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true, isDefault: true },
+            { id: 'deepseek-official/deepseek-v4-pro', displayName: 'DeepSeek V4 Pro · DeepSeek API', provider: 'deepseek-official', efforts: ['low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+            { id: 'deepseek-account/deepseek-flash', displayName: 'DeepSeek Flash · DeepSeek Account', provider: 'deepseek-account', efforts: ['low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
           ],
           probedAt: nowIso,
         });

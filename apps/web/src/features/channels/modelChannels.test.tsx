@@ -158,7 +158,7 @@ describe('Custom Model Channels Web UI & Quota Isolation', () => {
     const railTabs = Array.from(container.querySelectorAll('.v3-model-rail-btn')) as HTMLButtonElement[];
     const tabLabels = railTabs.map((b) => b.querySelector('.v3-model-rail-name')?.textContent?.trim());
     // Disabled channel is excluded from ModelPicker rail; enabled OpenRouter appears alongside built-ins
-    expect(tabLabels).toEqual(['Codex', 'Claude', 'Droid', 'Antigravity', 'OpenRouter']);
+    expect(tabLabels).toEqual(['Codex', 'Claude', 'Droid', 'Antigravity', 'DSH', 'OpenRouter']);
 
     // Click OpenRouter in left rail and select DeepSeek R1
     const openRouterTab = railTabs.find((b) => b.textContent?.includes('OpenRouter'))!;

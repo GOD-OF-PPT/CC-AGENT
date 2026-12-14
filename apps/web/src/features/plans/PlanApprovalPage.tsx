@@ -243,6 +243,7 @@ export function PlanApprovalPage({
                           <option value="codex">Codex</option>
                           <option value="droid">Factory Droid</option>
                           <option value="antigravity">Antigravity</option>
+                          <option value="dsh">DeepSeek (dsh)</option>
                         </select>
                       </label>
                       <label className="cc-field">

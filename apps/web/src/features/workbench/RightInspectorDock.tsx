@@ -2250,6 +2250,7 @@ export function RightInspectorDock({
                     <option value="claude">Claude 审查</option>
                     <option value="codex">Codex 审查</option>
                     <option value="antigravity">Antigravity 审查</option>
+                    <option value="dsh">DSH 审查</option>
                   </select>
                   <Button
                     type="button"

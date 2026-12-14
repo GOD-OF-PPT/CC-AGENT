@@ -403,6 +403,38 @@ export function AntigravityMarkIcon({ size = 14, className, ...props }: IconProp
   );
 }
 
+/** DeepSeek Harness (dsh) sleek geometric whale silhouette mark */
+export function DshMarkIcon({ size = 14, className, ...props }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className={className ? `cc-icon v5-harness-glyph ${className}` : 'cc-icon v5-harness-glyph'}
+      {...props}
+    >
+      <path
+        d="M20.8 11.4c-.3-3.7-3.4-6.4-7.4-6.4-2.8 0-5.1 1.3-6.5 3.4-.9-.8-2.2-1.3-3.6-1.2.4 1.6 1.2 2.8 2.3 3.6-.1.4-.1.9-.1 1.4 0 4.3 3.4 7.4 8.2 7.4 4.2 0 7.4-3.1 7.1-8.2Z"
+        fill="currentColor"
+        fillOpacity="0.18"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M8.8 15.6c2.1 1.2 5.1 1.1 7.4-.5"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+        opacity="0.7"
+      />
+      <circle cx="15.8" cy="10.4" r="1.35" fill="currentColor" />
+    </svg>
+  );
+}
+
 export function SignalBarsIcon({
   level = 2,
   size = 12,

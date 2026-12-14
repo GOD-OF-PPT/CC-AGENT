@@ -60,7 +60,7 @@ import type { TaskService } from '../tasks/service.js';
 
 const TEXT_ATTACHMENT_EXT_RE = /\.(?:txt|md|log|json|csv|ts|tsx|js|py|go)$/i;
 const MAX_SAVED_TEXT_ATTACHMENT_BYTES = 64 * 1024;
-const SUPPORTED_CHANNEL_CARRIER_HARNESSES = new Set<HarnessKind>(['codex', 'claude', 'droid']);
+const SUPPORTED_CHANNEL_CARRIER_HARNESSES = new Set<HarnessKind>(['codex', 'claude', 'droid', 'dsh']);
 const PLACEHOLDER_CHAT_TITLES = new Set(['自由对话', '新对话', '新会话']);
 
 export function isCodexActiveWriterError(err: unknown): boolean {
@@ -2085,6 +2085,7 @@ export class SessionService {
       claude: { model: 'opus', effort: 'high' },
       droid: { model: 'claude-opus-5-5', effort: 'high' },
       antigravity: { model: 'gemini4-carbon', effort: 'high' },
+      dsh: { model: 'deepseek-official/deepseek-v4-flash', effort: 'high' },
       pty: { model: '', effort: '' },
     };
 

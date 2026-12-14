@@ -457,6 +457,7 @@ export const SIDEBAR_HARNESS_OPTIONS: ReadonlyArray<{
   { harness: 'droid', label: 'Droid', cls: 'dr', alwaysShow: true },
   { harness: 'claude', label: 'Claude Code', cls: 'cl', alwaysShow: true },
   { harness: 'antigravity', label: 'Antigravity', cls: 'an', alwaysShow: true },
+  { harness: 'dsh', label: 'DSH', cls: 'ds', alwaysShow: true },
   { harness: 'pty', label: 'PTY', cls: 'co', alwaysShow: false },
 ];
 
@@ -474,6 +475,7 @@ export function countSessionsByHarness(
     droid: 0,
     claude: 0,
     antigravity: 0,
+    dsh: 0,
     pty: 0,
   };
   for (const item of items) {

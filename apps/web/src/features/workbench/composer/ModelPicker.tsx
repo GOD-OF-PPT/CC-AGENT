@@ -38,8 +38,8 @@ type BrowsedTarget =
   | { kind: 'builtin'; harness: HarnessKind }
   | { kind: 'channel'; channelId: string };
 
-const HARNESS_ORDER: HarnessKind[] = ['codex', 'claude', 'droid', 'antigravity'];
-const CHANNEL_CARRIER_HARNESSES: Array<'codex' | 'claude' | 'droid'> = ['codex', 'claude', 'droid'];
+const HARNESS_ORDER: HarnessKind[] = ['codex', 'claude', 'droid', 'antigravity', 'dsh'];
+const CHANNEL_CARRIER_HARNESSES: Array<'codex' | 'claude' | 'droid' | 'dsh'> = ['codex', 'claude', 'droid', 'dsh'];
 const EMPTY_MODEL_CHANNELS: ModelChannelItem[] = [];
 const EMPTY_QUOTAS: QuotaStateItem[] = [];
 
@@ -48,6 +48,7 @@ const HARNESS_SHORT: Record<HarnessKind, string> = {
   claude: 'Claude',
   droid: 'Droid',
   antigravity: 'Antigravity',
+  dsh: 'DSH',
   pty: 'Terminal',
 };
 
@@ -105,7 +106,7 @@ export function ModelPicker({
       : { kind: 'builtin', harness: effectiveHarness },
   );
   const [channelCarrierOverrides, setChannelCarrierOverrides] = useState<
-    Record<string, 'codex' | 'claude' | 'droid'>
+    Record<string, 'codex' | 'claude' | 'droid' | 'dsh'>
   >({});
   const [channelProbing, setChannelProbing] = useState(false);
   const [query, setQuery] = useState('');
@@ -147,7 +148,7 @@ export function ModelPicker({
     if (
       effectiveChannelId &&
       hasEffectiveChannel &&
-      (effectiveHarness === 'codex' || effectiveHarness === 'claude' || effectiveHarness === 'droid')
+      (effectiveHarness === 'codex' || effectiveHarness === 'claude' || effectiveHarness === 'droid' || effectiveHarness === 'dsh')
     ) {
       setChannelCarrierOverrides((prev) =>
         prev[effectiveChannelId] === effectiveHarness

@@ -251,6 +251,7 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
                 >
                   <option value="antigravity">Antigravity (ACP 多模态)</option>
                   <option value="droid">Factory Droid (ACP)</option>
+                  <option value="dsh">DeepSeek (dsh ACP)</option>
                   <option value="codex">Codex (localImage)</option>
                   <option value="claude">Claude Code</option>
                 </select>

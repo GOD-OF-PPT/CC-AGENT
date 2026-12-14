@@ -167,6 +167,7 @@ const HARNESS_DISPLAY: Record<HarnessKind, string> = {
   claude: 'Claude Code',
   droid: 'Factory Droid',
   antigravity: 'Antigravity',
+  dsh: 'DeepSeek (dsh)',
   pty: 'Terminal',
 };
 

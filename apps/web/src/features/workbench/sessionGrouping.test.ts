@@ -417,6 +417,7 @@ describe('sessionGrouping unified Thread model & Jump Palette ranking', () => {
       droid: 12,
       claude: 4,
       antigravity: 2,
+      dsh: 0,
       pty: 0,
     });
     expect(formatSessionCountBadge(counts.total)).toBe('99+');

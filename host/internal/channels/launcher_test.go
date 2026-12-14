@@ -191,6 +191,49 @@ func TestPrepareLaunchCodexAndDroidZeroPlaintextSecrets(t *testing.T) {
 	if _, err := os.Stat(settingsPath); !os.IsNotExist(err) {
 		t.Fatalf("expected temp settings file deleted on Close()")
 	}
+
+	// DSH: loopback bridge + ephemeral --patch YAML (zero real upstream secret on disk)
+	dshLaunch, err := PrepareLaunch(protocol.HarnessKindDsh, "deepseek-v4-pro", &protocol.RuntimeChannelConfig{
+		ChannelId:    "ch_dsh",
+		Name:         "Custom DeepSeek Gateway",
+		WireProtocol: protocol.ChannelWireProtocolOpenaiChatCompletions,
+		AuthMode:     protocol.ChannelAuthModeBearer,
+		BaseUrl:      "https://gateway.example.invalid/v1",
+		ApiKey:       secret,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch(dsh) failed: %v", err)
+	}
+	if dshLaunch.EffectiveModel != "cc-channel/deepseek-v4-pro" || dshLaunch.BridgeURL == "" {
+		t.Fatalf("unexpected dsh launch: model=%q bridge=%q", dshLaunch.EffectiveModel, dshLaunch.BridgeURL)
+	}
+	if len(dshLaunch.ExtraArgs) != 2 || dshLaunch.ExtraArgs[0] != "--patch" {
+		t.Fatalf("expected --patch <file> extra args, got %v", dshLaunch.ExtraArgs)
+	}
+	patchPath := dshLaunch.ExtraArgs[1]
+	rawPatch, err := os.ReadFile(patchPath)
+	if err != nil {
+		t.Fatalf("failed reading dsh patch file: %v", err)
+	}
+	patchStr := string(rawPatch)
+	if strings.Contains(patchStr, secret) {
+		t.Fatalf("dsh patch file must never contain real upstream API key")
+	}
+	for _, want := range []string{
+		"@deepseek-ai/dsh-llm-pi-ai/provider",
+		`apiKeyEnv: CC_AGENT_CHANNEL_API_KEY`,
+		dshLaunch.BridgeURL,
+		`provider: "cc-channel"`,
+		`model: "deepseek-v4-pro"`,
+	} {
+		if !strings.Contains(patchStr, want) {
+			t.Fatalf("expected dsh patch to contain %q, got:\n%s", want, patchStr)
+		}
+	}
+	_ = dshLaunch.Close()
+	if _, err := os.Stat(patchPath); !os.IsNotExist(err) {
+		t.Fatalf("expected dsh temp patch file deleted on Close()")
+	}
 }
 
 func TestProbeModelsAndInference(t *testing.T) {

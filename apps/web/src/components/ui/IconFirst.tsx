@@ -6,11 +6,12 @@ import {
   ClaudeMarkIcon,
   CodexMarkIcon,
   DroidMarkIcon,
+  DshMarkIcon,
   LayersIcon,
 } from './icons';
 
 export function getHarnessMeta(harness: string | null | undefined): {
-  cls: 'codex' | 'claude' | 'droid' | 'antigravity' | 'other';
+  cls: 'codex' | 'claude' | 'droid' | 'antigravity' | 'dsh' | 'other';
   label: string;
 } {
   const key = (harness ?? '').toLowerCase();
@@ -18,6 +19,7 @@ export function getHarnessMeta(harness: string | null | undefined): {
   if (key.includes('claude')) return { cls: 'claude', label: 'Claude Code' };
   if (key.includes('droid') || key.includes('factory')) return { cls: 'droid', label: 'Droid' };
   if (key.includes('antigravity') || key.includes('gemini')) return { cls: 'antigravity', label: 'Antigravity' };
+  if (key === 'dsh' || key.includes('deepseek')) return { cls: 'dsh', label: 'DSH' };
   return { cls: 'other', label: harness || 'Agent' };
 }
 
@@ -33,6 +35,7 @@ export function HarnessGlyph({
   if (cls === 'claude') return <ClaudeMarkIcon size={size} />;
   if (cls === 'droid') return <DroidMarkIcon size={size} />;
   if (cls === 'antigravity') return <AntigravityMarkIcon size={size} />;
+  if (cls === 'dsh') return <DshMarkIcon size={size} />;
   return <LayersIcon size={size} />;
 }
 

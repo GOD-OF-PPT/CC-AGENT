@@ -14,7 +14,7 @@ import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../comp
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 
-const LATEST_HOST_VERSION = '0.4.5';
+const LATEST_HOST_VERSION = '0.4.6';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
   return h.os.toLowerCase().includes('win')
@@ -329,7 +329,7 @@ export function SettingsPage({
                   {needsUpgrade && (
                     <div className="cc-host-upgrade-banner">
                       <span className="cc-host-upgrade-text">
-                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（修复 Droid ACP 未调用 session/set_model 导致自定义模型静默回退官方 Claude、全量经本地桥接鉴权及自定义渠道 Codex 上下文优化）
+                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（新增 DeepSeek Harness `dsh` 平台接入、ACP 终止错误即时结算与模型/渠道全量支持）
                       </span>
                       <Button
                         type="button"

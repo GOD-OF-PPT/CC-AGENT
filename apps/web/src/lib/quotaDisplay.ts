@@ -429,7 +429,8 @@ const HARNESS_DISPLAY_ORDER: Record<HarnessKind, number> = {
   claude: 1,
   droid: 2,
   antigravity: 3,
-  pty: 4,
+  dsh: 4,
+  pty: 5,
 };
 
 function inferWindowLabel(

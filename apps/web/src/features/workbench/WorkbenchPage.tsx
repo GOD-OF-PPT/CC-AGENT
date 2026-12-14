@@ -3715,6 +3715,7 @@ export function WorkbenchPage({
                     { kind: 'claude', label: 'Claude' },
                     { kind: 'droid', label: 'Droid' },
                     { kind: 'antigravity', label: 'Antigravity' },
+                    { kind: 'dsh', label: 'DSH' },
                   ];
                   const carrierTargets: Array<{ kind: 'codex' | 'claude' | 'droid'; label: string }> = [
                     { kind: 'codex', label: 'Codex' },

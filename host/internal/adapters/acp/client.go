@@ -20,16 +20,20 @@ import (
 )
 
 type Config struct {
-	Harness         protocol.HarnessKind
-	Binary          string
-	Args            []string
-	Env             rpc.EnvOverrides
-	OnClose         func()
-	InitTimeout     time.Duration
-	Model           string
-	ModelNormalizer func(model, effort string) string
-	ArgsForModel    func(model string) []string
-	PrepareReload   func(model string, ch *protocol.RuntimeChannelConfig) (effectiveModel string, args []string, env rpc.EnvOverrides, cleanup func(), err error)
+	Harness               protocol.HarnessKind
+	Binary                string
+	Args                  []string
+	Env                   rpc.EnvOverrides
+	OnClose               func()
+	InitTimeout           time.Duration
+	Model                 string
+	ModelNormalizer       func(model, effort string) string
+	ArgsForModel          func(model string) []string
+	PrepareReload         func(model string, ch *protocol.RuntimeChannelConfig) (effectiveModel string, args []string, env rpc.EnvOverrides, cleanup func(), err error)
+	UseSessionResume      bool
+	UseConfigOptions      bool
+	SyncMCPConnect        bool
+	CloseSessionOnTeardown bool
 }
 
 type Session struct {
@@ -46,6 +50,9 @@ type Session struct {
 	effort           string
 	permLevel        protocol.PermissionLevel
 	reloadOnNextTurn bool
+	configDirty      bool
+	configOptions    []ConfigOption
+	supportsImage    bool
 	mcpReadyCh       chan struct{}
 	mcpReadyPath     string
 	interrupted      atomic.Bool
@@ -189,15 +196,16 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 	}
 
 	s := &Session{
-		ctx:       ctx,
-		proc:      proc,
-		cleanup:   cfg.OnClose,
-		cfg:       cfg,
-		params:    params,
-		cb:        cb,
-		model:     cfg.Model,
-		effort:    params.Effort,
-		permLevel: params.PermissionLevel,
+		ctx:           ctx,
+		proc:          proc,
+		cleanup:       cfg.OnClose,
+		cfg:           cfg,
+		params:        params,
+		cb:            cb,
+		model:         cfg.Model,
+		effort:        params.Effort,
+		permLevel:     params.PermissionLevel,
+		supportsImage: true,
 	}
 	if s.model == "" {
 		s.model = params.Model
@@ -208,46 +216,76 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 	initCtx, cancel := context.WithTimeout(ctx, initTimeout)
 	defer cancel()
 
-	if _, err := proc.Call(initCtx, "initialize", map[string]any{
+	initResp, err := proc.Call(initCtx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
 		"clientInfo":         map[string]any{"name": "cc-agent", "version": "0.2.0"},
-	}); err != nil {
+	})
+	if err != nil {
 		_ = proc.Close()
 		if s.cleanup != nil {
 			s.cleanup()
 		}
 		return nil, fmt.Errorf("%s acp initialize: %w", cfg.Harness, err)
 	}
+	var initCaps struct {
+		AgentCapabilities struct {
+			PromptCapabilities *struct {
+				Image *bool `json:"image"`
+			} `json:"promptCapabilities"`
+			SessionCapabilities *struct {
+				Resume json.RawMessage `json:"resume"`
+				Close  json.RawMessage `json:"close"`
+			} `json:"sessionCapabilities"`
+		} `json:"agentCapabilities"`
+	}
+	if len(initResp.Result) > 0 && json.Unmarshal(initResp.Result, &initCaps) == nil {
+		if initCaps.AgentCapabilities.PromptCapabilities != nil && initCaps.AgentCapabilities.PromptCapabilities.Image != nil {
+			s.supportsImage = *initCaps.AgentCapabilities.PromptCapabilities.Image
+		}
+	}
 
 	readyFile := ""
-	if params.MCP != nil && strings.TrimSpace(params.MCP.Command) != "" {
+	if !cfg.SyncMCPConnect && params.MCP != nil && strings.TrimSpace(params.MCP.Command) != "" {
 		readyFile = allocateMCPReadyFile(params.SessionID)
 	}
 	mcpServers := buildACPMCPServers(params.MCP, readyFile)
 	mcpAttached := len(mcpServers) > 0
+	var sessionConfigOptions []ConfigOption
+
+	resumeMethod := "session/load"
+	if cfg.UseSessionResume {
+		resumeMethod = "session/resume"
+	}
+
 	if params.ResumeThreadID != "" {
 		loadParams := map[string]any{
 			"sessionId":  params.ResumeThreadID,
 			"cwd":        params.WorktreePath,
 			"mcpServers": mcpServers,
 		}
-		if _, err := proc.Call(initCtx, "session/load", loadParams); err != nil {
-			if len(mcpServers) > 0 {
-				mcpAttached = false
-				loadParams["mcpServers"] = []any{}
-				_, err = proc.Call(initCtx, "session/load", loadParams)
+		resp, err := proc.Call(initCtx, resumeMethod, loadParams)
+		if err != nil && resumeMethod == "session/load" && isACPMethodNotFoundErr(err) {
+			resumeMethod = "session/resume"
+			resp, err = proc.Call(initCtx, resumeMethod, loadParams)
+		}
+		if err != nil && len(mcpServers) > 0 {
+			mcpAttached = false
+			loadParams["mcpServers"] = []any{}
+			resp, err = proc.Call(initCtx, resumeMethod, loadParams)
+		}
+		if err != nil {
+			if readyFile != "" {
+				_ = os.Remove(readyFile)
 			}
-			if err != nil {
-				if readyFile != "" {
-					_ = os.Remove(readyFile)
-				}
-				_ = proc.Close()
-				if s.cleanup != nil {
-					s.cleanup()
-				}
-				return nil, fmt.Errorf("%s acp session/load: %w", cfg.Harness, err)
+			_ = proc.Close()
+			if s.cleanup != nil {
+				s.cleanup()
 			}
+			return nil, fmt.Errorf("%s acp %s: %w", cfg.Harness, resumeMethod, err)
+		}
+		if len(resp.Result) > 0 {
+			sessionConfigOptions = ParseConfigOptions(resp.Result)
 		}
 		s.acpSessionID = params.ResumeThreadID
 	} else {
@@ -255,7 +293,7 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 			"cwd":        params.WorktreePath,
 			"mcpServers": mcpServers,
 		}
-		if s.model != "" {
+		if s.model != "" && !cfg.UseConfigOptions {
 			newParams["model"] = s.model
 		}
 		resp, err := proc.Call(initCtx, "session/new", newParams)
@@ -279,22 +317,47 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		}
 		_ = json.Unmarshal(resp.Result, &out)
 		s.acpSessionID = out.SessionID
+		sessionConfigOptions = ParseConfigOptions(resp.Result)
 	}
 
-	// ACP servers (e.g. Factory Droid `droid exec --output-format acp`) ignore `model` in
-	// `session/new` / `session/load` and CLI `-m`, defaulting to `~/.factory/settings.json`'s
-	// built-in model (e.g. Claude Opus 5). Explicitly apply `session/set_model` right after
-	// session initialization, and fail loudly on custom channels so we never silently fall back
-	// to official subscription models.
-	if err := applyACPSessionModel(initCtx, proc, s.cfg.Harness, s.acpSessionID, s.model, params.Channel != nil); err != nil {
-		if readyFile != "" {
-			_ = os.Remove(readyFile)
+	if cfg.UseConfigOptions || len(sessionConfigOptions) > 0 {
+		updatedOpts, optErr := applyACPConfigOptions(
+			initCtx,
+			proc,
+			s.cfg.Harness,
+			s.acpSessionID,
+			sessionConfigOptions,
+			s.model,
+			s.effort,
+			params.Channel != nil,
+		)
+		if optErr != nil {
+			if readyFile != "" {
+				_ = os.Remove(readyFile)
+			}
+			_ = proc.Close()
+			if s.cleanup != nil {
+				s.cleanup()
+			}
+			return nil, optErr
 		}
-		_ = proc.Close()
-		if s.cleanup != nil {
-			s.cleanup()
+		s.configOptions = updatedOpts
+	} else {
+		// ACP servers (e.g. Factory Droid `droid exec --output-format acp`) ignore `model` in
+		// `session/new` / `session/load` and CLI `-m`, defaulting to `~/.factory/settings.json`'s
+		// built-in model (e.g. Claude Opus 5). Explicitly apply `session/set_model` right after
+		// session initialization, and fail loudly on custom channels so we never silently fall back
+		// to official subscription models.
+		if err := applyACPSessionModel(initCtx, proc, s.cfg.Harness, s.acpSessionID, s.model, params.Channel != nil); err != nil {
+			if readyFile != "" {
+				_ = os.Remove(readyFile)
+			}
+			_ = proc.Close()
+			if s.cleanup != nil {
+				s.cleanup()
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 
 	if mcpAttached && readyFile != "" {
@@ -549,6 +612,12 @@ func (s *Session) handleUpdate(msg rpc.RawMessage) {
 		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolResult, norm)
 	case "usage_update":
 		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeUsage, json.RawMessage(msg.Params))
+	case "config_option_update":
+		if opts := ParseConfigOptions(msg.Params); len(opts) > 0 {
+			s.mu.Lock()
+			s.configOptions = opts
+			s.mu.Unlock()
+		}
 	}
 }
 
@@ -589,19 +658,34 @@ func (s *Session) reloadForModelLocked() error {
 	initCtx, cancel := context.WithTimeout(s.ctx, initTimeout)
 	defer cancel()
 
-	if _, err := nextProc.Call(initCtx, "initialize", map[string]any{
+	initResp, err := nextProc.Call(initCtx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
 		"clientInfo":         map[string]any{"name": "cc-agent", "version": "0.2.0"},
-	}); err != nil {
+	})
+	if err != nil {
 		_ = nextProc.Close()
 		if nextCleanup != nil {
 			nextCleanup()
 		}
 		return err
 	}
+	nextSupportsImage := true
+	var initCaps struct {
+		AgentCapabilities struct {
+			PromptCapabilities *struct {
+				Image *bool `json:"image"`
+			} `json:"promptCapabilities"`
+		} `json:"agentCapabilities"`
+	}
+	if len(initResp.Result) > 0 && json.Unmarshal(initResp.Result, &initCaps) == nil {
+		if initCaps.AgentCapabilities.PromptCapabilities != nil && initCaps.AgentCapabilities.PromptCapabilities.Image != nil {
+			nextSupportsImage = *initCaps.AgentCapabilities.PromptCapabilities.Image
+		}
+	}
+
 	reloadReadyFile := ""
-	if s.params.MCP != nil && strings.TrimSpace(s.params.MCP.Command) != "" {
+	if !s.cfg.SyncMCPConnect && s.params.MCP != nil && strings.TrimSpace(s.params.MCP.Command) != "" {
 		reloadReadyFile = allocateMCPReadyFile(s.params.SessionID)
 	}
 	reloadMCP := buildACPMCPServers(s.params.MCP, reloadReadyFile)
@@ -611,27 +695,24 @@ func (s *Session) reloadForModelLocked() error {
 		"cwd":        s.params.WorktreePath,
 		"mcpServers": reloadMCP,
 	}
-	if s.model != "" {
+	if s.model != "" && !s.cfg.UseConfigOptions {
 		loadParams["model"] = s.model
 	}
-	if _, err := nextProc.Call(initCtx, "session/load", loadParams); err != nil {
-		if len(reloadMCP) > 0 {
-			reloadMCPAttached = false
-			loadParams["mcpServers"] = []any{}
-			_, err = nextProc.Call(initCtx, "session/load", loadParams)
-		}
-		if err != nil {
-			if reloadReadyFile != "" {
-				_ = os.Remove(reloadReadyFile)
-			}
-			_ = nextProc.Close()
-			if nextCleanup != nil {
-				nextCleanup()
-			}
-			return err
-		}
+	resumeMethod := "session/load"
+	if s.cfg.UseSessionResume {
+		resumeMethod = "session/resume"
 	}
-	if err := applyACPSessionModel(initCtx, nextProc, s.cfg.Harness, s.acpSessionID, s.model, s.params.Channel != nil); err != nil {
+	loadResp, err := nextProc.Call(initCtx, resumeMethod, loadParams)
+	if err != nil && resumeMethod == "session/load" && isACPMethodNotFoundErr(err) {
+		resumeMethod = "session/resume"
+		loadResp, err = nextProc.Call(initCtx, resumeMethod, loadParams)
+	}
+	if err != nil && len(reloadMCP) > 0 {
+		reloadMCPAttached = false
+		loadParams["mcpServers"] = []any{}
+		loadResp, err = nextProc.Call(initCtx, resumeMethod, loadParams)
+	}
+	if err != nil {
 		if reloadReadyFile != "" {
 			_ = os.Remove(reloadReadyFile)
 		}
@@ -641,6 +722,44 @@ func (s *Session) reloadForModelLocked() error {
 		}
 		return err
 	}
+	var reloadedConfigOpts []ConfigOption
+	if len(loadResp.Result) > 0 {
+		reloadedConfigOpts = ParseConfigOptions(loadResp.Result)
+	}
+	if s.cfg.UseConfigOptions || len(reloadedConfigOpts) > 0 {
+		updatedOpts, optErr := applyACPConfigOptions(
+			initCtx,
+			nextProc,
+			s.cfg.Harness,
+			s.acpSessionID,
+			reloadedConfigOpts,
+			s.model,
+			s.effort,
+			s.params.Channel != nil,
+		)
+		if optErr != nil {
+			if reloadReadyFile != "" {
+				_ = os.Remove(reloadReadyFile)
+			}
+			_ = nextProc.Close()
+			if nextCleanup != nil {
+				nextCleanup()
+			}
+			return optErr
+		}
+		s.configOptions = updatedOpts
+	} else if err := applyACPSessionModel(initCtx, nextProc, s.cfg.Harness, s.acpSessionID, s.model, s.params.Channel != nil); err != nil {
+		if reloadReadyFile != "" {
+			_ = os.Remove(reloadReadyFile)
+		}
+		_ = nextProc.Close()
+		if nextCleanup != nil {
+			nextCleanup()
+		}
+		return err
+	}
+	s.supportsImage = nextSupportsImage
+	s.configDirty = false
 	nextProc.SetLineHandler(s.handleUpdate)
 	oldProc := s.proc
 	oldCleanup := s.cleanup
@@ -688,6 +807,12 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 	}
 	proc := s.proc
 	readyCh := s.mcpReadyCh
+	supportsImage := s.supportsImage
+	needConfigApply := s.configDirty && len(s.configOptions) > 0
+	curOpts := s.configOptions
+	curModel := s.model
+	curEffort := s.effort
+	strictChannel := s.params.Channel != nil
 	s.mu.Unlock()
 
 	select {
@@ -696,9 +821,22 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 	default:
 	}
 
+	if needConfigApply {
+		cfgCtx, cfgCancel := context.WithTimeout(s.ctx, 10*time.Second)
+		updatedOpts, optErr := applyACPConfigOptions(cfgCtx, proc, s.cfg.Harness, s.acpSessionID, curOpts, curModel, curEffort, strictChannel)
+		cfgCancel()
+		if optErr != nil {
+			return optErr
+		}
+		s.mu.Lock()
+		s.configOptions = updatedOpts
+		s.configDirty = false
+		s.mu.Unlock()
+	}
+
 	blocks := make([]map[string]any, 0, len(files)+1)
 	for _, f := range files {
-		if strings.HasPrefix(f.MimeType, "image/") {
+		if supportsImage && strings.HasPrefix(f.MimeType, "image/") {
 			if raw, err := os.ReadFile(f.Path); err == nil {
 				blocks = append(blocks, map[string]any{
 					"type":     "image",
@@ -914,14 +1052,21 @@ func (s *Session) SetModelWithChannel(model, effort string, ch *protocol.Runtime
 		if next != s.model || channelChanged {
 			s.model = next
 			if s.acpSessionID != "" {
-				s.reloadOnNextTurn = true
+				if !channelChanged && s.cfg.UseConfigOptions && len(s.configOptions) > 0 {
+					s.configDirty = true
+				} else {
+					s.reloadOnNextTurn = true
+				}
 			}
 		}
 	} else if channelChanged && s.acpSessionID != "" {
 		s.reloadOnNextTurn = true
 	}
-	if effort != "" {
+	if effort != "" && effort != s.effort {
 		s.effort = effort
+		if s.acpSessionID != "" && s.cfg.UseConfigOptions && len(s.configOptions) > 0 {
+			s.configDirty = true
+		}
 	}
 	s.mu.Unlock()
 	return nil
@@ -941,11 +1086,22 @@ func (s *Session) Close() error {
 	proc := s.proc
 	cleanup := s.cleanup
 	readyPath := s.mcpReadyPath
+	acpSID := s.acpSessionID
+	closeSession := s.cfg.CloseSessionOnTeardown
 	s.cleanup = nil
 	s.mcpReadyPath = ""
 	s.mu.Unlock()
 	var err error
 	if proc != nil {
+		if closeSession && acpSID != "" {
+			select {
+			case <-proc.Done():
+			default:
+				cCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+				_, _ = proc.Call(cCtx, "session/close", map[string]any{"sessionId": acpSID})
+				cancel()
+			}
+		}
 		err = proc.Close()
 	}
 	if cleanup != nil {

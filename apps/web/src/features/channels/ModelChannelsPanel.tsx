@@ -172,6 +172,13 @@ export function describeChannelRouting(
       detail: 'cc-host 启动 127.0.0.1 会话态桥接（支持 previous_response_id 续接与零命令行密钥暴露）',
     };
   }
+  if (carrierHarness === 'dsh') {
+    return {
+      bridged: true,
+      label: '宿主机本地协议桥接',
+      detail: '通过 cc-host 本地 127.0.0.1 桥接 + 会话态临时 --patch 注入（零磁盘密钥泄露，会话结束自动销毁）',
+    };
+  }
   // droid
   if (!hasCustomHeaders && authMode !== 'none') {
     return {
@@ -875,6 +882,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                 <option value="claude">Claude Code (claude)</option>
                 <option value="codex">Codex CLI (codex)</option>
                 <option value="droid">Factory Droid (droid)</option>
+                <option value="dsh">DeepSeek Harness (dsh)</option>
               </select>
             </label>
 

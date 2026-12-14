@@ -231,6 +231,7 @@ export function QuotaPage({
               <option value="builtin:claude">Claude Code (官方订阅)</option>
               <option value="builtin:droid">Factory Droid (官方订阅)</option>
               <option value="builtin:antigravity">Antigravity</option>
+              <option value="builtin:dsh">DeepSeek (dsh)</option>
             </optgroup>
             {enabledChannels.length > 0 && (
               <optgroup label="自定义模型渠道">

@@ -779,7 +779,7 @@ func (m *Manager) ListAllModels(
 		go func(i int, a Adapter) {
 			defer wg.Done()
 			nowISO := time.Now().UTC().Format(time.RFC3339)
-			pCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			pCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 			defer cancel()
 
 			models, err := a.ListModels(pCtx, cwd)

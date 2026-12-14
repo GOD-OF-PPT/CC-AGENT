@@ -601,6 +601,7 @@ export class SkillsCatalogService {
         ['.claude/skills', 'claude'],
         ['.codex/skills', 'codex'],
         ['.gemini/antigravity/skills', 'antigravity'],
+        ['.dsh/skills', 'dsh'],
       ];
       const results = await Promise.all(
         globalRoots.map(([rel, h]) =>

@@ -42,6 +42,7 @@ const (
 	HarnessKindClaude HarnessKind = "claude"
 	HarnessKindDroid HarnessKind = "droid"
 	HarnessKindAntigravity HarnessKind = "antigravity"
+	HarnessKindDsh HarnessKind = "dsh"
 	HarnessKindPty HarnessKind = "pty"
 )
 
@@ -50,6 +51,7 @@ var AllHarnessKinds = []HarnessKind{
 	HarnessKindClaude,
 	HarnessKindDroid,
 	HarnessKindAntigravity,
+	HarnessKindDsh,
 	HarnessKindPty,
 }
 

@@ -619,6 +619,7 @@ export class ContextService {
       claude: { model: 'opus', effort: 'high' },
       droid: { model: 'claude-opus-5-5', effort: 'high' },
       antigravity: { model: 'gemini4-carbon', effort: 'high' },
+      dsh: { model: 'deepseek-official/deepseek-v4-flash', effort: 'high' },
       pty: { model: '', effort: '' },
     };
 

@@ -113,6 +113,8 @@
   --harness-dr-fg: #fcd34d;
   --harness-an-bg: rgba(167, 139, 250, 0.14);
   --harness-an-fg: #c4b5fd;
+  --harness-ds-bg: rgba(77, 107, 254, 0.16);
+  --harness-ds-fg: #7aa2ff;
 
   /* Optical Elevation Tiers */
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.32);
@@ -206,6 +208,8 @@
   --harness-dr-fg: #874b10;
   --harness-an-bg: rgba(99, 64, 120, 0.11);
   --harness-an-fg: #5b3870;
+  --harness-ds-bg: rgba(45, 84, 185, 0.11);
+  --harness-ds-fg: #264ea6;
 
   --shadow-xs: 0 1px 2px rgba(58, 44, 28, 0.06);
   --shadow-sheet: 0 6px 24px -6px rgba(58, 44, 28, 0.10), 0 1px 3px rgba(58, 44, 28, 0.05);
@@ -536,6 +540,11 @@ pre,
 .cc-harness.an {
   background: var(--harness-an-bg);
   color: var(--harness-an-fg);
+}
+
+.cc-harness.ds {
+  background: var(--harness-ds-bg);
+  color: var(--harness-ds-fg);
 }
 
 .cc-dot {
@@ -1568,6 +1577,10 @@ pre,
 .cc-htag.an {
   background: var(--harness-an-bg);
   color: var(--harness-an-fg);
+}
+.cc-htag.ds {
+  background: var(--harness-ds-bg);
+  color: var(--harness-ds-fg);
 }
 
 .cc-rail-item-title {
@@ -11879,6 +11892,8 @@ select.cc-input.v4-kanban-select {
   --harness-dr-fg: #a1a1aa;
   --harness-an-bg: transparent;
   --harness-an-fg: #a1a1aa;
+  --harness-ds-bg: transparent;
+  --harness-ds-fg: #a1a1aa;
 
   /* Hardware Micro-Elevation */
   --shadow-xs: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.45);
@@ -11972,6 +11987,8 @@ select.cc-input.v4-kanban-select {
   --harness-dr-fg: #52525b;
   --harness-an-bg: transparent;
   --harness-an-fg: #52525b;
+  --harness-ds-bg: transparent;
+  --harness-ds-fg: #52525b;
 
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.045);
   --shadow-sheet: none;
@@ -12626,6 +12643,11 @@ select.cc-input.v4-kanban-select {
   border-color: rgba(103, 76, 196, 0.22);
   color: #5e43b8;
 }
+.v5-harness-badge.h-dsh {
+  background: rgba(45, 84, 185, 0.11);
+  border-color: rgba(45, 84, 185, 0.22);
+  color: #264ea6;
+}
 .v5-harness-badge.h-other {
   background: var(--surface);
   border-color: var(--hair);
@@ -12654,6 +12676,11 @@ select.cc-input.v4-kanban-select {
   background: rgba(167, 139, 250, 0.16);
   border-color: rgba(167, 139, 250, 0.28);
   color: #c4b5fd;
+}
+:root:not([data-theme='light']) .v5-harness-badge.h-dsh {
+  background: rgba(77, 107, 254, 0.18);
+  border-color: rgba(77, 107, 254, 0.3);
+  color: #7aa2ff;
 }
 
 /* 3-Bar Reasoning Effort Signal Meter */
@@ -12983,6 +13010,8 @@ select.cc-input.v4-kanban-select {
 .v5-h-icon-chip.h-droid:not(.active) svg { color: #364766; }
 .v5-h-icon-chip.h-an:not(.active) svg,
 .v5-h-icon-chip.h-antigravity:not(.active) svg { color: #5e43b8; }
+.v5-h-icon-chip.h-ds:not(.active) svg,
+.v5-h-icon-chip.h-dsh:not(.active) svg { color: #264ea6; }
 :root:not([data-theme='light']) .v5-h-icon-chip.h-co:not(.active) svg,
 :root:not([data-theme='light']) .v5-h-icon-chip.h-codex:not(.active) svg { color: #6cd0bc; }
 :root:not([data-theme='light']) .v5-h-icon-chip.h-cl:not(.active) svg,
@@ -12991,6 +13020,8 @@ select.cc-input.v4-kanban-select {
 :root:not([data-theme='light']) .v5-h-icon-chip.h-droid:not(.active) svg { color: #cbd5e1; }
 :root:not([data-theme='light']) .v5-h-icon-chip.h-an:not(.active) svg,
 :root:not([data-theme='light']) .v5-h-icon-chip.h-antigravity:not(.active) svg { color: #c4b5fd; }
+:root:not([data-theme='light']) .v5-h-icon-chip.h-ds:not(.active) svg,
+:root:not([data-theme='light']) .v5-h-icon-chip.h-dsh:not(.active) svg { color: #7aa2ff; }
 [data-theme-preset='monochrome'] .v5-h-icon-chip:not(.active) svg { color: var(--dim); }
 [data-theme-preset='monochrome'] .v5-h-icon-chip:not(.active):hover svg { color: var(--ink); }
 [data-theme-preset='monochrome'] .v5-h-icon-chip.active svg { color: var(--on-primary); }

@@ -296,6 +296,86 @@ func PrepareLaunch(
 		out.ExtraArgs = []string{"--settings", tmpPath}
 		return out, nil
 
+	case protocol.HarnessKindDsh:
+		rawModel := strings.TrimSpace(model)
+		if idx := strings.IndexByte(rawModel, '/'); idx > 0 && idx < len(rawModel)-1 {
+			if strings.HasPrefix(strings.ToLower(rawModel), "cc-channel/") {
+				rawModel = strings.TrimSpace(rawModel[idx+1:])
+			}
+		}
+		if rawModel == "" {
+			rawModel = "default"
+		}
+		const dshProviderID = "cc-channel"
+		out.EffectiveModel = dshProviderID + "/" + rawModel
+
+		// Route DSH custom channels through the ephemeral 127.0.0.1 loopback bridge (Anthropic Messages
+		// adapter -> channel's configured wireProtocol) so real upstream API keys never touch disk
+		// and all 3 wire protocols work identically via `@deepseek-ai/dsh-llm-pi-ai/provider`.
+		srv, err := bridge.NewServer(bridge.ServerConfig{Channel: *ch})
+		if err != nil {
+			_ = out.Close()
+			return nil, err
+		}
+		out.BridgeURL = srv.BaseURL()
+		out.cleanups = append(out.cleanups, func() { _ = srv.Close() })
+		out.Env.Set["CC_AGENT_CHANNEL_API_KEY"] = srv.LocalToken()
+
+		dispName := firstNonEmpty(ch.Name, ch.Slug, "CC-AGENT Channel")
+		maxOut := 16384
+		if ch.MaxOutputTokens > 0 {
+			maxOut = int(ch.MaxOutputTokens)
+		}
+		patchYAML := fmt.Sprintf(`- insert:
+    - id: llm-pi-ai-cc-channel
+      name: '@deepseek-ai/dsh-llm-pi-ai/provider'
+      config:
+        provider: %s
+        displayName: %s
+        apiKeyEnv: CC_AGENT_CHANNEL_API_KEY
+        api: anthropic-messages
+        baseURL: %s
+        defaultInput: [text, image]
+        models:
+          - id: %s
+            maxTokens: %d
+            reasoningEfforts:
+              low: low
+              medium: medium
+              high: high
+              max: max
+- id: acp
+  config:
+    provider: %s
+    model: %s
+`,
+			tomlQuote(dshProviderID),
+			tomlQuote(dispName),
+			tomlQuote(srv.BaseURL()),
+			tomlQuote(rawModel),
+			maxOut,
+			tomlQuote(dshProviderID),
+			tomlQuote(rawModel),
+		)
+
+		tmpFile, err := os.CreateTemp("", "cc-dsh-channel-*.yml")
+		if err != nil {
+			_ = out.Close()
+			return nil, fmt.Errorf("create dsh runtime patch: %w", err)
+		}
+		tmpPath := filepath.Clean(tmpFile.Name())
+		_ = tmpFile.Chmod(0o600)
+		if _, werr := tmpFile.WriteString(patchYAML); werr != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			_ = out.Close()
+			return nil, werr
+		}
+		_ = tmpFile.Close()
+		out.cleanups = append(out.cleanups, func() { _ = os.Remove(tmpPath) })
+		out.ExtraArgs = []string{"--patch", tmpPath}
+		return out, nil
+
 	default:
 		_ = out.Close()
 		return nil, fmt.Errorf("harness %q does not support custom model channels", harness)

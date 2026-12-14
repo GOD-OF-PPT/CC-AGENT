@@ -131,7 +131,7 @@ describe('ModelPicker cross-harness selection in external Codex sessions', () =>
 
     const railTabs = Array.from(container.querySelectorAll('.v3-model-rail-btn')) as HTMLButtonElement[];
     const tabLabels = railTabs.map((b) => b.querySelector('.v3-model-rail-name')?.textContent?.trim());
-    expect(tabLabels).toEqual(['Codex', 'Claude', 'Droid', 'Antigravity']);
+    expect(tabLabels).toEqual(['Codex', 'Claude', 'Droid', 'Antigravity', 'DSH']);
 
     // Switch rail to Claude and pick Claude Opus 4.6
     const claudeTab = railTabs.find((b) => b.textContent?.includes('Claude'))!;

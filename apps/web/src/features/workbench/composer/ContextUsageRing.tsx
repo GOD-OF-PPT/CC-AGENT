@@ -15,6 +15,7 @@ const DEFAULT_CONTEXT_WINDOW: Record<HarnessKind, number> = {
   claude: 200_000,
   droid: 200_000,
   antigravity: 1_000_000,
+  dsh: 131_072,
   pty: 200_000,
 };
 
@@ -48,6 +49,10 @@ export function extractContextUsage(
     payload.usage && typeof payload.usage === 'object'
       ? (payload.usage as Record<string, unknown>)
       : undefined;
+  const acpUpdate =
+    payload.update && typeof payload.update === 'object'
+      ? (payload.update as Record<string, unknown>)
+      : undefined;
 
   const windowTokens =
     positiveNum(payload.modelContextWindow) ??
@@ -58,6 +63,8 @@ export function extractContextUsage(
     positiveNum(payload.context_window) ??
     positiveNum(nestedUsage?.contextWindow) ??
     positiveNum(nestedUsage?.context_window) ??
+    positiveNum(acpUpdate?.size) ??
+    positiveNum(payload.size) ??
     defaultWindow;
 
   let usedTokens = 0;
@@ -101,6 +108,9 @@ export function extractContextUsage(
       usedTokens = directTotal;
     } else if (camelSum > 0) {
       usedTokens = camelSum;
+    } else {
+      const acpUsed = positiveNum(acpUpdate?.used) ?? positiveNum(payload.used);
+      if (acpUsed) usedTokens = acpUsed;
     }
   }
 

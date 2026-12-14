@@ -9,7 +9,7 @@ export type ChannelWireProtocol = (typeof CHANNEL_WIRE_PROTOCOLS)[number];
 export const CHANNEL_AUTH_MODES = ["bearer","x_api_key","none"] as const;
 export type ChannelAuthMode = (typeof CHANNEL_AUTH_MODES)[number];
 
-export const HARNESS_KINDS = ["codex","claude","droid","antigravity","pty"] as const;
+export const HARNESS_KINDS = ["codex","claude","droid","antigravity","dsh","pty"] as const;
 export type HarnessKind = (typeof HARNESS_KINDS)[number];
 
 export const PERMISSION_LEVELS = ["read_only","approve_writes","auto_in_worktree","full_auto"] as const;

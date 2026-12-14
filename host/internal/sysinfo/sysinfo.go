@@ -25,6 +25,7 @@ var defaultCLISpecs = []cliSpec{
 	{kind: protocol.HarnessKindClaude, binName: "claude", envOverride: "CC_BIN_CLAUDE", credRel: ".claude"},
 	{kind: protocol.HarnessKindDroid, binName: "droid", envOverride: "CC_BIN_DROID", credRel: ".factory"},
 	{kind: protocol.HarnessKindAntigravity, binName: "agy", envOverride: "CC_BIN_AGY", credRel: ".gemini"},
+	{kind: protocol.HarnessKindDsh, binName: "dsh", envOverride: "CC_BIN_DSH", credRel: ".dsh"},
 }
 
 // CapabilitiesForHarness declares each CLI adapter's genuine runtime capabilities
@@ -73,6 +74,14 @@ func CapabilitiesForHarness(kind protocol.HarnessKind) *protocol.HarnessCapabili
 			},
 			SlashDiscovery: false,
 		}
+	case protocol.HarnessKindDsh:
+		return &protocol.HarnessCapabilities{
+			NativeResume:         true,
+			ActiveSteer:          false,
+			ConversationRollback: false,
+			PermissionModes:      allPerms,
+			SlashDiscovery:       true,
+		}
 	default:
 		return nil
 	}
@@ -89,7 +98,15 @@ func ProbeCLIs() []protocol.CLIProbeInfo {
 			Kind:         spec.kind,
 			Capabilities: CapabilitiesForHarness(spec.kind),
 		}
-		if home != "" && spec.credRel != "" {
+		if spec.kind == protocol.HarnessKindDsh {
+			if dshHome := strings.TrimSpace(os.Getenv("DSH_HOME")); dshHome != "" {
+				info.CredentialDir = dshHome
+				if st, err := os.Stat(dshHome); err == nil && st.IsDir() {
+					info.CredentialPresent = true
+				}
+			}
+		}
+		if info.CredentialDir == "" && home != "" && spec.credRel != "" {
 			credDir := filepath.Join(home, spec.credRel)
 			info.CredentialDir = credDir
 			if st, err := os.Stat(credDir); err == nil && st.IsDir() {
@@ -109,7 +126,7 @@ func ProbeCLIs() []protocol.CLIProbeInfo {
 }
 
 func readCLIVersion(binPath string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5000*time.Millisecond)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, binPath, "--version")

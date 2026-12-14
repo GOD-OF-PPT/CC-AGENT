@@ -35,6 +35,16 @@ func TestNormalizeClaudeToolUseAndACPToolUpdate(t *testing.T) {
 	if acp.Category != "command" || !acp.IsError || acp.Command != "npm test" || acp.CallId != "acp_1" {
 		t.Fatalf("unexpected acp normalized tool: %+v", acp)
 	}
+
+	// DeepSeek Harness (dsh-acp) generic tool_call (kind="other", real tool name in title) + content-array tool_call_update
+	dshCall := NormalizeACPToolUpdate(json.RawMessage(`{"update":{"toolCallId":"dsh_1","title":"pwsh","kind":"other","status":"in_progress","rawInput":{"command":"git status -sb"}}}`))
+	if dshCall.ToolName != "pwsh" || dshCall.Category != "command" || dshCall.Command != "git status -sb" || dshCall.Summary != "git status -sb" {
+		t.Fatalf("unexpected dsh tool_call normalization: %+v", dshCall)
+	}
+	dshRes := NormalizeACPToolUpdate(json.RawMessage(`{"update":{"toolCallId":"dsh_1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"## main\n M README.md"}}]}}`))
+	if dshRes.CallId != "dsh_1" || dshRes.IsError || dshRes.OutputPreview != "## main\n M README.md" {
+		t.Fatalf("unexpected dsh tool_call_update normalization: %+v", dshRes)
+	}
 }
 
 func TestNormalizeCodexJSExecInput(t *testing.T) {

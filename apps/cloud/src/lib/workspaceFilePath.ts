@@ -336,6 +336,7 @@ export function resolveCliGeneratedMediaDirs(
   const codexDir = byKind.get('codex') ?? (inferredHome ? joinChild(inferredHome, '.codex') : null);
   const claudeDir = byKind.get('claude') ?? (inferredHome ? joinChild(inferredHome, '.claude') : null);
   const geminiDir = byKind.get('antigravity') ?? (inferredHome ? joinChild(inferredHome, '.gemini') : null);
+  const dshDir = byKind.get('dsh') ?? (inferredHome ? joinChild(inferredHome, '.dsh') : null);
 
   if (factoryDir) {
     candidates.push(joinChild(factoryDir, 'generated-images'));
@@ -349,6 +350,10 @@ export function resolveCliGeneratedMediaDirs(
   }
   if (geminiDir) {
     candidates.push(joinChild(geminiDir, 'generated-images'));
+  }
+  if (dshDir) {
+    candidates.push(joinChild(dshDir, 'attachments'));
+    candidates.push(joinChild(dshDir, 'office-kit'));
   }
 
   return dedupeRoots(candidates, isWin);
