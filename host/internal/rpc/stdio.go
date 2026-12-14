@@ -30,6 +30,15 @@ func DefaultEnv() []string {
 			extras = append(extras,
 				filepath.Join(home, ".local", "bin"),
 				filepath.Join(home, ".factory", "bin"),
+				filepath.Join(home, ".dsh", "bin"),
+				filepath.Join(home, "bin"),
+			)
+		}
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+			extras = append(extras,
+				filepath.Join(localApp, "DeepSeek Harness", "bin"),
+				filepath.Join(localApp, "Programs", "DeepSeek Harness", "bin"),
+				filepath.Join(localApp, "pnpm"),
 			)
 		}
 		if appData := os.Getenv("APPDATA"); appData != "" {
@@ -40,6 +49,7 @@ func DefaultEnv() []string {
 			extras = append(extras,
 				filepath.Join(home, ".local", "bin"),
 				filepath.Join(home, ".factory", "bin"),
+				filepath.Join(home, ".dsh", "bin"),
 			)
 		}
 		extras = append(extras, "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin")
@@ -47,6 +57,7 @@ func DefaultEnv() []string {
 
 	sep := string(os.PathListSeparator)
 	extraPath := strings.Join(extras, sep)
+	registryFallbackDirs := freshSystemPathDirs()
 	base := os.Environ()
 	out := make([]string, 0, len(base)+1)
 	hasPath := false
@@ -60,17 +71,39 @@ func DefaultEnv() []string {
 			eqIdx := strings.IndexByte(kv, '=')
 			key := kv[:eqIdx]
 			val := kv[eqIdx+1:]
+			merged := val
 			if extraPath != "" {
-				out = append(out, key+"="+extraPath+sep+val)
-			} else {
-				out = append(out, kv)
+				merged = extraPath + sep + merged
 			}
+			if len(registryFallbackDirs) > 0 {
+				existing := make(map[string]bool)
+				for _, part := range strings.Split(merged, sep) {
+					if c := strings.TrimSpace(part); c != "" {
+						existing[strings.ToLower(filepath.Clean(c))] = true
+					}
+				}
+				var missing []string
+				for _, dir := range registryFallbackDirs {
+					k := strings.ToLower(filepath.Clean(dir))
+					if !existing[k] {
+						existing[k] = true
+						missing = append(missing, dir)
+					}
+				}
+				if len(missing) > 0 {
+					merged = merged + sep + strings.Join(missing, sep)
+				}
+			}
+			out = append(out, key+"="+merged)
 			continue
 		}
 		out = append(out, kv)
 	}
-	if !hasPath && extraPath != "" {
-		out = append(out, "PATH="+extraPath)
+	if !hasPath && (extraPath != "" || len(registryFallbackDirs) > 0) {
+		parts := make([]string, 0, len(extras)+len(registryFallbackDirs))
+		parts = append(parts, extras...)
+		parts = append(parts, registryFallbackDirs...)
+		out = append(out, "PATH="+strings.Join(parts, sep))
 	}
 	return out
 }
@@ -206,8 +239,105 @@ func resolveNewestDroidBinary() (string, error) {
 	return bestPath, nil
 }
 
+func findBinaryInDirs(name string, dirs []string) string {
+	var fileNames []string
+	if runtime.GOOS == "windows" {
+		if filepath.Ext(name) != "" {
+			fileNames = []string{name}
+		} else {
+			fileNames = []string{name + ".exe", name + ".cmd", name + ".bat"}
+		}
+	} else {
+		fileNames = []string{name}
+	}
+	for _, dir := range dirs {
+		d := strings.TrimSpace(dir)
+		if d == "" {
+			continue
+		}
+		for _, fn := range fileNames {
+			cand := filepath.Join(d, fn)
+			if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+				if abs, aerr := filepath.Abs(cand); aerr == nil {
+					return abs
+				}
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
+func resolveDshBinary() (string, error) {
+	if looked, err := exec.LookPath("dsh"); err == nil && strings.TrimSpace(looked) != "" {
+		return looked, nil
+	}
+
+	home, _ := os.UserHomeDir()
+	var dirs []string
+	dirs = append(dirs, freshSystemPathDirs()...)
+
+	if runtime.GOOS == "windows" {
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+			dirs = append(dirs,
+				filepath.Join(localApp, "DeepSeek Harness", "bin"),
+				filepath.Join(localApp, "DeepSeek Harness", "resources", "bin"),
+				filepath.Join(localApp, "Programs", "DeepSeek Harness", "bin"),
+				filepath.Join(localApp, "Programs", "DeepSeek Harness", "resources", "bin"),
+				filepath.Join(localApp, "pnpm"),
+			)
+		}
+		for _, envKey := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
+			if pf := strings.TrimSpace(os.Getenv(envKey)); pf != "" {
+				dirs = append(dirs,
+					filepath.Join(pf, "DeepSeek Harness", "bin"),
+					filepath.Join(pf, "DeepSeek Harness", "resources", "bin"),
+					filepath.Join(pf, "nodejs"),
+				)
+			}
+		}
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			dirs = append(dirs, filepath.Join(appData, "npm"))
+		}
+		if nvmSym := strings.TrimSpace(os.Getenv("NVM_SYMLINK")); nvmSym != "" {
+			dirs = append(dirs, nvmSym)
+		}
+		if home != "" {
+			dirs = append(dirs,
+				filepath.Join(home, ".dsh", "bin"),
+				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, "bin"),
+				filepath.Join(home, ".volta", "bin"),
+				filepath.Join(home, ".bun", "bin"),
+				filepath.Join(home, "scoop", "shims"),
+			)
+		}
+	} else {
+		dirs = append(dirs,
+			"/Applications/DeepSeek Harness.app/Contents/Resources/bin",
+			"/opt/homebrew/bin",
+			"/usr/local/bin",
+		)
+		if home != "" {
+			dirs = append(dirs,
+				filepath.Join(home, "Applications", "DeepSeek Harness.app", "Contents", "Resources", "bin"),
+				filepath.Join(home, ".dsh", "bin"),
+				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, ".volta", "bin"),
+				filepath.Join(home, ".bun", "bin"),
+			)
+		}
+	}
+
+	if found := findBinaryInDirs("dsh", dirs); found != "" {
+		return found, nil
+	}
+	return exec.LookPath("dsh")
+}
+
 // ResolveBinary returns the CLI executable from envOverride if configured (used by Mock CLI tests),
-// otherwise resolves defaultName (preferring the newest Factory Droid installation when multiple exist).
+// otherwise resolves defaultName (preferring the newest Factory Droid installation when multiple exist,
+// and searching known Desktop / user-prefix / Registry PATH locations for DSH and Windows CLIs).
 func ResolveBinary(envOverride, defaultName string) (string, error) {
 	if envOverride != "" {
 		if v := strings.TrimSpace(os.Getenv(envOverride)); v != "" {
@@ -216,6 +346,15 @@ func ResolveBinary(envOverride, defaultName string) (string, error) {
 	}
 	if strings.EqualFold(defaultName, "droid") {
 		return resolveNewestDroidBinary()
+	}
+	if strings.EqualFold(defaultName, "dsh") {
+		return resolveDshBinary()
+	}
+	if p, err := exec.LookPath(defaultName); err == nil && strings.TrimSpace(p) != "" {
+		return p, nil
+	}
+	if found := findBinaryInDirs(defaultName, freshSystemPathDirs()); found != "" {
+		return found, nil
 	}
 	return exec.LookPath(defaultName)
 }

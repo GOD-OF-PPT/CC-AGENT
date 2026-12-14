@@ -32,6 +32,13 @@ func unwrapWindowsCmdShim(
 		return bin, args, false
 	}
 
+	// Preserve desktop/custom wrapper scripts (such as DeepSeek Harness Desktop's dsh.cmd)
+	// that configure runtime environment variables before launching a bundled Node binary.
+	upperRaw := strings.ToUpper(string(raw))
+	if strings.Contains(upperRaw, "DSH_") || strings.Contains(upperRaw, "ELECTRON_") {
+		return bin, args, false
+	}
+
 	m := cmdNodeScriptRe.FindSubmatch(raw)
 	if len(m) < 2 {
 		return bin, args, false

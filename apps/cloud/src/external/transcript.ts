@@ -6,7 +6,7 @@ import type {
   ToolQuestionOption,
 } from '@cc-agent/protocol';
 
-export const TRANSCRIPT_PARSER_VERSION = 5;
+export const TRANSCRIPT_PARSER_VERSION = 6;
 
 export interface ExternalPreviewImage {
   mimeType: string;
@@ -1825,8 +1825,214 @@ export function parseExternalTranscript(
         ? obj.timestamp
         : typeof obj.createdAt === 'string'
           ? obj.createdAt
-          : undefined;
+          : typeof obj.time === 'number' && Number.isFinite(obj.time) && obj.time > 0
+            ? new Date(obj.time > 1e12 ? obj.time : obj.time * 1000).toISOString()
+            : typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt) && obj.createdAt > 0
+              ? new Date(obj.createdAt > 1e12 ? obj.createdAt : obj.createdAt * 1000).toISOString()
+              : undefined;
     const type = typeof obj.type === 'string' ? obj.type : '';
+
+    // DeepSeek Harness (dsh) SessionEvent JSONL format
+    if (type === 'session' && typeof obj.version === 'number' && typeof obj.id === 'string') {
+      if (typeof obj.cwd === 'string') setCwd(obj.cwd);
+      if (!inferredTitle && typeof obj.title === 'string') {
+        const cand = cleanTitleCandidate(obj.title);
+        if (cand) inferredTitle = cand;
+      }
+      return;
+    }
+    if (type === 'session/title' && obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+      const td = obj.data as Record<string, unknown>;
+      if (typeof td.title === 'string') {
+        const cand = cleanTitleCandidate(td.title);
+        if (cand) inferredTitle = cand;
+      }
+      return;
+    }
+    if (
+      (type === 'working-directory/change' || type === 'workspace-root/change') &&
+      obj.data &&
+      typeof obj.data === 'object' &&
+      !Array.isArray(obj.data)
+    ) {
+      const wd = obj.data as Record<string, unknown>;
+      if (typeof wd.cwd === 'string') setCwd(wd.cwd);
+      else if (typeof wd.path === 'string') setCwd(wd.path);
+      return;
+    }
+    if (
+      (type === 'model/selection' || type === 'request/context') &&
+      obj.data &&
+      typeof obj.data === 'object' &&
+      !Array.isArray(obj.data)
+    ) {
+      const md = obj.data as Record<string, unknown>;
+      const prov = typeof md.provider === 'string' ? md.provider.trim() : '';
+      const mdl = typeof md.model === 'string' ? md.model.trim() : '';
+      if (mdl) {
+        contextMeta.detectedModel = prov && !mdl.includes('/') ? `${prov}/${mdl}` : mdl;
+      }
+      return;
+    }
+    if (type === 'request/header' && obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+      const rd = obj.data as Record<string, unknown>;
+      const hdr =
+        rd.header && typeof rd.header === 'object' && !Array.isArray(rd.header)
+          ? (rd.header as Record<string, unknown>)
+          : null;
+      const cfg =
+        hdr?.config && typeof hdr.config === 'object' && !Array.isArray(hdr.config)
+          ? (hdr.config as Record<string, unknown>)
+          : null;
+      if (cfg) {
+        const prov = typeof cfg.provider === 'string' ? cfg.provider.trim() : '';
+        const mdl = typeof cfg.model === 'string' ? cfg.model.trim() : '';
+        if (mdl) {
+          contextMeta.detectedModel = prov && !mdl.includes('/') ? `${prov}/${mdl}` : mdl;
+        }
+        const eff =
+          typeof cfg.reasoningEffort === 'string'
+            ? cfg.reasoningEffort.trim()
+            : typeof cfg.reasoning_effort === 'string'
+              ? cfg.reasoning_effort.trim()
+              : '';
+        if (eff) contextMeta.detectedEffort = eff;
+      }
+      return;
+    }
+    if (type === 'user/message' && obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+      const rawData = obj.data as Record<string, unknown>;
+      const msgObj =
+        rawData.message && typeof rawData.message === 'object' && !Array.isArray(rawData.message)
+          ? (rawData.message as Record<string, unknown>)
+          : rawData;
+      const src =
+        msgObj.source && typeof msgObj.source === 'object' && !Array.isArray(msgObj.source)
+          ? (msgObj.source as Record<string, unknown>)
+          : null;
+      const srcKind = typeof src?.kind === 'string' ? src.kind.trim().toLowerCase() : '';
+      if (srcKind && srcKind !== 'user') {
+        extractContentParts(msgObj.content, contextMeta, setCwd);
+        return;
+      }
+      const { text, images } = extractContentParts(msgObj.content, contextMeta, setCwd);
+      if (text || images.length > 0) {
+        pushDialogue('user', text, ts, images);
+      }
+      return;
+    }
+    if (type === 'assistant/message' && obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+      const ad = obj.data as Record<string, unknown>;
+      const msgObj =
+        ad.message && typeof ad.message === 'object' && !Array.isArray(ad.message)
+          ? (ad.message as Record<string, unknown>)
+          : null;
+      if (!msgObj) return;
+      const src =
+        msgObj.source && typeof msgObj.source === 'object' && !Array.isArray(msgObj.source)
+          ? (msgObj.source as Record<string, unknown>)
+          : null;
+      if (src) {
+        const prov = typeof src.provider === 'string' ? src.provider.trim() : '';
+        const mdl = typeof src.model === 'string' ? src.model.trim() : '';
+        if (mdl) {
+          contextMeta.detectedModel = prov && !mdl.includes('/') ? `${prov}/${mdl}` : mdl;
+        }
+      }
+      if (Array.isArray(msgObj.content)) {
+        const textBlocks: unknown[] = [];
+        const flushText = () => {
+          if (textBlocks.length === 0) return;
+          const { text, images } = extractContentParts(textBlocks, contextMeta, setCwd);
+          textBlocks.length = 0;
+          if (text || images.length > 0) {
+            pushDialogue('assistant', text, ts, images);
+          }
+        };
+        for (const rawBlock of msgObj.content) {
+          if (!rawBlock || typeof rawBlock !== 'object' || Array.isArray(rawBlock)) continue;
+          const b = rawBlock as Record<string, unknown>;
+          const bt = typeof b.type === 'string' ? b.type : '';
+          if (bt === 'reasoning' && typeof b.text === 'string' && b.text.trim()) {
+            flushText();
+            const redacted = redactSecrets(b.text.trim());
+            messages.push({
+              role: 'reasoning',
+              text: redacted.length > 16_000 ? `${redacted.slice(0, 16_000)}\n…(已截断)` : redacted,
+              timestamp: ts,
+            });
+          } else if (bt === 'tool-call') {
+            flushText();
+            const callId = typeof b.id === 'string' && b.id.trim() ? b.id.trim() : undefined;
+            if (!callId || !toolIndexByCallId.has(callId)) {
+              const toolName = typeof b.name === 'string' && b.name.trim() ? b.name.trim() : 'tool';
+              pushToolCall(buildToolMeta(toolName, b.arguments, callId), ts);
+            }
+          } else {
+            textBlocks.push(b);
+          }
+        }
+        flushText();
+      }
+      return;
+    }
+    if (type === 'tool/call' && obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+      const td = obj.data as Record<string, unknown>;
+      const callId = typeof td.callId === 'string' && td.callId.trim() ? td.callId.trim() : undefined;
+      if (!callId || !toolIndexByCallId.has(callId)) {
+        const toolName = typeof td.name === 'string' && td.name.trim() ? td.name.trim() : 'tool';
+        pushToolCall(buildToolMeta(toolName, td.arguments, callId), ts);
+      }
+      return;
+    }
+    if (type === 'tool/result' && obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+      const td = obj.data as Record<string, unknown>;
+      const msgObj =
+        td.message && typeof td.message === 'object' && !Array.isArray(td.message)
+          ? (td.message as Record<string, unknown>)
+          : null;
+      if (!msgObj) return;
+      const src =
+        msgObj.source && typeof msgObj.source === 'object' && !Array.isArray(msgObj.source)
+          ? (msgObj.source as Record<string, unknown>)
+          : null;
+      const callId =
+        (typeof msgObj.toolCallId === 'string' && msgObj.toolCallId.trim()) ||
+        (typeof src?.callId === 'string' && src.callId.trim()) ||
+        undefined;
+      const isErr = msgObj.isError === true;
+      let rawOut = redactSecrets(extractOutputText(msgObj.content).trim());
+      if (!rawOut && td.error && typeof td.error === 'object' && !Array.isArray(td.error)) {
+        const errObj = td.error as Record<string, unknown>;
+        const reason =
+          (typeof errObj.reason === 'string' && errObj.reason.trim()) ||
+          (typeof errObj.code === 'string' && errObj.code.trim()) ||
+          '';
+        if (reason) rawOut = redactSecrets(reason);
+      }
+      const cleaned = cleanToolOutputPreview(rawOut);
+      const preview = cleaned.length > 600 ? `${cleaned.slice(0, 600)}…` : cleaned;
+      attachToolResult(callId, preview, isErr, rawOut);
+      return;
+    }
+    if (
+      type === 'turn/start' ||
+      type === 'turn/end' ||
+      type === 'step/start' ||
+      type === 'step/end' ||
+      type === 'system/message' ||
+      type === 'developer/message' ||
+      type === 'assistant/attempt' ||
+      type === 'session/end-seed' ||
+      type === 'session/title-llm-request' ||
+      type.startsWith('compaction/') ||
+      type.startsWith('approval/') ||
+      type.startsWith('hook/') ||
+      type.startsWith('llm/') ||
+      type.startsWith('plugin:')
+    ) {
+      return;
+    }
 
     // Noise / internal telemetry frames
     if (
@@ -2193,7 +2399,7 @@ const CLAUDE_DROID_ACTIVE_WINDOW_MS = 75 * 1000;
 const CLAUDE_DROID_TOOL_LIVENESS_MS = 10 * 60 * 1000;
 
 const GENERIC_EXTERNAL_TITLE_RE =
-  /^(?:(?:Claude|Codex|Droid)\s+Session\s+[A-Za-z0-9_-]+|Antigravity\s+Conversation\s+[A-Za-z0-9_-]+)$/i;
+  /^(?:(?:Claude|Codex|Droid|DSH)\s+Session\s+[A-Za-z0-9_-]+|Antigravity\s+Conversation\s+[A-Za-z0-9_-]+)$/i;
 
 export function isEmptyDroidProbeSession(
   harness: string,
@@ -2425,6 +2631,10 @@ export function inspectTranscriptLiveState(
   let codexInTurn = false;
   let latestCodexRateLimits: ExtractedCodexRateLimits | null = null;
 
+  // DSH turn lifecycle tracking
+  let dshSeenLifecycle = false;
+  let dshInTurn = false;
+
   // Claude / Droid turn lifecycle tracking
   let openToolCalls = 0;
   let lastTerminalState: 'unknown' | 'active' | 'done' = 'unknown';
@@ -2500,6 +2710,30 @@ export function inspectTranscriptLiveState(
       continue;
     }
 
+    if (harness === 'dsh') {
+      if (type === 'turn/start') {
+        dshSeenLifecycle = true;
+        dshInTurn = true;
+      } else if (type === 'turn/end') {
+        dshSeenLifecycle = true;
+        dshInTurn = false;
+      } else if (type === 'user/message') {
+        const d = obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+          ? (obj.data as Record<string, unknown>)
+          : null;
+        const src = d?.source && typeof d.source === 'object' && !Array.isArray(d.source)
+          ? (d.source as Record<string, unknown>)
+          : null;
+        const srcKind = typeof src?.kind === 'string' ? src.kind.trim().toLowerCase() : '';
+        if (!srcKind || srcKind === 'user') {
+          hasDialogueMessages = true;
+        }
+      } else if (type === 'assistant/message') {
+        hasDialogueMessages = true;
+      }
+      continue;
+    }
+
     // Claude / Droid / generic JSONL
     if (type === 'result' || type === 'turn_complete' || type === 'session_end') {
       lastTerminalState = 'done';
@@ -2556,6 +2790,13 @@ export function inspectTranscriptLiveState(
     if (codexSeenLifecycle) {
       turnInProgress =
         codexInTurn && (latestEventMs === 0 || nowMs - latestEventMs < CODEX_ACTIVE_TURN_LIVENESS_MS);
+    } else if (latestEventMs > 0) {
+      turnInProgress = nowMs - latestEventMs < GENERIC_FALLBACK_ACTIVE_WINDOW_MS;
+    }
+  } else if (harness === 'dsh') {
+    if (dshSeenLifecycle) {
+      turnInProgress =
+        dshInTurn && (latestEventMs === 0 || nowMs - latestEventMs < 15 * 60 * 1000);
     } else if (latestEventMs > 0) {
       turnInProgress = nowMs - latestEventMs < GENERIC_FALLBACK_ACTIVE_WINDOW_MS;
     }

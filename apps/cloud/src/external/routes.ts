@@ -374,7 +374,7 @@ const IGNORED_PROJECT_DIRS = new Set([
 ]);
 
 const GENERIC_TITLE_RE =
-  /^(?:(?:Claude|Codex|Droid)\s+Session\s+[A-Za-z0-9_-]+|Antigravity\s+Conversation\s+[A-Za-z0-9_-]+)$/i;
+  /^(?:(?:Claude|Codex|Droid|DSH)\s+Session\s+[A-Za-z0-9_-]+|Antigravity\s+Conversation\s+[A-Za-z0-9_-]+)$/i;
 
 export function isGenericExternalTitle(title: string | null | undefined): boolean {
   if (!title || !title.trim()) return true;
@@ -445,7 +445,7 @@ function inferHomeDirFromClis(clisJson: unknown[], isWin: boolean): string | nul
     const cli = raw as HostCliInfo;
     if (typeof cli?.credentialDir === 'string' && cli.credentialDir.trim()) {
       const cleaned = cli.credentialDir.trim().replace(/[\\/]+$/, '');
-      const m = cleaned.match(/^(.*)[\\/]\.(?:claude|codex|factory|gemini)$/i);
+      const m = cleaned.match(/^(.*)[\\/]\.(?:claude|codex|factory|gemini|dsh)$/i);
       if (m && m[1]) {
         return m[1];
       }
@@ -496,12 +496,38 @@ function isExcludedWorkspacePath(
   if (cloneRoot && key === normalizePathKey(cloneRoot, isWin)) return true;
   if (
     /\/(?:\.claude|\.codex|\.factory|\.gemini|appdata|temp|tmp)(?:\/|$)/i.test(key) ||
+    /\/\.dsh\/(?:sessions|storages|profiles|cache|plugins|attachments|logs|skills)(?:\/|$)/i.test(key) ||
+    key.endsWith('/.dsh') ||
     key.endsWith('/.worktrees') ||
     key.includes('/.worktrees/')
   ) {
     return true;
   }
   return false;
+}
+
+export function parseDshWorkspacesJson(raw: string): Array<{ path: string; title?: string }> {
+  if (!raw || !raw.trim()) return [];
+  try {
+    const doc = JSON.parse(raw) as {
+      tables?: {
+        workspaces?: Record<string, { path?: unknown; title?: unknown }>;
+      };
+    };
+    const table = doc?.tables?.workspaces;
+    if (!table || typeof table !== 'object' || Array.isArray(table)) return [];
+    const out: Array<{ path: string; title?: string }> = [];
+    for (const rec of Object.values(table)) {
+      if (!rec || typeof rec !== 'object') continue;
+      const p = typeof rec.path === 'string' ? rec.path.trim() : '';
+      if (!p) continue;
+      const t = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : undefined;
+      out.push({ path: p, ...(t ? { title: t } : {}) });
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 function encodeClaudeProjectDirCandidates(cwd: string): string[] {
@@ -1946,6 +1972,28 @@ export class ExternalSessionService {
         for (const ext of activeExternalRows) {
           if (ext.cwd && ext.cwd.trim()) {
             addCandidate(ext.cwd.trim());
+          }
+        }
+
+        // Also discover registered DeepSeek Harness (dsh) workspaces from <DSH_HOME>/storages/workspace.json
+        const dshCredDir = resolveCliCredentialDir('dsh', clisJson, isWin);
+        if (dshCredDir && this.hub.isHostOnline(hostId)) {
+          try {
+            const wsRes = await this.hub.requestHost<{ content?: string }>(
+              hostId,
+              createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+                worktreePath: joinHostPath(dshCredDir, 'storages', isWin),
+                relPath: 'workspace.json',
+              }),
+              4_000,
+            );
+            if (typeof wsRes?.content === 'string' && wsRes.content.trim()) {
+              for (const ws of parseDshWorkspacesJson(wsRes.content)) {
+                addCandidate(ws.path, ws.title);
+              }
+            }
+          } catch {
+            // ~/.dsh/storages/workspace.json may not exist if user only uses DSH CLI
           }
         }
 

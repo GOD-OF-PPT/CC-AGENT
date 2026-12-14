@@ -85,3 +85,33 @@ func TestUnwrapWindowsCmdShimNonCmdIgnored(t *testing.T) {
 		t.Fatalf("non-.cmd binary must pass through unchanged, got ok=%v bin=%q args=%#v", ok, bin, args)
 	}
 }
+
+func TestUnwrapWindowsCmdShimSkipsDshDesktopWrapper(t *testing.T) {
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "cli.js")
+	if err := os.WriteFile(scriptPath, []byte("console.log('dsh');\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmdPath := filepath.Join(dir, "dsh.cmd")
+	wrapper := "@echo off\r\nset \"DSH_BUNDLED_NODE=%~dp0\\node.exe\"\r\nnode \"%~dp0\\cli.js\" %*\r\n"
+	if err := os.WriteFile(cmdPath, []byte(wrapper), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotBin, _, ok := unwrapWindowsCmdShim(cmdPath, []string{"--profile", "acp"}, func(string) (string, error) {
+		return "/usr/bin/node", nil
+	})
+	if ok || gotBin != cmdPath {
+		t.Fatalf("expected DSH Desktop wrapper to bypass unwrapping, got ok=%v bin=%q", ok, gotBin)
+	}
+}
+
+func TestFindBinaryInDirs(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "dsh")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := findBinaryInDirs("dsh", []string{filepath.Join(dir, "missing"), dir}); got != bin {
+		t.Fatalf("expected %q, got %q", bin, got)
+	}
+}

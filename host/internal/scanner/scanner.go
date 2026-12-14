@@ -410,133 +410,6 @@ func isEmptyDroidProbeFile(filePath, title string, size int64) bool {
 	return true
 }
 
-func resolveDshSessionsRoot(home string) string {
-	if env := strings.TrimSpace(os.Getenv("DSH_HOME")); env != "" && strings.TrimSpace(os.Getenv("CC_SCAN_HOME")) == "" {
-		return filepath.Join(env, "sessions")
-	}
-	return filepath.Join(home, ".dsh", "sessions")
-}
-
-func scanDsh(home string, now time.Time) []protocol.ExternalSessionSummary {
-	root := resolveDshSessionsRoot(home)
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return nil
-	}
-	var out []protocol.ExternalSessionSummary
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".jsonl") {
-			continue
-		}
-		info, ierr := entry.Info()
-		if ierr != nil || info.Size() == 0 {
-			continue
-		}
-		fullPath := filepath.Join(root, entry.Name())
-		f, ferr := os.Open(fullPath)
-		if ferr != nil {
-			continue
-		}
-		br := bufio.NewReaderSize(f, 32*1024)
-		firstLine, _ := br.ReadBytes('\n')
-		trimmedFirst := bytes.TrimSpace(firstLine)
-		if len(trimmedFirst) == 0 || trimmedFirst[0] != '{' {
-			// Skip zstd-compressed frames or malformed files
-			_ = f.Close()
-			continue
-		}
-		var header struct {
-			ID     string `json:"id"`
-			Cwd    string `json:"cwd"`
-			Origin string `json:"origin"`
-			Title  string `json:"title"`
-		}
-		_ = json.Unmarshal(trimmedFirst, &header)
-		if strings.EqualFold(strings.TrimSpace(header.Origin), "subagent") {
-			_ = f.Close()
-			continue
-		}
-		extID := strings.TrimSpace(header.ID)
-		if extID == "" {
-			extID = strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
-		}
-		title := strings.TrimSpace(header.Title)
-		cwd := strings.TrimSpace(header.Cwd)
-		hasUserOrAssistant := false
-		for i := 0; i < 40; i++ {
-			ln, rerr := br.ReadBytes('\n')
-			if len(ln) > 0 {
-				var ev struct {
-					Type string          `json:"type"`
-					Data json.RawMessage `json:"data"`
-				}
-				if json.Unmarshal(ln, &ev) == nil {
-					switch ev.Type {
-					case "session/title":
-						var td struct {
-							Title string `json:"title"`
-						}
-						if json.Unmarshal(ev.Data, &td) == nil && strings.TrimSpace(td.Title) != "" {
-							title = strings.TrimSpace(td.Title)
-						}
-					case "user/message":
-						hasUserOrAssistant = true
-						if title == "" {
-							var ud struct {
-								Message struct {
-									Content []struct {
-										Type string `json:"type"`
-										Text string `json:"text"`
-									} `json:"content"`
-								} `json:"message"`
-							}
-							if json.Unmarshal(ev.Data, &ud) == nil {
-								for _, b := range ud.Message.Content {
-									if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
-										t := strings.TrimSpace(b.Text)
-										if idx := strings.IndexAny(t, "\r\n"); idx >= 0 {
-											t = strings.TrimSpace(t[:idx])
-										}
-										r := []rune(t)
-										if len(r) > 80 {
-											t = string(r[:80])
-										}
-										title = t
-										break
-									}
-								}
-							}
-						}
-					case "assistant/message":
-						hasUserOrAssistant = true
-					}
-				}
-			}
-			if rerr != nil {
-				break
-			}
-		}
-		_ = f.Close()
-		if !hasUserOrAssistant {
-			continue
-		}
-		if title == "" {
-			title = "DSH Session " + shortID(extID)
-		}
-		mod := info.ModTime().UTC()
-		out = append(out, protocol.ExternalSessionSummary{
-			Harness:       protocol.HarnessKindDsh,
-			ExternalId:    extID,
-			Title:         title,
-			Cwd:           cwd,
-			UpdatedAt:     mod.Format(time.RFC3339),
-			ActiveWriting: now.Sub(mod) < activeWriteWindow,
-			FilePath:      fullPath,
-		})
-	}
-	return out
-}
-
 func scanAntigravity(home string, now time.Time) []protocol.ExternalSessionSummary {
 	root := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
 	entries, err := os.ReadDir(root)
@@ -815,11 +688,7 @@ func locateTranscriptPath(home string, harness protocol.HarnessKind, externalID 
 			}
 		}
 	case protocol.HarnessKindDsh:
-		root := resolveDshSessionsRoot(home)
-		cand := filepath.Join(root, externalID+".jsonl")
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-			return cand
-		}
+		return locateDshTranscriptPath(home, externalID)
 	}
 	return ""
 }
@@ -881,9 +750,68 @@ func ReadTranscript(cmd protocol.ExternalReadCommand) (map[string]any, error) {
 	startOffset := int64(0)
 	endOffset := size
 	hasMoreBefore := false
-	isJSONL := strings.HasSuffix(strings.ToLower(target), ".jsonl")
+	lowTarget := strings.ToLower(target)
+	isJSONL := strings.HasSuffix(lowTarget, ".jsonl")
+	isCompressedJSONL := strings.HasSuffix(lowTarget, ".jsonl.zstd") || strings.HasSuffix(lowTarget, ".jsonl.zst")
 
-	if isJSONL && cmd.EndOffset > 0 {
+	// Sniff magic bytes in case a .jsonl file is actually zstd-framed
+	if !isCompressedJSONL && size >= 4 {
+		var magic [4]byte
+		if n, _ := f.ReadAt(magic[:], 0); n == 4 && isZstdBytes(magic[:]) {
+			isCompressedJSONL = true
+		}
+	}
+
+	if isCompressedJSONL {
+		raw, rerr := io.ReadAll(io.LimitReader(f, 32*1024*1024))
+		if rerr != nil {
+			return nil, rerr
+		}
+		decoded, derr := decodeDshTranscriptBytes(raw, dshReadMaxPlainBytes)
+		if derr != nil {
+			return nil, derr
+		}
+		decodedSize := int64(len(decoded))
+		size = decodedSize
+		if cmd.EndOffset > 0 {
+			reqEnd := cmd.EndOffset
+			if reqEnd > decodedSize {
+				reqEnd = decodedSize
+			}
+			chunk, actualStart := readJSONLBackwardWindowFromBytes(decoded, reqEnd, maxBytes)
+			content = string(chunk)
+			startOffset = actualStart
+			endOffset = reqEnd
+			hasMoreBefore = startOffset > 0
+			truncated = hasMoreBefore || endOffset < decodedSize
+		} else if decodedSize <= maxBytes {
+			content = string(decoded)
+			startOffset = 0
+			endOffset = decodedSize
+			hasMoreBefore = false
+			truncated = false
+		} else {
+			chunk, actualStart := readJSONLBackwardWindowFromBytes(decoded, decodedSize, maxBytes)
+			content = string(chunk)
+			startOffset = actualStart
+			endOffset = decodedSize
+			hasMoreBefore = startOffset > 0
+			truncated = hasMoreBefore
+			if hasMoreBefore {
+				headCap := int64(64 * 1024)
+				if headCap > startOffset {
+					headCap = startOffset
+				}
+				if headCap > 0 {
+					headSlice := decoded[:headCap]
+					if idx := bytes.LastIndexByte(headSlice, '\n'); idx > 0 {
+						headSlice = headSlice[:idx+1]
+					}
+					headContent = string(headSlice)
+				}
+			}
+		}
+	} else if isJSONL && cmd.EndOffset > 0 {
 		reqEnd := cmd.EndOffset
 		if reqEnd > size {
 			reqEnd = size

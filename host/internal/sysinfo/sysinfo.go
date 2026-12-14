@@ -126,19 +126,11 @@ func ProbeCLIs() []protocol.CLIProbeInfo {
 }
 
 func readCLIVersion(binPath string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5000*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 8000*time.Millisecond)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, binPath, "--version")
-	// Avoid Claude nested-session guard during probe
-	env := make([]string, 0, len(os.Environ()))
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "CLAUDECODE=") || strings.HasPrefix(kv, "CLAUDE_CODE_ENTRYPOINT=") {
-			continue
-		}
-		env = append(env, kv)
-	}
-	cmd.Env = env
+	cmd.Env = rpc.DefaultEnv()
 
 	raw, err := cmd.Output()
 	if err != nil {
