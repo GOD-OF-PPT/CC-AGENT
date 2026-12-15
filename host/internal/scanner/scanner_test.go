@@ -461,3 +461,87 @@ func TestScanCodexAndClaudeFilterSubagentRollouts(t *testing.T) {
 		t.Fatalf("expected claude subagent/sidechain sessions to be filtered out, got %+v", gotIDs)
 	}
 }
+
+func TestScanAntigravityFiltersEmptyUntitledProbesAndSidecars(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("CC_SCAN_HOME", fakeHome)
+
+	convDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "conversations")
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	probeID := "e50a7f6b-1111-4222-8333-444455556666"
+	realIdleID := "68a8da19-eaf7-4315-8c7b-019fd92408e7"
+	realRunningID := "9b9cec36-72ad-4071-9105-e94b13b3552f"
+
+	// All three DBs have fresh mtimes (< 60s), plus SQLite WAL/SHM sidecars.
+	for _, name := range []string{
+		probeID + ".db",
+		probeID + ".db-wal",
+		probeID + ".db-shm",
+		realIdleID + ".db",
+		realIdleID + ".db-journal",
+		realRunningID + ".db",
+	} {
+		if err := os.WriteFile(filepath.Join(convDir, name), []byte("sqlite-stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mockListOutput := strings.Join([]string{
+		"Saved conversations: 3 (total 1.5 MB)",
+		"",
+		"ID                                    SIZE      MODIFIED          STATUS   TITLE",
+		probeID + "  416.0 KB  2026-12-15 15:48  idle     (untitled)",
+		realIdleID + "  576.0 KB  2026-12-15 15:48  idle     Refactor auth token sk-secretToken1234567890",
+		realRunningID + "  544.0 KB  2026-12-15 15:48  running  (untitled)",
+	}, "\n")
+
+	prevFn := listAGYConversationsFn
+	prevCustom := listAGYConversationsCustom
+	agyConvCacheMu.Lock()
+	agyConvCache.ok = false
+	agyConvCacheMu.Unlock()
+	listAGYConversationsFn = func() (map[string]agyConversationMeta, bool) {
+		return parseAGYConversationsList(mockListOutput), true
+	}
+	listAGYConversationsCustom = true
+	t.Cleanup(func() {
+		listAGYConversationsFn = prevFn
+		listAGYConversationsCustom = prevCustom
+		agyConvCacheMu.Lock()
+		agyConvCache.ok = false
+		agyConvCacheMu.Unlock()
+	})
+
+	items := ScanAll()
+	if len(items) != 2 {
+		t.Fatalf("expected exactly 2 Antigravity sessions (skipping empty untitled idle probe and sidecars), got %d: %+v", len(items), items)
+	}
+
+	byID := make(map[string]protocol.ExternalSessionSummary, len(items))
+	for _, it := range items {
+		byID[it.ExternalId] = it
+	}
+	if _, exists := byID[probeID]; exists {
+		t.Fatalf("empty (untitled) idle probe DB %s must be filtered out", probeID)
+	}
+	idleItem, ok := byID[realIdleID]
+	if !ok {
+		t.Fatalf("missing real idle Antigravity session %s", realIdleID)
+	}
+	if idleItem.ActiveWriting {
+		t.Fatalf("expected idle Antigravity session with fresh mtime to have ActiveWriting=false")
+	}
+	if strings.Contains(idleItem.Title, "sk-secretToken1234567890") || !strings.Contains(idleItem.Title, "Refactor auth token") {
+		t.Fatalf("expected redacted real title from agy conversations list, got %q", idleItem.Title)
+	}
+	runItem, ok := byID[realRunningID]
+	if !ok {
+		t.Fatalf("missing running Antigravity session %s", realRunningID)
+	}
+	if !runItem.ActiveWriting {
+		t.Fatalf("expected running Antigravity session to have ActiveWriting=true")
+	}
+}

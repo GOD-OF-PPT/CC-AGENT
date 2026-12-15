@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -264,11 +267,222 @@ func parseAGYSessionModels(raw json.RawMessage) []adapters.ModelInfo {
 	return out
 }
 
-func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelInfo, error) {
-	bin, err := rpc.ResolveBinary("CC_BIN_AGY", "agy")
+var (
+	agyANSICSIRe       = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
+	agyModelIDTokenRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]*$`)
+	agyEffortParenRe   = regexp.MustCompile(`(?i)\s*\((?:xhigh|high|medium|low|max|minimal|none|off)\)\s*$`)
+	agySafeSessionIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
+)
+
+func readAGYDefaultModelSetting() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"))
+	if err != nil {
+		return ""
+	}
+	var cfg struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(raw, &cfg) != nil {
+		return ""
+	}
+	return strings.TrimSpace(cfg.Model)
+}
+
+func stripAGYEffortLabelSuffix(name string) string {
+	cleaned := strings.TrimSpace(agyEffortParenRe.ReplaceAllString(strings.TrimSpace(name), ""))
+	if cleaned != "" {
+		return cleaned
+	}
+	return strings.TrimSpace(name)
+}
+
+func pickAGYDefaultEffort(efforts []string, preferred string) string {
+	if len(efforts) == 0 {
+		return ""
+	}
+	for _, cand := range []string{strings.ToLower(strings.TrimSpace(preferred)), "high", "medium", efforts[len(efforts)-1]} {
+		if cand == "" {
+			continue
+		}
+		for _, avail := range efforts {
+			if strings.EqualFold(avail, cand) {
+				return avail
+			}
+		}
+	}
+	return efforts[len(efforts)-1]
+}
+
+// parseAGYModelsOutput parses the read-only stdout of `agy models` into grouped base models
+// with per-model effort lists, matching the clean shape emitted by ACP v1 `configOptions`.
+func parseAGYModelsOutput(raw string, defaultSetting string) []adapters.ModelInfo {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+
+	type groupedModel struct {
+		id              string
+		displayName     string
+		efforts         map[string]bool
+		isDefault       bool
+		preferredEffort string
+	}
+
+	defaultNorm := strings.ToLower(strings.TrimSpace(defaultSetting))
+	var order []string
+	byBase := make(map[string]*groupedModel)
+
+	for _, rawLine := range strings.Split(raw, "\n") {
+		if idx := strings.LastIndexByte(rawLine, '\r'); idx >= 0 {
+			rawLine = rawLine[idx+1:]
+		}
+		line := strings.TrimSpace(agyANSICSIRe.ReplaceAllString(rawLine, ""))
+		if line == "" {
+			continue
+		}
+		lowLine := strings.ToLower(line)
+		if strings.HasPrefix(lowLine, "fetching ") ||
+			strings.HasPrefix(lowLine, "usage:") ||
+			strings.HasPrefix(lowLine, "error:") ||
+			strings.HasPrefix(lowLine, "available models") {
+			continue
+		}
+
+		var rawID, rawName string
+		if idPart, namePart, ok := strings.Cut(line, "\t"); ok {
+			rawID = strings.TrimSpace(idPart)
+			rawName = strings.TrimSpace(namePart)
+		} else {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			rawID = strings.TrimSpace(fields[0])
+			if len(fields) > 1 {
+				rawName = strings.TrimSpace(strings.Join(fields[1:], " "))
+			}
+		}
+
+		if rawID == "" || !agyModelIDTokenRe.MatchString(rawID) {
+			continue
+		}
+		idLow := strings.ToLower(rawID)
+		if idLow == "id" || idLow == "model" || idLow == "name" || strings.HasPrefix(idLow, "custom:") {
+			continue
+		}
+		// Require either a separator (`-`, `_`, `.`, `:`, `/`) or a display name to avoid prose tokens.
+		if !strings.ContainsAny(rawID, "-_.:/") && rawName == "" {
+			continue
+		}
+
+		baseID, suf := acp.SplitModelEffortSuffix(rawID)
+		baseKey := strings.ToLower(strings.TrimSpace(baseID))
+		if baseKey == "" {
+			continue
+		}
+
+		grp, exists := byBase[baseKey]
+		if !exists {
+			disp := rawName
+			if suf != "" {
+				disp = stripAGYEffortLabelSuffix(rawName)
+			}
+			if disp == "" {
+				disp = baseID
+			}
+			grp = &groupedModel{
+				id:          baseID,
+				displayName: disp,
+				efforts:     make(map[string]bool),
+			}
+			byBase[baseKey] = grp
+			order = append(order, baseKey)
+		}
+		if suf != "" {
+			grp.efforts[suf] = true
+		}
+
+		if defaultNorm != "" {
+			if strings.EqualFold(rawID, defaultNorm) ||
+				(rawName != "" && strings.EqualFold(rawName, defaultNorm)) ||
+				strings.EqualFold(baseID, defaultNorm) ||
+				strings.EqualFold(grp.displayName, defaultNorm) {
+				grp.isDefault = true
+				if suf != "" {
+					grp.preferredEffort = suf
+				}
+			}
+		}
+	}
+
+	if len(order) == 0 {
+		return nil
+	}
+
+	out := make([]adapters.ModelInfo, 0, len(order))
+	hasDefault := false
+	for _, key := range order {
+		grp := byBase[key]
+		efforts := sortAGYEfforts(grp.efforts)
+		if grp.isDefault {
+			hasDefault = true
+		}
+		out = append(out, adapters.ModelInfo{
+			ID:                 grp.id,
+			DisplayName:        grp.displayName,
+			Provider:           inferAGYProvider(grp.id),
+			Efforts:            efforts,
+			DefaultEffort:      pickAGYDefaultEffort(efforts, grp.preferredEffort),
+			SupportsImageInput: true,
+			IsDefault:          grp.isDefault,
+		})
+	}
+	if !hasDefault && len(out) > 0 {
+		out[0].IsDefault = true
+	}
+	return out
+}
+
+func listModelsFromCLI(ctx context.Context, cwd, bin string) ([]adapters.ModelInfo, error) {
+	pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(pCtx, bin, "models")
+	if strings.TrimSpace(cwd) != "" {
+		cmd.Dir = cwd
+	}
+	cmd.Env = rpc.DefaultEnv()
+	raw, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}
+	models := parseAGYModelsOutput(string(raw), readAGYDefaultModelSetting())
+	if len(models) == 0 {
+		return nil, fmt.Errorf("agy models returned no models")
+	}
+	return models, nil
+}
+
+func cleanupEmptyAGYProbeSession(sessionID string) {
+	id := strings.TrimSpace(sessionID)
+	if !agySafeSessionIDRe.MatchString(id) {
+		return
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return
+	}
+	convDir := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
+	for _, suffix := range []string{".db", ".db-wal", ".db-shm", ".db-journal"} {
+		_ = os.Remove(filepath.Join(convDir, id+suffix))
+	}
+}
+
+func listModelsViaACP(ctx context.Context, cwd, bin string) ([]adapters.ModelInfo, error) {
 	pCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
@@ -276,7 +490,12 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = proc.Close() }()
+
+	var probeSessionID string
+	defer func() {
+		_ = proc.Close()
+		cleanupEmptyAGYProbeSession(probeSessionID)
+	}()
 
 	if _, err := proc.Call(pCtx, "initialize", map[string]any{
 		"protocolVersion":    1,
@@ -293,8 +512,27 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 	if err != nil {
 		return nil, err
 	}
+	var sessMeta struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(resp.Result, &sessMeta)
+	probeSessionID = strings.TrimSpace(sessMeta.SessionID)
 
 	return parseAGYSessionModels(resp.Result), nil
+}
+
+// ListModels queries the read-only `agy models` CLI first (creating zero local SQLite
+// conversation files), falling back to ACP `session/new` with immediate probe-DB cleanup
+// only when the CLI subcommand is unavailable.
+func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelInfo, error) {
+	bin, err := rpc.ResolveBinary("CC_BIN_AGY", "agy")
+	if err != nil {
+		return nil, err
+	}
+	if models, cliErr := listModelsFromCLI(ctx, cwd, bin); cliErr == nil && len(models) > 0 {
+		return models, nil
+	}
+	return listModelsViaACP(ctx, cwd, bin)
 }
 
 func normalizeAGYResetTime(raw string) string {

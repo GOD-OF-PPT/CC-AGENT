@@ -9,6 +9,7 @@ import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { externalSessions } from '../src/db/schema.js';
 import {
+  isEmptyAntigravityProbeSession,
   parseExternalTranscript,
   TRANSCRIPT_PARSER_VERSION,
 } from '../src/external/routes.js';
@@ -627,7 +628,7 @@ model = "gpt-5.6-luna"
         const res = await apiJson<{ items: Array<{ id: string; name: string; version: string; online: boolean; capabilities?: string[] }> }>('/api/hosts');
         return res.data.items.find((h) => h.name === 'v02-Mock-Host' && h.online);
       }, 12_000);
-      expect(hostRow.version).toBe('0.4.10');
+      expect(hostRow.version).toBe('0.4.11');
       expect(hostRow.capabilities).toContain('models.catalog');
       expect(hostRow.capabilities).toContain('channels.custom');
       expect(hostRow.capabilities).toContain('channels.bridge');
@@ -790,5 +791,38 @@ model = "gpt-5.6-luna"
       expect(previewRes.data.contextMeta?.hasAgentsMd).toBe(true);
       expect(TRANSCRIPT_PARSER_VERSION).toBe(7);
     }, 20_000);
+
+    it('detects empty 0-step Antigravity SQLite probe sessions without false positives on real chats', () => {
+      // Empty 416 KB probe created by legacy ACP session/new -> detected
+      expect(
+        isEmptyAntigravityProbeSession(
+          'antigravity',
+          'Antigravity Conversation e50a7f6b',
+          null,
+          0,
+          false,
+          425984,
+        ),
+      ).toBe(true);
+      expect(
+        isEmptyAntigravityProbeSession('antigravity', '(untitled)', '', 0, false, 393216),
+      ).toBe(true);
+      // Real titled, active, larger DB, cwd-bound, or non-empty message sessions -> kept
+      expect(
+        isEmptyAntigravityProbeSession('antigravity', 'Fix Windows installer', null, 0, false, 425984),
+      ).toBe(false);
+      expect(
+        isEmptyAntigravityProbeSession('antigravity', 'Antigravity Conversation e50a7f6b', null, 0, true, 425984),
+      ).toBe(false);
+      expect(
+        isEmptyAntigravityProbeSession('antigravity', 'Antigravity Conversation 68a8da19', null, 0, false, 589824),
+      ).toBe(false);
+      expect(
+        isEmptyAntigravityProbeSession('antigravity', 'Antigravity Conversation e50a7f6b', '/repo/a', 0, false, 425984),
+      ).toBe(false);
+      expect(
+        isEmptyAntigravityProbeSession('antigravity', 'Antigravity Conversation e50a7f6b', null, 2, false, 425984),
+      ).toBe(false);
+    });
   });
 });

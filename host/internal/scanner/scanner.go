@@ -3,19 +3,24 @@ package scanner
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"cc-agent/host/internal/protocol"
 	"cc-agent/host/internal/redact"
+	"cc-agent/host/internal/rpc"
 )
 
 const (
@@ -535,27 +540,236 @@ func isEmptyDroidProbeFile(filePath, title string, size int64) bool {
 	return true
 }
 
+type agyConversationMeta struct {
+	ID     string
+	Status string
+	Title  string
+}
+
+var (
+	agyConvLineRe = regexp.MustCompile(
+		`^([A-Za-z0-9][A-Za-z0-9_-]{7,})\s+\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB|KiB|MiB|GiB|bytes)?\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(\S+)(?:\s+(.*))?$`,
+	)
+	agyConvCacheMu sync.Mutex
+	agyConvCache   struct {
+		home        string
+		fingerprint string
+		fetchedAt   time.Time
+		hasRunning  bool
+		ok          bool
+		items       map[string]agyConversationMeta
+	}
+	listAGYConversationsFn      = fetchAGYConversationsList
+	listAGYConversationsCustom  = false
+)
+
+func isAntigravitySidecarName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" || strings.HasPrefix(low, ".") {
+		return true
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal", ".wal", ".shm", ".journal", ".bak", ".tmp"} {
+		if strings.HasSuffix(low, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAntigravityRunningStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "running", "active", "in_progress", "in-progress", "streaming":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAntigravityUntitled(title string) bool {
+	t := strings.TrimSpace(title)
+	return t == "" || strings.EqualFold(t, "(untitled)") || strings.EqualFold(t, "untitled")
+}
+
+func parseAGYConversationsList(raw string) map[string]agyConversationMeta {
+	out := make(map[string]agyConversationMeta)
+	for _, rawLine := range strings.Split(raw, "\n") {
+		line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
+		if line == "" {
+			continue
+		}
+		m := agyConvLineRe.FindStringSubmatch(line)
+		if len(m) < 3 {
+			continue
+		}
+		id := strings.TrimSpace(m[1])
+		status := strings.TrimSpace(m[2])
+		title := ""
+		if len(m) >= 4 {
+			title = strings.TrimSpace(m[3])
+		}
+		if id == "" || strings.EqualFold(id, "id") {
+			continue
+		}
+		out[strings.ToLower(id)] = agyConversationMeta{
+			ID:     id,
+			Status: status,
+			Title:  title,
+		}
+	}
+	return out
+}
+
+func fetchAGYConversationsList() (map[string]agyConversationMeta, bool) {
+	bin, err := rpc.ResolveBinary("CC_BIN_AGY", "agy")
+	if err != nil {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "conversations", "list", "--limit", "0")
+	cmd.Env = rpc.DefaultEnv()
+	raw, err := cmd.Output()
+	if err != nil {
+		return nil, false
+	}
+	text := string(raw)
+	parsed := parseAGYConversationsList(text)
+	if len(parsed) == 0 && !strings.Contains(strings.ToLower(text), "saved conversations") && !strings.Contains(strings.ToLower(text), "no saved conversations") {
+		return nil, false
+	}
+	return parsed, true
+}
+
+func loadAGYConversationsCached(home, fingerprint string, now time.Time) (map[string]agyConversationMeta, bool) {
+	agyConvCacheMu.Lock()
+	if agyConvCache.ok && agyConvCache.home == home && agyConvCache.fingerprint == fingerprint {
+		ttl := 60 * time.Second
+		if agyConvCache.hasRunning {
+			ttl = 5 * time.Second
+		}
+		if now.Sub(agyConvCache.fetchedAt) < ttl {
+			items := agyConvCache.items
+			agyConvCacheMu.Unlock()
+			return items, true
+		}
+	}
+	fn := listAGYConversationsFn
+	agyConvCacheMu.Unlock()
+
+	items, ok := fn()
+	if !ok {
+		return nil, false
+	}
+	hasRunning := false
+	for _, meta := range items {
+		if isAntigravityRunningStatus(meta.Status) {
+			hasRunning = true
+			break
+		}
+	}
+	agyConvCacheMu.Lock()
+	agyConvCache.home = home
+	agyConvCache.fingerprint = fingerprint
+	agyConvCache.fetchedAt = now
+	agyConvCache.hasRunning = hasRunning
+	agyConvCache.ok = true
+	agyConvCache.items = items
+	agyConvCacheMu.Unlock()
+	return items, true
+}
+
 func scanAntigravity(home string, now time.Time) []protocol.ExternalSessionSummary {
 	root := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil
 	}
-	var out []protocol.ExternalSessionSummary
+
+	type convEntry struct {
+		name string
+		info fs.FileInfo
+	}
+	var candidates []convEntry
+	var fpBuilder strings.Builder
+	hasSQLiteDBs := false
+
 	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
 		info, ierr := entry.Info()
 		if ierr != nil {
 			continue
 		}
-		extID := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
-		mod := info.ModTime().UTC()
+		name := entry.Name()
+		// Include all files (including -wal/-shm) in the cache fingerprint so active writes invalidate cache.
+		fmt.Fprintf(&fpBuilder, "%s:%d:%d;", name, info.Size(), info.ModTime().UnixNano())
+		if isAntigravitySidecarName(name) {
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(name), ".db") {
+			hasSQLiteDBs = true
+		}
+		candidates = append(candidates, convEntry{name: name, info: info})
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	var agyMeta map[string]agyConversationMeta
+	agyMetaOK := false
+	if hasSQLiteDBs && (strings.TrimSpace(os.Getenv("CC_SCAN_HOME")) == "" || listAGYConversationsCustom) {
+		agyMeta, agyMetaOK = loadAGYConversationsCached(home, fpBuilder.String(), now)
+	}
+
+	var out []protocol.ExternalSessionSummary
+	seen := make(map[string]bool, len(candidates))
+	for _, cand := range candidates {
+		extID := strings.TrimSuffix(cand.name, filepath.Ext(cand.name))
+		if extID == "" {
+			continue
+		}
+		key := strings.ToLower(extID)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+
+		mod := cand.info.ModTime().UTC()
+		isDB := strings.HasSuffix(strings.ToLower(cand.name), ".db")
+		title := "Antigravity Conversation " + shortID(extID)
+		activeWriting := now.Sub(mod) < activeWriteWindow
+
+		if isDB && agyMetaOK {
+			meta, found := agyMeta[key]
+			if !found {
+				// Authoritative `agy conversations list` succeeded but omitted this DB;
+				// skip small unindexed empty probe DBs and avoid falsely marking idle DBs as active.
+				if cand.info.Size() <= 440*1024 {
+					continue
+				}
+				activeWriting = false
+			} else {
+				running := isAntigravityRunningStatus(meta.Status)
+				untitled := isAntigravityUntitled(meta.Title)
+				// Skip empty 0-step `(untitled)` probe conversations (e.g. from legacy ACP `session/new` probes).
+				if !running && untitled {
+					continue
+				}
+				if !untitled {
+					title = truncate(redact.String(strings.TrimSpace(meta.Title)), 120)
+				}
+				activeWriting = running
+			}
+		}
+
 		out = append(out, protocol.ExternalSessionSummary{
 			Harness:       protocol.HarnessKindAntigravity,
 			ExternalId:    extID,
-			Title:         "Antigravity Conversation " + shortID(extID),
+			Title:         title,
 			UpdatedAt:     mod.Format(time.RFC3339),
-			ActiveWriting: now.Sub(mod) < activeWriteWindow,
-			FilePath:      filepath.Join(root, entry.Name()),
+			ActiveWriting: activeWriting,
+			FilePath:      filepath.Join(root, cand.name),
 		})
 	}
 	return out
@@ -805,7 +1019,7 @@ func locateTranscriptPath(home string, harness protocol.HarnessKind, externalID 
 			return ""
 		}
 		for _, e := range entries {
-			if e.IsDir() {
+			if e.IsDir() || isAntigravitySidecarName(e.Name()) {
 				continue
 			}
 			if strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())) == externalID || strings.Contains(e.Name(), externalID) {

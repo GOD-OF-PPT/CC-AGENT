@@ -124,6 +124,7 @@ type Manager struct {
 	mcpBridge             *MCPBridgeConfig
 	codexIdleReleaseDelay time.Duration
 	catalogMu             sync.RWMutex
+	catalogProbeMu        sync.Mutex
 	cachedCatalogs        []protocol.HarnessModelCatalog
 	lastCatalogProbe      time.Time
 }
@@ -740,22 +741,38 @@ func (m *Manager) PollAllQuotas(ctx context.Context, cwd string) []protocol.Quot
 }
 
 // ListAllModels probes registered CLI adapters concurrently for live model catalogs,
-// caching full-host scans for 5 minutes unless force=true.
+// caching full-host scans for 5 minutes unless force=true and deduplicating concurrent
+// full-host probes (e.g. startup models.report + Cloud onHostOnline models.poll).
 func (m *Manager) ListAllModels(
 	ctx context.Context,
 	cwd string,
 	filterHarness protocol.HarnessKind,
 	force bool,
 ) []protocol.HarnessModelCatalog {
-	if !force && filterHarness == "" {
+	readCached := func() ([]protocol.HarnessModelCatalog, bool) {
 		m.catalogMu.RLock()
+		defer m.catalogMu.RUnlock()
 		if len(m.cachedCatalogs) > 0 && time.Since(m.lastCatalogProbe) < 5*time.Minute {
 			cp := make([]protocol.HarnessModelCatalog, len(m.cachedCatalogs))
 			copy(cp, m.cachedCatalogs)
-			m.catalogMu.RUnlock()
-			return cp
+			return cp, true
 		}
-		m.catalogMu.RUnlock()
+		return nil, false
+	}
+
+	if filterHarness == "" {
+		if !force {
+			if cp, ok := readCached(); ok {
+				return cp
+			}
+		}
+		m.catalogProbeMu.Lock()
+		defer m.catalogProbeMu.Unlock()
+		if !force {
+			if cp, ok := readCached(); ok {
+				return cp
+			}
+		}
 	}
 
 	m.mu.RLock()

@@ -65,6 +65,7 @@ import {
   codexRateLimitsToQuotaSnapshot,
   extractTranscriptHeadMeta,
   inspectTranscriptLiveState,
+  isEmptyAntigravityProbeSession,
   isEmptyDroidProbeSession,
   parseExternalTranscript,
   redactSecrets,
@@ -81,6 +82,7 @@ import {
 export {
   extractTranscriptHeadMeta,
   inspectTranscriptLiveState,
+  isEmptyAntigravityProbeSession,
   isEmptyDroidProbeSession,
   parseExternalTranscript,
   redactSecrets,
@@ -212,6 +214,33 @@ interface HostCliInfo {
 
 function isBogusDroidSettingsSidecar(harness: string, externalId: string): boolean {
   return harness === 'droid' && externalId.trim().toLowerCase().endsWith('.settings');
+}
+
+function isBogusAntigravitySidecar(harness: string, filePath?: string | null): boolean {
+  if (harness !== 'antigravity' || !filePath) return false;
+  const low = filePath.trim().toLowerCase();
+  return (
+    low.endsWith('-wal') ||
+    low.endsWith('-shm') ||
+    low.endsWith('-journal') ||
+    low.endsWith('.wal') ||
+    low.endsWith('.shm') ||
+    low.endsWith('.journal')
+  );
+}
+
+function isConfirmedEmptyAntigravitySummary(
+  harness: string,
+  title: string | null | undefined,
+  cwd: string | null | undefined,
+  activeWriting: boolean,
+  summary: Record<string, unknown>,
+): boolean {
+  if (harness !== 'antigravity' || activeWriting) return false;
+  const msgs = summary.lastMessages;
+  if (Array.isArray(msgs) && msgs.length > 0) return false;
+  const fileSize = typeof summary.lastFileSize === 'number' ? summary.lastFileSize : null;
+  return isEmptyAntigravityProbeSession(harness, title, cwd, 0, activeWriting, fileSize);
 }
 
 function isOrphanCodexIndexSummary(
@@ -890,6 +919,7 @@ export class ExternalSessionService {
       if (
         !raw?.externalId?.trim() ||
         isBogusDroidSettingsSidecar(raw.harness, raw.externalId) ||
+        isBogusAntigravitySidecar(raw.harness, raw.filePath) ||
         isOrphanCodexIndexSummary(raw.harness, raw.cwd, raw.filePath)
       ) {
         continue;
@@ -1660,6 +1690,7 @@ export class ExternalSessionService {
       const validCombinedItems = [...scannedItems, ...directCodex.items].filter(
         (it) =>
           !isBogusDroidSettingsSidecar(it.harness, it.externalId) &&
+          !isBogusAntigravitySidecar(it.harness, it.filePath) &&
           !isOrphanCodexIndexSummary(it.harness, it.cwd, it.filePath),
       );
       const scannedKeySet = new Set(
@@ -1683,7 +1714,10 @@ export class ExternalSessionService {
           Boolean(typeof rowSummary.takenOverTaskId === 'string' && rowSummary.takenOverTaskId.trim()) ||
           takenOverExtKeys.has(lowerRowKey);
 
-        if (isBogusDroidSettingsSidecar(row.harness, row.externalId)) {
+        if (
+          isBogusDroidSettingsSidecar(row.harness, row.externalId) ||
+          isBogusAntigravitySidecar(row.harness, filePathStr)
+        ) {
           await this.db.delete(externalSessions).where(eq(externalSessions.id, row.id));
           stateChanged = true;
           continue;
@@ -1695,7 +1729,8 @@ export class ExternalSessionService {
         }
         if (
           !isTakenOver &&
-          isConfirmedEmptyDroidSummary(row.harness, row.title, row.activeWriting, rowSummary)
+          (isConfirmedEmptyDroidSummary(row.harness, row.title, row.activeWriting, rowSummary) ||
+            isConfirmedEmptyAntigravitySummary(row.harness, row.title, row.cwd, row.activeWriting, rowSummary))
         ) {
           await this.db.delete(externalSessions).where(eq(externalSessions.id, row.id));
           stateChanged = true;
@@ -1711,13 +1746,14 @@ export class ExternalSessionService {
           row.updatedAtExt instanceof Date ? row.updatedAtExt.getTime() : Date.parse(String(row.updatedAtExt)) || 0;
         const canPruneCodex =
           row.harness === 'codex' && directCodex.walkedSessionsDir && directCodex.items.length < 1000;
+        const hostScanCap = isLegacyCodexScannerVersion(hostRow.version) ? 200 : 1000;
         if (
           !isTakenOver &&
           (scanSucceeded || directCodex.walkedSessionsDir) &&
           scannedKeySet.size > 0 &&
           !scannedKeySet.has(lowerRowKey) &&
           (canPruneCodex ||
-            (scanSucceeded && scannedItems.length < 200) ||
+            (scanSucceeded && scannedItems.length < hostScanCap) ||
             (minScannedMs > 0 && rowUpdatedMs > minScannedMs))
         ) {
           await this.db.delete(externalSessions).where(eq(externalSessions.id, row.id));
@@ -1748,6 +1784,15 @@ export class ExternalSessionService {
       let enrichCount = 0;
       for (const ext of hostExternalRows) {
         const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+        const filePathStr = typeof summary.filePath === 'string' ? summary.filePath : '';
+        const isProbedBinaryAntigravityDb =
+          ext.harness === 'antigravity' &&
+          /\.db$/i.test(filePathStr) &&
+          typeof summary.lastFileSize === 'number' &&
+          Number(summary.parserVersion ?? 0) >= TRANSCRIPT_PARSER_VERSION;
+        if (isProbedBinaryAntigravityDb) {
+          continue;
+        }
         const needsTitle = isGenericExternalTitle(ext.title);
         const needsCwd = !ext.cwd;
         const isStaleParser = Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION;
@@ -1873,10 +1918,19 @@ export class ExternalSessionService {
         const nextCwd = (needsCwd && parsed.inferredCwd ? parsed.inferredCwd : ext.cwd) || idxMeta?.cwd || null;
         const nextActiveWriting = liveState.turnInProgress ?? ext.activeWriting;
 
-        // Prune empty 0-message Factory Droid "New Session" probe rows
+        // Prune empty 0-message Factory Droid "New Session" and Antigravity SQLite probe rows
         if (
           wantFull &&
-          isEmptyDroidProbeSession(ext.harness, nextTitle, parsed.messages.length, nextActiveWriting)
+          !isTakenOver &&
+          (isEmptyDroidProbeSession(ext.harness, nextTitle, parsed.messages.length, nextActiveWriting) ||
+            isEmptyAntigravityProbeSession(
+              ext.harness,
+              nextTitle,
+              nextCwd,
+              parsed.messages.length,
+              nextActiveWriting,
+              size,
+            ))
         ) {
           await this.db.delete(externalSessions).where(eq(externalSessions.id, ext.id));
           deletedIds.add(ext.id);

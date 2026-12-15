@@ -1,7 +1,12 @@
 package antigravity
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -149,5 +154,82 @@ func TestParseAGYUsageJSON(t *testing.T) {
 	_ = json.Unmarshal(g1.Detail, &d1)
 	if _, hasEpoch := d1["weeklyResetAt"]; hasEpoch {
 		t.Fatalf("expected 1970 epoch reset_time to be stripped, got %v", d1["weeklyResetAt"])
+	}
+}
+
+func TestParseAGYModelsOutputGroupsEffortsAndStripsSpinnerNoise(t *testing.T) {
+	raw := strings.Join([]string{
+		"\x1b[2K\rFetching available models...",
+		"gemini-4-neon-high\tGemini 4 Neon (High)",
+		"gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+		"gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+		"gemini-4-neon-low\tGemini 4 Neon (Low)",
+		"gemini-4-carbon-medium   Gemini 4 Carbon (Medium)",
+		"gemini-4-carbon-high     Gemini 4 Carbon (High)",
+		"gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+		"claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
+		"claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)",
+		"claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+		"custom:private-endpoint\tPrivate Endpoint",
+	}, "\n")
+
+	models := parseAGYModelsOutput(raw, "Gemini 4 Carbon (High)")
+	if len(models) != 4 {
+		t.Fatalf("expected 4 grouped base models, got %d: %+v", len(models), models)
+	}
+	if models[0].ID != "gemini-4-neon" || models[0].DisplayName != "Gemini 4 Neon" || len(models[0].Efforts) != 4 || models[0].DefaultEffort != "high" || models[0].IsDefault {
+		t.Fatalf("unexpected gemini-4-neon model: %+v", models[0])
+	}
+	if models[1].ID != "gemini-4-carbon" || models[1].DisplayName != "Gemini 4 Carbon" || !models[1].IsDefault || models[1].DefaultEffort != "high" || len(models[1].Efforts) != 2 {
+		t.Fatalf("unexpected default gemini-4-carbon model: %+v", models[1])
+	}
+	if models[2].ID != "gemini-pro-orchestrator-neon" || models[2].DisplayName != "Orchestrator (Neon)" || len(models[2].Efforts) != 0 {
+		t.Fatalf("unexpected orchestrator model: %+v", models[2])
+	}
+	if models[3].ID != "claude-opus-5-5" || models[3].Provider != "anthropic" || len(models[3].Efforts) != 3 || models[3].DefaultEffort != "high" {
+		t.Fatalf("unexpected claude-opus-5-5 model: %+v", models[3])
+	}
+}
+
+func TestAGYListModelsPrefersReadOnlyCLIOverACP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock script")
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "invocations.log")
+	scriptPath := filepath.Join(dir, "agy")
+	script := `#!/bin/sh
+echo "$@" >> "` + logPath + `"
+if [ "$1" = "models" ]; then
+  echo "Fetching available models..." >&2
+  printf "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+  printf "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+  printf "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+  exit 0
+fi
+exit 99
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CC_BIN_AGY", scriptPath)
+
+	models, err := New().ListModels(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("ListModels failed: %v", err)
+	}
+	if len(models) != 2 {
+		t.Fatalf("expected 2 grouped models, got %d: %+v", len(models), models)
+	}
+	if models[0].ID != "gemini-4-neon" || len(models[0].Efforts) != 2 || !models[0].IsDefault {
+		t.Fatalf("unexpected first model: %+v", models[0])
+	}
+	invRaw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invocations := strings.TrimSpace(string(invRaw))
+	if invocations != "models" {
+		t.Fatalf("expected ONLY read-only `agy models` invocation (no acp session/new), got %q", invocations)
 	}
 }

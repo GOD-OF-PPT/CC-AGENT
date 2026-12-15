@@ -40,7 +40,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.4.10"
+const HostVersion = "0.4.11"
 
 var HostCapabilities = []string{
 	"models.catalog",

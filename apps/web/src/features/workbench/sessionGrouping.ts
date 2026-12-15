@@ -239,12 +239,22 @@ export function buildUnifiedSessions(
   }
 
   for (const ext of externalSessions) {
-    // Defensively skip empty Droid "New Session" ACP probe transcripts
+    // Defensively skip empty Droid "New Session" and empty Antigravity ACP probe transcripts
     if (
       ext.harness === 'droid' &&
       !ext.activeWriting &&
       !ext.snippet &&
       ext.title.trim().toLowerCase() === 'new session'
+    ) {
+      continue;
+    }
+    if (
+      ext.harness === 'antigravity' &&
+      !ext.activeWriting &&
+      !ext.snippet &&
+      !ext.cwd &&
+      (/^Antigravity\s+Conversation\s+[A-Za-z0-9_-]+$/i.test(ext.title.trim()) ||
+        ext.title.trim().toLowerCase() === '(untitled)')
     ) {
       continue;
     }

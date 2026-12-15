@@ -2523,6 +2523,27 @@ export function isEmptyDroidProbeSession(
   return GENERIC_EXTERNAL_TITLE_RE.test(trimmed);
 }
 
+const EMPTY_ANTIGRAVITY_SQLITE_PROBE_MAX_BYTES = 440_000;
+
+export function isEmptyAntigravityProbeSession(
+  harness: string,
+  title: string | null | undefined,
+  cwd: string | null | undefined,
+  messageCount: number,
+  activeWriting: boolean,
+  fileSize?: number | null,
+): boolean {
+  if (harness !== 'antigravity' || activeWriting || messageCount > 0) return false;
+  if (cwd && cwd.trim()) return false;
+  if (typeof fileSize !== 'number' || !Number.isFinite(fileSize) || fileSize <= 0) return false;
+  if (fileSize > EMPTY_ANTIGRAVITY_SQLITE_PROBE_MAX_BYTES) return false;
+  const trimmed = (title ?? '').trim();
+  if (!trimmed) return true;
+  const low = trimmed.toLowerCase();
+  if (low === '(untitled)' || low === 'untitled') return true;
+  return GENERIC_EXTERNAL_TITLE_RE.test(trimmed);
+}
+
 function parseTimestampMs(raw: unknown): number {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
     return raw > 1e12 ? raw : raw * 1000;
