@@ -29,6 +29,8 @@ func DefaultEnv() []string {
 		if home != "" {
 			extras = append(extras,
 				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, ".antigravity", "bin"),
+				filepath.Join(home, ".antigravity", "antigravity", "bin"),
 				filepath.Join(home, ".factory", "bin"),
 				filepath.Join(home, ".dsh", "bin"),
 				filepath.Join(home, "bin"),
@@ -36,6 +38,9 @@ func DefaultEnv() []string {
 		}
 		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
 			extras = append(extras,
+				filepath.Join(localApp, "Programs", "Antigravity", "bin"),
+				filepath.Join(localApp, "Programs", "Antigravity", "resources", "app", "bin"),
+				filepath.Join(localApp, "Antigravity", "bin"),
 				filepath.Join(localApp, "DeepSeek Harness", "bin"),
 				filepath.Join(localApp, "Programs", "DeepSeek Harness", "bin"),
 				filepath.Join(localApp, "pnpm"),
@@ -48,6 +53,8 @@ func DefaultEnv() []string {
 		if home != "" {
 			extras = append(extras,
 				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, ".antigravity", "antigravity", "bin"),
+				filepath.Join(home, ".antigravity", "bin"),
 				filepath.Join(home, ".factory", "bin"),
 				filepath.Join(home, ".dsh", "bin"),
 			)
@@ -335,9 +342,74 @@ func resolveDshBinary() (string, error) {
 	return exec.LookPath("dsh")
 }
 
+func resolveAgyBinary() (string, error) {
+	if looked, err := exec.LookPath("agy"); err == nil && strings.TrimSpace(looked) != "" {
+		return looked, nil
+	}
+
+	home, _ := os.UserHomeDir()
+	var dirs []string
+	dirs = append(dirs, freshSystemPathDirs()...)
+
+	if runtime.GOOS == "windows" {
+		if home != "" {
+			dirs = append(dirs,
+				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, ".antigravity", "bin"),
+				filepath.Join(home, ".antigravity", "antigravity", "bin"),
+				filepath.Join(home, "bin"),
+				filepath.Join(home, "scoop", "shims"),
+			)
+		}
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+			dirs = append(dirs,
+				filepath.Join(localApp, "Programs", "Antigravity", "bin"),
+				filepath.Join(localApp, "Programs", "Antigravity", "resources", "app", "bin"),
+				filepath.Join(localApp, "Programs", "Antigravity"),
+				filepath.Join(localApp, "Antigravity", "bin"),
+				filepath.Join(localApp, "Antigravity"),
+				filepath.Join(localApp, "Microsoft", "WinGet", "Links"),
+				filepath.Join(localApp, "pnpm"),
+			)
+		}
+		for _, envKey := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
+			if pf := strings.TrimSpace(os.Getenv(envKey)); pf != "" {
+				dirs = append(dirs,
+					filepath.Join(pf, "Antigravity", "bin"),
+					filepath.Join(pf, "Antigravity", "resources", "app", "bin"),
+					filepath.Join(pf, "Antigravity"),
+				)
+			}
+		}
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			dirs = append(dirs, filepath.Join(appData, "npm"))
+		}
+	} else {
+		if home != "" {
+			dirs = append(dirs,
+				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, ".antigravity", "antigravity", "bin"),
+				filepath.Join(home, ".antigravity", "bin"),
+				filepath.Join(home, "Applications", "Antigravity.app", "Contents", "Resources", "app", "bin"),
+				filepath.Join(home, "bin"),
+			)
+		}
+		dirs = append(dirs,
+			"/Applications/Antigravity.app/Contents/Resources/app/bin",
+			"/opt/homebrew/bin",
+			"/usr/local/bin",
+		)
+	}
+
+	if found := findBinaryInDirs("agy", dirs); found != "" {
+		return found, nil
+	}
+	return exec.LookPath("agy")
+}
+
 // ResolveBinary returns the CLI executable from envOverride if configured (used by Mock CLI tests),
 // otherwise resolves defaultName (preferring the newest Factory Droid installation when multiple exist,
-// and searching known Desktop / user-prefix / Registry PATH locations for DSH and Windows CLIs).
+// and searching known Desktop / user-prefix / Registry PATH locations for DSH, Antigravity, and Windows CLIs).
 func ResolveBinary(envOverride, defaultName string) (string, error) {
 	if envOverride != "" {
 		if v := strings.TrimSpace(os.Getenv(envOverride)); v != "" {
@@ -349,6 +421,9 @@ func ResolveBinary(envOverride, defaultName string) (string, error) {
 	}
 	if strings.EqualFold(defaultName, "dsh") {
 		return resolveDshBinary()
+	}
+	if strings.EqualFold(defaultName, "agy") {
+		return resolveAgyBinary()
 	}
 	if p, err := exec.LookPath(defaultName); err == nil && strings.TrimSpace(p) != "" {
 		return p, nil

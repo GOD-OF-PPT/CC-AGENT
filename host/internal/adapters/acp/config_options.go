@@ -137,8 +137,21 @@ func SplitProviderModel(raw string) (provider, model string) {
 	return "", s
 }
 
+// SplitModelEffortSuffix separates legacy effort-suffixed model IDs such as
+// `"claude-opus-5-5-high"` or `"gemini-4-neon-xhigh"` into `(baseModel, effort)`.
+func SplitModelEffortSuffix(raw string) (baseModel, effort string) {
+	s := strings.TrimSpace(raw)
+	low := strings.ToLower(s)
+	for _, suffix := range []string{"-xhigh", "-high", "-medium", "-low", "-max", "-minimal", "-none", "-off"} {
+		if strings.HasSuffix(low, suffix) && len(s) > len(suffix) {
+			return s[:len(s)-len(suffix)], strings.TrimPrefix(suffix, "-")
+		}
+	}
+	return s, ""
+}
+
 // MatchModelConfigOption finds the `model` config option and matches `requested` (opaque JSON tuple,
-// `"provider/model"`, or bare `"model"`) to an advertised value.
+// `"provider/model"`, bare `"model"`, or effort-suffixed `"model-high"`) to an advertised value.
 func MatchModelConfigOption(options []ConfigOption, requested string) (configID, value, currentValue string, matched bool) {
 	req := strings.TrimSpace(requested)
 	if req == "" {
@@ -169,50 +182,70 @@ func MatchModelConfigOption(options []ConfigOption, requested string) (configID,
 		}
 	}
 
-	// 1. Exact value match (e.g. opaque JSON tuple or plain model ID)
-	for _, c := range all {
-		if c.entry.Value == req || strings.EqualFold(c.entry.Value, req) {
-			return target.ID, c.entry.Value, target.CurrentValue, true
+	matchSingle := func(q string) (string, bool) {
+		// 1. Exact value match (e.g. opaque JSON tuple or plain model ID)
+		for _, c := range all {
+			if c.entry.Value == q || strings.EqualFold(c.entry.Value, q) {
+				return c.entry.Value, true
+			}
 		}
+
+		reqProv, reqModel := SplitProviderModel(q)
+
+		// 2. Provider + model match (for `"provider/model"` requests)
+		if reqProv != "" {
+			for _, c := range all {
+				p, m, ok := ParseModelRouteValue(c.entry.Value)
+				if !ok {
+					p = c.group
+					m = c.entry.Value
+				}
+				if strings.EqualFold(p, reqProv) && strings.EqualFold(m, reqModel) {
+					return c.entry.Value, true
+				}
+			}
+		}
+
+		// 3. Bare model match — prefer current provider first, then any provider
+		curProv, _, _ := ParseModelRouteValue(target.CurrentValue)
+		if curProv != "" {
+			for _, c := range all {
+				p, m, ok := ParseModelRouteValue(c.entry.Value)
+				if !ok {
+					p = c.group
+					m = c.entry.Value
+				}
+				if strings.EqualFold(p, curProv) && strings.EqualFold(m, reqModel) {
+					return c.entry.Value, true
+				}
+			}
+		}
+		for _, c := range all {
+			_, m, ok := ParseModelRouteValue(c.entry.Value)
+			if !ok {
+				m = c.entry.Value
+			}
+			if strings.EqualFold(m, reqModel) {
+				return c.entry.Value, true
+			}
+		}
+		return "", false
 	}
 
+	if val, ok := matchSingle(req); ok {
+		return target.ID, val, target.CurrentValue, true
+	}
+
+	// 4. Retry after stripping effort suffix (e.g. `"claude-opus-5-5-high"` -> `"claude-opus-5-5"`
+	//    or `"gemini4-carbon-high"` -> `"gemini-4-carbon"`).
 	reqProv, reqModel := SplitProviderModel(req)
-
-	// 2. Provider + model match (for `"provider/model"` requests)
-	if reqProv != "" {
-		for _, c := range all {
-			p, m, ok := ParseModelRouteValue(c.entry.Value)
-			if !ok {
-				p = c.group
-				m = c.entry.Value
-			}
-			if strings.EqualFold(p, reqProv) && strings.EqualFold(m, reqModel) {
-				return target.ID, c.entry.Value, target.CurrentValue, true
-			}
+	if base, suf := SplitModelEffortSuffix(reqModel); suf != "" {
+		retryReq := base
+		if reqProv != "" {
+			retryReq = reqProv + "/" + base
 		}
-	}
-
-	// 3. Bare model match — prefer current provider first, then any provider
-	curProv, _, _ := ParseModelRouteValue(target.CurrentValue)
-	if curProv != "" {
-		for _, c := range all {
-			p, m, ok := ParseModelRouteValue(c.entry.Value)
-			if !ok {
-				p = c.group
-				m = c.entry.Value
-			}
-			if strings.EqualFold(p, curProv) && strings.EqualFold(m, reqModel) {
-				return target.ID, c.entry.Value, target.CurrentValue, true
-			}
-		}
-	}
-	for _, c := range all {
-		_, m, ok := ParseModelRouteValue(c.entry.Value)
-		if !ok {
-			m = c.entry.Value
-		}
-		if strings.EqualFold(m, reqModel) {
-			return target.ID, c.entry.Value, target.CurrentValue, true
+		if val, ok := matchSingle(retryReq); ok {
+			return target.ID, val, target.CurrentValue, true
 		}
 	}
 
@@ -265,6 +298,58 @@ func MatchEffortConfigOption(options []ConfigOption, requested string) (configID
 	return target.ID, "", target.CurrentValue, false
 }
 
+// MatchModeConfigOption finds the `mode` config option (e.g. Antigravity's `default` / `accept-edits` /
+// `auto` / `plan`) and maps CC-AGENT's `(permissionLevel, collaborationMode)` to an advertised value.
+func MatchModeConfigOption(
+	options []ConfigOption,
+	permLevel protocol.PermissionLevel,
+	collaborationMode string,
+) (configID, value, currentValue string, matched bool) {
+	var target *ConfigOption
+	for i := range options {
+		if options[i].ID == "mode" || options[i].Category == "mode" {
+			target = &options[i]
+			break
+		}
+	}
+	if target == nil {
+		return "", "", "", false
+	}
+
+	var entries []ConfigOptionEntry
+	entries = append(entries, target.Options...)
+	for _, g := range target.Groups {
+		entries = append(entries, g.Options...)
+	}
+
+	var tryOrder []string
+	if strings.EqualFold(strings.TrimSpace(collaborationMode), "plan") {
+		tryOrder = []string{"plan"}
+	} else {
+		switch permLevel {
+		case protocol.PermissionLevelReadOnly:
+			tryOrder = []string{"plan", "read-only", "default"}
+		case protocol.PermissionLevelApproveWrites:
+			tryOrder = []string{"default"}
+		case protocol.PermissionLevelAutoInWorktree:
+			tryOrder = []string{"auto", "accept-edits"}
+		case protocol.PermissionLevelFullAuto:
+			tryOrder = []string{"auto", "accept-edits"}
+		default:
+			return target.ID, "", target.CurrentValue, false
+		}
+	}
+
+	for _, cand := range tryOrder {
+		for _, e := range entries {
+			if strings.EqualFold(strings.TrimSpace(e.Value), cand) {
+				return target.ID, e.Value, target.CurrentValue, true
+			}
+		}
+	}
+	return target.ID, "", target.CurrentValue, false
+}
+
 func applyACPConfigOptions(
 	ctx context.Context,
 	proc *rpc.Process,
@@ -273,37 +358,51 @@ func applyACPConfigOptions(
 	options []ConfigOption,
 	model string,
 	effort string,
+	permLevel protocol.PermissionLevel,
+	collaborationMode string,
 	strictCustomChannel bool,
-) ([]ConfigOption, error) {
+) ([]ConfigOption, bool, error) {
 	curOpts := options
 	if strings.TrimSpace(sessionID) == "" || len(curOpts) == 0 {
-		return curOpts, nil
+		return curOpts, false, nil
 	}
+
+	modelMatched := false
+	effectiveEffort := strings.TrimSpace(effort)
 
 	if strings.TrimSpace(model) != "" {
 		cfgID, val, curVal, ok := MatchModelConfigOption(curOpts, model)
 		if !ok {
 			if strictCustomChannel {
-				return curOpts, fmt.Errorf("%s acp model %q not found in session configOptions (refusing silent fallback)", harness, model)
+				return curOpts, false, fmt.Errorf("%s acp model %q not found in session configOptions (refusing silent fallback)", harness, model)
 			}
-		} else if val != curVal {
-			resp, err := proc.Call(ctx, "session/set_config_option", map[string]any{
-				"sessionId": sessionID,
-				"configId":  cfgID,
-				"value":     val,
-			})
-			if err != nil {
-				if strictCustomChannel || !isACPMethodNotFoundErr(err) {
-					return curOpts, fmt.Errorf("%s acp session/set_config_option (%s=%s): %w", harness, cfgID, val, err)
+		} else {
+			modelMatched = true
+			if effectiveEffort == "" {
+				_, reqModel := SplitProviderModel(model)
+				if _, suffixEff := SplitModelEffortSuffix(reqModel); suffixEff != "" {
+					effectiveEffort = suffixEff
 				}
-			} else if updated := ParseConfigOptions(resp.Result); len(updated) > 0 {
-				curOpts = updated
+			}
+			if val != curVal {
+				resp, err := proc.Call(ctx, "session/set_config_option", map[string]any{
+					"sessionId": sessionID,
+					"configId":  cfgID,
+					"value":     val,
+				})
+				if err != nil {
+					if strictCustomChannel || !isACPMethodNotFoundErr(err) {
+						return curOpts, false, fmt.Errorf("%s acp session/set_config_option (%s=%s): %w", harness, cfgID, val, err)
+					}
+				} else if updated := ParseConfigOptions(resp.Result); len(updated) > 0 {
+					curOpts = updated
+				}
 			}
 		}
 	}
 
-	if strings.TrimSpace(effort) != "" {
-		cfgID, val, curVal, ok := MatchEffortConfigOption(curOpts, effort)
+	if effectiveEffort != "" {
+		cfgID, val, curVal, ok := MatchEffortConfigOption(curOpts, effectiveEffort)
 		if ok && val != curVal {
 			resp, err := proc.Call(ctx, "session/set_config_option", map[string]any{
 				"sessionId": sessionID,
@@ -318,5 +417,18 @@ func applyACPConfigOptions(
 		}
 	}
 
-	return curOpts, nil
+	if cfgID, val, curVal, ok := MatchModeConfigOption(curOpts, permLevel, collaborationMode); ok && val != curVal {
+		resp, err := proc.Call(ctx, "session/set_config_option", map[string]any{
+			"sessionId": sessionID,
+			"configId":  cfgID,
+			"value":     val,
+		})
+		if err == nil {
+			if updated := ParseConfigOptions(resp.Result); len(updated) > 0 {
+				curOpts = updated
+			}
+		}
+	}
+
+	return curOpts, modelMatched, nil
 }

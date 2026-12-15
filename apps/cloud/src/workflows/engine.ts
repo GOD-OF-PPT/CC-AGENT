@@ -10,6 +10,7 @@ import { recordAudit } from '../audit/service.js';
 import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
 import {
+  hosts,
   modelChannels,
   modelGroups,
   projects,
@@ -235,8 +236,8 @@ export class WorkflowEngine {
   /**
    * Selects the best fallback executor following FR-QUO-04 priority:
    * 1) Equivalence model group (e.g. `opus-5.5`: claude <-> droid <-> antigravity)
-   * 2) Project/default fallback chain (`gpt-6.2-sol` xhigh -> `gemini4-carbon` high -> `claude-opus-5-5` high)
-   * 3) Any remaining non-exhausted harness.
+   * 2) Project/default fallback chain (`gpt-6.2-sol` xhigh -> `gemini-4-neon` high -> `claude-opus-5-5` high)
+   * 3) Any remaining installed, non-exhausted harness.
    */
   async selectFallbackTarget(
     hostId: string,
@@ -244,20 +245,36 @@ export class WorkflowEngine {
     currentModel: string,
     currentChannelId: string | null = null,
   ): Promise<{ harness: HarnessKind; channelId: string | null; model: string; effort: string; via: string } | null> {
-    const [groups, quotas, channels] = await Promise.all([
+    const [groups, quotas, channels, hostRows] = await Promise.all([
       this.db.select().from(modelGroups),
       this.db.select().from(quotaStates).where(eq(quotaStates.hostId, hostId)),
       this.db.select().from(modelChannels),
+      this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1),
     ]);
 
     const channelsById = new Map(channels.map((c) => [c.id, c]));
     const hostSupportsChannels =
       !this.hub.isHostOnline(hostId) || this.hub.hasHostCapability(hostId, 'channels.custom');
 
+    const installedByHarness = new Map<string, boolean>();
+    const rawClis = hostRows[0]?.clisJson;
+    if (Array.isArray(rawClis)) {
+      for (const cli of rawClis) {
+        if (!cli || typeof cli !== 'object') continue;
+        const obj = cli as { kind?: unknown; installed?: unknown };
+        if (typeof obj.kind === 'string' && typeof obj.installed === 'boolean') {
+          installedByHarness.set(obj.kind, obj.installed);
+        }
+      }
+    }
+
     const isSameExec = (h: string, ch: string | null | undefined) =>
       h === currentHarness && (ch ?? null) === (currentChannelId ?? null);
 
-    const isUnavailable = (harness: string, channelId?: string | null) => {
+    const isUnavailable = (harness: string, channelId?: string | null, candidateModel?: string) => {
+      if (installedByHarness.get(harness) === false) {
+        return true;
+      }
       const cid = channelId ?? null;
       if (cid) {
         if (!hostSupportsChannels) return true;
@@ -265,9 +282,46 @@ export class WorkflowEngine {
         if (!ch || !ch.enabled) return true;
         return quotas.some((q) => q.modelKey === `channel:${cid}` && q.status === 'exhausted');
       }
-      return quotas.some(
-        (q) => q.harness === harness && !q.modelKey.startsWith('channel:') && q.status === 'exhausted',
+      const harnessRows = quotas.filter(
+        (q) => q.harness === harness && !q.modelKey.startsWith('channel:'),
       );
+      if (harnessRows.length === 0) return false;
+      // Antigravity splits Gemini and Claude/GPT into independent quota pools;
+      // match the candidate model's pool when available instead of blocking the entire harness.
+      if (harness === 'antigravity') {
+        const lowModel = (candidateModel ?? '').toLowerCase();
+        const targetPool =
+          lowModel.includes('claude') || lowModel.includes('gpt')
+            ? 'claude-gpt-models'
+            : lowModel.includes('gemini')
+              ? 'gemini-models'
+              : '';
+        if (targetPool) {
+          const poolRow = harnessRows.find((q) => q.modelKey === targetPool);
+          if (poolRow) return poolRow.status === 'exhausted';
+        }
+        return harnessRows.every((q) => q.status === 'exhausted');
+      }
+      return harnessRows.some((q) => q.status === 'exhausted');
+    };
+
+    const resolveBuiltIn = async (
+      harness: HarnessKind,
+      model: string,
+      effort: string,
+      via: string,
+    ) => {
+      const live = await resolveLiveHarnessModel(this.db, hostId, harness, model, effort).catch(() => ({
+        model,
+        effort,
+      }));
+      return {
+        harness,
+        channelId: null as string | null,
+        model: live.model || model,
+        effort: live.effort || effort,
+        via,
+      };
     };
 
     // 1. Same equivalence group first
@@ -287,14 +341,17 @@ export class WorkflowEngine {
           const candHarness = candCh
             ? ((channelsById.get(candCh)?.carrierHarness as HarnessKind | undefined) ?? (cand.harness as HarnessKind))
             : (cand.harness as HarnessKind);
-          if (!isSameExec(candHarness, candCh) && !isUnavailable(candHarness, candCh)) {
-            return {
-              harness: candHarness,
-              channelId: candCh,
-              model: cand.model,
-              effort: cand.effort || 'high',
-              via: `equivalence:${grp.slug}`,
-            };
+          if (!isSameExec(candHarness, candCh) && !isUnavailable(candHarness, candCh, cand.model)) {
+            if (candCh) {
+              return {
+                harness: candHarness,
+                channelId: candCh,
+                model: cand.model,
+                effort: cand.effort || 'high',
+                via: `equivalence:${grp.slug}`,
+              };
+            }
+            return resolveBuiltIn(candHarness, cand.model, cand.effort || 'high', `equivalence:${grp.slug}`);
           }
         }
       }
@@ -308,28 +365,32 @@ export class WorkflowEngine {
         const candHarness = candCh
           ? ((channelsById.get(candCh)?.carrierHarness as HarnessKind | undefined) ?? (cand.harness as HarnessKind))
           : (cand.harness as HarnessKind);
-        if (!isSameExec(candHarness, candCh) && !isUnavailable(candHarness, candCh)) {
-          return {
-            harness: candHarness,
-            channelId: candCh,
-            model: cand.model,
-            effort: cand.effort || 'high',
-            via: `fallback_chain:${grp.slug}`,
-          };
+        if (!isSameExec(candHarness, candCh) && !isUnavailable(candHarness, candCh, cand.model)) {
+          if (candCh) {
+            return {
+              harness: candHarness,
+              channelId: candCh,
+              model: cand.model,
+              effort: cand.effort || 'high',
+              via: `fallback_chain:${grp.slug}`,
+            };
+          }
+          return resolveBuiltIn(candHarness, cand.model, cand.effort || 'high', `fallback_chain:${grp.slug}`);
         }
       }
     }
 
-    // 3. Any other non-exhausted built-in harness
+    // 3. Any other installed, non-exhausted built-in harness
     const defaults: Array<{ harness: HarnessKind; model: string; effort: string }> = [
+      { harness: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
       { harness: 'droid', model: 'claude-opus-5-5', effort: 'high' },
       { harness: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' },
-      { harness: 'antigravity', model: 'gemini4-carbon', effort: 'high' },
       { harness: 'claude', model: 'opus', effort: 'high' },
+      { harness: 'dsh', model: 'deepseek-official/deepseek-v4-flash', effort: 'high' },
     ];
     for (const d of defaults) {
-      if (!isSameExec(d.harness, null) && !isUnavailable(d.harness, null)) {
-        return { ...d, channelId: null, via: 'any_available' };
+      if (!isSameExec(d.harness, null) && !isUnavailable(d.harness, null, d.model)) {
+        return resolveBuiltIn(d.harness, d.model, d.effort, 'any_available');
       }
     }
     return null;

@@ -67,12 +67,8 @@ func CapabilitiesForHarness(kind protocol.HarnessKind) *protocol.HarnessCapabili
 			NativeResume:         true,
 			ActiveSteer:          false,
 			ConversationRollback: false,
-			PermissionModes: []protocol.PermissionLevel{
-				protocol.PermissionLevelApproveWrites,
-				protocol.PermissionLevelAutoInWorktree,
-				protocol.PermissionLevelFullAuto,
-			},
-			SlashDiscovery: false,
+			PermissionModes:      allPerms,
+			SlashDiscovery:       false,
 		}
 	case protocol.HarnessKindDsh:
 		return &protocol.HarnessCapabilities{

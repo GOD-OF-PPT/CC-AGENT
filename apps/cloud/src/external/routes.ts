@@ -10,6 +10,7 @@ import {
   type ExternalSessionSummary,
   type HarnessKind,
   type PermissionLevel,
+  type WorktreeDiffCommand,
   type WorktreeFilesCommand,
   type WorktreeReadFileCommand,
   type WriteHandoffCommand,
@@ -21,7 +22,11 @@ import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
-import { buildDynamicPortableHandoff } from '../context/service.js';
+import {
+  buildDynamicPortableHandoff,
+  convertImportedMessagesToHandoffEvents,
+} from '../context/service.js';
+import { resolveLiveHarnessModel } from '../teams/routes.js';
 import type { AppDb } from '../db/index.js';
 import {
   artifacts,
@@ -3042,7 +3047,7 @@ export class ExternalSessionService {
       codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
       claude: { model: 'opus', effort: 'high' },
       droid: { model: 'claude-opus-4-6', effort: 'high' },
-      antigravity: { model: 'gemini4-carbon', effort: 'high' },
+      antigravity: { model: 'gemini-4-neon', effort: 'high' },
       dsh: { model: 'deepseek-official/deepseek-v4-flash', effort: 'high' },
       pty: { model: '', effort: '' },
     };
@@ -3085,7 +3090,7 @@ export class ExternalSessionService {
           .where(eq(projects.id, existingTask.projectId))
           .limit(1);
         if (!projRow) throw new Error('Project not found');
-        const [recentEvents, priorSessions] = await Promise.all([
+        const [recentEvents, priorSessions, diffRes] = await Promise.all([
           this.db
             .select()
             .from(hostEvents)
@@ -3096,11 +3101,48 @@ export class ExternalSessionService {
             .from(sessions)
             .where(eq(sessions.taskId, existingTask.id))
             .orderBy(asc(sessions.startedAt)),
+          existingTask.worktreePath
+            ? this.hub
+                .requestHost<{ files?: Array<{ path?: string; additions?: number; deletions?: number }> }>(
+                  existingTask.hostId,
+                  createWSFrame<WorktreeDiffCommand>('git.worktree.diff', {
+                    worktreePath: existingTask.worktreePath,
+                    baseBranch: existingTask.baseBranch || projRow.defaultBranch || 'main',
+                  }),
+                  8_000,
+                )
+                .catch(() => null)
+            : Promise.resolve(null),
         ]);
         const prevSession = priorSessions[priorSessions.length - 1];
+        if (prevSession) {
+          await this.sessionService.recordSessionWatermark(existingTask.id, prevSession.id).catch(() => {});
+          await this.sessionService.interruptTask(existingTask, opts.actor).catch(() => {});
+        }
         const nextDefaults = defaultModels[targetHarness] ?? defaultModels.codex;
-        const nextModel = opts.model?.trim() || nextDefaults.model;
-        const nextEffort = opts.effort?.trim() || nextDefaults.effort;
+        let nextModel = opts.model?.trim() || nextDefaults.model;
+        let nextEffort = opts.effort?.trim() || nextDefaults.effort;
+        if (!opts.model?.trim() && !targetChannelId && targetHarness !== 'pty') {
+          const live = await resolveLiveHarnessModel(
+            this.db,
+            existingTask.hostId,
+            targetHarness,
+            nextModel,
+            nextEffort,
+          ).catch(() => null);
+          if (live?.model) nextModel = live.model;
+          if (!opts.effort?.trim() && live?.effort) nextEffort = live.effort;
+        }
+        const existingRef =
+          existingTask.sourceRefJson && typeof existingTask.sourceRefJson === 'object'
+            ? (existingTask.sourceRefJson as Record<string, unknown>)
+            : null;
+        const importedEvents = convertImportedMessagesToHandoffEvents(
+          existingRef?.importedMessages,
+          typeof existingRef?.importedCutoffTimestamp === 'string'
+            ? existingRef.importedCutoffTimestamp
+            : undefined,
+        );
         const handoff = buildDynamicPortableHandoff({
           task: existingTask,
           fromHarness: existingTask.harness,
@@ -3114,8 +3156,9 @@ export class ExternalSessionService {
             payloadJson: e.payloadJson,
             createdAt: e.createdAt,
           })),
+          importedEvents,
           priorSessions,
-          diffFiles: [],
+          diffFiles: Array.isArray(diffRes?.files) ? diffRes.files : [],
           reason: '跨执行器便携接管本地会话',
           followUpPrompt: followUp,
         });
@@ -3289,6 +3332,7 @@ export class ExternalSessionService {
     let importedMessages: ExternalPreviewMessage[] = Array.isArray(extSummary.lastMessages)
       ? sanitizeCachedMessages(extSummary.lastMessages as ExternalPreviewMessage[]).messages
       : [];
+    let handoffSourceMessages: ExternalPreviewMessage[] = importedMessages;
     let importedHasMore: boolean | undefined = undefined;
     let importedEndOffset = 0;
     const importedCutoffTimestamp = new Date().toISOString();
@@ -3296,6 +3340,7 @@ export class ExternalSessionService {
       const readRes = await this.readExternalTranscript(ext, hostRow).catch(() => null);
       if (readRes) {
         if (readRes.parsed.messages.length > 0) {
+          handoffSourceMessages = readRes.parsed.messages.slice(-200);
           importedMessages = readRes.parsed.messages.slice(-CACHED_OFFLINE_MESSAGE_CAP);
         }
         importedHasMore =
@@ -3422,16 +3467,20 @@ export class ExternalSessionService {
     let handoffMeta: { mode: string; estimatedTokens: number; byteLength: number } | undefined;
 
     if (isCrossHarness) {
-      const syntheticEvents = importedMessages
-        .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string' && m.text.trim())
-        .map((m, idx) => ({
-          id: `ext_imp_${idx + 1}`,
-          seq: idx + 1,
-          sessionId: null,
-          eventType: 'message',
-          payloadJson: { role: m.role, text: m.text },
-          createdAt: m.timestamp || importedCutoffTimestamp,
-        }));
+      const syntheticEvents = convertImportedMessagesToHandoffEvents(
+        handoffSourceMessages,
+        importedCutoffTimestamp,
+      );
+      const diffRes = await this.hub
+        .requestHost<{ files?: Array<{ path?: string; additions?: number; deletions?: number }> }>(
+          ext.hostId,
+          createWSFrame<WorktreeDiffCommand>('git.worktree.diff', {
+            worktreePath: targetCwd,
+            baseBranch: project.defaultBranch || 'main',
+          }),
+          8_000,
+        )
+        .catch(() => null);
       const handoff = buildDynamicPortableHandoff({
         task: taskRow,
         fromHarness: sourceHarness,
@@ -3439,7 +3488,7 @@ export class ExternalSessionService {
         targetModel: chosenModel,
         events: syntheticEvents,
         priorSessions: [],
-        diffFiles: [],
+        diffFiles: Array.isArray(diffRes?.files) ? diffRes.files : [],
         reason: `跨执行器便携接管本地会话 (${sourceHarness} → ${targetHarness})`,
         followUpPrompt: followUpPrompt || undefined,
       });

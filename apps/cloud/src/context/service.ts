@@ -92,10 +92,121 @@ export interface DynamicPortableHandoffInput {
   targetModel?: string;
   targetContextWindowTokens?: number;
   events: DynamicHandoffEventInput[];
+  /**
+   * Pre-takeover messages imported from an external CLI transcript (`sourceRefJson.importedMessages`
+   * or live `readExternalTranscript`). Prepended chronologically in `full_portable_handoff` mode
+   * while keeping `delta_since_target_last_seen` watermark slicing exact over live `events`.
+   */
+  importedEvents?: DynamicHandoffEventInput[];
   priorSessions: SessionRow[];
   diffFiles?: Array<{ path?: string; additions?: number; deletions?: number }>;
   reason?: string;
   followUpPrompt?: string;
+}
+
+/**
+ * Converts external transcript preview messages (`ExternalPreviewMessage[]` from
+ * `sourceRefJson.importedMessages` or live `readExternalTranscript`) into synthetic
+ * `DynamicHandoffEventInput` items covering user/assistant dialogue, non-read tool outputs,
+ * and error lines so cross-harness switches retain complete pre-takeover context.
+ */
+export function convertImportedMessagesToHandoffEvents(
+  importedMessages: unknown,
+  fallbackTimestamp?: string,
+): DynamicHandoffEventInput[] {
+  if (!Array.isArray(importedMessages) || importedMessages.length === 0) {
+    return [];
+  }
+  const baseMs = fallbackTimestamp ? Date.parse(fallbackTimestamp) : Number.NaN;
+  const anchorMs = Number.isFinite(baseMs) ? baseMs : Date.now();
+  const out: DynamicHandoffEventInput[] = [];
+  const total = importedMessages.length;
+
+  for (let idx = 0; idx < total; idx++) {
+    const raw = importedMessages[idx];
+    if (!raw || typeof raw !== 'object') continue;
+    const m = raw as {
+      id?: unknown;
+      role?: unknown;
+      text?: unknown;
+      timestamp?: unknown;
+      toolMeta?: {
+        category?: unknown;
+        summary?: unknown;
+        toolName?: unknown;
+        outputPreview?: unknown;
+        status?: unknown;
+      };
+    };
+    const role = typeof m.role === 'string' ? m.role.trim().toLowerCase() : '';
+    const text = typeof m.text === 'string' ? m.text.trim() : '';
+    const rawTs = typeof m.timestamp === 'string' ? m.timestamp.trim() : '';
+    const parsedTs = rawTs ? Date.parse(rawTs) : Number.NaN;
+    const createdAt = Number.isFinite(parsedTs)
+      ? new Date(parsedTs).toISOString()
+      : new Date(anchorMs - (total - idx) * 1000).toISOString();
+    const id = `ext_imp_${String(idx + 1).padStart(5, '0')}`;
+    const seq = -(total - idx);
+
+    if ((role === 'user' || role === 'assistant') && text) {
+      out.push({
+        id,
+        seq,
+        sessionId: null,
+        eventType: 'message',
+        payloadJson: { role, text },
+        createdAt,
+      });
+    } else if (role === 'tool') {
+      const tm = m.toolMeta && typeof m.toolMeta === 'object' ? m.toolMeta : null;
+      const category = typeof tm?.category === 'string' && tm.category.trim() ? tm.category.trim() : 'other';
+      if (category === 'read') continue;
+      const summary =
+        typeof tm?.summary === 'string' && tm.summary.trim()
+          ? tm.summary.trim()
+          : typeof tm?.toolName === 'string' && tm.toolName.trim()
+            ? tm.toolName.trim()
+            : '';
+      const outputPreview =
+        typeof tm?.outputPreview === 'string' && tm.outputPreview.trim()
+          ? tm.outputPreview.trim()
+          : text;
+      const statusStr = typeof tm?.status === 'string' ? tm.status.trim().toLowerCase() : '';
+      const isError =
+        statusStr === 'error' ||
+        statusStr === 'failed' ||
+        /\b(?:error|failed|exception|rate.?limit|usage.?limit|429)\b/i.test(outputPreview.slice(0, 300));
+      if (isError || (category === 'command' && outputPreview)) {
+        out.push({
+          id,
+          seq,
+          sessionId: null,
+          eventType: 'tool_result',
+          payloadJson: {
+            category,
+            summary: summary || 'tool',
+            toolName: typeof tm?.toolName === 'string' ? tm.toolName : summary || 'tool',
+            outputPreview,
+            isError,
+          },
+          createdAt,
+        });
+      }
+    } else if (role === 'system' && text) {
+      if (/\b(?:error|failed|rate.?limit|usage.?limit|quota|429|503)\b/i.test(text)) {
+        out.push({
+          id,
+          seq,
+          sessionId: null,
+          eventType: 'error',
+          payloadJson: { message: text },
+          createdAt,
+        });
+      }
+    }
+  }
+
+  return out;
 }
 
 export interface DynamicPortableHandoffResult {
@@ -128,14 +239,18 @@ export function buildDynamicPortableHandoff(
   const maxBudgetBytes = Math.min(HANDOFF_MAX_BYTES, maxTokens * 4);
 
   // Chronological sort (stable across negative user virtualSeq & positive host seq)
-  const sortedEvents = [...input.events].sort((a, b) => {
-    const ta = a.createdAt instanceof Date ? a.createdAt.getTime() : new Date(a.createdAt).getTime();
-    const tb = b.createdAt instanceof Date ? b.createdAt.getTime() : new Date(b.createdAt).getTime();
-    if (ta !== tb) return ta - tb;
-    return a.id.localeCompare(b.id);
-  });
+  const sortEvents = (list: DynamicHandoffEventInput[]) =>
+    [...list].sort((a, b) => {
+      const ta = a.createdAt instanceof Date ? a.createdAt.getTime() : new Date(a.createdAt).getTime();
+      const tb = b.createdAt instanceof Date ? b.createdAt.getTime() : new Date(b.createdAt).getTime();
+      if (ta !== tb) return ta - tb;
+      return a.id.localeCompare(b.id);
+    });
 
-  // Check if targetHarness has previously seen an earlier prefix of this task's events
+  const sortedLiveEvents = sortEvents(input.events);
+  const sortedImportedEvents = sortEvents(input.importedEvents ?? []);
+
+  // Check if targetHarness has previously seen an earlier prefix of this task's live events
   const matchingPrior = input.priorSessions
     .filter(
       (s) =>
@@ -146,15 +261,15 @@ export function buildDynamicPortableHandoff(
     .sort((a, b) => (b.lastSeenEventSeq ?? 0) - (a.lastSeenEventSeq ?? 0));
 
   let mode: 'full_portable_handoff' | 'delta_since_target_last_seen' = 'full_portable_handoff';
-  let relevantEvents = sortedEvents;
+  let relevantEvents = [...sortedImportedEvents, ...sortedLiveEvents];
   let resumeExternalThreadId: string | undefined;
 
   if (matchingPrior.length > 0) {
     const latestMatch = matchingPrior[0];
     const lastSeenCount = latestMatch.lastSeenEventSeq ?? 0;
-    if (lastSeenCount > 0 && lastSeenCount <= sortedEvents.length) {
+    if (lastSeenCount > 0 && lastSeenCount <= sortedLiveEvents.length) {
       mode = 'delta_since_target_last_seen';
-      relevantEvents = sortedEvents.slice(lastSeenCount);
+      relevantEvents = sortedLiveEvents.slice(lastSeenCount);
       if (latestMatch.externalThreadId) {
         resumeExternalThreadId = latestMatch.externalThreadId;
       }
@@ -183,14 +298,19 @@ export function buildDynamicPortableHandoff(
       } else {
         dialogueTurns.push({ who, text: cleanText });
       }
-    } else if (ev.eventType === 'error') {
+    } else if (ev.eventType === 'error' || ev.eventType === 'rate_limit') {
       const msg =
         typeof p.message === 'string' && p.message.trim()
           ? p.message.trim()
           : typeof p.error === 'string' && p.error.trim()
             ? p.error.trim()
-            : '';
-      if (msg) errorLines.push(redactSecrets(msg.slice(0, 600)));
+            : ev.eventType === 'rate_limit'
+              ? '上游订阅额度已耗尽或触发速率限制 (rate_limit)'
+              : '';
+      if (msg) {
+        const prefix = ev.eventType === 'rate_limit' ? '[额度耗尽 / Rate Limit] ' : '';
+        errorLines.push(redactSecrets((prefix + msg).slice(0, 600)));
+      }
     } else if (ev.eventType === 'tool_result') {
       const cat = String(p.category ?? 'other');
       if (cat === 'read') continue; // Strictly exclude verbose read-file dumps
@@ -317,7 +437,7 @@ export function buildDynamicPortableHandoff(
     byteLength,
     maxBudgetBytes,
     resumeExternalThreadId,
-    totalEventCount: sortedEvents.length,
+    totalEventCount: sortedImportedEvents.length + sortedLiveEvents.length,
     includedEventCount: relevantEvents.length,
   };
 }
@@ -618,7 +738,7 @@ export class ContextService {
       codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
       claude: { model: 'opus', effort: 'high' },
       droid: { model: 'claude-opus-5-5', effort: 'high' },
-      antigravity: { model: 'gemini4-carbon', effort: 'high' },
+      antigravity: { model: 'gemini-4-neon', effort: 'high' },
       dsh: { model: 'deepseek-official/deepseek-v4-flash', effort: 'high' },
       pty: { model: '', effort: '' },
     };

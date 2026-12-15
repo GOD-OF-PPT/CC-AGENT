@@ -5,7 +5,7 @@ export const EMERGENCY_BASELINES: Record<HarnessKind, { model: string; effort: s
   codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
   claude: { model: 'opus', effort: 'high' },
   droid: { model: 'claude-opus-5-5', effort: 'high' },
-  antigravity: { model: 'gemini-4-carbon-high', effort: 'high' },
+  antigravity: { model: 'gemini-4-neon', effort: 'high' },
   dsh: { model: 'deepseek-official/deepseek-v4-flash', effort: 'high' },
   pty: { model: '', effort: '' },
 };

@@ -27,7 +27,7 @@ const DEFAULT_GROUPS: Array<{ slug: string; name: string; kind: string; members:
     members: [
       { harness: 'claude', model: 'opus', effort: 'high' },
       { harness: 'droid', model: 'claude-opus-5-5', effort: 'high' },
-      { harness: 'antigravity', model: 'claude-opus-5-5-high', effort: 'high' },
+      { harness: 'antigravity', model: 'claude-opus-5-5', effort: 'high' },
     ],
   },
   {
@@ -36,7 +36,7 @@ const DEFAULT_GROUPS: Array<{ slug: string; name: string; kind: string; members:
     kind: 'fallback_chain',
     members: [
       { harness: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' },
-      { harness: 'antigravity', model: 'gemini4-carbon', effort: 'high' },
+      { harness: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
       { harness: 'droid', model: 'claude-opus-5-5', effort: 'high' },
     ],
   },

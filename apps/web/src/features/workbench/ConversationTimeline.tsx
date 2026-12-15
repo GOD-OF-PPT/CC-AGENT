@@ -50,6 +50,7 @@ import {
   QuestionCard,
   TodoCard,
   TurnRollupCard,
+  type ErrorQuickFallbackOption,
 } from './timeline/StructuredCards';
 import {
   extractAsyncCallIdFromQuestionItemId,
@@ -1739,6 +1740,7 @@ export interface ConversationTimelineProps {
   onSendDirect?: (text: string) => Promise<void>;
   onRetryLastTurn?: () => Promise<void>;
   onRequestModelSwitch?: () => void;
+  quickFallback?: ErrorQuickFallbackOption | null;
   onRunCommandInTerminal?: (command: string) => void;
   onJumpToBlock?: (blockId: string) => void;
   activeDockedQuestionBlockId?: string | null;
@@ -1781,6 +1783,7 @@ export function ConversationTimeline({
   onSendDirect,
   onRetryLastTurn,
   onRequestModelSwitch,
+  quickFallback,
   onRunCommandInTerminal,
   onJumpToBlock,
   activeDockedQuestionBlockId = null,
@@ -2279,6 +2282,7 @@ export function ConversationTimeline({
                       text={block.text}
                       onRetry={onRetryLastTurn}
                       onSwitchModel={onRequestModelSwitch}
+                      quickFallback={quickFallback}
                     />
                   </div>
                 );

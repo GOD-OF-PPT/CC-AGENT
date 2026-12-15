@@ -242,4 +242,56 @@ describe('quotaDisplay unified remaining-quota presentation', () => {
     expect(disp.codexMeta?.extraBuckets).toHaveLength(1);
     expect(disp.codexMeta?.extraBuckets[0]?.primaryRemainingPct).toBe(70);
   });
+
+  it('formats Antigravity independent Gemini and Claude/GPT quota pools without falsely marking harness exhausted', () => {
+    const agyGeminiExhausted: QuotaStateItem = {
+      id: 'qst_agy_gem',
+      hostId: 'h1',
+      harness: 'antigravity',
+      modelKey: 'gemini-models',
+      usedPercent: 100,
+      status: 'exhausted',
+      resetAt: '2026-12-10T11:00:00Z',
+      source: 'active_rpc',
+      detail: {
+        groupName: 'Gemini Models',
+        windowDurationMins: 300,
+        primaryUsedPercent: 100,
+        weeklyPercent: 100,
+      },
+      updatedAt: '2026-12-09T05:00:00Z',
+    };
+    const agyClaudeHealthy: QuotaStateItem = {
+      id: 'qst_agy_claude',
+      hostId: 'h1',
+      harness: 'antigravity',
+      modelKey: 'claude-gpt-models',
+      usedPercent: 12,
+      status: 'normal',
+      resetAt: '2026-12-16T11:00:00Z',
+      source: 'active_rpc',
+      detail: {
+        groupName: 'Claude and GPT models',
+        windowDurationMins: 300,
+        primaryUsedPercent: 5,
+        weeklyPercent: 12,
+      },
+      updatedAt: '2026-12-09T05:00:00Z',
+    };
+
+    const dispGem = resolveQuotaDisplay(agyGeminiExhausted, nowMs);
+    expect(dispGem.displayTargetLabel).toBe('Antigravity · Gemini 模型');
+    expect(dispGem.exhausted).toBe(true);
+
+    const dispClaude = resolveQuotaDisplay(agyClaudeHealthy, nowMs);
+    expect(dispClaude.displayTargetLabel).toBe('Antigravity · Claude / GPT 模型');
+    expect(dispClaude.effectiveRemainingPct).toBe(88);
+    expect(dispClaude.exhausted).toBe(false);
+
+    const selected = selectHostQuotasByHarness([agyGeminiExhausted, agyClaudeHealthy], 'h1', nowMs);
+    expect(selected).toHaveLength(1);
+    expect(selected[0]!.quota.modelKey).toBe('claude-gpt-models');
+    expect(selected[0]!.exhausted).toBe(false);
+    expect(selected[0]!.shortBadgeText).toBe('剩余 88%');
+  });
 });

@@ -31,7 +31,11 @@ import {
 import { and, asc, desc, eq, gt, inArray, isNull, ne } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { ModelChannelService } from '../channels/service.js';
-import { buildDynamicPortableHandoff } from '../context/service.js';
+import {
+  buildDynamicPortableHandoff,
+  convertImportedMessagesToHandoffEvents,
+} from '../context/service.js';
+import { resolveLiveHarnessModel } from '../teams/routes.js';
 import type { AppDb } from '../db/index.js';
 import { sliceUtf8Bytes } from './wireProjection.js';
 import {
@@ -1297,7 +1301,7 @@ export class SessionService {
     return searchHostWorkspaceFiles(this.hub, task.hostId, root, query, limit);
   }
 
-  private async recordSessionWatermark(taskId: string, sessionId: string): Promise<void> {
+  async recordSessionWatermark(taskId: string, sessionId: string): Promise<void> {
     const evs = await this.db
       .select({ id: hostEvents.id })
       .from(hostEvents)
@@ -2070,6 +2074,17 @@ export class SessionService {
       taskService.getDiff(task).catch(() => ({ files: [], totalAdditions: 0, totalDeletions: 0 })),
     ]);
 
+    const sourceRef =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    const importedEvents = convertImportedMessagesToHandoffEvents(
+      sourceRef?.importedMessages,
+      typeof sourceRef?.importedCutoffTimestamp === 'string'
+        ? sourceRef.importedCutoffTimestamp
+        : undefined,
+    );
+
     const reason = opts.reason?.trim() || 'Manual or quota-triggered cross-executor switch';
     const followUp = opts.followUpPrompt
       ? formatPromptWithChips(opts.followUpPrompt, opts.chips, opts.targetHarness)
@@ -2084,16 +2099,28 @@ export class SessionService {
       codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
       claude: { model: 'opus', effort: 'high' },
       droid: { model: 'claude-opus-5-5', effort: 'high' },
-      antigravity: { model: 'gemini4-carbon', effort: 'high' },
+      antigravity: { model: 'gemini-4-neon', effort: 'high' },
       dsh: { model: 'deepseek-official/deepseek-v4-flash', effort: 'high' },
       pty: { model: '', effort: '' },
     };
 
-    const nextModel = opts.targetModel?.trim() || defaultModels[opts.targetHarness].model;
-    const nextEffort = opts.targetEffort?.trim() || defaultModels[opts.targetHarness].effort;
+    let nextModel = opts.targetModel?.trim() || defaultModels[opts.targetHarness].model;
+    let nextEffort = opts.targetEffort?.trim() || defaultModels[opts.targetHarness].effort;
+    if (!opts.targetModel?.trim() && !nextChannelId && opts.targetHarness !== 'pty') {
+      const live = await resolveLiveHarnessModel(
+        this.db,
+        task.hostId,
+        opts.targetHarness,
+        nextModel,
+        nextEffort,
+      ).catch(() => null);
+      if (live?.model) nextModel = live.model;
+      if (!opts.targetEffort?.trim() && live?.effort) nextEffort = live.effort;
+    }
 
-    // Fast path: blank chat session with zero turns yet — no handoff file or handoff wrapper needed!
-    if (!prevSession && recentEvents.length === 0) {
+    // Fast path: blank chat session with zero turns and zero imported external turns yet —
+    // no handoff file or handoff wrapper needed!
+    if (!prevSession && recentEvents.length === 0 && importedEvents.length === 0) {
       let resolvedNextTitle = task.title;
       if (followUp && PLACEHOLDER_CHAT_TITLES.has(task.title)) {
         const firstLine = followUp
@@ -2183,7 +2210,7 @@ export class SessionService {
       task,
       fromHarness: task.harness,
       toHarness: opts.targetHarness,
-      targetModel: opts.targetModel,
+      targetModel: nextModel,
       targetContextWindowTokens: opts.targetContextWindowTokens,
       events: recentEvents.map((e) => ({
         id: e.id,
@@ -2193,6 +2220,7 @@ export class SessionService {
         payloadJson: e.payloadJson,
         createdAt: e.createdAt,
       })),
+      importedEvents,
       priorSessions: effectiveForceFresh ? [] : priorSessions,
       diffFiles: Array.isArray(diffSummary.files)
         ? (diffSummary.files as Array<{ path?: string; additions?: number; deletions?: number }>)

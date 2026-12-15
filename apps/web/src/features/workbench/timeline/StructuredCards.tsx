@@ -1,4 +1,4 @@
-import type { GitDiffFile, ToolQuestionAnswerItem, ToolTodoItem } from '@cc-agent/protocol';
+import type { GitDiffFile, HarnessKind, ToolQuestionAnswerItem, ToolTodoItem } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertCircleIcon,
@@ -1131,22 +1131,35 @@ export function TurnRollupCard({
   );
 }
 
+export interface ErrorQuickFallbackOption {
+  harness: HarnessKind;
+  label: string;
+  model: string;
+  effort: string;
+  remainingBadge?: string;
+  onSwitchAndContinue: () => Promise<void>;
+}
+
 export function ErrorRecoveryCard({
   text,
   onRetry,
   onSwitchModel,
+  quickFallback,
 }: {
   text: string;
   onRetry?: () => Promise<void>;
   onSwitchModel?: () => void;
+  quickFallback?: ErrorQuickFallbackOption | null;
 }) {
   const classified = useMemo(() => classifyTimelineError(text), [text]);
   const [detailOpen, setDetailOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [switchingFallback, setSwitchingFallback] = useState(false);
 
+  const showQuickFallback = classified.kind === 'rate_limit' && Boolean(quickFallback);
   const highlightModelSwitch =
-    classified.kind === 'invalid_model' || classified.kind === 'rate_limit';
+    !showQuickFallback && (classified.kind === 'invalid_model' || classified.kind === 'rate_limit');
 
   return (
     <div className="v3-error-card" role="alert">
@@ -1158,20 +1171,41 @@ export function ErrorRecoveryCard({
       </div>
 
       <div className="v3-error-card-actions">
+        {showQuickFallback && quickFallback && (
+          <button
+            type="button"
+            className="cc-mini-btn v3-error-primary-btn"
+            disabled={switchingFallback || retrying}
+            title={`通过 16k Portable Handoff 切换至 ${quickFallback.label} (${quickFallback.model}) 并继续执行`}
+            onClick={async () => {
+              setSwitchingFallback(true);
+              try {
+                await quickFallback.onSwitchAndContinue();
+              } finally {
+                setSwitchingFallback(false);
+              }
+            }}
+          >
+            {switchingFallback
+              ? `切换至 ${quickFallback.label} 中…`
+              : `切换至 ${quickFallback.label} 继续${quickFallback.remainingBadge ? `（${quickFallback.remainingBadge}）` : ''}`}
+          </button>
+        )}
         {onSwitchModel && (
           <button
             type="button"
             className={`cc-mini-btn ${highlightModelSwitch ? 'v3-error-primary-btn' : ''}`}
+            disabled={switchingFallback}
             onClick={onSwitchModel}
           >
-            切换模型
+            {showQuickFallback ? '选择其他模型' : '切换模型'}
           </button>
         )}
         {onRetry && (
           <button
             type="button"
-            className={`cc-mini-btn ${!highlightModelSwitch ? 'v3-error-primary-btn' : ''}`}
-            disabled={retrying}
+            className={`cc-mini-btn ${!showQuickFallback && !highlightModelSwitch ? 'v3-error-primary-btn' : ''}`}
+            disabled={retrying || switchingFallback}
             onClick={async () => {
               setRetrying(true);
               try {

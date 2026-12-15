@@ -98,7 +98,11 @@ import { formatPromptWithChips } from './composer/composerFormat';
 import { extractLatestContextUsage } from './composer/ContextUsageRing';
 import type { DockedQuestionDescriptor } from './composer/DockedQuestionTray';
 import type { ParallelModelChoice } from './composer/ModelPicker';
-import type { StructuredQuestionAnswerPayload } from './timeline/StructuredCards';
+import { selectHostQuotasByHarness } from '../../lib/quotaDisplay';
+import type {
+  ErrorQuickFallbackOption,
+  StructuredQuestionAnswerPayload,
+} from './timeline/StructuredCards';
 import {
   extractQuestionsFromApproval,
   formatCodexAsyncQuestionReply,
@@ -2345,6 +2349,143 @@ export function WorkbenchPage({
     hosts.find((h) => !h.revokedAt) ??
     null;
 
+  const quickFallbackOption = useMemo<ErrorQuickFallbackOption | null>(() => {
+    const activeHarness =
+      composerMode === 'task' && activeTask
+        ? activeTask.harness
+        : composerMode === 'external' && selectedExternal
+          ? selectedExternal.harness
+          : null;
+    const hostId =
+      composerMode === 'task' && activeTask
+        ? activeTask.hostId
+        : composerMode === 'external' && selectedExternal
+          ? selectedExternal.hostId
+          : activeHost?.id;
+    if (!activeHarness || !hostId) return null;
+
+    const targetHost = hosts.find((h) => h.id === hostId) ?? activeHost;
+    const quotaList = selectHostQuotasByHarness(quotas, hostId);
+    const quotaByHarness = new Map(quotaList.map((d) => [d.quota.harness, d]));
+    const labelMap: Record<HarnessKind, string> = {
+      antigravity: 'Antigravity',
+      droid: 'Droid',
+      codex: 'Codex',
+      claude: 'Claude Code',
+      dsh: 'DSH',
+      pty: 'Terminal',
+    };
+    const candidates: HarnessKind[] = ['antigravity', 'droid', 'codex', 'claude', 'dsh'];
+    type ScoredCand = {
+      harness: HarnessKind;
+      model: string;
+      effort: string;
+      remainingPct: number;
+      remainingBadge?: string;
+      priority: number;
+    };
+    const scored: ScoredCand[] = [];
+    candidates.forEach((h, idx) => {
+      if (h === activeHarness) return;
+      const cli = targetHost?.clis?.find((c) => c.kind === h);
+      if (cli && cli.installed === false) return;
+      const qDisp = quotaByHarness.get(h);
+      if (qDisp?.exhausted) return;
+      const cat = resolveHarnessModels(modelCatalogs, hostId, h);
+      if (!cat.installed && cli?.installed !== true) return;
+      const rem = qDisp?.effectiveRemainingPct ?? 50;
+      scored.push({
+        harness: h,
+        model: cat.defaultModel,
+        effort: cat.defaultEffort,
+        remainingPct: rem,
+        remainingBadge:
+          qDisp && qDisp.effectiveRemainingPct !== null ? qDisp.shortBadgeText : undefined,
+        priority: idx,
+      });
+    });
+    if (scored.length === 0) return null;
+    scored.sort((a, b) => {
+      if (b.remainingPct !== a.remainingPct) return b.remainingPct - a.remainingPct;
+      return a.priority - b.priority;
+    });
+    const best = scored[0]!;
+    return {
+      harness: best.harness,
+      label: labelMap[best.harness] ?? best.harness,
+      model: best.model,
+      effort: best.effort,
+      remainingBadge: best.remainingBadge,
+      onSwitchAndContinue: async () => {
+        const blocks = composerMode === 'task' ? taskTimelineBlocks : externalTimelineBlocks;
+        let lastUserPrompt = '';
+        for (let i = blocks.length - 1; i >= 0; i--) {
+          const b = blocks[i];
+          if (b?.type === 'message' && b.role === 'user' && b.text.trim()) {
+            lastUserPrompt = b.text.trim();
+            break;
+          }
+        }
+        setBusy(true);
+        setError(null);
+        try {
+          if (composerMode === 'task' && activeTask) {
+            if (lastUserPrompt) {
+              await tasksApi.sendMessage(activeTask.id, lastUserPrompt, undefined, {
+                targetHarness: best.harness,
+                targetModel: best.model || undefined,
+                targetEffort: best.effort || undefined,
+              });
+            } else {
+              await tasksApi.switchExecutor(activeTask.id, {
+                targetHarness: best.harness,
+                targetModel: best.model || undefined,
+                targetEffort: best.effort || undefined,
+                reason: '原执行器额度耗尽，一键切换继续执行',
+              });
+            }
+            showTransientNotice(
+              `已通过 16k Portable Handoff 切换至 ${labelMap[best.harness]} (${best.model}) 并继续执行`,
+            );
+            await onRefreshDetail();
+            await onRefreshWorkspace();
+          } else if (composerMode === 'external' && selectedExternal) {
+            await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
+              targetHarness: best.harness,
+              model: best.model || undefined,
+              effort: best.effort || undefined,
+              permissionLevel: resumePerm,
+              initialPrompt: lastUserPrompt || undefined,
+            });
+            showTransientNotice(
+              `已通过 16k Portable Handoff 将本地会话切换至 ${labelMap[best.harness]} (${best.model}) 并继续执行`,
+            );
+          }
+        } catch (err) {
+          setError(err instanceof Error ? err.message : '一键切换执行器失败');
+        } finally {
+          setBusy(false);
+        }
+      },
+    };
+  }, [
+    activeHost,
+    activeTask,
+    composerMode,
+    extPreview,
+    externalTimelineBlocks,
+    hosts,
+    modelCatalogs,
+    onRefreshDetail,
+    onRefreshWorkspace,
+    onTakeoverExternal,
+    quotas,
+    resumePerm,
+    selectedExternal,
+    showTransientNotice,
+    taskTimelineBlocks,
+  ]);
+
   // Derived active composer parameters across all 3 modes
   const currentHarness: HarnessKind =
     composerMode === 'task' && activeTask
@@ -3239,6 +3380,7 @@ export function WorkbenchPage({
                 onSendDirect={handleSendDirect}
                 onRetryLastTurn={handleRetryLastTurn}
                 onRequestModelSwitch={handleRequestModelSwitch}
+                quickFallback={quickFallbackOption}
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
                 activeDockedQuestionBlockId={activeDockedQuestion?.blockId ?? null}
@@ -3572,6 +3714,7 @@ export function WorkbenchPage({
                 onSendDirect={handleSendDirect}
                 onRetryLastTurn={handleRetryLastTurn}
                 onRequestModelSwitch={handleRequestModelSwitch}
+                quickFallback={quickFallbackOption}
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
                 activeDockedQuestionBlockId={activeDockedQuestion?.blockId ?? null}

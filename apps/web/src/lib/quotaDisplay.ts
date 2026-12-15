@@ -400,6 +400,13 @@ function resolveDisplayTargetLabel(q: QuotaStateItem): string {
   ) {
     return resolveCodexPlanLabel(typeof q.detail?.planType === 'string' ? q.detail.planType : null);
   }
+  if (q.harness === 'antigravity') {
+    if (lowKey === 'gemini-models') return 'Antigravity · Gemini 模型';
+    if (lowKey === 'claude-gpt-models') return 'Antigravity · Claude / GPT 模型';
+    if (typeof q.detail?.groupName === 'string' && q.detail.groupName.trim()) {
+      return `Antigravity · ${q.detail.groupName.trim()}`;
+    }
+  }
   return rawKey || q.harness;
 }
 
@@ -602,6 +609,17 @@ export function selectHostQuotasByHarness(
     }
     const curRem = disp.effectiveRemainingPct ?? 101;
     const prevRem = prev.effectiveRemainingPct ?? 101;
+    // Antigravity splits Gemini and Claude/GPT into independent quota pools: prefer an
+    // available (highest-remaining) pool so exhausting Gemini alone doesn't hide Claude/GPT quota.
+    if (q.harness === 'antigravity') {
+      if (
+        (!disp.exhausted && prev.exhausted) ||
+        (disp.exhausted === prev.exhausted && curRem > prevRem)
+      ) {
+        bestByHarness.set(q.harness, disp);
+      }
+      continue;
+    }
     if (
       (disp.exhausted && !prev.exhausted) ||
       (disp.exhausted === prev.exhausted && curRem < prevRem)
