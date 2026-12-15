@@ -319,10 +319,17 @@ export function ModelPicker({
     setHighlightIdx(0);
   }, [browsedHarness, browsedChannelId, query, effectiveChannelId, effectiveHarness, effectiveModel, filteredModels.length]);
 
+  const isBrowsingCurrentCtx =
+    (effectiveChannelId ?? null) === browsedChannelId && browsedHarness === effectiveHarness;
+
   const effortTargetModel = useMemo(() => {
+    if (isBrowsingCurrentCtx && effectiveModel) {
+      const activeMatch = browsedCatalog.models.find((m) => m.id === effectiveModel);
+      if (activeMatch) return activeMatch;
+    }
     if (filteredModels.length === 0) return null;
     return filteredModels[highlightIdx] ?? filteredModels[0] ?? null;
-  }, [filteredModels, highlightIdx]);
+  }, [isBrowsingCurrentCtx, effectiveModel, browsedCatalog.models, filteredModels, highlightIdx]);
 
   const effortOptions = useMemo(() => {
     if (!effortTargetModel) return [];
@@ -335,12 +342,7 @@ export function ModelPicker({
     if (draftEffort && effortOptions.includes(draftEffort)) {
       return draftEffort;
     }
-    if (
-      (effectiveChannelId ?? null) === browsedChannelId &&
-      browsedHarness === effectiveHarness &&
-      effectiveEffort &&
-      effortOptions.includes(effectiveEffort)
-    ) {
+    if (isBrowsingCurrentCtx && effectiveEffort && effortOptions.includes(effectiveEffort)) {
       return effectiveEffort;
     }
     if (effortTargetModel?.defaultEffort && effortOptions.includes(effortTargetModel.defaultEffort)) {
@@ -350,19 +352,14 @@ export function ModelPicker({
   }, [
     effortOptions,
     draftEffort,
-    effectiveChannelId,
-    browsedChannelId,
-    browsedHarness,
-    effectiveHarness,
+    isBrowsingCurrentCtx,
     effectiveEffort,
     effortTargetModel,
   ]);
 
   function handlePickEffort(nextEff: string) {
     setDraftEffort(nextEff);
-    const isCurrentCtx =
-      (effectiveChannelId ?? null) === browsedChannelId && browsedHarness === effectiveHarness;
-    if (isCurrentCtx && (!effortTargetModel || effortTargetModel.id === effectiveModel)) {
+    if (isBrowsingCurrentCtx) {
       onChangeEffort?.(nextEff);
     }
   }

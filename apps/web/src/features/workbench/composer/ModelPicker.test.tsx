@@ -198,6 +198,12 @@ describe('ModelPicker cross-harness selection in external Codex sessions', () =>
                   defaultEffort: 'high',
                   isDefault: true,
                 },
+                {
+                  id: 'gpt-6.1-sol',
+                  displayName: 'GPT-6.1 Sol',
+                  efforts: ['low', 'medium'],
+                  defaultEffort: 'medium',
+                },
               ],
               defaultModel: 'gpt-6.2-sol',
               defaultEffort: 'high',
@@ -237,7 +243,12 @@ describe('ModelPicker cross-harness selection in external Codex sessions', () =>
       );
     });
 
-    // 1. Clicking Effort pill on current model updates effort immediately without closing popover
+    // 1. Highlighting another row (e.g. pointer hover / ArrowDown on the way to Effort bar)
+    //    must keep Effort anchored to the active model and update effort immediately on click.
+    const searchInput = container.querySelector('.v3-model-search-input') as HTMLInputElement;
+    act(() => {
+      searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
     const codexPills = Array.from(container.querySelectorAll('.v3-model-effort-pill')) as HTMLButtonElement[];
     expect(codexPills.map((p) => p.textContent?.trim())).toEqual(['Low', 'Med', 'High', 'XHigh']);
     act(() => {

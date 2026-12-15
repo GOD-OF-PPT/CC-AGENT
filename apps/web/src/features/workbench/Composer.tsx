@@ -1646,39 +1646,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const isCompactBar = barWidth < 880;
   const isNarrowBar = barWidth < 560;
   const moveCtxRingToOverflow = (isNarrowBar && isRunning) || barWidth < 360;
-  const toolsInOverflow =
-    isMobileTouch || isNarrowBar || (composerMode === 'new' ? barWidth < 680 : barWidth < 580);
   const isMultiParallel = composerMode === 'new' && parallelChoices.length > 1;
   const showBaseBranch =
     composerMode === 'new' &&
     Boolean(activeProjectId) &&
     (draftMode === 'worktree' || isMultiParallel) &&
     Boolean(onChangeDraftBaseBranch);
+  const toolsInOverflow =
+    isMobileTouch ||
+    isNarrowBar ||
+    (composerMode === 'new'
+      ? showBaseBranch
+        ? barWidth < 690
+        : barWidth < 600
+      : isRunning
+        ? barWidth < 640
+        : barWidth < 520);
 
   const secondaryControls = (
     <>
-      {/* Live Effort Selector */}
-      <select
-        className="cc-inline-select"
-        value={effectiveEffort}
-        aria-label="切换推理强度"
-        onChange={(e) => {
-          const nextEffort = e.target.value;
-          if (pendingCrossHarness) {
-            setPendingEffort(nextEffort);
-          } else {
-            onChangeEffort(nextEffort);
-          }
-        }}
-      >
-        {supportedEfforts.map((eff) => (
-          <option key={eff} value={eff}>
-            {EFFORT_LABELS[eff] ?? `推理 · ${eff}`}
-          </option>
-        ))}
-      </select>
-
-      {/* Capability-Driven Permission Selector */}
+      {/* Capability-Driven Permission Selector (Effort lives inside ModelPicker) */}
       <select
         className="cc-inline-select"
         value={currentPerm}

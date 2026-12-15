@@ -1933,7 +1933,7 @@ pre,
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .cc-composer-chip {
@@ -7443,7 +7443,7 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   left: 0;
   bottom: calc(100% + 6px);
   z-index: 60;
-  width: min(460px, calc(100vw - 24px));
+  width: min(492px, calc(100vw - 24px));
   max-width: calc(100vw - 24px);
   border-radius: var(--radius-md);
   border: 1px solid var(--line-strong);
@@ -15508,7 +15508,7 @@ html[data-kb-open='1'] .v3-branch-popover.is-mobile-sheet {
    Custom Model Channels Panel & ModelPicker Independent Channel Rail
    ========================================================================== */
 .v3-model-rail {
-  width: 146px;
+  width: 164px;
 }
 
 .v3-model-rail-name {
