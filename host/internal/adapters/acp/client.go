@@ -29,7 +29,7 @@ type Config struct {
 	Model                 string
 	ModelNormalizer       func(model, effort string) string
 	ArgsForModel          func(model string) []string
-	PrepareReload         func(model string, ch *protocol.RuntimeChannelConfig) (effectiveModel string, args []string, env rpc.EnvOverrides, cleanup func(), err error)
+	PrepareReload         func(model, effort string, ch *protocol.RuntimeChannelConfig) (effectiveModel string, args []string, env rpc.EnvOverrides, cleanup func(), err error)
 	UseSessionResume      bool
 	UseConfigOptions      bool
 	SyncMCPConnect        bool
@@ -648,7 +648,7 @@ func (s *Session) reloadForModelLocked() error {
 	env := s.cfg.Env
 	var nextCleanup func()
 	if s.cfg.PrepareReload != nil {
-		effM, prepArgs, prepEnv, prepCleanup, prepErr := s.cfg.PrepareReload(s.model, s.params.Channel)
+		effM, prepArgs, prepEnv, prepCleanup, prepErr := s.cfg.PrepareReload(s.model, s.effort, s.params.Channel)
 		if prepErr != nil {
 			return prepErr
 		}
@@ -1102,8 +1102,12 @@ func (s *Session) SetModelWithChannel(model, effort string, ch *protocol.Runtime
 	}
 	if effort != "" && effort != s.effort {
 		s.effort = effort
-		if s.acpSessionID != "" && len(s.configOptions) > 0 {
-			s.configDirty = true
+		if s.acpSessionID != "" {
+			if len(s.configOptions) > 0 {
+				s.configDirty = true
+			} else if s.cfg.PrepareReload != nil {
+				s.reloadOnNextTurn = true
+			}
 		}
 	}
 	s.mu.Unlock()

@@ -38,6 +38,7 @@ func DefaultEnv() []string {
 		}
 		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
 			extras = append(extras,
+				filepath.Join(localApp, "agy", "bin"),
 				filepath.Join(localApp, "Programs", "Antigravity", "bin"),
 				filepath.Join(localApp, "Programs", "Antigravity", "resources", "app", "bin"),
 				filepath.Join(localApp, "Antigravity", "bin"),
@@ -161,18 +162,89 @@ func resolveNewestDroidBinary() (string, error) {
 		exeName = "droid.exe"
 	}
 	var rawCandidates []string
+	appendBin := func(dir string) {
+		d := strings.TrimSpace(dir)
+		if d == "" {
+			return
+		}
+		if runtime.GOOS == "windows" {
+			rawCandidates = append(rawCandidates,
+				filepath.Join(d, "droid.exe"),
+				filepath.Join(d, "droid.cmd"),
+			)
+		} else {
+			rawCandidates = append(rawCandidates, filepath.Join(d, "droid"))
+		}
+	}
+
 	if home != "" {
 		rawCandidates = append(rawCandidates,
 			filepath.Join(home, ".local", "bin", exeName),
 			filepath.Join(home, ".factory", "bin", exeName),
+			filepath.Join(home, "bin", exeName),
 		)
+		if matches, err := filepath.Glob(filepath.Join(home, ".factory", "versions", "*", exeName)); err == nil {
+			rawCandidates = append(rawCandidates, matches...)
+		}
+	}
+	// Check ALL directories in current PATH and Windows Registry PATH so an older
+	// droid.exe earlier in PATH (e.g. C:\Users\<user>\bin\droid.exe v0.188.0) cannot
+	// shadow a newer droid.exe installed later in PATH or in Factory Desktop.
+	for _, dir := range strings.Split(os.Getenv("PATH"), string(os.PathListSeparator)) {
+		appendBin(dir)
+	}
+	for _, dir := range freshSystemPathDirs() {
+		appendBin(dir)
 	}
 	if runtime.GOOS == "windows" {
 		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
 			rawCandidates = append(rawCandidates,
 				filepath.Join(localApp, "Programs", "Factory", "resources", "bin", "droid.exe"),
 				filepath.Join(localApp, "Programs", "factory", "resources", "bin", "droid.exe"),
+				filepath.Join(localApp, "Programs", "Factory", "bin", "droid.exe"),
+				filepath.Join(localApp, "Programs", "Droid", "resources", "bin", "droid.exe"),
+				filepath.Join(localApp, "Programs", "Droid", "bin", "droid.exe"),
 				filepath.Join(localApp, "Factory", "bin", "droid.exe"),
+				filepath.Join(localApp, "Factory", "resources", "bin", "droid.exe"),
+				filepath.Join(localApp, "Droid", "bin", "droid.exe"),
+				filepath.Join(localApp, "droid", "bin", "droid.exe"),
+				filepath.Join(localApp, "Microsoft", "WinGet", "Links", "droid.exe"),
+			)
+			for _, pattern := range []string{
+				filepath.Join(localApp, "Factory", "app-*", "resources", "bin", "droid.exe"),
+				filepath.Join(localApp, "Programs", "Factory", "resources", "app*", "*", "droid.exe"),
+				filepath.Join(localApp, "Droid", "app-*", "resources", "bin", "droid.exe"),
+			} {
+				if matches, err := filepath.Glob(pattern); err == nil {
+					rawCandidates = append(rawCandidates, matches...)
+				}
+			}
+		}
+		for _, envKey := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
+			if pf := strings.TrimSpace(os.Getenv(envKey)); pf != "" {
+				rawCandidates = append(rawCandidates,
+					filepath.Join(pf, "Factory", "resources", "bin", "droid.exe"),
+					filepath.Join(pf, "Factory", "bin", "droid.exe"),
+					filepath.Join(pf, "Droid", "resources", "bin", "droid.exe"),
+					filepath.Join(pf, "Droid", "bin", "droid.exe"),
+				)
+			}
+		}
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			appendBin(filepath.Join(appData, "npm"))
+		}
+		if home != "" {
+			appendBin(filepath.Join(home, "scoop", "shims"))
+		}
+	} else {
+		rawCandidates = append(rawCandidates,
+			"/Applications/Factory.app/Contents/Resources/bin/droid",
+			"/opt/homebrew/bin/droid",
+			"/usr/local/bin/droid",
+		)
+		if home != "" {
+			rawCandidates = append(rawCandidates,
+				filepath.Join(home, "Applications", "Factory.app", "Contents", "Resources", "bin", "droid"),
 			)
 		}
 	}
@@ -363,6 +435,7 @@ func resolveAgyBinary() (string, error) {
 		}
 		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
 			dirs = append(dirs,
+				filepath.Join(localApp, "agy", "bin"),
 				filepath.Join(localApp, "Programs", "Antigravity", "bin"),
 				filepath.Join(localApp, "Programs", "Antigravity", "resources", "app", "bin"),
 				filepath.Join(localApp, "Programs", "Antigravity"),

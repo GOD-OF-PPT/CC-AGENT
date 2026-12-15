@@ -151,4 +151,123 @@ describe('ModelPicker cross-harness selection in external Codex sessions', () =>
       root.unmount();
     });
   });
+
+  it('renders inline Effort selector inside ModelPicker and applies chosen effort for Droid models', () => {
+    const onOpenChange = vi.fn();
+    const onSelectModel = vi.fn();
+    const onChangeEffort = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const now = new Date().toISOString();
+    act(() => {
+      root.render(
+        <ModelPicker
+          open={true}
+          onOpenChange={onOpenChange}
+          composerMode="task"
+          activeHost={{
+            id: 'h1',
+            name: 'WinHost',
+            os: 'windows',
+            arch: 'amd64',
+            version: '0.4.10',
+            online: true,
+            lastSeenAt: now,
+            lastAckSeq: 1,
+            metrics: {},
+            clis: [
+              { kind: 'codex', installed: true, version: '0.162.1' },
+              { kind: 'droid', installed: true, version: '0.228.0' },
+            ],
+            cloneRoot: 'E:\\githome',
+            revokedAt: null,
+            createdAt: now,
+          }}
+          modelCatalogs={[
+            {
+              hostId: 'h1',
+              harness: 'codex',
+              installed: true,
+              models: [
+                {
+                  id: 'gpt-6.2-sol',
+                  displayName: 'GPT-6.2 Sol',
+                  efforts: ['low', 'medium', 'high', 'xhigh'],
+                  defaultEffort: 'high',
+                  isDefault: true,
+                },
+              ],
+              defaultModel: 'gpt-6.2-sol',
+              defaultEffort: 'high',
+              source: 'live_rpc',
+              probedAt: now,
+              updatedAt: now,
+            },
+            {
+              hostId: 'h1',
+              harness: 'droid',
+              installed: true,
+              models: [
+                {
+                  id: 'gpt-6.2-sol',
+                  displayName: 'GPT-6.2 Sol',
+                  efforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+                  defaultEffort: 'high',
+                  isDefault: true,
+                },
+              ],
+              defaultModel: 'gpt-6.2-sol',
+              defaultEffort: 'high',
+              source: 'live_rpc',
+              probedAt: now,
+              updatedAt: now,
+            },
+          ]}
+          effectiveHarness="codex"
+          effectiveModel="gpt-6.2-sol"
+          effectiveEffort="high"
+          pendingCrossHarness={false}
+          parallelChoices={[]}
+          onChangeParallelChoices={vi.fn()}
+          onSelectModel={onSelectModel}
+          onChangeEffort={onChangeEffort}
+        />,
+      );
+    });
+
+    // 1. Clicking Effort pill on current model updates effort immediately without closing popover
+    const codexPills = Array.from(container.querySelectorAll('.v3-model-effort-pill')) as HTMLButtonElement[];
+    expect(codexPills.map((p) => p.textContent?.trim())).toEqual(['Low', 'Med', 'High', 'XHigh']);
+    act(() => {
+      codexPills.find((p) => p.textContent?.trim() === 'XHigh')!.click();
+    });
+    expect(onChangeEffort).toHaveBeenCalledWith('xhigh');
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+
+    // 2. Switch rail to Droid, pick Max effort, then click GPT-6.2 Sol -> passes 'max'
+    const droidTab = Array.from(container.querySelectorAll('.v3-model-rail-btn')).find((b) =>
+      b.textContent?.includes('Droid'),
+    ) as HTMLButtonElement;
+    act(() => {
+      droidTab.click();
+    });
+    const droidPills = Array.from(container.querySelectorAll('.v3-model-effort-pill')) as HTMLButtonElement[];
+    expect(droidPills.map((p) => p.textContent?.trim())).toEqual(['Off', 'Low', 'Med', 'High', 'XHigh', 'Max']);
+    act(() => {
+      droidPills.find((p) => p.textContent?.trim() === 'Max')!.click();
+    });
+
+    const droidRow = container.querySelector('.v3-model-row') as HTMLButtonElement;
+    act(() => {
+      droidRow.click();
+    });
+    expect(onSelectModel).toHaveBeenCalledWith('droid', 'gpt-6.2-sol', 'max');
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+
+    act(() => {
+      root.unmount();
+    });
+  });
 });

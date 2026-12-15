@@ -49,6 +49,26 @@ func isInvalidModelErr(err error) bool {
 		strings.Contains(low, "available built-in models:")
 }
 
+func normalizeDroidEffort(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "off", "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return strings.ToLower(strings.TrimSpace(effort))
+	default:
+		return ""
+	}
+}
+
+func isInvalidEffortErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "reasoning effort") ||
+		strings.Contains(low, "reasoning-effort") ||
+		strings.Contains(low, "invalid effort") ||
+		strings.Contains(low, "unsupported effort")
+}
+
 func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams, cb adapters.SessionCallbacks) (adapters.SessionHandle, error) {
 	bin, err := rpc.ResolveBinary("CC_BIN_DROID", "droid")
 	if err != nil {
@@ -58,12 +78,17 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	if params.Channel == nil {
 		model = NormalizeModel(params.Model)
 	}
-	buildDroidLaunch := func(nextM string, ch *protocol.RuntimeChannelConfig) (string, []string, rpc.EnvOverrides, func(), error) {
+	effort := normalizeDroidEffort(params.Effort)
+	buildDroidLaunch := func(nextM, nextEff string, ch *protocol.RuntimeChannelConfig) (string, []string, rpc.EnvOverrides, func(), error) {
+		eff := normalizeDroidEffort(nextEff)
 		if ch == nil {
 			norm := NormalizeModel(nextM)
 			args := []string{"exec", "--output-format", "acp"}
 			if norm != "" {
 				args = append(args, "-m", norm)
+			}
+			if eff != "" {
+				args = append(args, "-r", eff)
 			}
 			return norm, args, rpc.EnvOverrides{}, nil, nil
 		}
@@ -76,11 +101,14 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		if launch.EffectiveModel != "" {
 			args = append(args, "-m", launch.EffectiveModel)
 		}
+		if eff != "" {
+			args = append(args, "-r", eff)
+		}
 		return launch.EffectiveModel, args, launch.Env, func() { _ = launch.Close() }, nil
 	}
 
-	startWithModel := func(m string) (adapters.SessionHandle, error) {
-		effM, args, env, cleanup, prepErr := buildDroidLaunch(m, params.Channel)
+	startWith := func(m, eff string) (adapters.SessionHandle, error) {
+		effM, args, env, cleanup, prepErr := buildDroidLaunch(m, eff, params.Channel)
 		if prepErr != nil {
 			return nil, prepErr
 		}
@@ -106,12 +134,23 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		}, params, cb)
 	}
 
-	handle, err := startWithModel(model)
+	handle, err := startWith(model, effort)
+	if err != nil && effort != "" && isInvalidEffortErr(err) {
+		// Retry without -r if the target model or older droid binary rejects the requested effort level.
+		if retryHandle, retryErr := startWith(model, ""); retryErr == nil {
+			return retryHandle, nil
+		}
+	}
 	if err != nil && params.Channel == nil && model != "" && isInvalidModelErr(err) {
 		// Older droid CLIs (e.g. v0.188.0) reject newer model IDs like claude-opus-5-5;
 		// retry once without -m so droid uses the session's or local default supported model.
-		if retryHandle, retryErr := startWithModel(""); retryErr == nil {
+		if retryHandle, retryErr := startWith("", effort); retryErr == nil {
 			return retryHandle, nil
+		}
+		if effort != "" {
+			if retryHandle, retryErr := startWith("", ""); retryErr == nil {
+				return retryHandle, nil
+			}
 		}
 	}
 	return handle, err
@@ -292,9 +331,44 @@ func listModelsFromHelp(ctx context.Context, cwd, bin string) ([]adapters.ModelI
 	return models, nil
 }
 
-// ListModels queries Factory Droid built-in models via `droid exec --help` first
-// (read-only, avoiding creating empty "New Session" probe transcripts in ~/.factory/sessions),
-// falling back to stream-jsonrpc if `--help` yields no models, while strictly skipping user custom:* entries.
+// cleanupDroidProbeSession removes the empty probe transcript created by `droid.initialize_session`
+// during live `droid.list_models` discovery so ~/.factory/sessions stays spotless.
+func cleanupDroidProbeSession(sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" || strings.ContainsAny(sid, `/\`) || strings.Contains(sid, "..") {
+		return
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	pattern := filepath.Join(home, ".factory", "sessions", "*", sid+".jsonl")
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return
+	}
+	for _, jsonlPath := range matches {
+		// Guard: only remove genuinely empty probe files (small and containing zero user turns).
+		fi, serr := os.Stat(jsonlPath)
+		if serr != nil || fi.Size() > 8192 {
+			continue
+		}
+		raw, rerr := os.ReadFile(jsonlPath)
+		if rerr != nil {
+			continue
+		}
+		if strings.Contains(string(raw), `"role":"user"`) || strings.Contains(string(raw), `"role": "user"`) {
+			continue
+		}
+		_ = os.Remove(jsonlPath)
+		_ = os.Remove(strings.TrimSuffix(jsonlPath, ".jsonl") + ".settings.json")
+	}
+}
+
+// ListModels queries Factory Droid's live `droid.list_models` RPC first (which includes server-synced
+// models such as GPT-6.2 Sol / GPT-6.2 Astra / GPT-6 Sol that static `droid exec --help` omits),
+// immediately cleaning up the empty probe transcript file, and falls back to `droid exec --help`
+// if RPC discovery is unavailable.
 func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelInfo, error) {
 	bin, err := rpc.ResolveBinary("CC_BIN_DROID", "droid")
 	if err != nil {
@@ -303,10 +377,10 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 	pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	if helpModels, helpErr := listModelsFromHelp(pCtx, cwd, bin); helpErr == nil && len(helpModels) > 0 {
-		return helpModels, nil
+	if rpcModels, rpcErr := a.listModelsViaRPC(pCtx, cwd, bin); rpcErr == nil && len(rpcModels) > 0 {
+		return rpcModels, nil
 	}
-	return a.listModelsViaRPC(pCtx, cwd, bin)
+	return listModelsFromHelp(pCtx, cwd, bin)
 }
 
 func (a *Adapter) listModelsViaRPC(pCtx context.Context, cwd, bin string) ([]adapters.ModelInfo, error) {
@@ -314,13 +388,27 @@ func (a *Adapter) listModelsViaRPC(pCtx context.Context, cwd, bin string) ([]ada
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = proc.Close() }()
+	var probeSessionID string
+	defer func() {
+		_ = proc.Close()
+		cleanupDroidProbeSession(probeSessionID)
+	}()
 
-	if _, err := proc.CallFactory(pCtx, "droid.initialize_session", map[string]any{
+	initResp, err := proc.CallFactory(pCtx, "droid.initialize_session", map[string]any{
 		"machineId": "cc-agent-host",
 		"cwd":       cwd,
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
+	}
+	var initMeta struct {
+		SessionID string `json:"sessionId"`
+		Settings  struct {
+			ModelID string `json:"modelId"`
+		} `json:"settings"`
+	}
+	if json.Unmarshal(initResp.Result, &initMeta) == nil {
+		probeSessionID = strings.TrimSpace(initMeta.SessionID)
 	}
 
 	resp, err := proc.CallFactory(pCtx, "droid.list_models", map[string]any{})
@@ -336,25 +424,48 @@ func (a *Adapter) listModelsViaRPC(pCtx context.Context, cwd, bin string) ([]ada
 			SupportedReasoning     []string `json:"supportedReasoningEfforts"`
 			DefaultReasoningEffort string   `json:"defaultReasoningEffort"`
 			IsCustom               bool     `json:"isCustom"`
+			Deprecated             bool     `json:"deprecated"`
 		} `json:"models"`
 	}
 	_ = json.Unmarshal(resp.Result, &data)
 	defaultModel := readDroidDefaultModel()
+	if defaultModel == "" {
+		cand := strings.TrimSpace(initMeta.Settings.ModelID)
+		if cand != "" && !strings.HasPrefix(strings.ToLower(cand), "custom:") {
+			defaultModel = cand
+		}
+	}
 	out := make([]adapters.ModelInfo, 0, len(data.Models))
 	for _, m := range data.Models {
-		id := m.ModelID
+		id := strings.TrimSpace(m.ModelID)
 		if id == "" {
-			id = m.ID
+			id = strings.TrimSpace(m.ID)
 		}
-		if m.IsCustom || strings.HasPrefix(m.ID, "custom:") || strings.HasPrefix(id, "custom:") {
+		if id == "" || m.IsCustom || m.Deprecated || strings.HasPrefix(strings.ToLower(m.ID), "custom:") || strings.HasPrefix(strings.ToLower(id), "custom:") {
 			continue
+		}
+		effs := m.SupportedReasoning
+		if len(effs) == 0 {
+			effs = []string{"low", "medium", "high"}
+		}
+		defEff := strings.TrimSpace(m.DefaultReasoningEffort)
+		if defEff == "" {
+			defEff = "high"
+		}
+		disp := strings.TrimSpace(m.DisplayName)
+		if disp == "" {
+			disp = id
+		}
+		prov := strings.TrimSpace(m.ModelProvider)
+		if prov == "" {
+			prov = inferDroidProvider(id)
 		}
 		out = append(out, adapters.ModelInfo{
 			ID:                 id,
-			DisplayName:        m.DisplayName,
-			Provider:           m.ModelProvider,
-			Efforts:            m.SupportedReasoning,
-			DefaultEffort:      m.DefaultReasoningEffort,
+			DisplayName:        disp,
+			Provider:           prov,
+			Efforts:            effs,
+			DefaultEffort:      defEff,
 			SupportsImageInput: true,
 			IsDefault:          defaultModel != "" && strings.EqualFold(id, defaultModel),
 		})

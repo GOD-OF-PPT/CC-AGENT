@@ -2622,6 +2622,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             parallelChoices={parallelChoices}
             onChangeParallelChoices={(next) => onChangeParallelChoices?.(next)}
             onSelectModel={handleModelPickerSelect}
+            onChangeEffort={(nextEffort) => {
+              if (pendingCrossHarness) {
+                setPendingEffort(nextEffort);
+              } else {
+                onChangeEffort(nextEffort);
+              }
+            }}
           />
 
           {!(isNarrowBar || isMobileTouch) && secondaryControls}

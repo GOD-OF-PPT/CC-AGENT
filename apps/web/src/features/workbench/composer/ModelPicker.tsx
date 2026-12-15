@@ -52,6 +52,18 @@ const HARNESS_SHORT: Record<HarnessKind, string> = {
   pty: 'Terminal',
 };
 
+const EFFORT_SHORT_LABELS: Record<string, string> = {
+  off: 'Off',
+  none: 'Off',
+  minimal: 'Min',
+  low: 'Low',
+  medium: 'Med',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+  ultra: 'Ultra',
+};
+
 export interface ModelPickerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -77,6 +89,7 @@ export interface ModelPickerProps {
     defaultEffort: string,
     channelId?: string | null,
   ) => void;
+  onChangeEffort?: (nextEffort: string) => void;
 }
 
 export function ModelPicker({
@@ -99,6 +112,7 @@ export function ModelPicker({
   parallelChoices,
   onChangeParallelChoices,
   onSelectModel,
+  onChangeEffort,
 }: ModelPickerProps) {
   const [browsedTarget, setBrowsedTarget] = useState<BrowsedTarget>(() =>
     effectiveChannelId
@@ -111,6 +125,7 @@ export function ModelPicker({
   const [channelProbing, setChannelProbing] = useState(false);
   const [query, setQuery] = useState('');
   const [highlightIdx, setHighlightIdx] = useState(0);
+  const [draftEffort, setDraftEffort] = useState(effectiveEffort);
   const [touchMultiMode, setTouchMultiMode] = useState(false);
   const isMobileSheet = useIsMobileTouch(860);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -158,6 +173,7 @@ export function ModelPicker({
     }
     setQuery('');
     setHighlightIdx(0);
+    setDraftEffort(effectiveEffort);
 
     if (isFinePointerDevice() && !isMobileSheet) {
       const timer = window.setTimeout(() => {
@@ -222,7 +238,7 @@ export function ModelPicker({
 
     const detachPopover = attachTouchScrollGuard(popoverEl, {
       verticalScrollSelectors: ['.v3-model-list'],
-      horizontalScrollSelectors: ['.v3-model-rail'],
+      horizontalScrollSelectors: ['.v3-model-rail', '.v3-model-effort-pills'],
     });
     const detachBackdrop = backdropEl ? attachBackdropTouchLock(backdropEl) : undefined;
     return () => {
@@ -287,12 +303,76 @@ export function ModelPicker({
   }, [browsedCatalog.models, query]);
 
   useEffect(() => {
+    setDraftEffort(effectiveEffort);
+  }, [effectiveEffort]);
+
+  useEffect(() => {
+    const isCurrentCtx =
+      (effectiveChannelId ?? null) === browsedChannelId && browsedHarness === effectiveHarness;
+    if (isCurrentCtx && effectiveModel) {
+      const idx = filteredModels.findIndex((m) => m.id === effectiveModel);
+      if (idx >= 0) {
+        setHighlightIdx(idx);
+        return;
+      }
+    }
     setHighlightIdx(0);
-  }, [browsedHarness, browsedChannelId, query]);
+  }, [browsedHarness, browsedChannelId, query, effectiveChannelId, effectiveHarness, effectiveModel, filteredModels.length]);
+
+  const effortTargetModel = useMemo(() => {
+    if (filteredModels.length === 0) return null;
+    return filteredModels[highlightIdx] ?? filteredModels[0] ?? null;
+  }, [filteredModels, highlightIdx]);
+
+  const effortOptions = useMemo(() => {
+    if (!effortTargetModel) return [];
+    const list = browsedCatalog.effortsForModel(effortTargetModel.id);
+    return list.filter((e) => e && e.trim().length > 0);
+  }, [browsedCatalog, effortTargetModel]);
+
+  const activeDraftEffort = useMemo(() => {
+    if (effortOptions.length === 0) return '';
+    if (draftEffort && effortOptions.includes(draftEffort)) {
+      return draftEffort;
+    }
+    if (
+      (effectiveChannelId ?? null) === browsedChannelId &&
+      browsedHarness === effectiveHarness &&
+      effectiveEffort &&
+      effortOptions.includes(effectiveEffort)
+    ) {
+      return effectiveEffort;
+    }
+    if (effortTargetModel?.defaultEffort && effortOptions.includes(effortTargetModel.defaultEffort)) {
+      return effortTargetModel.defaultEffort;
+    }
+    return effortOptions[effortOptions.length - 1] ?? '';
+  }, [
+    effortOptions,
+    draftEffort,
+    effectiveChannelId,
+    browsedChannelId,
+    browsedHarness,
+    effectiveHarness,
+    effectiveEffort,
+    effortTargetModel,
+  ]);
+
+  function handlePickEffort(nextEff: string) {
+    setDraftEffort(nextEff);
+    const isCurrentCtx =
+      (effectiveChannelId ?? null) === browsedChannelId && browsedHarness === effectiveHarness;
+    if (isCurrentCtx && (!effortTargetModel || effortTargetModel.id === effectiveModel)) {
+      onChangeEffort?.(nextEff);
+    }
+  }
 
   function resolveEffortFor(modelId: string): string {
     const efforts = browsedCatalog.effortsForModel(modelId);
     const meta = browsedCatalog.models.find((x) => x.id === modelId);
+    if (draftEffort && efforts.includes(draftEffort)) {
+      return draftEffort;
+    }
     if (
       (effectiveChannelId ?? null) === browsedChannelId &&
       browsedHarness === effectiveHarness &&
@@ -707,6 +787,32 @@ export function ModelPicker({
               })
             )}
           </div>
+
+          {effortOptions.length > 1 && (
+            <div className="v3-model-effort-bar" role="radiogroup" aria-label="推理强度 (Effort)">
+              <span className="v3-model-effort-label">
+                <SignalBarsIcon level={getEffortSignalLevel(activeDraftEffort)} size={11} />
+                <span>Effort</span>
+              </span>
+              <div className="v3-model-effort-pills">
+                {effortOptions.map((eff) => {
+                  const selected = eff === activeDraftEffort;
+                  return (
+                    <button
+                      key={eff}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`v3-model-effort-pill mono ${selected ? 'active' : ''}`}
+                      onClick={() => handlePickEffort(eff)}
+                    >
+                      {EFFORT_SHORT_LABELS[eff] ?? eff}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="v3-model-footer">
             <span className="v3-model-footer-hint">

@@ -100,7 +100,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 
 	permMode := dshPermissionMode(params.PermissionLevel)
 
-	buildLaunch := func(nextModel string, ch *protocol.RuntimeChannelConfig) (string, []string, rpc.EnvOverrides, func(), error) {
+	buildLaunch := func(nextModel, _ string, ch *protocol.RuntimeChannelConfig) (string, []string, rpc.EnvOverrides, func(), error) {
 		env := rpc.EnvOverrides{
 			Set: map[string]string{
 				"DSH_PERMISSION_MODE": permMode,
@@ -137,7 +137,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		return trimmed, args, env, cleanup, nil
 	}
 
-	effModel, args, env, cleanup, prepErr := buildLaunch(params.Model, params.Channel)
+	effModel, args, env, cleanup, prepErr := buildLaunch(params.Model, params.Effort, params.Channel)
 	if prepErr != nil {
 		return nil, prepErr
 	}
