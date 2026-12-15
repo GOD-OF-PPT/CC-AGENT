@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import {
   createWSFrame,
+  type ArtifactReadCommand,
+  type ArtifactWriteCommand,
   type AttachmentPayload,
   type ComposerChipPayload,
   type GitCheckpointCaptureCommand,
@@ -32,8 +34,14 @@ import { and, asc, desc, eq, gt, inArray, isNull, ne } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { ModelChannelService } from '../channels/service.js';
 import {
+  buildTaskProgressLedger,
+  LEDGER_FILE_PATH,
+  LEDGER_REL_PATH,
+} from '../context/ledger.js';
+import {
   buildDynamicPortableHandoff,
   convertImportedMessagesToHandoffEvents,
+  upsertTaskLedgerArtifact,
 } from '../context/service.js';
 import { resolveLiveHarnessModel } from '../teams/routes.js';
 import type { AppDb } from '../db/index.js';
@@ -2206,56 +2214,121 @@ export class SessionService {
       };
     }
 
+    const normalizedLiveEvents = recentEvents.map((e) => ({
+      id: e.id,
+      seq: Number(e.seq),
+      sessionId: e.sessionId,
+      eventType: e.eventType,
+      payloadJson: e.payloadJson,
+      createdAt: e.createdAt,
+    }));
+    const diffFiles = Array.isArray(diffSummary.files)
+      ? (diffSummary.files as Array<{ path?: string; additions?: number; deletions?: number }>)
+      : [];
+
+    const [taskSwitches, existingLedgerArt, existingLedgerDisk] = await Promise.all([
+      this.db
+        .select()
+        .from(executorSwitches)
+        .where(eq(executorSwitches.taskId, task.id))
+        .orderBy(asc(executorSwitches.createdAt)),
+      this.db
+        .select()
+        .from(artifacts)
+        .where(and(eq(artifacts.taskId, task.id), eq(artifacts.kind, 'ledger')))
+        .orderBy(desc(artifacts.createdAt))
+        .limit(1),
+      this.hub
+        .requestHost<{ exists?: boolean; content?: string }>(
+          task.hostId,
+          createWSFrame<ArtifactReadCommand>('git.artifact.read', {
+            worktreePath: task.worktreePath,
+            relPath: LEDGER_REL_PATH,
+            asBase64: false,
+          }),
+          6_000,
+        )
+        .catch(() => null),
+    ]);
+
+    const ledger = buildTaskProgressLedger({
+      task,
+      events: normalizedLiveEvents,
+      importedEvents,
+      priorSessions,
+      switches: taskSwitches,
+      diffFiles,
+      existingLedgerMarkdown:
+        (existingLedgerDisk?.exists && existingLedgerDisk.content ? existingLedgerDisk.content : null) ??
+        existingLedgerArt[0]?.contentText ??
+        null,
+      trigger: 'executor_switch',
+    });
+
     const handoff = buildDynamicPortableHandoff({
       task,
       fromHarness: task.harness,
       toHarness: opts.targetHarness,
       targetModel: nextModel,
       targetContextWindowTokens: opts.targetContextWindowTokens,
-      events: recentEvents.map((e) => ({
-        id: e.id,
-        seq: Number(e.seq),
-        sessionId: e.sessionId,
-        eventType: e.eventType,
-        payloadJson: e.payloadJson,
-        createdAt: e.createdAt,
-      })),
+      events: normalizedLiveEvents,
       importedEvents,
       priorSessions: effectiveForceFresh ? [] : priorSessions,
-      diffFiles: Array.isArray(diffSummary.files)
-        ? (diffSummary.files as Array<{ path?: string; additions?: number; deletions?: number }>)
-        : [],
+      diffFiles,
+      ledgerPath: LEDGER_FILE_PATH,
       reason,
       followUpPrompt: followUp,
     });
     const handoffMarkdown = handoff.markdown;
 
-    let handoffPath = '';
-    try {
-      const writeRes = await this.hub.requestHost<{ path: string }>(
-        task.hostId,
-        createWSFrame<WriteHandoffCommand>('git.write_handoff', {
-          worktreePath: task.worktreePath,
-          content: handoffMarkdown,
-        }),
-      );
-      handoffPath = writeRes.path;
-    } catch {
-      handoffPath = '';
-    }
+    const [handoffWriteRes, ledgerWriteRes] = await Promise.all([
+      this.hub
+        .requestHost<{ path: string }>(
+          task.hostId,
+          createWSFrame<WriteHandoffCommand>('git.write_handoff', {
+            worktreePath: task.worktreePath,
+            content: handoffMarkdown,
+          }),
+        )
+        .catch(() => null),
+      this.hub
+        .requestHost<{ path: string }>(
+          task.hostId,
+          createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+            worktreePath: task.worktreePath,
+            relPath: LEDGER_REL_PATH,
+            content: ledger.markdown,
+          }),
+          10_000,
+        )
+        .catch(() => null),
+    ]);
+    const handoffPath = handoffWriteRes?.path ?? '';
+    const ledgerWritten = Boolean(ledgerWriteRes?.path);
 
     const modeHint =
       handoff.mode === 'delta_since_target_last_seen'
         ? `增量回切（仅补发自上次离开后的 ${handoff.includedEventCount} 条增量事件，约 ${handoff.estimatedTokens} tokens）`
-        : `动态预算便携交接（约 ${handoff.estimatedTokens} / 16000 tokens）`;
+        : `结构化账本 + 动态交接（账本约 ${ledger.estimatedTokens} tokens）`;
 
-    const handoffPrompt = handoffPath
+    const fileReadInstruction =
+      ledgerWritten && handoffPath
+        ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度、已完成项与未完成待办（如需查看近期对话细节可辅读 \`.agents/task/handoff.md\`）`
+        : ledgerWritten
+          ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度、已完成项与未完成待办`
+          : handoffPath
+            ? '请先阅读 `.agents/task/handoff.md` 了解上下文与当前改动'
+            : '';
+
+    const inlineFallbackBody = `${ledger.markdown}\n\n---\n\n${handoffMarkdown}`.slice(0, 12_000);
+
+    const handoffPrompt = fileReadInstruction
       ? followUp
-        ? `你正在接手会话 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness} · ${modeHint}）。请先阅读 \`.agents/task/handoff.md\`，并直接执行用户的最新指令：\n\n${followUp}`
-        : `你正在接手会话 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness} · ${modeHint}）。请先阅读 \`.agents/task/handoff.md\` 了解上下文与当前改动，并继续处理：${task.title}`
+        ? `你正在接手会话 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness} · ${modeHint}）。${fileReadInstruction}，并直接执行用户的最新指令：\n\n${followUp}`
+        : `你正在接手会话 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness} · ${modeHint}）。${fileReadInstruction}，并继续处理：${task.title}`
       : followUp
-        ? `以下是此前对话的便携交接摘要（由 ${task.harness} 切换至 ${opts.targetHarness}）：\n\n${handoffMarkdown.slice(0, 12_000)}\n\n请基于以上上下文直接回复用户最新消息：\n\n${followUp}`
-        : `以下是此前对话的便携交接摘要（由 ${task.harness} 切换至 ${opts.targetHarness}）：\n\n${handoffMarkdown.slice(0, 12_000)}\n\n请基于以上上下文继续处理：${task.title}`;
+        ? `以下是此前任务的结构化进度账本与交接摘要（由 ${task.harness} 切换至 ${opts.targetHarness}）：\n\n${inlineFallbackBody}\n\n请基于以上上下文直接回复用户最新消息：\n\n${followUp}`
+        : `以下是此前任务的结构化进度账本与交接摘要（由 ${task.harness} 切换至 ${opts.targetHarness}）：\n\n${inlineFallbackBody}\n\n请基于以上上下文继续处理：${task.title}`;
 
     const newSession = await this.startSessionForTask(task, project, {
       harness: opts.targetHarness,
@@ -2270,6 +2343,8 @@ export class SessionService {
       chips: opts.chips,
       collaborationMode: opts.collaborationMode,
     });
+
+    await upsertTaskLedgerArtifact(this.db, task.id, newSession.id, ledger, 'executor_switch');
 
     const swId = `sw_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     await this.db.insert(executorSwitches).values({

@@ -355,6 +355,9 @@ export function RightInspectorDock({
   const [artBusy, setArtBusy] = useState(false);
   const [artNotice, setArtNotice] = useState<string | null>(null);
   const [artError, setArtError] = useState<string | null>(null);
+  const [ledgerNotesOpen, setLedgerNotesOpen] = useState(false);
+  const [ledgerNotesDraft, setLedgerNotesDraft] = useState('');
+  const [ledgerNotesLoadedForTask, setLedgerNotesLoadedForTask] = useState<string | null>(null);
 
   const activeTask = target.kind === 'task' ? target.task : null;
   const activeDetail = target.kind === 'task' ? target.detail : null;
@@ -560,6 +563,9 @@ export function RightInspectorDock({
     setCommitDrawerOpen(false);
     setPrDrawerOpen(false);
     setConfirmRewindTarget(null);
+    setLedgerNotesOpen(false);
+    setLedgerNotesDraft('');
+    setLedgerNotesLoadedForTask(null);
     setRootPathLabel(defaultRootLabel);
     if (activeTab === 'files') {
       void loadDirectory('');
@@ -2236,6 +2242,146 @@ export function RightInspectorDock({
             <div style={{ display: 'grid', gap: 10 }}>
               {artNotice && <Banner tone="green">{artNotice}</Banner>}
               {artError && <Banner tone="error">{artError}</Banner>}
+              {(() => {
+                const ledgerArt = activeDetail.artifacts.find((a) => a.kind === 'ledger');
+                const meta = (ledgerArt?.metaJson ?? {}) as Record<string, unknown>;
+                const completedCount = typeof meta.completedCount === 'number' ? meta.completedCount : null;
+                const pendingCount = typeof meta.pendingCount === 'number' ? meta.pendingCount : null;
+                const changedFileCount = typeof meta.changedFileCount === 'number' ? meta.changedFileCount : null;
+                const estTokens = typeof meta.estimatedTokens === 'number' ? meta.estimatedTokens : null;
+                return (
+                  <div style={{ padding: 10, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)', display: 'grid', gap: 8 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                      <strong style={{ fontSize: 12, color: 'var(--ink)' }}>结构化进度账本 (.agents/task/ledger.md)</strong>
+                      <Badge>{ledgerArt ? '自动维护' : '待生成'}</Badge>
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--dim)', lineHeight: 1.5 }}>
+                      每回合完成或中断后自动刷新目标、进度清单、实时改动文件与验证结果；跨引擎切换时优先以账本接力，降低长对话截断损耗。
+                    </div>
+                    {ledgerArt && (
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11, color: 'var(--dim)' }} className="mono">
+                        {completedCount !== null && pendingCount !== null && (
+                          <span>进度 {completedCount}/{completedCount + pendingCount}</span>
+                        )}
+                        {changedFileCount !== null && <span>改动 {changedFileCount} 文件</span>}
+                        {estTokens !== null && <span>~{estTokens} tok</span>}
+                      </div>
+                    )}
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="primary"
+                        disabled={artBusy}
+                        onClick={async () => {
+                          setArtBusy(true);
+                          setArtError(null);
+                          setArtNotice(null);
+                          try {
+                            const res = await tasksApi.refreshLedger(activeTask.id);
+                            setArtNotice(
+                              `已刷新 .agents/task/ledger.md（进度 ${res.completedCount}/${res.completedCount + res.pendingCount}，~${res.estimatedTokens} tokens）`,
+                            );
+                            await onRefreshDetail();
+                          } catch (err) {
+                            setArtError(err instanceof Error ? err.message : '刷新任务账本失败');
+                          } finally {
+                            setArtBusy(false);
+                          }
+                        }}
+                      >
+                        {ledgerArt ? '刷新账本' : '生成账本'}
+                      </Button>
+                      {ledgerArt && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={artBusy}
+                          onClick={() => {
+                            onTabChange('files');
+                            setMobileFileView('detail');
+                            void loadFile(ledgerArt.filePath || '.agents/task/ledger.md');
+                          }}
+                        >
+                          查看 ledger.md
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={artBusy}
+                        onClick={async () => {
+                          const nextOpen = !ledgerNotesOpen;
+                          setLedgerNotesOpen(nextOpen);
+                          if (nextOpen && ledgerNotesLoadedForTask !== activeTask.id) {
+                            setArtBusy(true);
+                            setArtError(null);
+                            try {
+                              const res = await tasksApi.getLedger(activeTask.id);
+                              setLedgerNotesDraft(res.preservedNotes ?? '');
+                              setLedgerNotesLoadedForTask(activeTask.id);
+                            } catch (err) {
+                              setArtError(err instanceof Error ? err.message : '读取账本备忘失败');
+                            } finally {
+                              setArtBusy(false);
+                            }
+                          }
+                        }}
+                      >
+                        {ledgerNotesOpen ? '收起备忘' : '固定决策/备忘'}
+                      </Button>
+                    </div>
+                    {ledgerNotesOpen && (
+                      <div style={{ display: 'grid', gap: 6 }}>
+                        <textarea
+                          className="cc-input"
+                          rows={4}
+                          style={{ fontSize: 12, padding: 8, resize: 'vertical', minHeight: 74 }}
+                          value={ledgerNotesDraft}
+                          placeholder="输入需要跨引擎长期保留的架构决策、约束或避坑点（自动刷新账本时不会被覆盖）…"
+                          onChange={(e) => setLedgerNotesDraft(e.target.value)}
+                        />
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={artBusy}
+                            onClick={() => setLedgerNotesOpen(false)}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="primary"
+                            disabled={artBusy}
+                            onClick={async () => {
+                              setArtBusy(true);
+                              setArtError(null);
+                              setArtNotice(null);
+                              try {
+                                await tasksApi.updateLedgerNotes(activeTask.id, ledgerNotesDraft);
+                                setLedgerNotesLoadedForTask(activeTask.id);
+                                setLedgerNotesOpen(false);
+                                setArtNotice('已写入 .agents/task/ledger.md 保留区（跨引擎切换持续保留）');
+                                await onRefreshDetail();
+                              } catch (err) {
+                                setArtError(err instanceof Error ? err.message : '保存账本备忘失败');
+                              } finally {
+                                setArtBusy(false);
+                              }
+                            }}
+                          >
+                            保存到账本
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
               <DesignGalleryView taskId={activeTask.id} artifacts={activeDetail.artifacts} onRefresh={onRefreshDetail} />
               <div style={{ padding: 10, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)', display: 'grid', gap: 8 }}>
                 <strong style={{ fontSize: 12, color: 'var(--ink)' }}>交叉审查与规范同步</strong>

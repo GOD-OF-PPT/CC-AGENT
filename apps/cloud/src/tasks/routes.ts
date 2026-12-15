@@ -1329,6 +1329,50 @@ export function createTaskRoutes(
     }
   });
 
+  // Structured Task Progress Ledger (.agents/task/ledger.md) — durable cross-harness state
+  router.get('/:id/ledger', async (c) => {
+    if (!contextService) return c.json({ error: 'Context service not configured' }, 500);
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await contextService.getTaskLedger(task);
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.post('/:id/ledger/refresh', async (c) => {
+    if (!contextService) return c.json({ error: 'Context service not configured' }, 500);
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await contextService.refreshTaskLedger(task, { trigger: 'manual_refresh' });
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.put('/:id/ledger/notes', async (c) => {
+    if (!contextService) return c.json({ error: 'Context service not configured' }, 500);
+    const id = c.req.param('id');
+    const body = (await c.req.json().catch(() => null)) as { notes?: unknown } | null;
+    if (!body || typeof body.notes !== 'string') {
+      return c.json({ error: 'notes string is required' }, 400);
+    }
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    try {
+      const res = await contextService.updateTaskLedgerNotes(task, body.notes.slice(0, 6_000));
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
   router.post('/:id/cross-review', async (c) => {
     if (!contextService) return c.json({ error: 'Context service not configured' }, 500);
     const auth = c.get('auth');

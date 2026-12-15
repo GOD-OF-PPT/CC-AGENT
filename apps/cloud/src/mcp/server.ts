@@ -181,7 +181,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: 'get_artifact',
-    description: '读取指定任务 `.agents/task/` 下的协作产物文件（如 plan.md、review.md、handoff.md、supervisor.md）。',
+    description: '读取指定任务 `.agents/task/` 下的协作产物文件（如 ledger.md、plan.md、review.md、handoff.md、supervisor.md）。',
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',

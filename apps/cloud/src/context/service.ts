@@ -7,15 +7,32 @@ import {
   type HarnessKind,
   type SequencedEventEnvelope,
 } from '@cc-agent/protocol';
-import { asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
-import { artifacts, hostEvents, projects, sessions, tasks, type SessionRow, type TaskRow } from '../db/schema.js';
+import {
+  artifacts,
+  executorSwitches,
+  hostEvents,
+  projects,
+  sessions,
+  tasks,
+  type SessionRow,
+  type TaskRow,
+} from '../db/schema.js';
 import { redactSecrets } from '../external/transcript.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { SessionService } from '../sessions/service.js';
 import { sliceUtf8Bytes, sortAndFilterTaskEvents } from '../sessions/wireProjection.js';
 import type { TaskService } from '../tasks/service.js';
+import {
+  buildTaskProgressLedger,
+  extractPreservedLedgerNotes,
+  LEDGER_FILE_PATH,
+  LEDGER_REL_PATH,
+  type LedgerRefreshTrigger,
+  type TaskProgressLedgerResult,
+} from './ledger.js';
 
 export interface SyncFileDiff {
   targetFile: string;
@@ -102,6 +119,8 @@ export interface DynamicPortableHandoffInput {
   diffFiles?: Array<{ path?: string; additions?: number; deletions?: number }>;
   reason?: string;
   followUpPrompt?: string;
+  /** Optional path or flag noting that `.agents/task/ledger.md` is live on disk for this task. */
+  ledgerPath?: string;
 }
 
 /**
@@ -344,6 +363,9 @@ export function buildDynamicPortableHandoff(
     `- **交接方向**: ${input.fromHarness} → ${input.toHarness}${input.targetModel ? ` (${input.targetModel})` : ''}`,
     `- **模式**: \`${mode}\`${resumeExternalThreadId ? ` · 原生续聊 \`${resumeExternalThreadId}\`` : ''}`,
     `- **分支 / Worktree**: \`${input.task.branchName ?? input.task.baseBranch}\` (\`${input.task.worktreePath ?? ''}\`)`,
+    input.ledgerPath
+      ? `- **结构化任务账本**: \`${input.ledgerPath}\`（已持续同步任务目标、进度清单、改动文件、验证结果与保留决策，请优先以账本为全局基准）`
+      : '',
     input.reason ? `- **原因**: ${input.reason}` : '',
     '',
     '## 任务目标与约束',
@@ -453,12 +475,73 @@ interface PendingCrossReview {
   collectedText: string[];
 }
 
+/**
+ * Upserts the single canonical `kind: 'ledger'` artifact row for a task so automatic per-turn
+ * ledger refreshes keep DB state fresh without creating duplicate artifact cards.
+ */
+export async function upsertTaskLedgerArtifact(
+  db: AppDb,
+  taskId: string,
+  sessionId: string | null,
+  ledger: TaskProgressLedgerResult,
+  trigger?: LedgerRefreshTrigger,
+): Promise<string> {
+  const existing = await db
+    .select({ id: artifacts.id })
+    .from(artifacts)
+    .where(and(eq(artifacts.taskId, taskId), eq(artifacts.kind, 'ledger')))
+    .orderBy(desc(artifacts.createdAt))
+    .limit(1);
+
+  const metaJson = {
+    completedCount: ledger.completedCount,
+    pendingCount: ledger.pendingCount,
+    changedFileCount: ledger.changedFileCount,
+    turnCount: ledger.turnCount,
+    estimatedTokens: ledger.estimatedTokens,
+    byteLength: ledger.byteLength,
+    hasManualNotes: Boolean(ledger.preservedNotes),
+    trigger: trigger ?? 'manual_refresh',
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (existing.length > 0) {
+    await db
+      .update(artifacts)
+      .set({
+        sessionId: sessionId ?? null,
+        title: `任务进度账本 (${ledger.completedCount}/${ledger.completedCount + ledger.pendingCount} 项)`,
+        filePath: LEDGER_FILE_PATH,
+        mimeType: 'text/markdown',
+        contentText: ledger.markdown,
+        metaJson,
+      })
+      .where(eq(artifacts.id, existing[0].id));
+    return existing[0].id;
+  }
+
+  const artId = `art_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  await db.insert(artifacts).values({
+    id: artId,
+    taskId,
+    sessionId: sessionId ?? null,
+    kind: 'ledger',
+    title: `任务进度账本 (${ledger.completedCount}/${ledger.completedCount + ledger.pendingCount} 项)`,
+    filePath: LEDGER_FILE_PATH,
+    mimeType: 'text/markdown',
+    contentText: ledger.markdown,
+    metaJson,
+  });
+  return artId;
+}
+
 export class ContextService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
   private readonly taskService: TaskService;
   private readonly sessionService: SessionService;
   private readonly activeReviews = new Map<string, PendingCrossReview>();
+  private readonly ledgerRefreshChains = new Map<string, Promise<unknown>>();
 
   constructor(db: AppDb, hub: HostHub, taskService: TaskService, sessionService: SessionService) {
     this.db = db;
@@ -466,6 +549,212 @@ export class ContextService {
     this.taskService = taskService;
     this.sessionService = sessionService;
     this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
+    if (typeof this.sessionService?.onTaskTurnSettled === 'function') {
+      this.sessionService.onTaskTurnSettled((info) => {
+        if (info.sessionRole === 'supervisor') return;
+        this.scheduleLedgerRefresh(info.taskId, {
+          trigger: info.status === 'failed' ? 'turn_failed' : 'turn_completed',
+          sessionId: info.sessionId,
+        });
+      });
+    }
+  }
+
+  private scheduleLedgerRefresh(
+    taskId: string,
+    opts: { trigger: LedgerRefreshTrigger; sessionId?: string },
+  ): void {
+    const prev = this.ledgerRefreshChains.get(taskId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+        if (!task || task.archivedAt || !task.worktreePath) return;
+        const ref =
+          task.sourceRefJson && typeof task.sourceRefJson === 'object'
+            ? (task.sourceRefJson as Record<string, unknown>)
+            : null;
+        if (ref?.freeChat === true) return;
+        await this.refreshTaskLedger(task, opts).catch(() => {});
+      });
+    const tracked = next.finally(() => {
+      if (this.ledgerRefreshChains.get(taskId) === tracked) {
+        this.ledgerRefreshChains.delete(taskId);
+      }
+    });
+    this.ledgerRefreshChains.set(taskId, tracked);
+  }
+
+  async getTaskLedger(task: TaskRow): Promise<{
+    exists: boolean;
+    filePath: string;
+    content: string;
+    preservedNotes: string;
+    meta: Record<string, unknown>;
+  }> {
+    // Prefer live workspace ledger.md (captures direct edits made by agents or users)
+    let diskContent: string | null = null;
+    if (task.worktreePath && this.hub.isHostOnline(task.hostId)) {
+      const readRes = await this.readTaskArtifact(task, LEDGER_REL_PATH, false).catch(() => null);
+      if (readRes?.exists && readRes.content.trim()) {
+        diskContent = readRes.content;
+      }
+    }
+    const [dbArt] = await this.db
+      .select()
+      .from(artifacts)
+      .where(and(eq(artifacts.taskId, task.id), eq(artifacts.kind, 'ledger')))
+      .orderBy(desc(artifacts.createdAt))
+      .limit(1);
+
+    const content = diskContent ?? dbArt?.contentText ?? '';
+    if (content) {
+      return {
+        exists: true,
+        filePath: LEDGER_FILE_PATH,
+        content,
+        preservedNotes: extractPreservedLedgerNotes(content),
+        meta: (dbArt?.metaJson as Record<string, unknown>) ?? {},
+      };
+    }
+
+    const refreshed = await this.refreshTaskLedger(task, { trigger: 'manual_refresh' });
+    return {
+      exists: true,
+      filePath: LEDGER_FILE_PATH,
+      content: refreshed.markdown,
+      preservedNotes: refreshed.preservedNotes,
+      meta: {
+        completedCount: refreshed.completedCount,
+        pendingCount: refreshed.pendingCount,
+        changedFileCount: refreshed.changedFileCount,
+        turnCount: refreshed.turnCount,
+        estimatedTokens: refreshed.estimatedTokens,
+      },
+    };
+  }
+
+  async refreshTaskLedger(
+    task: TaskRow,
+    opts?: {
+      trigger?: LedgerRefreshTrigger;
+      sessionId?: string | null;
+      explicitNotes?: string;
+      stopReason?: string;
+    },
+  ): Promise<TaskProgressLedgerResult & { artifactId: string; writtenToDisk: boolean }> {
+    const [recentEvents, priorSessions, taskSwitches, diffSummary, existingDbArt, diskRead] =
+      await Promise.all([
+        this.db
+          .select()
+          .from(hostEvents)
+          .where(eq(hostEvents.taskId, task.id))
+          .orderBy(asc(hostEvents.createdAt)),
+        this.db
+          .select()
+          .from(sessions)
+          .where(eq(sessions.taskId, task.id))
+          .orderBy(asc(sessions.startedAt)),
+        this.db
+          .select()
+          .from(executorSwitches)
+          .where(eq(executorSwitches.taskId, task.id))
+          .orderBy(asc(executorSwitches.createdAt)),
+        this.taskService
+          .getDiff(task)
+          .catch(() => ({ files: [], totalAdditions: 0, totalDeletions: 0 })),
+        this.db
+          .select()
+          .from(artifacts)
+          .where(and(eq(artifacts.taskId, task.id), eq(artifacts.kind, 'ledger')))
+          .orderBy(desc(artifacts.createdAt))
+          .limit(1),
+        task.worktreePath && this.hub.isHostOnline(task.hostId)
+          ? this.readTaskArtifact(task, LEDGER_REL_PATH, false).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+    const sourceRef =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    const importedEvents = convertImportedMessagesToHandoffEvents(
+      sourceRef?.importedMessages,
+      typeof sourceRef?.importedCutoffTimestamp === 'string'
+        ? sourceRef.importedCutoffTimestamp
+        : undefined,
+    );
+
+    const existingMarkdown =
+      (diskRead?.exists && diskRead.content ? diskRead.content : null) ??
+      existingDbArt[0]?.contentText ??
+      null;
+
+    const ledger = buildTaskProgressLedger({
+      task,
+      events: recentEvents.map((e) => ({
+        id: e.id,
+        seq: Number(e.seq),
+        sessionId: e.sessionId,
+        eventType: e.eventType,
+        payloadJson: e.payloadJson,
+        createdAt: e.createdAt,
+      })),
+      importedEvents,
+      priorSessions,
+      switches: taskSwitches,
+      diffFiles: Array.isArray(diffSummary.files)
+        ? (diffSummary.files as Array<{ path?: string; additions?: number; deletions?: number }>)
+        : [],
+      existingLedgerMarkdown: existingMarkdown,
+      explicitNotes: opts?.explicitNotes,
+      trigger: opts?.trigger ?? 'manual_refresh',
+      stopReason: opts?.stopReason,
+    });
+
+    let writtenToDisk = false;
+    if (task.worktreePath && this.hub.isHostOnline(task.hostId)) {
+      const writeRes = await this.hub
+        .requestHost<{ path: string; relPath: string }>(
+          task.hostId,
+          createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+            worktreePath: task.worktreePath,
+            relPath: LEDGER_REL_PATH,
+            content: ledger.markdown,
+          }),
+          15_000,
+        )
+        .catch(() => null);
+      writtenToDisk = Boolean(writeRes?.path);
+    }
+
+    const artifactId = await upsertTaskLedgerArtifact(
+      this.db,
+      task.id,
+      opts?.sessionId ?? priorSessions[priorSessions.length - 1]?.id ?? null,
+      ledger,
+      opts?.trigger,
+    );
+
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId: task.id,
+        artifact: LEDGER_FILE_PATH,
+        ledgerUpdated: true,
+      }),
+    );
+
+    return { ...ledger, artifactId, writtenToDisk };
+  }
+
+  async updateTaskLedgerNotes(
+    task: TaskRow,
+    notes: string,
+  ): Promise<TaskProgressLedgerResult & { artifactId: string; writtenToDisk: boolean }> {
+    return this.refreshTaskLedger(task, {
+      trigger: 'notes_updated',
+      explicitNotes: notes,
+    });
   }
 
   private async handleHostEvent(_hostId: string, env: SequencedEventEnvelope): Promise<void> {
@@ -619,6 +908,7 @@ export class ContextService {
 
     const artifactVars: Array<[string, string]> = [
       ['{{plan}}', 'plan.md'],
+      ['{{ledger}}', 'ledger.md'],
       ['{{review}}', 'review.md'],
       ['{{handoff}}', 'handoff.md'],
       ['{{supervisor}}', 'supervisor.md'],

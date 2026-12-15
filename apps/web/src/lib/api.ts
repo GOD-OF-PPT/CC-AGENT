@@ -972,6 +972,39 @@ export const tasksApi = {
       { method: 'POST', body: JSON.stringify(payload) },
     );
   },
+  getLedger(id: string) {
+    return apiFetch<{
+      exists: boolean;
+      filePath: string;
+      content: string;
+      preservedNotes: string;
+      meta: Record<string, unknown>;
+    }>(`/api/tasks/${encodeURIComponent(id)}/ledger`);
+  },
+  refreshLedger(id: string) {
+    return apiFetch<{
+      markdown: string;
+      preservedNotes: string;
+      completedCount: number;
+      pendingCount: number;
+      changedFileCount: number;
+      turnCount: number;
+      estimatedTokens: number;
+      artifactId: string;
+      writtenToDisk: boolean;
+    }>(`/api/tasks/${encodeURIComponent(id)}/ledger/refresh`, { method: 'POST' });
+  },
+  updateLedgerNotes(id: string, notes: string) {
+    return apiFetch<{
+      markdown: string;
+      preservedNotes: string;
+      artifactId: string;
+      writtenToDisk: boolean;
+    }>(`/api/tasks/${encodeURIComponent(id)}/ledger/notes`, {
+      method: 'PUT',
+      body: JSON.stringify({ notes }),
+    });
+  },
   startCrossReview(id: string, payload: { reviewerHarness: HarnessKind; reviewerModel?: string; focusNote?: string }) {
     return apiFetch<{ ok: true; sessionId: string; reviewerHarness: HarnessKind }>(
       `/api/tasks/${encodeURIComponent(id)}/cross-review`,

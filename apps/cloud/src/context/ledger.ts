@@ -1,0 +1,560 @@
+import type { SessionRow, TaskRow } from '../db/schema.js';
+import { redactSecrets } from '../external/transcript.js';
+import { sliceUtf8Bytes } from '../sessions/wireProjection.js';
+import type { DynamicHandoffEventInput } from './service.js';
+
+export const LEDGER_REL_PATH = 'ledger.md';
+export const LEDGER_FILE_PATH = '.agents/task/ledger.md';
+export const LEDGER_NOTES_START = '<!-- cc-ledger:notes-start -->';
+export const LEDGER_NOTES_END = '<!-- cc-ledger:notes-end -->';
+
+const LEDGER_MAX_BYTES = 12_000;
+const LEDGER_CMD_TAIL_CHARS = 320;
+
+export type LedgerRefreshTrigger =
+  | 'turn_completed'
+  | 'turn_failed'
+  | 'executor_switch'
+  | 'external_takeover'
+  | 'manual_refresh'
+  | 'notes_updated';
+
+export interface TaskLedgerTodoItem {
+  text: string;
+  status: 'completed' | 'in_progress' | 'pending';
+}
+
+export interface TaskLedgerDiffFile {
+  path?: string;
+  additions?: number;
+  deletions?: number;
+}
+
+export interface TaskLedgerSwitchEntry {
+  fromHarness: string;
+  toHarness: string;
+}
+
+export interface TaskProgressLedgerInput {
+  task: TaskRow;
+  events: DynamicHandoffEventInput[];
+  importedEvents?: DynamicHandoffEventInput[];
+  priorSessions?: SessionRow[];
+  switches?: TaskLedgerSwitchEntry[];
+  diffFiles?: TaskLedgerDiffFile[];
+  existingLedgerMarkdown?: string | null;
+  explicitNotes?: string | null;
+  trigger?: LedgerRefreshTrigger;
+  stopReason?: string;
+  now?: Date;
+}
+
+export interface TaskProgressLedgerResult {
+  markdown: string;
+  preservedNotes: string;
+  completedCount: number;
+  pendingCount: number;
+  changedFileCount: number;
+  turnCount: number;
+  estimatedTokens: number;
+  byteLength: number;
+}
+
+const DEFAULT_NOTES_PLACEHOLDER =
+  '- （可在此补充架构约束、已确认方案或待避坑点；系统自动刷新账本时会完整保留本区内容）';
+
+/**
+ * Extracts the human/agent-maintained notes block delimited by HTML markers so automatic
+ * ledger refreshes never clobber pinned decisions or manual constraints.
+ */
+export function extractPreservedLedgerNotes(markdown?: string | null): string {
+  if (!markdown || typeof markdown !== 'string') return '';
+  const startIdx = markdown.indexOf(LEDGER_NOTES_START);
+  if (startIdx < 0) return '';
+  const afterStart = startIdx + LEDGER_NOTES_START.length;
+  const endIdx = markdown.indexOf(LEDGER_NOTES_END, afterStart);
+  if (endIdx < 0) return '';
+  const body = markdown.slice(afterStart, endIdx).trim();
+  if (!body || body === DEFAULT_NOTES_PLACEHOLDER) return '';
+  return body;
+}
+
+function normalizeTodoStatus(raw: unknown): 'completed' | 'in_progress' | 'pending' {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === 'completed' || s === 'done' || s === 'finished') return 'completed';
+  if (s === 'in_progress' || s === 'in-progress' || s === 'running' || s === 'active') return 'in_progress';
+  return 'pending';
+}
+
+function parseTodoArray(raw: unknown): TaskLedgerTodoItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TaskLedgerTodoItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const o = item as Record<string, unknown>;
+    const text =
+      typeof o.content === 'string' && o.content.trim()
+        ? o.content.trim()
+        : typeof o.step === 'string' && o.step.trim()
+          ? o.step.trim()
+          : typeof o.title === 'string' && o.title.trim()
+            ? o.title.trim()
+            : typeof o.text === 'string' && o.text.trim()
+              ? o.text.trim()
+              : '';
+    if (!text) continue;
+    out.push({
+      text: redactSecrets(text.replace(/\s+/g, ' ').slice(0, 180)),
+      status: normalizeTodoStatus(o.status),
+    });
+  }
+  return out;
+}
+
+function extractTodosFromPayload(payload: Record<string, unknown>): TaskLedgerTodoItem[] {
+  const direct = parseTodoArray(payload.todos ?? payload.plan);
+  if (direct.length > 0) return direct;
+
+  for (const key of ['input', 'rawInput', 'args', 'arguments']) {
+    const nested = payload[key];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const obj = nested as Record<string, unknown>;
+      const found = parseTodoArray(obj.todos ?? obj.plan);
+      if (found.length > 0) return found;
+    } else if (typeof nested === 'string' && nested.includes('todos')) {
+      try {
+        const parsed = JSON.parse(nested) as Record<string, unknown>;
+        const found = parseTodoArray(parsed.todos ?? parsed.plan);
+        if (found.length > 0) return found;
+      } catch {
+        // ignore non-JSON strings
+      }
+    }
+  }
+  return [];
+}
+
+function extractMarkdownChecklists(text: string): TaskLedgerTodoItem[] {
+  const out: TaskLedgerTodoItem[] = [];
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    const m = line.match(/^\s*[-*]\s+\[([ xX~])\]\s+(.+?)\s*$/);
+    if (!m) continue;
+    const mark = m[1].toLowerCase();
+    const body = m[2].replace(/\s+/g, ' ').trim();
+    if (!body || body.length < 3) continue;
+    out.push({
+      text: redactSecrets(body.slice(0, 180)),
+      status: mark === 'x' ? 'completed' : mark === '~' ? 'in_progress' : 'pending',
+    });
+  }
+  return out;
+}
+
+function summarizeFirstLine(raw: string, maxChars = 160): string {
+  const cleaned = redactSecrets(
+    raw
+      .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, '[image]')
+      .replace(/```[\s\S]*?```/g, ' [code] ')
+      .trim(),
+  );
+  const firstLine =
+    cleaned
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) ?? '';
+  if (firstLine.length <= maxChars) return firstLine;
+  return `${firstLine.slice(0, maxChars - 1)}…`;
+}
+
+function summarizeAssistantConclusion(raw: string, maxChars = 240): string {
+  const cleaned = redactSecrets(
+    raw
+      .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, '[image]')
+      .replace(/```[\s\S]*?```/g, '')
+      .trim(),
+  );
+  const nonEmptyLines = cleaned
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('<!--'));
+  if (nonEmptyLines.length === 0) return '';
+  // Prefer the first substantive summary line + last line if distinct
+  const head = nonEmptyLines[0];
+  const tail = nonEmptyLines[nonEmptyLines.length - 1];
+  const combined =
+    nonEmptyLines.length > 1 && tail !== head && head.length < 140
+      ? `${head} … ${tail}`
+      : head;
+  if (combined.length <= maxChars) return combined;
+  return `${combined.slice(0, maxChars - 1)}…`;
+}
+
+function sortEventsChronologically(list: DynamicHandoffEventInput[]): DynamicHandoffEventInput[] {
+  return [...list].sort((a, b) => {
+    const ta = a.createdAt instanceof Date ? a.createdAt.getTime() : new Date(a.createdAt).getTime();
+    const tb = b.createdAt instanceof Date ? b.createdAt.getTime() : new Date(b.createdAt).getTime();
+    if (ta !== tb) return ta - tb;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+function formatLineage(task: TaskRow, priorSessions: SessionRow[], switches: TaskLedgerSwitchEntry[]): string {
+  const hops: string[] = [];
+  const pushHop = (label: string) => {
+    if (!label) return;
+    if (hops[hops.length - 1] !== label) hops.push(label);
+  };
+  if (switches.length > 0) {
+    for (const sw of switches) {
+      pushHop(sw.fromHarness);
+      pushHop(sw.toHarness);
+    }
+  } else if (priorSessions.length > 0) {
+    for (const s of priorSessions) {
+      if (s.role === 'supervisor') continue;
+      pushHop(s.harness);
+    }
+  }
+  pushHop(task.harness);
+  return hops.join(' → ');
+}
+
+function triggerLabel(trigger?: LedgerRefreshTrigger): string {
+  switch (trigger) {
+    case 'turn_completed':
+      return '回合完成自动刷新';
+    case 'turn_failed':
+      return '回合中断/限流自动快照';
+    case 'executor_switch':
+      return '跨引擎切换前刷新';
+    case 'external_takeover':
+      return '外部会话跨引擎接管生成';
+    case 'notes_updated':
+      return '更新人工备忘';
+    case 'manual_refresh':
+    default:
+      return '手动刷新';
+  }
+}
+
+/**
+ * Synthesizes the structured, bounded Task Progress Ledger (`.agents/task/ledger.md`)
+ * from task metadata, pre-takeover imported messages, live host events, and live git diff.
+ * Designed as the durable source of truth across Codex / Droid / Antigravity / Claude / DSH switches.
+ */
+export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskProgressLedgerResult {
+  const now = input.now ?? new Date();
+  const imported = sortEventsChronologically(input.importedEvents ?? []);
+  const live = sortEventsChronologically(input.events ?? []);
+  const allEvents = [...imported, ...live];
+
+  interface TurnSummary {
+    user: string;
+    assistant: string;
+    hadError: boolean;
+    hadRateLimit: boolean;
+  }
+  const turns: TurnSummary[] = [];
+  let latestExplicitTodos: TaskLedgerTodoItem[] = [];
+  let latestMarkdownTodos: TaskLedgerTodoItem[] = [];
+  const commandRecords: Array<{ command: string; failed: boolean; tail: string }> = [];
+  const errors: string[] = [];
+  let lastRateLimitMsg = '';
+  let lastErrorMsg = '';
+
+  const ensureTurn = (): TurnSummary => {
+    if (turns.length === 0) {
+      turns.push({ user: '', assistant: '', hadError: false, hadRateLimit: false });
+    }
+    return turns[turns.length - 1];
+  };
+
+  for (const ev of allEvents) {
+    if (ev.eventType === 'reasoning') continue;
+    const p = (ev.payloadJson && typeof ev.payloadJson === 'object' ? ev.payloadJson : {}) as Record<string, unknown>;
+
+    if (ev.eventType === 'message') {
+      const rawText = typeof p.text === 'string' ? p.text : '';
+      if (!rawText.trim()) continue;
+      if (p.role === 'user') {
+        turns.push({
+          user: rawText.trim(),
+          assistant: '',
+          hadError: false,
+          hadRateLimit: false,
+        });
+      } else {
+        const cur = ensureTurn();
+        if (p.delta) {
+          cur.assistant += rawText;
+        } else {
+          cur.assistant = cur.assistant ? `${cur.assistant}\n${rawText}` : rawText;
+        }
+        const mdTodos = extractMarkdownChecklists(cur.assistant);
+        if (mdTodos.length > 0) {
+          latestMarkdownTodos = mdTodos;
+        }
+      }
+    } else if (ev.eventType === 'tool_call') {
+      const todos = extractTodosFromPayload(p);
+      if (todos.length > 0) {
+        latestExplicitTodos = todos;
+      }
+    } else if (ev.eventType === 'tool_result') {
+      const todos = extractTodosFromPayload(p);
+      if (todos.length > 0) {
+        latestExplicitTodos = todos;
+      }
+      const cat = String(p.category ?? 'other');
+      if (cat === 'read') continue;
+      const summary =
+        typeof p.summary === 'string' && p.summary.trim()
+          ? p.summary.trim()
+          : typeof p.toolName === 'string' && p.toolName.trim()
+            ? p.toolName.trim()
+            : '';
+      const rawOut =
+        typeof p.outputPreview === 'string'
+          ? p.outputPreview
+          : typeof p.output === 'string'
+            ? p.output
+            : '';
+      const isError = Boolean(p.isError);
+      if (isError && (summary || rawOut)) {
+        const msg = redactSecrets(`[工具失败] ${summary || 'tool'}: ${rawOut.replace(/\s+/g, ' ').slice(0, 260)}`);
+        errors.push(msg);
+        lastErrorMsg = msg;
+        if (turns.length > 0) turns[turns.length - 1].hadError = true;
+      }
+      if (cat === 'command' && (summary || rawOut.trim())) {
+        const cleanOut = redactSecrets(rawOut.trim());
+        const tail =
+          cleanOut.length > LEDGER_CMD_TAIL_CHARS
+            ? `…${cleanOut.slice(-LEDGER_CMD_TAIL_CHARS)}`
+            : cleanOut;
+        commandRecords.push({
+          command: redactSecrets(summary || 'command').slice(0, 140),
+          failed: isError,
+          tail: tail.replace(/\r?\n/g, ' | '),
+        });
+      }
+    } else if (ev.eventType === 'rate_limit') {
+      const msg =
+        typeof p.message === 'string' && p.message.trim()
+          ? p.message.trim()
+          : typeof p.error === 'string' && p.error.trim()
+            ? p.error.trim()
+            : '上游订阅额度耗尽或触发速率限制 (rate_limit)';
+      const clean = redactSecrets(`[额度耗尽 / Rate Limit] ${msg.slice(0, 320)}`);
+      errors.push(clean);
+      lastRateLimitMsg = clean;
+      if (turns.length > 0) {
+        turns[turns.length - 1].hadRateLimit = true;
+        turns[turns.length - 1].hadError = true;
+      }
+    } else if (ev.eventType === 'error') {
+      const msg =
+        typeof p.message === 'string' && p.message.trim()
+          ? p.message.trim()
+          : typeof p.error === 'string' && p.error.trim()
+            ? p.error.trim()
+            : '';
+      if (msg) {
+        const clean = redactSecrets(msg.replace(/\s+/g, ' ').slice(0, 320));
+        errors.push(clean);
+        lastErrorMsg = clean;
+        if (turns.length > 0) turns[turns.length - 1].hadError = true;
+      }
+    }
+  }
+
+  // Build Checklist: prefer structured todo tool items > assistant markdown checklists > turn-level trajectory
+  let checklist: TaskLedgerTodoItem[] =
+    latestExplicitTodos.length > 0
+      ? latestExplicitTodos
+      : latestMarkdownTodos.length > 0
+        ? latestMarkdownTodos
+        : [];
+
+  if (checklist.length === 0 && turns.length > 0) {
+    checklist = turns
+      .filter((t) => t.user.length > 0)
+      .slice(-10)
+      .map((t, idx, arr) => {
+        const isLast = idx === arr.length - 1;
+        const label = summarizeFirstLine(t.user, 140);
+        if (t.hadRateLimit || t.hadError) {
+          return { text: `${label}（执行中断，待继续）`, status: 'in_progress' as const };
+        }
+        if (t.assistant.trim().length > 0 && (!isLast || input.task.status !== 'running')) {
+          return { text: label, status: 'completed' as const };
+        }
+        return { text: label, status: isLast ? ('in_progress' as const) : ('pending' as const) };
+      });
+  }
+
+  const completedTodos = checklist.filter((t) => t.status === 'completed');
+  const pendingTodos = checklist.filter((t) => t.status !== 'completed');
+
+  // Sort diff files by total churn descending
+  const sortedDiffFiles = [...(input.diffFiles ?? [])]
+    .filter((f) => f && typeof f.path === 'string' && f.path.trim().length > 0)
+    .sort((a, b) => (b.additions ?? 0) + (b.deletions ?? 0) - ((a.additions ?? 0) + (a.deletions ?? 0)));
+  const totalAdd = sortedDiffFiles.reduce((acc, f) => acc + (f.additions ?? 0), 0);
+  const totalDel = sortedDiffFiles.reduce((acc, f) => acc + (f.deletions ?? 0), 0);
+
+  // Deduplicate commands keeping most recent occurrence
+  const recentCommands: Array<{ command: string; failed: boolean; tail: string }> = [];
+  const seenCmds = new Set<string>();
+  for (let i = commandRecords.length - 1; i >= 0 && recentCommands.length < 6; i--) {
+    const rec = commandRecords[i];
+    const key = rec.command.toLowerCase();
+    if (seenCmds.has(key)) continue;
+    seenCmds.add(key);
+    recentCommands.unshift(rec);
+  }
+
+  // Deduplicate errors keeping most recent 5
+  const recentErrors: string[] = [];
+  const seenErrs = new Set<string>();
+  for (let i = errors.length - 1; i >= 0 && recentErrors.length < 5; i--) {
+    const err = errors[i];
+    if (seenErrs.has(err)) continue;
+    seenErrs.add(err);
+    recentErrors.unshift(err);
+  }
+
+  const preservedNotes =
+    typeof input.explicitNotes === 'string'
+      ? input.explicitNotes.trim()
+      : extractPreservedLedgerNotes(input.existingLedgerMarkdown);
+
+  const lastTurn = turns[turns.length - 1];
+  let stopPointLine = '当前处于安全停靠点，可直接继续下一项待办。';
+  if (input.stopReason?.trim()) {
+    stopPointLine = input.stopReason.trim();
+  } else if (lastTurn?.hadRateLimit || lastRateLimitMsg) {
+    const interruptedCmd = lastTurn?.user ? `，待续指令：「${summarizeFirstLine(lastTurn.user, 120)}」` : '';
+    stopPointLine = `因原引擎额度耗尽 / 限流中断${interruptedCmd}。`;
+  } else if (input.trigger === 'turn_failed' || lastTurn?.hadError) {
+    const interruptedCmd = lastTurn?.user ? `，上一条指令：「${summarizeFirstLine(lastTurn.user, 120)}」` : '';
+    stopPointLine = `上一轮因错误中断${interruptedCmd}（详见下方报错区）。`;
+  } else if (lastTurn?.assistant) {
+    stopPointLine = `上一轮已收口：${summarizeAssistantConclusion(lastTurn.assistant, 200)}`;
+  }
+
+  const lineage = formatLineage(input.task, input.priorSessions ?? [], input.switches ?? []);
+
+  const lines: string[] = [
+    `# CC-AGENT 任务进度账本 (${input.task.id})`,
+    '',
+    `- **任务标题**: ${input.task.title}`,
+    `- **当前执行器**: \`${input.task.harness}\` / \`${input.task.model || 'default'}\`${input.task.effort ? ` (effort: \`${input.task.effort}\`)` : ''}`,
+    `- **接力轨迹**: ${lineage}`,
+    `- **分支 / 工作区**: \`${input.task.branchName ?? input.task.baseBranch}\` (\`${input.task.worktreePath ?? ''}\`)`,
+    `- **更新时间**: ${now.toISOString()}（${triggerLabel(input.trigger)} · 累计 ${turns.length} 轮）`,
+    '',
+    '## 1. 原始任务目标',
+    sliceUtf8Bytes(input.task.description?.trim() || input.task.title, 1_500).text,
+    '',
+    '## 2. 进度清单（Checklist）',
+  ];
+
+  if (completedTodos.length === 0 && pendingTodos.length === 0) {
+    lines.push('- （尚无结构化进度条目，请结合当前工作区代码与下方里程碑推进）');
+  } else {
+    for (const item of completedTodos.slice(-15)) {
+      lines.push(`- [x] ${item.text}`);
+    }
+    for (const item of pendingTodos.slice(0, 15)) {
+      const tag = item.status === 'in_progress' ? ' *(进行中)*' : '';
+      lines.push(`- [ ] ${item.text}${tag}`);
+    }
+  }
+
+  lines.push('', '## 3. 工作区文件变更（实时 git diff）');
+  if (sortedDiffFiles.length > 0) {
+    lines.push(`共 ${sortedDiffFiles.length} 个未提交文件变更（+${totalAdd} / -${totalDel}）：`);
+    for (const f of sortedDiffFiles.slice(0, 35)) {
+      lines.push(`- \`${f.path}\` (+${f.additions ?? 0} / -${f.deletions ?? 0})`);
+    }
+    if (sortedDiffFiles.length > 35) {
+      lines.push(`- …其余 ${sortedDiffFiles.length - 35} 个文件请执行 \`git status --short\` 查看`);
+    }
+  } else {
+    lines.push('- （当前工作区尚无未提交改动，或改动已提交）');
+  }
+
+  if (recentCommands.length > 0) {
+    lines.push('', '## 4. 关键验证命令与结果');
+    for (const cmd of recentCommands) {
+      const icon = cmd.failed ? '❌' : '✅';
+      lines.push(`- ${icon} \`${cmd.command}\`${cmd.tail ? ` — ${cmd.tail}` : ''}`);
+    }
+  }
+
+  lines.push('', '## 5. 近期里程碑与最新停靠点', `- **当前停靠点**: ${stopPointLine}`);
+  const milestoneTurns = turns.filter((t) => t.user || t.assistant).slice(-4);
+  for (let i = 0; i < milestoneTurns.length; i++) {
+    const t = milestoneTurns[i];
+    const turnNum = turns.length - milestoneTurns.length + i + 1;
+    const u = t.user ? summarizeFirstLine(t.user, 130) : '（系统推进）';
+    const a = t.assistant
+      ? summarizeAssistantConclusion(t.assistant, 180)
+      : t.hadRateLimit
+        ? '（因额度耗尽中断，未输出回复）'
+        : t.hadError
+          ? '（执行出错中断）'
+          : '（等待响应）';
+    lines.push(`- **第 ${turnNum} 轮**: 用户「${u}」 → ${a}`);
+  }
+
+  if (recentErrors.length > 0) {
+    lines.push('', '## 6. 近期报错与阻塞项');
+    for (const err of recentErrors) {
+      lines.push(`- ${err}`);
+    }
+  }
+
+  lines.push(
+    '',
+    '## 7. 人工 / Agent 关键决策与备忘（保留区）',
+    LEDGER_NOTES_START,
+    preservedNotes || DEFAULT_NOTES_PLACEHOLDER,
+    LEDGER_NOTES_END,
+    '',
+    '> 约束：严禁执行系统关机/重启命令；`.agents/task/` 已自动排除出 git 提交。如完成重要阶段或发现关键踩坑，欢迎直接更新本文件保留区。',
+    '',
+  );
+
+  // Preserve the notes section even if trimming is ever required
+  const rawMarkdown = lines.join('\n');
+  let finalMarkdown = rawMarkdown;
+  if (Buffer.byteLength(rawMarkdown, 'utf8') > LEDGER_MAX_BYTES) {
+    const notesBlock = [
+      '',
+      '## 7. 人工 / Agent 关键决策与备忘（保留区）',
+      LEDGER_NOTES_START,
+      preservedNotes || DEFAULT_NOTES_PLACEHOLDER,
+      LEDGER_NOTES_END,
+      '',
+    ].join('\n');
+    const notesBytes = Buffer.byteLength(notesBlock, 'utf8');
+    const headBudget = Math.max(2_000, LEDGER_MAX_BYTES - notesBytes - 64);
+    const bodyBeforeNotes = rawMarkdown.slice(0, rawMarkdown.indexOf('## 7. 人工 / Agent 关键决策与备忘（保留区）'));
+    finalMarkdown = `${sliceUtf8Bytes(bodyBeforeNotes, headBudget).text}\n${notesBlock}`;
+  }
+
+  const byteLength = Buffer.byteLength(finalMarkdown, 'utf8');
+  return {
+    markdown: finalMarkdown,
+    preservedNotes,
+    completedCount: completedTodos.length,
+    pendingCount: pendingTodos.length,
+    changedFileCount: sortedDiffFiles.length,
+    turnCount: turns.length,
+    estimatedTokens: Math.ceil(byteLength / 4),
+    byteLength,
+  };
+}
