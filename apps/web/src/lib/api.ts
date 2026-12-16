@@ -1346,7 +1346,7 @@ export interface ModelChannelInput {
   name: string;
   slug?: string;
   enabled?: boolean;
-  wireProtocol: ChannelWireProtocol;
+  wireProtocol?: ChannelWireProtocol;
   carrierHarness: CarrierHarnessKind;
   authMode?: ChannelAuthMode;
   baseUrl: string;
@@ -1363,6 +1363,7 @@ export interface ChannelProbeRequest {
   channelId?: string;
   preferredHostId?: string | null;
   wireProtocol?: ChannelWireProtocol;
+  carrierHarness?: CarrierHarnessKind;
   authMode?: ChannelAuthMode;
   baseUrl?: string;
   apiKey?: string;

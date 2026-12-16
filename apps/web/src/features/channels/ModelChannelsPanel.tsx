@@ -114,12 +114,14 @@ export const CHANNEL_PRESETS: ReadonlyArray<ChannelPresetTemplate> = [
 ];
 
 export const WIRE_PROTOCOL_LABELS: Record<ChannelWireProtocol, string> = {
+  auto: '自动适配 / 全协议兼容（推荐）',
   anthropic_messages: 'Anthropic Messages (/v1/messages)',
   openai_responses: 'OpenAI Responses (/v1/responses)',
   openai_chat_completions: 'OpenAI Chat Completions (/chat/completions)',
 };
 
 export const WIRE_PROTOCOL_SHORT: Record<ChannelWireProtocol, string> = {
+  auto: '全协议自动',
   anthropic_messages: 'Anthropic Messages',
   openai_responses: 'OpenAI Responses',
   openai_chat_completions: 'Chat Completions',
@@ -144,6 +146,31 @@ export function describeChannelRouting(
   authMode: ChannelAuthMode,
   hasCustomHeaders: boolean,
 ): { bridged: boolean; label: string; detail: string } {
+  if (wireProtocol === 'auto') {
+    if (carrierHarness === 'claude') {
+      return {
+        bridged: false,
+        label: '全协议自动适配',
+        detail:
+          'Claude 模型原生直连 /v1/messages；GPT/Codex 模型走 /v1/responses；其他模型自动经本地桥接走 /chat/completions',
+      };
+    }
+    if (carrierHarness === 'codex') {
+      const directOpenAi = authMode === 'bearer' && !hasCustomHeaders;
+      return {
+        bridged: !directOpenAi,
+        label: directOpenAi ? '全协议自动适配' : '全协议自动适配（本地桥接）',
+        detail:
+          'GPT/Codex 模型直连 /v1/responses；Claude 模型走 /v1/messages；DeepSeek/Qwen/Gemini 等模型自动走 /chat/completions',
+      };
+    }
+    return {
+      bridged: true,
+      label: '全协议自动适配（本地桥接）',
+      detail:
+        '按实际选用模型自动匹配 /v1/messages（Claude）、/v1/responses（GPT/Codex）或 /chat/completions（通用模型），零磁盘密钥泄露',
+    };
+  }
   if (carrierHarness === 'claude') {
     if (wireProtocol === 'anthropic_messages') {
       return {
@@ -215,9 +242,9 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [enabled, setEnabled] = useState(true);
-  const [wireProtocol, setWireProtocol] = useState<ChannelWireProtocol>('anthropic_messages');
+  const [wireProtocol, setWireProtocol] = useState<ChannelWireProtocol>('auto');
   const [carrierHarness, setCarrierHarness] = useState<CarrierHarnessKind>('claude');
-  const [authMode, setAuthMode] = useState<ChannelAuthMode>('x_api_key');
+  const [authMode, setAuthMode] = useState<ChannelAuthMode>('bearer');
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [clearSavedApiKey, setClearSavedApiKey] = useState(false);
@@ -251,9 +278,9 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     setEditingId(null);
     setName('');
     setEnabled(true);
-    setWireProtocol('anthropic_messages');
+    setWireProtocol('auto');
     setCarrierHarness('claude');
-    setAuthMode('x_api_key');
+    setAuthMode('bearer');
     setBaseUrl('');
     setApiKey('');
     setClearSavedApiKey(false);
@@ -410,6 +437,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
         ...(editingId ? { channelId: editingId } : {}),
         preferredHostId: probeHostId || undefined,
         wireProtocol,
+        carrierHarness,
         authMode,
         baseUrl: baseUrl.trim(),
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
@@ -866,6 +894,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                   }
                 }}
               >
+                <option value="auto">{WIRE_PROTOCOL_LABELS.auto}</option>
                 <option value="anthropic_messages">{WIRE_PROTOCOL_LABELS.anthropic_messages}</option>
                 <option value="openai_responses">{WIRE_PROTOCOL_LABELS.openai_responses}</option>
                 <option value="openai_chat_completions">{WIRE_PROTOCOL_LABELS.openai_chat_completions}</option>

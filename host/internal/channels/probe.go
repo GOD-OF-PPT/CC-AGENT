@@ -27,7 +27,8 @@ func applyProbeHeaders(req *http.Request, cmd protocol.ChannelProbeCommand) {
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 		}
 	}
-	if cmd.WireProtocol == protocol.ChannelWireProtocolAnthropicMessages {
+	if cmd.WireProtocol == protocol.ChannelWireProtocolAnthropicMessages ||
+		cmd.WireProtocol == protocol.ChannelWireProtocolAuto {
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
 	for _, h := range cmd.CustomHeaders {
@@ -152,6 +153,13 @@ func Probe(ctx context.Context, cmd protocol.ChannelProbeCommand) protocol.Chann
 			normBase + "/v1/models",
 			ResolveOpenAIBase(base) + "/models",
 		}
+	} else if cmd.WireProtocol == protocol.ChannelWireProtocolAuto || cmd.WireProtocol == "" {
+		openAIEndpoint := bridge.ResolveOpenAIEndpoint(base, "/models")
+		anthEndpoint := bridge.ResolveAnthropicBase(base) + "/v1/models"
+		modelEndpoints = []string{openAIEndpoint}
+		if anthEndpoint != openAIEndpoint {
+			modelEndpoints = append(modelEndpoints, anthEndpoint)
+		}
 	} else {
 		modelEndpoints = []string{
 			bridge.ResolveOpenAIEndpoint(base, "/models"),
@@ -261,9 +269,10 @@ func runMinimalInferenceProbe(
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
+	effectiveWire := bridge.ResolveEffectiveWireProtocol(cmd.WireProtocol, "", model)
 	var endpoint string
 	var body map[string]any
-	switch cmd.WireProtocol {
+	switch effectiveWire {
 	case protocol.ChannelWireProtocolAnthropicMessages:
 		endpoint = bridge.ResolveAnthropicBase(cmd.BaseUrl) + "/v1/messages"
 		body = map[string]any{

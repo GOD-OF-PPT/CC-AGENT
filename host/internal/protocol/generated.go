@@ -10,12 +10,14 @@ const ProtocolVersion = "0.8.0"
 type ChannelWireProtocol string
 
 const (
+	ChannelWireProtocolAuto ChannelWireProtocol = "auto"
 	ChannelWireProtocolAnthropicMessages ChannelWireProtocol = "anthropic_messages"
 	ChannelWireProtocolOpenaiResponses ChannelWireProtocol = "openai_responses"
 	ChannelWireProtocolOpenaiChatCompletions ChannelWireProtocol = "openai_chat_completions"
 )
 
 var AllChannelWireProtocols = []ChannelWireProtocol{
+	ChannelWireProtocolAuto,
 	ChannelWireProtocolAnthropicMessages,
 	ChannelWireProtocolOpenaiResponses,
 	ChannelWireProtocolOpenaiChatCompletions,

@@ -93,6 +93,9 @@ func PrepareLaunch(
 	}
 
 	model := strings.TrimSpace(requestedModel)
+	resolvedCh := *ch
+	resolvedCh.WireProtocol = bridge.ResolveEffectiveWireProtocol(ch.WireProtocol, harness, model)
+	ch = &resolvedCh
 
 	switch harness {
 	case protocol.HarnessKindClaude:

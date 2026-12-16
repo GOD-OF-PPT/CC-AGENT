@@ -4,6 +4,7 @@
   "version": "0.8.0",
   "enums": {
     "ChannelWireProtocol": [
+      "auto",
       "anthropic_messages",
       "openai_responses",
       "openai_chat_completions"

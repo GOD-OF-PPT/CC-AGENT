@@ -294,3 +294,45 @@ func TestProbe502ReturnsEmptyDiscoveredModelsArrayAndCompactsError(t *testing.T)
 		t.Fatalf("expected oversized 502 error body to be compacted, got len=%d", len([]rune(res.Error)))
 	}
 }
+
+func TestPrepareLaunchAutoMultiProtocolRouting(t *testing.T) {
+	autoCh := &protocol.RuntimeChannelConfig{
+		ChannelId:    "ch_multi",
+		Slug:         "bohrium-multi",
+		Name:         "Bohrium Multi-Protocol",
+		WireProtocol: protocol.ChannelWireProtocolAuto,
+		AuthMode:     protocol.ChannelAuthModeBearer,
+		BaseUrl:      "https://open.bohrium.com/openapi/model-gateway/v1",
+		ApiKey:       "cpa_test_multi_key",
+	}
+
+	// 1. Claude + claude-opus-4-6 -> native direct /v1/messages (no bridge)
+	claudeDirect, err := PrepareLaunch(protocol.HarnessKindClaude, "claude-opus-4-6", autoCh)
+	if err != nil {
+		t.Fatalf("PrepareLaunch auto claude direct failed: %v", err)
+	}
+	defer claudeDirect.Close()
+	if claudeDirect.BridgeURL != "" {
+		t.Fatalf("expected auto Claude + claude-opus-4-6 to connect directly, got bridge %s", claudeDirect.BridgeURL)
+	}
+
+	// 2. Codex + gpt-5.4 -> native direct /v1/responses (no bridge)
+	codexDirect, err := PrepareLaunch(protocol.HarnessKindCodex, "gpt-5.4", autoCh)
+	if err != nil {
+		t.Fatalf("PrepareLaunch auto codex direct failed: %v", err)
+	}
+	defer codexDirect.Close()
+	if codexDirect.BridgeURL != "" {
+		t.Fatalf("expected auto Codex + gpt-5.4 to connect directly, got bridge %s", codexDirect.BridgeURL)
+	}
+
+	// 3. Codex + deepseek-reasoner -> resolves to openai_chat_completions -> uses loopback bridge
+	codexBridged, err := PrepareLaunch(protocol.HarnessKindCodex, "deepseek-reasoner", autoCh)
+	if err != nil {
+		t.Fatalf("PrepareLaunch auto codex bridged failed: %v", err)
+	}
+	defer codexBridged.Close()
+	if codexBridged.BridgeURL == "" {
+		t.Fatalf("expected auto Codex + deepseek-reasoner to use loopback bridge")
+	}
+}

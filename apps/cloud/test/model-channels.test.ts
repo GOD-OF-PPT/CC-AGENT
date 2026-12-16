@@ -208,6 +208,17 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
               createWSFrame('git.response', { ok: true, data: { path: '.agents/task/handoff.md' } }, { id: frame.id }),
             ),
           );
+        } else if (frame.type === 'git.artifact.write') {
+          const p = (frame.payload ?? {}) as { relPath?: string };
+          modernHostWs!.send(
+            JSON.stringify(
+              createWSFrame('git.response', { ok: true, data: { path: p.relPath ?? '.agents/task/ledger.md' } }, { id: frame.id }),
+            ),
+          );
+        } else if (frame.type === 'git.artifact.read') {
+          modernHostWs!.send(
+            JSON.stringify(createWSFrame('git.response', { ok: true, data: { exists: false, content: '' } }, { id: frame.id })),
+          );
         } else if (frame.type === 'session.start') {
           const p = (frame.payload ?? {}) as {
             sessionId?: string;
@@ -712,5 +723,75 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
     expect(chAUsage!.totalTokens).toBe(110_000);
     // 85k input * $2/1M ($0.17) + 25k output * $8/1M ($0.20) = $0.37
     expect(chAUsage!.estimatedCostUsd).toBeCloseTo(0.37, 4);
+  });
+
+  it('supports wireProtocol=auto (default) for multi-protocol gateways and resolves concrete protocol per model & carrier on session.start', async () => {
+    const createRes = await apiJson<{ id: string; wireProtocol: string }>('/api/model-channels', {
+      method: 'POST',
+      body: {
+        name: 'Photon Multi Gateway',
+        carrierHarness: 'dsh',
+        authMode: 'bearer',
+        baseUrl: 'https://gateway.example.com/v1',
+        apiKey: syntheticKeyA,
+        models: [
+          { id: 'claude-opus-4-6', isDefault: true },
+          { id: 'gpt-5.4' },
+          { id: 'deepseek-reasoner' },
+        ],
+      },
+    });
+    expect(createRes.status).toBe(201);
+    expect(createRes.data.wireProtocol).toBe('auto');
+    const multiId = createRes.data.id;
+
+    receivedStarts.length = 0;
+    // 1. Claude model -> anthropic_messages
+    const tClaude = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId: modernProjectId,
+        title: 'Auto Claude model',
+        description: 'Run Claude model on auto gateway',
+        mode: 'main_dir',
+        harness: 'dsh',
+        channelId: multiId,
+        model: 'claude-opus-4-6',
+      },
+    });
+    expect(tClaude.status).toBe(201);
+    expect(receivedStarts[0]?.channel?.wireProtocol).toBe('anthropic_messages');
+
+    // 2. GPT model -> openai_responses
+    const tGpt = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId: modernProjectId,
+        title: 'Auto GPT model',
+        description: 'Run GPT model on auto gateway',
+        mode: 'main_dir',
+        harness: 'codex',
+        channelId: multiId,
+        model: 'gpt-5.4',
+      },
+    });
+    expect(tGpt.status).toBe(201);
+    expect(receivedStarts[1]?.channel?.wireProtocol).toBe('openai_responses');
+
+    // 3. DeepSeek model -> openai_chat_completions
+    const tDs = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId: modernProjectId,
+        title: 'Auto DeepSeek model',
+        description: 'Run DeepSeek model on auto gateway',
+        mode: 'main_dir',
+        harness: 'dsh',
+        channelId: multiId,
+        model: 'deepseek-reasoner',
+      },
+    });
+    expect(tDs.status).toBe(201);
+    expect(receivedStarts[2]?.channel?.wireProtocol).toBe('openai_chat_completions');
   });
 });

@@ -30,6 +30,68 @@ import { decryptSecret, encryptSecret, maskSecret } from '../lib/crypto.js';
 import { assertSafePublicEndpoint } from '../lib/ssrf.js';
 
 export type CarrierHarnessKind = 'claude' | 'codex' | 'droid' | 'dsh';
+const SUPPORTED_CARRIER_HARNESSES = new Set<string>(['claude', 'codex', 'droid', 'dsh']);
+
+export type ConcreteChannelWireProtocol =
+  | 'anthropic_messages'
+  | 'openai_responses'
+  | 'openai_chat_completions';
+
+export function resolveEffectiveWireProtocol(
+  configured: ChannelWireProtocol | string | null | undefined,
+  targetHarness?: string | null,
+  model?: string | null,
+): ConcreteChannelWireProtocol {
+  if (
+    configured === 'anthropic_messages' ||
+    configured === 'openai_responses' ||
+    configured === 'openai_chat_completions'
+  ) {
+    return configured;
+  }
+
+  const rawModel = (model ?? '').trim().toLowerCase();
+  const bareModel = rawModel
+    .replace(/^custom:/, '')
+    .replace(/^cc-channel\//, '');
+  const shortModel = bareModel.includes('/')
+    ? bareModel.slice(bareModel.lastIndexOf('/') + 1)
+    : bareModel;
+
+  if (shortModel && shortModel !== 'default' && shortModel !== 'auto') {
+    if (
+      bareModel.startsWith('anthropic/') ||
+      shortModel.includes('claude') ||
+      shortModel.startsWith('opus') ||
+      shortModel.startsWith('sonnet') ||
+      shortModel.startsWith('haiku')
+    ) {
+      return 'anthropic_messages';
+    }
+    if (
+      bareModel.startsWith('openai/') ||
+      shortModel.startsWith('gpt-') ||
+      shortModel.startsWith('gpt4') ||
+      shortModel.startsWith('gpt5') ||
+      shortModel.startsWith('gpt6') ||
+      shortModel.startsWith('chatgpt-') ||
+      shortModel.includes('codex') ||
+      /^o[134](?:$|-|_)/.test(shortModel)
+    ) {
+      return 'openai_responses';
+    }
+    return 'openai_chat_completions';
+  }
+
+  switch ((targetHarness ?? '').trim().toLowerCase()) {
+    case 'claude':
+      return 'anthropic_messages';
+    case 'codex':
+      return 'openai_responses';
+    default:
+      return 'openai_chat_completions';
+  }
+}
 
 export interface PublicModelChannelItem {
   id: string;
@@ -69,7 +131,7 @@ export interface CreateOrUpdateChannelInput {
   name: string;
   slug?: string;
   enabled?: boolean;
-  wireProtocol: ChannelWireProtocol;
+  wireProtocol?: ChannelWireProtocol;
   carrierHarness: CarrierHarnessKind;
   authMode?: ChannelAuthMode;
   baseUrl: string;
@@ -241,6 +303,7 @@ export class ModelChannelService {
   async resolveRuntimeConfig(
     channelId: string,
     selectedModel?: string,
+    targetHarness?: string | null,
   ): Promise<{ row: ModelChannelRow; runtime: RuntimeChannelConfig; effectiveModel: string }> {
     const row = await this.getRow(channelId);
     if (!row) {
@@ -258,13 +321,20 @@ export class ModelChannelService {
       defaultEntry?.id?.trim() ||
       'default';
 
+    const effectiveHarness =
+      targetHarness && SUPPORTED_CARRIER_HARNESSES.has(targetHarness)
+        ? targetHarness
+        : row.carrierHarness;
+    const configuredWire: ChannelWireProtocol = (CHANNEL_WIRE_PROTOCOLS as readonly string[]).includes(row.wireProtocol)
+      ? (row.wireProtocol as ChannelWireProtocol)
+      : 'auto';
+    const concreteWire = resolveEffectiveWireProtocol(configuredWire, effectiveHarness, effectiveModel);
+
     const runtime: RuntimeChannelConfig = {
       channelId: row.id,
       slug: row.slug,
       name: row.name,
-      wireProtocol: (CHANNEL_WIRE_PROTOCOLS as readonly string[]).includes(row.wireProtocol)
-        ? (row.wireProtocol as ChannelWireProtocol)
-        : 'openai_chat_completions',
+      wireProtocol: concreteWire,
       authMode: (CHANNEL_AUTH_MODES as readonly string[]).includes(row.authMode)
         ? (row.authMode as ChannelAuthMode)
         : 'bearer',
@@ -443,14 +513,18 @@ export class ModelChannelService {
 
     const cleanModels = normalizeChannelModels(input.models ?? []);
 
+    const wireProtocol: ChannelWireProtocol = input.wireProtocol ?? 'auto';
+    const authMode: ChannelAuthMode =
+      input.authMode ?? (wireProtocol === 'anthropic_messages' ? 'x_api_key' : 'bearer');
+
     await this.db.insert(modelChannels).values({
       id,
       slug,
       name: input.name.trim(),
       enabled: input.enabled ?? true,
-      wireProtocol: input.wireProtocol,
+      wireProtocol,
       carrierHarness: input.carrierHarness,
-      authMode: input.authMode ?? 'bearer',
+      authMode,
       baseUrl: input.baseUrl.trim(),
       apiKeyEnc,
       apiKeyMasked,
@@ -471,9 +545,9 @@ export class ModelChannelService {
       detail: {
         slug,
         name: input.name.trim(),
-        wireProtocol: input.wireProtocol,
+        wireProtocol,
         carrierHarness: input.carrierHarness,
-        authMode: input.authMode ?? 'bearer',
+        authMode,
         origin: safeOriginForAudit(input.baseUrl),
         modelCount: cleanModels.length,
         hasApiKey: Boolean(apiKeyEnc),
@@ -673,6 +747,7 @@ export class ModelChannelService {
     channelId?: string;
     preferredHostId?: string | 'cloud' | null;
     wireProtocol?: ChannelWireProtocol;
+    carrierHarness?: CarrierHarnessKind;
     authMode?: ChannelAuthMode;
     baseUrl?: string;
     apiKey?: string;
@@ -690,7 +765,8 @@ export class ModelChannelService {
 
     const storedCreds = existing ? this.decryptCredentials(existing) : { apiKey: '', customHeaders: [] };
     const wireProtocol: ChannelWireProtocol =
-      input.wireProtocol ?? (existing?.wireProtocol as ChannelWireProtocol) ?? 'openai_chat_completions';
+      input.wireProtocol ?? (existing?.wireProtocol as ChannelWireProtocol) ?? 'auto';
+    const carrierHarness = input.carrierHarness ?? existing?.carrierHarness ?? 'claude';
     const authMode: ChannelAuthMode =
       input.authMode ?? (existing?.authMode as ChannelAuthMode) ?? 'bearer';
     const baseUrl = (input.baseUrl ?? existing?.baseUrl ?? '').trim();
@@ -698,16 +774,6 @@ export class ModelChannelService {
       input.apiKey !== undefined && input.apiKey.trim() !== '' ? input.apiKey.trim() : storedCreds.apiKey;
     const customHeaders =
       input.customHeaders !== undefined ? input.customHeaders : storedCreds.customHeaders;
-
-    const cmd: ChannelProbeCommand = {
-      wireProtocol,
-      authMode,
-      baseUrl,
-      ...(apiKey ? { apiKey } : {}),
-      ...(customHeaders.length > 0 ? { customHeaders } : {}),
-      ...(input.testModel?.trim() ? { testModel: input.testModel.trim() } : {}),
-      ...(input.verifyInference !== undefined ? { verifyInference: input.verifyInference } : {}),
-    };
 
     let targetHostId: string | null = null;
     if (input.preferredHostId && input.preferredHostId !== 'cloud') {
@@ -725,18 +791,87 @@ export class ModelChannelService {
       if (hit) targetHostId = hit.id;
     }
 
-    let report: ChannelProbeReportPayload;
-    let executedVia = 'cloud';
+    const executedVia = targetHostId ? `host:${targetHostId}` : 'cloud';
+    const runSingleProbe = async (
+      concreteWire: ConcreteChannelWireProtocol,
+      overrideTestModel?: string,
+    ): Promise<ChannelProbeReportPayload> => {
+      const testModel = (overrideTestModel ?? input.testModel)?.trim();
+      const cmd: ChannelProbeCommand = {
+        wireProtocol: concreteWire,
+        authMode,
+        baseUrl,
+        ...(apiKey ? { apiKey } : {}),
+        ...(customHeaders.length > 0 ? { customHeaders } : {}),
+        ...(testModel ? { testModel } : {}),
+        ...(input.verifyInference !== undefined ? { verifyInference: input.verifyInference } : {}),
+      };
+      if (targetHostId) {
+        return this.hub.requestHost<ChannelProbeReportPayload>(
+          targetHostId,
+          createWSFrame<ChannelProbeCommand>('channel.probe', cmd),
+          25_000,
+        );
+      }
+      return this.probeDirectlyFromCloud(cmd);
+    };
 
-    if (targetHostId) {
-      executedVia = `host:${targetHostId}`;
-      report = await this.hub.requestHost<ChannelProbeReportPayload>(
-        targetHostId,
-        createWSFrame<ChannelProbeCommand>('channel.probe', cmd),
-        25_000,
-      );
+    let report: ChannelProbeReportPayload;
+    if (wireProtocol !== 'auto') {
+      report = await runSingleProbe(wireProtocol);
     } else {
-      report = await this.probeDirectlyFromCloud(cmd);
+      const primaryWire = resolveEffectiveWireProtocol('auto', carrierHarness, input.testModel);
+      const candidateOrder: ConcreteChannelWireProtocol[] = [primaryWire];
+      for (const fallback of [
+        'openai_chat_completions',
+        'anthropic_messages',
+        'openai_responses',
+      ] as const) {
+        if (!candidateOrder.includes(fallback)) {
+          candidateOrder.push(fallback);
+        }
+      }
+
+      const first = await runSingleProbe(candidateOrder[0]!);
+      let bestDiscovered = Array.isArray(first?.discoveredModels) ? first.discoveredModels : [];
+      report = first;
+
+      const isAuthFail = typeof first?.error === 'string' && /HTTP 40[13]/.test(first.error);
+      if (!first?.ok && !isAuthFail) {
+        const discoveredModelId = input.testModel?.trim() || bestDiscovered[0]?.id?.trim();
+        const inferredForDiscovered = discoveredModelId
+          ? resolveEffectiveWireProtocol('auto', carrierHarness, discoveredModelId)
+          : null;
+        const retryOrder = candidateOrder.slice(1);
+        if (inferredForDiscovered && retryOrder.includes(inferredForDiscovered)) {
+          retryOrder.splice(retryOrder.indexOf(inferredForDiscovered), 1);
+          retryOrder.unshift(inferredForDiscovered);
+        }
+        for (const nextWire of retryOrder) {
+          const next = await runSingleProbe(nextWire, discoveredModelId);
+          const nextModels = Array.isArray(next?.discoveredModels) ? next.discoveredModels : [];
+          if (bestDiscovered.length === 0 && nextModels.length > 0) {
+            bestDiscovered = nextModels;
+          }
+          if (next?.ok) {
+            report = {
+              ...next,
+              discoveredModels: nextModels.length > 0 ? nextModels : bestDiscovered,
+            };
+            break;
+          }
+          if (typeof next?.error === 'string' && /HTTP 40[13]/.test(next.error)) {
+            break;
+          }
+        }
+        if (
+          !report.ok &&
+          bestDiscovered.length > 0 &&
+          (!Array.isArray(report.discoveredModels) || report.discoveredModels.length === 0)
+        ) {
+          report = { ...report, discoveredModels: bestDiscovered };
+        }
+      }
     }
 
     const normalizedReport: ChannelProbeReportPayload = {

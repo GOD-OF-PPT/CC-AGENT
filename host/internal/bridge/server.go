@@ -923,7 +923,70 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 	emitEvent("response.completed", map[string]any{"response": completedObj})
 }
 
-func (s *Server) applyUpstreamHeaders(req *http.Request) {
+// ResolveEffectiveWireProtocol maps `auto` (multi-protocol gateway) to a concrete wire protocol
+// using the model family first (Claude -> /v1/messages, GPT/o-series/Codex -> /v1/responses,
+// other models -> /chat/completions) and falling back to carrier harness native protocol.
+func ResolveEffectiveWireProtocol(
+	configured protocol.ChannelWireProtocol,
+	harness protocol.HarnessKind,
+	model string,
+) protocol.ChannelWireProtocol {
+	switch configured {
+	case protocol.ChannelWireProtocolAnthropicMessages,
+		protocol.ChannelWireProtocolOpenaiResponses,
+		protocol.ChannelWireProtocolOpenaiChatCompletions:
+		return configured
+	}
+
+	raw := strings.ToLower(strings.TrimSpace(model))
+	bare := strings.TrimPrefix(strings.TrimPrefix(raw, "custom:"), "cc-channel/")
+	short := bare
+	if idx := strings.LastIndexByte(bare, '/'); idx >= 0 {
+		short = bare[idx+1:]
+	}
+
+	if short != "" && short != "default" && short != "auto" {
+		if strings.HasPrefix(bare, "anthropic/") ||
+			strings.Contains(short, "claude") ||
+			strings.HasPrefix(short, "opus") ||
+			strings.HasPrefix(short, "sonnet") ||
+			strings.HasPrefix(short, "haiku") {
+			return protocol.ChannelWireProtocolAnthropicMessages
+		}
+		if strings.HasPrefix(bare, "openai/") ||
+			strings.HasPrefix(short, "gpt-") ||
+			strings.HasPrefix(short, "gpt4") ||
+			strings.HasPrefix(short, "gpt5") ||
+			strings.HasPrefix(short, "gpt6") ||
+			strings.HasPrefix(short, "chatgpt-") ||
+			strings.Contains(short, "codex") ||
+			isOpenAIReasoningSlug(short) {
+			return protocol.ChannelWireProtocolOpenaiResponses
+		}
+		return protocol.ChannelWireProtocolOpenaiChatCompletions
+	}
+
+	switch harness {
+	case protocol.HarnessKindClaude:
+		return protocol.ChannelWireProtocolAnthropicMessages
+	case protocol.HarnessKindCodex:
+		return protocol.ChannelWireProtocolOpenaiResponses
+	default:
+		return protocol.ChannelWireProtocolOpenaiChatCompletions
+	}
+}
+
+func isOpenAIReasoningSlug(s string) bool {
+	if len(s) < 2 || s[0] != 'o' {
+		return false
+	}
+	if s[1] != '1' && s[1] != '3' && s[1] != '4' {
+		return false
+	}
+	return len(s) == 2 || s[2] == '-' || s[2] == '_'
+}
+
+func (s *Server) applyUpstreamHeaders(req *http.Request, wire protocol.ChannelWireProtocol) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	ch := s.cfg.Channel
@@ -936,7 +999,7 @@ func (s *Server) applyUpstreamHeaders(req *http.Request) {
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 		}
 	}
-	if ch.WireProtocol == protocol.ChannelWireProtocolAnthropicMessages {
+	if wire == protocol.ChannelWireProtocolAnthropicMessages {
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
 	for _, h := range ch.CustomHeaders {
@@ -952,7 +1015,8 @@ func (s *Server) executeUpstream(
 	req *CanonicalTurnRequest,
 	emit func(CanonicalStreamEvent) error,
 ) error {
-	switch s.cfg.Channel.WireProtocol {
+	effectiveWire := ResolveEffectiveWireProtocol(s.cfg.Channel.WireProtocol, "", req.Model)
+	switch effectiveWire {
 	case protocol.ChannelWireProtocolAnthropicMessages:
 		return s.callAnthropicUpstream(ctx, req, emit)
 	case protocol.ChannelWireProtocolOpenaiResponses:
@@ -1015,7 +1079,13 @@ func (s *Server) doUpstreamPost(ctx context.Context, endpoint string, payload an
 	if err != nil {
 		return nil, err
 	}
-	s.applyUpstreamHeaders(httpReq)
+	wire := s.cfg.Channel.WireProtocol
+	if strings.HasSuffix(endpoint, "/v1/messages") {
+		wire = protocol.ChannelWireProtocolAnthropicMessages
+	} else if strings.HasSuffix(endpoint, "/responses") {
+		wire = protocol.ChannelWireProtocolOpenaiResponses
+	}
+	s.applyUpstreamHeaders(httpReq, wire)
 	resp, err := s.cfg.HTTPClient.Do(httpReq)
 	if err != nil {
 		return nil, err

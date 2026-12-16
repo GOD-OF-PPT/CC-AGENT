@@ -3,7 +3,7 @@
 
 export const PROTOCOL_VERSION = "0.8.0" as const;
 
-export const CHANNEL_WIRE_PROTOCOLS = ["anthropic_messages","openai_responses","openai_chat_completions"] as const;
+export const CHANNEL_WIRE_PROTOCOLS = ["auto","anthropic_messages","openai_responses","openai_chat_completions"] as const;
 export type ChannelWireProtocol = (typeof CHANNEL_WIRE_PROTOCOLS)[number];
 
 export const CHANNEL_AUTH_MODES = ["bearer","x_api_key","none"] as const;

@@ -770,7 +770,7 @@ export class SessionService {
         throw new Error('Model channel service is not configured');
       }
       this.channelService.assertHostSupportsCustomChannels(task.hostId);
-      const resolved = await this.channelService.resolveRuntimeConfig(channelId, model);
+      const resolved = await this.channelService.resolveRuntimeConfig(channelId, model, harness);
       // Respect user-selected landing harness (codex / claude / droid) since host PrepareLaunch
       // supports local protocol bridging across all three; fall back to channel default otherwise.
       harness = SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(harness)
@@ -1982,7 +1982,11 @@ export class SessionService {
         if (activeChannelId && this.channelService) {
           this.channelService.assertHostSupportsCustomChannels(task.hostId);
           runtimeChannel = (
-            await this.channelService.resolveRuntimeConfig(activeChannelId, patch.model ?? latest.model)
+            await this.channelService.resolveRuntimeConfig(
+              activeChannelId,
+              patch.model ?? latest.model,
+              latest.harness,
+            )
           ).runtime;
         }
         await this.hub.requestHost(
@@ -2142,7 +2146,11 @@ export class SessionService {
         let effectiveHarness: HarnessKind = opts.targetHarness;
         let effectiveModel = nextModel;
         if (nextChannelId && this.channelService) {
-          const resolved = await this.channelService.resolveRuntimeConfig(nextChannelId, nextModel);
+          const resolved = await this.channelService.resolveRuntimeConfig(
+            nextChannelId,
+            nextModel,
+            opts.targetHarness,
+          );
           effectiveHarness = SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(opts.targetHarness)
             ? opts.targetHarness
             : (resolved.row.carrierHarness as HarnessKind);

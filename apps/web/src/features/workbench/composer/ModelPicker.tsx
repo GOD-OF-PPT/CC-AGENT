@@ -719,7 +719,9 @@ export function ModelPicker({
                     ? `软预算余 ${Math.max(0, Math.round(100 - browsedChannel.usageSummary.budgetUsedPercent))}%`
                     : `${browsedChannel.models.length} 模型`}
                 {' · '}
-                {browsedChannel.wireProtocol.replace('openai_', '').replace('anthropic_', '')}
+                {browsedChannel.wireProtocol === 'auto'
+                  ? '全协议自动'
+                  : browsedChannel.wireProtocol.replace('openai_', '').replace('anthropic_', '')}
               </span>
             </div>
           ) : (

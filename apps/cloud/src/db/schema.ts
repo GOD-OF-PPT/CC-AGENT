@@ -653,7 +653,7 @@ export const modelChannels = pgTable('model_channels', {
   slug: text('slug').notNull().unique(),
   name: text('name').notNull(),
   enabled: boolean('enabled').notNull().default(true),
-  wireProtocol: text('wire_protocol').notNull(), // 'anthropic_messages' | 'openai_responses' | 'openai_chat_completions'
+  wireProtocol: text('wire_protocol').notNull(), // 'auto' | 'anthropic_messages' | 'openai_responses' | 'openai_chat_completions'
   carrierHarness: text('carrier_harness').notNull(), // 'claude' | 'codex' | 'droid'
   authMode: text('auth_mode').notNull().default('bearer'), // 'bearer' | 'x_api_key' | 'none'
   baseUrl: text('base_url').notNull(),

@@ -255,6 +255,9 @@ describe('Custom Model Channels Web UI & Quota Isolation', () => {
   });
 
   it('renders ModelChannelsPanel cards with masked credentials, accurate bridge indicators, preset quick-fill, and two-step delete confirmation', () => {
+    expect(describeChannelRouting('auto', 'claude', 'bearer', false).bridged).toBe(false);
+    expect(describeChannelRouting('auto', 'codex', 'bearer', false).bridged).toBe(false);
+    expect(describeChannelRouting('auto', 'dsh', 'bearer', false).bridged).toBe(true);
     expect(describeChannelRouting('anthropic_messages', 'claude', 'x_api_key', false).bridged).toBe(false);
     expect(describeChannelRouting('openai_chat_completions', 'claude', 'bearer', false).bridged).toBe(true);
     expect(describeChannelRouting('openai_responses', 'codex', 'bearer', false).bridged).toBe(false);
