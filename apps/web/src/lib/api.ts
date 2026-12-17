@@ -97,6 +97,7 @@ export interface HostItem {
   metrics: Partial<HostMetrics>;
   clis: CLIProbeInfo[];
   cloneRoot: string | null;
+  stoppedAt?: string | null;
   revokedAt: string | null;
   createdAt: string;
 }
@@ -283,9 +284,22 @@ export const authApi = {
   },
 };
 
+export function buildHostResumeCommand(host: Pick<HostItem, 'os'>): string {
+  return host.os.toLowerCase().includes('win')
+    ? 'cc-host service start'
+    : '~/.local/bin/cc-host service start || cc-host service start';
+}
+
 export const hostsApi = {
   list() {
     return apiFetch<{ items: HostItem[] }>('/api/hosts');
+  },
+
+  stop(id: string) {
+    return apiFetch<{ ok: true; id: string; stoppedAt: string; rpcAcked: boolean }>(
+      `/api/hosts/${encodeURIComponent(id)}/stop`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
   },
 
   createPairingCode(labelHint?: string) {

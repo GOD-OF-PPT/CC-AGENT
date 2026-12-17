@@ -204,6 +204,7 @@ export function createHostRoutes(
         clis: h.clisJson,
         cloneRoot: h.cloneRoot,
         maxConcurrentTasks: h.maxConcurrentTasks ?? null,
+        stoppedAt: h.stoppedAt instanceof Date ? h.stoppedAt.toISOString() : (h.stoppedAt ?? null),
         revokedAt: h.revokedAt instanceof Date ? h.revokedAt.toISOString() : h.revokedAt,
         createdAt: h.createdAt instanceof Date ? h.createdAt.toISOString() : String(h.createdAt),
       })),
@@ -243,6 +244,32 @@ export function createHostRoutes(
     });
 
     return c.json({ ok: true, id: hostId, ...updates });
+  });
+
+  router.post('/:id/stop', async (c) => {
+    const auth = c.get('auth');
+    const hostId = c.req.param('id');
+    const [existing] = await db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    if (!existing) {
+      return c.json({ error: 'Host not found' }, 404);
+    }
+    if (existing.revokedAt) {
+      return c.json({ error: 'Host token is already revoked' }, 400);
+    }
+
+    const { rpcAcked, stoppedAt } = await hub.stopHost(hostId, 'manual_stop');
+
+    await recordAudit(db, {
+      actor: auth.user.username,
+      action: 'host.stopped',
+      targetType: 'host',
+      targetId: hostId,
+      detail: { name: existing.name, rpcAcked },
+      ip: getClientIp(c),
+      userAgent: c.req.header('user-agent'),
+    });
+
+    return c.json({ ok: true, id: hostId, stoppedAt, rpcAcked });
   });
 
   router.post('/:id/revoke', async (c) => {

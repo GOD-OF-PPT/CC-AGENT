@@ -737,6 +737,7 @@ export function App() {
                       ...h,
                       online: ev.online,
                       lastSeenAt: ev.lastSeenAt ?? h.lastSeenAt,
+                      stoppedAt: ev.online ? null : ev.stoppedAt ? ev.stoppedAt : h.stoppedAt ?? null,
                       version: ev.version ?? h.version,
                       capabilities: ev.capabilities ?? h.capabilities,
                       metrics: ev.metrics ?? h.metrics,

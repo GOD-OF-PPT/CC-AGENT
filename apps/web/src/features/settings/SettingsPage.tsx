@@ -2,6 +2,7 @@ import { startRegistration } from '@simplewebauthn/browser';
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   authApi,
+  buildHostResumeCommand,
   hostsApi,
   type AuditLogItem,
   type AuthUser,
@@ -9,12 +10,12 @@ import {
   type HostItem,
   type PairingCodeResponse,
 } from '../../lib/api';
-import { CopyIcon, KeyIcon, RefreshIcon, UnlockIcon } from '../../components/ui/icons';
+import { CopyIcon, KeyIcon, RefreshIcon, StopSquareIcon, UnlockIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 
-const LATEST_HOST_VERSION = '0.4.11';
+const LATEST_HOST_VERSION = '0.4.12';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
   return h.os.toLowerCase().includes('win')
@@ -65,6 +66,7 @@ export function SettingsPage({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [stopTarget, setStopTarget] = useState<HostItem | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<HostItem | null>(null);
   const passkeyDeleteConfirm = useKeyedConfirmArm(3500);
 
@@ -98,6 +100,26 @@ export function SettingsPage({
       void loadSecurityData();
     } catch (err) {
       setError(err instanceof Error ? err.message : '生成配对码失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleStopHost(host: HostItem) {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const res = await hostsApi.stop(host.id);
+      await onRefreshHosts();
+      await loadSecurityData();
+      setNotice(
+        res.rpcAcked
+          ? `已显式停止主机「${host.name}」的 cc-host 守护进程（配对凭证保留，随时可执行 cc-host service start 恢复）`
+          : `已标记主机「${host.name}」为手动停止并断开连接（若本机进程仍在，可执行 cc-host service stop；配对凭证保留）`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '停止主机连接失败');
     } finally {
       setBusy(false);
     }
@@ -284,6 +306,7 @@ export function SettingsPage({
                       <StatusDot status={h.revokedAt ? 'red' : h.online ? 'online' : 'offline'} />
                       <strong className="cc-host-card-name">{h.name}</strong>
                       <Badge>{h.os}/{h.arch}</Badge>
+                      {!h.revokedAt && !h.online && h.stoppedAt && <Badge tone="amber">已手动停止</Badge>}
                       {h.revokedAt && <Badge tone="red">已吊销</Badge>}
                     </div>
                     {!h.revokedAt && (
@@ -309,6 +332,36 @@ export function SettingsPage({
                             onClick={() => void handleReleaseIdleSessions(h)}
                           >
                             <UnlockIcon size={12} /> 释放空闲锁 ({h.metrics?.activeSessions})
+                          </Button>
+                        )}
+                        {h.online && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={busy}
+                            title="显式停止宿主机 cc-host 守护进程以释放资源（保留配对凭证，不触发掉线告警）"
+                            onClick={() => setStopTarget(h)}
+                          >
+                            <StopSquareIcon size={11} /> 停止连接
+                          </Button>
+                        )}
+                        {!h.online && h.stoppedAt && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            title="复制宿主机恢复启动命令（保留原配对凭证）"
+                            onClick={async () => {
+                              const ok = await copyTextToClipboard(buildHostResumeCommand(h));
+                              setNotice(
+                                ok
+                                  ? '已复制宿主机恢复启动命令（在宿主机终端执行即可重新连接）'
+                                  : '复制失败，请在宿主机终端执行 cc-host service start',
+                              );
+                            }}
+                          >
+                            <CopyIcon size={12} /> 复制恢复命令
                           </Button>
                         )}
                         <Button
@@ -517,6 +570,28 @@ export function SettingsPage({
           </div>
         </Card>
       </div>
+      <ConfirmModal
+        open={Boolean(stopTarget)}
+        title="停止宿主机 cc-host 连接"
+        description={
+          stopTarget
+            ? `将通知宿主机「${stopTarget.name}」优雅关闭后台 cc-host 守护进程以释放 CPU/内存资源。设备配对凭证将保留，不会触发掉线告警，后续随时可在该宿主机终端运行 cc-host service start 恢复连接。`
+            : ''
+        }
+        warning={
+          stopTarget && (stopTarget.metrics?.activeSessions ?? 0) > 0
+            ? `该宿主机当前有 ${stopTarget.metrics?.activeSessions} 个活跃托管会话，停止连接将中止它们。`
+            : undefined
+        }
+        confirmLabel="确认停止连接"
+        busy={busy}
+        onCancel={() => setStopTarget(null)}
+        onConfirm={async () => {
+          const target = stopTarget;
+          setStopTarget(null);
+          if (target) await handleStopHost(target);
+        }}
+      />
       <ConfirmModal
         open={Boolean(revokeTarget)}
         title="确认吊销宿主机令牌"

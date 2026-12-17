@@ -92,6 +92,7 @@ export const hosts = pgTable('hosts', {
   clisJson: jsonb('clis_json').$type<unknown[]>().notNull().default([]),
   cloneRoot: text('clone_root'),
   maxConcurrentTasks: integer('max_concurrent_tasks'),
+  stoppedAt: timestamp('stopped_at', { withTimezone: true }),
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });

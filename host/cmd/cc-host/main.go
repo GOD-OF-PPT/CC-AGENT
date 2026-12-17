@@ -40,7 +40,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.4.11"
+const HostVersion = "0.4.12"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -63,6 +63,7 @@ var HostCapabilities = []string{
 	"channels.bridge",
 	"channels.probe",
 	"mcp.inject",
+	"host.stop",
 }
 
 func main() {
@@ -80,6 +81,10 @@ func main() {
 		err = cmdPair(os.Args[2:])
 	case "run":
 		err = cmdRun(os.Args[2:])
+	case "start":
+		err = cmdService(append([]string{"start"}, os.Args[2:]...))
+	case "stop":
+		err = cmdService(append([]string{"stop"}, os.Args[2:]...))
 	case "service":
 		err = cmdService(os.Args[2:])
 	case "doctor":
@@ -102,7 +107,8 @@ func printUsage() {
 	fmt.Println("Usage:")
 	fmt.Println("  cc-host pair --cloud <url> --code <code> [--name <name>] [--config <path>]")
 	fmt.Println("  cc-host run [--config <path>]")
-	fmt.Println("  cc-host service <install|uninstall|status> [--config <path>] [--user .\\<User>]")
+	fmt.Println("  cc-host start | stop")
+	fmt.Println("  cc-host service <install|uninstall|start|stop|status> [--config <path>] [--user .\\<User>]")
 	fmt.Println("  cc-host doctor [--config <path>]")
 	fmt.Println("  cc-host mcp-stdio [--cloud <url>] [--token <deviceToken>] [--config <path>]")
 	fmt.Println("  cc-host version")
@@ -219,6 +225,9 @@ func cmdRun(args []string) error {
 }
 
 func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) error {
+	loopCtx, cancelLoop := context.WithCancel(ctx)
+	defer cancelLoop()
+
 	if strings.TrimSpace(cfg.DeviceToken) != "" {
 		unregToken := redact.RegisterDynamicSecret(cfg.DeviceToken)
 		defer unregToken()
@@ -329,8 +338,8 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 				if st, err := os.Stat(pollDir); err != nil || !st.IsDir() {
 					pollDir = ""
 				}
-				catalogs := adapterMgr.ListAllModels(ctx, pollDir, "", false)
-				if ctx.Err() != nil {
+				catalogs := adapterMgr.ListAllModels(loopCtx, pollDir, "", false)
+				if loopCtx.Err() != nil {
 					return
 				}
 				raw, _ := json.Marshal(protocol.ModelsReportPayload{
@@ -345,7 +354,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 
 				// Also publish global local SKILL.md catalog on connect
 				skills := scanner.ScanSkills("", "")
-				if ctx.Err() == nil && len(skills) > 0 {
+				if loopCtx.Err() == nil && len(skills) > 0 {
 					sRaw, _ := json.Marshal(protocol.SkillsReportPayload{
 						HostID: cfg.HostID,
 						Items:  skills,
@@ -574,6 +583,23 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 						Payload: raw,
 					})
 				}()
+			case protocol.WSFrameTypeHostStop:
+				raw, _ := json.Marshal(protocol.GitResponsePayload{Ok: true})
+				_ = client.SendFrame(protocol.WSFrame{
+					Type:    protocol.WSFrameTypeHostStopResponse,
+					ID:      frame.ID,
+					TS:      time.Now().UTC().Format(time.RFC3339Nano),
+					Payload: raw,
+				})
+				fmt.Println("[cc-host] received explicit host.stop command from Cloud; shutting down cleanly.")
+				go func() {
+					time.Sleep(150 * time.Millisecond)
+					adapterMgr.CloseAll()
+					ptyMgr.CloseAll()
+					_ = inhibitor.ForceRelease()
+					service.RequestStopFromDaemon()
+					cancelLoop()
+				}()
 			case protocol.WSFrameTypeGhReposList,
 				protocol.WSFrameTypeGhRepoClone,
 				protocol.WSFrameTypeGhPrCreate,
@@ -617,10 +643,15 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 	}
 
 	fmt.Printf("[cc-host] starting outbound WSS loop hostId=%s cloud=%s\n", cfg.HostID, cfg.CloudURL)
-	err := client.Run(ctx)
+	err := client.Run(loopCtx)
 	if errors.Is(err, transport.ErrTokenRevoked) {
 		fmt.Fprintln(os.Stderr, "[cc-host] device token revoked; exiting cleanly.")
 		return err
+	}
+	if errors.Is(err, transport.ErrHostStopped) {
+		fmt.Println("[cc-host] host stopped explicitly; exiting cleanly.")
+		service.RequestStopFromDaemon()
+		return nil
 	}
 	if errors.Is(err, context.Canceled) {
 		return nil
@@ -997,7 +1028,7 @@ func handleGithubCommand(ctx context.Context, client *transport.Client, cfg *con
 
 func cmdService(args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: cc-host service <install|uninstall|status>")
+		return errors.New("usage: cc-host service <install|uninstall|start|stop|status>")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("service", flag.ContinueOnError)
@@ -1030,6 +1061,18 @@ func cmdService(args []string) error {
 			return err
 		}
 		fmt.Println("[cc-host] service uninstalled successfully.")
+		return nil
+	case "start":
+		if err := service.Start(); err != nil {
+			return err
+		}
+		fmt.Println("[cc-host] service started.")
+		return nil
+	case "stop":
+		if err := service.Stop(); err != nil {
+			return err
+		}
+		fmt.Println("[cc-host] service stopped.")
 		return nil
 	case "status":
 		st, err := service.Status()

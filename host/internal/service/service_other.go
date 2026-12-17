@@ -6,15 +6,18 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 )
+
+const systemdUnitName = "cc-agent-host.service"
 
 func unitPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".config", "systemd", "user", "cc-agent-host.service"), nil
+	return filepath.Join(home, ".config", "systemd", "user", systemdUnitName), nil
 }
 
 func Install(opts InstallOptions) error {
@@ -35,13 +38,53 @@ After=network-online.target
 
 [Service]
 ExecStart=%s
-Restart=always
+Restart=on-failure
 RestartSec=5
 
 [Install]
 WantedBy=default.target
 `, ServiceDescription, execStart)
-	return os.WriteFile(p, []byte(unit), 0o644)
+	if err := os.WriteFile(p, []byte(unit), 0o644); err != nil {
+		return err
+	}
+	_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+	_ = exec.Command("systemctl", "--user", "enable", "--now", systemdUnitName).Run()
+	return nil
+}
+
+func Start() error {
+	p, err := unitPath()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(p); err != nil {
+		return fmt.Errorf("systemd user unit not installed (%s); run 'cc-host service install' first", p)
+	}
+	_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+	return exec.Command("systemctl", "--user", "start", systemdUnitName).Run()
+}
+
+func Stop() error {
+	p, err := unitPath()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(p); err != nil {
+		return nil
+	}
+	return exec.Command("systemctl", "--user", "stop", systemdUnitName).Run()
+}
+
+func RequestStopFromDaemon() {
+	p, err := unitPath()
+	if err != nil {
+		return
+	}
+	if _, err := os.Stat(p); err != nil {
+		return
+	}
+	cmd := exec.Command("sh", "-c", `sleep 0.3 && systemctl --user stop cc-agent-host.service >/dev/null 2>&1`)
+	_ = cmd.Start()
 }
 
 func Uninstall() error {
@@ -49,6 +92,7 @@ func Uninstall() error {
 	if err != nil {
 		return err
 	}
+	_ = exec.Command("systemctl", "--user", "disable", "--now", systemdUnitName).Run()
 	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -63,7 +107,8 @@ func Status() (StatusInfo, error) {
 	if _, err := os.Stat(p); err != nil {
 		return StatusInfo{Installed: false, Details: "systemd user unit not installed"}, nil
 	}
-	return StatusInfo{Installed: true, Details: p}, nil
+	running := exec.Command("systemctl", "--user", "is-active", "--quiet", systemdUnitName).Run() == nil
+	return StatusInfo{Installed: true, Running: running, Details: p}, nil
 }
 
 func RunMaybeAsService(ctx context.Context, runFn func(context.Context) error) error {

@@ -7,6 +7,7 @@ export interface HostStatusSnapshot {
   name: string;
   online: boolean;
   lastSeenAt?: string | null;
+  stoppedAt?: string | null;
   revokedAt?: string | null;
 }
 
@@ -52,6 +53,14 @@ export function reconcileHostNotifications(
 
   for (const host of nextHosts) {
     if (host.revokedAt) {
+      byHostId.delete(host.id);
+      nextDismissedOfflineIds.delete(host.id);
+      continue;
+    }
+
+    if (!host.online && host.stoppedAt) {
+      activeHostIds.add(host.id);
+      nextOnlineById.set(host.id, false);
       byHostId.delete(host.id);
       nextDismissedOfflineIds.delete(host.id);
       continue;

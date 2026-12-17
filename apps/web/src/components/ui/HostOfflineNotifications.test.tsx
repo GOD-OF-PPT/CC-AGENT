@@ -140,4 +140,28 @@ describe('HostOfflineNotifications & reconcileHostNotifications', () => {
       root.unmount();
     });
   });
+
+  it('suppresses offline alert notifications for explicitly stopped hosts while alerting on unexpected drops', () => {
+    const t0 = '2026-12-17T15:50:00.000Z';
+    const t1 = '2026-12-17T15:51:00.000Z';
+    const prevOnline = new Map<string, boolean>([
+      ['h_mac', true],
+      ['h_win', true],
+    ]);
+
+    const res = reconcileHostNotifications(
+      [],
+      [
+        { id: 'h_mac', name: 'MAC-DEV', online: false, stoppedAt: t0, lastSeenAt: t0 },
+        { id: 'h_win', name: 'DESKTOP-Q6CO5U9', online: false, stoppedAt: null, lastSeenAt: t0 },
+      ],
+      prevOnline,
+      new Set(),
+      t1,
+    );
+
+    expect(res.notifications).toHaveLength(1);
+    expect(res.notifications[0]?.hostId).toBe('h_win');
+    expect(res.notifications.some((n) => n.hostId === 'h_mac')).toBe(false);
+  });
 });

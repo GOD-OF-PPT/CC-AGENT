@@ -628,8 +628,9 @@ model = "gpt-5.6-luna"
         const res = await apiJson<{ items: Array<{ id: string; name: string; version: string; online: boolean; capabilities?: string[] }> }>('/api/hosts');
         return res.data.items.find((h) => h.name === 'v02-Mock-Host' && h.online);
       }, 12_000);
-      expect(hostRow.version).toBe('0.4.11');
+      expect(hostRow.version).toBe('0.4.12');
       expect(hostRow.capabilities).toContain('models.catalog');
+      expect(hostRow.capabilities).toContain('host.stop');
       expect(hostRow.capabilities).toContain('channels.custom');
       expect(hostRow.capabilities).toContain('channels.bridge');
       expect(hostRow.capabilities).toContain('channels.probe');
@@ -655,6 +656,24 @@ model = "gpt-5.6-luna"
         expect.arrayContaining(['gemini-4-carbon-high', 'gemini-4-neon-xhigh', 'claude-opus-5-5-high']),
       );
       expect(byHarness.get('claude')?.models.map((m) => m.id)).toContain('opus');
+
+      // Verify explicit POST /api/hosts/:id/stop shuts down cc-host cleanly without revoking token
+      const stopRes = await apiJson<{ ok: boolean; stoppedAt: string; rpcAcked: boolean }>(
+        `/api/hosts/${hostRow.id}/stop`,
+        { method: 'POST', body: {} },
+      );
+      expect(stopRes.status).toBe(200);
+      expect(stopRes.data.ok).toBe(true);
+      expect(stopRes.data.rpcAcked).toBe(true);
+      expect(stopRes.data.stoppedAt).toBeTruthy();
+
+      const hostsAfterStop = await apiJson<{
+        items: Array<{ id: string; online: boolean; stoppedAt: string | null; revokedAt: string | null }>;
+      }>('/api/hosts');
+      const stoppedHost = hostsAfterStop.data.items.find((h) => h.id === hostRow.id);
+      expect(stoppedHost?.online).toBe(false);
+      expect(stoppedHost?.stoppedAt).toBeTruthy();
+      expect(stoppedHost?.revokedAt).toBeNull();
     }, 35_000);
 
     it('invalidates stale v1 external_sessions cache and cleans legacy system prompts + Droid .settings sidecars', async () => {

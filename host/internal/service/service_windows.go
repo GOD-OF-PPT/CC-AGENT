@@ -66,6 +66,46 @@ func Install(opts InstallOptions) error {
 	return nil
 }
 
+func Start() error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("connect Windows SCM (run as Administrator): %w", err)
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(ServiceName)
+	if err != nil {
+		return fmt.Errorf("open service %s: %w", ServiceName, err)
+	}
+	defer s.Close()
+
+	return s.Start()
+}
+
+func Stop() error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("connect Windows SCM (run as Administrator): %w", err)
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(ServiceName)
+	if err != nil {
+		return fmt.Errorf("open service %s: %w", ServiceName, err)
+	}
+	defer s.Close()
+
+	if _, err := s.Control(svc.Stop); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "not been started") {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func RequestStopFromDaemon() {}
+
 func Uninstall() error {
 	m, err := mgr.Connect()
 	if err != nil {

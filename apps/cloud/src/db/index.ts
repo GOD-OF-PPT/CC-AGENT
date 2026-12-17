@@ -81,6 +81,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     metrics_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     clis_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     clone_root TEXT,
+    stopped_at TIMESTAMPTZ,
     revoked_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
@@ -356,6 +357,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_automation_runs_automation_id ON automation_runs(automation_id);`,
   // M4 Schema Migrations & Tables
   `ALTER TABLE hosts ADD COLUMN IF NOT EXISTS max_concurrent_tasks INTEGER;`,
+  `ALTER TABLE hosts ADD COLUMN IF NOT EXISTS stopped_at TIMESTAMPTZ;`,
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS max_concurrent_tasks INTEGER;`,
   `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS parent_task_id TEXT;`,
   `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS role TEXT;`,

@@ -136,6 +136,8 @@
       "command.output.subscribe",
       "command.output.unsubscribe",
       "host.status",
+      "host.stop",
+      "host.stop.response",
       "task.updated",
       "thread.queue.updated",
       "thread.checkpoint.created",
@@ -295,10 +297,17 @@
         { "name": "name", "type": "string", "required": true },
         { "name": "online", "type": "boolean", "required": true },
         { "name": "lastSeenAt", "type": "string", "required": false },
+        { "name": "stoppedAt", "type": "string", "required": false },
         { "name": "version", "type": "string", "required": false },
         { "name": "capabilities", "type": "string[]", "required": false },
         { "name": "metrics", "type": "HostMetrics", "required": false },
         { "name": "clis", "type": "CLIProbeInfo[]", "required": false }
+      ]
+    },
+    "HostStopCommand": {
+      "description": "Sent by Cloud to request graceful shutdown of cc-host daemon without revoking pairing credentials.",
+      "fields": [
+        { "name": "reason", "type": "string", "required": false }
       ]
     },
     "WorktreeCreateCommand": {

@@ -8,6 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strings"
+
+	"cc-agent/host/internal/rpc"
 )
 
 const launchdLabel = "com.cc-agent.host"
@@ -18,6 +22,56 @@ func plistPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, "Library", "LaunchAgents", launchdLabel+".plist"), nil
+}
+
+func buildLaunchdPath(home string) string {
+	var parts []string
+	seen := make(map[string]bool)
+	add := func(dir string) {
+		d := strings.TrimSpace(dir)
+		if d == "" {
+			return
+		}
+		clean := filepath.Clean(d)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		parts = append(parts, clean)
+	}
+
+	if home != "" {
+		if nvmBins, err := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin")); err == nil && len(nvmBins) > 0 {
+			sort.Sort(sort.Reverse(sort.StringSlice(nvmBins)))
+			for _, b := range nvmBins {
+				add(b)
+			}
+		}
+	}
+
+	for _, kv := range rpc.DefaultEnv() {
+		if strings.HasPrefix(kv, "PATH=") {
+			for _, seg := range strings.Split(kv[len("PATH="):], string(os.PathListSeparator)) {
+				add(seg)
+			}
+			break
+		}
+	}
+	for _, fallback := range []string{"/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
+		add(fallback)
+	}
+	return strings.Join(parts, string(os.PathListSeparator))
+}
+
+func xmlEscape(s string) string {
+	r := strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		`"`, "&quot;",
+		"'", "&apos;",
+	)
+	return r.Replace(s)
 }
 
 func Install(opts InstallOptions) error {
@@ -34,10 +88,12 @@ func Install(opts InstallOptions) error {
 		return err
 	}
 
-	argsXML := fmt.Sprintf("    <string>%s</string>\n    <string>run</string>", opts.BinaryPath)
+	argsXML := fmt.Sprintf("    <string>%s</string>\n    <string>run</string>", xmlEscape(opts.BinaryPath))
 	if opts.ConfigPath != "" {
-		argsXML += fmt.Sprintf("\n    <string>--config</string>\n    <string>%s</string>", opts.ConfigPath)
+		argsXML += fmt.Sprintf("\n    <string>--config</string>\n    <string>%s</string>", xmlEscape(opts.ConfigPath))
 	}
+
+	launchPath := buildLaunchdPath(home)
 
 	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -49,23 +105,69 @@ func Install(opts InstallOptions) error {
   <array>
 %s
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>%s</string>
+    <key>PATH</key>
+    <string>%s</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>StandardOutPath</key>
   <string>%s</string>
   <key>StandardErrorPath</key>
   <string>%s</string>
 </dict>
 </plist>
-`, launchdLabel, argsXML, filepath.Join(logDir, "cc-host.out.log"), filepath.Join(logDir, "cc-host.err.log"))
+`, launchdLabel, argsXML, xmlEscape(home), xmlEscape(launchPath), xmlEscape(filepath.Join(logDir, "cc-host.out.log")), xmlEscape(filepath.Join(logDir, "cc-host.err.log")))
 
 	if err := os.WriteFile(p, []byte(plist), 0o644); err != nil {
 		return err
 	}
 	_ = exec.Command("launchctl", "unload", p).Run()
 	return exec.Command("launchctl", "load", "-w", p).Run()
+}
+
+func Start() error {
+	p, err := plistPath()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(p); err != nil {
+		return fmt.Errorf("LaunchAgent plist not installed (%s); run 'cc-host service install' first", p)
+	}
+	_ = exec.Command("launchctl", "unload", p).Run()
+	return exec.Command("launchctl", "load", "-w", p).Run()
+}
+
+func Stop() error {
+	p, err := plistPath()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(p); err != nil {
+		return nil
+	}
+	_ = exec.Command("launchctl", "unload", "-w", p).Run()
+	return nil
+}
+
+func RequestStopFromDaemon() {
+	p, err := plistPath()
+	if err != nil {
+		return
+	}
+	if _, err := os.Stat(p); err != nil {
+		return
+	}
+	cmd := exec.Command("sh", "-c", `sleep 0.3 && launchctl unload -w "$1" >/dev/null 2>&1`, "sh", p)
+	_ = cmd.Start()
 }
 
 func Uninstall() error {

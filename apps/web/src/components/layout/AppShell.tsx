@@ -413,7 +413,9 @@ export function AppShell({
       ? wsSnapshot.rttMs !== null
         ? `在线 · ${wsSnapshot.rttMs}ms`
         : '在线'
-      : '宿主机离线';
+      : currentHost?.stoppedAt
+        ? '已手动停止'
+        : '宿主机离线';
 
   const topQuotas = selectHostQuotasByHarness(quotas, currentHost?.id, nowMs).slice(0, 3);
   const warningQuotas = topQuotas.filter((q) => q.warning || q.exhausted);
@@ -561,7 +563,13 @@ export function AppShell({
                             </div>
                             <div className="mono v5-host-row-sub">
                               {memPct !== null ? `RAM ${memPct}% · ` : ''}
-                              {installedClis.length > 0 ? installedClis.join(' / ') : h.online ? '在线' : '离线'}
+                              {!h.online && h.stoppedAt
+                                ? '已手动停止'
+                                : installedClis.length > 0
+                                  ? installedClis.join(' / ')
+                                  : h.online
+                                    ? '在线'
+                                    : '离线'}
                             </div>
                           </div>
                           {isCur && <CheckIcon size={12} style={{ color: 'var(--ink)', flexShrink: 0 }} />}

@@ -9,6 +9,7 @@ import {
   type HostHeartbeatPayload,
   type HostHelloPayload,
   type HostStatusEvent,
+  type HostStopCommand,
   type McpToolCallCommand,
   type McpToolResultPayload,
   type SequencedEventEnvelope,
@@ -22,6 +23,7 @@ import { hostEvents, hosts } from '../db/schema.js';
 import { projectEventPayloadForWire } from '../sessions/wireProjection.js';
 
 export const CLOSE_CODE_TOKEN_REVOKED = 4001;
+export const CLOSE_CODE_HOST_STOPPED = 4002;
 
 export interface ClientConnection {
   id: string;
@@ -149,17 +151,22 @@ export class HostHub {
     hostId: string,
     ws: WebSocket | null,
     reason: string,
+    stoppedAt?: Date,
   ): Promise<void> {
     if (ws !== null && this.hostSockets.get(hostId) !== ws) {
       return Promise.resolve();
     }
     if (ws === null && !this.hostSockets.has(hostId)) {
-      const now = new Date();
+      const now = stoppedAt ?? new Date();
       const dbWrite = this.enqueueHostDbWrite(hostId, async () => {
         if (this.isHostOnline(hostId)) return;
         await this.db
           .update(hosts)
-          .set({ online: false, lastSeenAt: now })
+          .set({
+            online: false,
+            lastSeenAt: now,
+            ...(stoppedAt ? { stoppedAt } : {}),
+          })
           .where(eq(hosts.id, hostId));
       });
       this.broadcastToClients(
@@ -168,6 +175,7 @@ export class HostHub {
           name: this.hostNames.get(hostId) || hostId,
           online: false,
           lastSeenAt: now.toISOString(),
+          ...(stoppedAt ? { stoppedAt: stoppedAt.toISOString() } : {}),
         }),
       );
       for (const listener of this.hostOfflineListeners) {
@@ -182,12 +190,16 @@ export class HostHub {
     this.hostLastAliveAt.delete(hostId);
     this.rejectPendingRpcsForHost(hostId, reason);
 
-    const now = new Date();
+    const now = stoppedAt ?? new Date();
     const dbWrite = this.enqueueHostDbWrite(hostId, async () => {
       if (this.isHostOnline(hostId)) return;
       await this.db
         .update(hosts)
-        .set({ online: false, lastSeenAt: now })
+        .set({
+          online: false,
+          lastSeenAt: now,
+          ...(stoppedAt ? { stoppedAt } : {}),
+        })
         .where(eq(hosts.id, hostId));
     });
 
@@ -197,6 +209,7 @@ export class HostHub {
         name: hostName,
         online: false,
         lastSeenAt: now.toISOString(),
+        ...(stoppedAt ? { stoppedAt: stoppedAt.toISOString() } : {}),
       }),
     );
 
@@ -411,6 +424,38 @@ export class HostHub {
     await finalized;
   }
 
+  async stopHost(
+    hostId: string,
+    reason = 'manual_stop',
+  ): Promise<{ rpcAcked: boolean; stoppedAt: string }> {
+    let rpcAcked = false;
+    if (this.isHostOnline(hostId) && this.hasHostCapability(hostId, 'host.stop')) {
+      try {
+        await this.requestHost(
+          hostId,
+          createWSFrame<HostStopCommand>('host.stop', { reason }),
+          3_500,
+        );
+        rpcAcked = true;
+      } catch {
+        // Host may close socket immediately after receiving host.stop
+      }
+    }
+
+    const now = new Date();
+    const ws = this.hostSockets.get(hostId) ?? null;
+    const finalized = this.finalizeHostDisconnect(hostId, ws, reason, now);
+    if (ws) {
+      try {
+        ws.close(CLOSE_CODE_HOST_STOPPED, reason);
+      } catch {
+        ws.terminate();
+      }
+    }
+    await finalized;
+    return { rpcAcked, stoppedAt: now.toISOString() };
+  }
+
   dropHostConnectionForReconnect(hostId: string): boolean {
     const ws = this.hostSockets.get(hostId);
     if (!ws) return false;
@@ -598,6 +643,7 @@ export class HostHub {
         frame.type === 'skills.report' ||
         frame.type === 'external.report' ||
         frame.type === 'channel.probe.report' ||
+        frame.type === 'host.stop.response' ||
         frame.type === 'gh.response') &&
       frame.id
     ) {
@@ -641,6 +687,7 @@ export class HostHub {
               clisJson: Array.isArray(payload.clis) ? payload.clis : existing.clisJson,
               cloneRoot: existing.cloneRoot || payload.defaultCloneRoot || null,
               online: true,
+              stoppedAt: null,
               lastSeenAt: now,
             })
             .where(eq(hosts.id, hostId));
@@ -668,6 +715,7 @@ export class HostHub {
             name: resolvedName,
             online: true,
             lastSeenAt: now.toISOString(),
+            stoppedAt: '',
             version: payload.version || existing.version,
             capabilities: caps,
             clis: Array.isArray(payload.clis) ? payload.clis : undefined,

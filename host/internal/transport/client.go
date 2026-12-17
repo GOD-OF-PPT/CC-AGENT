@@ -20,8 +20,12 @@ import (
 )
 
 var ErrTokenRevoked = errors.New("host device token revoked or unauthorized")
+var ErrHostStopped = errors.New("host explicitly stopped")
 
-const CloseCodeTokenRevoked = 4001
+const (
+	CloseCodeTokenRevoked = 4001
+	CloseCodeHostStopped  = 4002
+)
 
 type CommandHandler func(ctx context.Context, frame protocol.WSFrame)
 
@@ -173,6 +177,9 @@ func (c *Client) Run(ctx context.Context) error {
 		if errors.Is(err, ErrTokenRevoked) {
 			return ErrTokenRevoked
 		}
+		if errors.Is(err, ErrHostStopped) {
+			return ErrHostStopped
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -318,8 +325,13 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) error {
 		var frame protocol.WSFrame
 		if err := conn.ReadJSON(&frame); err != nil {
 			var closeErr *websocket.CloseError
-			if errors.As(err, &closeErr) && closeErr.Code == CloseCodeTokenRevoked {
-				return ErrTokenRevoked
+			if errors.As(err, &closeErr) {
+				if closeErr.Code == CloseCodeTokenRevoked {
+					return ErrTokenRevoked
+				}
+				if closeErr.Code == CloseCodeHostStopped {
+					return ErrHostStopped
+				}
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()

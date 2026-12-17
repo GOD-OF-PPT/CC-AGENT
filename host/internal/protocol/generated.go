@@ -253,6 +253,8 @@ const (
 	WSFrameTypeCommandOutputSubscribe WSFrameType = "command.output.subscribe"
 	WSFrameTypeCommandOutputUnsubscribe WSFrameType = "command.output.unsubscribe"
 	WSFrameTypeHostStatus WSFrameType = "host.status"
+	WSFrameTypeHostStop WSFrameType = "host.stop"
+	WSFrameTypeHostStopResponse WSFrameType = "host.stop.response"
 	WSFrameTypeTaskUpdated WSFrameType = "task.updated"
 	WSFrameTypeThreadQueueUpdated WSFrameType = "thread.queue.updated"
 	WSFrameTypeThreadCheckpointCreated WSFrameType = "thread.checkpoint.created"
@@ -326,6 +328,8 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeCommandOutputSubscribe,
 	WSFrameTypeCommandOutputUnsubscribe,
 	WSFrameTypeHostStatus,
+	WSFrameTypeHostStop,
+	WSFrameTypeHostStopResponse,
 	WSFrameTypeTaskUpdated,
 	WSFrameTypeThreadQueueUpdated,
 	WSFrameTypeThreadCheckpointCreated,
@@ -469,10 +473,16 @@ type HostStatusEvent struct {
 	Name string `json:"name"`
 	Online bool `json:"online"`
 	LastSeenAt string `json:"lastSeenAt,omitempty"`
+	StoppedAt string `json:"stoppedAt,omitempty"`
 	Version string `json:"version,omitempty"`
 	Capabilities []string `json:"capabilities,omitempty"`
 	Metrics *HostMetrics `json:"metrics,omitempty"`
 	CLIs []CLIProbeInfo `json:"clis,omitempty"`
+}
+
+// HostStopCommand: Sent by Cloud to request graceful shutdown of cc-host daemon without revoking pairing credentials.
+type HostStopCommand struct {
+	Reason string `json:"reason,omitempty"`
 }
 
 // WorktreeCreateCommand: Create an isolated git worktree (or bind main_dir) for a task.
