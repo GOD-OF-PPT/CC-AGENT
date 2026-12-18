@@ -181,6 +181,9 @@ export interface HarnessThreadAnchor {
 
 export interface StagedSwitchState {
   fromHarness: string;
+  fromChannelId?: string | null;
+  fromModel?: string;
+  fromEffort?: string;
   targetHarness: string;
   targetChannelId: string | null;
   targetModel: string;

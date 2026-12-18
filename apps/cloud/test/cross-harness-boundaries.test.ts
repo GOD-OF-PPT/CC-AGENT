@@ -867,4 +867,92 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
     expect(latestHandoff).toContain('.agents/task/attachments/');
     expect(latestHandoff).toContain('.agents/task/assets/mockup.png');
   });
+
+  it('Standby revert & staged settings sync: records source fields, syncs model/effort patches, and clears stagedSwitch on revert without duplicate events', async () => {
+    const created = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Standby Revert And Settings Sync',
+        description: 'Run on codex before staging antigravity',
+        mode: 'worktree',
+        harness: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: 'xhigh',
+        autoStart: true,
+      },
+    });
+    expect(created.status).toBe(201);
+    const taskId = created.data.id;
+
+    // 1. Stage switch from Codex -> Antigravity
+    const stageRes = await apiJson<{ ok: boolean; staged: boolean }>(`/api/tasks/${taskId}/switch-executor`, {
+      method: 'POST',
+      body: {
+        targetHarness: 'antigravity',
+        targetModel: 'gemini-4-neon',
+        targetEffort: 'high',
+        executionMode: 'stage',
+      },
+    });
+    expect(stageRes.status).toBe(200);
+    expect(stageRes.data.staged).toBe(true);
+
+    const [afterStage] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    const stagedObj = afterStage!.stagedSwitchJson as Record<string, unknown> | null;
+    expect(stagedObj).toBeTruthy();
+    expect(stagedObj!.fromHarness).toBe('codex');
+    expect(stagedObj!.fromChannelId).toBeNull();
+    expect(stagedObj!.fromModel).toBe('gpt-6.2-sol');
+    expect(stagedObj!.fromEffort).toBe('xhigh');
+    expect(stagedObj!.targetHarness).toBe('antigravity');
+    expect(stagedObj!.targetModel).toBe('gemini-4-neon');
+
+    const countStagedMilestones = async () => {
+      const evs = await server.dbHandle.db.select().from(hostEvents).where(eq(hostEvents.taskId, taskId));
+      return evs.filter(
+        (e) =>
+          e.eventType === 'status' &&
+          (e.payloadJson as Record<string, unknown> | null)?.kind === 'executor_staged',
+      ).length;
+    };
+    expect(await countStagedMilestones()).toBe(1);
+
+    // 2. Patch model & effort while staged -> updates both task row and stagedSwitchJson
+    const patchRes = await apiJson<{ ok: boolean }>(`/api/tasks/${taskId}/settings`, {
+      method: 'PATCH',
+      body: {
+        model: 'gemini-4-carbon',
+        effort: 'medium',
+      },
+    });
+    expect(patchRes.status).toBe(200);
+
+    const [afterPatch] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    const stagedPatched = afterPatch!.stagedSwitchJson as Record<string, unknown> | null;
+    expect(afterPatch!.model).toBe('gemini-4-carbon');
+    expect(afterPatch!.effort).toBe('medium');
+    expect(stagedPatched!.targetModel).toBe('gemini-4-carbon');
+    expect(stagedPatched!.targetEffort).toBe('medium');
+
+    // 3. Revert back to original Codex via stage mode -> clears stagedSwitchJson, restores fromModel/fromEffort, no extra executor_staged milestone
+    const revertRes = await apiJson<{ ok: boolean; staged: boolean }>(`/api/tasks/${taskId}/switch-executor`, {
+      method: 'POST',
+      body: {
+        targetHarness: 'codex',
+        targetChannelId: null,
+        executionMode: 'stage',
+        reason: '取消待命切换，恢复原引擎',
+      },
+    });
+    expect(revertRes.status).toBe(200);
+    expect(revertRes.data.staged).toBe(false);
+
+    const [afterRevert] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    expect(afterRevert!.harness).toBe('codex');
+    expect(afterRevert!.model).toBe('gpt-6.2-sol');
+    expect(afterRevert!.effort).toBe('xhigh');
+    expect(afterRevert!.stagedSwitchJson).toBeNull();
+    expect(await countStagedMilestones()).toBe(1);
+  });
 });

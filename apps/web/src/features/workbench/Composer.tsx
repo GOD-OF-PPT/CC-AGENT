@@ -458,6 +458,12 @@ export interface ComposerProps {
     targetEffort: string,
     targetChannelId?: string | null,
   ) => Promise<void>;
+  onImmediateResumeHarness?: (
+    targetHarness: HarnessKind,
+    targetModel: string,
+    targetEffort: string,
+    targetChannelId?: string | null,
+  ) => Promise<void>;
   onInterrupt: () => Promise<void>;
   onOpenDiff: () => void;
   onOpenSwitchStrip: () => void;
@@ -530,6 +536,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     canCreateNew,
     onSubmit,
     onImmediateSwitchHarness,
+    onImmediateResumeHarness,
     onInterrupt,
     onOpenDiff,
     onOpenSwitchStrip,
@@ -1625,13 +1632,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if ((composerMode === 'task' && activeTask) || composerMode === 'external') {
       const baseHarness = composerMode === 'task' && activeTask ? activeTask.harness : currentHarness;
       const baseChannelId =
-        composerMode === 'task' && activeTask ? (activeTask.channelId ?? null) : null;
+        composerMode === 'task' && activeTask
+          ? (activeTask.channelId ?? null)
+          : (currentChannelId ?? null);
       if (nextHarness === baseHarness && normChannelId === baseChannelId) {
         setPendingHarness(null);
         setPendingChannelId(undefined);
         setPendingModel('');
         setPendingEffort('');
         onChangeModel(nextModel, nextEffort);
+      } else if (!isRunning) {
+        setPendingHarness(null);
+        setPendingChannelId(undefined);
+        setPendingModel('');
+        setPendingEffort('');
+        void onImmediateSwitchHarness(nextHarness, nextModel, nextEffort, normChannelId);
       } else {
         setPendingHarness(nextHarness);
         setPendingChannelId(normChannelId);
@@ -2240,20 +2255,41 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         />
       )}
 
-      {/* Mid-Thread Cross-Harness / Cross-Channel Portable Handoff Preview Strip (M3 Section 3.4) */}
-      {pendingCrossHarness && pendingHarness && (activeTask || composerMode === 'external') && (
+      {/* Running-Turn Cross-Harness / Cross-Channel Switch Preview Strip */}
+      {isRunning && pendingCrossHarness && pendingHarness && activeTask && (
         <div className="v3-handoff-strip" role="status">
           <span className="v3-handoff-text">
-            ⇄ 下条指令将通过 <strong>16k 动态预算 Portable Handoff</strong>
-            {isDeltaReturn ? '（增量回切 · delta_since_target_last_seen）' : ''} 切换至{' '}
+            ⇄ 当前回合仍在运行 · 已预选切换至{' '}
             <strong className="mono">
               {pendingChannel
                 ? `${pendingChannel.name} (${HARNESS_DISPLAY[pendingHarness] ?? pendingHarness})`
                 : HARNESS_DISPLAY[pendingHarness] ?? pendingHarness}
             </strong>
             {pendingModel ? <span className="mono"> ({pendingModel})</span> : null}
+            {isDeltaReturn ? '（增量回切）' : ''}
           </span>
           <div className="v3-handoff-actions">
+            {onImmediateResumeHarness && (
+              <button
+                type="button"
+                className="cc-mini-btn v3-error-primary-btn"
+                disabled={busy}
+                onClick={async () => {
+                  await onImmediateResumeHarness(
+                    pendingHarness,
+                    pendingModel || resolvedModelCatalog.defaultModel,
+                    pendingEffort || resolvedModelCatalog.defaultEffort,
+                    pendingChannelId ?? null,
+                  );
+                  setPendingHarness(null);
+                  setPendingChannelId(undefined);
+                  setPendingModel('');
+                  setPendingEffort('');
+                }}
+              >
+                中断并从断点继续执行
+              </button>
+            )}
             <button
               type="button"
               className="cc-mini-btn"
@@ -2267,9 +2303,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 );
                 setPendingHarness(null);
                 setPendingChannelId(undefined);
+                setPendingModel('');
+                setPendingEffort('');
               }}
             >
-              立即无指令切换
+              中断并进入待命
             </button>
             <button
               type="button"

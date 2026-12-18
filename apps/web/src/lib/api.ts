@@ -384,6 +384,9 @@ export interface TeamTemplateItem {
 
 export interface StagedSwitchItem {
   fromHarness: string;
+  fromChannelId?: string | null;
+  fromModel?: string;
+  fromEffort?: string;
   targetHarness: HarnessKind;
   targetChannelId: string | null;
   targetModel: string;

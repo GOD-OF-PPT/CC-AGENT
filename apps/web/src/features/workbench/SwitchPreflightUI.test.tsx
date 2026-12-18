@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, createRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Composer, type ComposerHandle } from './Composer';
 import { buildTimelineBlocks } from './ConversationTimeline';
 import { StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
 
@@ -14,8 +15,9 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
     document.body.innerHTML = '';
   });
 
-  it('renders StagedSwitchBanner with bridged badges and triggers breakpoint resume', () => {
+  it('renders StagedSwitchBanner with bridged badges, breakpoint resume, and restore button', () => {
     const onResumeNow = vi.fn();
+    const onCancel = vi.fn();
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -30,6 +32,7 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
           bridgeSkillSlugs={['tuilan-recall']}
           willResumeNativeThread={false}
           onResumeNow={onResumeNow}
+          onCancel={onCancel}
         />,
       );
     });
@@ -41,11 +44,17 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
     const resumeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('立即从断点继续执行'),
     );
+    const restoreBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('恢复原引擎'),
+    );
     expect(resumeBtn).toBeTruthy();
+    expect(restoreBtn).toBeTruthy();
     act(() => {
       resumeBtn!.click();
+      restoreBtn!.click();
     });
     expect(onResumeNow).toHaveBeenCalledTimes(1);
+    expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
   it('renders SwitchPreflightModal warnings, compatible alternative, and icon close button', () => {
@@ -220,5 +229,266 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
       interruptBtn!.click();
     });
     expect(onConfirmProceed).toHaveBeenCalledTimes(1);
+  });
+
+  it('Composer ModelPicker immediately invokes onImmediateSwitchHarness when idle and guards running turns', async () => {
+    const baseModelCatalogs = [
+      {
+        hostId: 'host_1',
+        harness: 'codex' as const,
+        installed: true,
+        authenticated: true,
+        source: 'live_rpc' as const,
+        defaultModel: 'gpt-6.2-sol',
+        defaultEffort: 'xhigh',
+        models: [
+          {
+            id: 'gpt-6.2-sol',
+            displayName: 'GPT-6.2 Sol',
+            efforts: ['low', 'medium', 'high', 'xhigh'],
+            defaultEffort: 'xhigh',
+            isDefault: true,
+          },
+        ],
+        probedAt: '2026-12-18T00:00:00Z',
+        updatedAt: '2026-12-18T00:00:00Z',
+      },
+      {
+        hostId: 'host_1',
+        harness: 'antigravity' as const,
+        installed: true,
+        authenticated: true,
+        source: 'live_rpc' as const,
+        defaultModel: 'gemini-4-neon',
+        defaultEffort: 'high',
+        models: [
+          {
+            id: 'gemini-4-neon',
+            displayName: 'Gemini 4 Neon',
+            efforts: ['low', 'medium', 'high'],
+            defaultEffort: 'high',
+            isDefault: true,
+          },
+        ],
+        probedAt: '2026-12-18T00:00:00Z',
+        updatedAt: '2026-12-18T00:00:00Z',
+      },
+    ];
+    const activeHost = {
+      id: 'host_1',
+      name: 'WIN-TEST',
+      os: 'windows',
+      arch: 'amd64',
+      version: '0.4.14',
+      online: true,
+      lastSeenAt: '2026-12-18T00:00:00Z',
+      lastAckSeq: 1,
+      metrics: {},
+      clis: [],
+      cloneRoot: null,
+      revokedAt: null,
+      createdAt: '2026-12-18T00:00:00Z',
+    };
+
+    // 1. Idle external session: selecting Antigravity directly triggers onImmediateSwitchHarness (no legacy 立即无指令切换 strip)
+    const onImmediateSwitchExternal = vi.fn().mockResolvedValue(undefined);
+    const refExternal = createRef<ComposerHandle>();
+    const container1 = document.createElement('div');
+    document.body.appendChild(container1);
+    const root1 = createRoot(container1);
+
+    act(() => {
+      root1.render(
+        <Composer
+          ref={refExternal}
+          composerMode="external"
+          threadKey="ext:codex_1"
+          activeTask={null}
+          activeTaskPriorHarnesses={[]}
+          activeHost={activeHost}
+          activeProjectId={null}
+          modelCatalogs={baseModelCatalogs}
+          currentHarness="codex"
+          currentChannelId={null}
+          currentModel="gpt-6.2-sol"
+          currentEffort="xhigh"
+          currentPerm="auto_in_worktree"
+          draftMode="worktree"
+          onChangeDraftHarness={vi.fn()}
+          onChangeModel={vi.fn()}
+          onChangeEffort={vi.fn()}
+          onChangePerm={vi.fn()}
+          onChangeDraftMode={vi.fn()}
+          prompt=""
+          onChangePrompt={vi.fn()}
+          chips={[]}
+          onChangeChips={vi.fn()}
+          attachments={[]}
+          onChangeAttachments={vi.fn()}
+          queueItems={[]}
+          onDeleteQueueItem={vi.fn().mockResolvedValue(undefined)}
+          onPromoteQueueItem={vi.fn().mockResolvedValue(undefined)}
+          onResumeQueue={vi.fn().mockResolvedValue(undefined)}
+          workspaceFiles={[]}
+          recentTasks={[]}
+          busy={false}
+          canCreateNew={false}
+          onSubmit={vi.fn().mockResolvedValue(undefined)}
+          onImmediateSwitchHarness={onImmediateSwitchExternal}
+          onInterrupt={vi.fn().mockResolvedValue(undefined)}
+          onOpenDiff={vi.fn()}
+          onOpenSwitchStrip={vi.fn()}
+          onZoomImage={vi.fn()}
+          onError={vi.fn()}
+          onNotice={vi.fn()}
+        />,
+      );
+    });
+
+    act(() => {
+      refExternal.current?.openModelPicker();
+    });
+    const antiTab1 = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Antigravity'),
+    );
+    expect(antiTab1).toBeTruthy();
+    act(() => {
+      antiTab1!.click();
+    });
+    const neonOption1 = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('gemini-4-neon'),
+    );
+    expect(neonOption1).toBeTruthy();
+    act(() => {
+      neonOption1!.click();
+    });
+
+    expect(onImmediateSwitchExternal).toHaveBeenCalledTimes(1);
+    expect(onImmediateSwitchExternal).toHaveBeenCalledWith('antigravity', 'gemini-4-neon', 'high', null);
+    expect(container1.textContent).not.toContain('立即无指令切换');
+
+    act(() => {
+      root1.unmount();
+    });
+    container1.remove();
+
+    // 2. Running task session: selecting Antigravity guards the active turn and shows interrupt-and-resume action
+    const onImmediateSwitchRunning = vi.fn().mockResolvedValue(undefined);
+    const onImmediateResumeRunning = vi.fn().mockResolvedValue(undefined);
+    const refRunning = createRef<ComposerHandle>();
+    const container2 = document.createElement('div');
+    document.body.appendChild(container2);
+    const root2 = createRoot(container2);
+
+    const runningTask = {
+      id: 'tsk_running_1',
+      projectId: 'prj_1',
+      hostId: 'host_1',
+      title: 'Running Codex Task',
+      description: 'Still streaming',
+      status: 'running' as const,
+      mode: 'worktree' as const,
+      branchName: 'feat/test',
+      worktreePath: '/tmp/wt',
+      baseBranch: 'main',
+      harness: 'codex' as const,
+      channelId: null,
+      model: 'gpt-6.2-sol',
+      effort: 'xhigh',
+      permissionLevel: 'auto_in_worktree' as const,
+      queueOrder: 0,
+      queuedOffline: false,
+      createdAt: '2026-12-18T00:00:00Z',
+      updatedAt: '2026-12-18T00:00:00Z',
+    };
+
+    act(() => {
+      root2.render(
+        <Composer
+          ref={refRunning}
+          composerMode="task"
+          threadKey="task:tsk_running_1"
+          activeTask={runningTask}
+          activeTaskPriorHarnesses={[]}
+          activeHost={activeHost}
+          activeProjectId="prj_1"
+          modelCatalogs={baseModelCatalogs}
+          currentHarness="codex"
+          currentChannelId={null}
+          currentModel="gpt-6.2-sol"
+          currentEffort="xhigh"
+          currentPerm="auto_in_worktree"
+          draftMode="worktree"
+          onChangeDraftHarness={vi.fn()}
+          onChangeModel={vi.fn()}
+          onChangeEffort={vi.fn()}
+          onChangePerm={vi.fn()}
+          onChangeDraftMode={vi.fn()}
+          prompt=""
+          onChangePrompt={vi.fn()}
+          chips={[]}
+          onChangeChips={vi.fn()}
+          attachments={[]}
+          onChangeAttachments={vi.fn()}
+          queueItems={[]}
+          onDeleteQueueItem={vi.fn().mockResolvedValue(undefined)}
+          onPromoteQueueItem={vi.fn().mockResolvedValue(undefined)}
+          onResumeQueue={vi.fn().mockResolvedValue(undefined)}
+          workspaceFiles={[]}
+          recentTasks={[runningTask]}
+          busy={false}
+          canCreateNew={false}
+          onSubmit={vi.fn().mockResolvedValue(undefined)}
+          onImmediateSwitchHarness={onImmediateSwitchRunning}
+          onImmediateResumeHarness={onImmediateResumeRunning}
+          onInterrupt={vi.fn().mockResolvedValue(undefined)}
+          onOpenDiff={vi.fn()}
+          onOpenSwitchStrip={vi.fn()}
+          onZoomImage={vi.fn()}
+          onError={vi.fn()}
+          onNotice={vi.fn()}
+        />,
+      );
+    });
+
+    act(() => {
+      refRunning.current?.openModelPicker();
+    });
+    const antiTab2 = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Antigravity'),
+    );
+    expect(antiTab2).toBeTruthy();
+    act(() => {
+      antiTab2!.click();
+    });
+    const neonOption2 = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('gemini-4-neon'),
+    );
+    expect(neonOption2).toBeTruthy();
+    act(() => {
+      neonOption2!.click();
+    });
+
+    expect(onImmediateSwitchRunning).not.toHaveBeenCalled();
+    expect(container2.textContent).toContain('当前回合仍在运行');
+    const interruptResumeBtn = Array.from(container2.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('中断并从断点继续执行'),
+    );
+    const interruptStageBtn = Array.from(container2.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('中断并进入待命'),
+    );
+    expect(interruptResumeBtn).toBeTruthy();
+    expect(interruptStageBtn).toBeTruthy();
+
+    await act(async () => {
+      interruptResumeBtn!.click();
+    });
+    expect(onImmediateResumeRunning).toHaveBeenCalledTimes(1);
+    expect(onImmediateResumeRunning).toHaveBeenCalledWith('antigravity', 'gemini-4-neon', 'high', null);
+
+    act(() => {
+      root2.unmount();
+    });
+    container2.remove();
   });
 });

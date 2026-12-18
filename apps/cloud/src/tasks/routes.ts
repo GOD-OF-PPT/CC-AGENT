@@ -15,6 +15,7 @@ import {
   hostEvents,
   sessions,
   tasks,
+  type StagedSwitchState,
   type TaskRow,
 } from '../db/schema.js';
 import type { ImageCapabilityService } from '../capabilities/image.js';
@@ -950,6 +951,19 @@ export function createTaskRoutes(
     if (parsed.data.autoSwitchEnabled !== undefined) updates.autoSwitchEnabled = parsed.data.autoSwitchEnabled;
     if (parsed.data.safeReturnEnabled !== undefined) updates.safeReturnEnabled = parsed.data.safeReturnEnabled;
     if (parsed.data.imageBudgetLimit !== undefined) updates.imageBudgetLimit = parsed.data.imageBudgetLimit;
+
+    const existingStaged = task.stagedSwitchJson as StagedSwitchState | null | undefined;
+    if (
+      existingStaged &&
+      (!parsed.data.harness || parsed.data.harness === existingStaged.targetHarness) &&
+      (parsed.data.model || parsed.data.effort)
+    ) {
+      updates.stagedSwitchJson = {
+        ...existingStaged,
+        ...(parsed.data.model ? { targetModel: parsed.data.model } : {}),
+        ...(parsed.data.effort ? { targetEffort: parsed.data.effort } : {}),
+      };
+    }
 
     await db.update(tasks).set(updates).where(eq(tasks.id, id));
     let forwarded = false;

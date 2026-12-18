@@ -1357,6 +1357,23 @@ export function WorkbenchPage({
       const sameTargetChannel =
         opts.targetChannelId === undefined ||
         (opts.targetChannelId ?? null) === (activeTask.channelId ?? null);
+      const isCrossExecutorSubmit = Boolean(
+        (opts.targetHarness && opts.targetHarness !== activeTask.harness) || !sameTargetChannel,
+      );
+      if (isCrossExecutorSubmit && opts.targetHarness) {
+        const pf = await tasksApi
+          .switchPreflight(activeTask.id, {
+            targetHarness: opts.targetHarness,
+            targetChannelId: opts.targetChannelId ?? null,
+            targetModel: opts.targetModel || undefined,
+          })
+          .catch(() => null);
+        if (pf?.status === 'blocked') {
+          setError(pf.blockReason || '当前无法切换至该目标引擎');
+          setBusy(false);
+          return;
+        }
+      }
       const useOptimistic =
         opts.dispatchMode !== 'queue' &&
         (!opts.targetHarness || opts.targetHarness === activeTask.harness) &&
@@ -1786,6 +1803,19 @@ export function WorkbenchPage({
     targetChannelId?: string | null,
   ) {
     if (composerMode === 'external' && selectedExternal) {
+      if (targetHarness === selectedExternal.harness && !targetChannelId) {
+        setStagedExternalSwitch(null);
+        if (targetModel) {
+          resumeModelTouchedRef.current = true;
+          setResumeModel(targetModel);
+        }
+        if (targetEffort) {
+          resumeEffortTouchedRef.current = true;
+          setResumeEffort(targetEffort);
+        }
+        showTransientNotice('已恢复原引擎续聊');
+        return;
+      }
       await runPreflightAndSwitch({
         mode: 'external',
         intent: 'stage',
@@ -1797,9 +1827,64 @@ export function WorkbenchPage({
       return;
     }
     if (!activeTask) return;
+    const staged = activeTask.stagedSwitch;
+    if (
+      staged &&
+      targetHarness === (staged.fromHarness as HarnessKind) &&
+      (targetChannelId ?? null) === (staged.fromChannelId ?? null)
+    ) {
+      setBusy(true);
+      setError(null);
+      try {
+        await tasksApi.switchExecutor(activeTask.id, {
+          targetHarness,
+          targetChannelId: targetChannelId ?? null,
+          targetModel: targetModel || staged.fromModel || undefined,
+          targetEffort: targetEffort || staged.fromEffort || undefined,
+          executionMode: 'stage',
+          reason: '取消待命切换，恢复原引擎',
+        });
+        showTransientNotice('已恢复原引擎');
+        await onRefreshDetail();
+        await onRefreshWorkspace();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '恢复原引擎失败');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     await runPreflightAndSwitch({
       mode: 'task',
       intent: 'stage',
+      targetHarness,
+      targetModel,
+      targetEffort,
+      targetChannelId,
+    });
+  }
+
+  async function handleImmediateResumeHarness(
+    targetHarness: HarnessKind,
+    targetModel: string,
+    targetEffort: string,
+    targetChannelId?: string | null,
+  ) {
+    if (composerMode === 'external' && selectedExternal) {
+      await runPreflightAndSwitch({
+        mode: 'external',
+        intent: 'resume_interrupted',
+        targetHarness,
+        targetModel,
+        targetEffort,
+        targetChannelId,
+      });
+      return;
+    }
+    if (!activeTask) return;
+    await runPreflightAndSwitch({
+      mode: 'task',
+      intent: 'resume_interrupted',
       targetHarness,
       targetModel,
       targetEffort,
@@ -4176,6 +4261,15 @@ export function WorkbenchPage({
                 bridgeSkillSlugs: st.bridgeSkillSlugs,
               });
             }}
+            onCancel={() => {
+              const st = activeTask.stagedSwitch!;
+              void handleImmediateSwitchHarness(
+                st.fromHarness as HarnessKind,
+                st.fromModel || '',
+                st.fromEffort || activeTask.effort,
+                st.fromChannelId ?? null,
+              );
+            }}
           />
         )}
         {composerMode === 'task' &&
@@ -4308,11 +4402,29 @@ export function WorkbenchPage({
           }}
           onChangeModel={(nextModel, nextEffort) => {
             if (composerMode === 'task') {
+              if (activeTask?.stagedSwitch) {
+                void handleImmediateSwitchHarness(
+                  activeTask.harness,
+                  nextModel,
+                  nextEffort || activeTask.effort,
+                  activeTask.channelId ?? null,
+                );
+                return;
+              }
               void handleLiveTaskSettingPatch({
                 model: nextModel,
                 ...(nextEffort ? { effort: nextEffort } : {}),
               });
             } else if (composerMode === 'external') {
+              if (stagedExternalSwitch) {
+                void handleImmediateSwitchHarness(
+                  stagedExternalSwitch.targetHarness,
+                  nextModel,
+                  nextEffort || stagedExternalSwitch.targetEffort,
+                  stagedExternalSwitch.targetChannelId,
+                );
+                return;
+              }
               resumeModelTouchedRef.current = true;
               setResumeModel(nextModel);
               if (nextEffort) {
@@ -4330,6 +4442,9 @@ export function WorkbenchPage({
             } else if (composerMode === 'external') {
               resumeEffortTouchedRef.current = true;
               setResumeEffort(nextEffort);
+              if (stagedExternalSwitch) {
+                setStagedExternalSwitch((prev) => (prev ? { ...prev, targetEffort: nextEffort } : null));
+              }
             } else {
               setDraftEffort(nextEffort);
             }
@@ -4375,6 +4490,7 @@ export function WorkbenchPage({
           canCreateNew={Boolean(draftProject)}
           onSubmit={handleComposerSubmit}
           onImmediateSwitchHarness={handleImmediateSwitchHarness}
+          onImmediateResumeHarness={handleImmediateResumeHarness}
           onInterrupt={handleInterrupt}
           onOpenDiff={() => {
             if (activeTask) {

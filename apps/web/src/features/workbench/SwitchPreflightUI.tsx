@@ -131,14 +131,12 @@ export function StagedSwitchBanner({
         {onCancel && (
           <button
             type="button"
-            className="cc-icon-btn"
+            className="cc-mini-btn"
             disabled={busy}
-            title="取消待命切换"
-            aria-label="取消待命切换"
+            title="取消待命切换，恢复原执行器"
             onClick={onCancel}
-            style={{ padding: '4px' }}
           >
-            <CloseIcon size={13} />
+            恢复原引擎
           </button>
         )}
       </div>

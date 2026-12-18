@@ -2750,6 +2750,10 @@ export class SessionService {
 
     const prevChannelId = task.channelId ?? null;
     const nextChannelId = opts.targetChannelId ?? null;
+    const fromChannelId =
+      prevStaged?.fromChannelId !== undefined ? prevStaged.fromChannelId : prevChannelId;
+    const fromModel = prevStaged?.fromModel || task.model;
+    const fromEffort = prevStaged?.fromEffort || task.effort;
     const effectiveForceFresh = Boolean(opts.forceFreshSession);
 
     if (opts.bridgeMcpNames === undefined || opts.bridgeSkillSlugs === undefined || ruleFilesToAnchor.length === 0) {
@@ -2794,8 +2798,17 @@ export class SessionService {
       pty: { model: '', effort: '' },
     };
 
-    let nextModel = opts.targetModel?.trim() || defaultModels[opts.targetHarness].model;
-    let nextEffort = opts.targetEffort?.trim() || defaultModels[opts.targetHarness].effort;
+    const isStageRevertCandidate =
+      executionMode === 'stage' &&
+      Boolean(prevStaged) &&
+      opts.targetHarness === (fromHarnessLabel as HarnessKind) &&
+      nextChannelId === (fromChannelId ?? null);
+    const explicitModel =
+      opts.targetModel?.trim() || (isStageRevertCandidate ? prevStaged?.fromModel?.trim() || '' : '');
+    const explicitEffort =
+      opts.targetEffort?.trim() || (isStageRevertCandidate ? prevStaged?.fromEffort?.trim() || '' : '');
+    let nextModel = explicitModel || defaultModels[opts.targetHarness].model;
+    let nextEffort = explicitEffort || defaultModels[opts.targetHarness].effort;
     if (!nextChannelId && opts.targetHarness !== 'pty') {
       const live = await resolveLiveHarnessModel(
         this.db,
@@ -2804,7 +2817,7 @@ export class SessionService {
         nextModel,
         nextEffort,
       ).catch(() => null);
-      if (!opts.targetModel?.trim() && live?.model) nextModel = live.model;
+      if (!explicitModel && live?.model) nextModel = live.model;
       if (live?.effort) nextEffort = live.effort;
     } else if (nextChannelId && this.channelService) {
       const resolvedCh = await this.channelService
@@ -2837,21 +2850,29 @@ export class SessionService {
       }
 
       const isBlankTask = !prevSession && recentEvents.length === 0 && importedEvents.length === 0;
-      const stagedState: StagedSwitchState | null = isBlankTask
-        ? null
-        : {
-            fromHarness: fromHarnessLabel,
-            targetHarness: effectiveHarness,
-            targetChannelId: nextChannelId,
-            targetModel: effectiveModel,
-            targetEffort: nextEffort,
-            collaborationMode: nextCollaborationMode,
-            bridgeMcpNames,
-            bridgeSkillSlugs,
-            ruleFilesToAnchor,
-            reason,
-            stagedAt: new Date().toISOString(),
-          };
+      const isRevertingToSource =
+        Boolean(prevStaged) &&
+        effectiveHarness === (fromHarnessLabel as HarnessKind) &&
+        nextChannelId === (fromChannelId ?? null);
+      const stagedState: StagedSwitchState | null =
+        isBlankTask || isRevertingToSource
+          ? null
+          : {
+              fromHarness: fromHarnessLabel,
+              fromChannelId,
+              fromModel,
+              fromEffort,
+              targetHarness: effectiveHarness,
+              targetChannelId: nextChannelId,
+              targetModel: effectiveModel,
+              targetEffort: nextEffort,
+              collaborationMode: nextCollaborationMode,
+              bridgeMcpNames,
+              bridgeSkillSlugs,
+              ruleFilesToAnchor,
+              reason,
+              stagedAt: new Date().toISOString(),
+            };
 
       await this.db
         .update(tasks)
@@ -2876,16 +2897,22 @@ export class SessionService {
           )?.externalThreadId,
       );
 
-      if (!isBlankTask) {
-        await this.recordExecutorMilestoneEvent(task.hostId, task.id, prevSession?.id ?? null, {
-          kind: 'executor_staged',
-          fromHarness: fromHarnessLabel,
-          toHarness: effectiveHarness,
-          model: effectiveModel,
-          bridgedMcps: bridgeMcpNames,
-          bridgedSkills: bridgeSkillSlugs,
-          willResumeNativeThread: stagedHasNativeAnchor,
-        });
+      if (!isBlankTask && !isRevertingToSource) {
+        const shouldRecordStagedMilestone =
+          !prevStaged ||
+          prevStaged.targetHarness !== effectiveHarness ||
+          (prevStaged.targetChannelId ?? null) !== nextChannelId;
+        if (shouldRecordStagedMilestone) {
+          await this.recordExecutorMilestoneEvent(task.hostId, task.id, prevSession?.id ?? null, {
+            kind: 'executor_staged',
+            fromHarness: fromHarnessLabel,
+            toHarness: effectiveHarness,
+            model: effectiveModel,
+            bridgedMcps: bridgeMcpNames,
+            bridgedSkills: bridgeSkillSlugs,
+            willResumeNativeThread: stagedHasNativeAnchor,
+          });
+        }
         if (opts.recordSwitchHistory) {
           await this.db.insert(executorSwitches).values({
             id: `sw_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
@@ -2916,7 +2943,7 @@ export class SessionService {
 
       return {
         sessionId: '',
-        staged: true,
+        staged: !isRevertingToSource,
         handoffPath: '',
         handoffMarkdown: '',
         handoffMode: stagedHasNativeAnchor
@@ -3246,6 +3273,9 @@ export class SessionService {
       if (prevStaged || isCrossExecutor) {
         const recoveryStaged: StagedSwitchState = {
           fromHarness: fromHarnessLabel,
+          fromChannelId,
+          fromModel,
+          fromEffort,
           targetHarness: opts.targetHarness,
           targetChannelId: nextChannelId,
           targetModel: nextModel,
