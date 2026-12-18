@@ -100,14 +100,34 @@ export function lookupHarnessAnchor(
   anchors: Record<string, HarnessThreadAnchor> | null | undefined,
   harness: string,
   channelId?: string | null,
+  sourceRefJson?: unknown,
 ): HarnessThreadAnchor | null {
-  if (!anchors || typeof anchors !== 'object') return null;
-  const compositeKey = buildHarnessAnchorKey(harness, channelId);
-  if (anchors[compositeKey]) return anchors[compositeKey]!;
-  // Backward-compatible fallback to legacy bare harness key ONLY for native subscriptions
-  if (!channelId?.trim()) {
-    const bareKey = harness.trim().toLowerCase();
-    if (anchors[bareKey]) return anchors[bareKey]!;
+  const bareKey = harness.trim().toLowerCase();
+  if (anchors && typeof anchors === 'object') {
+    const compositeKey = buildHarnessAnchorKey(harness, channelId);
+    if (anchors[compositeKey]) return anchors[compositeKey]!;
+    // Backward-compatible fallback to legacy bare harness key ONLY for native subscriptions
+    if (!channelId?.trim() && anchors[bareKey]) {
+      return anchors[bareKey]!;
+    }
+  }
+  // Pre-v0.4.14 external takeover fallback: synthesize __origin_takeover__ anchor from sourceRefJson
+  if (!channelId?.trim() && sourceRefJson && typeof sourceRefJson === 'object') {
+    const sr = sourceRefJson as Record<string, unknown>;
+    const srcHarness = typeof sr.sourceHarness === 'string' ? sr.sourceHarness.trim().toLowerCase() : '';
+    const extId = typeof sr.externalId === 'string' ? sr.externalId.trim() : '';
+    if (srcHarness === bareKey && extId) {
+      const cutoff =
+        typeof sr.importedCutoffTimestamp === 'string' && sr.importedCutoffTimestamp.trim()
+          ? sr.importedCutoffTimestamp.trim()
+          : new Date(0).toISOString();
+      return {
+        externalThreadId: extId,
+        lastSeenEventId: '__origin_takeover__',
+        lastSeenTimestamp: cutoff,
+        updatedAt: cutoff,
+      };
+    }
   }
   return null;
 }
@@ -2576,7 +2596,12 @@ export class SessionService {
     const prevStaged = task.stagedSwitchJson as StagedSwitchState | null | undefined;
     const sourceHarness = prevStaged?.fromHarness || task.harness;
     const anchors = (task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null) ?? {};
-    const targetAnchor = lookupHarnessAnchor(anchors, opts.targetHarness, opts.targetChannelId ?? null);
+    const targetAnchor = lookupHarnessAnchor(
+      anchors,
+      opts.targetHarness,
+      opts.targetChannelId ?? null,
+      task.sourceRefJson,
+    );
     return evaluateSwitchPreflight(this.db, this.hub, {
       hostId: task.hostId,
       targetHostId: opts.targetHostId,
@@ -2773,6 +2798,7 @@ export class SessionService {
               task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
               opts.targetHarness,
               nextChannelId,
+              task.sourceRefJson,
             )?.externalThreadId,
         ),
       }).catch(() => null);
@@ -2894,6 +2920,7 @@ export class SessionService {
             task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
             effectiveHarness,
             nextChannelId,
+            task.sourceRefJson,
           )?.externalThreadId,
       );
 
@@ -3136,6 +3163,7 @@ export class SessionService {
           task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
           opts.targetHarness,
           nextChannelId,
+          task.sourceRefJson,
         )
       : null;
     const workspaceDelta = targetAnchor
@@ -3269,6 +3297,7 @@ export class SessionService {
                 task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
                 fromHarnessLabel,
                 fromChannelId ?? null,
+                task.sourceRefJson,
               )?.model || '');
         await this.db
           .update(tasks)

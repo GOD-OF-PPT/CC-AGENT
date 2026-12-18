@@ -455,6 +455,20 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
     expect(lookupHarnessAnchor(anchors, 'codex', 'alpha')?.externalThreadId).toBe('ch_alpha_t1');
     // Custom channel MUST NOT fall back to native anchor!
     expect(lookupHarnessAnchor(anchors, 'codex', 'beta')).toBeNull();
+    // Pre-v0.4.14 external takeover task synthesizes __origin_takeover__ anchor from sourceRefJson for native target only
+    const synthesized = lookupHarnessAnchor({}, 'codex', null, {
+      sourceHarness: 'codex',
+      externalId: '01a21ba0-16ca-7270-9eb7-c0dd937e51be',
+      importedCutoffTimestamp: '2026-12-17T15:36:54.081Z',
+    });
+    expect(synthesized?.externalThreadId).toBe('01a21ba0-16ca-7270-9eb7-c0dd937e51be');
+    expect(synthesized?.lastSeenEventId).toBe('__origin_takeover__');
+    expect(
+      lookupHarnessAnchor({}, 'codex', 'ch_custom', {
+        sourceHarness: 'codex',
+        externalId: '01a21ba0-16ca-7270-9eb7-c0dd937e51be',
+      }),
+    ).toBeNull();
   });
 
   it('Package 1: closes prior CLI subprocesses via session.close on switch and isolates native vs custom channel anchors across 5-leg roundtrip', async () => {

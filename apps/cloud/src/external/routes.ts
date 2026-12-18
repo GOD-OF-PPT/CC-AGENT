@@ -3336,7 +3336,12 @@ export class ExternalSessionService {
           trigger: 'executor_switch',
         });
         const existingAnchors = (existingTask.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null) ?? {};
-        const existingTargetAnchor = lookupHarnessAnchor(existingAnchors, targetHarness, targetChannelId);
+        const existingTargetAnchor = lookupHarnessAnchor(
+          existingAnchors,
+          targetHarness,
+          targetChannelId,
+          existingTask.sourceRefJson,
+        );
         const handoff = buildDynamicPortableHandoff({
           task: existingTask,
           fromHarness: existingTask.harness,

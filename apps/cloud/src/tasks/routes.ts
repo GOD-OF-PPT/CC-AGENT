@@ -291,6 +291,21 @@ function formatTask(t: TaskRow) {
           out.add(k.slice(0, -'::native'.length));
         }
       }
+      const sr =
+        t.sourceRefJson && typeof t.sourceRefJson === 'object'
+          ? (t.sourceRefJson as Record<string, unknown>)
+          : null;
+      if (
+        sr &&
+        typeof sr.sourceHarness === 'string' &&
+        sr.sourceHarness.trim() &&
+        typeof sr.externalId === 'string' &&
+        sr.externalId.trim()
+      ) {
+        const sh = sr.sourceHarness.trim().toLowerCase();
+        out.add(`${sh}::native`);
+        out.add(sh);
+      }
       return Array.from(out);
     })(),
     archivedAt: t.archivedAt instanceof Date ? t.archivedAt.toISOString() : t.archivedAt,

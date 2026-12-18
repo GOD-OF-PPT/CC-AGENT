@@ -1309,6 +1309,7 @@ export class ContextService {
       task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
       task.harness,
       task.channelId ?? null,
+      task.sourceRefJson,
     );
 
     const started = await this.sessionService.startSessionForTask(task, proj, {
