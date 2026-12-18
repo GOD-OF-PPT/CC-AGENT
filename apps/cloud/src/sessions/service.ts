@@ -3217,6 +3217,57 @@ export class SessionService {
     return { forwarded };
   }
 
+  private collectTaskBridgeLineage(task: TaskRow): {
+    additionalSourceHarnesses: string[];
+    inheritedBridgeMcps: string[];
+    inheritedBridgeSkills: string[];
+  } {
+    const additionalSourceHarnesses = new Set<string>();
+    const inheritedBridgeMcps = new Set<string>();
+    const inheritedBridgeSkills = new Set<string>();
+
+    const addHarness = (raw?: string | null) => {
+      const h = (raw ?? '').trim().toLowerCase();
+      if (h) additionalSourceHarnesses.add(h);
+    };
+
+    addHarness(task.originalHarness);
+    const sourceRef =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    if (typeof sourceRef?.sourceHarness === 'string') {
+      addHarness(sourceRef.sourceHarness);
+    }
+
+    const prevStaged = task.stagedSwitchJson as StagedSwitchState | null | undefined;
+    if (prevStaged?.fromHarness) addHarness(prevStaged.fromHarness);
+    for (const m of prevStaged?.bridgeMcpNames ?? []) {
+      if (typeof m === 'string' && m.trim()) inheritedBridgeMcps.add(m.trim());
+    }
+    for (const s of prevStaged?.bridgeSkillSlugs ?? []) {
+      if (typeof s === 'string' && s.trim()) inheritedBridgeSkills.add(s.trim());
+    }
+
+    const anchors = (task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null) ?? {};
+    for (const [key, anchor] of Object.entries(anchors)) {
+      const prefix = key.split('::')[0];
+      if (prefix) addHarness(prefix);
+      for (const m of anchor?.bridgedMcps ?? []) {
+        if (typeof m === 'string' && m.trim()) inheritedBridgeMcps.add(m.trim());
+      }
+      for (const s of anchor?.bridgedSkills ?? []) {
+        if (typeof s === 'string' && s.trim()) inheritedBridgeSkills.add(s.trim());
+      }
+    }
+
+    return {
+      additionalSourceHarnesses: Array.from(additionalSourceHarnesses),
+      inheritedBridgeMcps: Array.from(inheritedBridgeMcps),
+      inheritedBridgeSkills: Array.from(inheritedBridgeSkills),
+    };
+  }
+
   async evaluateTaskSwitchPreflight(
     task: TaskRow,
     opts: {
@@ -3257,12 +3308,14 @@ export class SessionService {
       opts.targetChannelId ?? null,
       task.sourceRefJson,
     );
+    const lineage = this.collectTaskBridgeLineage(task);
     return evaluateSwitchPreflight(this.db, this.hub, {
       hostId: task.hostId,
       targetHostId: opts.targetHostId,
       worktreePath: task.worktreePath,
       excludeTaskId: task.id,
       sourceHarness,
+      ...lineage,
       targetHarness: opts.targetHarness,
       targetChannelId: opts.targetChannelId ?? null,
       targetModel: opts.targetModel,
@@ -3437,11 +3490,13 @@ export class SessionService {
     const effectiveForceFresh = Boolean(opts.forceFreshSession);
 
     if (opts.bridgeMcpNames === undefined || opts.bridgeSkillSlugs === undefined || ruleFilesToAnchor.length === 0) {
+      const lineage = this.collectTaskBridgeLineage(task);
       const preflight = await evaluateSwitchPreflight(this.db, this.hub, {
         hostId: task.hostId,
         worktreePath: task.worktreePath,
         excludeTaskId: task.id,
         sourceHarness: fromHarnessLabel,
+        ...lineage,
         targetHarness: opts.targetHarness,
         targetChannelId: nextChannelId,
         targetModel: opts.targetModel,

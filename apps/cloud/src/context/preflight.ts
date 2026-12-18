@@ -497,6 +497,11 @@ function evaluateParityForTarget(
   deps: ActiveSessionDependencies,
   report: CapabilitiesReportPayload,
   hostSupportsBridge: boolean,
+  lineage?: {
+    additionalSourceHarnesses?: string[];
+    inheritedBridgeMcps?: string[];
+    inheritedBridgeSkills?: string[];
+  },
 ): {
   autoBridgeMcps: string[];
   autoBridgeSkills: string[];
@@ -505,6 +510,17 @@ function evaluateParityForTarget(
 } {
   const targetKey = targetHarness.toLowerCase();
   const sourceKey = sourceHarness.toLowerCase();
+  const sourceKeys = new Set<string>(
+    [sourceKey, ...(lineage?.additionalSourceHarnesses ?? []).map((h) => h.trim().toLowerCase())].filter(
+      (h) => Boolean(h) && h !== targetKey,
+    ),
+  );
+  const inheritedMcpLower = new Set(
+    (lineage?.inheritedBridgeMcps ?? []).map((x) => x.trim().toLowerCase()).filter(Boolean),
+  );
+  const inheritedSkillLower = new Set(
+    (lineage?.inheritedBridgeSkills ?? []).map((x) => x.trim().toLowerCase()).filter(Boolean),
+  );
 
   const mcpByLower = new Map<string, MCPServerCapabilityEntry>();
   for (const m of report.mcpServers) {
@@ -587,10 +603,14 @@ function evaluateParityForTarget(
       inspectMcpCandidate(entry, false);
     }
   }
-  if (sourceKey && sourceKey !== targetKey) {
+  if (sourceKeys.size > 0 || inheritedMcpLower.size > 0) {
     for (const entry of report.mcpServers) {
-      const inSource = (entry.configuredIn ?? []).some((h) => h.toLowerCase() === sourceKey);
-      if (inSource && !usedMcpLower.has(entry.name.toLowerCase())) {
+      const nameLow = entry.name.toLowerCase();
+      if (usedMcpLower.has(nameLow)) continue;
+      const inSourceLineage =
+        (entry.configuredIn ?? []).some((h) => sourceKeys.has(h.toLowerCase())) ||
+        inheritedMcpLower.has(nameLow);
+      if (inSourceLineage) {
         inspectMcpCandidate(entry, false);
       }
     }
@@ -615,11 +635,12 @@ function evaluateParityForTarget(
     if (entry) inspectSkillCandidate(entry);
   }
   for (const entry of report.skills) {
-    if (entry.portable === false || usedSkillLower.has(entry.slug.toLowerCase())) continue;
-    const inSource =
-      Boolean(sourceKey && sourceKey !== targetKey) &&
-      (entry.nativeHarnesses ?? []).some((h) => h.toLowerCase() === sourceKey);
-    if (entry.source === 'project_skill' || inSource) {
+    const slugLow = entry.slug.toLowerCase();
+    if (entry.portable === false || usedSkillLower.has(slugLow)) continue;
+    const inSourceLineage =
+      (entry.nativeHarnesses ?? []).some((h) => sourceKeys.has(h.toLowerCase())) ||
+      inheritedSkillLower.has(slugLow);
+    if (entry.source === 'project_skill' || inSourceLineage) {
       inspectSkillCandidate(entry);
     }
   }
@@ -776,6 +797,9 @@ export async function evaluateSwitchPreflight(
     worktreePath?: string | null;
     excludeTaskId?: string | null;
     sourceHarness: string;
+    additionalSourceHarnesses?: string[];
+    inheritedBridgeMcps?: string[];
+    inheritedBridgeSkills?: string[];
     targetHarness: HarnessKind;
     targetChannelId?: string | null;
     targetModel?: string | null;
@@ -817,6 +841,11 @@ export async function evaluateSwitchPreflight(
     deps,
     report,
     hostSupportsBridge,
+    {
+      additionalSourceHarnesses: input.additionalSourceHarnesses,
+      inheritedBridgeMcps: input.inheritedBridgeMcps,
+      inheritedBridgeSkills: input.inheritedBridgeSkills,
+    },
   );
 
   // Build ranked same-host alternatives combining quota availability + capability compatibility

@@ -421,6 +421,31 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
         ],
       },
       {
+        harness: 'droid' as const,
+        defaultModel: 'claude-opus-5-5',
+        defaultEffort: 'high',
+        models: [
+          {
+            id: 'claude-opus-5-5',
+            displayName: 'Claude Opus 5.5',
+            provider: 'anthropic',
+            efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+            defaultEffort: 'high',
+            supportsImageInput: true,
+            isDefault: true,
+          },
+          {
+            id: 'deepseek-v4.1-flash-1017',
+            displayName: 'DeepSeek V4.1 Flash 1017',
+            provider: 'factory',
+            efforts: ['off', 'low', 'high', 'max'],
+            defaultEffort: 'high',
+            supportsImageInput: true,
+            isDefault: false,
+          },
+        ],
+      },
+      {
         harness: 'dsh' as const,
         defaultModel: 'deepseek-text-only',
         defaultEffort: 'high',
@@ -1374,6 +1399,75 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
       expect(sonnetMsg.data.result?.structuredContent?.harness).toBe('antigravity');
       expect(sonnetMsg.data.result?.structuredContent?.model).toBe('claude-sonnet-5-5');
       expect(receivedStarts[startsBeforeSonnetMsg]?.model).toBe('claude-sonnet-5-5');
+
+      // 4f. 3-hop switch: antigravity -> droid (deepseek-v4.1-flash-1017) MUST preserve original Codex
+      //     bridged MCPs ('tuilan_recall', 'wechat_devtools') and skill ('wechatide-skill') across both
+      //     the master switch and subsequent send_task_message child switches!
+      const droidPf = await apiJson<{
+        status: string;
+        autoBridgeMcps: string[];
+        autoBridgeSkills: string[];
+      }>(`/api/tasks/${parentTaskId}/switch-preflight`, {
+        method: 'POST',
+        body: { targetHarness: 'droid', targetModel: 'deepseek-v4.1-flash-1017' },
+      });
+      expect(droidPf.status).toBe(200);
+      expect(droidPf.data.autoBridgeMcps).toEqual(['tuilan_recall', 'wechat_devtools']);
+      expect(droidPf.data.autoBridgeSkills).toEqual(['wechatide-skill']);
+
+      const startsBeforeDroid = receivedStarts.length;
+      const droidSw = await apiJson<{
+        ok: boolean;
+        sessionId: string;
+        bridgedMcps?: string[];
+        bridgedSkills?: string[];
+      }>(`/api/tasks/${parentTaskId}/switch-executor`, {
+        method: 'POST',
+        body: {
+          targetHarness: 'droid',
+          targetModel: 'deepseek-v4.1-flash-1017',
+          targetEffort: 'high',
+          executionMode: 'execute',
+          followUpPrompt: '切至 Droid DeepSeek 1017 继续',
+        },
+      });
+      expect(droidSw.status).toBe(200);
+      expect(droidSw.data.bridgedMcps).toEqual(['tuilan_recall', 'wechat_devtools']);
+      expect(droidSw.data.bridgedSkills).toEqual(['wechatide-skill']);
+      const droidStart = receivedStarts[startsBeforeDroid]!;
+      expect(droidStart.harness).toBe('droid');
+      expect(droidStart.model).toBe('deepseek-v4.1-flash-1017');
+      expect(droidStart.bridgeMcpNames).toEqual(['tuilan_recall', 'wechat_devtools']);
+      expect(droidStart.bridgeSkillSlugs).toEqual(['wechatide-skill']);
+
+      const startsBeforeChildDroid = receivedStarts.length;
+      const childDroidMsg = await apiJson<{
+        result?: { structuredContent?: { ok: boolean; harness: string; model: string; switched: boolean } };
+      }>('/api/mcp', {
+        method: 'POST',
+        headers: { 'x-cc-task-id': parentTaskId },
+        body: {
+          jsonrpc: '2.0',
+          id: 7,
+          method: 'tools/call',
+          params: {
+            name: 'send_task_message',
+            arguments: {
+              targetTaskId: child39Id,
+              prompt: '切至 Droid deepseek-v4.1-flash-1017 继续推进',
+            },
+          },
+        },
+      });
+      expect(childDroidMsg.status).toBe(200);
+      expect(childDroidMsg.data.result?.structuredContent?.harness).toBe('droid');
+      expect(childDroidMsg.data.result?.structuredContent?.model).toBe('deepseek-v4.1-flash-1017');
+      expect(childDroidMsg.data.result?.structuredContent?.switched).toBe(true);
+      const childDroidStart = receivedStarts[startsBeforeChildDroid]!;
+      expect(childDroidStart.harness).toBe('droid');
+      expect(childDroidStart.model).toBe('deepseek-v4.1-flash-1017');
+      expect(childDroidStart.bridgeMcpNames).toEqual(['tuilan_recall', 'wechat_devtools']);
+      expect(childDroidStart.bridgeSkillSlugs).toEqual(['wechatide-skill']);
       void startsAfterCreateOld;
     } finally {
       mockCapabilityOverride = null;
