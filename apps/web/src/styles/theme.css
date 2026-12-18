@@ -10172,7 +10172,12 @@ body,
   align-items: center;
 }
 
-.v4-rail-util-row .v4-rail-theme-picker {
+.v5-desktop-rail-footer {
+  position: relative;
+}
+
+.v4-rail-util-row .v4-rail-theme-picker,
+.v5-desktop-rail-footer .v4-rail-theme-picker {
   position: static;
 }
 
@@ -10193,7 +10198,8 @@ body,
   gap: 2px;
 }
 
-.v4-rail-util-row .v4-theme-preset-popover {
+.v4-rail-util-row .v4-theme-preset-popover,
+.v5-desktop-rail-footer .v4-theme-preset-popover {
   left: auto;
   right: 0;
   width: min(212px, calc(100% - 4px));
