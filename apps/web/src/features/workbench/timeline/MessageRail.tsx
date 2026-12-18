@@ -10,6 +10,17 @@ export interface MessageRailItem {
 
 const MAX_RAIL_TICKS = 36;
 
+function cleanRailPreview(raw: string): string {
+  return raw
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`{1,3}([^`]+)`{1,3}/g, '$1')
+    .replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/[*_~>]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function selectRailTicks(
   items: ReadonlyArray<MessageRailItem>,
   activeId: string | null,
@@ -101,7 +112,7 @@ export function MessageRail({
       }}
     >
       {ticks.map((item, tickIdx) => {
-        const preview = item.preview.replace(/\s+/g, ' ').trim();
+        const preview = cleanRailPreview(item.preview);
         const ariaLabel = `#${item.index + 1} ${preview.slice(0, 60)}`;
         const isLit = hovered ? hovered.item.id === item.id : activeId === item.id;
         return (
@@ -151,11 +162,11 @@ export function MessageRail({
             {hovered.item.timeLabel && <span className="mono">{hovered.item.timeLabel}</span>}
           </div>
           <div className="v3-rail-hover-user">
-            {hovered.item.preview.replace(/\s+/g, ' ').trim().slice(0, 96)}
+            {cleanRailPreview(hovered.item.preview).slice(0, 96)}
           </div>
           {hovered.item.replyPreview && (
             <div className="v3-rail-hover-reply">
-              {hovered.item.replyPreview.replace(/\s+/g, ' ').trim().slice(0, 96)}
+              {cleanRailPreview(hovered.item.replyPreview).slice(0, 96)}
             </div>
           )}
         </div>

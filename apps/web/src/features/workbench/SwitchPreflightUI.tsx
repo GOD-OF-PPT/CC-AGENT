@@ -44,71 +44,25 @@ export function StagedSwitchBanner({
       className="cc-staged-switch-banner"
       role="status"
       aria-live="polite"
-      style={{
-        display: 'flex',
-        flexWrap: 'wrap',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: '8px',
-        padding: '8px 12px',
-        marginBottom: '6px',
-        borderRadius: '10px',
-        border: '1px solid var(--border-subtle, rgba(120,113,108,0.22))',
-        background: 'var(--bg-elevated, rgba(250,247,240,0.92))',
-        fontSize: '12px',
-        lineHeight: 1.4,
-      }}
     >
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', minWidth: 0 }}>
-        <span
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '4px',
-            fontWeight: 600,
-            color: 'var(--text-primary, inherit)',
-          }}
-        >
+      <div className="cc-staged-switch-meta">
+        <span className="cc-staged-switch-title">
           <CheckIcon size={12} />
           已切至 {targetLabel}
           {targetModel ? ` · ${targetModel}` : ''} 待命
         </span>
-        <span style={{ opacity: 0.72 }}>
+        <span className="cc-staged-switch-sub">
           （自 {fromLabel} · {willResumeNativeThread ? '将热恢复原生线程 + 离线磁盘对账' : '将携带账本交接'}）
         </span>
         {hasBridges && (
-          <span
-            style={{
-              display: 'inline-flex',
-              flexWrap: 'wrap',
-              gap: '4px',
-            }}
-          >
+          <span className="cc-staged-switch-bridges">
             {bridgeMcpNames.map((m) => (
-              <span
-                key={`mcp-${m}`}
-                style={{
-                  padding: '1px 6px',
-                  borderRadius: '999px',
-                  fontSize: '11px',
-                  background: 'rgba(16,185,129,0.12)',
-                  color: 'var(--accent-ok, #047857)',
-                }}
-              >
+              <span key={`mcp-${m}`} className="cc-staged-bridge-pill is-mcp">
                 桥接 MCP: {m}
               </span>
             ))}
             {bridgeSkillSlugs.map((s) => (
-              <span
-                key={`skill-${s}`}
-                style={{
-                  padding: '1px 6px',
-                  borderRadius: '999px',
-                  fontSize: '11px',
-                  background: 'rgba(59,130,246,0.12)',
-                  color: 'var(--accent-info, #1d4ed8)',
-                }}
-              >
+              <span key={`skill-${s}`} className="cc-staged-bridge-pill is-skill">
                 镜像 Skill: {s}
               </span>
             ))}
@@ -116,8 +70,8 @@ export function StagedSwitchBanner({
         )}
       </div>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-        <span style={{ opacity: 0.65, fontSize: '11px' }}>输入新指令发送，或</span>
+      <div className="cc-staged-switch-actions">
+        <span className="cc-staged-switch-hint">输入新指令发送，或</span>
         <button
           type="button"
           className="cc-mini-btn v3-error-primary-btn"
@@ -180,7 +134,7 @@ export function SwitchPreflightModal({
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        background: 'rgba(15, 23, 42, 0.42)',
+        background: 'var(--scrim)',
         padding: '16px',
       }}
     >
@@ -190,11 +144,11 @@ export function SwitchPreflightModal({
           width: '100%',
           maxWidth: '500px',
           borderRadius: '14px',
-          background: 'var(--bg-surface, #fffdf9)',
-          border: '1px solid var(--border-subtle, rgba(120,113,108,0.22))',
-          boxShadow: '0 20px 50px rgba(0,0,0,0.18)',
+          background: 'var(--surface)',
+          border: '1px solid var(--line-strong)',
+          boxShadow: 'var(--shadow-floating)',
           padding: '16px 18px',
-          color: 'var(--text-primary, #1c1917)',
+          color: 'var(--ink)',
         }}
       >
         <div
@@ -227,7 +181,8 @@ export function SwitchPreflightModal({
             style={{
               padding: '8px 10px',
               borderRadius: '8px',
-              background: 'rgba(16,185,129,0.08)',
+              background: 'var(--greenwash)',
+              border: '1px solid color-mix(in srgb, var(--green) 26%, transparent)',
               marginBottom: '10px',
               fontSize: '12px',
             }}
@@ -249,8 +204,8 @@ export function SwitchPreflightModal({
           style={{
             padding: '10px',
             borderRadius: '8px',
-            background: 'rgba(245,158,11,0.10)',
-            border: '1px solid rgba(245,158,11,0.28)',
+            background: 'var(--amberwash)',
+            border: '1px solid var(--amberline)',
             marginBottom: '12px',
             fontSize: '12px',
           }}

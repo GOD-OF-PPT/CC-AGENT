@@ -3725,6 +3725,12 @@ pre,
   .v3-thread-row:hover .v3-thread-actions {
     display: inline-flex;
   }
+  .v3-thread-row:hover .v3-thread-top {
+    padding-right: 84px;
+  }
+  .v3-thread-row:hover .v3-thread-time {
+    display: none;
+  }
 }
 
 .v3-thread-action-btn {
@@ -4037,11 +4043,16 @@ pre,
 .v3-toast-host {
   position: fixed;
   right: max(16px, env(safe-area-inset-right, 16px));
-  bottom: max(16px, env(safe-area-inset-bottom, 16px));
+  bottom: max(92px, calc(env(safe-area-inset-bottom, 0px) + 92px));
   display: flex;
   flex-direction: column;
   gap: 8px;
   z-index: 112;
+  pointer-events: none;
+}
+
+.v3-toast-host > * {
+  pointer-events: auto;
 }
 
 .v3-toast {
@@ -4933,6 +4944,96 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.cc-staged-switch-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--blueborder);
+  background: var(--raised);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.cc-staged-switch-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-staged-switch-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.cc-staged-switch-sub {
+  color: var(--dim);
+}
+
+.cc-staged-switch-bridges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.cc-staged-bridge-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+}
+
+.cc-staged-bridge-pill.is-mcp {
+  background: var(--greenwash);
+  color: var(--green);
+  border: 1px solid color-mix(in srgb, var(--green) 28%, transparent);
+}
+
+.cc-staged-bridge-pill.is-skill {
+  background: var(--bluewash);
+  color: var(--blue);
+  border: 1px solid var(--blueborder);
+}
+
+.cc-staged-switch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cc-staged-switch-hint {
+  color: var(--dim);
+  font-size: 11px;
+}
+
+.cc-quota-return-chip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--green) 32%, transparent);
+  background: var(--raised);
+  color: var(--ink);
+  font-size: 12px;
+  min-width: 0;
 }
 
 .v3-select-pending {
@@ -7858,7 +7959,7 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   gap: 4px;
 }
 .cc-composer-bar.is-narrow .v3-model-picker-trigger {
-  max-width: 138px;
+  max-width: 184px;
 }
 .v3-overflow-trigger.has-badge {
   border-color: var(--amberline);
@@ -7894,7 +7995,7 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
 }
 @media (max-width: 420px) {
   .cc-composer-bar.is-narrow .v3-model-picker-trigger {
-    max-width: 112px;
+    max-width: 156px;
   }
 }
 
@@ -7952,7 +8053,7 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   max-width: 112px;
 }
 .cc-composer-bar.is-compact .v3-model-picker-trigger {
-  max-width: 136px;
+  max-width: 248px;
 }
 .cc-composer-bar.is-compact .v3-branch-trigger {
   max-width: 98px;
@@ -10022,6 +10123,7 @@ body,
 }
 
 .v4-rail-util-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -10070,6 +10172,10 @@ body,
   align-items: center;
 }
 
+.v4-rail-util-row .v4-rail-theme-picker {
+  position: static;
+}
+
 .v4-theme-preset-popover {
   position: absolute;
   bottom: calc(100% + 8px);
@@ -10085,6 +10191,17 @@ body,
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.v4-rail-util-row .v4-theme-preset-popover {
+  left: auto;
+  right: 0;
+  width: min(212px, calc(100% - 4px));
+}
+
+.v4-collapsed-rail .v4-theme-preset-popover {
+  left: 0;
+  right: auto;
 }
 
 .v4-theme-preset-popover-head {
@@ -13163,7 +13280,7 @@ select.cc-input.v4-kanban-select {
 
 /* Desktop Topbar Pure-Icon Segmented Controls */
 .cc-path-pill {
-  max-width: 220px;
+  max-width: min(320px, 34vw);
 }
 .cc-path-pill > span {
   overflow: hidden;
@@ -13175,9 +13292,16 @@ select.cc-input.v4-kanban-select {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
-  height: 14px;
+  gap: 4px;
+  min-width: 14px;
+  height: 20px;
   flex-shrink: 0;
+}
+.v5-status-dot-text {
+  font-size: 11px;
+  color: var(--dim);
+  white-space: nowrap;
+  line-height: 1;
 }
 .v5-top-icon-seg {
   display: inline-flex;

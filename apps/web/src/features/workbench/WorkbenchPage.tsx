@@ -3024,38 +3024,42 @@ export function WorkbenchPage({
     return () => ro.disconnect();
   }, []);
 
-  // Anchor Dharma wooden fish to TRUE bottom-right of the workspace on all desktop/laptop widths
-  // (including when Right Inspector Dock is open), only lifting above composer on narrow mobile/split panes.
+  // Anchor Dharma wooden fish to bottom-right of the CENTER pane (never floating over Right Inspector Dock),
+  // lifting cleanly above the composer whenever center pane width cannot comfortably hold both the 752px composer pod and the monk.
   useEffect(() => {
-    const wsEl = workspaceRef.current;
-    if (!wsEl) return;
+    const targetEl = centerPaneRef.current ?? workspaceRef.current;
+    if (!targetEl) return;
     const syncCorner = (w: number) => {
       let next: 'bottom-right' | 'tight-corner' | 'lifted' = 'bottom-right';
-      if (!inspectorOpen && w > 0 && w < 940) {
+      if (w > 0 && w < 1030) {
         next = 'lifted';
-      } else if (!inspectorOpen && w >= 940 && w < 1060) {
+      } else if (w >= 1030 && w < 1150) {
         next = 'tight-corner';
       }
       setDharmaCornerMode((cur) => (cur === next ? cur : next));
     };
-    syncCorner(wsEl.getBoundingClientRect().width);
+    syncCorner(targetEl.getBoundingClientRect().width);
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
       if (rect) syncCorner(rect.width);
     });
-    ro.observe(wsEl);
+    ro.observe(targetEl);
     return () => ro.disconnect();
   }, [inspectorOpen]);
 
   // Measure live composer area height for narrow/mobile lifted Dharma wooden fish placement
   useEffect(() => {
     const wsEl = workspaceRef.current;
+    const cpEl = centerPaneRef.current;
     const compEl = composerAreaRef.current;
-    if (!isDharmaLight || !wsEl || !compEl) return;
+    if (!isDharmaLight || !compEl || (!wsEl && !cpEl)) return;
     const syncComposerH = () => {
       const h = Math.round(compEl.getBoundingClientRect().height);
-      if (h > 0) wsEl.style.setProperty('--dharma-composer-h', `${h}px`);
+      if (h > 0) {
+        wsEl?.style.setProperty('--dharma-composer-h', `${h}px`);
+        cpEl?.style.setProperty('--dharma-composer-h', `${h}px`);
+      }
     };
     syncComposerH();
     if (typeof ResizeObserver === 'undefined') return;
@@ -3063,7 +3067,8 @@ export function WorkbenchPage({
     ro.observe(compEl);
     return () => {
       ro.disconnect();
-      wsEl.style.removeProperty('--dharma-composer-h');
+      wsEl?.style.removeProperty('--dharma-composer-h');
+      cpEl?.style.removeProperty('--dharma-composer-h');
     };
   }, [isDharmaLight]);
 
@@ -3257,6 +3262,11 @@ export function WorkbenchPage({
                   aria-label={`状态：${TASK_STATUS_LABEL[activeTask.status] ?? activeTask.status}`}
                 >
                   <span className="v4-status-dot" />
+                  {centerWidthBand === 'normal' && (
+                    <span className="v5-status-dot-text">
+                      {TASK_STATUS_LABEL[activeTask.status] ?? activeTask.status}
+                    </span>
+                  )}
                 </span>
                 {codexLockState === 'released' && (
                   <span
@@ -4231,131 +4241,130 @@ export function WorkbenchPage({
 
         {/* UNIFIED M3 HIGH-PRODUCTIVITY COMPOSER (Queue/Steer, @/$/Skills, Chips, Stash & Handoff) */}
         <div ref={composerAreaRef} className="v3-composer-area" data-workspace-area="composer">
-        {composerMode === 'task' && activeTask?.stagedSwitch && (
-          <StagedSwitchBanner
-            fromHarness={activeTask.stagedSwitch.fromHarness}
-            targetHarness={activeTask.stagedSwitch.targetHarness}
-            targetModel={activeTask.stagedSwitch.targetModel}
-            bridgeMcpNames={activeTask.stagedSwitch.bridgeMcpNames}
-            bridgeSkillSlugs={activeTask.stagedSwitch.bridgeSkillSlugs}
-            willResumeNativeThread={Boolean(
-              (() => {
-                const st = activeTask.stagedSwitch!;
-                const anchored = activeTask.anchoredHarnesses ?? [];
-                const compKey = `${st.targetHarness}::${st.targetChannelId ? `ch_${st.targetChannelId}` : 'native'}`;
-                if (anchored.includes(compKey)) return true;
-                return !st.targetChannelId && anchored.includes(st.targetHarness);
-              })(),
-            )}
-            busy={busy}
-            onResumeNow={() => {
-              const st = activeTask.stagedSwitch!;
-              void commitCrossHarnessAction({
-                mode: 'task',
-                intent: 'resume_interrupted',
-                targetHarness: st.targetHarness,
-                targetChannelId: st.targetChannelId,
-                targetModel: st.targetModel,
-                targetEffort: st.targetEffort,
-                bridgeMcpNames: st.bridgeMcpNames,
-                bridgeSkillSlugs: st.bridgeSkillSlugs,
-              });
-            }}
-            onCancel={() => {
-              const st = activeTask.stagedSwitch!;
-              void handleImmediateSwitchHarness(
-                st.fromHarness as HarnessKind,
-                st.fromModel || '',
-                st.fromEffort || activeTask.effort,
-                st.fromChannelId ?? null,
-              );
-            }}
-          />
-        )}
-        {composerMode === 'task' &&
-          activeTask &&
-          !activeTask.stagedSwitch &&
-          activeTask.originalHarness &&
-          (activeTask.originalHarness !== activeTask.harness ||
-            (activeTask.originalChannelId ?? null) !== (activeTask.channelId ?? null)) &&
-          (() => {
-            const origH = activeTask.originalHarness!;
-            const origCh = activeTask.originalChannelId ?? null;
-            const hostQuotas = quotas.filter((q) => q.hostId === activeTask.hostId);
-            const matching = origCh
-              ? hostQuotas.filter((q) => q.modelKey === `channel:${origCh}`)
-              : hostQuotas.filter((q) => q.harness === origH && !q.modelKey.startsWith('channel:'));
-            const isRecovered =
-              matching.length > 0 &&
-              matching.every(
-                (q) => q.status === 'normal' || (q.resetAt ? Date.parse(q.resetAt) <= Date.now() : false),
-              );
-            if (!isRecovered) return null;
-            return (
-              <div
-                className="cc-quota-return-chip"
-                role="status"
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '8px',
-                  padding: '6px 12px',
-                  marginBottom: '6px',
-                  borderRadius: '10px',
-                  border: '1px solid var(--border-subtle, rgba(16,185,129,0.28))',
-                  background: 'rgba(16,185,129,0.08)',
-                  fontSize: '12px',
-                }}
-              >
-                <span>
-                  首选引擎 <strong>{origH}</strong>
-                  {activeTask.originalModel ? ` (${activeTask.originalModel})` : ''} 额度已恢复
-                </span>
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  disabled={busy}
-                  onClick={() =>
-                    void handleImmediateSwitchHarness(
-                      origH as HarnessKind,
-                      activeTask.originalModel || '',
-                      activeTask.effort,
-                      origCh,
-                    )
-                  }
-                >
-                  切回待命
-                </button>
-              </div>
-            );
-          })()}
-        {composerMode === 'external' && selectedExternal && stagedExternalSwitch && (
-          <StagedSwitchBanner
-            fromHarness={selectedExternal.harness}
-            targetHarness={stagedExternalSwitch.targetHarness}
-            targetModel={stagedExternalSwitch.targetModel}
-            bridgeMcpNames={stagedExternalSwitch.bridgeMcpNames}
-            bridgeSkillSlugs={stagedExternalSwitch.bridgeSkillSlugs}
-            willResumeNativeThread={false}
-            busy={busy}
-            onResumeNow={() => {
-              void commitCrossHarnessAction({
-                mode: 'external',
-                intent: 'resume_interrupted',
-                targetHarness: stagedExternalSwitch.targetHarness,
-                targetChannelId: stagedExternalSwitch.targetChannelId,
-                targetModel: stagedExternalSwitch.targetModel,
-                targetEffort: stagedExternalSwitch.targetEffort,
-                bridgeMcpNames: stagedExternalSwitch.bridgeMcpNames,
-                bridgeSkillSlugs: stagedExternalSwitch.bridgeSkillSlugs,
-              });
-            }}
-            onCancel={() => setStagedExternalSwitch(null)}
-          />
-        )}
         <Composer
           ref={composerApiRef}
+          topBannerSlot={(() => {
+            if (composerMode === 'task' && activeTask?.stagedSwitch) {
+              const st = activeTask.stagedSwitch;
+              const anchored = activeTask.anchoredHarnesses ?? [];
+              const compKey = `${st.targetHarness}::${st.targetChannelId ? `ch_${st.targetChannelId}` : 'native'}`;
+              const willResumeNativeThread = Boolean(
+                anchored.includes(compKey) || (!st.targetChannelId && anchored.includes(st.targetHarness)),
+              );
+              return (
+                <StagedSwitchBanner
+                  fromHarness={st.fromHarness}
+                  targetHarness={st.targetHarness}
+                  targetModel={st.targetModel}
+                  bridgeMcpNames={st.bridgeMcpNames}
+                  bridgeSkillSlugs={st.bridgeSkillSlugs}
+                  willResumeNativeThread={willResumeNativeThread}
+                  busy={busy}
+                  onResumeNow={() => {
+                    void commitCrossHarnessAction({
+                      mode: 'task',
+                      intent: 'resume_interrupted',
+                      targetHarness: st.targetHarness,
+                      targetChannelId: st.targetChannelId,
+                      targetModel: st.targetModel,
+                      targetEffort: st.targetEffort,
+                      bridgeMcpNames: st.bridgeMcpNames,
+                      bridgeSkillSlugs: st.bridgeSkillSlugs,
+                    });
+                  }}
+                  onCancel={() => {
+                    void handleImmediateSwitchHarness(
+                      st.fromHarness as HarnessKind,
+                      st.fromModel || '',
+                      st.fromEffort || activeTask.effort,
+                      st.fromChannelId ?? null,
+                    );
+                  }}
+                />
+              );
+            }
+            if (
+              composerMode === 'task' &&
+              activeTask &&
+              !activeTask.stagedSwitch &&
+              activeTask.originalHarness &&
+              (activeTask.originalHarness !== activeTask.harness ||
+                (activeTask.originalChannelId ?? null) !== (activeTask.channelId ?? null))
+            ) {
+              const origH = activeTask.originalHarness;
+              const origCh = activeTask.originalChannelId ?? null;
+              const hostQuotas = quotas.filter((q) => q.hostId === activeTask.hostId);
+              const matching = origCh
+                ? hostQuotas.filter((q) => q.modelKey === `channel:${origCh}`)
+                : hostQuotas.filter((q) => q.harness === origH && !q.modelKey.startsWith('channel:'));
+              const isRecovered =
+                matching.length > 0 &&
+                matching.every(
+                  (q) => q.status === 'normal' || (q.resetAt ? Date.parse(q.resetAt) <= Date.now() : false),
+                );
+              if (!isRecovered) return null;
+              const rawOrigModel = activeTask.originalModel?.trim() || '';
+              const origModelCompatible =
+                !rawOrigModel ||
+                Boolean(origCh) ||
+                !(
+                  (origH === 'codex' && /^(gemini-|claude-|deepseek-)/i.test(rawOrigModel)) ||
+                  (origH === 'antigravity' && /^gpt-/i.test(rawOrigModel)) ||
+                  (origH === 'claude' && /^(gpt-|gemini-)/i.test(rawOrigModel))
+                );
+              const safeOrigModel = origModelCompatible ? rawOrigModel : '';
+              return (
+                <div className="cc-quota-return-chip" role="status">
+                  <span>
+                    首选引擎 <strong>{origH}</strong>
+                    {safeOrigModel ? ` (${safeOrigModel})` : ''} 额度已恢复
+                  </span>
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    disabled={busy}
+                    onClick={() =>
+                      void handleImmediateSwitchHarness(
+                        origH as HarnessKind,
+                        safeOrigModel,
+                        activeTask.effort,
+                        origCh,
+                      )
+                    }
+                  >
+                    切回待命
+                  </button>
+                </div>
+              );
+            }
+            if (composerMode === 'external' && selectedExternal && stagedExternalSwitch) {
+              return (
+                <StagedSwitchBanner
+                  fromHarness={selectedExternal.harness}
+                  targetHarness={stagedExternalSwitch.targetHarness}
+                  targetModel={stagedExternalSwitch.targetModel}
+                  bridgeMcpNames={stagedExternalSwitch.bridgeMcpNames}
+                  bridgeSkillSlugs={stagedExternalSwitch.bridgeSkillSlugs}
+                  willResumeNativeThread={false}
+                  busy={busy}
+                  onResumeNow={() => {
+                    void commitCrossHarnessAction({
+                      mode: 'external',
+                      intent: 'resume_interrupted',
+                      targetHarness: stagedExternalSwitch.targetHarness,
+                      targetChannelId: stagedExternalSwitch.targetChannelId,
+                      targetModel: stagedExternalSwitch.targetModel,
+                      targetEffort: stagedExternalSwitch.targetEffort,
+                      bridgeMcpNames: stagedExternalSwitch.bridgeMcpNames,
+                      bridgeSkillSlugs: stagedExternalSwitch.bridgeSkillSlugs,
+                    });
+                  }}
+                  onCancel={() => setStagedExternalSwitch(null)}
+                />
+              );
+            }
+            return null;
+          })()}
           composerMode={composerMode}
           threadKey={threadDraftKey}
           activeTask={activeTask}
@@ -4508,6 +4517,13 @@ export function WorkbenchPage({
           onNotice={showTransientNotice}
         />
         </div>
+        {isDharmaLight && (
+          <DharmaWoodenFishWidget
+            variant={dharmaVariant}
+            isCompactPane={dharmaCornerMode === 'lifted'}
+            isTightCorner={dharmaCornerMode === 'tight-corner'}
+          />
+        )}
       </section>
 
       {/* Mobile Slide-Over Backdrop Scrim for Right Inspector Dock */}
@@ -4556,14 +4572,6 @@ export function WorkbenchPage({
         onOpenTimeline={onOpenTimeline}
         onSelectTask={(tid) => onSelectSession({ kind: 'task', id: tid })}
       />
-
-      {isDharmaLight && (
-        <DharmaWoodenFishWidget
-          variant={dharmaVariant}
-          isCompactPane={dharmaCornerMode === 'lifted'}
-          isTightCorner={dharmaCornerMode === 'tight-corner'}
-        />
-      )}
 
       {/* Portaled Mobile Control-Center Session Sheet */}
       {mobileSessionSheetOpen &&

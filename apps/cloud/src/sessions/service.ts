@@ -2897,6 +2897,34 @@ export class SessionService {
           )?.externalThreadId,
       );
 
+      if (isRevertingToSource) {
+        const recentTail = await this.db
+          .select({
+            id: hostEvents.id,
+            eventType: hostEvents.eventType,
+            payloadJson: hostEvents.payloadJson,
+          })
+          .from(hostEvents)
+          .where(eq(hostEvents.taskId, task.id))
+          .orderBy(desc(hostEvents.createdAt))
+          .limit(10);
+        const staleStagedIds: string[] = [];
+        for (const ev of recentTail) {
+          const payload = ev.payloadJson as Record<string, unknown> | null | undefined;
+          if (ev.eventType === 'status' && payload?.kind === 'executor_staged') {
+            staleStagedIds.push(ev.id);
+          } else {
+            break;
+          }
+        }
+        if (staleStagedIds.length > 0) {
+          await this.db
+            .delete(hostEvents)
+            .where(inArray(hostEvents.id, staleStagedIds))
+            .catch(() => {});
+        }
+      }
+
       if (!isBlankTask && !isRevertingToSource) {
         const shouldRecordStagedMilestone =
           !prevStaged ||
@@ -3218,7 +3246,7 @@ export class SessionService {
     if (
       executionMode === 'resume_interrupted' &&
       !task.originalHarness &&
-      (opts.targetHarness !== fromHarnessLabel || nextChannelId !== prevChannelId)
+      (opts.targetHarness !== fromHarnessLabel || nextChannelId !== (fromChannelId ?? null))
     ) {
       let shouldRememberOriginal = task.status === 'failed';
       if (!shouldRememberOriginal) {
@@ -3226,19 +3254,28 @@ export class SessionService {
           .select({ status: quotaStates.status, modelKey: quotaStates.modelKey, harness: quotaStates.harness })
           .from(quotaStates)
           .where(eq(quotaStates.hostId, task.hostId));
-        shouldRememberOriginal = prevChannelId
-          ? srcQuotas.some((q) => q.modelKey === `channel:${prevChannelId}` && q.status === 'exhausted')
+        shouldRememberOriginal = fromChannelId
+          ? srcQuotas.some((q) => q.modelKey === `channel:${fromChannelId}` && q.status === 'exhausted')
           : srcQuotas.some(
               (q) => q.harness === fromHarnessLabel && !q.modelKey.startsWith('channel:') && q.status === 'exhausted',
             );
       }
       if (shouldRememberOriginal) {
+        const resolvedOriginalModel =
+          prevStaged?.fromModel ||
+          (task.harness === fromHarnessLabel
+            ? task.model
+            : lookupHarnessAnchor(
+                task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+                fromHarnessLabel,
+                fromChannelId ?? null,
+              )?.model || '');
         await this.db
           .update(tasks)
           .set({
             originalHarness: fromHarnessLabel,
-            originalChannelId: prevChannelId,
-            originalModel: task.model,
+            originalChannelId: fromChannelId ?? null,
+            originalModel: resolvedOriginalModel || null,
             updatedAt: new Date(),
           })
           .where(eq(tasks.id, task.id))

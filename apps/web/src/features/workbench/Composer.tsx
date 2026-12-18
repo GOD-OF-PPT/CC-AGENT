@@ -18,6 +18,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
+  type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -470,6 +471,7 @@ export interface ComposerProps {
   onZoomImage: (src: string, alt?: string) => void;
   onError: (msg: string | null) => void;
   onNotice: (msg: string | null) => void;
+  topBannerSlot?: ReactNode;
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(
@@ -543,6 +545,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onZoomImage,
     onError,
     onNotice,
+    topBannerSlot,
   },
   ref,
 ) {
@@ -1658,7 +1661,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onChangeModel(nextModel, nextEffort);
   }
 
-  const isCompactBar = barWidth < 880;
+  const isCompactBar = barWidth < 680;
   const isNarrowBar = barWidth < 560;
   const moveCtxRingToOverflow = (isNarrowBar && isRunning) || barWidth < 360;
   const isMultiParallel = composerMode === 'new' && parallelChoices.length > 1;
@@ -2081,6 +2084,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
       {/* Integrated Top Lips docked seamlessly above Composer Pod */}
       <div className="cc-composer-lips">
+      {topBannerSlot}
       {/* Codex-style Docked Interactive Question Card (replaces generic Allow/Deny strip for user_question) */}
       {dockedQuestion && onSubmitDockedQuestion && (
         <DockedQuestionTray

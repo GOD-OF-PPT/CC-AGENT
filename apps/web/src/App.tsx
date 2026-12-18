@@ -197,6 +197,16 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => typeof window !== 'undefined' && window.innerWidth <= 860,
   );
+  const desktopSidebarCollapsedRef = useRef(false);
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined' && window.innerWidth > 860) {
+        desktopSidebarCollapsedRef.current = next;
+      }
+      return next;
+    });
+  }, []);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [newTaskDefaultProjectId, setNewTaskDefaultProjectId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -447,13 +457,15 @@ export function App() {
     }
   }, [theme, themePreset]);
 
-  // Auto-collapse sidebar drawer when viewport crosses into mobile width (<= 860px)
+  // Auto-collapse sidebar drawer on mobile (<= 860px) and restore desktop state when returning (> 860px)
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia('(max-width: 860px)');
     const onChange = (e: MediaQueryListEvent) => {
       if (e.matches) {
         setSidebarCollapsed(true);
+      } else {
+        setSidebarCollapsed(desktopSidebarCollapsedRef.current);
       }
     };
     if (typeof mq.addEventListener === 'function') {
@@ -1502,7 +1514,7 @@ export function App() {
         selection={selection}
         syncing={syncing}
         sidebarCollapsed={sidebarCollapsed}
-        onToggleSidebarCollapsed={() => setSidebarCollapsed((v) => !v)}
+        onToggleSidebarCollapsed={handleToggleSidebar}
         onSelectHost={setSelectedHostId}
         onSelectSession={handleSelectSession}
         onFocusProject={(projectId) => {
@@ -1626,7 +1638,7 @@ export function App() {
         onOpenNewTask={() => openNewTaskModal(null)}
         onOpenSettings={() => openSettingsModal('hosts')}
         onOpenSecondaryView={(v) => setSecondaryView(v)}
-        onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+        onToggleSidebar={handleToggleSidebar}
         onToggleInspector={() =>
           setWorkspaceCommandReq({ kind: 'toggle_inspector', seq: Date.now() })
         }

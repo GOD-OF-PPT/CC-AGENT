@@ -198,6 +198,61 @@ function formatByteSize(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export function stripMarkdownForPreview(md: string): string {
+  return md
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`{1,3}([^`]+)`{1,3}/g, '$1')
+    .replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/[*_~>]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function parseLegacySyntheticHandoffUserText(text: string): {
+  isSyntheticHandoff: true;
+  fromHarness: string;
+  toHarness: string;
+  actualUserPrompt: string | null;
+} | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  let fromHarness = '';
+  let toHarness = '';
+  const m1 = trimmed.match(
+    /^你正在(?:断点接管|接手)(?:本地历史)?会话\s+\S+（(?:原引擎|由)\s*([^\s·）]+)\s*切换至\s*([^\s·）]+)/,
+  );
+  if (m1) {
+    fromHarness = m1[1]!;
+    toHarness = m1[2]!;
+  } else {
+    const m2 = trimmed.match(
+      /^你正在断点接管原\s+([^\s]+)\s+会话（切换至\s*([^\s）]+)）/,
+    );
+    if (m2) {
+      fromHarness = m2[1]!;
+      toHarness = m2[2]!;
+    } else {
+      const m3 = trimmed.match(
+        /^以下是此前任务的结构化进度账本与交接摘要（由\s*([^\s）]+)\s*切换至\s*([^\s）]+)）/,
+      );
+      if (!m3) return null;
+      fromHarness = m3[1]!;
+      toHarness = m3[2]!;
+    }
+  }
+  const userFollowUp = trimmed.match(
+    /(?:[请并]?直接执行用户的最新指令|请基于以上上下文直接回复用户最新消息)[：:]\s*\n+([\s\S]+)$/,
+  );
+  const actualUserPrompt = userFollowUp?.[1]?.trim() || null;
+  return {
+    isSyntheticHandoff: true,
+    fromHarness,
+    toHarness,
+    actualUserPrompt,
+  };
+}
+
 function ClockTraceIcon({ size = 13, className }: { size?: number; className?: string }) {
   return (
     <svg
@@ -596,6 +651,24 @@ export function buildTimelineBlocks(params: {
               : `已回答提问：\n${maskedAnswers.map((a, i) => `${i + 1}. ${a.answer}`).join('\n')}`;
         }
       }
+      if (m.role === 'user' && finalText) {
+        const legacyHandoff = parseLegacySyntheticHandoffUserText(finalText);
+        if (legacyHandoff) {
+          const prevEntry = raw[raw.length - 1];
+          const prevIsSwitchDivider =
+            prevEntry?.type === 'divider' && prevEntry.label.includes('切换至');
+          if (!prevIsSwitchDivider) {
+            raw.push({
+              type: 'divider',
+              id: `${prefix}-ho-div-${stableKey}`,
+              label: `已从 ${legacyHandoff.fromHarness} 切换至 ${legacyHandoff.toHarness} · 携带进度账本接续`,
+              timestamp: m.timestamp,
+            });
+          }
+          if (!legacyHandoff.actualUserPrompt) return;
+          finalText = legacyHandoff.actualUserPrompt;
+        }
+      }
       const isDelegated = Boolean(delegated) || /^\s*>\s*\*\*主控委托任务\*\*/.test(finalText);
       raw.push({
         type: 'message',
@@ -697,6 +770,24 @@ export function buildTimelineBlocks(params: {
               maskedAnswers.length === 1
                 ? `已回答提问：${maskedAnswers[0]!.answer}`
                 : `已回答提问：\n${maskedAnswers.map((a, i) => `${i + 1}. ${a.answer}`).join('\n')}`;
+          }
+        }
+        if (role === 'user' && text) {
+          const legacyHandoff = parseLegacySyntheticHandoffUserText(text);
+          if (legacyHandoff) {
+            const prevEntry = raw[raw.length - 1];
+            const prevIsSwitchDivider =
+              prevEntry?.type === 'divider' && prevEntry.label.includes('切换至');
+            if (!prevIsSwitchDivider) {
+              raw.push({
+                type: 'divider',
+                id: `ho-div-${ev.id}`,
+                label: `已从 ${legacyHandoff.fromHarness} 切换至 ${legacyHandoff.toHarness} · 携带进度账本接续`,
+                timestamp: ev.createdAt,
+              });
+            }
+            if (!legacyHandoff.actualUserPrompt) continue;
+            text = legacyHandoff.actualUserPrompt;
           }
         }
         const evAtts = Array.isArray(p.attachments)
@@ -2166,13 +2257,13 @@ export function ConversationTimeline({
           const nb = visibleBlocks[j]!;
           if (nb.type === 'message' && nb.role === 'user') break;
           if (nb.type === 'message' && nb.role === 'assistant' && nb.text.trim()) {
-            replyPreview = nb.text.replace(/\s+/g, ' ').trim().slice(0, 120);
+            replyPreview = stripMarkdownForPreview(nb.text).slice(0, 120);
           }
         }
         const dayTime = formatDayAwareTime(b.timestamp);
         list.push({
           id: b.id,
-          preview: b.text || '（附件消息）',
+          preview: stripMarkdownForPreview(b.text) || '（附件消息）',
           replyPreview,
           timeLabel: dayTime?.short,
           index: list.length,

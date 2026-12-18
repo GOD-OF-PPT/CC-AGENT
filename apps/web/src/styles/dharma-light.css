@@ -373,11 +373,11 @@
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .v3-composer-area {
   position: relative;
-  z-index: 10;
+  z-index: 24;
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .v3-composer-area:has(.v3-model-popover, .cc-composer-popover, .v3-overflow-popover, .v3-docked-question-tray) {
-  z-index: 26;
+  z-index: 32;
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-ide-composer {
@@ -570,7 +570,7 @@
   position: absolute;
   right: calc(16px - var(--dharma-drag-x, 0px));
   bottom: calc(4px - var(--dharma-drag-y, 0px));
-  z-index: 22;
+  z-index: 18;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -1418,12 +1418,12 @@
 
   .dharma-muyu-root {
     right: calc(8px + env(safe-area-inset-right, 0px) - var(--dharma-drag-x, 0px));
-    bottom: calc(var(--composer-h, var(--dharma-composer-h, 108px)) + 4px - var(--dharma-drag-y, 0px));
+    bottom: calc(var(--composer-h, var(--dharma-composer-h, 108px)) + 8px - var(--dharma-drag-y, 0px));
     transform: none !important;
   }
 
   .dharma-muyu-root.is-collapsed {
-    bottom: calc(var(--composer-h, var(--dharma-composer-h, 108px)) + 6px - var(--dharma-drag-y, 0px));
+    bottom: calc(var(--composer-h, var(--dharma-composer-h, 108px)) + 8px - var(--dharma-drag-y, 0px));
   }
 
   :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-timeline-inner {
@@ -1441,7 +1441,7 @@
   .dharma-muyu-root .dharma-sutra-plume,
   .dharma-muyu-root.is-lifted .dharma-sutra-plume {
     right: 0;
-    bottom: 66px;
+    bottom: 78px;
     width: auto;
     height: auto;
     flex-direction: column-reverse;
@@ -1453,7 +1453,7 @@
   /* Lift sutra chapter seal & verse cleanly above the 30px touch control strip when revealed */
   .dharma-muyu-root.is-controls-open .dharma-sutra-plume,
   .dharma-muyu-root.is-lifted.is-controls-open .dharma-sutra-plume {
-    bottom: 112px;
+    bottom: 116px;
   }
 
   .dharma-muyu-root .dharma-incense-smoke,

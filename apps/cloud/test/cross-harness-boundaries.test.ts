@@ -935,7 +935,7 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
     expect(stagedPatched!.targetModel).toBe('gemini-4-carbon');
     expect(stagedPatched!.targetEffort).toBe('medium');
 
-    // 3. Revert back to original Codex via stage mode -> clears stagedSwitchJson, restores fromModel/fromEffort, no extra executor_staged milestone
+    // 3. Revert back to original Codex via stage mode -> clears stagedSwitchJson, restores fromModel/fromEffort, AND deletes uncommitted executor_staged divider
     const revertRes = await apiJson<{ ok: boolean; staged: boolean }>(`/api/tasks/${taskId}/switch-executor`, {
       method: 'POST',
       body: {
@@ -953,6 +953,38 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
     expect(afterRevert!.model).toBe('gpt-6.2-sol');
     expect(afterRevert!.effort).toBe('xhigh');
     expect(afterRevert!.stagedSwitchJson).toBeNull();
+    expect(await countStagedMilestones()).toBe(0);
+
+    // 4. Stage again from failed/exhausted Codex -> Antigravity, then commit resume_interrupted -> originalModel MUST stay 'gpt-6.2-sol' (NOT 'gemini-4-neon')!
+    await server.dbHandle.db
+      .update(tasks)
+      .set({ status: 'failed' })
+      .where(eq(tasks.id, taskId));
+    const reStage = await apiJson<{ ok: boolean; staged: boolean }>(`/api/tasks/${taskId}/switch-executor`, {
+      method: 'POST',
+      body: {
+        targetHarness: 'antigravity',
+        targetModel: 'gemini-4-neon',
+        targetEffort: 'high',
+        executionMode: 'stage',
+      },
+    });
+    expect(reStage.status).toBe(200);
     expect(await countStagedMilestones()).toBe(1);
+
+    const resumeRes = await apiJson<{ ok: boolean }>(`/api/tasks/${taskId}/switch-executor`, {
+      method: 'POST',
+      body: {
+        targetHarness: 'antigravity',
+        targetModel: 'gemini-4-neon',
+        targetEffort: 'high',
+        executionMode: 'resume_interrupted',
+      },
+    });
+    expect(resumeRes.status).toBe(200);
+    const [afterResume] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    expect(afterResume!.originalHarness).toBe('codex');
+    expect(afterResume!.originalChannelId).toBeNull();
+    expect(afterResume!.originalModel).toBe('gpt-6.2-sol');
   });
 });

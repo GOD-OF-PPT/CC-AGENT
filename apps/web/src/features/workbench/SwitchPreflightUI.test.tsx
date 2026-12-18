@@ -3,7 +3,11 @@ import { act, createRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Composer, type ComposerHandle } from './Composer';
-import { buildTimelineBlocks } from './ConversationTimeline';
+import {
+  buildTimelineBlocks,
+  parseLegacySyntheticHandoffUserText,
+  stripMarkdownForPreview,
+} from './ConversationTimeline';
 import { StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
 
 describe('Cross-harness standby banner, pre-flight modal, and timeline switch dividers', () => {
@@ -490,5 +494,60 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
       root2.unmount();
     });
     container2.remove();
+  });
+
+  it('collapses legacy synthetic cross-harness handoff user prompts into clean dividers and strips markdown in rail previews', () => {
+    const pureHandoff =
+      '你正在接手会话 t-d1694dd2（由 antigravity 切换至 codex · 结构化账本 + 动态交接（账本约 1557 tokens））。请先阅读结构化进度账本 `.agents/task/ledger.md` 掌握全局进度，并继续处理：推栏全量召回｜总控｜63 项';
+    const parsedPure = parseLegacySyntheticHandoffUserText(pureHandoff);
+    expect(parsedPure).toEqual({
+      isSyntheticHandoff: true,
+      fromHarness: 'antigravity',
+      toHarness: 'codex',
+      actualUserPrompt: null,
+    });
+
+    const followUpHandoff =
+      '你正在接手本地历史会话 t-d1694dd2（原引擎 codex 切换至 antigravity · 结构化账本 + 动态交接）。请先阅读 `.agents/task/ledger.md`，并直接执行用户的最新指令：\n\n请继续推荐目标';
+    const parsedFollowUp = parseLegacySyntheticHandoffUserText(followUpHandoff);
+    expect(parsedFollowUp).toEqual({
+      isSyntheticHandoff: true,
+      fromHarness: 'codex',
+      toHarness: 'antigravity',
+      actualUserPrompt: '请继续推荐目标',
+    });
+
+    const blocks = buildTimelineBlocks({
+      harness: 'antigravity',
+      liveEvents: [
+        {
+          id: 'u_pure',
+          seq: -10,
+          sessionId: 's1',
+          eventType: 'message',
+          payload: { role: 'user', text: pureHandoff },
+          createdAt: '2026-12-18T00:00:15Z',
+        },
+        {
+          id: 'u_follow',
+          seq: -9,
+          sessionId: 's2',
+          eventType: 'message',
+          payload: { role: 'user', text: followUpHandoff },
+          createdAt: '2026-12-18T00:01:15Z',
+        },
+      ],
+    });
+
+    const userBubbles = blocks.filter((b) => b.type === 'message' && b.role === 'user');
+    expect(userBubbles).toHaveLength(1);
+    expect(userBubbles[0]!.type === 'message' && userBubbles[0]!.text).toBe('请继续推荐目标');
+    const dividers = blocks.filter((b) => b.type === 'divider');
+    expect(dividers.length).toBeGreaterThanOrEqual(1);
+    expect(dividers[0]!.type === 'divider' && dividers[0]!.label).toContain('antigravity 切换至 codex');
+
+    expect(
+      stripMarkdownForPreview('已完成对账，写入 [ledger.md](file:///E:/githome/tuilan/.agents/task/ledger.md#L44-L52) **保留区**'),
+    ).toBe('已完成对账，写入 ledger.md 保留区');
   });
 });
