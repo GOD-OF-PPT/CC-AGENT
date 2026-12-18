@@ -57,6 +57,18 @@ type Session struct {
 	mcpReadyCh       chan struct{}
 	mcpReadyPath     string
 	interrupted      atomic.Bool
+	lastActivityNano atomic.Int64
+	pendingApprovals atomic.Int32
+}
+
+var (
+	acpPromptIdleTimeout    = 30 * time.Minute
+	acpPromptMaxWallTimeout = 3 * time.Hour
+	acpPromptWatchdogTick   = 15 * time.Second
+)
+
+func (s *Session) touchActivity() {
+	s.lastActivityNano.Store(time.Now().UnixNano())
 }
 
 var mcpReadyFileSeq atomic.Uint64
@@ -481,6 +493,7 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 }
 
 func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
+	s.touchActivity()
 	if msg.Method != "session/request_permission" {
 		return nil, nil
 	}
@@ -590,6 +603,7 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 		title = fmt.Sprintf("%s 请求执行工具操作", s.cfg.Harness)
 	}
 
+	s.pendingApprovals.Add(1)
 	res, err := s.cb.RequestApproval(s.ctx, adapters.ApprovalRequest{
 		RPCRequestID: rpcReqID,
 		Category:     "tool_permission",
@@ -598,6 +612,8 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 		FilePath:     targetPath,
 		RawInput:     json.RawMessage(msg.Params),
 	})
+	s.pendingApprovals.Add(-1)
+	s.touchActivity()
 	if err != nil || res.Decision != protocol.ApprovalDecisionKindAllowOnce {
 		return pickOption(false), nil
 	}
@@ -638,7 +654,11 @@ func isGenuineRateLimitError(raw string) bool {
 }
 
 func (s *Session) handleUpdate(msg rpc.RawMessage) {
-	if msg.Method != "session/update" || s.cb.Emit == nil {
+	if msg.Method != "session/update" {
+		return
+	}
+	s.touchActivity()
+	if s.cb.Emit == nil {
 		return
 	}
 	var p struct {
@@ -969,8 +989,65 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 			}
 		}()
 
-		callCtx, cancel := context.WithTimeout(s.ctx, 10*time.Minute)
+		callCtx, cancel := context.WithCancel(s.ctx)
 		defer cancel()
+
+		turnDone := make(chan struct{})
+		defer close(turnDone)
+
+		var timedOutReason atomic.Value
+		idleTimeout := acpPromptIdleTimeout
+		maxWallTimeout := acpPromptMaxWallTimeout
+		tickInterval := acpPromptWatchdogTick
+		if tickInterval <= 0 {
+			tickInterval = 15 * time.Second
+		}
+		if idleTimeout > 0 && tickInterval > idleTimeout/2 {
+			if half := idleTimeout / 2; half > 0 {
+				tickInterval = half
+			}
+		}
+		if maxWallTimeout > 0 && tickInterval > maxWallTimeout/2 {
+			if half := maxWallTimeout / 2; half > 0 {
+				tickInterval = half
+			}
+		}
+
+		s.touchActivity()
+		turnStart := time.Now()
+		go func() {
+			ticker := time.NewTicker(tickInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-turnDone:
+					return
+				case <-s.ctx.Done():
+					return
+				case now := <-ticker.C:
+					if s.pendingApprovals.Load() > 0 {
+						s.touchActivity()
+						continue
+					}
+					lastNano := s.lastActivityNano.Load()
+					idleFor := now.Sub(time.Unix(0, lastNano))
+					wallFor := now.Sub(turnStart)
+					hitIdle := idleTimeout > 0 && idleFor >= idleTimeout
+					hitWall := maxWallTimeout > 0 && wallFor >= maxWallTimeout
+					if hitIdle || hitWall {
+						if hitWall {
+							timedOutReason.Store("max_wall_timeout")
+						} else {
+							timedOutReason.Store("idle_timeout")
+						}
+						_ = proc.Notify("session/cancel", map[string]any{"sessionId": s.acpSessionID})
+						_ = proc.Close()
+						cancel()
+						return
+					}
+				}
+			}
+		}()
 
 		// Wait for background ACP MCP merge (e.g. Droid's async startMcpServerMerge)
 		// to finish connecting `cc_agent` and registering its tools before sending Turn 1.
@@ -1008,6 +1085,7 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 			}
 		}
 
+		s.touchActivity()
 		_, err := proc.Call(callCtx, "session/prompt", map[string]any{
 			"sessionId": s.acpSessionID,
 			"prompt":    blocks,
@@ -1025,8 +1103,14 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 				}
 				return
 			}
+			timeoutKind, _ := timedOutReason.Load().(string)
 			redactedErr := redact.String(err.Error())
-			isRateLimit := isGenuineRateLimitError(err.Error())
+			if timeoutKind == "max_wall_timeout" {
+				redactedErr = fmt.Sprintf("%s acp prompt exceeded max wall timeout (%s)", s.cfg.Harness, maxWallTimeout)
+			} else if timeoutKind == "idle_timeout" {
+				redactedErr = fmt.Sprintf("%s acp prompt idle timeout after %s without updates", s.cfg.Harness, idleTimeout)
+			}
+			isRateLimit := timeoutKind == "" && isGenuineRateLimitError(err.Error())
 			if isRateLimit {
 				detailJSON, _ := json.Marshal(map[string]any{
 					"error": redactedErr,
@@ -1056,6 +1140,8 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 				reason := "prompt_error"
 				if isRateLimit {
 					reason = "rate_limit"
+				} else if timeoutKind != "" {
+					reason = timeoutKind
 				}
 				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
 					"status": "failed",

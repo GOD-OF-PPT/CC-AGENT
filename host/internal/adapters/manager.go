@@ -20,7 +20,10 @@ import (
 	"cc-agent/host/internal/scanner"
 )
 
-const defaultCodexIdleReleaseDelay = 90 * time.Second
+const (
+	defaultCodexIdleReleaseDelay = 90 * time.Second
+	defaultACPIdleReleaseDelay   = 3 * time.Minute
+)
 
 func resolveDefaultCodexIdleReleaseDelay() time.Duration {
 	raw := strings.TrimSpace(os.Getenv("CC_CODEX_IDLE_RELEASE_SEC"))
@@ -30,6 +33,21 @@ func resolveDefaultCodexIdleReleaseDelay() time.Duration {
 	secs, err := strconv.Atoi(raw)
 	if err != nil {
 		return defaultCodexIdleReleaseDelay
+	}
+	if secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
+}
+
+func resolveDefaultACPIdleReleaseDelay() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("CC_ACP_IDLE_RELEASE_SEC"))
+	if raw == "" {
+		return defaultACPIdleReleaseDelay
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil {
+		return defaultACPIdleReleaseDelay
 	}
 	if secs <= 0 {
 		return 0
@@ -124,6 +142,7 @@ type Manager struct {
 	policyFn              PolicyEvaluator
 	mcpBridge             *MCPBridgeConfig
 	codexIdleReleaseDelay time.Duration
+	acpIdleReleaseDelay   time.Duration
 	catalogMu             sync.RWMutex
 	catalogProbeMu        sync.Mutex
 	cachedCatalogs        []protocol.HarnessModelCatalog
@@ -143,6 +162,7 @@ func NewManager(
 		onQuota:               onQuota,
 		policyFn:              defaultPolicyEvaluator,
 		codexIdleReleaseDelay: resolveDefaultCodexIdleReleaseDelay(),
+		acpIdleReleaseDelay:   resolveDefaultACPIdleReleaseDelay(),
 	}
 }
 
@@ -157,14 +177,28 @@ func (m *Manager) SetCodexIdleReleaseDelay(d time.Duration) {
 	m.mu.Unlock()
 }
 
+// SetACPIdleReleaseDelay overrides how long an idle Antigravity/Droid ACP session
+// stays open before automatic teardown & process cleanup (0 disables).
+func (m *Manager) SetACPIdleReleaseDelay(d time.Duration) {
+	m.mu.Lock()
+	if d < 0 {
+		d = 0
+	}
+	m.acpIdleReleaseDelay = d
+	m.mu.Unlock()
+}
+
 func (m *Manager) idleReleaseDelayFor(harness protocol.HarnessKind) time.Duration {
-	if harness != protocol.HarnessKindCodex {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	switch harness {
+	case protocol.HarnessKindCodex:
+		return m.codexIdleReleaseDelay
+	case protocol.HarnessKindAntigravity, protocol.HarnessKindDroid:
+		return m.acpIdleReleaseDelay
+	default:
 		return 0
 	}
-	m.mu.RLock()
-	d := m.codexIdleReleaseDelay
-	m.mu.RUnlock()
-	return d
 }
 
 func (m *Manager) maybeArmIdleTimer(as *activeSession) {

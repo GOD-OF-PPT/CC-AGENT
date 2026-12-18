@@ -17,7 +17,7 @@ import { PtyRelay } from './pty/relay.js';
 import { PushService } from './push/service.js';
 import { QuotaService } from './quotas/routes.js';
 import { CommandOutputHub } from './sessions/commandOutputHub.js';
-import { SessionService } from './sessions/service.js';
+import { SessionService, type SessionServiceOptions } from './sessions/service.js';
 import { SkillsCatalogService } from './skills/routes.js';
 import { SupervisorEngine } from './supervisor/engine.js';
 import { TaskService } from './tasks/service.js';
@@ -36,6 +36,7 @@ export interface CloudServerOptions {
   webDistDir?: string;
   hubOptions?: HostHubOptions;
   offlineTaskGraceMs?: number;
+  sessionServiceOptions?: SessionServiceOptions;
 }
 
 export interface RunningCloudServer {
@@ -85,7 +86,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const taskService = new TaskService(dbHandle.db, hub);
   taskService.setTeamService(teamService);
   const sessionService = new SessionService(dbHandle.db, hub, {
-    offlineTaskGraceMs: options.offlineTaskGraceMs,
+    ...options.sessionServiceOptions,
+    offlineTaskGraceMs: options.offlineTaskGraceMs ?? options.sessionServiceOptions?.offlineTaskGraceMs,
   });
   sessionService.setChannelService(channelService);
   sessionService.onTaskTurnSettled(({ hostId }) => {

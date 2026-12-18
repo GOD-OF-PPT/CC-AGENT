@@ -59,3 +59,81 @@ func TestListAllModelsDeduplicatesConcurrentProbes(t *testing.T) {
 		}
 	}
 }
+
+type fakeACPHandle struct {
+	closed *atomic.Bool
+}
+
+func (f *fakeACPHandle) Send(_ context.Context, _ string, _ []StagedFile) error { return nil }
+func (f *fakeACPHandle) Interrupt(_ context.Context) error                      { return nil }
+func (f *fakeACPHandle) SetModel(_, _ string) error                             { return nil }
+func (f *fakeACPHandle) SetPermission(_ protocol.PermissionLevel) error         { return nil }
+func (f *fakeACPHandle) ExternalThreadID() string                               { return "ext_acp_1" }
+func (f *fakeACPHandle) Close() error {
+	f.closed.Store(true)
+	return nil
+}
+
+type fakeACPAdapter struct {
+	kind   protocol.HarnessKind
+	closed *atomic.Bool
+}
+
+func (a *fakeACPAdapter) Kind() protocol.HarnessKind { return a.kind }
+func (a *fakeACPAdapter) StartSession(_ context.Context, _ StartParams, _ SessionCallbacks) (SessionHandle, error) {
+	return &fakeACPHandle{closed: a.closed}, nil
+}
+func (a *fakeACPAdapter) PollQuota(_ context.Context, _ string) ([]protocol.QuotaSnapshotItem, error) {
+	return nil, nil
+}
+func (a *fakeACPAdapter) ListModels(_ context.Context, _ string) ([]ModelInfo, error) {
+	return nil, nil
+}
+
+func TestManagerAutoReleasesIdleACPSessions(t *testing.T) {
+	for _, kind := range []protocol.HarnessKind{protocol.HarnessKindAntigravity, protocol.HarnessKindDroid} {
+		t.Run(string(kind), func(t *testing.T) {
+			var closed atomic.Bool
+			releasedCh := make(chan map[string]any, 1)
+
+			mgr := NewManager(nil, func(_ string, _ string, evType protocol.UnifiedEventType, payload any) {
+				if evType == protocol.UnifiedEventTypeStatus {
+					if m, ok := payload.(map[string]any); ok && m["status"] == "released" {
+						select {
+						case releasedCh <- m:
+						default:
+						}
+					}
+				}
+			}, nil)
+			mgr.SetACPIdleReleaseDelay(60 * time.Millisecond)
+			mgr.Register(&fakeACPAdapter{kind: kind, closed: &closed})
+
+			_, err := mgr.StartSession(protocol.SessionStartCommand{
+				SessionID:    "ses_idle_" + string(kind),
+				TaskID:       "t_idle_" + string(kind),
+				Harness:      kind,
+				WorktreePath: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("StartSession failed: %v", err)
+			}
+
+			select {
+			case ev := <-releasedCh:
+				if ev["reason"] != "idle_timeout" {
+					t.Fatalf("expected reason=idle_timeout, got %+v", ev)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for idle auto-release for harness=%s", kind)
+			}
+
+			if !closed.Load() {
+				t.Fatalf("expected handle.Close() to be called for harness=%s", kind)
+			}
+			if got := mgr.ActiveCount(); got != 0 {
+				t.Fatalf("expected ActiveCount=0 after idle release, got %d", got)
+			}
+		})
+	}
+}

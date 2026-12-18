@@ -816,6 +816,13 @@ export class HostHub {
           await Promise.resolve(listener(hostId, fullEnv)).catch(() => {});
         }
 
+        if (
+          (fullEnv.payload as Record<string, unknown> | null | undefined)?.__suppressWireBroadcast ===
+          true
+        ) {
+          return;
+        }
+
         const slimPayload = projectEventPayloadForWire(fullEnv.eventType, seq, fullEnv.payload);
         const wireFrame: WSFrame =
           slimPayload === fullEnv.payload

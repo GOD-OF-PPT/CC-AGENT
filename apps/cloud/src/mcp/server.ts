@@ -10,7 +10,7 @@ import {
   type PermissionLevel,
   type WorktreeMode,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, gt } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { ImageCapabilityService } from '../capabilities/image.js';
 import { evaluateSwitchPreflight } from '../context/preflight.js';
@@ -30,6 +30,7 @@ import {
   supervisorNotes,
   taskPlans,
   tasks,
+  threadQueueItems,
   type HarnessThreadAnchor,
   type TaskPlanRow,
   type TaskRow,
@@ -1638,6 +1639,53 @@ export class McpOrchestrationService {
       parentSessions.find((s) => isPrimary(s) && s.harness === parentTask.harness) ??
       parentSessions.find((s) => s.role === 'orchestrator') ??
       parentSessions.find((s) => isPrimary(s));
+
+    if (
+      actor === 'subtask-wakeup' &&
+      orchSession &&
+      (orchSession.status === 'running' || orchSession.status === 'starting')
+    ) {
+      const [liveEv] = await db
+        .select({ id: hostEvents.id })
+        .from(hostEvents)
+        .where(and(eq(hostEvents.sessionId, orchSession.id), gt(hostEvents.seq, 0)))
+        .limit(1);
+      if (liveEv) {
+        const existingQueued = await db
+          .select()
+          .from(threadQueueItems)
+          .where(
+            and(
+              eq(threadQueueItems.taskId, parentTask.id),
+              eq(threadQueueItems.status, 'queued'),
+            ),
+          )
+          .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
+        const existingSubtaskItem = existingQueued.find((it) =>
+          it.prompt.startsWith('[SUBTASK_EVENT]'),
+        );
+        if (existingSubtaskItem) {
+          const mergedPrompt = `${existingSubtaskItem.prompt}\n\n---\n\n${eventMessage}`;
+          await this.deps.sessionService.updateQueueItem(parentTask.id, existingSubtaskItem.id, {
+            prompt: mergedPrompt,
+          });
+        } else {
+          await this.deps.sessionService.enqueueMessage(parentTask.id, eventMessage);
+        }
+        await recordAudit(db, {
+          actor,
+          action: 'orchestrator.wakeup_queued',
+          targetType: 'task',
+          targetId: parentTask.id,
+          detail: {
+            sessionId: orchSession.id,
+            coalesced: Boolean(existingSubtaskItem),
+            reason: eventMessage.slice(0, 160),
+          },
+        });
+        return { sessionId: orchSession.id };
+      }
+    }
 
     if (orchSession && orchSession.externalThreadId) {
       // Stateless resume wakeup: startSessionForTask with resumeThreadId (automatically re-attaches bridged MCPs/Skills)

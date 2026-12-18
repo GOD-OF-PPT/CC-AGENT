@@ -5,7 +5,7 @@ import {
   type WorkspaceSnapshotPayload,
   type WSFrame,
 } from '@cc-agent/protocol';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
@@ -13,7 +13,15 @@ import {
   clampEffortForModel,
   clearCapabilityInspectCache,
 } from '../src/context/preflight.js';
-import { artifacts, externalSessions, hostEvents, modelCatalogs, sessions, tasks } from '../src/db/schema.js';
+import {
+  artifacts,
+  externalSessions,
+  hostEvents,
+  modelCatalogs,
+  sessions,
+  tasks,
+  threadQueueItems,
+} from '../src/db/schema.js';
 import { serializeCatalog } from '../src/models/routes.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import {
@@ -1300,5 +1308,484 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
       mockCapabilityOverride = null;
       clearCapabilityInspectCache();
     }
+  });
+});
+
+describe('ACP v0.4.14 Extended Turn, Prior-Session Teardown, Reconnect Cleanup & Subtask Wakeup Coalescing', () => {
+  let server: RunningCloudServer;
+  let hostWs: WebSocket | null = null;
+  let sessionCookie = '';
+  let csrfToken = '';
+  let hostId = '';
+  let deviceToken = '';
+  let projectId = '';
+  let nextHostSeq = 1;
+
+  const receivedStarts: SessionStartCommand[] = [];
+  const receivedCloses: Array<{ sessionId: string; taskId: string; reason?: string }> = [];
+
+  async function apiJson<T>(
+    pathname: string,
+    opts: { method?: string; body?: unknown; headers?: Record<string, string> } = {},
+  ): Promise<{ status: number; data: T; setCookie: string | null }> {
+    const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+    if (opts.body !== undefined) headers['content-type'] = 'application/json';
+    if (sessionCookie) headers.cookie = sessionCookie;
+    if (csrfToken && opts.method && !['GET', 'HEAD'].includes(opts.method)) {
+      headers['x-csrf-token'] = csrfToken;
+    }
+    const res = await fetch(`${server.url}${pathname}`, {
+      method: opts.method ?? 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const rawText = await res.text();
+    return {
+      status: res.status,
+      data: (rawText ? JSON.parse(rawText) : null) as T,
+      setCookie: res.headers.get('set-cookie'),
+    };
+  }
+
+  function sendHostEvent(taskId: string, sessionId: string, eventType: string, payload: Record<string, unknown>) {
+    hostWs!.send(
+      JSON.stringify(
+        createWSFrame('host.event', {
+          seq: nextHostSeq++,
+          hostId,
+          taskId,
+          sessionId,
+          eventType,
+          ts: new Date().toISOString(),
+          payload,
+        }),
+      ),
+    );
+  }
+
+  async function connectMockHost(lastSeq: number): Promise<WebSocket> {
+    const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+      headers: { Authorization: `Bearer ${deviceToken}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => {
+        ws.send(
+          JSON.stringify(
+            createWSFrame('host.hello', {
+              hostId,
+              name: 'ACP-HARDENING-WIN',
+              os: 'windows',
+              arch: 'amd64',
+              version: '0.4.14',
+              lastSeq,
+              capabilities: [
+                'session.release_lock',
+                'session.steer',
+                'git.checkpoints',
+                'capabilities.inspect',
+                'git.workspace.snapshot',
+                'mcp.inject',
+              ],
+              clis: [
+                {
+                  kind: 'antigravity',
+                  installed: true,
+                  version: '1.0.0',
+                  capabilities: { activeSteer: false, conversationRollback: false },
+                },
+                {
+                  kind: 'droid',
+                  installed: true,
+                  version: '0.42.0',
+                  capabilities: { activeSteer: false, conversationRollback: false },
+                },
+              ],
+            }),
+          ),
+        );
+      });
+      ws.on('message', (raw) => {
+        const frame = JSON.parse(String(raw)) as WSFrame;
+        if (frame.type === 'cloud.welcome') {
+          resolve();
+          return;
+        }
+        if (frame.type === 'git.worktree.create') {
+          const p = (frame.payload ?? {}) as { branchName?: string; taskId?: string; mode?: string; repoPath?: string };
+          const wtPath =
+            p.mode === 'main_dir' && p.repoPath
+              ? p.repoPath
+              : `C:\\work\\wt\\${p.taskId ?? 'tsk'}`;
+          ws.send(
+            JSON.stringify(
+              createWSFrame(
+                'git.response',
+                { ok: true, data: { worktreePath: wtPath, branchName: p.branchName ?? 'cc/wt', mode: p.mode ?? 'worktree' } },
+                { id: frame.id },
+              ),
+            ),
+          );
+        } else if (frame.type === 'git.checkpoint.capture') {
+          ws.send(
+            JSON.stringify(
+              createWSFrame(
+                'git.response',
+                { ok: true, data: { refName: 'refs/cc-agent/checkpoints/turn-1', baseCommit: '11111111', treeSha: 'tree_1', authoredFiles: [], additions: 0, deletions: 0 } },
+                { id: frame.id },
+              ),
+            ),
+          );
+        } else if (frame.type === 'git.workspace.snapshot') {
+          ws.send(
+            JSON.stringify(
+              createWSFrame('git.response', { ok: true, data: { headSha: '11111111', dirtyFiles: [] } }, { id: frame.id }),
+            ),
+          );
+        } else if (frame.type === 'session.start') {
+          const p = (frame.payload ?? {}) as SessionStartCommand;
+          receivedStarts.push(p);
+          const extId = p.resumeThreadId || `ext_${p.harness}_${receivedStarts.length}`;
+          ws.send(
+            JSON.stringify(
+              createWSFrame('session.response', { ok: true, data: { sessionId: p.sessionId, externalThreadId: extId } }, { id: frame.id }),
+            ),
+          );
+        } else if (frame.type === 'session.close') {
+          const p = (frame.payload ?? {}) as { sessionId: string; taskId: string; reason?: string };
+          receivedCloses.push(p);
+          ws.send(JSON.stringify(createWSFrame('session.response', { ok: true, data: { closed: true } }, { id: frame.id })));
+        } else if (frame.type === 'session.interrupt' || frame.type === 'session.send') {
+          ws.send(JSON.stringify(createWSFrame('session.response', { ok: true, data: { ok: true } }, { id: frame.id })));
+        }
+      });
+      ws.once('error', reject);
+    });
+    return ws;
+  }
+
+  beforeAll(async () => {
+    server = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      bootstrapToken: 'test-bootstrap-acp-hardening',
+      sessionSecret: 'test-acp-hardening-secret-0123456789abcdef',
+      sessionServiceOptions: {
+        acpExtendedQuietAfterMessageMs: 80,
+        acpExtendedQuietDefaultMs: 260,
+        acpIdleReleaseMs: 200,
+      },
+    });
+
+    const startRes = await apiJson<{ userId: string; username: string; displayName: string; totpSecret: string }>(
+      '/api/auth/bootstrap/start',
+      {
+        method: 'POST',
+        body: { bootstrapToken: 'test-bootstrap-acp-hardening', username: 'owner', displayName: 'Owner' },
+      },
+    );
+    const totpCode = generateTotpCode(startRes.data.totpSecret);
+    const completeRes = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+      method: 'POST',
+      body: {
+        bootstrapToken: 'test-bootstrap-acp-hardening',
+        userId: startRes.data.userId,
+        username: startRes.data.username,
+        displayName: startRes.data.displayName,
+        totpSecret: startRes.data.totpSecret,
+        totpCode,
+      },
+    });
+    sessionCookie = extractCookie(completeRes.setCookie, 'cc_session') ?? '';
+    csrfToken = completeRes.data.csrfToken;
+
+    const pairCode = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+      method: 'POST',
+      body: { labelHint: 'ACP-HARDENING-WIN' },
+    });
+    const paired = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
+      method: 'POST',
+      body: {
+        code: pairCode.data.code,
+        name: 'ACP-HARDENING-WIN',
+        os: 'windows',
+        arch: 'amd64',
+        version: '0.4.14',
+        defaultCloneRoot: 'C:\\work',
+      },
+    });
+    hostId = paired.data.hostId;
+    deviceToken = paired.data.deviceToken;
+    hostWs = await connectMockHost(0);
+
+    const projRes = await apiJson<{ id: string }>('/api/projects', {
+      method: 'POST',
+      body: {
+        hostId,
+        name: 'acp-hardening-repo',
+        repoPath: 'C:\\work\\repo',
+        defaultBranch: 'main',
+      },
+    });
+    projectId = projRes.data.id;
+  }, 30_000);
+
+  afterAll(async () => {
+    try {
+      hostWs?.close();
+    } catch {}
+    await server?.close();
+  });
+
+  it('suppresses legacy v0.4.14 10m ACP prompt timeout while streaming and settles cleanly after quiet window', async () => {
+    const created = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: '长耗时 Antigravity 任务',
+        description: '模拟超过 10 分钟但仍在实时输出的任务',
+        mode: 'worktree',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        autoStart: true,
+      },
+    });
+    expect(created.status).toBe(201);
+    const taskId = created.data.id;
+    const sesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+
+    // 1. Stream active reasoning + message chunks before the legacy 10m timeout fires
+    sendHostEvent(taskId, sesId, 'reasoning', { delta: true, text: '正在执行长构建校验...' });
+    sendHostEvent(taskId, sesId, 'message', { role: 'assistant', delta: true, text: '阶段一已完成' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 2. Legacy cc-host v0.4.14 emits error + status:failed at the 10m wall-clock boundary
+    const timeoutMsg = 'timeout waiting for session/prompt: context deadline exceeded';
+    sendHostEvent(taskId, sesId, 'error', { message: timeoutMsg });
+    sendHostEvent(taskId, sesId, 'status', {
+      status: 'failed',
+      turn: 'failed',
+      reason: 'prompt_error',
+      error: timeoutMsg,
+    });
+    await new Promise((r) => setTimeout(r, 35));
+
+    // Verify false timeout events were deleted and session/task stayed running!
+    const [sesMid] = await server.dbHandle.db.select().from(sessions).where(eq(sessions.id, sesId)).limit(1);
+    const [taskMid] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    expect(sesMid?.status).toBe('running');
+    expect(taskMid?.status).toBe('running');
+
+    const badEvents = await server.dbHandle.db
+      .select()
+      .from(hostEvents)
+      .where(and(eq(hostEvents.sessionId, sesId), eq(hostEvents.eventType, 'error')));
+    expect(badEvents).toHaveLength(0);
+
+    // 3. Emit final assistant message chunk and wait for quiet window (80ms) to settle & close
+    sendHostEvent(taskId, sesId, 'message', { role: 'assistant', delta: true, text: '全部验收通过。' });
+    await new Promise((r) => setTimeout(r, 220));
+
+    const closeCmd = receivedCloses.find(
+      (c) => c.sessionId === sesId && c.reason === 'extended_turn_completed',
+    );
+    expect(closeCmd).toBeTruthy();
+
+    const [sesEnd] = await server.dbHandle.db.select().from(sessions).where(eq(sessions.id, sesId)).limit(1);
+    const [taskEnd] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    expect(sesEnd?.status).toBe('released');
+    expect(sesEnd?.endedAt).toBeTruthy();
+    expect(taskEnd?.status).toBe('review');
+  });
+
+  it('tears down prior unended sessions in startSessionForTask and cleans leaked ghosts/idle ACP on live reconnect', async () => {
+    // 1. startSessionForTask teardown of prior unended failed session
+    const t1 = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: '替换会话自动回收测试',
+        description: '验证旧未关闭会话被 session_replaced 回收',
+        mode: 'worktree',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        autoStart: true,
+      },
+    });
+    const oldSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+    await server.dbHandle.db
+      .update(sessions)
+      .set({ status: 'failed', endedAt: null })
+      .where(eq(sessions.id, oldSesId));
+
+    const closesBefore = receivedCloses.length;
+    const msgRes = await apiJson<{ sessionId: string }>(`/api/tasks/${t1.data.id}/messages`, {
+      method: 'POST',
+      body: { prompt: '重试任务' },
+    });
+    expect(msgRes.status).toBe(200);
+    expect(
+      receivedCloses
+        .slice(closesBefore)
+        .some((c) => c.sessionId === oldSesId && c.reason === 'session_replaced'),
+    ).toBe(true);
+    const [oldSesRow] = await server.dbHandle.db.select().from(sessions).where(eq(sessions.id, oldSesId)).limit(1);
+    expect(oldSesRow?.endedAt).toBeTruthy();
+
+    // 2. Live reconnect cleanup (reconcileLiveHostSessions)
+    const ghostSesId = 'ses_ghost_unended_1';
+    const idleSesId = 'ses_idle_unended_1';
+    const liveTask = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: '重连状态修复测试',
+        description: '验证存活 running 会话自动修复 review 状态',
+        mode: 'worktree',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        autoStart: true,
+      },
+    });
+    const survivingSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+    await server.dbHandle.db.insert(sessions).values([
+      {
+        id: ghostSesId,
+        taskId: t1.data.id,
+        hostId,
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        permissionLevel: 'auto_in_worktree',
+        status: 'failed',
+        endedAt: null,
+      },
+      {
+        id: idleSesId,
+        taskId: t1.data.id,
+        hostId,
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        permissionLevel: 'auto_in_worktree',
+        status: 'idle',
+        endedAt: null,
+      },
+    ]);
+    // Corrupt liveTask status to 'review' while survivingSesId is still 'running'
+    await server.dbHandle.db
+      .update(tasks)
+      .set({ status: 'review' })
+      .where(eq(tasks.id, liveTask.data.id));
+
+    const closesBeforeReconnect = receivedCloses.length;
+    hostWs!.close();
+    await new Promise((r) => setTimeout(r, 40));
+    hostWs = await connectMockHost(nextHostSeq);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const reconnectCloses = receivedCloses.slice(closesBeforeReconnect);
+    expect(
+      reconnectCloses.some((c) => c.sessionId === ghostSesId && c.reason === 'reconnect_ghost_cleanup'),
+    ).toBe(true);
+    expect(
+      reconnectCloses.some((c) => c.sessionId === idleSesId && c.reason === 'reconnect_idle_cleanup'),
+    ).toBe(true);
+
+    const [ghostAfter] = await server.dbHandle.db.select().from(sessions).where(eq(sessions.id, ghostSesId)).limit(1);
+    const [idleAfter] = await server.dbHandle.db.select().from(sessions).where(eq(sessions.id, idleSesId)).limit(1);
+    const [liveTaskAfter] = await server.dbHandle.db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.id, liveTask.data.id))
+      .limit(1);
+    expect(ghostAfter?.endedAt).toBeTruthy();
+    expect(idleAfter?.status).toBe('released');
+    expect(idleAfter?.endedAt).toBeTruthy();
+    expect(liveTaskAfter?.status).toBe('running');
+    void survivingSesId;
+  });
+
+  it('coalesces concurrent subtask-wakeup notifications into thread_queue_items when parent orchestrator is live', async () => {
+    const parent = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: '总控并发唤醒合并测试',
+        description: '验证运行中总控不重复派生会话',
+        mode: 'worktree',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        autoStart: true,
+      },
+    });
+    const parentId = parent.data.id;
+    const parentSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+
+    // Emit seq > 0 ready event on parent session to prove it is genuinely live on host
+    sendHostEvent(parentId, parentSesId, 'status', {
+      status: 'ready',
+      harness: 'antigravity',
+      externalThreadId: 'ext_parent_live_1',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const d1 = await apiJson<{ result?: { structuredContent?: { subtaskId: string; sessionId: string } } }>(
+      '/api/mcp',
+      {
+        method: 'POST',
+        headers: { 'x-cc-task-id': parentId },
+        body: {
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'tools/call',
+          params: {
+            name: 'dispatch',
+            arguments: { role: 'coder', title: '子任务 A', goal: '完成 A', worktreeMode: 'main_dir' },
+          },
+        },
+      },
+    );
+    const d2 = await apiJson<{ result?: { structuredContent?: { subtaskId: string; sessionId: string } } }>(
+      '/api/mcp',
+      {
+        method: 'POST',
+        headers: { 'x-cc-task-id': parentId },
+        body: {
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: {
+            name: 'dispatch',
+            arguments: { role: 'reviewer', title: '子任务 B', goal: '完成 B', worktreeMode: 'main_dir' },
+          },
+        },
+      },
+    );
+    const child1Id = d1.data.result!.structuredContent!.subtaskId;
+    const child1SesId = d1.data.result!.structuredContent!.sessionId;
+    const child2Id = d2.data.result!.structuredContent!.subtaskId;
+    const child2SesId = d2.data.result!.structuredContent!.sessionId;
+
+    const startsBeforeSettle = receivedStarts.length;
+    sendHostEvent(child1Id, child1SesId, 'status', { status: 'idle', turn: 'completed' });
+    sendHostEvent(child2Id, child2SesId, 'status', { status: 'idle', turn: 'completed' });
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Must NOT spawn duplicate parent sessions while parent is running!
+    const dupParentStarts = receivedStarts
+      .slice(startsBeforeSettle)
+      .filter((s) => s.taskId === parentId);
+    expect(dupParentStarts).toHaveLength(0);
+
+    // Must coalesce both [SUBTASK_EVENT] messages into a single queued item!
+    const queued = await server.dbHandle.db
+      .select()
+      .from(threadQueueItems)
+      .where(and(eq(threadQueueItems.taskId, parentId), eq(threadQueueItems.status, 'queued')));
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.prompt.startsWith('[SUBTASK_EVENT]')).toBe(true);
+    expect(queued[0]!.prompt).toContain(child1Id);
+    expect(queued[0]!.prompt).toContain(child2Id);
   });
 });

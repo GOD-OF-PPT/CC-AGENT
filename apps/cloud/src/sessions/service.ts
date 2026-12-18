@@ -329,6 +329,31 @@ export type TaskTurnSettledListener = (info: {
 
 export interface SessionServiceOptions {
   offlineTaskGraceMs?: number;
+  acpExtendedQuietAfterMessageMs?: number;
+  acpExtendedQuietDefaultMs?: number;
+  acpExtendedMaxMs?: number;
+  acpIdleReleaseMs?: number;
+}
+
+const LIVE_ACTIVITY_EVENT_TYPES = new Set([
+  'reasoning',
+  'message',
+  'tool_call',
+  'tool_result',
+  'usage',
+  'approval_request',
+]);
+
+function isLegacyAcpPromptTimeoutMessage(text: string): boolean {
+  const low = text.toLowerCase();
+  return (
+    low.includes('timeout waiting for session/prompt') &&
+    low.includes('context deadline exceeded')
+  );
+}
+
+function isAcpManagedHarness(harness: string | null | undefined): boolean {
+  return harness === 'antigravity' || harness === 'droid';
 }
 
 export function isTerminalHostErrorPayload(
@@ -366,19 +391,49 @@ export class SessionService {
   private beforeReattachReleasedTask: ((task: TaskRow) => Promise<void>) | null = null;
   private readonly softBudgetExceededListeners: Array<(info: { hostId: string; taskId: string; sessionId: string; channelId: string }) => Promise<void> | void> = [];
   private readonly offlineTaskGraceMs: number;
+  private readonly acpExtendedQuietAfterMessageMs: number;
+  private readonly acpExtendedQuietDefaultMs: number;
+  private readonly acpExtendedMaxMs: number;
+  private readonly acpIdleReleaseMs: number;
   private readonly offlineReconcileTimers = new Map<string, NodeJS.Timeout>();
   private readonly hostEventChains = new Map<string, Promise<void>>();
+  private readonly lastSessionActivity = new Map<
+    string,
+    { lastAt: number; lastEventType: string; pendingCallIds: Set<string> }
+  >();
+  private readonly extendedAcpTurnWatchers = new Map<
+    string,
+    {
+      hostId: string;
+      taskId: string;
+      sessionRole: string | null;
+      startedAt: number;
+      quietTimer: NodeJS.Timeout | null;
+      maxTimer: NodeJS.Timeout | null;
+    }
+  >();
+  private readonly idleAcpReleaseTimers = new Map<string, NodeJS.Timeout>();
 
   constructor(db: AppDb, hub: HostHub, options: SessionServiceOptions = {}) {
     this.db = db;
     this.hub = hub;
     this.offlineTaskGraceMs = options.offlineTaskGraceMs ?? 60_000;
+    this.acpExtendedQuietAfterMessageMs = options.acpExtendedQuietAfterMessageMs ?? 25_000;
+    this.acpExtendedQuietDefaultMs = options.acpExtendedQuietDefaultMs ?? 120_000;
+    this.acpExtendedMaxMs = options.acpExtendedMaxMs ?? 30 * 60_000;
+    this.acpIdleReleaseMs = options.acpIdleReleaseMs ?? 90_000;
     this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
     this.hub.onHostOnline((hostId, meta) => {
       this.cancelOfflineHostReconcile(hostId);
-      void this.reconcileZombieTasks(hostId, {
-        hostProcessRestarted: Boolean(meta?.processRestarted),
-      }).catch(() => {});
+      const processRestarted = Boolean(meta?.processRestarted);
+      void (async () => {
+        await this.reconcileZombieTasks(hostId, {
+          hostProcessRestarted: processRestarted,
+        });
+        if (!processRestarted) {
+          await this.reconcileLiveHostSessions(hostId);
+        }
+      })().catch(() => {});
     });
     this.hub.onHostOffline((hostId, meta) => {
       if (meta.reason === 'token_revoked' || meta.reason === 'token_rotated') {
@@ -399,6 +454,476 @@ export class SessionService {
       clearTimeout(timer);
     }
     this.offlineReconcileTimers.clear();
+    for (const watcher of this.extendedAcpTurnWatchers.values()) {
+      if (watcher.quietTimer) clearTimeout(watcher.quietTimer);
+      if (watcher.maxTimer) clearTimeout(watcher.maxTimer);
+    }
+    this.extendedAcpTurnWatchers.clear();
+    for (const timer of this.idleAcpReleaseTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.idleAcpReleaseTimers.clear();
+    this.lastSessionActivity.clear();
+  }
+
+  private cancelIdleAcpReleaseTimer(sessionId: string): void {
+    const timer = this.idleAcpReleaseTimers.get(sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.idleAcpReleaseTimers.delete(sessionId);
+    }
+  }
+
+  private cancelExtendedAcpTurnWatcher(sessionId: string): void {
+    const watcher = this.extendedAcpTurnWatchers.get(sessionId);
+    if (watcher) {
+      if (watcher.quietTimer) clearTimeout(watcher.quietTimer);
+      if (watcher.maxTimer) clearTimeout(watcher.maxTimer);
+      this.extendedAcpTurnWatchers.delete(sessionId);
+    }
+  }
+
+  private clearSessionTimers(sessionId: string): void {
+    this.cancelIdleAcpReleaseTimer(sessionId);
+    this.cancelExtendedAcpTurnWatcher(sessionId);
+    this.lastSessionActivity.delete(sessionId);
+  }
+
+  private armIdleAcpReleaseTimer(hostId: string, taskId: string, sessionId: string): void {
+    this.cancelIdleAcpReleaseTimer(sessionId);
+    if (this.acpIdleReleaseMs <= 0) return;
+    const timer = setTimeout(() => {
+      this.idleAcpReleaseTimers.delete(sessionId);
+      void this.releaseIdleAcpSession(hostId, taskId, sessionId).catch(() => {});
+    }, this.acpIdleReleaseMs);
+    timer.unref?.();
+    this.idleAcpReleaseTimers.set(sessionId, timer);
+  }
+
+  private async releaseIdleAcpSession(
+    hostId: string,
+    taskId: string,
+    sessionId: string,
+  ): Promise<void> {
+    const [row] = await this.db
+      .select({
+        id: sessions.id,
+        status: sessions.status,
+        endedAt: sessions.endedAt,
+        harness: sessions.harness,
+      })
+      .from(sessions)
+      .where(eq(sessions.id, sessionId))
+      .limit(1);
+    if (!row || row.status !== 'idle' || row.endedAt != null || !isAcpManagedHarness(row.harness)) {
+      return;
+    }
+
+    const [pendingApproval] = await this.db
+      .select({ id: approvals.id })
+      .from(approvals)
+      .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending')))
+      .limit(1);
+    if (pendingApproval) {
+      return;
+    }
+
+    if (this.hub.isHostOnline(hostId) && this.hub.hasHostCapability(hostId, 'session.release_lock')) {
+      await this.hub
+        .requestHost(
+          hostId,
+          createWSFrame<SessionCloseCommand>('session.close', {
+            sessionId,
+            taskId,
+            reason: 'idle_timeout',
+          }),
+          5_000,
+        )
+        .catch(() => {});
+    }
+
+    await this.db
+      .update(sessions)
+      .set({ status: 'released', endedAt: new Date() })
+      .where(and(eq(sessions.id, sessionId), eq(sessions.status, 'idle'), isNull(sessions.endedAt)));
+
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId,
+        sessionId,
+        sessionStatus: 'released',
+        releaseReason: 'idle_timeout',
+      }),
+    );
+  }
+
+  private rescheduleExtendedAcpQuietTimer(sessionId: string): void {
+    const watcher = this.extendedAcpTurnWatchers.get(sessionId);
+    if (!watcher) return;
+    if (watcher.quietTimer) {
+      clearTimeout(watcher.quietTimer);
+      watcher.quietTimer = null;
+    }
+    const act = this.lastSessionActivity.get(sessionId);
+    const quietMs =
+      act && act.lastEventType === 'message' && act.pendingCallIds.size === 0
+        ? this.acpExtendedQuietAfterMessageMs
+        : this.acpExtendedQuietDefaultMs;
+    const delayMs = Math.max(10, quietMs);
+    const quietTimer = setTimeout(() => {
+      void this.finishExtendedAcpTurn(sessionId, 'extended_turn_completed').catch(() => {});
+    }, delayMs);
+    quietTimer.unref?.();
+    watcher.quietTimer = quietTimer;
+  }
+
+  private armExtendedAcpTurnWatcher(
+    hostId: string,
+    taskId: string,
+    sessionId: string,
+    sessionRole: string | null,
+  ): void {
+    const existing = this.extendedAcpTurnWatchers.get(sessionId);
+    if (existing) {
+      this.rescheduleExtendedAcpQuietTimer(sessionId);
+      return;
+    }
+    const maxTimer =
+      this.acpExtendedMaxMs > 0
+        ? setTimeout(() => {
+            void this.finishExtendedAcpTurn(sessionId, 'extended_turn_max_duration').catch(() => {});
+          }, this.acpExtendedMaxMs)
+        : null;
+    maxTimer?.unref?.();
+    this.extendedAcpTurnWatchers.set(sessionId, {
+      hostId,
+      taskId,
+      sessionRole,
+      startedAt: Date.now(),
+      quietTimer: null,
+      maxTimer,
+    });
+    this.rescheduleExtendedAcpQuietTimer(sessionId);
+  }
+
+  private async finishExtendedAcpTurn(sessionId: string, reason: string): Promise<void> {
+    const watcher = this.extendedAcpTurnWatchers.get(sessionId);
+    if (!watcher) return;
+    this.clearSessionTimers(sessionId);
+
+    const [row] = await this.db
+      .select({
+        id: sessions.id,
+        status: sessions.status,
+        endedAt: sessions.endedAt,
+        role: sessions.role,
+      })
+      .from(sessions)
+      .where(eq(sessions.id, sessionId))
+      .limit(1);
+    if (
+      !row ||
+      row.endedAt != null ||
+      row.status === 'released' ||
+      row.status === 'interrupted' ||
+      row.status === 'completed' ||
+      row.status === 'failed'
+    ) {
+      return;
+    }
+
+    const { hostId, taskId } = watcher;
+    const sessionRole = row.role ?? watcher.sessionRole;
+
+    if (this.hub.isHostOnline(hostId) && this.hub.hasHostCapability(hostId, 'session.release_lock')) {
+      await this.hub
+        .requestHost(
+          hostId,
+          createWSFrame<SessionCloseCommand>('session.close', {
+            sessionId,
+            taskId,
+            reason,
+          }),
+          5_000,
+        )
+        .catch(() => {});
+    }
+
+    const now = new Date();
+    await this.db
+      .update(sessions)
+      .set({ status: 'released', endedAt: now })
+      .where(eq(sessions.id, sessionId));
+
+    await this.recordSessionWatermark(taskId, sessionId).catch(() => {});
+
+    if (!isSideChannelSessionRole(sessionRole)) {
+      const isLatest = await this.isLatestPrimarySession(taskId, sessionId);
+      if (isLatest) {
+        const [currentTask] = await this.db
+          .select({ status: tasks.status })
+          .from(tasks)
+          .where(eq(tasks.id, taskId))
+          .limit(1);
+        if (
+          currentTask &&
+          currentTask.status !== 'plan_review' &&
+          currentTask.status !== 'completed' &&
+          currentTask.status !== 'cancelled'
+        ) {
+          await this.db
+            .update(tasks)
+            .set({ status: 'review', updatedAt: now })
+            .where(eq(tasks.id, taskId));
+          this.hub.broadcastToClients(
+            createWSFrame('task.updated', {
+              taskId,
+              status: 'review',
+              sessionId,
+              sessionStatus: 'released',
+              releaseReason: reason,
+            }),
+          );
+        }
+
+        if (this.hub.hasHostCapability(hostId, 'git.checkpoints')) {
+          const [fullTask] = await this.db
+            .select()
+            .from(tasks)
+            .where(eq(tasks.id, taskId))
+            .limit(1);
+          if (fullTask) {
+            void this.captureCheckpoint(fullTask, {
+              sessionId,
+            }).catch(() => null);
+          }
+        }
+        void this.drainNextQueuedItem(taskId).catch(() => {});
+      }
+    }
+
+    for (const listener of this.turnSettledListeners) {
+      void Promise.resolve(
+        listener({
+          hostId,
+          taskId,
+          sessionId,
+          sessionRole,
+          status: 'idle',
+        }),
+      ).catch(() => {});
+    }
+  }
+
+  private async hasRecentLiveSessionActivity(sessionId: string): Promise<boolean> {
+    if (this.extendedAcpTurnWatchers.has(sessionId)) return true;
+    const cutoff = Date.now() - this.acpExtendedQuietDefaultMs;
+    const mem = this.lastSessionActivity.get(sessionId);
+    if (mem && mem.lastAt >= cutoff) {
+      return true;
+    }
+    const [latestEv] = await this.db
+      .select({ createdAt: hostEvents.createdAt, eventType: hostEvents.eventType })
+      .from(hostEvents)
+      .where(
+        and(
+          eq(hostEvents.sessionId, sessionId),
+          inArray(hostEvents.eventType, Array.from(LIVE_ACTIVITY_EVENT_TYPES)),
+        ),
+      )
+      .orderBy(desc(hostEvents.id))
+      .limit(1);
+    if (!latestEv) return false;
+    const evMs =
+      latestEv.createdAt instanceof Date
+        ? latestEv.createdAt.getTime()
+        : Date.parse(String(latestEv.createdAt));
+    if (!Number.isFinite(evMs) || evMs < cutoff) return false;
+    this.lastSessionActivity.set(sessionId, {
+      lastAt: evMs,
+      lastEventType: latestEv.eventType,
+      pendingCallIds: new Set(),
+    });
+    return true;
+  }
+
+  private async maybeHandleLegacyAcpPromptTimeout(
+    hostId: string,
+    env: SequencedEventEnvelope,
+    sessionRow: { role: string | null; harness: string | null; status: string } | null,
+    msg: string,
+  ): Promise<'suppressed' | 'closed_stale' | 'not_applicable'> {
+    if (!env.sessionId || !env.taskId || !isLegacyAcpPromptTimeoutMessage(msg)) {
+      return 'not_applicable';
+    }
+    if (!isAcpManagedHarness(sessionRow?.harness)) {
+      return 'not_applicable';
+    }
+    if (
+      sessionRow &&
+      (sessionRow.status === 'failed' ||
+        sessionRow.status === 'interrupted' ||
+        sessionRow.status === 'released' ||
+        sessionRow.status === 'completed')
+    ) {
+      return 'not_applicable';
+    }
+
+    const isActivelyStreaming = await this.hasRecentLiveSessionActivity(env.sessionId);
+    if (isActivelyStreaming) {
+      if (typeof env.seq === 'number' && env.seq > 0) {
+        await this.db
+          .delete(hostEvents)
+          .where(and(eq(hostEvents.hostId, hostId), eq(hostEvents.seq, env.seq)))
+          .catch(() => {});
+      }
+      if (env.payload && typeof env.payload === 'object') {
+        (env.payload as Record<string, unknown>).__suppressWireBroadcast = true;
+      }
+      this.armExtendedAcpTurnWatcher(hostId, env.taskId, env.sessionId, sessionRow?.role ?? null);
+      return 'suppressed';
+    }
+
+    // Genuine stall after >= quiet window: actively terminate the ACP subprocess so it never lingers.
+    this.clearSessionTimers(env.sessionId);
+    if (this.hub.isHostOnline(hostId) && this.hub.hasHostCapability(hostId, 'session.release_lock')) {
+      await this.hub
+        .requestHost(
+          hostId,
+          createWSFrame<SessionCloseCommand>('session.close', {
+            sessionId: env.sessionId,
+            taskId: env.taskId,
+            reason: 'prompt_timeout_cleanup',
+          }),
+          5_000,
+        )
+        .catch(() => {});
+    }
+    await this.db
+      .update(sessions)
+      .set({ endedAt: new Date() })
+      .where(and(eq(sessions.id, env.sessionId), isNull(sessions.endedAt)));
+    return 'closed_stale';
+  }
+
+  /**
+   * Reconciles leaked unended sessions when an existing cc-host process reconnects
+   * (e.g. after Cloud restart without host process restart):
+   * 1. Closes and stamps endedAt on unended failed/interrupted/completed/released ghost sessions.
+   * 2. Closes and releases unended idle Antigravity/Droid ACP sessions.
+   * 3. Deduplicates tasks that accidentally accumulated >1 running/starting primary session.
+   * 4. Repairs tasks stuck at status='review'/'failed' that still have a surviving running primary session.
+   */
+  async reconcileLiveHostSessions(hostId: string): Promise<{
+    closedGhosts: number;
+    closedIdleAcp: number;
+    dedupedRunning: number;
+    repairedTasks: number;
+  }> {
+    if (!this.hub.isHostOnline(hostId)) {
+      return { closedGhosts: 0, closedIdleAcp: 0, dedupedRunning: 0, repairedTasks: 0 };
+    }
+    const unended = await this.db
+      .select()
+      .from(sessions)
+      .where(and(eq(sessions.hostId, hostId), isNull(sessions.endedAt)))
+      .orderBy(desc(sessions.startedAt));
+    if (unended.length === 0) {
+      return { closedGhosts: 0, closedIdleAcp: 0, dedupedRunning: 0, repairedTasks: 0 };
+    }
+
+    const supportsClose = this.hub.hasHostCapability(hostId, 'session.release_lock');
+    const now = new Date();
+    let closedGhosts = 0;
+    let closedIdleAcp = 0;
+    let dedupedRunning = 0;
+    let repairedTasks = 0;
+
+    const closeOnHost = async (s: SessionRow, reason: string) => {
+      this.clearSessionTimers(s.id);
+      if (supportsClose && this.hub.isHostOnline(hostId)) {
+        await this.hub
+          .requestHost(
+            hostId,
+            createWSFrame<SessionCloseCommand>('session.close', {
+              sessionId: s.id,
+              taskId: s.taskId,
+              reason,
+            }),
+            5_000,
+          )
+          .catch(() => {});
+      }
+    };
+
+    const runningPrimaryByTask = new Map<string, SessionRow[]>();
+
+    for (const s of unended) {
+      if (
+        s.status === 'failed' ||
+        s.status === 'interrupted' ||
+        s.status === 'completed' ||
+        s.status === 'released'
+      ) {
+        await closeOnHost(s, 'reconnect_ghost_cleanup');
+        await this.db
+          .update(sessions)
+          .set({ endedAt: now })
+          .where(eq(sessions.id, s.id));
+        closedGhosts += 1;
+        continue;
+      }
+
+      if (s.status === 'idle' && isAcpManagedHarness(s.harness)) {
+        await closeOnHost(s, 'reconnect_idle_cleanup');
+        await this.db
+          .update(sessions)
+          .set({ status: 'released', endedAt: now })
+          .where(eq(sessions.id, s.id));
+        closedIdleAcp += 1;
+        continue;
+      }
+
+      if (
+        (s.status === 'running' || s.status === 'starting') &&
+        !isSideChannelSessionRole(s.role)
+      ) {
+        const arr = runningPrimaryByTask.get(s.taskId) ?? [];
+        arr.push(s);
+        runningPrimaryByTask.set(s.taskId, arr);
+      }
+    }
+
+    for (const [taskId, list] of runningPrimaryByTask.entries()) {
+      // `unended` is already ordered by startedAt DESC, so list[0] is the newest surviving session.
+      for (let i = 1; i < list.length; i += 1) {
+        const dup = list[i]!;
+        await closeOnHost(dup, 'duplicate_session_cleanup');
+        await this.db
+          .update(sessions)
+          .set({ status: 'interrupted', endedAt: now })
+          .where(eq(sessions.id, dup.id));
+        dedupedRunning += 1;
+      }
+
+      const [t] = await this.db
+        .select({ id: tasks.id, status: tasks.status })
+        .from(tasks)
+        .where(and(eq(tasks.id, taskId), isNull(tasks.archivedAt)))
+        .limit(1);
+      if (t && (t.status === 'review' || t.status === 'failed')) {
+        await this.db
+          .update(tasks)
+          .set({ status: 'running', updatedAt: now })
+          .where(eq(tasks.id, taskId));
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', { taskId, status: 'running' }),
+        );
+        repairedTasks += 1;
+      }
+    }
+
+    return { closedGhosts, closedIdleAcp, dedupedRunning, repairedTasks };
   }
 
   private cancelOfflineHostReconcile(hostId: string): void {
@@ -842,6 +1367,13 @@ export class SessionService {
       runtimeChannel = resolved.runtime;
     }
 
+    if (!isSideChannelSessionRole(role)) {
+      await this.teardownPriorTaskSessions(task, 'system', {
+        excludeSessionId: sessionId,
+        reason: 'session_replaced',
+      }).catch(() => {});
+    }
+
     await this.db.insert(sessions).values({
       id: sessionId,
       taskId: task.id,
@@ -1150,6 +1682,7 @@ export class SessionService {
       return { sessionId: created.id };
     }
 
+    this.cancelIdleAcpReleaseTimer(latest.id);
     await this.recordUserMessageEvent(task.hostId, task.id, latest.id, prompt, attachments, {
       chips,
       worktreePath: task.worktreePath,
@@ -1203,6 +1736,8 @@ export class SessionService {
     const latest = await this.getLatestSession(task.id);
     if (!latest) return;
 
+    this.clearSessionTimers(latest.id);
+
     await this.hub
       .requestHost(
         task.hostId,
@@ -1214,13 +1749,31 @@ export class SessionService {
       )
       .catch(() => {});
 
+    const hostOnline = this.hub.isHostOnline(task.hostId);
+    const closedOnHost =
+      hostOnline && this.hub.hasHostCapability(task.hostId, 'session.release_lock');
+    if (closedOnHost) {
+      await this.hub
+        .requestHost(
+          task.hostId,
+          createWSFrame<SessionCloseCommand>('session.close', {
+            sessionId: latest.id,
+            taskId: task.id,
+            reason: 'user_interrupted',
+          }),
+          5_000,
+        )
+        .catch(() => {});
+    }
+
+    const now = new Date();
     await this.db
       .update(sessions)
-      .set({ status: 'interrupted' })
+      .set(closedOnHost ? { status: 'interrupted', endedAt: now } : { status: 'interrupted' })
       .where(eq(sessions.id, latest.id));
     await this.db
       .update(tasks)
-      .set({ status: 'review', updatedAt: new Date() })
+      .set({ status: 'review', updatedAt: now })
       .where(eq(tasks.id, task.id));
     await this.recordSessionWatermark(task.id, latest.id);
     await this.pauseQueuedItems(task.id);
@@ -1287,6 +1840,7 @@ export class SessionService {
       return { ok: true, released: false, sessionId: latest.id };
     }
 
+    this.clearSessionTimers(latest.id);
     const resp = await this.hub.requestHost<{
       released?: boolean;
       alreadyClosed?: boolean;
@@ -1401,6 +1955,9 @@ export class SessionService {
     );
 
     const releasedSessionIds = Array.isArray(resp.releasedSessionIds) ? resp.releasedSessionIds : [];
+    for (const sid of releasedSessionIds) {
+      this.clearSessionTimers(sid);
+    }
     const now = new Date();
     const affectedTaskIds = new Set<string>();
     if (releasedSessionIds.length > 0) {
@@ -1591,12 +2148,7 @@ export class SessionService {
     const openSessions = await this.db
       .select()
       .from(sessions)
-      .where(
-        and(
-          eq(sessions.taskId, task.id),
-          inArray(sessions.status, ['running', 'starting', 'idle', 'waiting_approval']),
-        ),
-      )
+      .where(and(eq(sessions.taskId, task.id), isNull(sessions.endedAt)))
       .orderBy(desc(sessions.startedAt));
 
     const targets = openSessions.filter(
@@ -1609,7 +2161,13 @@ export class SessionService {
     const now = new Date();
 
     for (const s of targets) {
+      this.clearSessionTimers(s.id);
       await this.recordSessionWatermark(task.id, s.id).catch(() => {});
+      const isAlreadyTerminal =
+        s.status === 'failed' ||
+        s.status === 'interrupted' ||
+        s.status === 'completed' ||
+        s.status === 'released';
       if (supportsSessionClose) {
         try {
           await this.hub.requestHost(
@@ -1622,18 +2180,20 @@ export class SessionService {
             5_000,
           );
         } catch {
-          await this.hub
-            .requestHost(
-              task.hostId,
-              createWSFrame<SessionInterruptCommand>('session.interrupt', {
-                sessionId: s.id,
-                taskId: task.id,
-              }),
-              3_000,
-            )
-            .catch(() => {});
+          if (!isAlreadyTerminal && s.status !== 'idle') {
+            await this.hub
+              .requestHost(
+                task.hostId,
+                createWSFrame<SessionInterruptCommand>('session.interrupt', {
+                  sessionId: s.id,
+                  taskId: task.id,
+                }),
+                3_000,
+              )
+              .catch(() => {});
+          }
         }
-      } else if (hostOnline && s.status !== 'idle') {
+      } else if (hostOnline && !isAlreadyTerminal && s.status !== 'idle') {
         await this.hub
           .requestHost(
             task.hostId,
@@ -1645,10 +2205,15 @@ export class SessionService {
           )
           .catch(() => {});
       }
+      const nextStatus = isAlreadyTerminal
+        ? s.status
+        : s.status === 'idle'
+          ? 'released'
+          : 'interrupted';
       await this.db
         .update(sessions)
         .set({
-          status: s.status === 'idle' ? 'released' : 'interrupted',
+          status: nextStatus,
           endedAt: now,
         })
         .where(eq(sessions.id, s.id));
@@ -4083,6 +4648,7 @@ export class SessionService {
     }
 
     if (env.sessionId) {
+      this.clearSessionTimers(env.sessionId);
       await this.db
         .update(sessions)
         .set({ status: 'failed' })
@@ -4165,6 +4731,32 @@ export class SessionService {
     if (!env.sessionId && !env.taskId) return;
     const payload = (env.payload ?? {}) as Record<string, unknown>;
 
+    if (env.sessionId && LIVE_ACTIVITY_EVENT_TYPES.has(env.eventType)) {
+      this.cancelIdleAcpReleaseTimer(env.sessionId);
+      let act = this.lastSessionActivity.get(env.sessionId);
+      if (!act) {
+        act = { lastAt: Date.now(), lastEventType: env.eventType, pendingCallIds: new Set() };
+        this.lastSessionActivity.set(env.sessionId, act);
+      } else {
+        act.lastAt = Date.now();
+        act.lastEventType = env.eventType;
+      }
+      const callId =
+        typeof payload.callId === 'string' && payload.callId.trim()
+          ? payload.callId.trim()
+          : typeof payload.toolCallId === 'string' && payload.toolCallId.trim()
+            ? payload.toolCallId.trim()
+            : '';
+      if (env.eventType === 'tool_call' && callId) {
+        act.pendingCallIds.add(callId);
+      } else if (env.eventType === 'tool_result' && callId) {
+        act.pendingCallIds.delete(callId);
+      }
+      if (this.extendedAcpTurnWatchers.has(env.sessionId)) {
+        this.rescheduleExtendedAcpQuietTimer(env.sessionId);
+      }
+    }
+
     const needsSessionMeta =
       env.eventType === 'status' || isTerminalHostErrorPayload(env.eventType, payload);
     let sessionRow: { role: string | null; harness: string | null; channelId: string | null; status: string } | null = null;
@@ -4194,6 +4786,21 @@ export class SessionService {
             .update(sessions)
             .set({ externalThreadId: extThread })
             .where(eq(sessions.id, env.sessionId));
+        }
+        const errMsg =
+          typeof payload.error === 'string'
+            ? payload.error
+            : typeof payload.message === 'string'
+              ? payload.message
+              : '';
+        const legacyOutcome = await this.maybeHandleLegacyAcpPromptTimeout(
+          hostId,
+          env,
+          sessionRow,
+          errMsg,
+        );
+        if (legacyOutcome === 'suppressed') {
+          return;
         }
         await this.settleFailedTurn(hostId, env, sessionRow, {
           reason: typeof payload.reason === 'string' ? payload.reason : undefined,
@@ -4272,6 +4879,9 @@ export class SessionService {
       }
 
       if (env.taskId && statusStr === 'released') {
+        if (env.sessionId) {
+          this.clearSessionTimers(env.sessionId);
+        }
         if (!isSideChannelSessionRole(sessionRole)) {
           const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
           if (isLatest) {
@@ -4300,7 +4910,11 @@ export class SessionService {
 
       if (env.taskId && statusStr === 'idle') {
         if (env.sessionId) {
+          this.cancelExtendedAcpTurnWatcher(env.sessionId);
           await this.recordSessionWatermark(env.taskId, env.sessionId).catch(() => {});
+          if (isAcpManagedHarness(sessionHarness)) {
+            this.armIdleAcpReleaseTimer(hostId, env.taskId, env.sessionId);
+          }
         }
         // Never overwrite task status when an independent read-only supervisor/cross-reviewer session finishes,
         // or if the task has already transitioned to plan_review / completed / cancelled.
@@ -4357,6 +4971,21 @@ export class SessionService {
     }
 
     if (isTerminalHostErrorPayload(env.eventType, payload)) {
+      const errMsg =
+        typeof payload.message === 'string'
+          ? payload.message
+          : typeof payload.error === 'string'
+            ? payload.error
+            : '';
+      const legacyOutcome = await this.maybeHandleLegacyAcpPromptTimeout(
+        hostId,
+        env,
+        sessionRow,
+        errMsg,
+      );
+      if (legacyOutcome === 'suppressed') {
+        return;
+      }
       await this.settleFailedTurn(hostId, env, sessionRow, {
         reason: env.eventType === 'rate_limit' ? 'rate_limit' : 'error',
       });
