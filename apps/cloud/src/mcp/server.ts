@@ -554,11 +554,11 @@ export class McpOrchestrationService {
         let modelArg = typeof args.model === 'string' ? args.model : undefined;
         let effortArg: string | undefined;
         let channelIdArg: string | null | undefined;
-        if (!harnessArg && effectiveTaskId) {
+        if (effectiveTaskId) {
           const [parent] = await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1);
           if (parent) {
             const sw = await this.isParentCrossHarnessSwitched(parent);
-            if (sw.switched) {
+            if ((!harnessArg && sw.switched) || harnessArg === parent.harness) {
               harnessArg = parent.harness as HarnessKind;
               channelIdArg = parent.channelId ?? null;
               if (!modelArg) modelArg = parent.model;
@@ -847,13 +847,31 @@ export class McpOrchestrationService {
           };
         }
 
-        const sent = await this.deps.sessionService.sendMessage(targetTask, prompt, undefined, actor);
+        let effectiveTarget = targetTask;
+        if (
+          (desiredModel && desiredModel !== targetTask.model) ||
+          (desiredEffort && desiredEffort !== targetTask.effort)
+        ) {
+          const nextModel = desiredModel || targetTask.model;
+          const nextEffort = desiredEffort || targetTask.effort;
+          await db
+            .update(tasks)
+            .set({ model: nextModel, effort: nextEffort, updatedAt: new Date() })
+            .where(eq(tasks.id, targetTask.id));
+          await this.deps.sessionService.applyLiveSettings(targetTask, {
+            model: desiredModel,
+            effort: desiredEffort,
+          });
+          effectiveTarget = { ...targetTask, model: nextModel, effort: nextEffort };
+        }
+
+        const sent = await this.deps.sessionService.sendMessage(effectiveTarget, prompt, undefined, actor);
         return {
           ok: true,
-          taskId: targetTask.id,
+          taskId: effectiveTarget.id,
           sessionId: sent.sessionId,
-          harness: targetTask.harness,
-          model: targetTask.model,
+          harness: effectiveTarget.harness,
+          model: effectiveTarget.model,
           switched: false,
         };
       }
@@ -1045,7 +1063,7 @@ export class McpOrchestrationService {
       role,
     );
     const sw = await this.isParentCrossHarnessSwitched(parent);
-    if (!explicit.harness && sw.switched) {
+    if ((!explicit.harness && sw.switched) || explicit.harness === parent.harness) {
       const inheritedHarness = parent.harness as HarnessKind;
       const inheritedChannelId =
         explicit.channelId !== undefined ? (explicit.channelId?.trim() || null) : (parent.channelId ?? null);
@@ -1696,12 +1714,16 @@ export class McpOrchestrationService {
 
     if (orchSession && orchSession.externalThreadId) {
       // Stateless resume wakeup: startSessionForTask with resumeThreadId (automatically re-attaches bridged MCPs/Skills)
+      const wakeModel =
+        (orchSession.harness === parentTask.harness ? parentTask.model : '') || orchSession.model;
+      const wakeEffort =
+        (orchSession.harness === parentTask.harness ? parentTask.effort : '') || orchSession.effort;
       const created = await this.deps.sessionService.startSessionForTask(parentTask, proj, {
         harness: orchSession.harness as HarnessKind,
         channelId: orchSession.channelId ?? parentTask.channelId ?? null,
         role: 'orchestrator',
-        model: orchSession.model,
-        effort: orchSession.effort,
+        model: wakeModel,
+        effort: wakeEffort,
         permissionLevel: parentTask.permissionLevel as 'auto_in_worktree',
         resumeThreadId: orchSession.externalThreadId,
         parentSessionId: orchSession.id,

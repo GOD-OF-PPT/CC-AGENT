@@ -409,6 +409,15 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
             supportsImageInput: true,
             isDefault: true,
           },
+          {
+            id: 'claude-sonnet-5-5',
+            displayName: 'Claude Sonnet 5.5',
+            provider: 'anthropic',
+            efforts: ['low', 'medium', 'high'],
+            defaultEffort: 'high',
+            supportsImageInput: true,
+            isDefault: false,
+          },
         ],
       },
       {
@@ -1303,6 +1312,68 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
       expect(mcpStarts.every((s) => s.harness === 'antigravity')).toBe(true);
       expect(mcpStarts[0]!.bridgeMcpNames).toEqual(['tuilan_recall', 'wechat_devtools']);
       expect(mcpStarts[0]!.bridgeSkillSlugs).toEqual(['wechatide-skill']);
+
+      // 4e. Switch parent within Antigravity (gemini-4-neon -> claude-sonnet-5-5, high) and verify
+      //     both explicit-harness `dispatch` AND `send_task_message` on existing Antigravity children inherit claude-sonnet-5-5!
+      const patchRes = await apiJson<{ ok: boolean }>(`/api/tasks/${parentTaskId}/settings`, {
+        method: 'PATCH',
+        body: { model: 'claude-sonnet-5-5', effort: 'high' },
+      });
+      expect(patchRes.status).toBe(200);
+
+      const sonnetDispatch = await apiJson<{
+        result?: { structuredContent?: { subtaskId: string; harness: string; model: string } };
+      }>('/api/mcp', {
+        method: 'POST',
+        headers: { 'x-cc-task-id': parentTaskId },
+        body: {
+          jsonrpc: '2.0',
+          id: 5,
+          method: 'tools/call',
+          params: {
+            name: 'dispatch',
+            arguments: {
+              role: 'reviewer',
+              harness: 'antigravity',
+              title: 'Sonnet 5.5 子任务继承验证',
+              goal: '验证显式传 harness=antigravity 时继承主控 claude-sonnet-5-5',
+              worktreeMode: 'main_dir',
+            },
+          },
+        },
+      });
+      expect(sonnetDispatch.status).toBe(200);
+      expect(sonnetDispatch.data.result?.structuredContent?.harness).toBe('antigravity');
+      expect(sonnetDispatch.data.result?.structuredContent?.model).toBe('claude-sonnet-5-5');
+
+      // Mark existing Antigravity child39 session released so send_task_message resumes it on claude-sonnet-5-5
+      await server.dbHandle.db
+        .update(sessions)
+        .set({ status: 'released', endedAt: new Date() })
+        .where(eq(sessions.taskId, child39Id!));
+      const startsBeforeSonnetMsg = receivedStarts.length;
+      const sonnetMsg = await apiJson<{
+        result?: { structuredContent?: { ok: boolean; harness: string; model: string } };
+      }>('/api/mcp', {
+        method: 'POST',
+        headers: { 'x-cc-task-id': parentTaskId },
+        body: {
+          jsonrpc: '2.0',
+          id: 6,
+          method: 'tools/call',
+          params: {
+            name: 'send_task_message',
+            arguments: {
+              targetTaskId: child39Id,
+              prompt: '切换至 claude-sonnet-5-5 继续推进',
+            },
+          },
+        },
+      });
+      expect(sonnetMsg.status).toBe(200);
+      expect(sonnetMsg.data.result?.structuredContent?.harness).toBe('antigravity');
+      expect(sonnetMsg.data.result?.structuredContent?.model).toBe('claude-sonnet-5-5');
+      expect(receivedStarts[startsBeforeSonnetMsg]?.model).toBe('claude-sonnet-5-5');
       void startsAfterCreateOld;
     } finally {
       mockCapabilityOverride = null;
