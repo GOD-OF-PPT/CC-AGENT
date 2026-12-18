@@ -22,8 +22,10 @@ import {
   resolveHarnessModels,
 } from '../../../lib/modelCatalog';
 import {
+  selectAntigravityPoolQuotas,
   selectChannelQuotaDisplay,
   selectHostQuotasByHarness,
+  selectModelAwareHarnessQuota,
   type ResolvedQuotaDisplay,
 } from '../../../lib/quotaDisplay';
 
@@ -452,8 +454,21 @@ export function ModelPicker({
     return map;
   }, [quotas, activeHost?.id]);
 
-  const getHarnessQuotaMeta = (h: HarnessKind): ResolvedQuotaDisplay | null =>
-    quotaByHarness.get(h) ?? null;
+  const agyPools = useMemo(
+    () => selectAntigravityPoolQuotas(quotas, activeHost?.id),
+    [quotas, activeHost?.id],
+  );
+
+  const getHarnessQuotaMeta = (h: HarnessKind): ResolvedQuotaDisplay | null => {
+    if (h === 'antigravity' && !effectiveChannelId && effectiveHarness === 'antigravity') {
+      return (
+        selectModelAwareHarnessQuota(quotas, 'antigravity', effectiveModel, activeHost?.id) ??
+        quotaByHarness.get('antigravity') ??
+        null
+      );
+    }
+    return quotaByHarness.get(h) ?? null;
+  };
 
   const browsedQuota = browsedChannel
     ? selectChannelQuotaDisplay(quotas, browsedChannel.id, activeHost?.id)
@@ -724,6 +739,45 @@ export function ModelPicker({
                   : browsedChannel.wireProtocol.replace('openai_', '').replace('anthropic_', '')}
               </span>
             </div>
+          ) : browsedHarness === 'antigravity' && agyPools.pools.length > 1 ? (
+            <div
+              className={`v3-model-quota-strip mono ${
+                agyPools.pools.some((p) => p.exhausted)
+                  ? 'danger'
+                  : agyPools.pools.some((p) => p.warning)
+                    ? 'warn'
+                    : ''
+              }`}
+              style={{ flexDirection: 'column', alignItems: 'stretch', gap: 3 }}
+            >
+              {agyPools.pools.map((pool) => {
+                const poolShort =
+                  pool.quota.modelKey === 'gemini-models'
+                    ? 'Gemini'
+                    : pool.quota.modelKey === 'claude-gpt-models'
+                      ? 'Claude/GPT'
+                      : pool.displayTargetLabel;
+                return (
+                  <div
+                    key={pool.quota.id}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 8,
+                    }}
+                  >
+                    <span>
+                      {poolShort} {pool.windowLabel}：
+                      {pool.exhausted
+                        ? '已耗尽'
+                        : `剩余 ${pool.effectiveRemainingPct ?? pool.remainingPct}%${pool.usedPct !== null ? `（已用 ${pool.usedPct}%）` : ''}`}
+                    </span>
+                    {pool.resetText && <span>{pool.resetText} 后重置</span>}
+                  </div>
+                );
+              })}
+            </div>
           ) : (
             browsedQuota &&
             (browsedQuota.exhausted || browsedQuota.remainingPct !== null) && (
@@ -734,7 +788,7 @@ export function ModelPicker({
                   {HARNESS_SHORT[browsedHarness]} {browsedQuota.windowLabel}：
                   {browsedQuota.exhausted
                     ? '已耗尽（建议切换其他引擎或自定义渠道）'
-                    : `剩余 ${browsedQuota.remainingPct}%${browsedQuota.usedPct !== null ? `（已用 ${browsedQuota.usedPct}%）` : ''}`}
+                    : `剩余 ${browsedQuota.effectiveRemainingPct ?? browsedQuota.remainingPct}%${browsedQuota.usedPct !== null ? `（已用 ${browsedQuota.usedPct}%）` : ''}`}
                 </span>
                 {browsedQuota.resetText && <span>{browsedQuota.resetText} 后重置</span>}
               </div>

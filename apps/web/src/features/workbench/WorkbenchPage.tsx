@@ -100,7 +100,7 @@ import { formatPromptWithChips } from './composer/composerFormat';
 import { extractLatestContextUsage } from './composer/ContextUsageRing';
 import type { DockedQuestionDescriptor } from './composer/DockedQuestionTray';
 import type { ParallelModelChoice } from './composer/ModelPicker';
-import { selectHostQuotasByHarness } from '../../lib/quotaDisplay';
+import { resolveQuotaDisplay, selectHostQuotasByHarness } from '../../lib/quotaDisplay';
 import type {
   ErrorQuickFallbackOption,
   StructuredQuestionAnswerPayload,
@@ -4299,9 +4299,17 @@ export function WorkbenchPage({
                 : hostQuotas.filter((q) => q.harness === origH && !q.modelKey.startsWith('channel:'));
               const isRecovered =
                 matching.length > 0 &&
-                matching.every(
-                  (q) => q.status === 'normal' || (q.resetAt ? Date.parse(q.resetAt) <= Date.now() : false),
-                );
+                matching.every((q) => {
+                  const d = resolveQuotaDisplay(q);
+                  const resetPassed = q.resetAt ? Date.parse(q.resetAt) <= Date.now() : false;
+                  return (
+                    (!d.exhausted &&
+                      !d.warning &&
+                      d.effectiveRemainingPct !== null &&
+                      d.effectiveRemainingPct >= 50) ||
+                    resetPassed
+                  );
+                });
               if (!isRecovered) return null;
               const rawOrigModel = activeTask.originalModel?.trim() || '';
               const origModelCompatible =

@@ -10,7 +10,7 @@ import {
   type PermissionLevel,
   type WorktreeMode,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, gt } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { ImageCapabilityService } from '../capabilities/image.js';
 import { evaluateSwitchPreflight } from '../context/preflight.js';
@@ -1657,7 +1657,7 @@ export class McpOrchestrationService {
           .where(
             and(
               eq(threadQueueItems.taskId, parentTask.id),
-              eq(threadQueueItems.status, 'queued'),
+              inArray(threadQueueItems.status, ['queued', 'paused']),
             ),
           )
           .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
@@ -1668,9 +1668,16 @@ export class McpOrchestrationService {
           const mergedPrompt = `${existingSubtaskItem.prompt}\n\n---\n\n${eventMessage}`;
           await this.deps.sessionService.updateQueueItem(parentTask.id, existingSubtaskItem.id, {
             prompt: mergedPrompt,
+            status: 'queued',
           });
         } else {
-          await this.deps.sessionService.enqueueMessage(parentTask.id, eventMessage);
+          await this.deps.sessionService.enqueueMessage(
+            parentTask.id,
+            eventMessage,
+            undefined,
+            undefined,
+            { forceQueued: true },
+          );
         }
         await recordAudit(db, {
           actor,

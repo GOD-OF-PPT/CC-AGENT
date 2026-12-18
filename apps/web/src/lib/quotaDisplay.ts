@@ -104,6 +104,7 @@ export interface ResolvedCodexQuotaMeta {
 export interface ResolvedQuotaDisplay {
   quota: QuotaStateItem;
   displayTargetLabel: string;
+  overviewLabel: string;
   sourceLabel: string;
   sampledAtIso: string | null;
   usedPct: number | null;
@@ -380,6 +381,25 @@ function resolveCodexQuotaMeta(q: QuotaStateItem, nowMs: number): ResolvedCodexQ
   };
 }
 
+export function inferAntigravityPoolKeyForModel(
+  modelId?: string | null,
+): 'gemini-models' | 'claude-gpt-models' | null {
+  const low = (modelId ?? '').trim().toLowerCase();
+  if (!low) return null;
+  if (/^(?:gemini|orchestrator)/.test(low)) return 'gemini-models';
+  if (/^(?:claude|gpt|opus|sonnet|haiku|o[134](?:$|-))/.test(low)) return 'claude-gpt-models';
+  return null;
+}
+
+export function resolveOverviewShortHarnessName(q: QuotaStateItem): string {
+  if (q.harness === 'antigravity') {
+    const lowKey = (q.modelKey ?? '').trim().toLowerCase();
+    if (lowKey === 'gemini-models') return 'agy · gemini';
+    if (lowKey === 'claude-gpt-models') return 'agy · claude';
+  }
+  return q.harness;
+}
+
 function resolveDisplayTargetLabel(q: QuotaStateItem): string {
   const rawKey = (q.modelKey ?? '').trim();
   const lowKey = rawKey.toLowerCase();
@@ -560,6 +580,7 @@ export function resolveQuotaDisplay(
   return {
     quota: q,
     displayTargetLabel: resolveDisplayTargetLabel(q),
+    overviewLabel: resolveOverviewShortHarnessName(q),
     sourceLabel: resolveQuotaSourceLabel(q.source),
     sampledAtIso,
     usedPct,
@@ -609,12 +630,16 @@ export function selectHostQuotasByHarness(
     }
     const curRem = disp.effectiveRemainingPct ?? 101;
     const prevRem = prev.effectiveRemainingPct ?? 101;
-    // Antigravity splits Gemini and Claude/GPT into independent quota pools: prefer an
-    // available (highest-remaining) pool so exhausting Gemini alone doesn't hide Claude/GPT quota.
+    // Antigravity splits Gemini and Claude/GPT into independent quota pools:
+    // 1. If one pool is exhausted and the other is still available, prefer the available
+    //    pool so exhausting Gemini alone doesn't falsely mark the whole harness unusable.
+    // 2. When both pools are non-exhausted (or both exhausted), prefer the most constrained
+    //    (lowest remaining %) pool so active consumption/warnings aren't hidden behind an
+    //    untouched 100% pool.
     if (q.harness === 'antigravity') {
       if (
         (!disp.exhausted && prev.exhausted) ||
-        (disp.exhausted === prev.exhausted && curRem > prevRem)
+        (disp.exhausted === prev.exhausted && curRem < prevRem)
       ) {
         bestByHarness.set(q.harness, disp);
       }
@@ -636,6 +661,121 @@ export function selectHostQuotasByHarness(
       (HARNESS_DISPLAY_ORDER[a.quota.harness] ?? 99) -
       (HARNESS_DISPLAY_ORDER[b.quota.harness] ?? 99)
     );
+  });
+}
+
+export function selectAntigravityPoolQuotas(
+  quotas: readonly QuotaStateItem[],
+  hostId?: string | null,
+  nowMs: number = Date.now(),
+): {
+  gemini: ResolvedQuotaDisplay | null;
+  claudeGpt: ResolvedQuotaDisplay | null;
+  pools: ResolvedQuotaDisplay[];
+} {
+  let gemini: ResolvedQuotaDisplay | null = null;
+  let claudeGpt: ResolvedQuotaDisplay | null = null;
+  const others: ResolvedQuotaDisplay[] = [];
+
+  for (const q of quotas) {
+    if (q.harness !== 'antigravity') continue;
+    if (hostId && q.hostId !== hostId) continue;
+    const key = (q.modelKey ?? '').trim().toLowerCase();
+    if (key.startsWith('channel:')) continue;
+    if (
+      q.status !== 'exhausted' &&
+      q.status !== 'warning' &&
+      typeof q.usedPercent !== 'number' &&
+      typeof q.detail?.primaryUsedPercent !== 'number' &&
+      typeof q.detail?.window5hPercent !== 'number'
+    ) {
+      continue;
+    }
+    const disp = resolveQuotaDisplay(q, nowMs);
+    if (key === 'gemini-models') {
+      gemini = disp;
+    } else if (key === 'claude-gpt-models') {
+      claudeGpt = disp;
+    } else {
+      others.push(disp);
+    }
+  }
+
+  const pools: ResolvedQuotaDisplay[] = [];
+  if (gemini) pools.push(gemini);
+  if (claudeGpt) pools.push(claudeGpt);
+  pools.push(...others);
+  return { gemini, claudeGpt, pools };
+}
+
+export function selectModelAwareHarnessQuota(
+  quotas: readonly QuotaStateItem[],
+  harness: HarnessKind,
+  modelId?: string | null,
+  hostId?: string | null,
+  nowMs: number = Date.now(),
+): ResolvedQuotaDisplay | null {
+  if (harness === 'antigravity') {
+    const poolKey = inferAntigravityPoolKeyForModel(modelId);
+    if (poolKey) {
+      const agy = selectAntigravityPoolQuotas(quotas, hostId, nowMs);
+      if (poolKey === 'gemini-models' && agy.gemini) return agy.gemini;
+      if (poolKey === 'claude-gpt-models' && agy.claudeGpt) return agy.claudeGpt;
+    }
+  }
+  return selectHostQuotasByHarness(quotas, hostId, nowMs).find((d) => d.quota.harness === harness) ?? null;
+}
+
+/**
+ * Selects quota rows for overview/warning surfaces (Host Popover, Sidebar Warning Strip).
+ * Unlike `selectHostQuotasByHarness`, Antigravity's independent Gemini and Claude/GPT pools
+ * are returned as separate rows so neither pool masks the other's real usage or warnings.
+ */
+export function selectHostQuotaOverviewRows(
+  quotas: readonly QuotaStateItem[],
+  hostId?: string | null,
+  nowMs: number = Date.now(),
+): ResolvedQuotaDisplay[] {
+  const bestByKey = new Map<string, ResolvedQuotaDisplay>();
+  for (const q of quotas) {
+    if (hostId && q.hostId !== hostId) continue;
+    const lowKey = (q.modelKey ?? '').trim().toLowerCase();
+    if (lowKey.startsWith('channel:')) continue;
+    if (
+      q.status !== 'exhausted' &&
+      q.status !== 'warning' &&
+      typeof q.usedPercent !== 'number' &&
+      typeof q.detail?.primaryUsedPercent !== 'number' &&
+      typeof q.detail?.window5hPercent !== 'number'
+    ) {
+      continue;
+    }
+    const disp = resolveQuotaDisplay(q, nowMs);
+    const bucketKey = q.harness === 'antigravity' ? `${q.harness}::${lowKey || 'default'}` : q.harness;
+    const prev = bestByKey.get(bucketKey);
+    if (!prev) {
+      bestByKey.set(bucketKey, disp);
+      continue;
+    }
+    const curRem = disp.effectiveRemainingPct ?? 101;
+    const prevRem = prev.effectiveRemainingPct ?? 101;
+    if (
+      (disp.exhausted && !prev.exhausted) ||
+      (disp.exhausted === prev.exhausted && curRem < prevRem)
+    ) {
+      bestByKey.set(bucketKey, disp);
+    }
+  }
+  return Array.from(bestByKey.values()).sort((a, b) => {
+    if (a.exhausted !== b.exhausted) return a.exhausted ? -1 : 1;
+    const remA = a.effectiveRemainingPct ?? 101;
+    const remB = b.effectiveRemainingPct ?? 101;
+    if (remA !== remB) return remA - remB;
+    const hDiff =
+      (HARNESS_DISPLAY_ORDER[a.quota.harness] ?? 99) -
+      (HARNESS_DISPLAY_ORDER[b.quota.harness] ?? 99);
+    if (hDiff !== 0) return hDiff;
+    return a.overviewLabel.localeCompare(b.overviewLabel);
   });
 }
 

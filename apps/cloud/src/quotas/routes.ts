@@ -215,6 +215,8 @@ export class QuotaService {
   private readonly hub: HostHub;
   private readonly push: PushService;
   private readonly refreshHooks: Array<() => Promise<void>> = [];
+  private readonly lastPollAtByHost = new Map<string, number>();
+  private periodicTimer: NodeJS.Timeout | null = null;
 
   constructor(db: AppDb, hub: HostHub, push: PushService) {
     this.db = db;
@@ -224,12 +226,48 @@ export class QuotaService {
     if (typeof this.hub.onHostOnline === 'function') {
       this.hub.onHostOnline((hostId) => {
         const timer = setTimeout(() => {
-          if (this.hub.isHostOnline(hostId)) {
-            this.hub.sendToHost(hostId, createWSFrame('quota.poll', {}));
-          }
+          this.requestHostQuotaPoll(hostId, { minIntervalMs: 0 });
         }, 1500);
         if (typeof timer.unref === 'function') timer.unref();
       });
+    }
+  }
+
+  requestHostQuotaPoll(hostId: string, opts?: { minIntervalMs?: number }): boolean {
+    if (!this.hub.isHostOnline(hostId)) return false;
+    const minIntervalMs = opts?.minIntervalMs ?? 45_000;
+    const now = Date.now();
+    const prev = this.lastPollAtByHost.get(hostId) ?? 0;
+    if (minIntervalMs > 0 && now - prev < minIntervalMs) {
+      return false;
+    }
+    this.lastPollAtByHost.set(hostId, now);
+    this.hub.sendToHost(hostId, createWSFrame('quota.poll', {}));
+    return true;
+  }
+
+  startPeriodicPolling(intervalMs = 3 * 60_000): void {
+    this.stop();
+    if (intervalMs <= 0) return;
+    this.periodicTimer = setInterval(() => {
+      void this.db
+        .select({ id: hosts.id })
+        .from(hosts)
+        .where(eq(hosts.online, true))
+        .then((rows) => {
+          for (const row of rows) {
+            this.requestHostQuotaPoll(row.id, { minIntervalMs: 60_000 });
+          }
+        })
+        .catch(() => {});
+    }, intervalMs);
+    this.periodicTimer.unref?.();
+  }
+
+  stop(): void {
+    if (this.periodicTimer) {
+      clearInterval(this.periodicTimer);
+      this.periodicTimer = null;
     }
   }
 

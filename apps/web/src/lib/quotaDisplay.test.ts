@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { QuotaStateItem } from './api';
-import { resolveQuotaDisplay, selectHostQuotasByHarness } from './quotaDisplay';
+import {
+  resolveQuotaDisplay,
+  selectHostQuotaOverviewRows,
+  selectHostQuotasByHarness,
+  selectModelAwareHarnessQuota,
+} from './quotaDisplay';
 
 describe('quotaDisplay unified remaining-quota presentation', () => {
   const nowMs = Date.parse('2026-12-09T05:00:00Z');
@@ -293,5 +298,81 @@ describe('quotaDisplay unified remaining-quota presentation', () => {
     expect(selected[0]!.quota.modelKey).toBe('claude-gpt-models');
     expect(selected[0]!.exhausted).toBe(false);
     expect(selected[0]!.shortBadgeText).toBe('剩余 88%');
+
+    const overview = selectHostQuotaOverviewRows([agyGeminiExhausted, agyClaudeHealthy], 'h1', nowMs);
+    expect(overview).toHaveLength(2);
+    expect(overview[0]!.overviewLabel).toBe('agy · gemini');
+    expect(overview[0]!.exhausted).toBe(true);
+    expect(overview[1]!.overviewLabel).toBe('agy · claude');
+    expect(overview[1]!.shortBadgeText).toBe('剩余 88%');
+  });
+
+  it('surfaces active Antigravity Gemini pool consumption/warnings instead of masking behind untouched 100% Claude/GPT pool', () => {
+    const agyGeminiWarn: QuotaStateItem = {
+      id: 'qst_agy_gem_warn',
+      hostId: 'h1',
+      harness: 'antigravity',
+      modelKey: 'gemini-models',
+      usedPercent: 89.6,
+      status: 'warning',
+      resetAt: '2026-12-09T07:25:27Z',
+      source: 'active_rpc',
+      detail: {
+        groupName: 'Gemini Models',
+        windowDurationMins: 300,
+        primaryUsedPercent: 89.6,
+        weeklyPercent: 23.7,
+      },
+      updatedAt: '2026-12-09T05:00:00Z',
+    };
+    const agyClaudeFull: QuotaStateItem = {
+      id: 'qst_agy_claude_full',
+      hostId: 'h1',
+      harness: 'antigravity',
+      modelKey: 'claude-gpt-models',
+      usedPercent: null,
+      status: 'normal',
+      resetAt: null,
+      source: 'active_rpc',
+      detail: {
+        groupName: 'Claude and GPT models',
+        windowDurationMins: 300,
+        primaryUsedPercent: 0,
+        weeklyPercent: 0,
+      },
+      updatedAt: '2026-12-09T05:00:00Z',
+    };
+
+    const selected = selectHostQuotasByHarness([agyClaudeFull, agyGeminiWarn], 'h1', nowMs);
+    expect(selected).toHaveLength(1);
+    expect(selected[0]!.quota.modelKey).toBe('gemini-models');
+    expect(selected[0]!.shortBadgeText).toBe('剩余 10%');
+    expect(selected[0]!.warning).toBe(true);
+
+    const forNeon = selectModelAwareHarnessQuota(
+      [agyClaudeFull, agyGeminiWarn],
+      'antigravity',
+      'gemini-4-neon',
+      'h1',
+      nowMs,
+    );
+    expect(forNeon?.quota.modelKey).toBe('gemini-models');
+    expect(forNeon?.shortBadgeText).toBe('剩余 10%');
+
+    const forOpus = selectModelAwareHarnessQuota(
+      [agyClaudeFull, agyGeminiWarn],
+      'antigravity',
+      'claude-opus-5-5',
+      'h1',
+      nowMs,
+    );
+    expect(forOpus?.quota.modelKey).toBe('claude-gpt-models');
+    expect(forOpus?.shortBadgeText).toBe('剩余 100%');
+
+    const overview = selectHostQuotaOverviewRows([agyClaudeFull, agyGeminiWarn], 'h1', nowMs);
+    expect(overview.map((r) => [r.overviewLabel, r.shortBadgeText])).toEqual([
+      ['agy · gemini', '剩余 10%'],
+      ['agy · claude', '剩余 100%'],
+    ]);
   });
 });

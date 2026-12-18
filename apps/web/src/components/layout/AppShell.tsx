@@ -6,7 +6,7 @@ import {
   type QuotaStateItem,
   type WorktreeSetupProgressItem,
 } from '../../lib/api';
-import { selectHostQuotasByHarness } from '../../lib/quotaDisplay';
+import { selectHostQuotaOverviewRows } from '../../lib/quotaDisplay';
 import {
   THEME_PRESETS,
   getThemePresetDefinition,
@@ -417,7 +417,7 @@ export function AppShell({
         ? '已手动停止'
         : '宿主机离线';
 
-  const topQuotas = selectHostQuotasByHarness(quotas, currentHost?.id, nowMs).slice(0, 3);
+  const topQuotas = selectHostQuotaOverviewRows(quotas, currentHost?.id, nowMs).slice(0, 4);
   const warningQuotas = topQuotas.filter((q) => q.warning || q.exhausted);
 
   const shortHostName = (() => {
@@ -614,11 +614,11 @@ export function AppShell({
                           className="v4-quota-row"
                           title={
                             disp.exhausted
-                              ? `${disp.quota.harness} ${disp.windowLabel}：已耗尽${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}${extraHint}`
-                              : `${disp.quota.harness} ${disp.windowLabel}：剩余 ${disp.remainingPct}%（已用 ${disp.usedPct}%）${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}${extraHint}`
+                              ? `${disp.displayTargetLabel} ${disp.windowLabel}：已耗尽${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}${extraHint}`
+                              : `${disp.displayTargetLabel} ${disp.windowLabel}：剩余 ${disp.effectiveRemainingPct ?? disp.remainingPct}%（已用 ${disp.usedPct}%）${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}${extraHint}`
                           }
                         >
-                          <span className="v4-quota-name">{disp.quota.harness}</span>
+                          <span className="v4-quota-name">{disp.overviewLabel}</span>
                           <span className="v4-quota-track">
                             <span
                               className={`v4-quota-fill ${toneCls}`}
@@ -760,7 +760,7 @@ export function AppShell({
               key={disp.quota.id}
               className={`v5-quota-warn-pill mono ${disp.exhausted ? 'danger' : 'warn'}`}
             >
-              {disp.quota.harness} {disp.shortBadgeText}
+              {disp.overviewLabel} {disp.shortBadgeText}
             </span>
           ))}
         </button>

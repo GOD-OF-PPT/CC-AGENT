@@ -76,6 +76,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const approvalService = new ApprovalService(dbHandle.db, hub, pushService);
   const quotaService = new QuotaService(dbHandle.db, hub, pushService);
   await quotaService.seedDefaults();
+  quotaService.startPeriodicPolling();
   const modelService = new ModelCatalogService(dbHandle.db, hub);
   const channelService = new ModelChannelService(dbHandle.db, hub, sessionSecret);
   const skillsService = new SkillsCatalogService(dbHandle.db, hub);
@@ -92,6 +93,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   sessionService.setChannelService(channelService);
   sessionService.onTaskTurnSettled(({ hostId }) => {
     void taskService.drainConcurrencyQueue(hostId).catch(() => {});
+    quotaService.requestHostQuotaPoll(hostId, { minIntervalMs: 45_000 });
   });
   externalService.setSessionService(sessionService);
   sessionService.setBeforeReattachReleasedTask(async (task) => {
@@ -233,6 +235,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     bootstrapToken,
     close: async () => {
       commandOutputHub.close();
+      quotaService.stop();
       externalService.stop();
       sessionService.stop();
       supervisorEngine.stop();

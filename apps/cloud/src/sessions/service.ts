@@ -698,6 +698,7 @@ export class SessionService {
             }).catch(() => null);
           }
         }
+        await this.unpauseSubtaskEventQueueItems(taskId).catch(() => {});
         void this.drainNextQueuedItem(taskId).catch(() => {});
       }
     }
@@ -920,6 +921,19 @@ export class SessionService {
           createWSFrame('task.updated', { taskId, status: 'running' }),
         );
         repairedTasks += 1;
+      }
+    }
+
+    // Auto-unpause any paused system [SUBTASK_EVENT] wakeups on active tasks of this host
+    // so an earlier transient turn error never permanently stalls orchestrator follow-ups.
+    const hostTaskRows = await this.db
+      .select({ id: tasks.id, status: tasks.status })
+      .from(tasks)
+      .where(and(eq(tasks.hostId, hostId), isNull(tasks.archivedAt)));
+    for (const ht of hostTaskRows) {
+      const unpaused = await this.unpauseSubtaskEventQueueItems(ht.id).catch(() => 0);
+      if (unpaused > 0 && ht.status !== 'running' && ht.status !== 'waiting_approval') {
+        void this.drainNextQueuedItem(ht.id).catch(() => {});
       }
     }
 
@@ -2308,10 +2322,11 @@ export class SessionService {
     prompt: string,
     attachments?: AttachmentPayload[],
     chips?: ComposerChipPayload[],
+    opts?: { forceQueued?: boolean },
   ): Promise<{ queued: true; item: ThreadQueueItemPayload; items: ThreadQueueItemPayload[] }> {
     const existing = await this.listQueue(taskId);
     const maxPos = existing.reduce((acc, it) => Math.max(acc, it.position), 0);
-    const isPaused = existing.some((it) => it.status === 'paused');
+    const isPaused = opts?.forceQueued ? false : existing.some((it) => it.status === 'paused');
     const id = `tqi_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = new Date();
 
@@ -2344,7 +2359,7 @@ export class SessionService {
   async updateQueueItem(
     taskId: string,
     itemId: string,
-    patch: { prompt?: string; position?: number; chips?: ComposerChipPayload[] },
+    patch: { prompt?: string; position?: number; chips?: ComposerChipPayload[]; status?: 'queued' | 'paused' },
   ): Promise<{ item: ThreadQueueItemPayload | null; items: ThreadQueueItemPayload[] }> {
     const updates: Partial<typeof threadQueueItems.$inferInsert> = { updatedAt: new Date() };
     if (typeof patch.prompt === 'string' && patch.prompt.trim()) {
@@ -2356,6 +2371,9 @@ export class SessionService {
     if (Array.isArray(patch.chips)) {
       updates.chipsJson = patch.chips;
     }
+    if (patch.status === 'queued' || patch.status === 'paused') {
+      updates.status = patch.status;
+    }
 
     await this.db
       .update(threadQueueItems)
@@ -2364,6 +2382,21 @@ export class SessionService {
 
     const items = await this.broadcastQueueUpdate(taskId);
     return { item: items.find((x) => x.id === itemId) ?? null, items };
+  }
+
+  async unpauseSubtaskEventQueueItems(taskId: string): Promise<number> {
+    const paused = await this.db
+      .select({ id: threadQueueItems.id, prompt: threadQueueItems.prompt })
+      .from(threadQueueItems)
+      .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'paused')));
+    const ids = paused.filter((r) => r.prompt.startsWith('[SUBTASK_EVENT]')).map((r) => r.id);
+    if (ids.length === 0) return 0;
+    await this.db
+      .update(threadQueueItems)
+      .set({ status: 'queued', updatedAt: new Date() })
+      .where(inArray(threadQueueItems.id, ids));
+    await this.broadcastQueueUpdate(taskId);
+    return ids.length;
   }
 
   async deleteQueueItem(taskId: string, itemId: string): Promise<{ items: ThreadQueueItemPayload[] }> {
@@ -4951,6 +4984,7 @@ export class SessionService {
                 }).catch(() => null);
               }
             }
+            await this.unpauseSubtaskEventQueueItems(env.taskId).catch(() => {});
             void this.drainNextQueuedItem(env.taskId).catch(() => {});
           }
         }
