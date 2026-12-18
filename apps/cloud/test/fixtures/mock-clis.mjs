@@ -71,6 +71,18 @@ function runCodex() {
         break;
       case 'initialized':
         break;
+      case 'config/read':
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            config: {
+              model: 'gpt-6.2-sol',
+              model_reasoning_effort: 'xhigh',
+            },
+          },
+        });
+        break;
       case 'model/list':
         send({
           jsonrpc: '2.0',

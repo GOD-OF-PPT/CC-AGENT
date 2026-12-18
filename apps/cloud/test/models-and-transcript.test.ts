@@ -10,6 +10,7 @@ import { generateTotpCode } from '../src/auth/totp.js';
 import { externalSessions } from '../src/db/schema.js';
 import {
   isEmptyAntigravityProbeSession,
+  mergeExternalContextMeta,
   parseExternalTranscript,
   TRANSCRIPT_PARSER_VERSION,
 } from '../src/external/routes.js';
@@ -628,7 +629,7 @@ model = "gpt-5.6-luna"
         const res = await apiJson<{ items: Array<{ id: string; name: string; version: string; online: boolean; capabilities?: string[] }> }>('/api/hosts');
         return res.data.items.find((h) => h.name === 'v02-Mock-Host' && h.online);
       }, 12_000);
-      expect(hostRow.version).toBe('0.4.12');
+      expect(hostRow.version).toBe('0.4.13');
       expect(hostRow.capabilities).toContain('models.catalog');
       expect(hostRow.capabilities).toContain('host.stop');
       expect(hostRow.capabilities).toContain('channels.custom');
@@ -842,6 +843,59 @@ model = "gpt-5.6-luna"
       expect(
         isEmptyAntigravityProbeSession('antigravity', 'Antigravity Conversation e50a7f6b', null, 2, false, 425984),
       ).toBe(false);
+    });
+
+    it('preserves detectedEffort across empty tail refreshes, parses collaboration_mode effort, and propagates configured Codex xhigh', () => {
+      // 1. collaboration_mode.settings.reasoning_effort fallback when top-level effort is omitted
+      const collabLine = JSON.stringify({
+        type: 'turn_context',
+        payload: {
+          cwd: '/repo/demo',
+          collaboration_mode: {
+            mode: 'default',
+            settings: { model: 'gpt-6.1-sol', reasoning_effort: 'xhigh' },
+          },
+        },
+      });
+      const parsed = parseExternalTranscript('codex', `${collabLine}\n`);
+      expect(parsed.contextMeta.detectedModel).toBe('gpt-6.1-sol');
+      expect(parsed.contextMeta.detectedEffort).toBe('xhigh');
+
+      // 2. mergeExternalContextMeta never wipes previously detected xhigh when a newer tail chunk lacks turn_context
+      const preserved = mergeExternalContextMeta(
+        { detectedModel: 'gpt-6.1-sol', detectedEffort: 'xhigh', shell: 'powershell' },
+        {},
+      );
+      expect(preserved).toEqual({
+        detectedModel: 'gpt-6.1-sol',
+        detectedEffort: 'xhigh',
+        shell: 'powershell',
+      });
+      // Newer explicit effort overrides previous value cleanly
+      const updated = mergeExternalContextMeta(preserved, { detectedEffort: 'ultra' });
+      expect(updated.detectedEffort).toBe('ultra');
+      expect(updated.detectedModel).toBe('gpt-6.1-sol');
+
+      // 3. parseCodexModelsCacheText propagates configured xhigh across supported Codex models instead of upstream "low"
+      const cache = JSON.stringify({
+        models: [
+          {
+            slug: 'gpt-6.1-sol',
+            display_name: 'GPT-6.1-Sol',
+            default_reasoning_level: 'low',
+            supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh'],
+          },
+          {
+            slug: 'gpt-6.2-sol',
+            display_name: 'GPT-6.2-Sol',
+            default_reasoning_level: 'low',
+            supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh'],
+          },
+        ],
+      });
+      const models = parseCodexModelsCacheText(cache, 'gpt-6.2-sol', 'xhigh');
+      expect(models.find((m) => m.id === 'gpt-6.2-sol')?.defaultEffort).toBe('xhigh');
+      expect(models.find((m) => m.id === 'gpt-6.1-sol')?.defaultEffort).toBe('xhigh');
     });
   });
 });

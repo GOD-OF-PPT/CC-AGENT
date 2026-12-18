@@ -15,7 +15,7 @@ import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../comp
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 
-const LATEST_HOST_VERSION = '0.4.12';
+const LATEST_HOST_VERSION = '0.4.13';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
   return h.os.toLowerCase().includes('win')
@@ -382,7 +382,7 @@ export function SettingsPage({
                   {needsUpgrade && (
                     <div className="cc-host-upgrade-banner">
                       <span className="cc-host-upgrade-text">
-                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（新增 DeepSeek Harness `dsh` 平台接入、ACP 终止错误即时结算与模型/渠道全量支持）
+                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（修复 Codex `config/read` 推理强度继承与超大外部会话 `turn_context` 逆向扫描，解决 `xhigh` 误显为 `low` 的问题）
                       </span>
                       <Button
                         type="button"

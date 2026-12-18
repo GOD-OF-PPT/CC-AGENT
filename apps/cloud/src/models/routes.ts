@@ -190,8 +190,11 @@ export function parseCodexModelsCacheText(
     const modalities = Array.isArray(m.input_modalities) ? m.input_modalities : [];
     const supportsImageInput = modalities.some((x) => typeof x === 'string' && x.toLowerCase() === 'image');
     const isDefault = Boolean(defaultModel && id.toLowerCase() === defaultModel.toLowerCase());
+    const supportsConfiguredEffort =
+      Boolean(defaultEffort) &&
+      (isDefault || efforts.some((e) => e.toLowerCase() === defaultEffort!.toLowerCase()));
     const defEff =
-      (isDefault && defaultEffort) ||
+      (supportsConfiguredEffort ? defaultEffort : undefined) ||
       (typeof m.default_reasoning_level === 'string' && m.default_reasoning_level) ||
       efforts[0] ||
       'high';

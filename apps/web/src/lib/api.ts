@@ -1468,6 +1468,8 @@ export interface ExternalSessionItem {
   activeWriting: boolean;
   takenOverTaskId?: string | null;
   snippet?: string | null;
+  detectedModel?: string | null;
+  detectedEffort?: string | null;
   syncedAt: string;
 }
 

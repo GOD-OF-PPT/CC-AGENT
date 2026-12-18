@@ -67,13 +67,13 @@ describe('SettingsPage host upgrade command button', () => {
     expect(webVer).toBe(hostVer);
   });
 
-  it('shows upgrade banner for v0.4.11 hosts, stop action for online hosts, and resume command for manually stopped hosts', async () => {
+  it('shows upgrade banner for v0.4.12 hosts, stop action for online hosts, and resume command for manually stopped hosts', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
 
     const stoppedHost = {
-      ...makeHost('0.4.12'),
+      ...makeHost('0.4.13'),
       id: 'hst_mac_stopped',
       name: 'MAC-DEV',
       os: 'darwin',
@@ -85,7 +85,7 @@ describe('SettingsPage host upgrade command button', () => {
       root.render(
         <SettingsPage
           user={MOCK_USER}
-          hosts={[makeHost('0.4.11'), makeHost('0.4.12'), stoppedHost]}
+          hosts={[makeHost('0.4.12'), makeHost('0.4.13'), stoppedHost]}
           onRefreshHosts={vi.fn(async () => {})}
           onUserUpdated={vi.fn()}
         />,
@@ -95,12 +95,12 @@ describe('SettingsPage host upgrade command button', () => {
     const cards = Array.from(container.querySelectorAll('.cc-host-card'));
     expect(cards).toHaveLength(3);
 
-    // Older v0.4.11 host shows prominent upgrade banner with one-click copy command
+    // Older v0.4.12 host shows prominent upgrade banner with one-click copy command
     expect(cards[0]!.querySelector('.cc-host-upgrade-banner')).toBeTruthy();
     expect(cards[0]!.textContent).toContain('复制一键升级命令');
-    expect(cards[0]!.textContent).toContain('v0.4.12');
+    expect(cards[0]!.textContent).toContain('v0.4.13');
 
-    // Already-latest v0.4.12 online host hides banner, keeps copy upgrade + explicit 停止连接 action
+    // Already-latest v0.4.13 online host hides banner, keeps copy upgrade + explicit 停止连接 action
     expect(cards[1]!.querySelector('.cc-host-upgrade-banner')).toBeNull();
     expect(cards[1]!.querySelector('.cc-host-card-actions')?.textContent).toContain('复制升级命令');
     expect(cards[1]!.querySelector('.cc-host-card-actions')?.textContent).toContain('停止连接');

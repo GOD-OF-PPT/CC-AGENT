@@ -146,7 +146,7 @@ func readCodexModelsCache(defaultModel, defaultEffort string) ([]adapters.ModelI
 		}
 		defEff := m.DefaultReasoningLevel
 		isDef := defaultModel != "" && strings.EqualFold(id, defaultModel)
-		if isDef && defaultEffort != "" {
+		if defaultEffort != "" && (isDef || containsEffort(efforts, defaultEffort)) {
 			defEff = defaultEffort
 		}
 		out = append(out, adapters.ModelInfo{
@@ -160,7 +160,31 @@ func readCodexModelsCache(defaultModel, defaultEffort string) ([]adapters.ModelI
 			IsDefault:          isDef,
 		})
 	}
+	if len(out) > 0 {
+		hasDef := false
+		for _, item := range out {
+			if item.IsDefault {
+				hasDef = true
+				break
+			}
+		}
+		if !hasDef {
+			out[0].IsDefault = true
+			if defaultEffort != "" {
+				out[0].DefaultEffort = defaultEffort
+			}
+		}
+	}
 	return out, nil
+}
+
+func containsEffort(efforts []string, target string) bool {
+	for _, e := range efforts {
+		if strings.EqualFold(strings.TrimSpace(e), strings.TrimSpace(target)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelInfo, error) {
@@ -190,6 +214,28 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 		return nil, err
 	}
 	_ = proc.Notify("initialized", map[string]any{})
+
+	// Prefer live `config/read` RPC (respects active profiles & overrides) when available,
+	// falling back to local `~/.codex/config.toml` defaults. Use a short sub-timeout so
+	// older Codex builds or mock CLIs that ignore `config/read` never stall `model/list`.
+	cfgCtx, cfgCancel := context.WithTimeout(pCtx, 1500*time.Millisecond)
+	if cfgResp, cfgErr := proc.Call(cfgCtx, "config/read", map[string]any{}); cfgErr == nil {
+		var cfgOut struct {
+			Config struct {
+				Model                string `json:"model"`
+				ModelReasoningEffort string `json:"model_reasoning_effort"`
+			} `json:"config"`
+		}
+		if json.Unmarshal(cfgResp.Result, &cfgOut) == nil {
+			if m := strings.TrimSpace(cfgOut.Config.Model); m != "" {
+				cfgModel = m
+			}
+			if e := strings.TrimSpace(cfgOut.Config.ModelReasoningEffort); e != "" {
+				cfgEffort = e
+			}
+		}
+	}
+	cfgCancel()
 
 	resp, err := proc.Call(pCtx, "model/list", map[string]any{"limit": 100})
 	if err != nil {
@@ -242,9 +288,12 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 		isDef := cfgModel != "" && strings.EqualFold(id, cfgModel)
 		if isDef {
 			hasDefault = true
-			if cfgEffort != "" {
-				defEff = cfgEffort
-			}
+		}
+		// Apply the user's configured Codex model_reasoning_effort (e.g. "xhigh") to both the
+		// default model and any other model supporting it so upstream "low" defaults in model/list
+		// never override the user's configured thinking depth.
+		if cfgEffort != "" && (isDef || containsEffort(efforts, cfgEffort)) {
+			defEff = cfgEffort
 		}
 		out = append(out, adapters.ModelInfo{
 			ID:                 id,
@@ -259,6 +308,9 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 	}
 	if !hasDefault && len(out) > 0 {
 		out[0].IsDefault = true
+		if cfgEffort != "" {
+			out[0].DefaultEffort = cfgEffort
+		}
 	}
 	return out, nil
 }

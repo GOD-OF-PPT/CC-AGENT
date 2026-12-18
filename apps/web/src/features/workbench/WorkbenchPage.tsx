@@ -475,6 +475,7 @@ export function WorkbenchPage({
   const [resumeEffort, setResumeEffort] = useState(EMERGENCY_BASELINES.codex.effort);
   const [resumePerm, setResumePerm] = useState<PermissionLevel>('auto_in_worktree');
   const resumeModelTouchedRef = useRef(false);
+  const resumeEffortTouchedRef = useRef(false);
 
   // External session live preview state (LRU cached + request sequence guarded + backward pagination)
   const [extPreview, setExtPreview] = useState<ExternalSessionPreviewResponse | null>(null);
@@ -721,26 +722,47 @@ export function WorkbenchPage({
     setDraftBaseBranch('');
   }, [draftProjectId]);
 
-  // Sync external resume model defaults from live catalog (or transcript detectedModel)
+  // Sync external resume model/effort defaults from detected transcript metadata first,
+  // falling back to live catalog defaults only when transcript metadata is unavailable.
   useEffect(() => {
     resumeModelTouchedRef.current = false;
+    resumeEffortTouchedRef.current = false;
     if (selectedExternal) {
       const resolved = resolveHarnessModels(
         modelCatalogs,
         selectedExternal.hostId,
         selectedExternal.harness,
+        selectedExternal.detectedModel ?? undefined,
       );
-      setResumeModel(resolved.defaultModel);
-      setResumeEffort(resolved.defaultEffort);
+      setResumeModel(selectedExternal.detectedModel || resolved.defaultModel);
+      setResumeEffort(selectedExternal.detectedEffort || resolved.defaultEffort);
     }
   }, [selectedExternal?.id, selectedExternal?.harness, selectedExternal?.hostId]);
 
   useEffect(() => {
-    const detModel = extPreview?.contextMeta?.detectedModel;
-    const detEffort = extPreview?.contextMeta?.detectedEffort;
-    if (detModel) setResumeModel(detModel);
-    if (detEffort) setResumeEffort(detEffort);
-  }, [extPreview?.item?.id, extPreview?.contextMeta?.detectedModel, extPreview?.contextMeta?.detectedEffort]);
+    if (!selectedExternal) return;
+    if (selectedExternal.detectedModel && !resumeModelTouchedRef.current) {
+      setResumeModel(selectedExternal.detectedModel);
+    }
+    if (selectedExternal.detectedEffort && !resumeEffortTouchedRef.current) {
+      setResumeEffort(selectedExternal.detectedEffort);
+    }
+  }, [selectedExternal?.id, selectedExternal?.detectedModel, selectedExternal?.detectedEffort]);
+
+  useEffect(() => {
+    if (!selectedExternal || extPreview?.item?.id !== selectedExternal.id) return;
+    const detModel = extPreview?.contextMeta?.detectedModel || extPreview?.item?.detectedModel;
+    const detEffort = extPreview?.contextMeta?.detectedEffort || extPreview?.item?.detectedEffort;
+    if (detModel && !resumeModelTouchedRef.current) setResumeModel(detModel);
+    if (detEffort && !resumeEffortTouchedRef.current) setResumeEffort(detEffort);
+  }, [
+    selectedExternal?.id,
+    extPreview?.item?.id,
+    extPreview?.item?.detectedModel,
+    extPreview?.item?.detectedEffort,
+    extPreview?.contextMeta?.detectedModel,
+    extPreview?.contextMeta?.detectedEffort,
+  ]);
 
   // Close Lightbox on Esc
   useEffect(() => {
@@ -1424,14 +1446,18 @@ export function WorkbenchPage({
         const shouldSendExplicitModel =
           isCrossHarness ||
           resumeModelTouchedRef.current ||
-          Boolean(extPreview?.contextMeta?.detectedModel) ||
+          Boolean(extPreview?.contextMeta?.detectedModel || selectedExternal.detectedModel) ||
           resolvedResumeCatalog.source === 'live_rpc';
+        const shouldSendExplicitEffort =
+          isCrossHarness ||
+          resumeEffortTouchedRef.current ||
+          Boolean(extPreview?.contextMeta?.detectedEffort || selectedExternal.detectedEffort);
         const chosenModel = isCrossHarness
           ? (opts.targetModel || resolvedResumeCatalog.defaultModel || undefined)
           : (shouldSendExplicitModel ? resumeModel : undefined);
         const chosenEffort = isCrossHarness
           ? (opts.targetEffort || resolvedResumeCatalog.defaultEffort || undefined)
-          : resumeEffort;
+          : (shouldSendExplicitEffort ? resumeEffort : undefined);
         await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
           initialPrompt: finalPrompt || undefined,
           ...(isCrossHarness ? { targetHarness: effectiveTargetHarness } : {}),
@@ -1735,12 +1761,15 @@ export function WorkbenchPage({
           );
           const shouldSendExplicitModel =
             resumeModelTouchedRef.current ||
-            Boolean(extPreview?.contextMeta?.detectedModel) ||
+            Boolean(extPreview?.contextMeta?.detectedModel || selectedExternal.detectedModel) ||
             resolvedResumeCatalog.source === 'live_rpc';
+          const shouldSendExplicitEffort =
+            resumeEffortTouchedRef.current ||
+            Boolean(extPreview?.contextMeta?.detectedEffort || selectedExternal.detectedEffort);
           await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
             initialPrompt: trimmed,
             model: shouldSendExplicitModel ? resumeModel : undefined,
-            effort: resumeEffort,
+            effort: shouldSendExplicitEffort ? resumeEffort : undefined,
             permissionLevel: resumePerm,
           });
           showTransientNotice('已发送回答并原地续聊');
@@ -2175,12 +2204,15 @@ export function WorkbenchPage({
           );
           const shouldSendExplicitModel =
             resumeModelTouchedRef.current ||
-            Boolean(extPreview?.contextMeta?.detectedModel) ||
+            Boolean(extPreview?.contextMeta?.detectedModel || selectedExternal.detectedModel) ||
             resolvedResumeCatalog.source === 'live_rpc';
+          const shouldSendExplicitEffort =
+            resumeEffortTouchedRef.current ||
+            Boolean(extPreview?.contextMeta?.detectedEffort || selectedExternal.detectedEffort);
           await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
             initialPrompt: wireText,
             model: shouldSendExplicitModel ? resumeModel : undefined,
-            effort: resumeEffort,
+            effort: shouldSendExplicitEffort ? resumeEffort : undefined,
             permissionLevel: resumePerm,
           });
           showTransientNotice('已提交提问回答并接管续聊');
@@ -4031,7 +4063,10 @@ export function WorkbenchPage({
             } else if (composerMode === 'external') {
               resumeModelTouchedRef.current = true;
               setResumeModel(nextModel);
-              if (nextEffort) setResumeEffort(nextEffort);
+              if (nextEffort) {
+                resumeEffortTouchedRef.current = true;
+                setResumeEffort(nextEffort);
+              }
             } else {
               setDraftModel(nextModel);
               if (nextEffort) setDraftEffort(nextEffort);
@@ -4041,6 +4076,7 @@ export function WorkbenchPage({
             if (composerMode === 'task') {
               void handleLiveTaskSettingPatch({ effort: nextEffort });
             } else if (composerMode === 'external') {
+              resumeEffortTouchedRef.current = true;
               setResumeEffort(nextEffort);
             } else {
               setDraftEffort(nextEffort);

@@ -377,7 +377,7 @@ export function ModelPicker({
     ) {
       return effectiveEffort;
     }
-    return meta?.defaultEffort || efforts[0] || browsedCatalog.defaultEffort;
+    return meta?.defaultEffort || browsedCatalog.defaultEffort || efforts[0];
   }
 
   function emitSelect(harness: HarnessKind, modelId: string, effort: string, channelId?: string | null) {

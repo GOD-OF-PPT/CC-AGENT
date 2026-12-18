@@ -67,6 +67,7 @@ import {
   inspectTranscriptLiveState,
   isEmptyAntigravityProbeSession,
   isEmptyDroidProbeSession,
+  mergeExternalContextMeta,
   parseExternalTranscript,
   redactSecrets,
   sanitizeCachedMessages,
@@ -84,6 +85,7 @@ export {
   inspectTranscriptLiveState,
   isEmptyAntigravityProbeSession,
   isEmptyDroidProbeSession,
+  mergeExternalContextMeta,
   parseExternalTranscript,
   redactSecrets,
   sanitizeCachedMessages,
@@ -1183,10 +1185,7 @@ export class ExternalSessionService {
             if (!parsed.inferredCwd && headMeta.inferredCwd) {
               parsed.inferredCwd = headMeta.inferredCwd;
             }
-            parsed.contextMeta = {
-              ...headMeta.contextMeta,
-              ...parsed.contextMeta,
-            };
+            parsed.contextMeta = mergeExternalContextMeta(headMeta.contextMeta, parsed.contextMeta);
           }
 
           const liveState = inspectTranscriptLiveState(ext.harness, contentStr);
@@ -2000,7 +1999,10 @@ export class ExternalSessionService {
               ...(wantFull
                 ? {
                     parserVersion: TRANSCRIPT_PARSER_VERSION,
-                    contextMeta: parsed.contextMeta,
+                    contextMeta: mergeExternalContextMeta(
+                      summary.contextMeta as ExternalContextMeta | undefined,
+                      parsed.contextMeta,
+                    ),
                     lastMessages: cachedMessages ?? [],
                   }
                 : {}),
@@ -2368,6 +2370,8 @@ export class ExternalSessionService {
       activeWriting: boolean;
       takenOverTaskId: string | null;
       snippet: string | null;
+      detectedModel: string | null;
+      detectedEffort: string | null;
       syncedAt: string;
     };
     projectId: string | null;
@@ -2431,6 +2435,14 @@ export class ExternalSessionService {
       takenOverTaskId:
         typeof summary.takenOverTaskId === 'string' ? String(summary.takenOverTaskId) : null,
       snippet: typeof summary.snippet === 'string' ? String(summary.snippet) : null,
+      detectedModel:
+        typeof contextMeta.detectedModel === 'string' && contextMeta.detectedModel.trim()
+          ? contextMeta.detectedModel.trim()
+          : null,
+      detectedEffort:
+        typeof contextMeta.detectedEffort === 'string' && contextMeta.detectedEffort.trim()
+          ? contextMeta.detectedEffort.trim()
+          : null,
       syncedAt: ext.syncedAt instanceof Date ? ext.syncedAt.toISOString() : String(ext.syncedAt),
     });
 
@@ -2439,7 +2451,7 @@ export class ExternalSessionService {
       if (isStaleParser || offlineMessages.some((m) => m.role === 'system')) {
         const cleaned = sanitizeCachedMessages(offlineMessages);
         offlineMessages = cleaned.messages;
-        contextMeta = { ...contextMeta, ...cleaned.contextMeta };
+        contextMeta = mergeExternalContextMeta(contextMeta, cleaned.contextMeta);
       }
       const paged = await this.loadOlderMessagesByCursor(
         ext,
@@ -2517,7 +2529,7 @@ export class ExternalSessionService {
           totalMessages = activeChunk.messages.length;
         }
 
-        contextMeta = parsed.contextMeta;
+        contextMeta = mergeExternalContextMeta(contextMeta, parsed.contextMeta);
         const nextTitle =
           isGenericExternalTitle(currentTitle) && parsed.inferredTitle
             ? parsed.inferredTitle
@@ -2583,7 +2595,7 @@ export class ExternalSessionService {
       if (isStaleParser || messages.some((m) => m.role === 'system')) {
         const cleaned = sanitizeCachedMessages(messages);
         messages = cleaned.messages;
-        contextMeta = { ...contextMeta, ...cleaned.contextMeta };
+        contextMeta = mergeExternalContextMeta(contextMeta, cleaned.contextMeta);
       }
       totalMessages = messages.length;
       if (messages.length > limit) {
@@ -3854,6 +3866,10 @@ export function createExternalSessionRoutes(
           summaryTakenOver ??
           managedTaskByExtKey.get(`${r.hostId}::${r.harness}::${r.externalId.trim().toLowerCase()}`) ??
           null;
+        const ctxMeta =
+          summary.contextMeta && typeof summary.contextMeta === 'object'
+            ? (summary.contextMeta as ExternalContextMeta)
+            : null;
         return {
           id: r.id,
           hostId: r.hostId,
@@ -3865,6 +3881,14 @@ export function createExternalSessionRoutes(
           activeWriting: extService.isHostOnline(r.hostId) && Boolean(r.activeWriting),
           takenOverTaskId,
           snippet: typeof summary.snippet === 'string' ? String(summary.snippet) : null,
+          detectedModel:
+            typeof ctxMeta?.detectedModel === 'string' && ctxMeta.detectedModel.trim()
+              ? ctxMeta.detectedModel.trim()
+              : null,
+          detectedEffort:
+            typeof ctxMeta?.detectedEffort === 'string' && ctxMeta.detectedEffort.trim()
+              ? ctxMeta.detectedEffort.trim()
+              : null,
           syncedAt: r.syncedAt instanceof Date ? r.syncedAt.toISOString() : String(r.syncedAt),
         };
       }),

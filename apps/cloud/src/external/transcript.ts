@@ -33,6 +33,35 @@ export interface ExternalContextMeta {
   agentNickname?: string;
 }
 
+/**
+ * Merges two ExternalContextMeta snapshots while preserving previously detected non-empty
+ * metadata whenever a newer tail slice omits opening/turn_context records.
+ */
+export function mergeExternalContextMeta(
+  prev?: ExternalContextMeta | null,
+  next?: ExternalContextMeta | null,
+): ExternalContextMeta {
+  const out: ExternalContextMeta = { ...(prev ?? {}) };
+  if (!next) return out;
+  if (next.hasAgentsMd) out.hasAgentsMd = true;
+  if (next.hasClaudeMd) out.hasClaudeMd = true;
+  if (typeof next.shell === 'string' && next.shell.trim()) out.shell = next.shell.trim();
+  if (typeof next.detectedModel === 'string' && next.detectedModel.trim()) {
+    out.detectedModel = next.detectedModel.trim();
+  }
+  if (typeof next.detectedEffort === 'string' && next.detectedEffort.trim()) {
+    out.detectedEffort = next.detectedEffort.trim();
+  }
+  if (next.isSubagent) out.isSubagent = true;
+  if (typeof next.parentThreadId === 'string' && next.parentThreadId.trim()) {
+    out.parentThreadId = next.parentThreadId.trim();
+  }
+  if (typeof next.agentNickname === 'string' && next.agentNickname.trim()) {
+    out.agentNickname = next.agentNickname.trim();
+  }
+  return out;
+}
+
 const CODEX_SUBAGENT_SOURCE_STRINGS = new Set([
   'subagent',
   'sub_agent',
@@ -2170,16 +2199,32 @@ export function parseExternalTranscript(
     if (type === 'turn_context' && obj.payload && typeof obj.payload === 'object') {
       const payload = obj.payload as Record<string, unknown>;
       if (typeof payload.cwd === 'string') setCwd(payload.cwd);
-      if (typeof payload.model === 'string' && payload.model.trim()) {
-        contextMeta.detectedModel = payload.model.trim();
+      const collabSettings =
+        payload.collaboration_mode &&
+        typeof payload.collaboration_mode === 'object' &&
+        (payload.collaboration_mode as Record<string, unknown>).settings &&
+        typeof (payload.collaboration_mode as Record<string, unknown>).settings === 'object'
+          ? ((payload.collaboration_mode as Record<string, unknown>).settings as Record<string, unknown>)
+          : null;
+      const mdl =
+        (typeof payload.model === 'string' && payload.model.trim()) ||
+        (typeof collabSettings?.model === 'string' && collabSettings.model.trim()) ||
+        '';
+      if (mdl) {
+        contextMeta.detectedModel = mdl;
       }
+      const reasoningObj =
+        payload.reasoning && typeof payload.reasoning === 'object'
+          ? (payload.reasoning as Record<string, unknown>)
+          : null;
       const eff =
-        typeof payload.effort === 'string'
-          ? payload.effort
-          : typeof payload.reasoning_effort === 'string'
-            ? payload.reasoning_effort
-            : '';
-      if (eff.trim()) contextMeta.detectedEffort = eff.trim();
+        (typeof payload.effort === 'string' && payload.effort.trim()) ||
+        (typeof payload.reasoning_effort === 'string' && payload.reasoning_effort.trim()) ||
+        (typeof collabSettings?.reasoning_effort === 'string' && collabSettings.reasoning_effort.trim()) ||
+        (typeof collabSettings?.effort === 'string' && collabSettings.effort.trim()) ||
+        (typeof reasoningObj?.effort === 'string' && reasoningObj.effort.trim()) ||
+        '';
+      if (eff) contextMeta.detectedEffort = eff;
       return;
     }
 

@@ -1189,7 +1189,7 @@ func ReadTranscript(cmd protocol.ExternalReadCommand) (map[string]any, error) {
 		truncated = hasMoreBefore
 
 		if hasMoreBefore {
-			headCap := int64(128 * 1024)
+			headCap := int64(256 * 1024)
 			if headCap > startOffset {
 				headCap = startOffset
 			}
@@ -1201,6 +1201,18 @@ func ReadTranscript(cmd protocol.ExternalReadCommand) (map[string]any, error) {
 					headSlice = headSlice[:idx+1]
 				}
 				headContent = string(headSlice)
+			}
+			// On large Codex rollout JSONLs (>1.5MB), the latest turn's tool output can push the
+			// most recent `turn_context` line out of the tail window, while opening instructions
+			// (~180KB+) can push the first `turn_context` out of small head slices. Scan backward
+			// locally for the latest `turn_context` line (~1KB) so Cloud always gets exact model/effort.
+			if !containsTurnContextLine(content) {
+				if latestTC := findLatestTurnContextLine(f, startOffset); latestTC != "" {
+					if headContent != "" && !strings.HasSuffix(headContent, "\n") {
+						headContent += "\n"
+					}
+					headContent += latestTC + "\n"
+				}
 			}
 		}
 	} else {
@@ -1297,4 +1309,69 @@ func readJSONLBackwardWindow(f *os.File, fileSize, endOffset, windowBytes int64)
 	}
 
 	return nil, rawStart, nil
+}
+
+func containsTurnContextLine(content string) bool {
+	return strings.Contains(content, `"type":"turn_context"`) ||
+		strings.Contains(content, `"type": "turn_context"`)
+}
+
+// findLatestTurnContextLine scans backwards from beforeOffset (up to 16 MiB) in a Codex
+// rollout JSONL file to locate the most recent `turn_context` JSON line so model &
+// reasoning effort are preserved even when the latest turn's tool output exceeds the
+// 1.5 MiB tail read window.
+func findLatestTurnContextLine(f *os.File, beforeOffset int64) string {
+	if beforeOffset <= 0 {
+		return ""
+	}
+	const (
+		stepBytes int64 = 512 * 1024
+		maxScan   int64 = 16 * 1024 * 1024
+	)
+	minOffset := beforeOffset - maxScan
+	if minOffset < 0 {
+		minOffset = 0
+	}
+	cursor := beforeOffset
+	for cursor > minOffset {
+		winStart := cursor - stepBytes
+		if winStart < minOffset {
+			winStart = minOffset
+		}
+		readLen := int(cursor - winStart)
+		buf := make([]byte, readLen)
+		n, err := f.ReadAt(buf, winStart)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return ""
+		}
+		chunk := buf[:n]
+		// Align to full lines when winStart > 0 so we don't parse a truncated leading fragment.
+		if winStart > 0 {
+			if nl := bytes.IndexByte(chunk, '\n'); nl >= 0 && nl+1 < len(chunk) {
+				chunk = chunk[nl+1:]
+				winStart += int64(nl + 1)
+			}
+		}
+		lines := bytes.Split(chunk, []byte("\n"))
+		for i := len(lines) - 1; i >= 0; i-- {
+			line := bytes.TrimSpace(lines[i])
+			if len(line) == 0 || line[0] != '{' || len(line) > 128*1024 {
+				continue
+			}
+			if !bytes.Contains(line, []byte(`"turn_context"`)) {
+				continue
+			}
+			var probe struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(line, &probe) == nil && probe.Type == "turn_context" {
+				return string(line)
+			}
+		}
+		if winStart == cursor {
+			break
+		}
+		cursor = winStart
+	}
+	return ""
 }

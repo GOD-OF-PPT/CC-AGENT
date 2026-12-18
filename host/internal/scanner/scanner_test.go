@@ -545,3 +545,45 @@ func TestScanAntigravityFiltersEmptyUntitledProbesAndSidecars(t *testing.T) {
 		t.Fatalf("expected running Antigravity session to have ActiveWriting=true")
 	}
 }
+
+func TestReadTranscriptRecoversLatestTurnContextOutsideTailAndHead(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CC_SCAN_HOME", home)
+	dayDir := filepath.Join(home, ".codex", "sessions", "2026", "12", "18")
+	if err := os.MkdirAll(dayDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extID := "01a28000-1111-7222-8333-dddddddddddd"
+	rolloutPath := filepath.Join(dayDir, "rollout-2026-12-18T08-00-00-"+extID+".jsonl")
+
+	// Build a large Codex JSONL where:
+	// - Opening instructions exceed 256KB headCap
+	// - An older turn_context has effort="low", a newer turn_context sits 2MB before EOF with effort="xhigh"
+	// - The final 2MB of tool outputs contain NO turn_context lines
+	var sb strings.Builder
+	sb.WriteString(`{"type":"session_meta","payload":{"id":"` + extID + `","cwd":"/tmp/demo"}}` + "\n")
+	sb.WriteString(`{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"` + strings.Repeat("D", 280*1024) + `"}]}}` + "\n")
+	sb.WriteString(`{"type":"turn_context","payload":{"model":"gpt-6.1-sol","effort":"low"}}` + "\n")
+	sb.WriteString(`{"type":"turn_context","payload":{"model":"gpt-6.2-sol","effort":"xhigh"}}` + "\n")
+	chunkPad := strings.Repeat("T", 64*1024)
+	for i := 0; i < 36; i++ {
+		sb.WriteString(`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"` + chunkPad + `"}]}}` + "\n")
+	}
+	if err := os.WriteFile(rolloutPath, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ReadTranscript(protocol.ExternalReadCommand{
+		Harness:    protocol.HarnessKindCodex,
+		ExternalId: extID,
+		FilePath:   rolloutPath,
+		MaxBytes:   256 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("ReadTranscript failed: %v", err)
+	}
+	headContent, _ := res["headContent"].(string)
+	if !strings.Contains(headContent, `"effort":"xhigh"`) || !strings.Contains(headContent, `"model":"gpt-6.2-sol"`) {
+		t.Fatalf("expected backward turn_context rescue to append latest xhigh turn_context to headContent, got len=%d tail=%q", len(headContent), headContent[max(0, len(headContent)-300):])
+	}
+}
