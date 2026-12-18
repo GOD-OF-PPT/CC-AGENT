@@ -133,15 +133,41 @@ func startMCPReadyWatcher(
 	return ch
 }
 
-// buildACPMCPServers constructs the ACP stdio `mcpServers` array for `session/new` and `session/load`.
-func buildACPMCPServers(mcp *adapters.SessionMCPConfig, readyFile string) []any {
-	if mcp == nil || strings.TrimSpace(mcp.Command) == "" {
-		return []any{}
-	}
+// buildSingleACPMCPServer serializes one SessionMCPConfig into an ACP mcpServers entry.
+func buildSingleACPMCPServer(mcp adapters.SessionMCPConfig, readyFile string) map[string]any {
 	name := strings.TrimSpace(mcp.ServerName)
 	if name == "" {
 		name = "cc_agent"
 	}
+	transport := strings.ToLower(strings.TrimSpace(mcp.Transport))
+	if transport == "http" || transport == "sse" || (strings.TrimSpace(mcp.Command) == "" && strings.TrimSpace(mcp.URL) != "") {
+		if transport != "sse" {
+			transport = "http"
+		}
+		headerList := make([]map[string]string, 0, len(mcp.Headers))
+		if len(mcp.Headers) > 0 {
+			keys := make([]string, 0, len(mcp.Headers))
+			for k := range mcp.Headers {
+				if strings.TrimSpace(k) != "" {
+					keys = append(keys, k)
+				}
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				headerList = append(headerList, map[string]string{
+					"name":  k,
+					"value": mcp.Headers[k],
+				})
+			}
+		}
+		return map[string]any{
+			"name":    name,
+			"type":    transport,
+			"url":     strings.TrimSpace(mcp.URL),
+			"headers": headerList,
+		}
+	}
+
 	mergedEnv := make(map[string]string, len(mcp.Env)+1)
 	for k, v := range mcp.Env {
 		if strings.TrimSpace(k) != "" {
@@ -170,14 +196,38 @@ func buildACPMCPServers(mcp *adapters.SessionMCPConfig, readyFile string) []any 
 	if args == nil {
 		args = []string{}
 	}
-	return []any{
-		map[string]any{
-			"name":    name,
-			"command": mcp.Command,
-			"args":    args,
-			"env":     envList,
-		},
+	return map[string]any{
+		"name":    name,
+		"command": mcp.Command,
+		"args":    args,
+		"env":     envList,
 	}
+}
+
+// buildACPMCPServers constructs the ACP `mcpServers` array for `session/new` and `session/load`,
+// placing `cc_agent` first followed by any session-bridged user MCP servers.
+func buildACPMCPServers(mcp *adapters.SessionMCPConfig, extras []adapters.SessionMCPConfig, readyFile string) []any {
+	out := make([]any, 0, 1+len(extras))
+	seen := make(map[string]bool, 1+len(extras))
+	if mcp != nil && (strings.TrimSpace(mcp.Command) != "" || strings.TrimSpace(mcp.URL) != "") {
+		entry := buildSingleACPMCPServer(*mcp, readyFile)
+		if n, ok := entry["name"].(string); ok {
+			seen[strings.ToLower(n)] = true
+		}
+		out = append(out, entry)
+	}
+	for _, ex := range extras {
+		if strings.TrimSpace(ex.Command) == "" && strings.TrimSpace(ex.URL) == "" {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(ex.ServerName))
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, buildSingleACPMCPServer(ex, ""))
+	}
+	return out
 }
 
 // StartSession launches a pure-Go ACP JSON-RPC 2.0 client (D36: zero Python sidecar)
@@ -251,7 +301,8 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 	if !cfg.SyncMCPConnect && params.MCP != nil && strings.TrimSpace(params.MCP.Command) != "" {
 		readyFile = allocateMCPReadyFile(params.SessionID)
 	}
-	mcpServers := buildACPMCPServers(params.MCP, readyFile)
+	mcpServers := buildACPMCPServers(params.MCP, params.ExtraMCPs, readyFile)
+	primaryOnlyMCPs := buildACPMCPServers(params.MCP, nil, readyFile)
 	mcpAttached := len(mcpServers) > 0
 	var sessionConfigOptions []ConfigOption
 
@@ -269,6 +320,11 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		resp, err := proc.Call(initCtx, resumeMethod, loadParams)
 		if err != nil && resumeMethod == "session/load" && isACPMethodNotFoundErr(err) {
 			resumeMethod = "session/resume"
+			resp, err = proc.Call(initCtx, resumeMethod, loadParams)
+		}
+		if err != nil && len(params.ExtraMCPs) > 0 && len(primaryOnlyMCPs) > 0 {
+			// Preserve cc_agent bridge even if a bridged third-party MCP server is rejected by ACP.
+			loadParams["mcpServers"] = primaryOnlyMCPs
 			resp, err = proc.Call(initCtx, resumeMethod, loadParams)
 		}
 		if err != nil && len(mcpServers) > 0 {
@@ -299,6 +355,11 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 			newParams["model"] = s.model
 		}
 		resp, err := proc.Call(initCtx, "session/new", newParams)
+		if err != nil && len(params.ExtraMCPs) > 0 && len(primaryOnlyMCPs) > 0 {
+			// Preserve cc_agent bridge even if a bridged third-party MCP server is rejected by ACP.
+			newParams["mcpServers"] = primaryOnlyMCPs
+			resp, err = proc.Call(initCtx, "session/new", newParams)
+		}
 		if err != nil && len(mcpServers) > 0 {
 			mcpAttached = false
 			newParams["mcpServers"] = []any{}
@@ -707,7 +768,8 @@ func (s *Session) reloadForModelLocked() error {
 	if !s.cfg.SyncMCPConnect && s.params.MCP != nil && strings.TrimSpace(s.params.MCP.Command) != "" {
 		reloadReadyFile = allocateMCPReadyFile(s.params.SessionID)
 	}
-	reloadMCP := buildACPMCPServers(s.params.MCP, reloadReadyFile)
+	reloadMCP := buildACPMCPServers(s.params.MCP, s.params.ExtraMCPs, reloadReadyFile)
+	reloadPrimaryOnly := buildACPMCPServers(s.params.MCP, nil, reloadReadyFile)
 	reloadMCPAttached := len(reloadMCP) > 0
 	loadParams := map[string]any{
 		"sessionId":  s.acpSessionID,
@@ -724,6 +786,10 @@ func (s *Session) reloadForModelLocked() error {
 	loadResp, err := nextProc.Call(initCtx, resumeMethod, loadParams)
 	if err != nil && resumeMethod == "session/load" && isACPMethodNotFoundErr(err) {
 		resumeMethod = "session/resume"
+		loadResp, err = nextProc.Call(initCtx, resumeMethod, loadParams)
+	}
+	if err != nil && len(s.params.ExtraMCPs) > 0 && len(reloadPrimaryOnly) > 0 {
+		loadParams["mcpServers"] = reloadPrimaryOnly
 		loadResp, err = nextProc.Call(initCtx, resumeMethod, loadParams)
 	}
 	if err != nil && len(reloadMCP) > 0 {

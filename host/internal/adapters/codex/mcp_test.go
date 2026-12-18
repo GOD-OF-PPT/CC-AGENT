@@ -25,11 +25,30 @@ func TestApplyCodexMCPConfigKeepsSecretsOutOfCLIArgs(t *testing.T) {
 	}
 
 	env := rpc.EnvOverrides{}
-	args := applyCodexMCPConfig(mcpCfg, []string{"app-server"}, &env)
+	args := applyCodexMCPConfig(mcpCfg, []adapters.SessionMCPConfig{
+		{
+			ServerName: "tuilan_db",
+			Transport:  "stdio",
+			Command:    "npx",
+			Args:       []string{"-y", "tuilan-mcp"},
+			Env:        map[string]string{"TUILAN_TOKEN": "tok_extra_secret"},
+		},
+		{
+			ServerName: "docs_http",
+			Transport:  "http",
+			URL:        "https://docs.example.com/mcp",
+		},
+	}, []string{"app-server"}, &env)
 	joined := strings.Join(args, " ")
 
-	if strings.Contains(joined, secret) {
+	if strings.Contains(joined, secret) || strings.Contains(joined, "tok_extra_secret") {
 		t.Fatalf("secret device token leaked into codex CLI args: %s", joined)
+	}
+	if !strings.Contains(joined, `mcp_servers.tuilan_db.command='npx'`) || !strings.Contains(joined, `mcp_servers.docs_http.url='https://docs.example.com/mcp'`) {
+		t.Fatalf("missing bridged extra MCPs in codex args: %s", joined)
+	}
+	if env.Set["TUILAN_TOKEN"] != "tok_extra_secret" {
+		t.Fatalf("expected bridged MCP env var on EnvOverrides.Set, got: %+v", env.Set)
 	}
 	if strings.Contains(joined, `"`) {
 		t.Fatalf("expected TOML literal single-quoted overrides with zero double quotes for Windows cmd safety, got: %s", joined)
@@ -121,5 +140,21 @@ func TestHandleApprovalRPCMcpServerElicitation(t *testing.T) {
 	respMap, ok := res.(map[string]any)
 	if !ok || respMap["action"] != "decline" || respMap["content"] != nil {
 		t.Fatalf("expected action=decline content=nil for third-party MCP in read_only, got %#v", res)
+	}
+}
+
+func TestBuildCodexForkParamsPreservesHistory(t *testing.T) {
+	withFlag := buildCodexForkParams("thr_abc", "/repo/wt", "on-request", "workspace-write", "gpt-6.2-sol", true)
+	val, exists := withFlag["excludeTurns"]
+	if !exists {
+		t.Fatalf("expected excludeTurns field to be set")
+	}
+	if b, ok := val.(bool); !ok || b {
+		t.Fatalf("excludeTurns MUST be false when forking a locked desktop thread so prior turns are preserved, got %#v", val)
+	}
+
+	withoutFlag := buildCodexForkParams("thr_abc", "/repo/wt", "on-request", "workspace-write", "gpt-6.2-sol", false)
+	if _, exists := withoutFlag["excludeTurns"]; exists {
+		t.Fatalf("expected fallback fork params to omit excludeTurns")
 	}
 }

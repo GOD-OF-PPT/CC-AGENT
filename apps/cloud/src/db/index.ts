@@ -482,6 +482,10 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `ALTER TABLE executor_switches ADD COLUMN IF NOT EXISTS from_channel_id TEXT;`,
   `ALTER TABLE executor_switches ADD COLUMN IF NOT EXISTS to_channel_id TEXT;`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_channel_id ON sessions(channel_id);`,
+  // Cross-harness lossless thread anchors, staged standby switch & collaboration mode continuity
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS harness_anchors_json JSONB NOT NULL DEFAULT '{}'::jsonb;`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS staged_switch_json JSONB;`,
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS collaboration_mode TEXT NOT NULL DEFAULT 'default';`,
 ];
 
 export async function createDb(databaseUrl = process.env.DATABASE_URL): Promise<DbHandle> {

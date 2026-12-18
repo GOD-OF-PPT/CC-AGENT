@@ -33,7 +33,7 @@ export type ApprovalDecisionKind = (typeof APPROVAL_DECISION_KINDS)[number];
 export const UNIFIED_EVENT_TYPES = ["message","reasoning","tool_call","tool_result","approval_request","file_change","usage","rate_limit","error","status"] as const;
 export type UnifiedEventType = (typeof UNIFIED_EVENT_TYPES)[number];
 
-export const WS_FRAME_TYPES = ["host.hello","cloud.welcome","host.heartbeat","host.event","cloud.ack","pty.open","pty.input","pty.resize","pty.close","pty.output","git.worktree.create","git.worktree.diff","git.worktree.files","git.worktree.search_files","git.worktree.read_file","git.worktree.finish","git.write_handoff","git.artifact.read","git.artifact.write","git.agents_md.preview_sync","git.agents_md.apply_sync","git.checkpoint.capture","git.checkpoint.diff","git.checkpoint.rewind","git.worktree.inspect_config","git.worktree.approve_setup","git.branches.list","git.response","session.start","session.send","session.steer","session.interrupt","session.close","session.approve","session.set_model","session.set_permission","session.response","quota.poll","quota.report","models.poll","models.report","skills.poll","skills.report","external.scan","external.check_lock","external.read","external.report","gh.repos.list","gh.repo.clone","gh.pr.create","gh.issues.list","gh.prs.list","gh.pr.comments","gh.response","mcp.call","mcp.response","client.subscribe","command.output.delta","command.output.subscribe","command.output.unsubscribe","host.status","host.stop","host.stop.response","task.updated","thread.queue.updated","thread.checkpoint.created","worktree.setup.progress","approval.updated","channel.probe","channel.probe.report","channels.updated","error"] as const;
+export const WS_FRAME_TYPES = ["host.hello","cloud.welcome","host.heartbeat","host.event","cloud.ack","pty.open","pty.input","pty.resize","pty.close","pty.output","git.worktree.create","git.worktree.diff","git.worktree.files","git.worktree.search_files","git.worktree.read_file","git.worktree.finish","git.write_handoff","git.artifact.read","git.artifact.write","git.agents_md.preview_sync","git.agents_md.apply_sync","git.checkpoint.capture","git.checkpoint.diff","git.checkpoint.rewind","git.worktree.inspect_config","git.worktree.approve_setup","git.branches.list","git.workspace.snapshot","git.response","session.start","session.send","session.steer","session.interrupt","session.close","session.approve","session.set_model","session.set_permission","session.response","quota.poll","quota.report","models.poll","models.report","skills.poll","skills.report","capabilities.inspect","capabilities.report","external.scan","external.check_lock","external.read","external.report","gh.repos.list","gh.repo.clone","gh.pr.create","gh.issues.list","gh.prs.list","gh.pr.comments","gh.response","mcp.call","mcp.response","client.subscribe","command.output.delta","command.output.subscribe","command.output.unsubscribe","host.status","host.stop","host.stop.response","task.updated","thread.queue.updated","thread.checkpoint.created","worktree.setup.progress","approval.updated","channel.probe","channel.probe.report","channels.updated","error"] as const;
 export type WSFrameType = (typeof WS_FRAME_TYPES)[number];
 
 /** Explicit per-harness capabilities declared by cc-host so UI and orchestrator read capabilities instead of harness names. */
@@ -291,6 +291,8 @@ export interface SessionStartCommand {
   attachments?: AttachmentPayload[];
   collaborationMode?: string;
   channel?: RuntimeChannelConfig;
+  bridgeMcpNames?: string[];
+  bridgeSkillSlugs?: string[];
 }
 
 /** Send a user turn to an active session. */
@@ -786,4 +788,80 @@ export interface ChannelProbeReportPayload {
   inferencePreview?: string;
   normalizedBaseUrl?: string;
   error?: string;
+}
+
+/** Metadata-only local MCP server capability entry discovered across harness configs (zero secret values). */
+export interface MCPServerCapabilityEntry {
+  name: string;
+  transport: string;
+  configuredIn: string[];
+  commandBase?: string;
+  urlHost?: string;
+  requiredEnvKeys?: string[];
+  missingEnvKeys?: string[];
+  isProjectScoped?: boolean;
+  portable: boolean;
+  nonPortableReason?: string;
+}
+
+/** Cross-harness visibility metadata for a discovered local SKILL.md entry. */
+export interface SkillCapabilityEntry {
+  slug: string;
+  trigger: string;
+  name: string;
+  description: string;
+  source: string;
+  nativeHarnesses: string[];
+  filePath?: string;
+  portable: boolean;
+}
+
+/** Enabled harness plugin metadata indicating cross-harness portability. */
+export interface PluginCapabilityEntry {
+  id: string;
+  name: string;
+  harness: string;
+  enabled: boolean;
+  portable: boolean;
+  nonPortableReason?: string;
+}
+
+/** Project instruction/rule file discovered in a worktree and the harnesses that natively load it. */
+export interface RuleFileEntry {
+  fileName: string;
+  relPath: string;
+  nativeHarnesses: string[];
+}
+
+/** Request Host to inspect MCP servers, skills, plugins, and rule files across harnesses. */
+export interface CapabilitiesInspectCommand {
+  worktreePath?: string;
+}
+
+/** Cross-harness capability parity report returned by Host (zero secret values). */
+export interface CapabilitiesReportPayload {
+  hostId?: string;
+  worktreePath?: string;
+  mcpServers: MCPServerCapabilityEntry[];
+  skills: SkillCapabilityEntry[];
+  plugins: PluginCapabilityEntry[];
+  ruleFiles: RuleFileEntry[];
+}
+
+/** Fast file digest entry in a workspace snapshot for delta reconciliation across harness switches. */
+export interface WorkspaceFileDigest {
+  path: string;
+  status: string;
+  digest: string;
+}
+
+/** Request Host to capture HEAD SHA and dirty/untracked file digests inside a worktree. */
+export interface WorkspaceSnapshotCommand {
+  worktreePath: string;
+}
+
+/** Point-in-time workspace fingerprint excluding .agents/task/ for cross-harness delta reconciliation. */
+export interface WorkspaceSnapshotPayload {
+  headSha: string;
+  dirtyFiles: WorkspaceFileDigest[];
 }

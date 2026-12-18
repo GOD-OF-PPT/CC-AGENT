@@ -15,7 +15,7 @@ import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../comp
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 
-const LATEST_HOST_VERSION = '0.4.13';
+const LATEST_HOST_VERSION = '0.4.14';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
   return h.os.toLowerCase().includes('win')
@@ -382,7 +382,7 @@ export function SettingsPage({
                   {needsUpgrade && (
                     <div className="cc-host-upgrade-banner">
                       <span className="cc-host-upgrade-text">
-                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（修复 Codex `config/read` 推理强度继承与超大外部会话 `turn_context` 逆向扫描，解决 `xhigh` 误显为 `low` 的问题）
+                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（支持跨 Harness 切换环境预检、MCP/Skill 会话态零污染自动桥接、往返原生线程无损恢复与离线磁盘变更对账）
                       </span>
                       <Button
                         type="button"

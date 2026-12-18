@@ -36,6 +36,9 @@ if (mode === 'codex') {
   runClaude();
 } else if (mode === 'droid' && cliArgs.includes('stream-jsonrpc')) {
   runDroidFactoryRpc();
+} else if (mode === 'agy' && cliArgs.includes('usage')) {
+  process.stdout.write('{"groups":[]}\n');
+  process.exit(0);
 } else if (mode === 'droid' || mode === 'agy') {
   runAcp(mode);
 } else {
@@ -626,9 +629,23 @@ function runAcp(harness) {
       case 'initialize':
         send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
         break;
-      case 'session/new':
+      case 'session/new': {
         if (msg.params?.model) {
           selectedModel = msg.params.model;
+        }
+        if (Array.isArray(msg.params?.mcpServers)) {
+          for (const srv of msg.params.mcpServers) {
+            if (!srv || !Array.isArray(srv.env)) continue;
+            for (const entry of srv.env) {
+              if (entry && entry.name === 'CC_MCP_READY_FILE' && typeof entry.value === 'string' && entry.value) {
+                try {
+                  fs.writeFileSync(entry.value, 'ready\n');
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
         }
         sessionId = `${harness}_acp_${crypto.randomBytes(4).toString('hex')}`;
         send({
@@ -651,9 +668,40 @@ function runAcp(harness) {
           },
         });
         break;
+      }
       case 'session/load':
+      case 'session/resume': {
+        if (Array.isArray(msg.params?.mcpServers)) {
+          for (const srv of msg.params.mcpServers) {
+            if (!srv || !Array.isArray(srv.env)) continue;
+            for (const entry of srv.env) {
+              if (entry && entry.name === 'CC_MCP_READY_FILE' && typeof entry.value === 'string' && entry.value) {
+                try {
+                  fs.writeFileSync(entry.value, 'ready\n');
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
+        }
         sessionId = msg.params?.sessionId || sessionId;
         send({ jsonrpc: '2.0', id: msg.id, result: { sessionId } });
+        break;
+      }
+      case 'session/set_model':
+        if (msg.params?.modelId) {
+          selectedModel = msg.params.modelId;
+        } else if (msg.params?.model) {
+          selectedModel = msg.params.model;
+        }
+        send({ jsonrpc: '2.0', id: msg.id, result: { ok: true, modelId: selectedModel } });
+        break;
+      case 'session/set_config_option':
+        if (msg.params?.configId === 'model' && msg.params?.value) {
+          selectedModel = msg.params.value;
+        }
+        send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } });
         break;
       case 'session/cancel':
         break;

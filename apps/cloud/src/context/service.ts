@@ -17,12 +17,18 @@ import {
   projects,
   sessions,
   tasks,
+  type HarnessThreadAnchor,
   type SessionRow,
   type TaskRow,
 } from '../db/schema.js';
+import type { WorkspaceDeltaSummary } from './preflight.js';
 import { redactSecrets } from '../external/transcript.js';
 import type { HostHub } from '../hosts/hub.js';
-import type { SessionService } from '../sessions/service.js';
+import {
+  isSideChannelSessionRole,
+  lookupHarnessAnchor,
+  type SessionService,
+} from '../sessions/service.js';
 import { sliceUtf8Bytes, sortAndFilterTaskEvents } from '../sessions/wireProjection.js';
 import type { TaskService } from '../tasks/service.js';
 import {
@@ -106,6 +112,7 @@ export interface DynamicPortableHandoffInput {
   task: TaskRow;
   fromHarness: string;
   toHarness: string;
+  targetChannelId?: string | null;
   targetModel?: string;
   targetContextWindowTokens?: number;
   events: DynamicHandoffEventInput[];
@@ -121,6 +128,18 @@ export interface DynamicPortableHandoffInput {
   followUpPrompt?: string;
   /** Optional path or flag noting that `.agents/task/ledger.md` is live on disk for this task. */
   ledgerPath?: string;
+  /** Persistent per-harness anchor (seeded on external takeover or prior turn settle). */
+  targetAnchor?: HarnessThreadAnchor | null;
+  /** Exact files modified/added/deleted on disk since targetHarness last ran. */
+  workspaceDelta?: WorkspaceDeltaSummary | null;
+  /** MCP servers bridged into the target session. */
+  bridgedMcpNames?: string[];
+  /** Mirrored skill paths inside `.agents/task/skills/<slug>/SKILL.md`. */
+  bridgedSkillPaths?: string[];
+  /** Project rule files not natively loaded by targetHarness (e.g. AGENTS.md when targeting claude). */
+  ruleFilesToAnchor?: string[];
+  /** Saved screenshots / generated image artifact paths for multimodal handoff reference. */
+  imageAssetPaths?: Array<{ path: string; label?: string }>;
 }
 
 /**
@@ -179,13 +198,17 @@ export function convertImportedMessagesToHandoffEvents(
     } else if (role === 'tool') {
       const tm = m.toolMeta && typeof m.toolMeta === 'object' ? m.toolMeta : null;
       const category = typeof tm?.category === 'string' && tm.category.trim() ? tm.category.trim() : 'other';
-      if (category === 'read') continue;
+      const rawToolName = typeof tm?.toolName === 'string' ? tm.toolName.trim() : '';
       const summary =
         typeof tm?.summary === 'string' && tm.summary.trim()
           ? tm.summary.trim()
-          : typeof tm?.toolName === 'string' && tm.toolName.trim()
-            ? tm.toolName.trim()
-            : '';
+          : rawToolName;
+      const isMcpTool =
+        category === 'mcp' ||
+        /^mcp__|^\[mcp\]\s+|___/i.test(rawToolName) ||
+        /^mcp__|^\[mcp\]\s+|___/i.test(summary);
+      const mentionsSkillFile = /[/\\]skills[/\\][A-Za-z0-9._-]+[/\\]SKILL\.md/i.test(`${summary} ${text}`);
+      if (category === 'read' && !isMcpTool && !mentionsSkillFile) continue;
       const outputPreview =
         typeof tm?.outputPreview === 'string' && tm.outputPreview.trim()
           ? tm.outputPreview.trim()
@@ -195,7 +218,7 @@ export function convertImportedMessagesToHandoffEvents(
         statusStr === 'error' ||
         statusStr === 'failed' ||
         /\b(?:error|failed|exception|rate.?limit|usage.?limit|429)\b/i.test(outputPreview.slice(0, 300));
-      if (isError || (category === 'command' && outputPreview)) {
+      if (isError || isMcpTool || mentionsSkillFile || (category === 'command' && outputPreview)) {
         out.push({
           id,
           seq,
@@ -204,8 +227,8 @@ export function convertImportedMessagesToHandoffEvents(
           payloadJson: {
             category,
             summary: summary || 'tool',
-            toolName: typeof tm?.toolName === 'string' ? tm.toolName : summary || 'tool',
-            outputPreview,
+            toolName: rawToolName || summary || 'tool',
+            outputPreview: isMcpTool || mentionsSkillFile ? outputPreview.slice(0, 400) : outputPreview,
             isError,
           },
           createdAt,
@@ -269,28 +292,65 @@ export function buildDynamicPortableHandoff(
   const sortedLiveEvents = sortEvents(input.events);
   const sortedImportedEvents = sortEvents(input.importedEvents ?? []);
 
-  // Check if targetHarness has previously seen an earlier prefix of this task's live events
-  const matchingPrior = input.priorSessions
-    .filter(
-      (s) =>
-        s.harness === input.toHarness &&
-        typeof s.lastSeenEventSeq === 'number' &&
-        s.lastSeenEventSeq > 0,
-    )
-    .sort((a, b) => (b.lastSeenEventSeq ?? 0) - (a.lastSeenEventSeq ?? 0));
-
+  // Check if targetHarness has a persistent thread anchor (including original external takeover thread!)
+  // or previously drove an earlier prefix of this task's live events.
   let mode: 'full_portable_handoff' | 'delta_since_target_last_seen' = 'full_portable_handoff';
   let relevantEvents = [...sortedImportedEvents, ...sortedLiveEvents];
   let resumeExternalThreadId: string | undefined;
 
-  if (matchingPrior.length > 0) {
-    const latestMatch = matchingPrior[0];
-    const lastSeenCount = latestMatch.lastSeenEventSeq ?? 0;
-    if (lastSeenCount > 0 && lastSeenCount <= sortedLiveEvents.length) {
-      mode = 'delta_since_target_last_seen';
-      relevantEvents = sortedLiveEvents.slice(lastSeenCount);
-      if (latestMatch.externalThreadId) {
-        resumeExternalThreadId = latestMatch.externalThreadId;
+  const anchor = input.targetAnchor && input.targetAnchor.externalThreadId ? input.targetAnchor : null;
+  if (anchor) {
+    mode = 'delta_since_target_last_seen';
+    resumeExternalThreadId = anchor.externalThreadId;
+    if (anchor.lastSeenEventId === '__origin_takeover__') {
+      // Original external thread already holds all pre-takeover imported turns; send only post-takeover live events!
+      relevantEvents = sortedLiveEvents;
+    } else if (anchor.lastSeenEventId) {
+      const idx = sortedLiveEvents.findIndex((e) => e.id === anchor.lastSeenEventId);
+      if (idx >= 0) {
+        relevantEvents = sortedLiveEvents.slice(idx + 1);
+      } else {
+        const anchorMs = Date.parse(anchor.lastSeenTimestamp || '');
+        if (Number.isFinite(anchorMs)) {
+          relevantEvents = sortedLiveEvents.filter((e) => {
+            const ms = e.createdAt instanceof Date ? e.createdAt.getTime() : Date.parse(String(e.createdAt));
+            return Number.isFinite(ms) && ms > anchorMs;
+          });
+        } else {
+          relevantEvents = sortedLiveEvents;
+        }
+      }
+    } else {
+      const anchorMs = Date.parse(anchor.lastSeenTimestamp || '');
+      if (Number.isFinite(anchorMs)) {
+        relevantEvents = sortedLiveEvents.filter((e) => {
+          const ms = e.createdAt instanceof Date ? e.createdAt.getTime() : Date.parse(String(e.createdAt));
+          return Number.isFinite(ms) && ms > anchorMs;
+        });
+      }
+    }
+  } else {
+    const matchingPrior = input.priorSessions
+      .filter(
+        (s) =>
+          s.harness === input.toHarness &&
+          (s.channelId ?? null) === (input.targetChannelId ?? null) &&
+          s.role !== 'supervisor' &&
+          s.role !== 'cross_reviewer' &&
+          typeof s.lastSeenEventSeq === 'number' &&
+          s.lastSeenEventSeq > 0,
+      )
+      .sort((a, b) => (b.lastSeenEventSeq ?? 0) - (a.lastSeenEventSeq ?? 0));
+
+    if (matchingPrior.length > 0) {
+      const latestMatch = matchingPrior[0];
+      const lastSeenCount = latestMatch.lastSeenEventSeq ?? 0;
+      if (lastSeenCount > 0 && lastSeenCount <= sortedLiveEvents.length) {
+        mode = 'delta_since_target_last_seen';
+        relevantEvents = sortedLiveEvents.slice(lastSeenCount);
+        if (latestMatch.externalThreadId) {
+          resumeExternalThreadId = latestMatch.externalThreadId;
+        }
       }
     }
   }
@@ -374,6 +434,98 @@ export function buildDynamicPortableHandoff(
     '',
   ].filter((l, i, arr) => !(l === '' && arr[i - 1] === ''));
 
+  // Priority 1.5: Offline Workspace Delta Reconciliation (critical when resuming a native thread!)
+  const deltaReconcileLines: string[] = [];
+  if (mode === 'delta_since_target_last_seen' && input.workspaceDelta?.hasChanges) {
+    deltaReconcileLines.push(
+      '## 离线期间磁盘变更对账（编辑前必须重新读取）',
+      `> **警告**：在你上次暂停后，其他执行器（\`${input.fromHarness}\`）已在工作区修改了下列文件。**你历史上下文中对这些文件的旧 \`read_file\` 记忆已过期**，动笔修改或打补丁前必须重新读取最新磁盘文件！`,
+    );
+    if (input.workspaceDelta.headChanged) {
+      deltaReconcileLines.push(
+        `- **Git HEAD 已推进**: \`${input.workspaceDelta.oldHeadSha.slice(0, 8)}\` → \`${input.workspaceDelta.newHeadSha.slice(0, 8)}\``,
+      );
+    }
+    if (input.workspaceDelta.modified.length > 0) {
+      deltaReconcileLines.push(
+        `- **离线期间被修改 (${input.workspaceDelta.modified.length})**: ${input.workspaceDelta.modified.slice(0, 30).map((f) => `\`${f}\``).join('、')}`,
+      );
+    }
+    if (input.workspaceDelta.added.length > 0) {
+      deltaReconcileLines.push(
+        `- **离线期间新增 (${input.workspaceDelta.added.length})**: ${input.workspaceDelta.added.slice(0, 30).map((f) => `\`${f}\``).join('、')}`,
+      );
+    }
+    if (input.workspaceDelta.deleted.length > 0) {
+      deltaReconcileLines.push(
+        `- **离线期间删除 (${input.workspaceDelta.deleted.length})**: ${input.workspaceDelta.deleted.slice(0, 30).map((f) => `\`${f}\``).join('、')}`,
+      );
+    }
+    deltaReconcileLines.push('');
+  }
+
+  // Priority 1.6: Bridged Capabilities (MCP / Skills) & Project Rule Anchors
+  const bridgeSectionLines: string[] = [];
+  const bridgedMcps = (input.bridgedMcpNames ?? []).filter(Boolean);
+  const bridgedSkillPaths = (input.bridgedSkillPaths ?? []).filter(Boolean);
+  const ruleFiles = (input.ruleFilesToAnchor ?? []).filter(Boolean);
+  if (bridgedMcps.length > 0 || bridgedSkillPaths.length > 0 || ruleFiles.length > 0) {
+    bridgeSectionLines.push('## 已桥接能力与项目规范锚点');
+    if (bridgedMcps.length > 0) {
+      bridgeSectionLines.push(
+        `- **会话级桥接 MCP Server**: ${bridgedMcps.map((m) => `\`${m}\``).join('、')}（已随本会话动态注入，可直接调用）`,
+      );
+    }
+    if (bridgedSkillPaths.length > 0) {
+      bridgeSectionLines.push(
+        `- **本任务已激活的 Skill（已镜像至工作区内，接手后请优先读取）**: ${bridgedSkillPaths.map((p) => `\`${p}\``).join('、')}`,
+      );
+    }
+    if (ruleFiles.length > 0) {
+      bridgeSectionLines.push(
+        `- **项目规范必读锚点**: ${ruleFiles.map((r) => `\`${r}\``).join('、')}（目标引擎默认不自动加载这些文件，请严格遵循其中的仓库规则）`,
+      );
+    }
+    bridgeSectionLines.push('');
+  }
+
+  // Priority 1.7: Multimodal Visual Screenshot & Generated Image Artifact Index
+  const visualAssetMap = new Map<string, string>();
+  for (const ev of [...sortedImportedEvents, ...sortedLiveEvents]) {
+    if (ev.eventType !== 'message') continue;
+    const p = (ev.payloadJson && typeof ev.payloadJson === 'object' ? ev.payloadJson : {}) as Record<string, unknown>;
+    if (!Array.isArray(p.attachments)) continue;
+    for (const att of p.attachments) {
+      if (!att || typeof att !== 'object') continue;
+      const a = att as Record<string, unknown>;
+      const mime = typeof a.mimeType === 'string' ? a.mimeType.toLowerCase() : '';
+      const dataUrl = typeof a.dataUrl === 'string' ? a.dataUrl.toLowerCase() : '';
+      if (!mime.startsWith('image/') && !dataUrl.startsWith('data:image/')) continue;
+      const savedRelPath = typeof a.savedRelPath === 'string' && a.savedRelPath.trim() ? a.savedRelPath.trim() : '';
+      const name = typeof a.name === 'string' && a.name.trim() ? a.name.trim() : 'screenshot.png';
+      const key = savedRelPath || name;
+      if (!visualAssetMap.has(key)) {
+        visualAssetMap.set(key, savedRelPath ? name : '会话内嵌图片附件');
+      }
+    }
+  }
+  for (const img of input.imageAssetPaths ?? []) {
+    const p = img?.path?.trim();
+    if (!p || visualAssetMap.has(p)) continue;
+    visualAssetMap.set(p, img.label?.trim() || '任务图片产物');
+  }
+  const visualAssetLines: string[] = [];
+  if (visualAssetMap.size > 0) {
+    visualAssetLines.push(
+      '## 视觉截图与图片产物索引',
+      '> 以下截图/图片已保存在工作区内，如当前任务涉及 UI 或视觉细节且你支持视觉输入，请直接读取对应文件查看：',
+    );
+    for (const [imgPath, label] of Array.from(visualAssetMap.entries()).slice(0, 12)) {
+      visualAssetLines.push(`- \`${imgPath}\`${label ? `（${label}）` : ''}`);
+    }
+    visualAssetLines.push('');
+  }
+
   // Priority 3: Changed Files & Error Diagnostics
   const diffSectionLines: string[] = ['## 变更文件与错误诊断'];
   const changed = Array.isArray(input.diffFiles) ? input.diffFiles : [];
@@ -407,7 +559,15 @@ export function buildDynamicPortableHandoff(
     '',
   ];
 
-  const baseBlock = [...headerLines, ...diffSectionLines, ...cmdSectionLines, ...footerLines].join('\n');
+  const baseBlock = [
+    ...headerLines,
+    ...deltaReconcileLines,
+    ...bridgeSectionLines,
+    ...visualAssetLines,
+    ...diffSectionLines,
+    ...cmdSectionLines,
+    ...footerLines,
+  ].join('\n');
   const baseBytes = Buffer.byteLength(baseBlock, 'utf8');
   const remainingForDialogue = Math.max(0, maxBudgetBytes - baseBytes - 256);
 
@@ -443,6 +603,9 @@ export function buildDynamicPortableHandoff(
 
   const assembled = [
     ...headerLines,
+    ...deltaReconcileLines,
+    ...bridgeSectionLines,
+    ...visualAssetLines,
     ...dialogueSection,
     ...diffSectionLines,
     ...cmdSectionLines,
@@ -551,7 +714,7 @@ export class ContextService {
     this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
     if (typeof this.sessionService?.onTaskTurnSettled === 'function') {
       this.sessionService.onTaskTurnSettled((info) => {
-        if (info.sessionRole === 'supervisor') return;
+        if (isSideChannelSessionRole(info.sessionRole)) return;
         this.scheduleLedgerRefresh(info.taskId, {
           trigger: info.status === 'failed' ? 'turn_failed' : 'turn_completed',
           sessionId: info.sessionId,
@@ -813,22 +976,26 @@ export class ContextService {
         metaJson: { reviewerHarness: rev.reviewerHarness, originalHarness: rev.prevHarness },
       });
 
-      // Restore task's primary implementer harness metadata so user can apply review directly back
-      await this.db
-        .update(tasks)
-        .set({
-          harness: rev.prevHarness,
-          model: rev.prevModel,
-          effort: rev.prevEffort,
-          status: 'review',
-          updatedAt: new Date(),
-        })
-        .where(eq(tasks.id, rev.taskId));
+      // Preserve task's primary implementer harness metadata (only update status if not actively running)
+      const [curTask] = await this.db
+        .select({ status: tasks.status })
+        .from(tasks)
+        .where(eq(tasks.id, rev.taskId))
+        .limit(1);
+      if (curTask && curTask.status !== 'running') {
+        await this.db
+          .update(tasks)
+          .set({
+            status: 'review',
+            updatedAt: new Date(),
+          })
+          .where(eq(tasks.id, rev.taskId));
+      }
 
       this.hub.broadcastToClients(
         createWSFrame('task.updated', {
           taskId: rev.taskId,
-          status: 'review',
+          status: curTask?.status === 'running' ? 'running' : 'review',
           artifact: '.agents/task/review.md',
         }),
       );
@@ -1057,10 +1224,13 @@ export class ContextService {
       revSession = await this.sessionService.startSessionForTask(task, proj, {
         sessionId,
         harness: opts.reviewerHarness,
+        role: 'cross_reviewer',
         model: revModel,
         effort: revEffort,
         permissionLevel: 'read_only',
         initialPrompt: reviewPrompt,
+        userVisiblePrompt: null,
+        preserveTaskStatus: true,
         parentSessionId: latest?.id,
       });
     } catch (err) {
@@ -1122,21 +1292,34 @@ export class ContextService {
     const [proj] = await this.db.select().from(projects).where(eq(projects.id, task.projectId)).limit(1);
     if (!proj) throw new Error('Project not found');
 
-    // Start/resume implementer session (avoid sending back to the read-only reviewer session)
+    // Start/resume implementer session (prefer composite harness anchor, never send back to read-only reviewer)
     const taskSessions = await this.db
       .select()
       .from(sessions)
       .where(eq(sessions.taskId, task.id))
       .orderBy(desc(sessions.startedAt));
-    const implSession = taskSessions.find((s) => s.harness === task.harness && s.permissionLevel !== 'read_only');
+    const implSession = taskSessions.find(
+      (s) =>
+        s.harness === task.harness &&
+        (s.channelId ?? null) === (task.channelId ?? null) &&
+        !isSideChannelSessionRole(s.role) &&
+        s.permissionLevel !== 'read_only',
+    );
+    const implAnchor = lookupHarnessAnchor(
+      task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+      task.harness,
+      task.channelId ?? null,
+    );
 
     const started = await this.sessionService.startSessionForTask(task, proj, {
       harness: task.harness as HarnessKind,
+      channelId: task.channelId ?? null,
       model: task.model,
       effort: task.effort,
       permissionLevel: task.permissionLevel as 'auto_in_worktree',
-      resumeThreadId: implSession?.externalThreadId ?? undefined,
+      resumeThreadId: implAnchor?.externalThreadId ?? implSession?.externalThreadId ?? undefined,
       initialPrompt: fixPrompt,
+      userVisiblePrompt: '应用交叉审查报告（.agents/task/review.md）并执行修复',
       parentSessionId: implSession?.id,
     });
 

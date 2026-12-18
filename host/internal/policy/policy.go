@@ -63,7 +63,7 @@ func Evaluate(
 	}
 
 	// Layer 1: High-risk operation classification (FR-PRM-03)
-	highRiskCat, highRiskReason := classifyHighRisk(worktreeRoot, cmd, path)
+	highRiskCat, highRiskReason := classifyHighRisk(worktreeRoot, toolName, cmd, path)
 
 	// Layer 2: Project safe-command allowlist (FR-PRM-04)
 	isSafeAllowlisted := cmd != "" && matchesAllowlist(cmd, safeCommands)
@@ -112,9 +112,11 @@ func Evaluate(
 	}
 }
 
-func classifyHighRisk(worktreeRoot, cmd, targetPath string) (string, string) {
+func classifyHighRisk(worktreeRoot, toolName, cmd, targetPath string) (string, string) {
 	if targetPath != "" && worktreeRoot != "" && !isInsideDir(worktreeRoot, targetPath) {
-		return "out_of_worktree", "target path escapes task worktree boundary"
+		if !(isReadOnlyTool(toolName, cmd) && isKnownReadOnlySkillOrConfigPath(targetPath)) {
+			return "out_of_worktree", "target path escapes task worktree boundary"
+		}
 	}
 	if cmd == "" {
 		return "", ""
@@ -177,8 +179,9 @@ func isCCAgentControlTool(toolName string) bool {
 }
 
 func isReadOnlyTool(toolName, cmd string) bool {
-	lowTool := strings.ToLower(toolName)
-	if lowTool == "read" || lowTool == "glob" || lowTool == "grep" || lowTool == "ls" || lowTool == "view_file" {
+	lowTool := strings.ToLower(strings.TrimSpace(toolName))
+	switch lowTool {
+	case "read", "glob", "grep", "ls", "view_file", "read_file", "read_text_file", "fs/read_text_file", "list_dir", "search_files":
 		return true
 	}
 	if cmd == "" {
@@ -190,6 +193,26 @@ func isReadOnlyTool(toolName, cmd string) bool {
 			if !strings.ContainsAny(lowCmd, "|&;><`$") {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func isKnownReadOnlySkillOrConfigPath(targetPath string) bool {
+	norm := strings.ToLower(filepath.ToSlash(filepath.Clean(targetPath)))
+	for _, marker := range []string{
+		"/.agents/skills/",
+		"/.codex/skills/",
+		"/.claude/skills/",
+		"/.factory/skills/",
+		"/.gemini/config/skills/",
+		"/.gemini/config/plugins/",
+		"/.gemini/antigravity/builtin/skills/",
+		"/.gemini/antigravity/skills/",
+		"/.dsh/skills/",
+	} {
+		if strings.Contains(norm, marker) {
+			return true
 		}
 	}
 	return false

@@ -40,7 +40,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.4.13"
+const HostVersion = "0.4.14"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -64,6 +64,8 @@ var HostCapabilities = []string{
 	"channels.probe",
 	"mcp.inject",
 	"host.stop",
+	"capabilities.inspect",
+	"git.workspace.snapshot",
 }
 
 func main() {
@@ -425,7 +427,8 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 				protocol.WSFrameTypeGitCheckpointRewind,
 				protocol.WSFrameTypeGitWorktreeInspectConfig,
 				protocol.WSFrameTypeGitWorktreeApproveSetup,
-				protocol.WSFrameTypeGitBranchesList:
+				protocol.WSFrameTypeGitBranchesList,
+				protocol.WSFrameTypeGitWorkspaceSnapshot:
 				handleGitCommand(client, cfg.HostID, frame)
 			case protocol.WSFrameTypeSessionStart,
 				protocol.WSFrameTypeSessionSend,
@@ -448,6 +451,20 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 					})
 					_ = client.SendFrame(protocol.WSFrame{
 						Type:    protocol.WSFrameTypeSkillsReport,
+						ID:      frame.ID,
+						TS:      time.Now().UTC().Format(time.RFC3339Nano),
+						Payload: raw,
+					})
+				}()
+			case protocol.WSFrameTypeCapabilitiesInspect:
+				go func() {
+					var cmd protocol.CapabilitiesInspectCommand
+					_ = json.Unmarshal(frame.Payload, &cmd)
+					report := scanner.InspectCapabilities(cmd.WorktreePath)
+					report.HostID = cfg.HostID
+					raw, _ := json.Marshal(report)
+					_ = client.SendFrame(protocol.WSFrame{
+						Type:    protocol.WSFrameTypeCapabilitiesReport,
 						ID:      frame.ID,
 						TS:      time.Now().UTC().Format(time.RFC3339Nano),
 						Payload: raw,
@@ -848,6 +865,15 @@ func handleGitCommand(client *transport.Client, hostID string, frame protocol.WS
 			return
 		}
 		res, err := gitops.ListBranches(cmd.RepoPath, int(cmd.Limit))
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitWorkspaceSnapshot:
+		var cmd protocol.WorkspaceSnapshotCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		res, err := gitops.CaptureWorkspaceSnapshot(cmd.WorktreePath)
 		sendResp(err == nil, res, err)
 	}
 }

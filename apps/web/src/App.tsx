@@ -220,12 +220,15 @@ export function App() {
     reason: string;
     opts?: {
       initialPrompt?: string;
+      resumeInterrupted?: boolean;
       targetHarness?: HarnessKind;
       targetChannelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
       collaborationMode?: 'plan' | 'default';
+      bridgeMcpNames?: string[];
+      bridgeSkillSlugs?: string[];
       attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
     };
   } | null>(null);
@@ -1370,12 +1373,15 @@ export function App() {
     force = false,
     opts?: {
       initialPrompt?: string;
+      resumeInterrupted?: boolean;
       targetHarness?: HarnessKind;
       targetChannelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
       collaborationMode?: 'plan' | 'default';
+      bridgeMcpNames?: string[];
+      bridgeSkillSlugs?: string[];
       attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
     },
   ) {

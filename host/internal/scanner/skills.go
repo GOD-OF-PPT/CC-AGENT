@@ -98,20 +98,43 @@ func ParseSkillFrontmatter(raw, fallbackName string) (name, description string) 
 	return name, description
 }
 
-func scanSkillRoot(rootDir, source, harnessHint string, out map[string]protocol.SkillCatalogEntry, overwrite bool) {
+var allNativeSkillHarnesses = []string{"codex", "claude", "droid", "antigravity", "dsh"}
+
+type discoveredSkillRecord struct {
+	entry     protocol.SkillCatalogEntry
+	slug      string
+	harnesses map[string]bool
+}
+
+func addSkillHarnesses(set map[string]bool, hint string) {
+	h := strings.ToLower(strings.TrimSpace(hint))
+	if h == "" || h == "all" {
+		for _, k := range allNativeSkillHarnesses {
+			set[k] = true
+		}
+		return
+	}
+	set[h] = true
+}
+
+func scanSkillRootDetailed(rootDir, source, harnessHint string, out map[string]*discoveredSkillRecord, overwrite bool) {
 	entries, err := os.ReadDir(rootDir)
 	if err != nil {
 		return
 	}
 	for _, ent := range entries {
-		if !ent.IsDir() {
-			continue
-		}
 		dirName := ent.Name()
 		if strings.HasPrefix(dirName, ".") {
 			continue
 		}
-		skillFile := filepath.Join(rootDir, dirName, "SKILL.md")
+		fullDir := filepath.Join(rootDir, dirName)
+		if !ent.IsDir() {
+			// Follow symlinks pointing to skill directories (common in ~/.agents/skills and plugin installs)
+			if st, serr := os.Stat(fullDir); serr != nil || !st.IsDir() {
+				continue
+			}
+		}
+		skillFile := filepath.Join(fullDir, "SKILL.md")
 		data, rerr := os.ReadFile(skillFile)
 		if rerr != nil {
 			continue
@@ -127,38 +150,61 @@ func scanSkillRoot(rootDir, source, harnessHint string, out map[string]protocol.
 		}
 		trigger := "/" + slug
 		key := strings.ToLower(trigger)
-		if !overwrite {
-			if _, exists := out[key]; exists {
+
+		existing, exists := out[key]
+		if exists {
+			addSkillHarnesses(existing.harnesses, harnessHint)
+			if overwrite {
+				existing.entry = protocol.SkillCatalogEntry{
+					Trigger:     trigger,
+					Name:        name,
+					Description: desc,
+					Source:      source,
+					Harness:     harnessHint,
+					FilePath:    skillFile,
+				}
+				existing.slug = slug
+			}
+			continue
+		}
+		hSet := make(map[string]bool, 5)
+		addSkillHarnesses(hSet, harnessHint)
+		out[key] = &discoveredSkillRecord{
+			slug: slug,
+			entry: protocol.SkillCatalogEntry{
+				Trigger:     trigger,
+				Name:        name,
+				Description: desc,
+				Source:      source,
+				Harness:     harnessHint,
+				FilePath:    skillFile,
+			},
+			harnesses: hSet,
+		}
+	}
+}
+
+func scanPluginSkillRootsDetailed(pluginsRoot, source, harnessHint string, out map[string]*discoveredSkillRecord) {
+	entries, err := os.ReadDir(pluginsRoot)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		pluginDir := filepath.Join(pluginsRoot, ent.Name())
+		if !ent.IsDir() {
+			if st, serr := os.Stat(pluginDir); serr != nil || !st.IsDir() {
 				continue
 			}
 		}
-		out[key] = protocol.SkillCatalogEntry{
-			Trigger:     trigger,
-			Name:        name,
-			Description: desc,
-			Source:      source,
-			Harness:     harnessHint,
-			FilePath:    skillFile,
-		}
+		scanSkillRootDetailed(filepath.Join(pluginDir, "skills"), source, harnessHint, out, false)
 	}
 }
 
-// ScanSkills discovers global (~/.agents/skills, ~/.claude/skills, ~/.codex/skills, ~/.gemini/antigravity/skills)
-// and project-level (<repoPath>/.agents/skills, .claude/skills, .codex/skills) SKILL.md catalogs merged with
-// built-in harness slash commands.
-func ScanSkills(repoPath string, filterHarness protocol.HarnessKind) []protocol.SkillCatalogEntry {
-	home, _ := os.UserHomeDir()
-	return ScanSkillsWithHome(home, repoPath, filterHarness)
-}
-
-// ScanSkillsWithHome enables deterministic unit testing with a temporary home directory.
-func ScanSkillsWithHome(homeDir, repoPath string, filterHarness protocol.HarnessKind) []protocol.SkillCatalogEntry {
-	_ = filterHarness
-	byTrigger := make(map[string]protocol.SkillCatalogEntry, 32)
-
-	for _, b := range builtinHarnessCommands {
-		byTrigger[strings.ToLower(b.Trigger)] = b
-	}
+func collectSkillRecordsWithHome(homeDir, repoPath string) map[string]*discoveredSkillRecord {
+	records := make(map[string]*discoveredSkillRecord, 48)
 
 	if strings.TrimSpace(homeDir) != "" {
 		globalRoots := []struct {
@@ -168,14 +214,20 @@ func ScanSkillsWithHome(homeDir, repoPath string, filterHarness protocol.Harness
 			{".agents/skills", "all"},
 			{".claude/skills", "claude"},
 			{".codex/skills", "codex"},
+			{".codex/skills/.system", "codex"},
+			{".factory/skills", "droid"},
 			{".gemini/antigravity/skills", "antigravity"},
+			{".gemini/config/skills", "antigravity"},
+			{".gemini/antigravity/builtin/skills", "antigravity"},
 			{".dsh/skills", "dsh"},
 		}
 		for _, r := range globalRoots {
-			scanSkillRoot(filepath.Join(homeDir, filepath.FromSlash(r.rel)), "global_skill", r.harness, byTrigger, true)
+			scanSkillRootDetailed(filepath.Join(homeDir, filepath.FromSlash(r.rel)), "global_skill", r.harness, records, true)
 		}
+		// Antigravity plugin-bundled skills (`~/.gemini/config/plugins/<plugin>/skills/<skill>/SKILL.md`)
+		scanPluginSkillRootsDetailed(filepath.Join(homeDir, ".gemini", "config", "plugins"), "global_skill", "antigravity", records)
 		if dshHome := strings.TrimSpace(os.Getenv("DSH_HOME")); dshHome != "" {
-			scanSkillRoot(filepath.Join(dshHome, "skills"), "global_skill", "dsh", byTrigger, true)
+			scanSkillRootDetailed(filepath.Join(dshHome, "skills"), "global_skill", "dsh", records, true)
 		}
 	}
 
@@ -187,11 +239,91 @@ func ScanSkillsWithHome(homeDir, repoPath string, filterHarness protocol.Harness
 			{".agents/skills", "all"},
 			{".claude/skills", "claude"},
 			{".codex/skills", "codex"},
+			{".factory/skills", "droid"},
+			{".gemini/skills", "antigravity"},
 			{".dsh/skills", "dsh"},
 		}
 		for _, r := range projRoots {
-			scanSkillRoot(filepath.Join(repoPath, filepath.FromSlash(r.rel)), "project_skill", r.harness, byTrigger, true)
+			scanSkillRootDetailed(filepath.Join(repoPath, filepath.FromSlash(r.rel)), "project_skill", r.harness, records, true)
 		}
+	}
+
+	return records
+}
+
+func sortedHarnessList(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for _, h := range allNativeSkillHarnesses {
+		if set[h] {
+			out = append(out, h)
+		}
+	}
+	for h := range set {
+		found := false
+		for _, k := range out {
+			if k == h {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// ScanSkillCapabilitiesWithHome returns cross-harness visibility metadata for all discovered SKILL.md entries.
+func ScanSkillCapabilitiesWithHome(homeDir, repoPath string) []protocol.SkillCapabilityEntry {
+	records := collectSkillRecordsWithHome(homeDir, repoPath)
+	out := make([]protocol.SkillCapabilityEntry, 0, len(records))
+	for _, rec := range records {
+		out = append(out, protocol.SkillCapabilityEntry{
+			Slug:            rec.slug,
+			Trigger:         rec.entry.Trigger,
+			Name:            rec.entry.Name,
+			Description:     rec.entry.Description,
+			Source:          rec.entry.Source,
+			NativeHarnesses: sortedHarnessList(rec.harnesses),
+			FilePath:        rec.entry.FilePath,
+			Portable:        true,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(out[i].Slug) < strings.ToLower(out[j].Slug)
+	})
+	return out
+}
+
+// ScanSkills discovers global and project-level SKILL.md catalogs merged with built-in harness slash commands.
+func ScanSkills(repoPath string, filterHarness protocol.HarnessKind) []protocol.SkillCatalogEntry {
+	home, _ := os.UserHomeDir()
+	return ScanSkillsWithHome(home, repoPath, filterHarness)
+}
+
+// ScanSkillsWithHome enables deterministic unit testing with a temporary home directory.
+func ScanSkillsWithHome(homeDir, repoPath string, filterHarness protocol.HarnessKind) []protocol.SkillCatalogEntry {
+	filter := strings.ToLower(strings.TrimSpace(string(filterHarness)))
+	byTrigger := make(map[string]protocol.SkillCatalogEntry, 32)
+
+	for _, b := range builtinHarnessCommands {
+		byTrigger[strings.ToLower(b.Trigger)] = b
+	}
+
+	records := collectSkillRecordsWithHome(homeDir, repoPath)
+	for key, rec := range records {
+		if filter != "" && filter != "all" {
+			if !rec.harnesses[filter] {
+				continue
+			}
+		}
+		entry := rec.entry
+		if len(rec.harnesses) >= len(allNativeSkillHarnesses) {
+			entry.Harness = "all"
+		} else if filter != "" && filter != "all" && rec.harnesses[filter] {
+			entry.Harness = filter
+		}
+		byTrigger[key] = entry
 	}
 
 	list := make([]protocol.SkillCatalogEntry, 0, len(byTrigger))

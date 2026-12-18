@@ -17,13 +17,14 @@ import {
   quotaStates,
   stepRuns,
   tasks,
+  threadQueueItems,
   workflowRuns,
   workflows,
   type TaskRow,
 } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { PushService } from '../push/service.js';
-import type { ModelGroupMember } from '../quotas/routes.js';
+import { DEFAULT_MODEL_GROUPS, type ModelGroupMember } from '../quotas/routes.js';
 import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from '../tasks/service.js';
 import {
@@ -55,6 +56,17 @@ export interface SharedQuotaDecision {
   downgradeModel?: string;
   downgradeEffort?: string;
   reason: string;
+}
+
+const QUOTA_ERROR_TEXT_RE =
+  /rate[_ -]?limit|quota|too many requests|\b429\b|usage limit|credit balance|exhausted/i;
+
+function isQuotaErrorPayload(p: Record<string, unknown>): boolean {
+  const candidates = [p.message, p.error, p.reason, p.detail, p.text];
+  for (const c of candidates) {
+    if (typeof c === 'string' && QUOTA_ERROR_TEXT_RE.test(c)) return true;
+  }
+  return false;
 }
 
 const ROLE_PRIORITIES: Record<string, number> = {
@@ -193,6 +205,7 @@ export class WorkflowEngine {
   private teamService: TeamService | null = null;
   private readonly activeStepsBySession = new Map<string, ActiveStepTracker>();
   private readonly switchingTasks = new Set<string>();
+  private readonly handledAutoSwitchSessions = new Set<string>();
 
   constructor(
     db: AppDb,
@@ -234,23 +247,33 @@ export class WorkflowEngine {
   }
 
   /**
-   * Selects the best fallback executor following FR-QUO-04 priority:
+   * Collects ranked fallback executor candidates following FR-QUO-04 priority:
    * 1) Equivalence model group (e.g. `opus-5.5`: claude <-> droid <-> antigravity)
    * 2) Project/default fallback chain (`gpt-6.2-sol` xhigh -> `gemini-4-neon` high -> `claude-opus-5-5` high)
    * 3) Any remaining installed, non-exhausted harness.
    */
-  async selectFallbackTarget(
+  private async collectFallbackCandidates(
     hostId: string,
     currentHarness: string,
     currentModel: string,
     currentChannelId: string | null = null,
-  ): Promise<{ harness: HarnessKind; channelId: string | null; model: string; effort: string; via: string } | null> {
-    const [groups, quotas, channels, hostRows] = await Promise.all([
+  ): Promise<Array<{ harness: HarnessKind; channelId: string | null; model: string; effort: string; via: string }>> {
+    const [dbGroups, quotas, channels, hostRows] = await Promise.all([
       this.db.select().from(modelGroups),
       this.db.select().from(quotaStates).where(eq(quotaStates.hostId, hostId)),
       this.db.select().from(modelChannels),
       this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1),
     ]);
+    const groups =
+      dbGroups.length > 0
+        ? dbGroups
+        : DEFAULT_MODEL_GROUPS.map((g) => ({
+            id: `grp_${g.slug.replace(/[^a-z0-9]/g, '_')}`,
+            slug: g.slug,
+            name: g.name,
+            kind: g.kind,
+            membersJson: g.members,
+          }));
 
     const channelsById = new Map(channels.map((c) => [c.id, c]));
     const hostSupportsChannels =
@@ -324,6 +347,15 @@ export class WorkflowEngine {
       };
     };
 
+    const seen = new Set<string>();
+    const results: Array<{ harness: HarnessKind; channelId: string | null; model: string; effort: string; via: string }> = [];
+    const pushCandidate = (cand: { harness: HarnessKind; channelId: string | null; model: string; effort: string; via: string }) => {
+      const key = `${cand.harness}::${cand.channelId ?? 'native'}::${cand.model.toLowerCase()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      results.push(cand);
+    };
+
     // 1. Same equivalence group first
     for (const grp of groups.filter((g) => g.kind === 'equivalence')) {
       const members = (grp.membersJson ?? []) as ModelGroupMember[];
@@ -343,15 +375,16 @@ export class WorkflowEngine {
             : (cand.harness as HarnessKind);
           if (!isSameExec(candHarness, candCh) && !isUnavailable(candHarness, candCh, cand.model)) {
             if (candCh) {
-              return {
+              pushCandidate({
                 harness: candHarness,
                 channelId: candCh,
                 model: cand.model,
                 effort: cand.effort || 'high',
                 via: `equivalence:${grp.slug}`,
-              };
+              });
+            } else {
+              pushCandidate(await resolveBuiltIn(candHarness, cand.model, cand.effort || 'high', `equivalence:${grp.slug}`));
             }
-            return resolveBuiltIn(candHarness, cand.model, cand.effort || 'high', `equivalence:${grp.slug}`);
           }
         }
       }
@@ -367,15 +400,16 @@ export class WorkflowEngine {
           : (cand.harness as HarnessKind);
         if (!isSameExec(candHarness, candCh) && !isUnavailable(candHarness, candCh, cand.model)) {
           if (candCh) {
-            return {
+            pushCandidate({
               harness: candHarness,
               channelId: candCh,
               model: cand.model,
               effort: cand.effort || 'high',
               via: `fallback_chain:${grp.slug}`,
-            };
+            });
+          } else {
+            pushCandidate(await resolveBuiltIn(candHarness, cand.model, cand.effort || 'high', `fallback_chain:${grp.slug}`));
           }
-          return resolveBuiltIn(candHarness, cand.model, cand.effort || 'high', `fallback_chain:${grp.slug}`);
         }
       }
     }
@@ -390,10 +424,25 @@ export class WorkflowEngine {
     ];
     for (const d of defaults) {
       if (!isSameExec(d.harness, null) && !isUnavailable(d.harness, null, d.model)) {
-        return resolveBuiltIn(d.harness, d.model, d.effort, 'any_available');
+        pushCandidate(await resolveBuiltIn(d.harness, d.model, d.effort, 'any_available'));
       }
     }
-    return null;
+    return results;
+  }
+
+  async selectFallbackTarget(
+    hostId: string,
+    currentHarness: string,
+    currentModel: string,
+    currentChannelId: string | null = null,
+  ): Promise<{ harness: HarnessKind; channelId: string | null; model: string; effort: string; via: string } | null> {
+    const candidates = await this.collectFallbackCandidates(
+      hostId,
+      currentHarness,
+      currentModel,
+      currentChannelId,
+    );
+    return candidates[0] ?? null;
   }
 
   async startWorkflowRun(input: {
@@ -621,6 +670,25 @@ export class WorkflowEngine {
       collectedText: [],
     });
 
+    // For subsequent workflow steps crossing harnesses, refresh `.agents/task/ledger.md`
+    // and auto-bridge missing MCP servers / skills so every workflow step has full parity.
+    let stepBridgeMcps: string[] | undefined;
+    let stepBridgeSkills: string[] | undefined;
+    if (stepIndex > 0) {
+      await this.contextService.refreshTaskLedger(task, { trigger: 'executor_switch' }).catch(() => {});
+      const stepPreflight = await this.sessionService
+        .evaluateTaskSwitchPreflight(task, {
+          targetHarness: chosenHarness,
+          targetChannelId: chosenChannelId,
+          targetModel: chosenModel,
+        })
+        .catch(() => null);
+      if (stepPreflight) {
+        if (stepPreflight.autoBridgeMcps.length > 0) stepBridgeMcps = stepPreflight.autoBridgeMcps;
+        if (stepPreflight.autoBridgeSkills.length > 0) stepBridgeSkills = stepPreflight.autoBridgeSkills;
+      }
+    }
+
     try {
       await this.sessionService.startSessionForTask(task, proj, {
         sessionId,
@@ -631,6 +699,9 @@ export class WorkflowEngine {
         effort: chosenEffort,
         permissionLevel: chosenPerm,
         initialPrompt: resolvedPrompt,
+        ...(stepIndex > 0 ? { userVisiblePrompt: null } : {}),
+        ...(stepBridgeMcps ? { bridgeMcpNames: stepBridgeMcps } : {}),
+        ...(stepBridgeSkills ? { bridgeSkillSlugs: stepBridgeSkills } : {}),
       });
     } catch (err) {
       this.activeStepsBySession.delete(sessionId);
@@ -641,8 +712,16 @@ export class WorkflowEngine {
   private async handleHostEvent(_hostId: string, env: SequencedEventEnvelope): Promise<void> {
     const p = (env.payload ?? {}) as Record<string, unknown>;
 
-    // 1. Auto Quota Switch on rate_limit (FR-ORC-05, FR-QUO-05)
-    if (env.eventType === 'rate_limit' && env.taskId) {
+    // 1. Auto Quota Switch on rate_limit, status=failed(rate_limit), or quota-classified terminal error (FR-ORC-05, FR-QUO-05)
+    const isQuotaTrigger =
+      env.eventType === 'rate_limit' ||
+      (env.eventType === 'status' && p.status === 'failed' && p.reason === 'rate_limit') ||
+      (env.eventType === 'error' &&
+        p.blocked !== true &&
+        p.willRetry !== true &&
+        p.will_retry !== true &&
+        isQuotaErrorPayload(p));
+    if (isQuotaTrigger && env.taskId) {
       await this.maybeAutoSwitch(env.taskId, env.sessionId);
       return;
     }
@@ -666,26 +745,71 @@ export class WorkflowEngine {
         }
       }
       if (env.taskId) {
-        await this.maybeSafePointReturn(env.taskId);
+        await this.maybeSafePointReturn(env.taskId, env.sessionId);
       }
     }
   }
 
   private async maybeAutoSwitch(taskId: string, failedSessionId?: string): Promise<void> {
     if (this.switchingTasks.has(taskId)) return;
-    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-    if (!task || !task.autoSwitchEnabled || !task.worktreePath) return;
-
-    const target = await this.selectFallbackTarget(
-      task.hostId,
-      task.harness,
-      task.model,
-      task.channelId ?? null,
-    );
-    if (!target) return;
+    if (failedSessionId && this.handledAutoSwitchSessions.has(failedSessionId)) return;
 
     this.switchingTasks.add(taskId);
+    let markedSessionHandled = false;
     try {
+      const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+      if (!task || !task.autoSwitchEnabled || !task.worktreePath) return;
+
+      // Ignore trailing error/failed events from a session that has already been superseded
+      if (failedSessionId) {
+        const latest = await this.sessionService.getLatestSession(taskId);
+        if (latest && latest.id !== failedSessionId) {
+          this.handledAutoSwitchSessions.add(failedSessionId);
+          return;
+        }
+      }
+
+      const candidates = await this.collectFallbackCandidates(
+        task.hostId,
+        task.harness,
+        task.model,
+        task.channelId ?? null,
+      );
+      if (candidates.length === 0) return;
+
+      // Score candidates within the highest-priority fallback tier (equivalence > fallback_chain > any_available)
+      // through capability preflight so we prefer a 0-warning target without letting lower tiers jump ahead.
+      const primaryTier = candidates[0]!.via.split(':')[0] || candidates[0]!.via;
+      const tierCandidates = candidates.filter((c) => (c.via.split(':')[0] || c.via) === primaryTier);
+
+      let target = tierCandidates[0]!;
+      let chosenBridgeMcps: string[] | undefined;
+      let chosenBridgeSkills: string[] | undefined;
+      let bestWarningCount = Number.POSITIVE_INFINITY;
+      for (const cand of tierCandidates.slice(0, 5)) {
+        const pf = await this.sessionService
+          .evaluateTaskSwitchPreflight(task, {
+            targetHarness: cand.harness,
+            targetChannelId: cand.channelId,
+            targetModel: cand.model,
+          })
+          .catch(() => null);
+        if (pf?.status === 'blocked') continue;
+        const warnCount = pf ? pf.warnings.length : 0;
+        if (warnCount < bestWarningCount) {
+          bestWarningCount = warnCount;
+          target = cand;
+          chosenBridgeMcps = pf?.autoBridgeMcps;
+          chosenBridgeSkills = pf?.autoBridgeSkills;
+        }
+        if (warnCount === 0) break;
+      }
+
+      if (failedSessionId) {
+        this.handledAutoSwitchSessions.add(failedSessionId);
+        markedSessionHandled = true;
+      }
+
       // Preserve original primary executor so safe-point return (FR-QUO-06) knows where to return
       if (!task.originalHarness) {
         await this.db
@@ -704,6 +828,9 @@ export class WorkflowEngine {
         targetChannelId: target.channelId,
         targetModel: target.model,
         targetEffort: target.effort,
+        executionMode: 'resume_interrupted',
+        ...(chosenBridgeMcps ? { bridgeMcpNames: chosenBridgeMcps } : {}),
+        ...(chosenBridgeSkills ? { bridgeSkillSlugs: chosenBridgeSkills } : {}),
         reason: `额度自动切换 (${target.via})`,
         actor: 'system:auto_switch',
       });
@@ -733,6 +860,11 @@ export class WorkflowEngine {
         tag: `autoswitch-${task.id}`,
         urgent: true,
       });
+    } catch (err) {
+      if (markedSessionHandled && failedSessionId) {
+        this.handledAutoSwitchSessions.delete(failedSessionId);
+      }
+      throw err;
     } finally {
       this.switchingTasks.delete(taskId);
     }
@@ -742,7 +874,7 @@ export class WorkflowEngine {
    * Safe-Point Return (FR-QUO-06): only executes at turn completion (never mid-turn!)
    * once the original preferred executor's quota recovers to `normal`.
    */
-  private async maybeSafePointReturn(taskId: string): Promise<void> {
+  private async maybeSafePointReturn(taskId: string, settledSessionId?: string): Promise<void> {
     if (this.switchingTasks.has(taskId)) return;
     const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
     if (
@@ -754,6 +886,13 @@ export class WorkflowEngine {
       !task.worktreePath
     ) {
       return;
+    }
+
+    if (settledSessionId) {
+      const latest = await this.sessionService.getLatestSession(taskId);
+      if (latest && latest.id !== settledSessionId) {
+        return;
+      }
     }
 
     const origCh = task.originalChannelId ?? null;
@@ -776,6 +915,23 @@ export class WorkflowEngine {
       const targetHarness = task.originalHarness as HarnessKind;
       const targetChannelId = task.originalChannelId ?? null;
       const targetModel = task.originalModel || undefined;
+
+      // Determine whether this task has active unattended work (running workflow or queued prompts).
+      // When idle with no pending queue/workflow, return in silent standby mode (`stage`) to burn zero tokens!
+      const [activeRuns, pendingQueue] = await Promise.all([
+        this.db
+          .select({ id: workflowRuns.id })
+          .from(workflowRuns)
+          .where(and(eq(workflowRuns.taskId, task.id), eq(workflowRuns.status, 'running')))
+          .limit(1),
+        this.db
+          .select({ id: threadQueueItems.id })
+          .from(threadQueueItems)
+          .where(and(eq(threadQueueItems.taskId, task.id), eq(threadQueueItems.status, 'queued')))
+          .limit(1),
+      ]);
+      const hasPendingWork = activeRuns.length > 0 || pendingQueue.length > 0;
+
       await this.db
         .update(tasks)
         .set({ originalHarness: null, originalChannelId: null, originalModel: null, updatedAt: new Date() })
@@ -785,7 +941,11 @@ export class WorkflowEngine {
         targetHarness,
         targetChannelId,
         targetModel,
-        reason: '首选执行器额度已重置，安全点自动切回 (FR-QUO-06)',
+        executionMode: hasPendingWork ? 'resume_interrupted' : 'stage',
+        recordSwitchHistory: true,
+        reason: hasPendingWork
+          ? '首选执行器额度已重置，安全点自动切回继续推进 (FR-QUO-06)'
+          : '首选执行器额度已重置，安全点静默切回待命 (FR-QUO-06)',
         actor: 'system:safe_return',
       });
 
@@ -794,7 +954,12 @@ export class WorkflowEngine {
         action: 'quota.safe_return.executed',
         targetType: 'task',
         targetId: task.id,
-        detail: { fromHarness: task.harness, toHarness: targetHarness, toModel: targetModel },
+        detail: {
+          fromHarness: task.harness,
+          toHarness: targetHarness,
+          toModel: targetModel,
+          executionMode: hasPendingWork ? 'resume_interrupted' : 'stage',
+        },
       });
     } finally {
       this.switchingTasks.delete(taskId);

@@ -514,6 +514,37 @@ describe('M3 v3 Dynamic 16k/Delta Portable Handoff, Queue/Steer & @/Skills Disco
             modernHostWs!.send(
               JSON.stringify(createWSFrame('session.response', { ok: true, data: { interrupted: true } }, { id: frame.id })),
             );
+          } else if (frame.type === 'session.close') {
+            modernHostWs!.send(
+              JSON.stringify(createWSFrame('session.response', { ok: true, data: { closed: true } }, { id: frame.id })),
+            );
+          } else if (frame.type === 'git.artifact.read') {
+            modernHostWs!.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { exists: false, content: '', size: 0, isBase64: false } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          } else if (frame.type === 'git.artifact.write') {
+            const p = (frame.payload ?? {}) as { worktreePath?: string; relPath?: string };
+            modernHostWs!.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      path: `${p.worktreePath ?? 'C:\\ws\\m3'}\\.agents\\task\\${p.relPath ?? 'ledger.md'}`,
+                      relPath: p.relPath ?? 'ledger.md',
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
           }
         });
         modernHostWs!.once('error', reject);
@@ -795,21 +826,13 @@ describe('M3 v3 Dynamic 16k/Delta Portable Handoff, Queue/Steer & @/Skills Disco
       }
       expect(pausedState).toBe(true);
 
-      // Ensure host session is running/idle so native steer triggers on promote
-      modernHostWs!.send(
-        JSON.stringify(
-          createWSFrame('host.event', {
-            seq: seqCounter++,
-            hostId: modernHostId,
-            taskId,
-            sessionId: activeSessionId,
-            eventType: 'status',
-            ts: new Date().toISOString(),
-            payload: { status: 'idle' },
-          }),
-        ),
-      );
-      await new Promise((r) => setTimeout(r, 80));
+      // Start a fresh running turn after the failed session settled so native steer triggers cleanly on promote
+      const restartTurn = await apiJson<{ sessionId: string }>(`/api/threads/${taskId}/messages`, {
+        method: 'POST',
+        body: { prompt: 'Resume turn after upstream failure' },
+      });
+      expect(restartTurn.status).toBe(200);
+      await new Promise((r) => setTimeout(r, 40));
 
       // Promote item #2 via native session.steer
       const promoted = await apiJson<{ steered: boolean; mode: string }>(

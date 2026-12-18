@@ -219,6 +219,7 @@ const (
 	WSFrameTypeGitWorktreeInspectConfig WSFrameType = "git.worktree.inspect_config"
 	WSFrameTypeGitWorktreeApproveSetup WSFrameType = "git.worktree.approve_setup"
 	WSFrameTypeGitBranchesList WSFrameType = "git.branches.list"
+	WSFrameTypeGitWorkspaceSnapshot WSFrameType = "git.workspace.snapshot"
 	WSFrameTypeGitResponse WSFrameType = "git.response"
 	WSFrameTypeSessionStart WSFrameType = "session.start"
 	WSFrameTypeSessionSend WSFrameType = "session.send"
@@ -235,6 +236,8 @@ const (
 	WSFrameTypeModelsReport WSFrameType = "models.report"
 	WSFrameTypeSkillsPoll WSFrameType = "skills.poll"
 	WSFrameTypeSkillsReport WSFrameType = "skills.report"
+	WSFrameTypeCapabilitiesInspect WSFrameType = "capabilities.inspect"
+	WSFrameTypeCapabilitiesReport WSFrameType = "capabilities.report"
 	WSFrameTypeExternalScan WSFrameType = "external.scan"
 	WSFrameTypeExternalCheckLock WSFrameType = "external.check_lock"
 	WSFrameTypeExternalRead WSFrameType = "external.read"
@@ -294,6 +297,7 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeGitWorktreeInspectConfig,
 	WSFrameTypeGitWorktreeApproveSetup,
 	WSFrameTypeGitBranchesList,
+	WSFrameTypeGitWorkspaceSnapshot,
 	WSFrameTypeGitResponse,
 	WSFrameTypeSessionStart,
 	WSFrameTypeSessionSend,
@@ -310,6 +314,8 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeModelsReport,
 	WSFrameTypeSkillsPoll,
 	WSFrameTypeSkillsReport,
+	WSFrameTypeCapabilitiesInspect,
+	WSFrameTypeCapabilitiesReport,
 	WSFrameTypeExternalScan,
 	WSFrameTypeExternalCheckLock,
 	WSFrameTypeExternalRead,
@@ -596,6 +602,8 @@ type SessionStartCommand struct {
 	Attachments []AttachmentPayload `json:"attachments,omitempty"`
 	CollaborationMode string `json:"collaborationMode,omitempty"`
 	Channel *RuntimeChannelConfig `json:"channel,omitempty"`
+	BridgeMcpNames []string `json:"bridgeMcpNames,omitempty"`
+	BridgeSkillSlugs []string `json:"bridgeSkillSlugs,omitempty"`
 }
 
 // SessionSendCommand: Send a user turn to an active session.
@@ -1091,4 +1099,80 @@ type ChannelProbeReportPayload struct {
 	InferencePreview string `json:"inferencePreview,omitempty"`
 	NormalizedBaseUrl string `json:"normalizedBaseUrl,omitempty"`
 	Error string `json:"error,omitempty"`
+}
+
+// MCPServerCapabilityEntry: Metadata-only local MCP server capability entry discovered across harness configs (zero secret values).
+type MCPServerCapabilityEntry struct {
+	Name string `json:"name"`
+	Transport string `json:"transport"`
+	ConfiguredIn []string `json:"configuredIn"`
+	CommandBase string `json:"commandBase,omitempty"`
+	UrlHost string `json:"urlHost,omitempty"`
+	RequiredEnvKeys []string `json:"requiredEnvKeys,omitempty"`
+	MissingEnvKeys []string `json:"missingEnvKeys,omitempty"`
+	IsProjectScoped bool `json:"isProjectScoped,omitempty"`
+	Portable bool `json:"portable"`
+	NonPortableReason string `json:"nonPortableReason,omitempty"`
+}
+
+// SkillCapabilityEntry: Cross-harness visibility metadata for a discovered local SKILL.md entry.
+type SkillCapabilityEntry struct {
+	Slug string `json:"slug"`
+	Trigger string `json:"trigger"`
+	Name string `json:"name"`
+	Description string `json:"description"`
+	Source string `json:"source"`
+	NativeHarnesses []string `json:"nativeHarnesses"`
+	FilePath string `json:"filePath,omitempty"`
+	Portable bool `json:"portable"`
+}
+
+// PluginCapabilityEntry: Enabled harness plugin metadata indicating cross-harness portability.
+type PluginCapabilityEntry struct {
+	ID string `json:"id"`
+	Name string `json:"name"`
+	Harness string `json:"harness"`
+	Enabled bool `json:"enabled"`
+	Portable bool `json:"portable"`
+	NonPortableReason string `json:"nonPortableReason,omitempty"`
+}
+
+// RuleFileEntry: Project instruction/rule file discovered in a worktree and the harnesses that natively load it.
+type RuleFileEntry struct {
+	FileName string `json:"fileName"`
+	RelPath string `json:"relPath"`
+	NativeHarnesses []string `json:"nativeHarnesses"`
+}
+
+// CapabilitiesInspectCommand: Request Host to inspect MCP servers, skills, plugins, and rule files across harnesses.
+type CapabilitiesInspectCommand struct {
+	WorktreePath string `json:"worktreePath,omitempty"`
+}
+
+// CapabilitiesReportPayload: Cross-harness capability parity report returned by Host (zero secret values).
+type CapabilitiesReportPayload struct {
+	HostID string `json:"hostId,omitempty"`
+	WorktreePath string `json:"worktreePath,omitempty"`
+	McpServers []MCPServerCapabilityEntry `json:"mcpServers"`
+	Skills []SkillCapabilityEntry `json:"skills"`
+	Plugins []PluginCapabilityEntry `json:"plugins"`
+	RuleFiles []RuleFileEntry `json:"ruleFiles"`
+}
+
+// WorkspaceFileDigest: Fast file digest entry in a workspace snapshot for delta reconciliation across harness switches.
+type WorkspaceFileDigest struct {
+	Path string `json:"path"`
+	Status string `json:"status"`
+	Digest string `json:"digest"`
+}
+
+// WorkspaceSnapshotCommand: Request Host to capture HEAD SHA and dirty/untracked file digests inside a worktree.
+type WorkspaceSnapshotCommand struct {
+	WorktreePath string `json:"worktreePath"`
+}
+
+// WorkspaceSnapshotPayload: Point-in-time workspace fingerprint excluding .agents/task/ for cross-harness delta reconciliation.
+type WorkspaceSnapshotPayload struct {
+	HeadSha string `json:"headSha"`
+	DirtyFiles []WorkspaceFileDigest `json:"dirtyFiles"`
 }

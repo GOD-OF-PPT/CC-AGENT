@@ -157,6 +157,42 @@ export const projects = pgTable(
   (table) => [index('idx_projects_host_id').on(table.hostId)],
 );
 
+export interface WorkspaceFileDigestEntry {
+  path: string;
+  status: string;
+  digest: string;
+}
+
+export interface WorkspaceSnapshotState {
+  headSha: string;
+  dirtyFiles: WorkspaceFileDigestEntry[];
+  capturedAt?: string;
+}
+
+export interface HarnessThreadAnchor {
+  externalThreadId: string;
+  lastSeenEventId: string | null;
+  lastSeenTimestamp: string;
+  workspaceSnapshot?: WorkspaceSnapshotState;
+  model?: string;
+  effort?: string;
+  updatedAt: string;
+}
+
+export interface StagedSwitchState {
+  fromHarness: string;
+  targetHarness: string;
+  targetChannelId: string | null;
+  targetModel: string;
+  targetEffort: string;
+  collaborationMode: 'plan' | 'default';
+  bridgeMcpNames: string[];
+  bridgeSkillSlugs: string[];
+  ruleFilesToAnchor?: string[];
+  reason?: string;
+  stagedAt: string;
+}
+
 export const tasks = pgTable(
   'tasks',
   {
@@ -200,6 +236,9 @@ export const tasks = pgTable(
     lastVisitedAt: timestamp('last_visited_at', { withTimezone: true }),
     originKind: text('origin_kind').notNull().default('managed'), // 'managed' | 'external_resumed'
     originExternalId: text('origin_external_id'),
+    harnessAnchorsJson: jsonb('harness_anchors_json').$type<Record<string, HarnessThreadAnchor>>().notNull().default({}),
+    stagedSwitchJson: jsonb('staged_switch_json').$type<StagedSwitchState | null>(),
+    collaborationMode: text('collaboration_mode').notNull().default('default'),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),

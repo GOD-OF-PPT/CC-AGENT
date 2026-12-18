@@ -31,6 +31,10 @@ import {
   type TaskProgressLedgerResult,
 } from '../context/ledger.js';
 import {
+  captureHostWorkspaceSnapshot,
+  evaluateSwitchPreflight,
+} from '../context/preflight.js';
+import {
   buildDynamicPortableHandoff,
   convertImportedMessagesToHandoffEvents,
   upsertTaskLedgerArtifact,
@@ -47,11 +51,17 @@ import {
   projects,
   sessions,
   tasks,
+  type HarnessThreadAnchor,
   type TaskRow,
 } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { QuotaService } from '../quotas/routes.js';
-import { classifySessionError, type SessionService } from '../sessions/service.js';
+import {
+  buildHarnessAnchorKey,
+  classifySessionError,
+  lookupHarnessAnchor,
+  type SessionService,
+} from '../sessions/service.js';
 import {
   buildRawImageResponse,
   resolveCliGeneratedMediaDirs,
@@ -602,12 +612,15 @@ const takeoverSchema = z.object({
   force: z.boolean().optional(),
   projectId: z.string().min(1).optional(),
   initialPrompt: z.string().max(200_000).optional(),
+  resumeInterrupted: z.boolean().optional(),
   targetHarness: z.enum(HARNESS_KINDS).optional(),
   targetChannelId: z.string().max(80).nullable().optional(),
   model: z.string().max(120).optional(),
   effort: z.string().max(40).optional(),
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
   collaborationMode: z.enum(['plan', 'default']).optional(),
+  bridgeMcpNames: z.array(z.string().max(120)).max(32).optional(),
+  bridgeSkillSlugs: z.array(z.string().max(120)).max(32).optional(),
   attachments: z
     .array(
       z.object({
@@ -617,6 +630,13 @@ const takeoverSchema = z.object({
       }),
     )
     .optional(),
+});
+
+const externalSwitchPreflightSchema = z.object({
+  targetHarness: z.enum(HARNESS_KINDS),
+  targetHostId: z.string().max(80).nullable().optional(),
+  targetChannelId: z.string().max(80).nullable().optional(),
+  targetModel: z.string().max(120).optional(),
 });
 
 export class TakeoverConflictError extends Error {
@@ -3026,6 +3046,49 @@ export class ExternalSessionService {
     };
   }
 
+  async evaluateExternalSwitchPreflight(
+    externalSessionId: string,
+    opts: {
+      targetHarness: HarnessKind;
+      targetHostId?: string | null;
+      targetChannelId?: string | null;
+      targetModel?: string;
+    },
+  ) {
+    const [ext] = await this.db
+      .select()
+      .from(externalSessions)
+      .where(eq(externalSessions.id, externalSessionId))
+      .limit(1);
+    if (!ext) {
+      throw new Error('External session not found');
+    }
+    const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, ext.hostId)).limit(1);
+    const extSummary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+    let sourceMsgs: ExternalPreviewMessage[] = Array.isArray(extSummary.lastMessages)
+      ? sanitizeCachedMessages(extSummary.lastMessages as ExternalPreviewMessage[]).messages
+      : [];
+    if (hostRow && this.hub.isHostOnline(ext.hostId)) {
+      const readRes = await this.readExternalTranscript(ext, hostRow).catch(() => null);
+      if (readRes && readRes.parsed.messages.length > 0) {
+        sourceMsgs = readRes.parsed.messages.slice(-200);
+      }
+    }
+    const importedEvents = convertImportedMessagesToHandoffEvents(sourceMsgs, new Date().toISOString());
+    return evaluateSwitchPreflight(this.db, this.hub, {
+      hostId: ext.hostId,
+      targetHostId: opts.targetHostId,
+      worktreePath: ext.cwd?.trim() || hostRow?.cloneRoot?.trim() || '',
+      sourceHarness: ext.harness,
+      targetHarness: opts.targetHarness,
+      targetChannelId: opts.targetChannelId ?? null,
+      targetModel: opts.targetModel,
+      events: [],
+      importedEvents,
+      hasNativeAnchor: opts.targetHarness === ext.harness && !opts.targetChannelId,
+    });
+  }
+
   /**
    * One-click external session takeover (FR-EXT-02, FR-EXT-03).
    * Verifies live lock state before invoking native resume (`thread/resume`, `--resume`, or ACP `session/load`).
@@ -3036,12 +3099,15 @@ export class ExternalSessionService {
       force?: boolean;
       projectId?: string;
       initialPrompt?: string;
+      resumeInterrupted?: boolean;
       targetHarness?: HarnessKind;
       targetChannelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
       collaborationMode?: 'plan' | 'default';
+      bridgeMcpNames?: string[];
+      bridgeSkillSlugs?: string[];
       attachments?: AttachmentPayload[];
       actor: string;
       ip?: string;
@@ -3091,12 +3157,15 @@ export class ExternalSessionService {
       force?: boolean;
       projectId?: string;
       initialPrompt?: string;
+      resumeInterrupted?: boolean;
       targetHarness?: HarnessKind;
       targetChannelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
       collaborationMode?: 'plan' | 'default';
+      bridgeMcpNames?: string[];
+      bridgeSkillSlugs?: string[];
       attachments?: AttachmentPayload[];
       actor: string;
       ip?: string;
@@ -3266,16 +3335,22 @@ export class ExternalSessionService {
             null,
           trigger: 'executor_switch',
         });
+        const existingAnchors = (existingTask.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null) ?? {};
+        const existingTargetAnchor = lookupHarnessAnchor(existingAnchors, targetHarness, targetChannelId);
         const handoff = buildDynamicPortableHandoff({
           task: existingTask,
           fromHarness: existingTask.harness,
           toHarness: targetHarness,
+          targetChannelId,
           targetModel: nextModel,
           events: normalizedLiveEvents,
           importedEvents,
           priorSessions,
           diffFiles,
           ledgerPath: LEDGER_FILE_PATH,
+          targetAnchor: existingTargetAnchor,
+          bridgedMcpNames: opts.bridgeMcpNames,
+          bridgedSkillPaths: (opts.bridgeSkillSlugs ?? []).map((s) => `.agents/task/skills/${s}/SKILL.md`),
           reason: '跨执行器便携接管本地会话',
           followUpPrompt: followUp,
         });
@@ -3331,10 +3406,14 @@ export class ExternalSessionService {
           effort: nextEffort,
           permissionLevel: opts.permissionLevel ?? (existingTask.permissionLevel as PermissionLevel),
           initialPrompt: handoffPrompt,
+          userVisiblePrompt: followUp || null,
           attachments: opts.attachments,
           resumeThreadId: targetChannelId ? undefined : handoff.resumeExternalThreadId,
           parentSessionId: prevSession?.id,
           handoffSummary: handoff.markdown,
+          collaborationMode: opts.collaborationMode,
+          bridgeMcpNames: opts.bridgeMcpNames,
+          bridgeSkillSlugs: opts.bridgeSkillSlugs,
         });
         await upsertTaskLedgerArtifact(this.db, existingTask.id, newSession.id, ledger, 'executor_switch');
         await this.db
@@ -3569,6 +3648,21 @@ export class ExternalSessionService {
         ? `跨执行器便携接管本地历史会话 (${sourceHarness} → ${targetHarness}, ${ext.externalId})。`
         : `继续本机历史会话 (${sourceHarness}:${ext.externalId})。请简述当前进度并准备继续执行。`);
 
+    // Seed original external thread anchor immediately under its composite native namespace
+    // so switching BACK to sourceHarness later natively resumes ext.externalId with exact delta + file reconciliation!
+    const initialWorkspaceSnapshot = await captureHostWorkspaceSnapshot(this.hub, ext.hostId, targetCwd);
+    const initialHarnessAnchors: Record<string, HarnessThreadAnchor> = {
+      [buildHarnessAnchorKey(sourceHarness, null)]: {
+        externalThreadId: ext.externalId,
+        lastSeenEventId: '__origin_takeover__',
+        lastSeenTimestamp: importedCutoffTimestamp,
+        ...(initialWorkspaceSnapshot ? { workspaceSnapshot: initialWorkspaceSnapshot } : {}),
+        ...(detectedModel ? { model: detectedModel } : {}),
+        ...(detectedEffort ? { effort: detectedEffort } : {}),
+        updatedAt: importedCutoffTimestamp,
+      },
+    };
+
     await this.db.insert(tasks).values({
       id: taskId,
       projectId: project.id,
@@ -3585,9 +3679,11 @@ export class ExternalSessionService {
       model: chosenModel,
       effort: chosenEffort,
       permissionLevel: chosenPermission,
+      collaborationMode: opts.collaborationMode ?? 'default',
       source: 'external_takeover',
       originKind: 'external_resumed',
       originExternalId: ext.externalId,
+      harnessAnchorsJson: initialHarnessAnchors,
       lifecycleState: 'active',
       lastVisitedAt: new Date(),
       sourceRefJson: {
@@ -3608,12 +3704,31 @@ export class ExternalSessionService {
     let handoffMarkdown: string | undefined;
     let handoffMeta: { mode: string; estimatedTokens: number; byteLength: number } | undefined;
     let takeoverLedger: TaskProgressLedgerResult | undefined;
+    let bridgeMcpNames = Array.isArray(opts.bridgeMcpNames) ? opts.bridgeMcpNames : [];
+    let bridgeSkillSlugs = Array.isArray(opts.bridgeSkillSlugs) ? opts.bridgeSkillSlugs : [];
+    let ruleFilesToAnchor: string[] = [];
 
     if (isCrossHarness) {
       const syntheticEvents = convertImportedMessagesToHandoffEvents(
         handoffSourceMessages,
         importedCutoffTimestamp,
       );
+      if (opts.bridgeMcpNames === undefined || opts.bridgeSkillSlugs === undefined) {
+        const preflight = await evaluateSwitchPreflight(this.db, this.hub, {
+          hostId: ext.hostId,
+          worktreePath: targetCwd,
+          sourceHarness,
+          targetHarness,
+          events: [],
+          importedEvents: syntheticEvents,
+          hasNativeAnchor: false,
+        }).catch(() => null);
+        if (preflight) {
+          if (opts.bridgeMcpNames === undefined) bridgeMcpNames = preflight.autoBridgeMcps;
+          if (opts.bridgeSkillSlugs === undefined) bridgeSkillSlugs = preflight.autoBridgeSkills;
+          ruleFilesToAnchor = preflight.ruleFilesToAnchor;
+        }
+      }
       const diffRes = await this.hub
         .requestHost<{ files?: Array<{ path?: string; additions?: number; deletions?: number }> }>(
           ext.hostId,
@@ -3630,9 +3745,10 @@ export class ExternalSessionService {
         events: syntheticEvents,
         priorSessions: [],
         diffFiles,
-        trigger: 'external_takeover',
+        trigger: opts.resumeInterrupted ? 'turn_failed' : 'external_takeover',
       });
       takeoverLedger = ledger;
+      const bridgedSkillPaths = bridgeSkillSlugs.map((slug) => `.agents/task/skills/${slug}/SKILL.md`);
       const handoff = buildDynamicPortableHandoff({
         task: taskRow,
         fromHarness: sourceHarness,
@@ -3642,6 +3758,9 @@ export class ExternalSessionService {
         priorSessions: [],
         diffFiles,
         ledgerPath: LEDGER_FILE_PATH,
+        bridgedMcpNames: bridgeMcpNames,
+        bridgedSkillPaths,
+        ruleFilesToAnchor,
         reason: `跨执行器便携接管本地会话 (${sourceHarness} → ${targetHarness})`,
         followUpPrompt: followUpPrompt || undefined,
       });
@@ -3678,21 +3797,33 @@ export class ExternalSessionService {
       const wroteLedger = Boolean(ledgerWriteRes?.path);
       const readGuide =
         wroteLedger && wroteHandoff
-          ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度、已完成项与未完成待办（如需查看对话细节可辅读 \`.agents/task/handoff.md\`）`
+          ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度、中断现场与未完成待办（如需查看对话细节可辅读 \`.agents/task/handoff.md\`）`
           : wroteLedger
             ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度与待办`
             : wroteHandoff
               ? '请先阅读 `.agents/task/handoff.md` 了解上下文与当前进度'
               : '';
+      const bridgeHints: string[] = [];
+      if (bridgedSkillPaths.length > 0) {
+        bridgeHints.push(`已镜像激活 Skill：${bridgedSkillPaths.map((p) => `\`${p}\``).join('、')}（请优先读取）`);
+      }
+      if (ruleFilesToAnchor.length > 0) {
+        bridgeHints.push(`项目规范锚点：${ruleFilesToAnchor.map((r) => `\`${r}\``).join('、')}`);
+      }
+      const bridgeSuffix = bridgeHints.length > 0 ? ` ${bridgeHints.join('；')}。` : '';
       const inlineFallback = `${ledger.markdown}\n\n---\n\n${handoff.markdown}`.slice(0, 12_000);
       if (readGuide) {
-        sessionPrompt = followUpPrompt
-          ? `你正在接手本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。${readGuide}，并直接执行用户的最新指令：\n\n${followUpPrompt}`
-          : `你正在接手本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。${readGuide}，并准备继续完成任务：${ext.title}`;
+        if (opts.resumeInterrupted && !followUpPrompt) {
+          sessionPrompt = `你正在断点接管本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。${readGuide}。${bridgeSuffix}请先核查「中断现场」涉及的文件是否处于半成品状态，确认无残缺后直接从断点继续推进剩余待办，严禁从头重做已完成项。`;
+        } else {
+          sessionPrompt = followUpPrompt
+            ? `你正在接手本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。${readGuide}。${bridgeSuffix}请直接执行用户的最新指令：\n\n${followUpPrompt}`
+            : `你正在接手本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。${readGuide}。${bridgeSuffix}请准备继续完成任务：${ext.title}`;
+        }
       } else {
         sessionPrompt = followUpPrompt
-          ? `你正在接手原 ${sourceHarness} 本地历史会话（切换至 ${targetHarness}）。以下是结构化进度账本与交接摘要：\n\n${inlineFallback}\n\n请基于以上上下文直接执行用户的最新指令：\n\n${followUpPrompt}`
-          : `你正在接手原 ${sourceHarness} 本地历史会话（切换至 ${targetHarness}）。以下是结构化进度账本与交接摘要：\n\n${inlineFallback}\n\n请简述当前进度并准备继续执行。`;
+          ? `你正在接手原 ${sourceHarness} 本地历史会话（切换至 ${targetHarness}）。${bridgeSuffix}以下是结构化进度账本与交接摘要：\n\n${inlineFallback}\n\n请基于以上上下文直接执行用户的最新指令：\n\n${followUpPrompt}`
+          : `你正在断点接管原 ${sourceHarness} 本地历史会话（切换至 ${targetHarness}）。${bridgeSuffix}以下是结构化进度账本与交接摘要：\n\n${inlineFallback}\n\n请先核查未完成工作与中断现场后继续推进。`;
       }
     }
 
@@ -3706,9 +3837,13 @@ export class ExternalSessionService {
         permissionLevel: chosenPermission,
         resumeThreadId: isCrossHarness ? undefined : ext.externalId,
         initialPrompt: sessionPrompt,
+        // Never pollute timeline with system handoff prompt text!
+        userVisiblePrompt: isCrossHarness ? (followUpPrompt || null) : undefined,
         handoffSummary: handoffMarkdown,
         attachments: opts.attachments,
         collaborationMode: opts.collaborationMode,
+        bridgeMcpNames,
+        bridgeSkillSlugs,
       });
     } catch (err) {
       // Atomic rollback: never leave an orphaned running/failed task behind when initial takeover fails
@@ -3989,6 +4124,21 @@ export function createExternalSessionRoutes(
       }
       const status = (err as { status?: number }).status === 409 ? 409 : 400;
       return c.json({ error: (err as Error).message }, status);
+    }
+  });
+
+  router.post('/:id/switch-preflight', async (c) => {
+    const id = c.req.param('id');
+    const parsed = externalSwitchPreflightSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid switch-preflight payload' }, 400);
+    }
+    try {
+      const res = await extService.evaluateExternalSwitchPreflight(id, parsed.data);
+      return c.json(res);
+    } catch (err) {
+      const msg = (err as Error).message || 'Preflight failed';
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 502);
     }
   });
 

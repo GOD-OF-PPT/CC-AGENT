@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
+import { clampEffortForModel } from '../context/preflight.js';
 import type { AppDb } from '../db/index.js';
 import { hosts, modelCatalogs, modelChannels, quotaStates, teamTemplates, type TeamTemplateRow } from '../db/schema.js';
 
@@ -155,6 +156,7 @@ const updateTeamTemplateSchema = z.object({
 export interface LiveCatalogEntry {
   id: string;
   isDefault?: boolean;
+  efforts?: string[];
   defaultEffort?: string;
 }
 
@@ -205,7 +207,7 @@ export async function resolveLiveHarnessModel(
   }
 
   const normReq = reqM.toLowerCase();
-  const matchesLive = liveModels.some((m) => {
+  const matchedLive = liveModels.find((m) => {
     const lid = m.id.trim().toLowerCase();
     if (lid === normReq) return true;
     // Antigravity effort-suffixed IDs (`gemini4-carbon` -> `gemini-4-carbon-high`)
@@ -217,12 +219,19 @@ export async function resolveLiveHarnessModel(
     return false;
   });
 
-  if (reqM && matchesLive) {
-    return { model: reqM, effort: reqE };
+  if (reqM && matchedLive) {
+    return {
+      model: reqM,
+      effort: clampEffortForModel(reqE, matchedLive.efforts, matchedLive.defaultEffort),
+    };
   }
   // Claude CLI always accepts its canonical aliases (`opus`, `sonnet`, `haiku`)
   if (harness === 'claude' && ['opus', 'sonnet', 'haiku'].includes(normReq)) {
-    return { model: reqM, effort: reqE };
+    const aliasHint = liveModels.find((m) => m.id.toLowerCase().includes(normReq));
+    return {
+      model: reqM,
+      effort: clampEffortForModel(reqE, aliasHint?.efforts, aliasHint?.defaultEffort),
+    };
   }
 
   const metaEntry = rawItems.find(
@@ -236,7 +245,11 @@ export async function resolveLiveHarnessModel(
     liveModels[0];
   return {
     model: def.id.trim(),
-    effort: reqE || def.defaultEffort || metaEntry?.__catalogMeta?.defaultEffort || 'high',
+    effort: clampEffortForModel(
+      reqE || def.defaultEffort || metaEntry?.__catalogMeta?.defaultEffort || 'high',
+      def.efforts,
+      def.defaultEffort || metaEntry?.__catalogMeta?.defaultEffort,
+    ),
   };
 }
 

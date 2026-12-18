@@ -641,6 +641,7 @@ export class HostHub {
         frame.type === 'session.response' ||
         frame.type === 'models.report' ||
         frame.type === 'skills.report' ||
+        frame.type === 'capabilities.report' ||
         frame.type === 'external.report' ||
         frame.type === 'channel.probe.report' ||
         frame.type === 'host.stop.response' ||

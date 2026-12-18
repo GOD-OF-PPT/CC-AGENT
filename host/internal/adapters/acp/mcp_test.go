@@ -13,7 +13,7 @@ import (
 )
 
 func TestBuildACPMCPServersFormatsStdioEntry(t *testing.T) {
-	if got := buildACPMCPServers(nil, ""); len(got) != 0 {
+	if got := buildACPMCPServers(nil, nil, ""); len(got) != 0 {
 		t.Fatalf("expected empty slice when nil, got %+v", got)
 	}
 
@@ -26,9 +26,23 @@ func TestBuildACPMCPServersFormatsStdioEntry(t *testing.T) {
 	}, "t-acp1", "ses-acp2")
 
 	readyPath := filepath.Join(t.TempDir(), "ready.flag")
-	servers := buildACPMCPServers(mcpCfg, readyPath)
-	if len(servers) != 1 {
-		t.Fatalf("expected 1 ACP MCP server, got %d", len(servers))
+	servers := buildACPMCPServers(mcpCfg, []adapters.SessionMCPConfig{
+		{
+			ServerName: "tuilan_db",
+			Transport:  "stdio",
+			Command:    "npx",
+			Args:       []string{"-y", "@tuilan/mcp-db"},
+			Env:        map[string]string{"DB_URL": "sqlite://local"},
+		},
+		{
+			ServerName: "docs_http",
+			Transport:  "http",
+			URL:        "https://mcp.example.com/sse",
+			Headers:    map[string]string{"Authorization": "Bearer secret"},
+		},
+	}, readyPath)
+	if len(servers) != 3 {
+		t.Fatalf("expected 3 ACP MCP servers (cc_agent + 2 bridged), got %d", len(servers))
 	}
 	raw, err := json.Marshal(servers)
 	if err != nil {
@@ -37,6 +51,12 @@ func TestBuildACPMCPServersFormatsStdioEntry(t *testing.T) {
 	s := string(raw)
 	if !strings.Contains(s, `"name":"cc_agent"`) || !strings.Contains(s, `"command":"/usr/local/bin/cc-host"`) {
 		t.Fatalf("unexpected ACP mcpServers JSON: %s", s)
+	}
+	if !strings.Contains(s, `"name":"tuilan_db"`) || !strings.Contains(s, `"command":"npx"`) {
+		t.Fatalf("missing bridged stdio MCP in ACP payload: %s", s)
+	}
+	if !strings.Contains(s, `"name":"docs_http"`) || !strings.Contains(s, `"type":"http"`) || !strings.Contains(s, `"url":"https://mcp.example.com/sse"`) {
+		t.Fatalf("missing bridged http MCP in ACP payload: %s", s)
 	}
 	if !strings.Contains(s, `{"name":"CC_TASK_ID","value":"t-acp1"}`) || !strings.Contains(s, `{"name":"CC_SESSION_ID","value":"ses-acp2"}`) {
 		t.Fatalf("expected ACP env array with task/session vars, got: %s", s)

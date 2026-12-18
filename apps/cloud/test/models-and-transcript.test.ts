@@ -629,9 +629,11 @@ model = "gpt-5.6-luna"
         const res = await apiJson<{ items: Array<{ id: string; name: string; version: string; online: boolean; capabilities?: string[] }> }>('/api/hosts');
         return res.data.items.find((h) => h.name === 'v02-Mock-Host' && h.online);
       }, 12_000);
-      expect(hostRow.version).toBe('0.4.13');
+      expect(hostRow.version).toBe('0.4.14');
       expect(hostRow.capabilities).toContain('models.catalog');
       expect(hostRow.capabilities).toContain('host.stop');
+      expect(hostRow.capabilities).toContain('capabilities.inspect');
+      expect(hostRow.capabilities).toContain('git.workspace.snapshot');
       expect(hostRow.capabilities).toContain('channels.custom');
       expect(hostRow.capabilities).toContain('channels.bridge');
       expect(hostRow.capabilities).toContain('channels.probe');

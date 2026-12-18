@@ -99,4 +99,18 @@ func TestPolicyFourTierMatrixAndHardGuard(t *testing.T) {
 			}
 		}
 	}
+
+	// 8. auto_in_worktree allows read-only access to known global skill directories outside worktree,
+	// while still gating writes outside worktree!
+	globalSkillFile := filepath.Join(filepath.Dir(wt), ".codex", "skills", "tuilan-recall", "SKILL.md")
+	for _, readTool := range []string{"read_file", "fs/read_text_file", "view_file", "Read"} {
+		res := Evaluate(protocol.PermissionLevelAutoInWorktree, wt, nil, readTool, "", globalSkillFile)
+		if res.Action != "allow" {
+			t.Fatalf("readTool=%s on global skill path should be allowed in auto_in_worktree, got %+v", readTool, res)
+		}
+	}
+	writeSkillRes := Evaluate(protocol.PermissionLevelAutoInWorktree, wt, nil, "write_file", "", globalSkillFile)
+	if writeSkillRes.Action != "ask" || writeSkillRes.Category != "out_of_worktree" {
+		t.Fatalf("writes to global skill path outside worktree must still ask/out_of_worktree, got %+v", writeSkillRes)
+	}
 }

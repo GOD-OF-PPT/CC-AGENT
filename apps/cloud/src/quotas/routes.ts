@@ -19,7 +19,7 @@ export interface ModelGroupMember {
   effort: string;
 }
 
-const DEFAULT_GROUPS: Array<{ slug: string; name: string; kind: string; members: ModelGroupMember[] }> = [
+export const DEFAULT_MODEL_GROUPS: Array<{ slug: string; name: string; kind: string; members: ModelGroupMember[] }> = [
   {
     slug: 'opus-5.5',
     name: 'Claude Opus 5.5 三家等价组 (D37)',
@@ -317,7 +317,7 @@ export class QuotaService {
   }
 
   async seedDefaults(): Promise<void> {
-    for (const grp of DEFAULT_GROUPS) {
+    for (const grp of DEFAULT_MODEL_GROUPS) {
       await this.db
         .insert(modelGroups)
         .values({
@@ -460,6 +460,23 @@ export class QuotaService {
         );
       }
       return;
+    }
+
+    // Guard: local `passive_stats` fallback (e.g. Claude stats-cache.json reporting hardcoded 0%/normal)
+    // must NOT clobber a fresh active `exhausted` state (e.g. from a real 429 passive_event) before reset/cooldown.
+    if (existing.length > 0 && item.source === 'passive_stats') {
+      const cur = existing[0];
+      if (cur.status === 'exhausted') {
+        const resetMs = cur.resetAt instanceof Date ? cur.resetAt.getTime() : Number.NaN;
+        const curUpdatedMs =
+          cur.updatedAt instanceof Date ? cur.updatedAt.getTime() : Date.parse(String(cur.updatedAt)) || 0;
+        const stillWithinCooldown = Number.isFinite(resetMs)
+          ? resetMs > now.getTime()
+          : now.getTime() - curUpdatedMs < 5 * 60 * 1000;
+        if (stillWithinCooldown) {
+          return;
+        }
+      }
     }
 
     // Defense-in-depth guard: never let an unrelated Free ChatGPT `active_rpc` snapshot

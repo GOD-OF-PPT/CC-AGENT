@@ -1282,6 +1282,31 @@ func isCodexActiveWriterError(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "already has an active writer")
 }
 
+func isCodexUnknownFieldError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "unknown field") ||
+		strings.Contains(low, "invalid params") ||
+		strings.Contains(low, "excludeturns") ||
+		strings.Contains(low, "exclude_turns")
+}
+
+func buildCodexForkParams(threadID, worktreePath, approvalPolicy, sandbox, model string, includeExcludeTurns bool) map[string]any {
+	params := map[string]any{
+		"threadId":       threadID,
+		"cwd":            worktreePath,
+		"approvalPolicy": approvalPolicy,
+		"sandbox":        sandbox,
+		"model":          model,
+	}
+	if includeExcludeTurns {
+		params["excludeTurns"] = false
+	}
+	return params
+}
+
 // formatTOMLString formats a string as a TOML literal string ('...') whenever safe.
 // Using single quotes avoids embedded double quotes (") and backslash escaping, which
 // also prevents Windows cmd.exe batch wrappers from corrupting quoted argv tokens.
@@ -1301,16 +1326,40 @@ func formatTOMLStringArray(items []string) string {
 	return "[" + strings.Join(parts, ",") + "]"
 }
 
-func applyCodexMCPConfig(mcp *adapters.SessionMCPConfig, args []string, env *rpc.EnvOverrides) []string {
-	if mcp == nil || strings.TrimSpace(mcp.Command) == "" {
-		return args
+func sanitizeCodexMCPKey(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
 	}
-	name := strings.TrimSpace(mcp.ServerName)
+	return strings.Trim(b.String(), "_")
+}
+
+func appendSingleCodexMCP(mcp adapters.SessionMCPConfig, defaultName string, out []string, env *rpc.EnvOverrides) []string {
+	name := sanitizeCodexMCPKey(mcp.ServerName)
 	if name == "" {
-		name = "cc_agent"
+		name = defaultName
+	}
+	if name == "" {
+		return out
 	}
 
-	out := append(args,
+	transport := strings.ToLower(strings.TrimSpace(mcp.Transport))
+	if transport == "http" || transport == "sse" || (strings.TrimSpace(mcp.Command) == "" && strings.TrimSpace(mcp.URL) != "") {
+		if strings.TrimSpace(mcp.URL) == "" {
+			return out
+		}
+		out = append(out, "-c", fmt.Sprintf("mcp_servers.%s.url=%s", name, formatTOMLString(strings.TrimSpace(mcp.URL))))
+		return out
+	}
+
+	if strings.TrimSpace(mcp.Command) == "" {
+		return out
+	}
+	out = append(out,
 		"-c", fmt.Sprintf("mcp_servers.%s.command=%s", name, formatTOMLString(mcp.Command)),
 		"-c", fmt.Sprintf("mcp_servers.%s.args=%s", name, formatTOMLStringArray(mcp.Args)),
 	)
@@ -1335,6 +1384,28 @@ func applyCodexMCPConfig(mcp *adapters.SessionMCPConfig, args []string, env *rpc
 	return out
 }
 
+func applyCodexMCPConfig(mcp *adapters.SessionMCPConfig, extras []adapters.SessionMCPConfig, args []string, env *rpc.EnvOverrides) []string {
+	out := args
+	seen := make(map[string]bool, 1+len(extras))
+	if mcp != nil && (strings.TrimSpace(mcp.Command) != "" || strings.TrimSpace(mcp.URL) != "") {
+		name := sanitizeCodexMCPKey(mcp.ServerName)
+		if name == "" {
+			name = "cc_agent"
+		}
+		seen[strings.ToLower(name)] = true
+		out = appendSingleCodexMCP(*mcp, "cc_agent", out, env)
+	}
+	for _, ex := range extras {
+		name := sanitizeCodexMCPKey(ex.ServerName)
+		if name == "" || seen[strings.ToLower(name)] {
+			continue
+		}
+		seen[strings.ToLower(name)] = true
+		out = appendSingleCodexMCP(ex, "", out, env)
+	}
+	return out
+}
+
 func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams, cb adapters.SessionCallbacks) (adapters.SessionHandle, error) {
 	bin, err := rpc.ResolveBinary("CC_BIN_CODEX", "codex")
 	if err != nil {
@@ -1347,7 +1418,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	}
 
 	args := append([]string{"app-server"}, launch.ExtraArgs...)
-	args = applyCodexMCPConfig(params.MCP, args, &launch.Env)
+	args = applyCodexMCPConfig(params.MCP, params.ExtraMCPs, args, &launch.Env)
 	proc, err := rpc.StartWithEnv(ctx, params.WorktreePath, launch.Env, bin, args...)
 	if err != nil {
 		_ = launch.Close()
@@ -1408,14 +1479,26 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		})
 		if isCodexActiveWriterError(err) {
 			forkedFromThreadID = params.ResumeThreadID
-			threadResp, err = proc.Call(initCtx, "thread/fork", map[string]any{
-				"threadId":       params.ResumeThreadID,
-				"cwd":            params.WorktreePath,
-				"approvalPolicy": approvalPolicy,
-				"sandbox":        sandbox,
-				"model":          s.model,
-				"excludeTurns":   true,
-			})
+			// Preserve full conversation history when forking a desktop-locked thread!
+			threadResp, err = proc.Call(initCtx, "thread/fork", buildCodexForkParams(
+				params.ResumeThreadID,
+				params.WorktreePath,
+				approvalPolicy,
+				sandbox,
+				s.model,
+				true,
+			))
+			if err != nil && isCodexUnknownFieldError(err) {
+				// Fallback for older Codex CLI builds that reject explicit `excludeTurns` param
+				threadResp, err = proc.Call(initCtx, "thread/fork", buildCodexForkParams(
+					params.ResumeThreadID,
+					params.WorktreePath,
+					approvalPolicy,
+					sandbox,
+					s.model,
+					false,
+				))
+			}
 		}
 	} else {
 		threadResp, err = proc.Call(initCtx, "thread/start", map[string]any{

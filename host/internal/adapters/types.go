@@ -64,12 +64,15 @@ type MCPBridgeConfig struct {
 	ConfigPath  string
 }
 
-// SessionMCPConfig describes the resolved `cc_agent` MCP stdio server entry for one session.
+// SessionMCPConfig describes a session-scoped MCP server entry (cc_agent or bridged user MCP).
 type SessionMCPConfig struct {
 	ServerName string
+	Transport  string // "stdio" (default) | "http" | "sse"
 	Command    string
 	Args       []string
 	Env        map[string]string
+	URL        string
+	Headers    map[string]string
 }
 
 // BuildSessionMCP builds a session-scoped `cc_agent` MCP stdio server config with
@@ -141,6 +144,7 @@ type StartParams struct {
 	StagedFiles       []StagedFile
 	Channel           *protocol.RuntimeChannelConfig
 	MCP               *SessionMCPConfig
+	ExtraMCPs         []SessionMCPConfig
 }
 
 type SessionCallbacks struct {

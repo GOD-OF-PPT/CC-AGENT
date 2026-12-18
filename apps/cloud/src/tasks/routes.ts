@@ -130,7 +130,20 @@ const switchExecutorSchema = z.object({
   targetChannelId: z.string().max(80).nullable().optional(),
   targetModel: z.string().max(120).optional(),
   targetEffort: z.string().max(40).optional(),
+  executionMode: z.enum(['stage', 'resume_interrupted', 'execute']).optional(),
+  collaborationMode: z.enum(['plan', 'default']).optional(),
+  bridgeMcpNames: z.array(z.string().max(120)).max(32).optional(),
+  bridgeSkillSlugs: z.array(z.string().max(120)).max(32).optional(),
+  interruptConflictingTasks: z.boolean().optional(),
+  followUpPrompt: z.string().max(200_000).optional(),
   reason: z.string().max(400).optional(),
+});
+
+const switchPreflightSchema = z.object({
+  targetHarness: z.enum(HARNESS_KINDS),
+  targetHostId: z.string().max(80).nullable().optional(),
+  targetChannelId: z.string().max(80).nullable().optional(),
+  targetModel: z.string().max(120).optional(),
 });
 
 const createTaskSchema = z.object({
@@ -262,6 +275,23 @@ function formatTask(t: TaskRow) {
       (typeof (t.sourceRefJson as Record<string, unknown> | null)?.externalId === 'string'
         ? String((t.sourceRefJson as Record<string, unknown>).externalId)
         : null),
+    stagedSwitch: t.stagedSwitchJson ?? null,
+    collaborationMode: (t.collaborationMode === 'plan' ? 'plan' : 'default') as 'plan' | 'default',
+    anchoredHarnesses: (() => {
+      const rawKeys = Object.keys(
+        (t.harnessAnchorsJson && typeof t.harnessAnchorsJson === 'object' ? t.harnessAnchorsJson : {}) as Record<
+          string,
+          unknown
+        >,
+      );
+      const out = new Set<string>(rawKeys);
+      for (const k of rawKeys) {
+        if (k.endsWith('::native')) {
+          out.add(k.slice(0, -'::native'.length));
+        }
+      }
+      return Array.from(out);
+    })(),
     archivedAt: t.archivedAt instanceof Date ? t.archivedAt.toISOString() : t.archivedAt,
     createdAt: t.createdAt instanceof Date ? t.createdAt.toISOString() : String(t.createdAt),
     updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : String(t.updatedAt),
@@ -766,7 +796,6 @@ export function createTaskRoutes(
             parsed.data.targetChannelId !== undefined ? parsed.data.targetChannelId : null,
           targetModel: parsed.data.targetModel,
           targetEffort: parsed.data.targetEffort,
-          forceFreshSession: channelChanged ? true : undefined,
           followUpPrompt: parsed.data.prompt,
           attachments: parsed.data.attachments,
           chips: parsed.data.chips,
@@ -1234,6 +1263,24 @@ export function createTaskRoutes(
         'content-disposition': `attachment; filename="${task.id}.md"`,
       },
     });
+  });
+
+  // Pre-flight capability parity check before cross-harness switch
+  router.post('/:id/switch-preflight', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const id = c.req.param('id');
+    const parsed = switchPreflightSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid switch-preflight payload' }, 400);
+
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+
+    try {
+      const res = await sessionService.evaluateTaskSwitchPreflight(task, parsed.data);
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 502);
+    }
   });
 
   // One-click cross-executor handoff inside same worktree (FR-QUO-04, FR-QUO-08)

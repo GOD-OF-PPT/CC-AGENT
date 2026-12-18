@@ -27,6 +27,7 @@ import {
   type ThreadCheckpointPayload,
   type ThreadQueueItemPayload,
   type ThreadQueueUpdatedEvent,
+  type WorktreeDiffCommand,
   type WorktreeFileMatch,
   type WriteHandoffCommand,
 } from '@cc-agent/protocol';
@@ -39,6 +40,13 @@ import {
   LEDGER_REL_PATH,
 } from '../context/ledger.js';
 import {
+  captureHostWorkspaceSnapshot,
+  clampEffortForModel,
+  diffWorkspaceSnapshots,
+  evaluateSwitchPreflight,
+  findConflictingDirectoryTasks,
+} from '../context/preflight.js';
+import {
   buildDynamicPortableHandoff,
   convertImportedMessagesToHandoffEvents,
   upsertTaskLedgerArtifact,
@@ -47,6 +55,7 @@ import { resolveLiveHarnessModel } from '../teams/routes.js';
 import type { AppDb } from '../db/index.js';
 import { sliceUtf8Bytes } from './wireProjection.js';
 import {
+  approvals,
   artifacts,
   executorSwitches,
   externalSessions,
@@ -59,8 +68,10 @@ import {
   tasks,
   threadCheckpoints,
   threadQueueItems,
+  type HarnessThreadAnchor,
   type ProjectRow,
   type SessionRow,
+  type StagedSwitchState,
   type TaskRow,
   type ThreadCheckpointRow,
   type ThreadQueueItemRow,
@@ -74,6 +85,32 @@ const TEXT_ATTACHMENT_EXT_RE = /\.(?:txt|md|log|json|csv|ts|tsx|js|py|go)$/i;
 const MAX_SAVED_TEXT_ATTACHMENT_BYTES = 64 * 1024;
 const SUPPORTED_CHANNEL_CARRIER_HARNESSES = new Set<HarnessKind>(['codex', 'claude', 'droid', 'dsh']);
 const PLACEHOLDER_CHAT_TITLES = new Set(['自由对话', '新对话', '新会话']);
+
+export function isSideChannelSessionRole(role?: string | null): boolean {
+  return role === 'supervisor' || role === 'cross_reviewer';
+}
+
+export function buildHarnessAnchorKey(harness: string, channelId?: string | null): string {
+  const h = harness.trim().toLowerCase();
+  const ch = channelId?.trim();
+  return ch ? `${h}::ch_${ch}` : `${h}::native`;
+}
+
+export function lookupHarnessAnchor(
+  anchors: Record<string, HarnessThreadAnchor> | null | undefined,
+  harness: string,
+  channelId?: string | null,
+): HarnessThreadAnchor | null {
+  if (!anchors || typeof anchors !== 'object') return null;
+  const compositeKey = buildHarnessAnchorKey(harness, channelId);
+  if (anchors[compositeKey]) return anchors[compositeKey]!;
+  // Backward-compatible fallback to legacy bare harness key ONLY for native subscriptions
+  if (!channelId?.trim()) {
+    const bareKey = harness.trim().toLowerCase();
+    if (anchors[bareKey]) return anchors[bareKey]!;
+  }
+  return null;
+}
 
 export function isCodexActiveWriterError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err ?? '');
@@ -741,6 +778,8 @@ export class SessionService {
       effort?: string;
       permissionLevel?: PermissionLevel;
       initialPrompt?: string;
+      /** Optional clean user-visible text to record in host_events (null suppresses user bubble). */
+      userVisiblePrompt?: string | null;
       attachments?: AttachmentPayload[];
       resumeThreadId?: string;
       parentSessionId?: string;
@@ -750,11 +789,14 @@ export class SessionService {
       chips?: ComposerChipPayload[];
       skipInitialUserEvent?: boolean;
       collaborationMode?: 'plan' | 'default';
+      bridgeMcpNames?: string[];
+      bridgeSkillSlugs?: string[];
     } = {},
   ): Promise<SessionRow> {
     if (!task.worktreePath) {
       throw new Error('Task worktree is not initialized');
     }
+    const worktreePath = task.worktreePath;
 
     const sessionId = opts.sessionId ?? `ses_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const channelId = opts.channelId !== undefined ? opts.channelId : (task.channelId ?? null);
@@ -798,17 +840,20 @@ export class SessionService {
 
     // Persist initial user prompt (including image/file attachment previews) into host_events
     const prompt = opts.initialPrompt ?? task.description;
+    const visiblePrompt =
+      opts.userVisiblePrompt !== undefined ? opts.userVisiblePrompt : prompt;
     if (
       !opts.skipInitialUserEvent &&
-      ((prompt && prompt.trim() !== '') || (opts.attachments && opts.attachments.length > 0))
+      opts.userVisiblePrompt !== null &&
+      ((visiblePrompt && visiblePrompt.trim() !== '') || (opts.attachments && opts.attachments.length > 0))
     ) {
       await this.recordUserMessageEvent(
         task.hostId,
         task.id,
         sessionId,
-        prompt || '（附件消息）',
+        visiblePrompt || '（附件消息）',
         opts.attachments,
-        { steer: opts.steer, chips: opts.chips },
+        { steer: opts.steer, chips: opts.chips, worktreePath: task.worktreePath },
       );
     }
 
@@ -836,6 +881,12 @@ export class SessionService {
           attachments: opts.attachments,
           ...(opts.collaborationMode ? { collaborationMode: opts.collaborationMode } : {}),
           ...(runtimeChannel ? { channel: runtimeChannel } : {}),
+          ...(opts.bridgeMcpNames && opts.bridgeMcpNames.length > 0
+            ? { bridgeMcpNames: opts.bridgeMcpNames }
+            : {}),
+          ...(opts.bridgeSkillSlugs && opts.bridgeSkillSlugs.length > 0
+            ? { bridgeSkillSlugs: opts.bridgeSkillSlugs }
+            : {}),
         }),
         45_000,
       );
@@ -882,16 +933,28 @@ export class SessionService {
         }
       }
 
+      const resolvedExtThreadId = resp.externalThreadId || effectiveResumeThreadId || null;
       await this.db
         .update(sessions)
         .set({
           model: effectiveModel,
-          externalThreadId: resp.externalThreadId || effectiveResumeThreadId || null,
+          externalThreadId: resolvedExtThreadId,
           status: prompt ? 'running' : 'idle',
         })
         .where(eq(sessions.id, sessionId));
 
-      if (!opts.preserveTaskStatus && role !== 'supervisor') {
+      if (resolvedExtThreadId && !isSideChannelSessionRole(role)) {
+        await this.updateTaskHarnessAnchor(task.id, harness, {
+          channelId,
+          role,
+          externalThreadId: resolvedExtThreadId,
+          model: effectiveModel,
+          effort,
+          captureSnapshot: false,
+        }).catch(() => {});
+      }
+
+      if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role)) {
         await this.db
           .update(tasks)
           .set({
@@ -900,6 +963,8 @@ export class SessionService {
             model: effectiveModel,
             effort,
             permissionLevel,
+            ...(opts.collaborationMode ? { collaborationMode: opts.collaborationMode } : {}),
+            stagedSwitchJson: null,
             status: prompt ? 'running' : 'review',
             updatedAt: new Date(),
           })
@@ -910,7 +975,7 @@ export class SessionService {
         .update(sessions)
         .set({ status: 'failed', endedAt: new Date() })
         .where(eq(sessions.id, sessionId));
-      if (!opts.preserveTaskStatus && role !== 'supervisor') {
+      if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role)) {
         const classified = classifySessionError(err);
         await this.db
           .update(tasks)
@@ -925,7 +990,7 @@ export class SessionService {
     }
 
     const [row] = await this.db.select().from(sessions).where(eq(sessions.id, sessionId)).limit(1);
-    if (role !== 'supervisor' && task.worktreePath && this.hub.hasHostCapability(task.hostId, 'git.checkpoints')) {
+    if (!isSideChannelSessionRole(role) && task.worktreePath && this.hub.hasHostCapability(task.hostId, 'git.checkpoints')) {
       void this.ensureBaselineCheckpoint(task, sessionId).catch(() => null);
     }
     return row;
@@ -971,6 +1036,29 @@ export class SessionService {
       }
     }
 
+    // If a cross-harness switch was staged in standby mode (待命模式), consume it now with the user's message!
+    const staged = task.stagedSwitchJson as StagedSwitchState | null | undefined;
+    if (staged && staged.targetHarness) {
+      const switched = await this.switchExecutor(task, undefined, {
+        targetHarness: staged.targetHarness as HarnessKind,
+        targetChannelId: staged.targetChannelId ?? null,
+        targetModel: staged.targetModel || undefined,
+        targetEffort: staged.targetEffort || undefined,
+        executionMode: 'execute',
+        followUpPrompt: prompt,
+        attachments,
+        chips,
+        collaborationMode: collaborationMode ?? staged.collaborationMode,
+        bridgeMcpNames: staged.bridgeMcpNames,
+        bridgeSkillSlugs: staged.bridgeSkillSlugs,
+        reason: staged.reason || '待命切换后发送新指令',
+        actor,
+        ip,
+        userAgent,
+      });
+      return { sessionId: switched.sessionId };
+    }
+
     const latest = await this.getLatestSession(task.id);
     if (
       !latest ||
@@ -993,7 +1081,10 @@ export class SessionService {
       return { sessionId: created.id };
     }
 
-    await this.recordUserMessageEvent(task.hostId, task.id, latest.id, prompt, attachments, { chips });
+    await this.recordUserMessageEvent(task.hostId, task.id, latest.id, prompt, attachments, {
+      chips,
+      worktreePath: task.worktreePath,
+    });
 
     try {
       await this.hub.requestHost(
@@ -1310,14 +1401,237 @@ export class SessionService {
   }
 
   async recordSessionWatermark(taskId: string, sessionId: string): Promise<void> {
-    const evs = await this.db
-      .select({ id: hostEvents.id })
-      .from(hostEvents)
-      .where(eq(hostEvents.taskId, taskId));
+    const [evs, sesRows] = await Promise.all([
+      this.db
+        .select({ id: hostEvents.id, createdAt: hostEvents.createdAt })
+        .from(hostEvents)
+        .where(eq(hostEvents.taskId, taskId))
+        .orderBy(asc(hostEvents.createdAt)),
+      this.db
+        .select()
+        .from(sessions)
+        .where(eq(sessions.id, sessionId))
+        .limit(1),
+    ]);
     await this.db
       .update(sessions)
       .set({ lastSeenEventSeq: evs.length })
       .where(eq(sessions.id, sessionId));
+
+    const ses = sesRows[0];
+    if (ses && !isSideChannelSessionRole(ses.role) && ses.externalThreadId) {
+      const lastEv = evs[evs.length - 1];
+      await this.updateTaskHarnessAnchor(taskId, ses.harness, {
+        channelId: ses.channelId,
+        role: ses.role,
+        externalThreadId: ses.externalThreadId,
+        lastSeenEventId: lastEv?.id ?? null,
+        captureSnapshot: true,
+        model: ses.model,
+        effort: ses.effort,
+      }).catch(() => {});
+    }
+  }
+
+  async updateTaskHarnessAnchor(
+    taskId: string,
+    harness: string,
+    patch: {
+      channelId?: string | null;
+      role?: string | null;
+      externalThreadId?: string | null;
+      lastSeenEventId?: string | null;
+      captureSnapshot?: boolean;
+      model?: string;
+      effort?: string;
+    },
+  ): Promise<void> {
+    if (isSideChannelSessionRole(patch.role)) return;
+    const bareKey = harness.trim().toLowerCase();
+    if (!bareKey) return;
+    const compositeKey = buildHarnessAnchorKey(harness, patch.channelId);
+    const [taskRow] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!taskRow) return;
+
+    const anchors: Record<string, HarnessThreadAnchor> = {
+      ...((taskRow.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null) ?? {}),
+    };
+    const prev = lookupHarnessAnchor(anchors, harness, patch.channelId) ?? undefined;
+    const extId = patch.externalThreadId?.trim() || prev?.externalThreadId || '';
+    if (!extId) return;
+
+    const nowIso = new Date().toISOString();
+    let lastSeenEventId = prev?.lastSeenEventId ?? null;
+    if (patch.lastSeenEventId !== undefined) {
+      lastSeenEventId = patch.lastSeenEventId;
+    } else if (!prev) {
+      const [latestEv] = await this.db
+        .select({ id: hostEvents.id })
+        .from(hostEvents)
+        .where(eq(hostEvents.taskId, taskId))
+        .orderBy(desc(hostEvents.createdAt))
+        .limit(1);
+      if (latestEv) lastSeenEventId = latestEv.id;
+    }
+
+    let workspaceSnapshot = prev?.workspaceSnapshot;
+    if (patch.captureSnapshot && taskRow.worktreePath) {
+      const freshSnap = await captureHostWorkspaceSnapshot(this.hub, taskRow.hostId, taskRow.worktreePath);
+      if (freshSnap) workspaceSnapshot = freshSnap;
+    }
+
+    // Seamlessly upgrade legacy bare native key to `${harness}::native`
+    if (!patch.channelId?.trim() && bareKey !== compositeKey && bareKey in anchors) {
+      delete anchors[bareKey];
+    }
+
+    anchors[compositeKey] = {
+      externalThreadId: extId,
+      lastSeenEventId,
+      lastSeenTimestamp: nowIso,
+      ...(workspaceSnapshot ? { workspaceSnapshot } : {}),
+      ...(patch.model ? { model: patch.model } : prev?.model ? { model: prev.model } : {}),
+      ...(patch.effort ? { effort: patch.effort } : prev?.effort ? { effort: prev.effort } : {}),
+      updatedAt: nowIso,
+    };
+
+    await this.db
+      .update(tasks)
+      .set({ harnessAnchorsJson: anchors, updatedAt: new Date() })
+      .where(eq(tasks.id, taskId));
+  }
+
+  /**
+   * Explicitly closes all open/idle primary CLI sessions for a task (via `session.close`,
+   * falling back to `session.interrupt` on legacy hosts) after persisting watermarks and
+   * workspace snapshots. Prevents Codex active-writer lock collisions and stateful MCP
+   * single-instance lock leaks across rapid cross-harness switches and rewinds.
+   */
+  private async teardownPriorTaskSessions(
+    task: TaskRow,
+    _actor: string,
+    opts?: { excludeSessionId?: string; reason?: string },
+  ): Promise<void> {
+    const openSessions = await this.db
+      .select()
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.taskId, task.id),
+          inArray(sessions.status, ['running', 'starting', 'idle', 'waiting_approval']),
+        ),
+      )
+      .orderBy(desc(sessions.startedAt));
+
+    const targets = openSessions.filter(
+      (s) => !isSideChannelSessionRole(s.role) && s.id !== opts?.excludeSessionId,
+    );
+    if (targets.length === 0) return;
+
+    const hostOnline = this.hub.isHostOnline(task.hostId);
+    const supportsSessionClose = hostOnline && this.hub.hasHostCapability(task.hostId, 'session.release_lock');
+    const now = new Date();
+
+    for (const s of targets) {
+      await this.recordSessionWatermark(task.id, s.id).catch(() => {});
+      if (supportsSessionClose) {
+        try {
+          await this.hub.requestHost(
+            task.hostId,
+            createWSFrame<SessionCloseCommand>('session.close', {
+              sessionId: s.id,
+              taskId: task.id,
+            }),
+            5_000,
+          );
+        } catch {
+          await this.hub
+            .requestHost(
+              task.hostId,
+              createWSFrame<SessionInterruptCommand>('session.interrupt', {
+                sessionId: s.id,
+                taskId: task.id,
+              }),
+              3_000,
+            )
+            .catch(() => {});
+        }
+      } else if (hostOnline && s.status !== 'idle') {
+        await this.hub
+          .requestHost(
+            task.hostId,
+            createWSFrame<SessionInterruptCommand>('session.interrupt', {
+              sessionId: s.id,
+              taskId: task.id,
+            }),
+            3_000,
+          )
+          .catch(() => {});
+      }
+      await this.db
+        .update(sessions)
+        .set({
+          status: s.status === 'idle' ? 'released' : 'interrupted',
+          endedAt: now,
+        })
+        .where(eq(sessions.id, s.id));
+    }
+  }
+
+  private async supersedePendingApprovals(taskId: string): Promise<void> {
+    const pending = await this.db
+      .select({ id: approvals.id })
+      .from(approvals)
+      .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending')));
+    if (pending.length === 0) return;
+    const now = new Date();
+    await this.db
+      .update(approvals)
+      .set({
+        status: 'denied',
+        decisionNote: 'superseded_by_executor_switch',
+        resolvedAt: now,
+      })
+      .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending')));
+    for (const row of pending) {
+      this.hub.broadcastToClients(
+        createWSFrame('approval.updated', {
+          approvalId: row.id,
+          taskId,
+          status: 'denied',
+          decisionNote: 'superseded_by_executor_switch',
+        }),
+      );
+    }
+  }
+
+  private async recordExecutorMilestoneEvent(
+    hostId: string,
+    taskId: string,
+    sessionId: string | null,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const virtualSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
+    await this.db.insert(hostEvents).values({
+      id: `sev_${crypto.randomUUID().replace(/-/g, '')}`,
+      hostId,
+      seq: virtualSeq,
+      sessionId,
+      taskId,
+      eventType: 'status',
+      payloadJson: payload,
+    });
+    this.hub.broadcastToClients(
+      createWSFrame('host.event', {
+        seq: virtualSeq,
+        hostId,
+        sessionId,
+        taskId,
+        eventType: 'status',
+        ts: new Date().toISOString(),
+        payload,
+      }),
+    );
   }
 
   private async broadcastQueueUpdate(taskId: string): Promise<ThreadQueueItemPayload[]> {
@@ -1519,6 +1833,38 @@ export class SessionService {
       .limit(1);
     if (!project) throw new Error('Project not found');
 
+    // If a cross-harness switch was staged in standby mode (待命模式), consume it via Steer too!
+    const staged = task.stagedSwitchJson as StagedSwitchState | null | undefined;
+    if (staged && staged.targetHarness) {
+      const switched = await this.switchExecutor(task, undefined, {
+        targetHarness: staged.targetHarness as HarnessKind,
+        targetChannelId: staged.targetChannelId ?? null,
+        targetModel: staged.targetModel || undefined,
+        targetEffort: staged.targetEffort || undefined,
+        executionMode: 'execute',
+        followUpPrompt: prompt,
+        attachments,
+        chips,
+        collaborationMode: collaborationMode ?? staged.collaborationMode,
+        bridgeMcpNames: staged.bridgeMcpNames,
+        bridgeSkillSlugs: staged.bridgeSkillSlugs,
+        reason: staged.reason || '待命切换后通过 Steer 发送新指令',
+        actor,
+        ip,
+        userAgent,
+      });
+      await recordAudit(this.db, {
+        actor,
+        action: 'session.steered',
+        targetType: 'task',
+        targetId: task.id,
+        detail: { sessionId: switched.sessionId, mode: 'interrupt_and_resume', consumedStagedSwitch: true },
+        ip,
+        userAgent,
+      });
+      return { sessionId: switched.sessionId, steered: true, mode: 'interrupt_and_resume' };
+    }
+
     const composedPrompt = formatPromptWithChips(prompt, chips, task.harness as HarnessKind);
     const latest = await this.getLatestSession(task.id);
 
@@ -1542,6 +1888,7 @@ export class SessionService {
         await this.recordUserMessageEvent(task.hostId, task.id, latest.id, composedPrompt, attachments, {
           steer: true,
           chips,
+          worktreePath: task.worktreePath,
         });
         await this.db
           .update(tasks)
@@ -1861,8 +2208,30 @@ export class SessionService {
       }
     }
 
-    // Stop any running session cleanly before mutating history or files
-    await this.interruptTask(task, opts.actor);
+    // Close any open/idle primary CLI processes cleanly before mutating history or files
+    await this.teardownPriorTaskSessions(task, opts.actor, { reason: 'checkpoint_rewind' });
+    await this.pauseQueuedItems(task.id).catch(() => {});
+
+    // Identify the primary session that owned this checkpoint so we can align task harness/model back
+    const allTaskSessions = await this.db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.taskId, task.id))
+      .orderBy(desc(sessions.startedAt));
+    const cutoffMs =
+      checkpointRow.createdAt instanceof Date
+        ? checkpointRow.createdAt.getTime()
+        : Date.parse(String(checkpointRow.createdAt));
+    const cpSession =
+      (checkpointRow.sessionId
+        ? allTaskSessions.find((s) => s.id === checkpointRow.sessionId && !isSideChannelSessionRole(s.role))
+        : undefined) ??
+      allTaskSessions.find((s) => {
+        if (isSideChannelSessionRole(s.role)) return false;
+        const ms = s.startedAt instanceof Date ? s.startedAt.getTime() : Date.parse(String(s.startedAt));
+        return Number.isFinite(ms) && ms <= cutoffMs + 50;
+      }) ??
+      null;
 
     // Safety Gate 2: Reconcile conversation context state BEFORE checking out files
     await this.db
@@ -1872,16 +2241,50 @@ export class SessionService {
       .delete(threadCheckpoints)
       .where(and(eq(threadCheckpoints.taskId, task.id), gt(threadCheckpoints.turnSeq, opts.turnSeq)));
 
-    const nativeRollback = await this.harnessSupportsNativeRollback(task.hostId, task.harness);
-    await this.db
-      .update(sessions)
-      .set({
-        status: 'interrupted',
-        lastSeenEventSeq: null,
-        ...(!nativeRollback ? { externalThreadId: null } : {}),
-        endedAt: new Date(),
-      })
-      .where(eq(sessions.taskId, task.id));
+    const [remainingLatestEv] = await this.db
+      .select({ id: hostEvents.id })
+      .from(hostEvents)
+      .where(eq(hostEvents.taskId, task.id))
+      .orderBy(desc(hostEvents.createdAt))
+      .limit(1);
+
+    const alignedHarness = (cpSession?.harness ?? task.harness) as HarnessKind;
+    const nativeRollback = await this.harnessSupportsNativeRollback(task.hostId, alignedHarness);
+
+    // Prune any harnessAnchorsJson entries that ran after the checkpoint or lack native rollback,
+    // preventing future-turn memory hallucinations on subsequent cross-harness round-trips.
+    const existingAnchors = (task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null) ?? {};
+    const prunedAnchors: Record<string, HarnessThreadAnchor> = {};
+    for (const [anchorKey, anchor] of Object.entries(existingAnchors)) {
+      const harnessName = anchorKey.split('::')[0] || anchorKey;
+      const supportsRb = await this.harnessSupportsNativeRollback(task.hostId, harnessName);
+      const updatedMs = Date.parse(anchor.updatedAt || anchor.lastSeenTimestamp || '');
+      const ranAfterCheckpoint = Number.isFinite(updatedMs) && updatedMs > cutoffMs + 50;
+      if (!supportsRb || ranAfterCheckpoint) {
+        continue;
+      }
+      prunedAnchors[anchorKey] = {
+        ...anchor,
+        ...(remainingLatestEv?.id ? { lastSeenEventId: remainingLatestEv.id } : {}),
+      };
+    }
+
+    const nowEnded = new Date();
+    for (const s of allTaskSessions) {
+      if (isSideChannelSessionRole(s.role)) continue;
+      const sStartedMs = s.startedAt instanceof Date ? s.startedAt.getTime() : Date.parse(String(s.startedAt));
+      const sSupportsRb = await this.harnessSupportsNativeRollback(task.hostId, s.harness);
+      const invalidateThread = !sSupportsRb || (Number.isFinite(sStartedMs) && sStartedMs > cutoffMs + 50);
+      await this.db
+        .update(sessions)
+        .set({
+          status: 'interrupted',
+          lastSeenEventSeq: null,
+          ...(invalidateThread ? { externalThreadId: null } : {}),
+          endedAt: s.endedAt ?? nowEnded,
+        })
+        .where(eq(sessions.id, s.id));
+    }
 
     let restoredFiles = 0;
     if (opts.restoreFiles && task.worktreePath) {
@@ -1894,12 +2297,115 @@ export class SessionService {
         20_000,
       );
       restoredFiles = Number(rwRes?.restoredFiles ?? 0);
+
+      // Re-anchor surviving workspace snapshots to post-rewind disk state
+      if (Object.keys(prunedAnchors).length > 0) {
+        const postRewindSnap = await captureHostWorkspaceSnapshot(this.hub, task.hostId, task.worktreePath);
+        if (postRewindSnap) {
+          for (const k of Object.keys(prunedAnchors)) {
+            prunedAnchors[k] = { ...prunedAnchors[k]!, workspaceSnapshot: postRewindSnap };
+          }
+        }
+      }
     }
 
     await this.db
       .update(tasks)
-      .set({ status: 'review', updatedAt: new Date() })
+      .set({
+        harness: alignedHarness,
+        channelId: cpSession ? (cpSession.channelId ?? null) : (task.channelId ?? null),
+        model: cpSession?.model || task.model,
+        effort: cpSession?.effort || task.effort,
+        harnessAnchorsJson: prunedAnchors,
+        stagedSwitchJson: null,
+        status: 'review',
+        updatedAt: new Date(),
+      })
       .where(eq(tasks.id, task.id));
+
+    // Refresh task ledger (DB + disk) so `.agents/task/ledger.md` reflects the rewound timeline
+    try {
+      const [rewoundTask] = await this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+      if (rewoundTask) {
+        const [remEvents, remSessions, remSwitches, existingLedgerArt] = await Promise.all([
+          this.db
+            .select()
+            .from(hostEvents)
+            .where(eq(hostEvents.taskId, task.id))
+            .orderBy(asc(hostEvents.createdAt)),
+          this.db
+            .select()
+            .from(sessions)
+            .where(eq(sessions.taskId, task.id))
+            .orderBy(asc(sessions.startedAt)),
+          this.db
+            .select()
+            .from(executorSwitches)
+            .where(eq(executorSwitches.taskId, task.id))
+            .orderBy(asc(executorSwitches.createdAt)),
+          this.db
+            .select()
+            .from(artifacts)
+            .where(and(eq(artifacts.taskId, task.id), eq(artifacts.kind, 'ledger')))
+            .orderBy(desc(artifacts.createdAt))
+            .limit(1),
+        ]);
+        const sourceRef =
+          rewoundTask.sourceRefJson && typeof rewoundTask.sourceRefJson === 'object'
+            ? (rewoundTask.sourceRefJson as Record<string, unknown>)
+            : null;
+        const importedEvents = convertImportedMessagesToHandoffEvents(
+          sourceRef?.importedMessages,
+          typeof sourceRef?.importedCutoffTimestamp === 'string'
+            ? sourceRef.importedCutoffTimestamp
+            : undefined,
+        );
+        const rewoundLedger = buildTaskProgressLedger({
+          task: rewoundTask,
+          events: remEvents.map((e) => ({
+            id: e.id,
+            seq: Number(e.seq),
+            sessionId: e.sessionId,
+            eventType: e.eventType,
+            payloadJson: e.payloadJson,
+            createdAt: e.createdAt,
+          })),
+          importedEvents,
+          priorSessions: remSessions,
+          switches: remSwitches,
+          diffFiles: [],
+          existingLedgerMarkdown: existingLedgerArt[0]?.contentText ?? null,
+          trigger: 'manual_refresh',
+        });
+        await upsertTaskLedgerArtifact(
+          this.db,
+          task.id,
+          cpSession?.id ?? null,
+          rewoundLedger,
+          'manual_refresh',
+        ).catch(() => {});
+        if (rewoundTask.worktreePath && this.hub.isHostOnline(rewoundTask.hostId)) {
+          const writeLedgerPromise = this.hub
+            .requestHost(
+              rewoundTask.hostId,
+              createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+                worktreePath: rewoundTask.worktreePath,
+                relPath: LEDGER_REL_PATH,
+                content: rewoundLedger.markdown,
+              }),
+              2_500,
+            )
+            .catch(() => {});
+          if (this.hub.hasHostCapability(rewoundTask.hostId, 'git.workspace.snapshot')) {
+            await writeLedgerPromise;
+          } else {
+            void writeLedgerPromise;
+          }
+        }
+      }
+    } catch {
+      // Best-effort ledger sync after rewind
+    }
 
     const conversationMode: 'native_rollback' | 'portable_handoff_reset' = nativeRollback
       ? 'native_rollback'
@@ -1945,9 +2451,8 @@ export class SessionService {
       .select()
       .from(sessions)
       .where(eq(sessions.taskId, taskId))
-      .orderBy(desc(sessions.startedAt))
-      .limit(1);
-    return rows[0] ?? null;
+      .orderBy(desc(sessions.startedAt), desc(sessions.id));
+    return rows.find((r) => !isSideChannelSessionRole(r.role)) ?? null;
   }
 
   /**
@@ -1958,6 +2463,19 @@ export class SessionService {
     task: TaskRow,
     patch: { model?: string; effort?: string; permissionLevel?: PermissionLevel },
   ): Promise<{ forwarded: boolean }> {
+    const staged = task.stagedSwitchJson as StagedSwitchState | null | undefined;
+    if (staged && staged.targetHarness && (patch.model || patch.effort)) {
+      const nextStaged: StagedSwitchState = {
+        ...staged,
+        ...(patch.model ? { targetModel: patch.model } : {}),
+        ...(patch.effort ? { targetEffort: patch.effort } : {}),
+      };
+      await this.db
+        .update(tasks)
+        .set({ stagedSwitchJson: nextStaged, updatedAt: new Date() })
+        .where(eq(tasks.id, task.id));
+    }
+
     const latest = await this.getLatestSession(task.id);
     if (!latest) return { forwarded: false };
 
@@ -2024,19 +2542,82 @@ export class SessionService {
     return { forwarded };
   }
 
+  async evaluateTaskSwitchPreflight(
+    task: TaskRow,
+    opts: {
+      targetHarness: HarnessKind;
+      targetHostId?: string | null;
+      targetChannelId?: string | null;
+      targetModel?: string;
+    },
+  ) {
+    const [recentEvents, imageArtRows] = await Promise.all([
+      this.db
+        .select()
+        .from(hostEvents)
+        .where(eq(hostEvents.taskId, task.id))
+        .orderBy(asc(hostEvents.createdAt)),
+      this.db
+        .select({ id: artifacts.id })
+        .from(artifacts)
+        .where(and(eq(artifacts.taskId, task.id), eq(artifacts.kind, 'image')))
+        .limit(1),
+    ]);
+    const sourceRef =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    const importedEvents = convertImportedMessagesToHandoffEvents(
+      sourceRef?.importedMessages,
+      typeof sourceRef?.importedCutoffTimestamp === 'string'
+        ? sourceRef.importedCutoffTimestamp
+        : undefined,
+    );
+    const prevStaged = task.stagedSwitchJson as StagedSwitchState | null | undefined;
+    const sourceHarness = prevStaged?.fromHarness || task.harness;
+    const anchors = (task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null) ?? {};
+    const targetAnchor = lookupHarnessAnchor(anchors, opts.targetHarness, opts.targetChannelId ?? null);
+    return evaluateSwitchPreflight(this.db, this.hub, {
+      hostId: task.hostId,
+      targetHostId: opts.targetHostId,
+      worktreePath: task.worktreePath,
+      excludeTaskId: task.id,
+      sourceHarness,
+      targetHarness: opts.targetHarness,
+      targetChannelId: opts.targetChannelId ?? null,
+      targetModel: opts.targetModel,
+      events: recentEvents.map((e) => ({
+        id: e.id,
+        seq: Number(e.seq),
+        sessionId: e.sessionId,
+        eventType: e.eventType,
+        payloadJson: e.payloadJson,
+        createdAt: e.createdAt,
+      })),
+      importedEvents,
+      hasImageArtifacts: imageArtRows.length > 0,
+      hasNativeAnchor: Boolean(targetAnchor?.externalThreadId),
+    });
+  }
+
   /**
    * One-click cross-executor handoff inside the SAME worktree (FR-QUO-04, FR-QUO-08).
-   * Synthesizes `.agents/task/handoff.md` from Cloud persisted events + live git diff
-   * so switching succeeds even when the source harness is completely rate-limited.
+   * Supports 3 orthogonal modes:
+   * - `stage`: Standby mode (待命模式) — interrupts/anchors source session & prepares bridge metadata without burning tokens.
+   * - `resume_interrupted`: Breakpoint continuation — inspects `## 中断现场` / offline file delta without duplicating user bubbles.
+   * - `execute`: Switch & send a clean follow-up prompt (or consume a staged switch).
    */
   async switchExecutor(
     task: TaskRow,
-    taskService: TaskService,
+    taskService: TaskService | undefined,
     opts: {
       targetHarness: HarnessKind;
       targetChannelId?: string | null;
       targetModel?: string;
       targetEffort?: string;
+      executionMode?: 'stage' | 'resume_interrupted' | 'execute';
+      bridgeMcpNames?: string[];
+      bridgeSkillSlugs?: string[];
       reason?: string;
       followUpPrompt?: string;
       attachments?: AttachmentPayload[];
@@ -2044,20 +2625,26 @@ export class SessionService {
       collaborationMode?: 'plan' | 'default';
       targetContextWindowTokens?: number;
       forceFreshSession?: boolean;
+      recordSwitchHistory?: boolean;
+      interruptConflictingTasks?: boolean;
       actor: string;
       ip?: string;
       userAgent?: string;
     },
   ): Promise<{
     sessionId: string;
+    staged?: boolean;
     handoffPath: string;
     handoffMarkdown: string;
     handoffMode: 'full_portable_handoff' | 'delta_since_target_last_seen';
     estimatedTokens: number;
+    bridgedMcps?: string[];
+    bridgedSkills?: string[];
   }> {
     if (!task.worktreePath) {
       throw new Error('Task worktree is not initialized');
     }
+    const worktreePath = task.worktreePath;
     const [project] = await this.db
       .select()
       .from(projects)
@@ -2065,14 +2652,63 @@ export class SessionService {
       .limit(1);
     if (!project) throw new Error('Project not found');
 
+    const prevStaged = task.stagedSwitchJson as StagedSwitchState | null | undefined;
+    const fromHarnessLabel = prevStaged?.fromHarness || task.harness;
+    const executionMode: 'stage' | 'resume_interrupted' | 'execute' =
+      opts.executionMode ?? (opts.followUpPrompt?.trim() ? 'execute' : 'resume_interrupted');
+    const nextCollaborationMode: 'plan' | 'default' =
+      opts.collaborationMode ??
+      prevStaged?.collaborationMode ??
+      (task.collaborationMode === 'plan' ? 'plan' : 'default');
+
     const prevSession = await this.getLatestSession(task.id);
-    if (prevSession) {
-      await this.recordSessionWatermark(task.id, prevSession.id);
-      await this.interruptTask(task, opts.actor);
+    await this.teardownPriorTaskSessions(task, opts.actor, { reason: 'executor_switch' });
+    await this.supersedePendingApprovals(task.id).catch(() => {});
+
+    // If caller confirmed taking over a concurrently occupied directory, cleanly close conflicting task sessions first
+    if (opts.interruptConflictingTasks) {
+      const conflicts = await findConflictingDirectoryTasks(this.db, task.hostId, worktreePath, task.id);
+      for (const c of conflicts) {
+        const [conflictTask] = await this.db.select().from(tasks).where(eq(tasks.id, c.taskId)).limit(1);
+        if (!conflictTask) continue;
+        await this.teardownPriorTaskSessions(conflictTask, opts.actor, { reason: 'directory_handoff' });
+        await this.db
+          .update(tasks)
+          .set({ status: 'review', updatedAt: new Date() })
+          .where(eq(tasks.id, conflictTask.id));
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', {
+            taskId: conflictTask.id,
+            status: 'review',
+            interruptedByDirectoryHandoff: task.id,
+          }),
+        );
+      }
     }
 
-    // Gather persisted events, prior sessions (for delta_since_target_last_seen), & live worktree diff
-    const [recentEvents, priorSessions, diffSummary] = await Promise.all([
+    // Re-read fresh task row so harnessAnchorsJson includes the watermark just recorded above
+    const [freshTaskRow] = await this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+    if (freshTaskRow) task = freshTaskRow;
+
+    const getDiffFallback = async () => {
+      if (taskService) {
+        return taskService.getDiff(task).catch(() => ({ files: [], totalAdditions: 0, totalDeletions: 0 }));
+      }
+      const res = await this.hub
+        .requestHost<{ files?: Array<{ path?: string; additions?: number; deletions?: number }> }>(
+          task.hostId,
+          createWSFrame<WorktreeDiffCommand>('git.worktree.diff', {
+            worktreePath: task.worktreePath!,
+            baseBranch: task.baseBranch || project.defaultBranch || 'main',
+          }),
+          8_000,
+        )
+        .catch(() => null);
+      return { files: res?.files ?? [], totalAdditions: 0, totalDeletions: 0 };
+    };
+
+    // Gather persisted events, prior sessions, live worktree diff, and workspace snapshot
+    const [recentEvents, priorSessions, diffSummary, currentSnapshot] = await Promise.all([
       this.db
         .select()
         .from(hostEvents)
@@ -2083,7 +2719,8 @@ export class SessionService {
         .from(sessions)
         .where(eq(sessions.taskId, task.id))
         .orderBy(asc(sessions.startedAt)),
-      taskService.getDiff(task).catch(() => ({ files: [], totalAdditions: 0, totalDeletions: 0 })),
+      getDiffFallback(),
+      captureHostWorkspaceSnapshot(this.hub, task.hostId, task.worktreePath),
     ]);
 
     const sourceRef =
@@ -2097,15 +2734,56 @@ export class SessionService {
         : undefined,
     );
 
-    const reason = opts.reason?.trim() || 'Manual or quota-triggered cross-executor switch';
-    const followUp = opts.followUpPrompt
-      ? formatPromptWithChips(opts.followUpPrompt, opts.chips, opts.targetHarness)
-      : undefined;
+    const normalizedLiveEvents = recentEvents.map((e) => ({
+      id: e.id,
+      seq: Number(e.seq),
+      sessionId: e.sessionId,
+      eventType: e.eventType,
+      payloadJson: e.payloadJson,
+      createdAt: e.createdAt,
+    }));
+
+    // Auto-resolve capability bridge plan whenever caller did not pass explicit lists
+    let bridgeMcpNames = Array.isArray(opts.bridgeMcpNames) ? opts.bridgeMcpNames : [];
+    let bridgeSkillSlugs = Array.isArray(opts.bridgeSkillSlugs) ? opts.bridgeSkillSlugs : [];
+    let ruleFilesToAnchor: string[] = prevStaged?.ruleFilesToAnchor ?? [];
 
     const prevChannelId = task.channelId ?? null;
     const nextChannelId = opts.targetChannelId ?? null;
-    const crossChannel = nextChannelId !== prevChannelId;
-    const effectiveForceFresh = Boolean(opts.forceFreshSession || crossChannel);
+    const effectiveForceFresh = Boolean(opts.forceFreshSession);
+
+    if (opts.bridgeMcpNames === undefined || opts.bridgeSkillSlugs === undefined || ruleFilesToAnchor.length === 0) {
+      const preflight = await evaluateSwitchPreflight(this.db, this.hub, {
+        hostId: task.hostId,
+        worktreePath: task.worktreePath,
+        excludeTaskId: task.id,
+        sourceHarness: fromHarnessLabel,
+        targetHarness: opts.targetHarness,
+        targetChannelId: nextChannelId,
+        targetModel: opts.targetModel,
+        events: normalizedLiveEvents,
+        importedEvents,
+        hasNativeAnchor: Boolean(
+          !effectiveForceFresh &&
+            lookupHarnessAnchor(
+              task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+              opts.targetHarness,
+              nextChannelId,
+            )?.externalThreadId,
+        ),
+      }).catch(() => null);
+      if (preflight) {
+        if (opts.bridgeMcpNames === undefined) bridgeMcpNames = preflight.autoBridgeMcps;
+        if (opts.bridgeSkillSlugs === undefined) bridgeSkillSlugs = preflight.autoBridgeSkills;
+        if (ruleFilesToAnchor.length === 0) ruleFilesToAnchor = preflight.ruleFilesToAnchor;
+      }
+    }
+
+    const reason = opts.reason?.trim() || 'Manual or quota-triggered cross-executor switch';
+    const cleanFollowUp = opts.followUpPrompt?.trim() || '';
+    const followUp = cleanFollowUp
+      ? formatPromptWithChips(cleanFollowUp, opts.chips, opts.targetHarness)
+      : undefined;
 
     const defaultModels: Record<HarnessKind, { model: string; effort: string }> = {
       codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
@@ -2118,7 +2796,7 @@ export class SessionService {
 
     let nextModel = opts.targetModel?.trim() || defaultModels[opts.targetHarness].model;
     let nextEffort = opts.targetEffort?.trim() || defaultModels[opts.targetHarness].effort;
-    if (!opts.targetModel?.trim() && !nextChannelId && opts.targetHarness !== 'pty') {
+    if (!nextChannelId && opts.targetHarness !== 'pty') {
       const live = await resolveLiveHarnessModel(
         this.db,
         task.hostId,
@@ -2126,8 +2804,128 @@ export class SessionService {
         nextModel,
         nextEffort,
       ).catch(() => null);
-      if (live?.model) nextModel = live.model;
-      if (!opts.targetEffort?.trim() && live?.effort) nextEffort = live.effort;
+      if (!opts.targetModel?.trim() && live?.model) nextModel = live.model;
+      if (live?.effort) nextEffort = live.effort;
+    } else if (nextChannelId && this.channelService) {
+      const resolvedCh = await this.channelService
+        .resolveRuntimeConfig(nextChannelId, nextModel, opts.targetHarness)
+        .catch(() => null);
+      if (resolvedCh) {
+        const matchedDef = (resolvedCh.row.modelsJson ?? []).find(
+          (m) => m.id.trim().toLowerCase() === resolvedCh.effectiveModel.trim().toLowerCase(),
+        );
+        if (matchedDef?.efforts && matchedDef.efforts.length > 0) {
+          nextEffort = clampEffortForModel(nextEffort, matchedDef.efforts, matchedDef.defaultEffort);
+        }
+      }
+    }
+
+    // Mode 1: Staged Switch (待命模式) — prepare target harness/model + bridge metadata without spawning a turn yet!
+    if (executionMode === 'stage') {
+      let effectiveHarness: HarnessKind = opts.targetHarness;
+      let effectiveModel = nextModel;
+      if (nextChannelId && this.channelService) {
+        const resolved = await this.channelService.resolveRuntimeConfig(
+          nextChannelId,
+          nextModel,
+          opts.targetHarness,
+        );
+        effectiveHarness = SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(opts.targetHarness)
+          ? opts.targetHarness
+          : (resolved.row.carrierHarness as HarnessKind);
+        effectiveModel = resolved.effectiveModel;
+      }
+
+      const isBlankTask = !prevSession && recentEvents.length === 0 && importedEvents.length === 0;
+      const stagedState: StagedSwitchState | null = isBlankTask
+        ? null
+        : {
+            fromHarness: fromHarnessLabel,
+            targetHarness: effectiveHarness,
+            targetChannelId: nextChannelId,
+            targetModel: effectiveModel,
+            targetEffort: nextEffort,
+            collaborationMode: nextCollaborationMode,
+            bridgeMcpNames,
+            bridgeSkillSlugs,
+            ruleFilesToAnchor,
+            reason,
+            stagedAt: new Date().toISOString(),
+          };
+
+      await this.db
+        .update(tasks)
+        .set({
+          harness: effectiveHarness,
+          channelId: nextChannelId,
+          model: effectiveModel,
+          effort: nextEffort,
+          collaborationMode: nextCollaborationMode,
+          stagedSwitchJson: stagedState,
+          ...(task.status === 'running' ? { status: 'review' } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(tasks.id, task.id));
+
+      const stagedHasNativeAnchor = Boolean(
+        !effectiveForceFresh &&
+          lookupHarnessAnchor(
+            task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+            effectiveHarness,
+            nextChannelId,
+          )?.externalThreadId,
+      );
+
+      if (!isBlankTask) {
+        await this.recordExecutorMilestoneEvent(task.hostId, task.id, prevSession?.id ?? null, {
+          kind: 'executor_staged',
+          fromHarness: fromHarnessLabel,
+          toHarness: effectiveHarness,
+          model: effectiveModel,
+          bridgedMcps: bridgeMcpNames,
+          bridgedSkills: bridgeSkillSlugs,
+          willResumeNativeThread: stagedHasNativeAnchor,
+        });
+        if (opts.recordSwitchHistory) {
+          await this.db.insert(executorSwitches).values({
+            id: `sw_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            taskId: task.id,
+            fromSessionId: prevSession?.id ?? null,
+            toSessionId: null,
+            fromHarness: fromHarnessLabel,
+            toHarness: effectiveHarness,
+            fromChannelId: prevChannelId,
+            toChannelId: nextChannelId,
+            reason,
+            handoffMarkdown: `# 待命切回 (${fromHarnessLabel} → ${effectiveHarness})\n\n${reason}`,
+          });
+        }
+      }
+
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', {
+          taskId: task.id,
+          harness: effectiveHarness,
+          channelId: nextChannelId,
+          model: effectiveModel,
+          effort: nextEffort,
+          switchedFrom: fromHarnessLabel,
+          stagedSwitch: stagedState,
+        }),
+      );
+
+      return {
+        sessionId: '',
+        staged: true,
+        handoffPath: '',
+        handoffMarkdown: '',
+        handoffMode: stagedHasNativeAnchor
+          ? 'delta_since_target_last_seen'
+          : 'full_portable_handoff',
+        estimatedTokens: 0,
+        bridgedMcps: bridgeMcpNames,
+        bridgedSkills: bridgeSkillSlugs,
+      };
     }
 
     // Fast path: blank chat session with zero turns and zero imported external turns yet —
@@ -2163,6 +2961,8 @@ export class SessionService {
             channelId: nextChannelId,
             model: effectiveModel,
             effort: nextEffort,
+            collaborationMode: nextCollaborationMode,
+            stagedSwitchJson: null,
             updatedAt: new Date(),
           })
           .where(eq(tasks.id, task.id));
@@ -2172,7 +2972,7 @@ export class SessionService {
             harness: effectiveHarness,
             channelId: nextChannelId,
             model: effectiveModel,
-            switchedFrom: task.harness,
+            switchedFrom: fromHarnessLabel,
           }),
         );
         return {
@@ -2198,9 +2998,12 @@ export class SessionService {
         model: nextModel,
         effort: nextEffort,
         initialPrompt: followUp,
+        userVisiblePrompt: cleanFollowUp,
         attachments: opts.attachments,
         chips: opts.chips,
-        collaborationMode: opts.collaborationMode,
+        collaborationMode: nextCollaborationMode,
+        bridgeMcpNames,
+        bridgeSkillSlugs,
       });
 
       this.hub.broadcastToClients(
@@ -2210,7 +3013,7 @@ export class SessionService {
           harness: freshSession.harness,
           channelId: nextChannelId,
           model: freshSession.model,
-          switchedFrom: task.harness,
+          switchedFrom: fromHarnessLabel,
         }),
       );
       return {
@@ -2219,22 +3022,16 @@ export class SessionService {
         handoffMarkdown: '',
         handoffMode: 'full_portable_handoff',
         estimatedTokens: 0,
+        bridgedMcps: bridgeMcpNames,
+        bridgedSkills: bridgeSkillSlugs,
       };
     }
 
-    const normalizedLiveEvents = recentEvents.map((e) => ({
-      id: e.id,
-      seq: Number(e.seq),
-      sessionId: e.sessionId,
-      eventType: e.eventType,
-      payloadJson: e.payloadJson,
-      createdAt: e.createdAt,
-    }));
     const diffFiles = Array.isArray(diffSummary.files)
       ? (diffSummary.files as Array<{ path?: string; additions?: number; deletions?: number }>)
       : [];
 
-    const [taskSwitches, existingLedgerArt, existingLedgerDisk] = await Promise.all([
+    const [taskSwitches, existingLedgerArt, existingLedgerDisk, imageArtList] = await Promise.all([
       this.db
         .select()
         .from(executorSwitches)
@@ -2250,13 +3047,19 @@ export class SessionService {
         .requestHost<{ exists?: boolean; content?: string }>(
           task.hostId,
           createWSFrame<ArtifactReadCommand>('git.artifact.read', {
-            worktreePath: task.worktreePath,
+            worktreePath,
             relPath: LEDGER_REL_PATH,
             asBase64: false,
           }),
           6_000,
         )
         .catch(() => null),
+      this.db
+        .select({ filePath: artifacts.filePath, title: artifacts.title })
+        .from(artifacts)
+        .where(and(eq(artifacts.taskId, task.id), eq(artifacts.kind, 'image')))
+        .orderBy(desc(artifacts.createdAt))
+        .limit(12),
     ]);
 
     const ledger = buildTaskProgressLedger({
@@ -2270,13 +3073,26 @@ export class SessionService {
         (existingLedgerDisk?.exists && existingLedgerDisk.content ? existingLedgerDisk.content : null) ??
         existingLedgerArt[0]?.contentText ??
         null,
-      trigger: 'executor_switch',
+      trigger: executionMode === 'resume_interrupted' ? 'turn_failed' : 'executor_switch',
     });
+
+    const targetAnchor = !effectiveForceFresh
+      ? lookupHarnessAnchor(
+          task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+          opts.targetHarness,
+          nextChannelId,
+        )
+      : null;
+    const workspaceDelta = targetAnchor
+      ? diffWorkspaceSnapshots(targetAnchor.workspaceSnapshot, currentSnapshot)
+      : null;
+    const bridgedSkillPaths = bridgeSkillSlugs.map((slug) => `.agents/task/skills/${slug}/SKILL.md`);
 
     const handoff = buildDynamicPortableHandoff({
       task,
-      fromHarness: task.harness,
+      fromHarness: fromHarnessLabel,
       toHarness: opts.targetHarness,
+      targetChannelId: nextChannelId,
       targetModel: nextModel,
       targetContextWindowTokens: opts.targetContextWindowTokens,
       events: normalizedLiveEvents,
@@ -2284,6 +3100,14 @@ export class SessionService {
       priorSessions: effectiveForceFresh ? [] : priorSessions,
       diffFiles,
       ledgerPath: LEDGER_FILE_PATH,
+      targetAnchor,
+      workspaceDelta,
+      bridgedMcpNames: bridgeMcpNames,
+      bridgedSkillPaths,
+      ruleFilesToAnchor,
+      imageAssetPaths: imageArtList
+        .filter((a) => Boolean(a.filePath))
+        .map((a) => ({ path: a.filePath!, label: a.title })),
       reason,
       followUpPrompt: followUp,
     });
@@ -2294,7 +3118,7 @@ export class SessionService {
         .requestHost<{ path: string }>(
           task.hostId,
           createWSFrame<WriteHandoffCommand>('git.write_handoff', {
-            worktreePath: task.worktreePath,
+            worktreePath,
             content: handoffMarkdown,
           }),
         )
@@ -2303,7 +3127,7 @@ export class SessionService {
         .requestHost<{ path: string }>(
           task.hostId,
           createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
-            worktreePath: task.worktreePath,
+            worktreePath,
             relPath: LEDGER_REL_PATH,
             content: ledger.markdown,
           }),
@@ -2316,40 +3140,156 @@ export class SessionService {
 
     const modeHint =
       handoff.mode === 'delta_since_target_last_seen'
-        ? `增量回切（仅补发自上次离开后的 ${handoff.includedEventCount} 条增量事件，约 ${handoff.estimatedTokens} tokens）`
+        ? `增量回切（原生线程热恢复，仅补发离开后的 ${handoff.includedEventCount} 条增量事件，约 ${handoff.estimatedTokens} tokens）`
         : `结构化账本 + 动态交接（账本约 ${ledger.estimatedTokens} tokens）`;
 
+    const bridgeHints: string[] = [];
+    if (bridgedSkillPaths.length > 0) {
+      bridgeHints.push(`已镜像激活 Skill：${bridgedSkillPaths.map((p) => `\`${p}\``).join('、')}（请优先读取）`);
+    }
+    if (ruleFilesToAnchor.length > 0) {
+      bridgeHints.push(`项目规范锚点：${ruleFilesToAnchor.map((r) => `\`${r}\``).join('、')}`);
+    }
+    if (handoff.mode === 'delta_since_target_last_seen' && workspaceDelta?.hasChanges) {
+      const touched = [...workspaceDelta.modified, ...workspaceDelta.added, ...workspaceDelta.deleted].slice(0, 15);
+      bridgeHints.push(
+        `离线期间其他引擎修改了 ${touched.length} 个文件（${touched.map((f) => `\`${f}\``).join('、')}），编辑前必须先重新读取最新磁盘内容！`,
+      );
+    }
+    const bridgeSuffix = bridgeHints.length > 0 ? ` ${bridgeHints.join('；')}。` : '';
+
     const fileReadInstruction =
-      ledgerWritten && handoffPath
-        ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度、已完成项与未完成待办（如需查看近期对话细节可辅读 \`.agents/task/handoff.md\`）`
-        : ledgerWritten
-          ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度、已完成项与未完成待办`
-          : handoffPath
-            ? '请先阅读 `.agents/task/handoff.md` 了解上下文与当前改动'
-            : '';
+      handoff.mode === 'delta_since_target_last_seen' && handoffPath
+        ? '请先阅读 `.agents/task/handoff.md` 中的离线增量变更与磁盘对账清单（全局进度见 `.agents/task/ledger.md`）'
+        : ledgerWritten && handoffPath
+          ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度、中断现场与待办（细节见 \`.agents/task/handoff.md\`）`
+          : ledgerWritten
+            ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度、中断现场与待办`
+            : handoffPath
+              ? '请先阅读 `.agents/task/handoff.md` 了解上下文与当前改动'
+              : '';
 
     const inlineFallbackBody = `${ledger.markdown}\n\n---\n\n${handoffMarkdown}`.slice(0, 12_000);
 
-    const handoffPrompt = fileReadInstruction
-      ? followUp
-        ? `你正在接手会话 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness} · ${modeHint}）。${fileReadInstruction}，并直接执行用户的最新指令：\n\n${followUp}`
-        : `你正在接手会话 ${task.id}（由 ${task.harness} 切换至 ${opts.targetHarness} · ${modeHint}）。${fileReadInstruction}，并继续处理：${task.title}`
-      : followUp
-        ? `以下是此前任务的结构化进度账本与交接摘要（由 ${task.harness} 切换至 ${opts.targetHarness}）：\n\n${inlineFallbackBody}\n\n请基于以上上下文直接回复用户最新消息：\n\n${followUp}`
-        : `以下是此前任务的结构化进度账本与交接摘要（由 ${task.harness} 切换至 ${opts.targetHarness}）：\n\n${inlineFallbackBody}\n\n请基于以上上下文继续处理：${task.title}`;
+    let handoffPrompt: string;
+    if (executionMode === 'resume_interrupted' && !followUp) {
+      handoffPrompt = fileReadInstruction
+        ? `你正在断点接管会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${opts.targetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}请重点核查账本中「中断现场 (Interrupted Turn State)」涉及的文件是否处于半成品状态，确认无残缺后直接从断点继续推进剩余待办，严禁从头重做已完成步骤。`
+        : `你正在断点接管原 ${fromHarnessLabel} 会话（切换至 ${opts.targetHarness}）。${bridgeSuffix}\n\n${inlineFallbackBody}\n\n请先核查上述中断现场涉及的文件状态，随后从断点继续推进剩余待办，严禁重做已完成步骤。`;
+    } else if (fileReadInstruction) {
+      handoffPrompt = followUp
+        ? `你正在接手会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${opts.targetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}请直接执行用户的最新指令：\n\n${followUp}`
+        : `你正在接手会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${opts.targetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}请基于当前进度继续处理：${task.title}`;
+    } else {
+      handoffPrompt = followUp
+        ? `以下是此前任务的结构化进度账本与交接摘要（由 ${fromHarnessLabel} 切换至 ${opts.targetHarness}）：${bridgeSuffix}\n\n${inlineFallbackBody}\n\n请基于以上上下文直接回复用户最新消息：\n\n${followUp}`
+        : `以下是此前任务的结构化进度账本与交接摘要（由 ${fromHarnessLabel} 切换至 ${opts.targetHarness}）：${bridgeSuffix}\n\n${inlineFallbackBody}\n\n请基于以上上下文继续处理：${task.title}`;
+    }
 
-    const newSession = await this.startSessionForTask(task, project, {
-      harness: opts.targetHarness,
-      channelId: nextChannelId,
-      model: nextModel,
-      effort: nextEffort,
-      initialPrompt: handoffPrompt,
-      attachments: opts.attachments,
-      resumeThreadId: effectiveForceFresh ? undefined : handoff.resumeExternalThreadId,
-      parentSessionId: prevSession?.id,
-      handoffSummary: handoffMarkdown,
-      chips: opts.chips,
-      collaborationMode: opts.collaborationMode,
+    // Record original preferred executor on manual/auto breakpoint recovery switches so
+    // the UI & safe-point return can offer a 1-click return once original quota recovers.
+    if (
+      executionMode === 'resume_interrupted' &&
+      !task.originalHarness &&
+      (opts.targetHarness !== fromHarnessLabel || nextChannelId !== prevChannelId)
+    ) {
+      let shouldRememberOriginal = task.status === 'failed';
+      if (!shouldRememberOriginal) {
+        const srcQuotas = await this.db
+          .select({ status: quotaStates.status, modelKey: quotaStates.modelKey, harness: quotaStates.harness })
+          .from(quotaStates)
+          .where(eq(quotaStates.hostId, task.hostId));
+        shouldRememberOriginal = prevChannelId
+          ? srcQuotas.some((q) => q.modelKey === `channel:${prevChannelId}` && q.status === 'exhausted')
+          : srcQuotas.some(
+              (q) => q.harness === fromHarnessLabel && !q.modelKey.startsWith('channel:') && q.status === 'exhausted',
+            );
+      }
+      if (shouldRememberOriginal) {
+        await this.db
+          .update(tasks)
+          .set({
+            originalHarness: fromHarnessLabel,
+            originalChannelId: prevChannelId,
+            originalModel: task.model,
+            updatedAt: new Date(),
+          })
+          .where(eq(tasks.id, task.id))
+          .catch(() => {});
+      }
+    }
+
+    let newSession: SessionRow;
+    try {
+      newSession = await this.startSessionForTask(task, project, {
+        harness: opts.targetHarness,
+        channelId: nextChannelId,
+        model: nextModel,
+        effort: nextEffort,
+        initialPrompt: handoffPrompt,
+        // Zero timeline pollution: only record user's clean text (or null on breakpoint auto-resume)
+        userVisiblePrompt: cleanFollowUp ? cleanFollowUp : null,
+        attachments: opts.attachments,
+        resumeThreadId: effectiveForceFresh ? undefined : handoff.resumeExternalThreadId,
+        parentSessionId: prevSession?.id,
+        handoffSummary: handoffMarkdown,
+        chips: opts.chips,
+        collaborationMode: nextCollaborationMode,
+        bridgeMcpNames,
+        bridgeSkillSlugs,
+      });
+    } catch (startErr) {
+      // Atomic failure recovery: keep harnessAnchorsJson intact and preserve/write stagedSwitchJson
+      // so the user can retry or switch to another engine cleanly without losing handoff context.
+      const isCrossExecutor =
+        opts.targetHarness !== fromHarnessLabel || nextChannelId !== prevChannelId;
+      if (prevStaged || isCrossExecutor) {
+        const recoveryStaged: StagedSwitchState = {
+          fromHarness: fromHarnessLabel,
+          targetHarness: opts.targetHarness,
+          targetChannelId: nextChannelId,
+          targetModel: nextModel,
+          targetEffort: nextEffort,
+          collaborationMode: nextCollaborationMode,
+          bridgeMcpNames,
+          bridgeSkillSlugs,
+          ruleFilesToAnchor,
+          reason,
+          stagedAt: prevStaged?.stagedAt ?? new Date().toISOString(),
+        };
+        await this.db
+          .update(tasks)
+          .set({
+            stagedSwitchJson: recoveryStaged,
+            status: 'failed',
+            updatedAt: new Date(),
+          })
+          .where(eq(tasks.id, task.id))
+          .catch(() => {});
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', {
+            taskId: task.id,
+            status: 'failed',
+            stagedSwitch: recoveryStaged,
+          }),
+        );
+      }
+      throw startErr;
+    }
+
+    await this.recordExecutorMilestoneEvent(task.hostId, task.id, newSession.id, {
+      kind: 'executor_switched',
+      fromHarness: fromHarnessLabel,
+      toHarness: newSession.harness,
+      model: newSession.model,
+      handoffMode: handoff.mode,
+      executionMode,
+      resumedNativeThread: Boolean(!effectiveForceFresh && handoff.resumeExternalThreadId),
+      bridgedMcps: bridgeMcpNames,
+      bridgedSkills: bridgeSkillSlugs,
+      offlineChangedFilesCount: workspaceDelta?.hasChanges
+        ? workspaceDelta.modified.length + workspaceDelta.added.length + workspaceDelta.deleted.length
+        : 0,
     });
 
     await upsertTaskLedgerArtifact(this.db, task.id, newSession.id, ledger, 'executor_switch');
@@ -2360,7 +3300,7 @@ export class SessionService {
       taskId: task.id,
       fromSessionId: prevSession?.id ?? null,
       toSessionId: newSession.id,
-      fromHarness: task.harness,
+      fromHarness: fromHarnessLabel,
       toHarness: newSession.harness,
       fromChannelId: prevChannelId,
       toChannelId: nextChannelId,
@@ -2373,7 +3313,7 @@ export class SessionService {
       taskId: task.id,
       sessionId: newSession.id,
       kind: 'handoff',
-      title: `交接摘要 (${task.harness} → ${newSession.harness} · ${handoff.mode === 'delta_since_target_last_seen' ? '增量回切' : '动态交接'})`,
+      title: `交接摘要 (${fromHarnessLabel} → ${newSession.harness} · ${handoff.mode === 'delta_since_target_last_seen' ? '增量回切' : '动态交接'})`,
       filePath: handoffPath || '.agents/task/handoff.md',
       mimeType: 'text/markdown',
       contentText: handoffMarkdown,
@@ -2381,6 +3321,8 @@ export class SessionService {
         mode: handoff.mode,
         estimatedTokens: handoff.estimatedTokens,
         byteLength: handoff.byteLength,
+        bridgedMcps: bridgeMcpNames,
+        bridgedSkills: bridgeSkillSlugs,
       },
     });
 
@@ -2390,14 +3332,17 @@ export class SessionService {
       targetType: 'task',
       targetId: task.id,
       detail: {
-        fromHarness: task.harness,
+        fromHarness: fromHarnessLabel,
         toHarness: newSession.harness,
         toChannelId: nextChannelId,
         toModel: newSession.model,
+        executionMode,
         reason,
         handoffPath,
         handoffMode: handoff.mode,
         estimatedTokens: handoff.estimatedTokens,
+        bridgedMcps: bridgeMcpNames,
+        bridgedSkills: bridgeSkillSlugs,
       },
       ip: opts.ip,
       userAgent: opts.userAgent,
@@ -2409,17 +3354,21 @@ export class SessionService {
         harness: newSession.harness,
         channelId: nextChannelId,
         model: newSession.model,
-        switchedFrom: task.harness,
+        switchedFrom: fromHarnessLabel,
         handoffMode: handoff.mode,
+        stagedSwitch: null,
       }),
     );
 
     return {
       sessionId: newSession.id,
+      staged: false,
       handoffPath,
       handoffMarkdown,
       handoffMode: handoff.mode,
       estimatedTokens: handoff.estimatedTokens,
+      bridgedMcps: bridgeMcpNames,
+      bridgedSkills: bridgeSkillSlugs,
     };
   }
 
@@ -2740,42 +3689,73 @@ export class SessionService {
     sessionId: string,
     text: string,
     attachments?: AttachmentPayload[],
-    extra?: { steer?: boolean; chips?: ComposerChipPayload[] },
+    extra?: { steer?: boolean; chips?: ComposerChipPayload[]; worktreePath?: string | null },
   ): Promise<void> {
     // Use negative monotonic timestamp-based seq so user messages never collide with positive host seqs
     const virtualSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
+    const canWriteAttachmentToDisk = Boolean(extra?.worktreePath && this.hub.isHostOnline(hostId));
     const savedAttachments =
       Array.isArray(attachments) && attachments.length > 0
-        ? attachments.slice(0, 8).map((att) => {
-            const lowMime = att.mimeType.toLowerCase();
-            const isImg = lowMime.startsWith('image/');
-            if (isImg && att.dataBase64 && att.dataBase64.length <= 5_500_000) {
-              return {
-                name: att.name,
-                mimeType: att.mimeType,
-                dataUrl: `data:${att.mimeType};base64,${att.dataBase64}`,
-              };
-            }
-            const isText = lowMime.startsWith('text/') || TEXT_ATTACHMENT_EXT_RE.test(att.name);
-            if (isText && att.dataBase64) {
-              try {
-                const decoded = Buffer.from(att.dataBase64, 'base64').toString('utf8');
-                const sliced = sliceUtf8Bytes(decoded, MAX_SAVED_TEXT_ATTACHMENT_BYTES);
+        ? await Promise.all(
+            attachments.slice(0, 8).map(async (att, idx) => {
+              const lowMime = att.mimeType.toLowerCase();
+              const isImg = lowMime.startsWith('image/');
+              if (isImg && att.dataBase64 && att.dataBase64.length <= 5_500_000) {
+                let savedRelPath: string | undefined;
+                if (canWriteAttachmentToDisk && extra?.worktreePath) {
+                  const extMatch = att.name.match(/\.(png|jpe?g|webp|gif)$/i);
+                  const ext = extMatch ? extMatch[1]!.toLowerCase() : lowMime.includes('jpeg') ? 'jpg' : 'png';
+                  const baseClean = att.name
+                    .replace(/\.[^.]+$/, '')
+                    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+                    .replace(/^_+|_+$/g, '')
+                    .slice(0, 40) || 'image';
+                  const safeFileName = `img_${Date.now().toString(36)}_${idx}_${baseClean}.${ext}`;
+                  const relPath = `attachments/${safeFileName}`;
+                  const written = await this.hub
+                    .requestHost<{ path?: string }>(
+                      hostId,
+                      createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+                        worktreePath: extra.worktreePath,
+                        relPath,
+                        content: att.dataBase64,
+                        isBase64: true,
+                      }),
+                      2_500,
+                    )
+                    .catch(() => null);
+                  if (written?.path) {
+                    savedRelPath = `.agents/task/${relPath}`;
+                  }
+                }
                 return {
                   name: att.name,
                   mimeType: att.mimeType,
-                  textContent: sliced.text,
-                  ...(sliced.truncated ? { textTruncated: true } : {}),
+                  dataUrl: `data:${att.mimeType};base64,${att.dataBase64}`,
+                  ...(savedRelPath ? { savedRelPath } : {}),
                 };
-              } catch {
-                // fall through to metadata-only
               }
-            }
-            return {
-              name: att.name,
-              mimeType: att.mimeType,
-            };
-          })
+              const isText = lowMime.startsWith('text/') || TEXT_ATTACHMENT_EXT_RE.test(att.name);
+              if (isText && att.dataBase64) {
+                try {
+                  const decoded = Buffer.from(att.dataBase64, 'base64').toString('utf8');
+                  const sliced = sliceUtf8Bytes(decoded, MAX_SAVED_TEXT_ATTACHMENT_BYTES);
+                  return {
+                    name: att.name,
+                    mimeType: att.mimeType,
+                    textContent: sliced.text,
+                    ...(sliced.truncated ? { textTruncated: true } : {}),
+                  };
+                } catch {
+                  // fall through to metadata-only
+                }
+              }
+              return {
+                name: att.name,
+                mimeType: att.mimeType,
+              };
+            }),
+          )
         : undefined;
 
     const payload: Record<string, unknown> = {
@@ -2925,7 +3905,7 @@ export class SessionService {
       .from(sessions)
       .where(eq(sessions.taskId, taskId))
       .orderBy(desc(sessions.startedAt), desc(sessions.id));
-    const latestPrimary = rows.find((r) => r.role !== 'supervisor');
+    const latestPrimary = rows.find((r) => !isSideChannelSessionRole(r.role));
     if (!latestPrimary) return true;
     return latestPrimary.id === sessionId;
   }
@@ -2960,7 +3940,7 @@ export class SessionService {
     }
 
     const sessionRole = sessionRow?.role ?? null;
-    if (sessionRole !== 'supervisor') {
+    if (!isSideChannelSessionRole(sessionRole)) {
       const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
       if (isLatest) {
         const [currentTask] = await this.db
@@ -3031,10 +4011,15 @@ export class SessionService {
 
     const needsSessionMeta =
       env.eventType === 'status' || isTerminalHostErrorPayload(env.eventType, payload);
-    let sessionRow: { role: string | null; harness: string | null; status: string } | null = null;
+    let sessionRow: { role: string | null; harness: string | null; channelId: string | null; status: string } | null = null;
     if (needsSessionMeta && env.sessionId) {
       const [row] = await this.db
-        .select({ role: sessions.role, harness: sessions.harness, status: sessions.status })
+        .select({
+          role: sessions.role,
+          harness: sessions.harness,
+          channelId: sessions.channelId,
+          status: sessions.status,
+        })
         .from(sessions)
         .where(eq(sessions.id, env.sessionId))
         .limit(1);
@@ -3118,8 +4103,20 @@ export class SessionService {
         }
       }
 
+      // Immediately sync newly created or forked externalThreadId (e.g. Codex active-writer fork)
+      // into tasks.harnessAnchorsJson under its composite (harness, channelId) namespace so future
+      // round-trips resume the exact live unlocked thread without cross-channel collision!
+      if (env.taskId && extThread && sessionHarness && !isSideChannelSessionRole(sessionRole)) {
+        await this.updateTaskHarnessAnchor(env.taskId, sessionHarness, {
+          channelId: sessionRow?.channelId ?? null,
+          role: sessionRole,
+          externalThreadId: extThread,
+          captureSnapshot: false,
+        }).catch(() => {});
+      }
+
       if (env.taskId && statusStr === 'released') {
-        if (sessionRole !== 'supervisor') {
+        if (!isSideChannelSessionRole(sessionRole)) {
           const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
           if (isLatest) {
             const [currentTask] = await this.db
@@ -3149,9 +4146,9 @@ export class SessionService {
         if (env.sessionId) {
           await this.recordSessionWatermark(env.taskId, env.sessionId).catch(() => {});
         }
-        // Never overwrite task status when an independent read-only supervisor session finishes,
+        // Never overwrite task status when an independent read-only supervisor/cross-reviewer session finishes,
         // or if the task has already transitioned to plan_review / completed / cancelled.
-        if (sessionRole !== 'supervisor') {
+        if (!isSideChannelSessionRole(sessionRole)) {
           const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
           if (isLatest) {
             const [currentTask] = await this.db

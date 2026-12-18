@@ -262,6 +262,9 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
   const errors: string[] = [];
   let lastRateLimitMsg = '';
   let lastErrorMsg = '';
+  let lastToolCallSummary = '';
+  let lastToolCallCategory = '';
+  let lastToolCompleted = true;
 
   const ensureTurn = (): TurnSummary => {
     if (turns.length === 0) {
@@ -301,7 +304,19 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
       if (todos.length > 0) {
         latestExplicitTodos = todos;
       }
+      const tName =
+        typeof p.summary === 'string' && p.summary.trim()
+          ? p.summary.trim()
+          : typeof p.toolName === 'string' && p.toolName.trim()
+            ? p.toolName.trim()
+            : '';
+      if (tName) {
+        lastToolCallSummary = redactSecrets(tName.replace(/\s+/g, ' ').slice(0, 180));
+        lastToolCallCategory = typeof p.category === 'string' ? p.category : 'other';
+        lastToolCompleted = false;
+      }
     } else if (ev.eventType === 'tool_result') {
+      lastToolCompleted = true;
       const todos = extractTodosFromPayload(p);
       if (todos.length > 0) {
         latestExplicitTodos = todos;
@@ -514,6 +529,30 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
     lines.push('', '## 6. 近期报错与阻塞项');
     for (const err of recentErrors) {
       lines.push(`- ${err}`);
+    }
+  }
+
+  const isInterruptedMidTurn = Boolean(
+    input.trigger === 'turn_failed' ||
+      lastTurn?.hadRateLimit ||
+      lastTurn?.hadError ||
+      lastRateLimitMsg ||
+      !lastToolCompleted,
+  );
+  if (isInterruptedMidTurn) {
+    lines.push('', '## 中断现场 (Interrupted Turn State)');
+    lines.push(`- **中断原因**: ${lastRateLimitMsg || lastErrorMsg || input.stopReason || '上一回合在执行中途异常终止'}`);
+    if (lastToolCallSummary) {
+      lines.push(
+        `- **中断前最后操作**: \`${lastToolCallSummary}\`${lastToolCallCategory ? ` (${lastToolCallCategory})` : ''}${!lastToolCompleted ? ' — **尚未收到工具完成回报，可能留有半成品改动**' : ''}`,
+      );
+    }
+    if (sortedDiffFiles.length > 0) {
+      const sample = sortedDiffFiles
+        .slice(0, 8)
+        .map((f) => `\`${f.path}\``)
+        .join('、');
+      lines.push(`- **接手核验建议**: 请先检查 ${sample} 的磁盘内容与编译/测试状态，确认无残缺后再继续推进剩余待办，严禁从头重做已完成项。`);
     }
   }
 

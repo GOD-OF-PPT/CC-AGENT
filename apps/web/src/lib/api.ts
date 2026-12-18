@@ -382,6 +382,67 @@ export interface TeamTemplateItem {
   updatedAt: string;
 }
 
+export interface StagedSwitchItem {
+  fromHarness: string;
+  targetHarness: HarnessKind;
+  targetChannelId: string | null;
+  targetModel: string;
+  targetEffort: string;
+  collaborationMode: 'plan' | 'default';
+  bridgeMcpNames: string[];
+  bridgeSkillSlugs: string[];
+  ruleFilesToAnchor?: string[];
+  reason?: string;
+  stagedAt: string;
+}
+
+export interface SwitchPreflightWarningItem {
+  kind:
+    | 'non_portable_mcp'
+    | 'missing_mcp_env'
+    | 'non_portable_plugin'
+    | 'legacy_host'
+    | 'directory_occupied'
+    | 'missing_image_capability';
+  name: string;
+  message: string;
+}
+
+export interface SwitchConflictingTaskItem {
+  taskId: string;
+  title: string;
+  harness: string;
+}
+
+export interface SwitchRecommendedAlternativeItem {
+  harness: HarnessKind;
+  model: string;
+  effort: string;
+  remainingPercent: number | null;
+  warningCount: number;
+  autoBridgeCount: number;
+  compatible: boolean;
+}
+
+export interface SwitchPreflightResponse {
+  status: 'compatible' | 'needs_confirmation' | 'blocked';
+  blockReason?: string;
+  sourceHarness: string;
+  targetHarness: HarnessKind;
+  hostSupportsBridge: boolean;
+  detectedDependencies: {
+    usedMcpServers: string[];
+    usedSkills: string[];
+  };
+  autoBridgeMcps: string[];
+  autoBridgeSkills: string[];
+  ruleFilesToAnchor: string[];
+  warnings: SwitchPreflightWarningItem[];
+  conflictingTasks?: SwitchConflictingTaskItem[];
+  recommendedAlternatives: SwitchRecommendedAlternativeItem[];
+  willResumeNativeThread?: boolean;
+}
+
 export interface TaskItem {
   id: string;
   projectId: string;
@@ -395,7 +456,9 @@ export interface TaskItem {
   baseBranch: string;
   harness: HarnessKind;
   channelId?: string | null;
+  originalHarness?: string | null;
   originalChannelId?: string | null;
+  originalModel?: string | null;
   model: string;
   effort: string;
   permissionLevel: PermissionLevel;
@@ -414,6 +477,9 @@ export interface TaskItem {
   lastVisitedAt?: string | null;
   originKind?: 'managed' | 'external_resumed';
   originExternalId?: string | null;
+  stagedSwitch?: StagedSwitchItem | null;
+  collaborationMode?: 'plan' | 'default';
+  anchoredHarnesses?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -945,6 +1011,23 @@ export const tasksApi = {
       body: JSON.stringify(payload),
     });
   },
+  switchPreflight(
+    id: string,
+    payload: {
+      targetHarness: HarnessKind;
+      targetHostId?: string | null;
+      targetChannelId?: string | null;
+      targetModel?: string;
+    },
+  ) {
+    return apiFetch<SwitchPreflightResponse>(
+      `/api/tasks/${encodeURIComponent(id)}/switch-preflight`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
   switchExecutor(
     id: string,
     payload: {
@@ -952,16 +1035,27 @@ export const tasksApi = {
       targetChannelId?: string | null;
       targetModel?: string;
       targetEffort?: string;
+      executionMode?: 'stage' | 'resume_interrupted' | 'execute';
+      collaborationMode?: 'plan' | 'default';
+      bridgeMcpNames?: string[];
+      bridgeSkillSlugs?: string[];
+      interruptConflictingTasks?: boolean;
+      followUpPrompt?: string;
       reason?: string;
     },
   ) {
-    return apiFetch<{ ok: true; sessionId: string; handoffPath: string }>(
-      `/api/tasks/${encodeURIComponent(id)}/switch-executor`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-    );
+    return apiFetch<{
+      ok: true;
+      sessionId: string;
+      staged?: boolean;
+      handoffPath: string;
+      handoffMode?: 'full_portable_handoff' | 'delta_since_target_last_seen';
+      bridgedMcps?: string[];
+      bridgedSkills?: string[];
+    }>(`/api/tasks/${encodeURIComponent(id)}/switch-executor`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
   draftPr(id: string) {
     return apiFetch<{ title: string; body: string }>(`/api/tasks/${encodeURIComponent(id)}/pr/draft`, {
@@ -1536,18 +1630,35 @@ export const externalApi = {
   rawFileUrl(id: string, filePath: string) {
     return `/api/external-sessions/${encodeURIComponent(id)}/file-raw?path=${encodeURIComponent(filePath)}`;
   },
+  switchPreflight(
+    id: string,
+    payload: {
+      targetHarness: HarnessKind;
+      targetHostId?: string | null;
+      targetChannelId?: string | null;
+      targetModel?: string;
+    },
+  ) {
+    return apiFetch<SwitchPreflightResponse>(
+      `/api/external-sessions/${encodeURIComponent(id)}/switch-preflight`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
   takeover(
     id: string,
     opts: {
       force?: boolean;
       projectId?: string;
       initialPrompt?: string;
+      resumeInterrupted?: boolean;
       targetHarness?: HarnessKind;
       targetChannelId?: string | null;
       model?: string;
       effort?: string;
       permissionLevel?: PermissionLevel;
       collaborationMode?: 'plan' | 'default';
+      bridgeMcpNames?: string[];
+      bridgeSkillSlugs?: string[];
       attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
     } = {},
   ) {

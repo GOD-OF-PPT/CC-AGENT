@@ -102,6 +102,7 @@
       "git.worktree.inspect_config",
       "git.worktree.approve_setup",
       "git.branches.list",
+      "git.workspace.snapshot",
       "git.response",
       "session.start",
       "session.send",
@@ -118,6 +119,8 @@
       "models.report",
       "skills.poll",
       "skills.report",
+      "capabilities.inspect",
+      "capabilities.report",
       "external.scan",
       "external.check_lock",
       "external.read",
@@ -434,7 +437,9 @@
         { "name": "initialPrompt", "type": "string", "required": false },
         { "name": "attachments", "type": "AttachmentPayload[]", "required": false },
         { "name": "collaborationMode", "type": "string", "required": false },
-        { "name": "channel", "type": "RuntimeChannelConfig", "required": false }
+        { "name": "channel", "type": "RuntimeChannelConfig", "required": false },
+        { "name": "bridgeMcpNames", "type": "string[]", "required": false },
+        { "name": "bridgeSkillSlugs", "type": "string[]", "required": false }
       ]
     },
     "SessionSendCommand": {
@@ -986,6 +991,91 @@
         { "name": "inferencePreview", "type": "string", "required": false },
         { "name": "normalizedBaseUrl", "type": "string", "required": false },
         { "name": "error", "type": "string", "required": false }
+      ]
+    },
+    "MCPServerCapabilityEntry": {
+      "description": "Metadata-only local MCP server capability entry discovered across harness configs (zero secret values).",
+      "fields": [
+        { "name": "name", "type": "string", "required": true },
+        { "name": "transport", "type": "string", "required": true },
+        { "name": "configuredIn", "type": "string[]", "required": true },
+        { "name": "commandBase", "type": "string", "required": false },
+        { "name": "urlHost", "type": "string", "required": false },
+        { "name": "requiredEnvKeys", "type": "string[]", "required": false },
+        { "name": "missingEnvKeys", "type": "string[]", "required": false },
+        { "name": "isProjectScoped", "type": "boolean", "required": false },
+        { "name": "portable", "type": "boolean", "required": true },
+        { "name": "nonPortableReason", "type": "string", "required": false }
+      ]
+    },
+    "SkillCapabilityEntry": {
+      "description": "Cross-harness visibility metadata for a discovered local SKILL.md entry.",
+      "fields": [
+        { "name": "slug", "type": "string", "required": true },
+        { "name": "trigger", "type": "string", "required": true },
+        { "name": "name", "type": "string", "required": true },
+        { "name": "description", "type": "string", "required": true },
+        { "name": "source", "type": "string", "required": true },
+        { "name": "nativeHarnesses", "type": "string[]", "required": true },
+        { "name": "filePath", "type": "string", "required": false },
+        { "name": "portable", "type": "boolean", "required": true }
+      ]
+    },
+    "PluginCapabilityEntry": {
+      "description": "Enabled harness plugin metadata indicating cross-harness portability.",
+      "fields": [
+        { "name": "id", "type": "string", "required": true },
+        { "name": "name", "type": "string", "required": true },
+        { "name": "harness", "type": "string", "required": true },
+        { "name": "enabled", "type": "boolean", "required": true },
+        { "name": "portable", "type": "boolean", "required": true },
+        { "name": "nonPortableReason", "type": "string", "required": false }
+      ]
+    },
+    "RuleFileEntry": {
+      "description": "Project instruction/rule file discovered in a worktree and the harnesses that natively load it.",
+      "fields": [
+        { "name": "fileName", "type": "string", "required": true },
+        { "name": "relPath", "type": "string", "required": true },
+        { "name": "nativeHarnesses", "type": "string[]", "required": true }
+      ]
+    },
+    "CapabilitiesInspectCommand": {
+      "description": "Request Host to inspect MCP servers, skills, plugins, and rule files across harnesses.",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": false }
+      ]
+    },
+    "CapabilitiesReportPayload": {
+      "description": "Cross-harness capability parity report returned by Host (zero secret values).",
+      "fields": [
+        { "name": "hostId", "type": "string", "required": false },
+        { "name": "worktreePath", "type": "string", "required": false },
+        { "name": "mcpServers", "type": "MCPServerCapabilityEntry[]", "required": true },
+        { "name": "skills", "type": "SkillCapabilityEntry[]", "required": true },
+        { "name": "plugins", "type": "PluginCapabilityEntry[]", "required": true },
+        { "name": "ruleFiles", "type": "RuleFileEntry[]", "required": true }
+      ]
+    },
+    "WorkspaceFileDigest": {
+      "description": "Fast file digest entry in a workspace snapshot for delta reconciliation across harness switches.",
+      "fields": [
+        { "name": "path", "type": "string", "required": true },
+        { "name": "status", "type": "string", "required": true },
+        { "name": "digest", "type": "string", "required": true }
+      ]
+    },
+    "WorkspaceSnapshotCommand": {
+      "description": "Request Host to capture HEAD SHA and dirty/untracked file digests inside a worktree.",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true }
+      ]
+    },
+    "WorkspaceSnapshotPayload": {
+      "description": "Point-in-time workspace fingerprint excluding .agents/task/ for cross-harness delta reconciliation.",
+      "fields": [
+        { "name": "headSha", "type": "string", "required": true },
+        { "name": "dirtyFiles", "type": "WorkspaceFileDigest[]", "required": true }
       ]
     }
   }

@@ -17,6 +17,7 @@ import (
 	"cc-agent/host/internal/guard"
 	"cc-agent/host/internal/power"
 	"cc-agent/host/internal/protocol"
+	"cc-agent/host/internal/scanner"
 )
 
 const defaultCodexIdleReleaseDelay = 90 * time.Second
@@ -417,6 +418,31 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 		},
 	}
 
+	// Mirror any cross-harness bridged skills locally into .agents/task/skills/<slug>/
+	if len(cmd.BridgeSkillSlugs) > 0 && strings.TrimSpace(cmd.WorktreePath) != "" {
+		_, _ = scanner.MirrorSkillsToTaskScratch(cmd.WorktreePath, cmd.BridgeSkillSlugs)
+	}
+
+	// Resolve any cross-harness bridged MCP server configs locally (zero secrets sent over WSS)
+	var extraMCPs []SessionMCPConfig
+	if len(cmd.BridgeMcpNames) > 0 {
+		resolved := scanner.ResolveBridgedMCPConfigs(cmd.WorktreePath, cmd.Harness, cmd.BridgeMcpNames)
+		if len(resolved) > 0 {
+			extraMCPs = make([]SessionMCPConfig, 0, len(resolved))
+			for _, r := range resolved {
+				extraMCPs = append(extraMCPs, SessionMCPConfig{
+					ServerName: r.Name,
+					Transport:  r.Transport,
+					Command:    r.Command,
+					Args:       r.Args,
+					Env:        r.Env,
+					URL:        r.URL,
+					Headers:    r.Headers,
+				})
+			}
+		}
+	}
+
 	handle, err := adapter.StartSession(sessCtx, StartParams{
 		SessionID:         cmd.SessionID,
 		TaskID:            cmd.TaskID,
@@ -431,6 +457,7 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 		StagedFiles:       staged,
 		Channel:           cmd.Channel,
 		MCP:               BuildSessionMCP(mcpBridge, cmd.TaskID, cmd.SessionID),
+		ExtraMCPs:         extraMCPs,
 	}, cb)
 	if err != nil {
 		as.markTurnFinished(m.inhibitor)

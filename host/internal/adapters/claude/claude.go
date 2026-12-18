@@ -227,25 +227,65 @@ type claudeSession struct {
 	reloadOnNextTurn bool
 }
 
-func prepareClaudeMCPConfig(mcp *adapters.SessionMCPConfig) (string, func(), error) {
-	if mcp == nil || strings.TrimSpace(mcp.Command) == "" {
+func prepareClaudeMCPConfig(mcp *adapters.SessionMCPConfig, extras []adapters.SessionMCPConfig) (string, func(), error) {
+	servers := make(map[string]any, 1+len(extras))
+	addEntry := func(cfg adapters.SessionMCPConfig, defaultName string) {
+		name := strings.TrimSpace(cfg.ServerName)
+		if name == "" {
+			name = defaultName
+		}
+		if name == "" {
+			return
+		}
+		transport := strings.ToLower(strings.TrimSpace(cfg.Transport))
+		if transport == "http" || transport == "sse" || (strings.TrimSpace(cfg.Command) == "" && strings.TrimSpace(cfg.URL) != "") {
+			if transport != "sse" {
+				transport = "http"
+			}
+			entry := map[string]any{
+				"type": transport,
+				"url":  strings.TrimSpace(cfg.URL),
+			}
+			if len(cfg.Headers) > 0 {
+				entry["headers"] = cfg.Headers
+			}
+			servers[name] = entry
+			return
+		}
+		if strings.TrimSpace(cfg.Command) == "" {
+			return
+		}
+		args := cfg.Args
+		if args == nil {
+			args = []string{}
+		}
+		entry := map[string]any{
+			"command": cfg.Command,
+			"args":    args,
+		}
+		if len(cfg.Env) > 0 {
+			entry["env"] = cfg.Env
+		}
+		servers[name] = entry
+	}
+	if mcp != nil {
+		addEntry(*mcp, "cc_agent")
+	}
+	for _, ex := range extras {
+		key := strings.TrimSpace(ex.ServerName)
+		if key == "" {
+			continue
+		}
+		if _, exists := servers[key]; exists {
+			continue
+		}
+		addEntry(ex, "")
+	}
+	if len(servers) == 0 {
 		return "", nil, nil
 	}
-	name := strings.TrimSpace(mcp.ServerName)
-	if name == "" {
-		name = "cc_agent"
-	}
-	entry := map[string]any{
-		"command": mcp.Command,
-		"args":    mcp.Args,
-	}
-	if len(mcp.Env) > 0 {
-		entry["env"] = mcp.Env
-	}
 	payload := map[string]any{
-		"mcpServers": map[string]any{
-			name: entry,
-		},
+		"mcpServers": servers,
 	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -285,7 +325,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		model = launch.EffectiveModel
 	}
 
-	mcpPath, mcpCleanup, mcpErr := prepareClaudeMCPConfig(params.MCP)
+	mcpPath, mcpCleanup, mcpErr := prepareClaudeMCPConfig(params.MCP, params.ExtraMCPs)
 	if mcpErr != nil {
 		_ = launch.Close()
 		return nil, mcpErr
@@ -680,7 +720,7 @@ func (s *claudeSession) respawnForModelLocked() error {
 		s.model = nextLaunch.EffectiveModel
 	}
 
-	mcpPath, nextMCPCleanup, mcpErr := prepareClaudeMCPConfig(s.params.MCP)
+	mcpPath, nextMCPCleanup, mcpErr := prepareClaudeMCPConfig(s.params.MCP, s.params.ExtraMCPs)
 	if mcpErr != nil {
 		_ = nextLaunch.Close()
 		return mcpErr

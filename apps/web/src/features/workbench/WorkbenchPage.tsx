@@ -76,6 +76,7 @@ import {
   type ProjectItem,
   type QuotaStateItem,
   type StoredHarnessCatalogItem,
+  type SwitchPreflightResponse,
   type TaskDetailResponse,
   type TaskHistoryPageResponse,
   type TaskItem,
@@ -94,6 +95,7 @@ import {
   type WsPhaseSnapshot,
 } from '../../lib/ws';
 import { Composer, type ComposerAttachment, type ComposerHandle } from './Composer';
+import { StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
 import { formatPromptWithChips } from './composer/composerFormat';
 import { extractLatestContextUsage } from './composer/ContextUsageRing';
 import type { DockedQuestionDescriptor } from './composer/DockedQuestionTray';
@@ -261,12 +263,15 @@ function isEditableOrModalContext(target: EventTarget | null): boolean {
 
 export interface TakeoverSubmitOptions {
   initialPrompt?: string;
+  resumeInterrupted?: boolean;
   targetHarness?: HarnessKind;
   targetChannelId?: string | null;
   model?: string;
   effort?: string;
   permissionLevel?: PermissionLevel;
   collaborationMode?: 'plan' | 'default';
+  bridgeMcpNames?: string[];
+  bridgeSkillSlugs?: string[];
   attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
 }
 
@@ -763,6 +768,32 @@ export function WorkbenchPage({
     extPreview?.contextMeta?.detectedModel,
     extPreview?.contextMeta?.detectedEffort,
   ]);
+
+  // Staged standby cross-harness switch for external session preview (待命模式)
+  const [stagedExternalSwitch, setStagedExternalSwitch] = useState<{
+    targetHarness: HarnessKind;
+    targetChannelId: string | null;
+    targetModel: string;
+    targetEffort: string;
+    bridgeMcpNames: string[];
+    bridgeSkillSlugs: string[];
+  } | null>(null);
+
+  // Pre-flight confirmation dialog state (shown ONLY when warnings exist)
+  const [preflightPrompt, setPreflightPrompt] = useState<{
+    preflight: SwitchPreflightResponse;
+    intent: 'stage' | 'resume_interrupted';
+    mode: 'task' | 'external';
+    targetHarness: HarnessKind;
+    targetModel: string;
+    targetEffort: string;
+    targetChannelId?: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    setStagedExternalSwitch(null);
+    setPreflightPrompt(null);
+  }, [selectedExternal?.id, selection.kind, selection.kind === 'task' ? selection.id : null]);
 
   // Close Lightbox on Esc
   useEffect(() => {
@@ -1421,27 +1452,34 @@ export function WorkbenchPage({
       setBusy(true);
       setError(null);
       try {
+        const effTargetHarnessInput = opts.targetHarness ?? stagedExternalSwitch?.targetHarness;
+        const effTargetChannelInput =
+          opts.targetChannelId !== undefined
+            ? opts.targetChannelId
+            : (stagedExternalSwitch?.targetChannelId ?? undefined);
+        const effTargetModelInput = opts.targetModel ?? stagedExternalSwitch?.targetModel;
+        const effTargetEffortInput = opts.targetEffort ?? stagedExternalSwitch?.targetEffort;
         const isCrossHarness = Boolean(
-          (opts.targetHarness && opts.targetHarness !== selectedExternal.harness) ||
-            opts.targetChannelId,
+          (effTargetHarnessInput && effTargetHarnessInput !== selectedExternal.harness) ||
+            effTargetChannelInput,
         );
         const effectiveTargetHarness = isCrossHarness
-          ? ((opts.targetHarness ?? selectedExternal.harness) as HarnessKind)
+          ? ((effTargetHarnessInput ?? selectedExternal.harness) as HarnessKind)
           : selectedExternal.harness;
         const { text: finalPrompt, collaborationMode } = applyPlanForHarness(
           formatPromptWithChips(prompt.trim(), chips, effectiveTargetHarness),
           effectiveTargetHarness,
         );
-        const resolvedResumeCatalog = opts.targetChannelId
+        const resolvedResumeCatalog = effTargetChannelInput
           ? resolveChannelModels(
-              modelChannels.find((c) => c.id === opts.targetChannelId),
-              opts.targetModel,
+              modelChannels.find((c) => c.id === effTargetChannelInput),
+              effTargetModelInput,
             )
           : resolveHarnessModels(
               modelCatalogs,
               selectedExternal.hostId,
               effectiveTargetHarness,
-              isCrossHarness ? opts.targetModel : resumeModel,
+              isCrossHarness ? effTargetModelInput : resumeModel,
             );
         const shouldSendExplicitModel =
           isCrossHarness ||
@@ -1453,27 +1491,34 @@ export function WorkbenchPage({
           resumeEffortTouchedRef.current ||
           Boolean(extPreview?.contextMeta?.detectedEffort || selectedExternal.detectedEffort);
         const chosenModel = isCrossHarness
-          ? (opts.targetModel || resolvedResumeCatalog.defaultModel || undefined)
+          ? (effTargetModelInput || resolvedResumeCatalog.defaultModel || undefined)
           : (shouldSendExplicitModel ? resumeModel : undefined);
         const chosenEffort = isCrossHarness
-          ? (opts.targetEffort || resolvedResumeCatalog.defaultEffort || undefined)
+          ? (effTargetEffortInput || resolvedResumeCatalog.defaultEffort || undefined)
           : (shouldSendExplicitEffort ? resumeEffort : undefined);
         await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
           initialPrompt: finalPrompt || undefined,
           ...(isCrossHarness ? { targetHarness: effectiveTargetHarness } : {}),
-          ...(opts.targetChannelId !== undefined ? { targetChannelId: opts.targetChannelId } : {}),
+          ...(effTargetChannelInput !== undefined ? { targetChannelId: effTargetChannelInput } : {}),
           model: chosenModel,
           effort: chosenEffort,
           permissionLevel: resumePerm,
           collaborationMode,
+          ...(stagedExternalSwitch
+            ? {
+                bridgeMcpNames: stagedExternalSwitch.bridgeMcpNames,
+                bridgeSkillSlugs: stagedExternalSwitch.bridgeSkillSlugs,
+              }
+            : {}),
           attachments: stripAttachmentsForApi(),
         });
+        setStagedExternalSwitch(null);
         if (isCrossHarness) {
-          const chName = opts.targetChannelId
-            ? modelChannels.find((c) => c.id === opts.targetChannelId)?.name
+          const chName = effTargetChannelInput
+            ? modelChannels.find((c) => c.id === effTargetChannelInput)?.name
             : null;
           showTransientNotice(
-            `已通过 16k Portable Handoff 将本地会话切换至 ${chName ? `${chName} (${effectiveTargetHarness})` : effectiveTargetHarness} 并下发指令`,
+            `已通过便携账本与环境桥接将本地会话切换至 ${chName ? `${chName} (${effectiveTargetHarness})` : effectiveTargetHarness} 并下发指令`,
           );
         }
         setPrompt('');
@@ -1587,28 +1632,53 @@ export function WorkbenchPage({
     }
   }
 
-  async function handleImmediateSwitchHarness(
-    targetHarness: HarnessKind,
-    targetModel: string,
-    targetEffort: string,
-    targetChannelId?: string | null,
-  ) {
-    const chName = targetChannelId
-      ? modelChannels.find((c) => c.id === targetChannelId)?.name
+  async function commitCrossHarnessAction(params: {
+    mode: 'task' | 'external';
+    intent: 'stage' | 'resume_interrupted';
+    targetHarness: HarnessKind;
+    targetModel: string;
+    targetEffort: string;
+    targetChannelId?: string | null;
+    bridgeMcpNames: string[];
+    bridgeSkillSlugs: string[];
+    interruptConflictingTasks?: boolean;
+  }) {
+    const chName = params.targetChannelId
+      ? modelChannels.find((c) => c.id === params.targetChannelId)?.name
       : null;
-    const switchLabel = chName ? `${chName} (${targetHarness})` : targetHarness;
-    if (composerMode === 'external' && selectedExternal) {
+    const switchLabel = chName ? `${chName} (${params.targetHarness})` : params.targetHarness;
+    const bridgeCount = params.bridgeMcpNames.length + params.bridgeSkillSlugs.length;
+    const bridgeNote = bridgeCount > 0 ? `（已自动准备桥接 ${bridgeCount} 项能力）` : '';
+
+    if (params.mode === 'external' && selectedExternal) {
+      if (params.intent === 'stage') {
+        setStagedExternalSwitch({
+          targetHarness: params.targetHarness,
+          targetChannelId: params.targetChannelId ?? null,
+          targetModel: params.targetModel,
+          targetEffort: params.targetEffort,
+          bridgeMcpNames: params.bridgeMcpNames,
+          bridgeSkillSlugs: params.bridgeSkillSlugs,
+        });
+        showTransientNotice(`已切换至 ${switchLabel} 待命${bridgeNote}，发消息或点「立即从断点继续」即可接管`);
+        return;
+      }
       setBusy(true);
       setError(null);
       try {
         await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
-          targetHarness,
-          ...(targetChannelId !== undefined ? { targetChannelId } : {}),
-          model: targetModel || undefined,
-          effort: targetEffort || undefined,
+          targetHarness: params.targetHarness,
+          ...(params.targetChannelId !== undefined ? { targetChannelId: params.targetChannelId } : {}),
+          model: params.targetModel || undefined,
+          effort: params.targetEffort || undefined,
           permissionLevel: resumePerm,
+          collaborationMode: planMode ? 'plan' : 'default',
+          resumeInterrupted: true,
+          bridgeMcpNames: params.bridgeMcpNames,
+          bridgeSkillSlugs: params.bridgeSkillSlugs,
         });
-        showTransientNotice(`已通过 Portable Handoff 将本地会话切换至 ${switchLabel}`);
+        setStagedExternalSwitch(null);
+        showTransientNotice(`已切换至 ${switchLabel} 并从断点继续执行${bridgeNote}`);
       } catch (err) {
         setError(err instanceof Error ? err.message : '跨执行器切换失败');
       } finally {
@@ -1616,18 +1686,31 @@ export function WorkbenchPage({
       }
       return;
     }
+
     if (!activeTask) return;
     setBusy(true);
     setError(null);
     try {
       await tasksApi.switchExecutor(activeTask.id, {
-        targetHarness,
-        ...(targetChannelId !== undefined ? { targetChannelId } : {}),
-        targetModel: targetModel || undefined,
-        targetEffort: targetEffort || undefined,
-        reason: '输入框中途一键切换执行器或模型渠道',
+        targetHarness: params.targetHarness,
+        ...(params.targetChannelId !== undefined ? { targetChannelId: params.targetChannelId } : {}),
+        targetModel: params.targetModel || undefined,
+        targetEffort: params.targetEffort || undefined,
+        executionMode: params.intent,
+        collaborationMode: planMode ? 'plan' : 'default',
+        bridgeMcpNames: params.bridgeMcpNames,
+        bridgeSkillSlugs: params.bridgeSkillSlugs,
+        ...(params.interruptConflictingTasks ? { interruptConflictingTasks: true } : {}),
+        reason:
+          params.intent === 'stage'
+            ? '输入框切换执行器进入待命模式'
+            : '原执行器中断/限流，切换至目标引擎从断点继续执行',
       });
-      showTransientNotice(`已通过 Portable Handoff 切换至 ${switchLabel}`);
+      showTransientNotice(
+        params.intent === 'stage'
+          ? `已切换至 ${switchLabel} 待命${bridgeNote}`
+          : `已切换至 ${switchLabel} 并从断点继续执行${bridgeNote}`,
+      );
       await onRefreshDetail();
       await onRefreshWorkspace();
     } catch (err) {
@@ -1635,6 +1718,93 @@ export function WorkbenchPage({
     } finally {
       setBusy(false);
     }
+  }
+
+  async function runPreflightAndSwitch(params: {
+    mode: 'task' | 'external';
+    intent: 'stage' | 'resume_interrupted';
+    targetHarness: HarnessKind;
+    targetModel: string;
+    targetEffort: string;
+    targetChannelId?: string | null;
+  }) {
+    setBusy(true);
+    setError(null);
+    try {
+      let preflight: SwitchPreflightResponse | null = null;
+      if (params.mode === 'task' && activeTask) {
+        preflight = await tasksApi
+          .switchPreflight(activeTask.id, {
+            targetHarness: params.targetHarness,
+            targetChannelId: params.targetChannelId ?? null,
+            targetModel: params.targetModel || undefined,
+          })
+          .catch(() => null);
+      } else if (params.mode === 'external' && selectedExternal) {
+        preflight = await externalApi
+          .switchPreflight(selectedExternal.id, {
+            targetHarness: params.targetHarness,
+            targetChannelId: params.targetChannelId ?? null,
+            targetModel: params.targetModel || undefined,
+          })
+          .catch(() => null);
+      }
+
+      if (preflight?.status === 'blocked') {
+        setError(preflight.blockReason || '当前无法切换至该目标引擎');
+        return;
+      }
+      if (preflight?.status === 'needs_confirmation' && preflight.warnings.length > 0) {
+        setPreflightPrompt({
+          preflight,
+          intent: params.intent,
+          mode: params.mode,
+          targetHarness: params.targetHarness,
+          targetModel: params.targetModel,
+          targetEffort: params.targetEffort,
+          targetChannelId: params.targetChannelId,
+        });
+        return;
+      }
+
+      await commitCrossHarnessAction({
+        ...params,
+        bridgeMcpNames: preflight?.autoBridgeMcps ?? [],
+        bridgeSkillSlugs: preflight?.autoBridgeSkills ?? [],
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '切换预检失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleImmediateSwitchHarness(
+    targetHarness: HarnessKind,
+    targetModel: string,
+    targetEffort: string,
+    targetChannelId?: string | null,
+  ) {
+    if (composerMode === 'external' && selectedExternal) {
+      await runPreflightAndSwitch({
+        mode: 'external',
+        intent: 'stage',
+        targetHarness,
+        targetModel,
+        targetEffort,
+        targetChannelId,
+      });
+      return;
+    }
+    if (!activeTask) return;
+    await runPreflightAndSwitch({
+      mode: 'task',
+      intent: 'stage',
+      targetHarness,
+      targetModel,
+      targetEffort,
+      targetChannelId,
+    });
   }
 
   async function handleUpdateQueueItem(itemId: string, nextPrompt: string) {
@@ -2449,54 +2619,22 @@ export function WorkbenchPage({
       effort: best.effort,
       remainingBadge: best.remainingBadge,
       onSwitchAndContinue: async () => {
-        const blocks = composerMode === 'task' ? taskTimelineBlocks : externalTimelineBlocks;
-        let lastUserPrompt = '';
-        for (let i = blocks.length - 1; i >= 0; i--) {
-          const b = blocks[i];
-          if (b?.type === 'message' && b.role === 'user' && b.text.trim()) {
-            lastUserPrompt = b.text.trim();
-            break;
-          }
-        }
-        setBusy(true);
-        setError(null);
-        try {
-          if (composerMode === 'task' && activeTask) {
-            if (lastUserPrompt) {
-              await tasksApi.sendMessage(activeTask.id, lastUserPrompt, undefined, {
-                targetHarness: best.harness,
-                targetModel: best.model || undefined,
-                targetEffort: best.effort || undefined,
-              });
-            } else {
-              await tasksApi.switchExecutor(activeTask.id, {
-                targetHarness: best.harness,
-                targetModel: best.model || undefined,
-                targetEffort: best.effort || undefined,
-                reason: '原执行器额度耗尽，一键切换继续执行',
-              });
-            }
-            showTransientNotice(
-              `已通过 16k Portable Handoff 切换至 ${labelMap[best.harness]} (${best.model}) 并继续执行`,
-            );
-            await onRefreshDetail();
-            await onRefreshWorkspace();
-          } else if (composerMode === 'external' && selectedExternal) {
-            await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
-              targetHarness: best.harness,
-              model: best.model || undefined,
-              effort: best.effort || undefined,
-              permissionLevel: resumePerm,
-              initialPrompt: lastUserPrompt || undefined,
-            });
-            showTransientNotice(
-              `已通过 16k Portable Handoff 将本地会话切换至 ${labelMap[best.harness]} (${best.model}) 并继续执行`,
-            );
-          }
-        } catch (err) {
-          setError(err instanceof Error ? err.message : '一键切换执行器失败');
-        } finally {
-          setBusy(false);
+        if (composerMode === 'task' && activeTask) {
+          await runPreflightAndSwitch({
+            mode: 'task',
+            intent: 'resume_interrupted',
+            targetHarness: best.harness,
+            targetModel: best.model,
+            targetEffort: best.effort,
+          });
+        } else if (composerMode === 'external' && selectedExternal) {
+          await runPreflightAndSwitch({
+            mode: 'external',
+            intent: 'resume_interrupted',
+            targetHarness: best.harness,
+            targetModel: best.model,
+            targetEffort: best.effort,
+          });
         }
       },
     };
@@ -2523,28 +2661,28 @@ export function WorkbenchPage({
     composerMode === 'task' && activeTask
       ? activeTask.harness
       : composerMode === 'external' && selectedExternal
-        ? selectedExternal.harness
+        ? (stagedExternalSwitch?.targetHarness ?? selectedExternal.harness)
         : draftHarness;
 
   const currentChannelId: string | null =
     composerMode === 'task' && activeTask
       ? (activeTask.channelId ?? null)
       : composerMode === 'external'
-        ? null
+        ? (stagedExternalSwitch?.targetChannelId ?? null)
         : draftChannelId;
 
   const currentModel =
     composerMode === 'task' && activeTask
       ? activeTask.model
       : composerMode === 'external'
-        ? resumeModel
+        ? (stagedExternalSwitch?.targetModel || resumeModel)
         : draftModel;
 
   const currentEffort =
     composerMode === 'task' && activeTask
       ? activeTask.effort || 'high'
       : composerMode === 'external'
-        ? resumeEffort
+        ? (stagedExternalSwitch?.targetEffort || resumeEffort)
         : draftEffort;
 
   const currentPerm: PermissionLevel =
@@ -4008,6 +4146,120 @@ export function WorkbenchPage({
 
         {/* UNIFIED M3 HIGH-PRODUCTIVITY COMPOSER (Queue/Steer, @/$/Skills, Chips, Stash & Handoff) */}
         <div ref={composerAreaRef} className="v3-composer-area" data-workspace-area="composer">
+        {composerMode === 'task' && activeTask?.stagedSwitch && (
+          <StagedSwitchBanner
+            fromHarness={activeTask.stagedSwitch.fromHarness}
+            targetHarness={activeTask.stagedSwitch.targetHarness}
+            targetModel={activeTask.stagedSwitch.targetModel}
+            bridgeMcpNames={activeTask.stagedSwitch.bridgeMcpNames}
+            bridgeSkillSlugs={activeTask.stagedSwitch.bridgeSkillSlugs}
+            willResumeNativeThread={Boolean(
+              (() => {
+                const st = activeTask.stagedSwitch!;
+                const anchored = activeTask.anchoredHarnesses ?? [];
+                const compKey = `${st.targetHarness}::${st.targetChannelId ? `ch_${st.targetChannelId}` : 'native'}`;
+                if (anchored.includes(compKey)) return true;
+                return !st.targetChannelId && anchored.includes(st.targetHarness);
+              })(),
+            )}
+            busy={busy}
+            onResumeNow={() => {
+              const st = activeTask.stagedSwitch!;
+              void commitCrossHarnessAction({
+                mode: 'task',
+                intent: 'resume_interrupted',
+                targetHarness: st.targetHarness,
+                targetChannelId: st.targetChannelId,
+                targetModel: st.targetModel,
+                targetEffort: st.targetEffort,
+                bridgeMcpNames: st.bridgeMcpNames,
+                bridgeSkillSlugs: st.bridgeSkillSlugs,
+              });
+            }}
+          />
+        )}
+        {composerMode === 'task' &&
+          activeTask &&
+          !activeTask.stagedSwitch &&
+          activeTask.originalHarness &&
+          (activeTask.originalHarness !== activeTask.harness ||
+            (activeTask.originalChannelId ?? null) !== (activeTask.channelId ?? null)) &&
+          (() => {
+            const origH = activeTask.originalHarness!;
+            const origCh = activeTask.originalChannelId ?? null;
+            const hostQuotas = quotas.filter((q) => q.hostId === activeTask.hostId);
+            const matching = origCh
+              ? hostQuotas.filter((q) => q.modelKey === `channel:${origCh}`)
+              : hostQuotas.filter((q) => q.harness === origH && !q.modelKey.startsWith('channel:'));
+            const isRecovered =
+              matching.length > 0 &&
+              matching.every(
+                (q) => q.status === 'normal' || (q.resetAt ? Date.parse(q.resetAt) <= Date.now() : false),
+              );
+            if (!isRecovered) return null;
+            return (
+              <div
+                className="cc-quota-return-chip"
+                role="status"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                  padding: '6px 12px',
+                  marginBottom: '6px',
+                  borderRadius: '10px',
+                  border: '1px solid var(--border-subtle, rgba(16,185,129,0.28))',
+                  background: 'rgba(16,185,129,0.08)',
+                  fontSize: '12px',
+                }}
+              >
+                <span>
+                  首选引擎 <strong>{origH}</strong>
+                  {activeTask.originalModel ? ` (${activeTask.originalModel})` : ''} 额度已恢复
+                </span>
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  disabled={busy}
+                  onClick={() =>
+                    void handleImmediateSwitchHarness(
+                      origH as HarnessKind,
+                      activeTask.originalModel || '',
+                      activeTask.effort,
+                      origCh,
+                    )
+                  }
+                >
+                  切回待命
+                </button>
+              </div>
+            );
+          })()}
+        {composerMode === 'external' && selectedExternal && stagedExternalSwitch && (
+          <StagedSwitchBanner
+            fromHarness={selectedExternal.harness}
+            targetHarness={stagedExternalSwitch.targetHarness}
+            targetModel={stagedExternalSwitch.targetModel}
+            bridgeMcpNames={stagedExternalSwitch.bridgeMcpNames}
+            bridgeSkillSlugs={stagedExternalSwitch.bridgeSkillSlugs}
+            willResumeNativeThread={false}
+            busy={busy}
+            onResumeNow={() => {
+              void commitCrossHarnessAction({
+                mode: 'external',
+                intent: 'resume_interrupted',
+                targetHarness: stagedExternalSwitch.targetHarness,
+                targetChannelId: stagedExternalSwitch.targetChannelId,
+                targetModel: stagedExternalSwitch.targetModel,
+                targetEffort: stagedExternalSwitch.targetEffort,
+                bridgeMcpNames: stagedExternalSwitch.bridgeMcpNames,
+                bridgeSkillSlugs: stagedExternalSwitch.bridgeSkillSlugs,
+              });
+            }}
+            onCancel={() => setStagedExternalSwitch(null)}
+          />
+        )}
         <Composer
           ref={composerApiRef}
           composerMode={composerMode}
@@ -4542,6 +4794,77 @@ export function WorkbenchPage({
             )}
           </div>
         </div>
+      )}
+
+      {preflightPrompt && (
+        <SwitchPreflightModal
+          preflight={preflightPrompt.preflight}
+          actionLabel={preflightPrompt.intent === 'stage' ? '仍切换至待命' : '仍从断点继续执行'}
+          busy={busy}
+          onClose={() => setPreflightPrompt(null)}
+          onConfirmProceed={() => {
+            const cur = preflightPrompt;
+            const hasDirConflict = cur.preflight.warnings.some((w) => w.kind === 'directory_occupied');
+            setPreflightPrompt(null);
+            void commitCrossHarnessAction({
+              mode: cur.mode,
+              intent: cur.intent,
+              targetHarness: cur.targetHarness,
+              targetModel: cur.targetModel,
+              targetEffort: cur.targetEffort,
+              targetChannelId: cur.targetChannelId,
+              bridgeMcpNames: cur.preflight.autoBridgeMcps,
+              bridgeSkillSlugs: cur.preflight.autoBridgeSkills,
+              interruptConflictingTasks: hasDirConflict,
+            });
+          }}
+          onForkToWorktree={
+            preflightPrompt.mode === 'task' && activeTask
+              ? () => {
+                  const cur = preflightPrompt;
+                  const srcTaskId = activeTask.id;
+                  setPreflightPrompt(null);
+                  setBusy(true);
+                  setError(null);
+                  void (async () => {
+                    try {
+                      const forked = await tasksApi.fork(srcTaskId);
+                      await tasksApi.switchExecutor(forked.id, {
+                        targetHarness: cur.targetHarness,
+                        ...(cur.targetChannelId !== undefined ? { targetChannelId: cur.targetChannelId } : {}),
+                        targetModel: cur.targetModel || undefined,
+                        targetEffort: cur.targetEffort || undefined,
+                        executionMode: cur.intent,
+                        collaborationMode: planMode ? 'plan' : 'default',
+                        bridgeMcpNames: cur.preflight.autoBridgeMcps,
+                        bridgeSkillSlugs: cur.preflight.autoBridgeSkills,
+                        reason: '同目录被占用，分叉至独立 Worktree 切换继续',
+                      });
+                      onTaskCreated(forked);
+                      await onRefreshWorkspace();
+                      showTransientNotice('已分叉至独立 Worktree 并切换目标引擎');
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : '分叉独立 Worktree 失败');
+                    } finally {
+                      setBusy(false);
+                    }
+                  })();
+                }
+              : undefined
+          }
+          onSelectAlternative={(alt) => {
+            const cur = preflightPrompt;
+            setPreflightPrompt(null);
+            void runPreflightAndSwitch({
+              mode: cur.mode,
+              intent: cur.intent,
+              targetHarness: alt.harness,
+              targetModel: alt.model,
+              targetEffort: alt.effort,
+              targetChannelId: null,
+            });
+          }}
+        />
       )}
     </div>
   );
