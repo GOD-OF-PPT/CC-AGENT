@@ -381,6 +381,14 @@ const LIVE_ACTIVITY_EVENT_TYPES = new Set([
   'approval_request',
 ]);
 
+const AUTONOMOUS_WAKEUP_EVENT_TYPES = new Set([
+  'reasoning',
+  'message',
+  'tool_call',
+  'tool_result',
+  'approval_request',
+]);
+
 function isLegacyAcpPromptTimeoutMessage(text: string): boolean {
   const low = text.toLowerCase();
   return (
@@ -445,8 +453,15 @@ export class SessionService {
   private readonly anchorUpdateLocks = new Map<string, Promise<void>>();
   private readonly lastSessionActivity = new Map<
     string,
-    { lastAt: number; lastEventType: string; pendingCallIds: Set<string> }
+    {
+      lastAt: number;
+      lastEventType: string;
+      pendingCallIds: Set<string>;
+      idleSinceAt?: number;
+      postIdleLiveEvents?: number;
+    }
   >();
+  private readonly midTurnIdleRecoveryHistory = new Map<string, number[]>();
   private readonly extendedAcpTurnWatchers = new Map<
     string,
     {
@@ -510,6 +525,7 @@ export class SessionService {
     }
     this.idleAcpReleaseTimers.clear();
     this.lastSessionActivity.clear();
+    this.midTurnIdleRecoveryHistory.clear();
   }
 
   private cancelIdleAcpReleaseTimer(sessionId: string): void {
@@ -1786,6 +1802,12 @@ export class SessionService {
     }
 
     this.cancelIdleAcpReleaseTimer(latest.id);
+    this.cancelExtendedAcpTurnWatcher(latest.id);
+    const prevAct = this.lastSessionActivity.get(latest.id);
+    if (prevAct) {
+      prevAct.idleSinceAt = undefined;
+      prevAct.postIdleLiveEvents = 0;
+    }
     await this.recordUserMessageEvent(task.hostId, task.id, latest.id, prompt, attachments, {
       chips,
       worktreePath: task.worktreePath,
@@ -1818,9 +1840,16 @@ export class SessionService {
     }
 
     await this.db
+      .update(sessions)
+      .set({ status: 'running' })
+      .where(eq(sessions.id, latest.id));
+    await this.db
       .update(tasks)
       .set({ status: 'running', updatedAt: new Date() })
       .where(eq(tasks.id, task.id));
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', { taskId: task.id, status: 'running' }),
+    );
 
     await recordAudit(this.db, {
       actor,
@@ -2681,6 +2710,13 @@ export class SessionService {
       (await this.harnessSupportsActiveSteer(task.hostId, task.harness))
     ) {
       try {
+        this.cancelIdleAcpReleaseTimer(latest.id);
+        this.cancelExtendedAcpTurnWatcher(latest.id);
+        const prevSteerAct = this.lastSessionActivity.get(latest.id);
+        if (prevSteerAct) {
+          prevSteerAct.idleSinceAt = undefined;
+          prevSteerAct.postIdleLiveEvents = 0;
+        }
         await this.hub.requestHost(
           task.hostId,
           createWSFrame<SessionSteerCommand>('session.steer', {
@@ -2698,9 +2734,16 @@ export class SessionService {
           worktreePath: task.worktreePath,
         });
         await this.db
+          .update(sessions)
+          .set({ status: 'running' })
+          .where(eq(sessions.id, latest.id));
+        await this.db
           .update(tasks)
           .set({ status: 'running', updatedAt: new Date() })
           .where(eq(tasks.id, task.id));
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', { taskId: task.id, status: 'running' }),
+        );
         await recordAudit(this.db, {
           actor,
           action: 'session.steered',
@@ -5091,6 +5134,7 @@ export class SessionService {
 
     if (env.sessionId && LIVE_ACTIVITY_EVENT_TYPES.has(env.eventType)) {
       this.cancelIdleAcpReleaseTimer(env.sessionId);
+      const hadActivityEntry = this.lastSessionActivity.has(env.sessionId);
       let act = this.lastSessionActivity.get(env.sessionId);
       if (!act) {
         act = { lastAt: Date.now(), lastEventType: env.eventType, pendingCallIds: new Set() };
@@ -5098,6 +5142,10 @@ export class SessionService {
       } else {
         act.lastAt = Date.now();
         act.lastEventType = env.eventType;
+      }
+      const isWakeupEvent = AUTONOMOUS_WAKEUP_EVENT_TYPES.has(env.eventType);
+      if (isWakeupEvent && act.idleSinceAt !== undefined) {
+        act.postIdleLiveEvents = (act.postIdleLiveEvents ?? 0) + 1;
       }
       const callId =
         typeof payload.callId === 'string' && payload.callId.trim()
@@ -5110,6 +5158,59 @@ export class SessionService {
       } else if (env.eventType === 'tool_result' && callId) {
         act.pendingCallIds.delete(callId);
       }
+
+      // Detect autonomous post-idle background-job wakeups (e.g. Droid ACP streaming
+      // background task results after returning `status: idle` without a client `Send()`).
+      const shouldCheckAutonomousWakeup =
+        isWakeupEvent &&
+        (!hadActivityEntry ||
+          act.postIdleLiveEvents === 1 ||
+          (act.idleSinceAt !== undefined && !this.extendedAcpTurnWatchers.has(env.sessionId)));
+      if (shouldCheckAutonomousWakeup) {
+        const [liveSes] = await this.db
+          .select({
+            status: sessions.status,
+            endedAt: sessions.endedAt,
+            role: sessions.role,
+            harness: sessions.harness,
+          })
+          .from(sessions)
+          .where(eq(sessions.id, env.sessionId))
+          .limit(1);
+        if (liveSes && liveSes.status === 'idle' && liveSes.endedAt == null) {
+          if (act.idleSinceAt === undefined) {
+            act.idleSinceAt = Date.now();
+          }
+          act.postIdleLiveEvents = Math.max(1, act.postIdleLiveEvents ?? 0);
+          await this.db
+            .update(sessions)
+            .set({ status: 'running' })
+            .where(eq(sessions.id, env.sessionId));
+          if (env.taskId && isAcpManagedHarness(liveSes.harness)) {
+            this.armExtendedAcpTurnWatcher(hostId, env.taskId, env.sessionId, liveSes.role);
+          }
+          if (env.taskId && !isSideChannelSessionRole(liveSes.role)) {
+            const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
+            if (isLatest) {
+              const [curTask] = await this.db
+                .select({ status: tasks.status })
+                .from(tasks)
+                .where(eq(tasks.id, env.taskId))
+                .limit(1);
+              if (curTask && curTask.status === 'review') {
+                await this.db
+                  .update(tasks)
+                  .set({ status: 'running', updatedAt: new Date() })
+                  .where(eq(tasks.id, env.taskId));
+                this.hub.broadcastToClients(
+                  createWSFrame('task.updated', { taskId: env.taskId, status: 'running' }),
+                );
+              }
+            }
+          }
+        }
+      }
+
       if (this.extendedAcpTurnWatchers.has(env.sessionId)) {
         this.rescheduleExtendedAcpQuietTimer(env.sessionId);
       }
@@ -5117,7 +5218,13 @@ export class SessionService {
 
     const needsSessionMeta =
       env.eventType === 'status' || isTerminalHostErrorPayload(env.eventType, payload);
-    let sessionRow: { role: string | null; harness: string | null; channelId: string | null; status: string } | null = null;
+    let sessionRow: {
+      role: string | null;
+      harness: string | null;
+      channelId: string | null;
+      status: string;
+      externalThreadId: string | null;
+    } | null = null;
     if (needsSessionMeta && env.sessionId) {
       const [row] = await this.db
         .select({
@@ -5125,6 +5232,7 @@ export class SessionService {
           harness: sessions.harness,
           channelId: sessions.channelId,
           status: sessions.status,
+          externalThreadId: sessions.externalThreadId,
         })
         .from(sessions)
         .where(eq(sessions.id, env.sessionId))
@@ -5237,9 +5345,73 @@ export class SessionService {
       }
 
       if (env.taskId && statusStr === 'released') {
+        const priorAct = env.sessionId ? this.lastSessionActivity.get(env.sessionId) : undefined;
+        const hadExtendedWatcher = Boolean(
+          env.sessionId && this.extendedAcpTurnWatchers.has(env.sessionId),
+        );
+        const releaseReason = typeof payload.reason === 'string' ? payload.reason : 'idle_timeout';
         if (env.sessionId) {
           this.clearSessionTimers(env.sessionId);
         }
+
+        const wasInterruptedMidAutonomousTurn =
+          releaseReason === 'idle_timeout' &&
+          Boolean(env.sessionId) &&
+          isAcpManagedHarness(sessionHarness) &&
+          !isSideChannelSessionRole(sessionRole) &&
+          (hadExtendedWatcher || (priorAct?.postIdleLiveEvents ?? 0) > 0) &&
+          priorAct != null &&
+          (Date.now() - priorAct.lastAt < 45_000 || priorAct.pendingCallIds.size > 0);
+
+        if (wasInterruptedMidAutonomousTurn && this.hub.isHostOnline(hostId)) {
+          const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
+          if (isLatest) {
+            const nowMs = Date.now();
+            const recentRecoveries = (this.midTurnIdleRecoveryHistory.get(env.taskId) ?? []).filter(
+              (ts) => nowMs - ts < 30 * 60_000,
+            );
+            if (recentRecoveries.length < 3) {
+              const [taskRow] = await this.db
+                .select()
+                .from(tasks)
+                .where(eq(tasks.id, env.taskId))
+                .limit(1);
+              if (
+                taskRow &&
+                taskRow.status !== 'completed' &&
+                taskRow.status !== 'cancelled' &&
+                taskRow.status !== 'plan_review'
+              ) {
+                const [projectRow] = await this.db
+                  .select()
+                  .from(projects)
+                  .where(eq(projects.id, taskRow.projectId))
+                  .limit(1);
+                if (projectRow) {
+                  recentRecoveries.push(nowMs);
+                  this.midTurnIdleRecoveryHistory.set(env.taskId, recentRecoveries);
+                  const resumeThreadId = extThread || sessionRow?.externalThreadId || undefined;
+                  try {
+                    await this.startSessionForTask(taskRow, projectRow, {
+                      initialPrompt:
+                        '[系统自动续接：检测到后台异步任务回执处理中途触发宿主机空闲锁释放，已自动重连同一线程，请直接从刚才未完成的步骤继续执行，无需重复已落盘的工作。]',
+                      resumeThreadId,
+                      parentSessionId: env.sessionId,
+                      skipInitialUserEvent: true,
+                    });
+                    this.hub.broadcastToClients(
+                      createWSFrame('task.updated', { taskId: env.taskId, status: 'running' }),
+                    );
+                    return;
+                  } catch {
+                    // Fall through to normal released handling if auto-reattach fails.
+                  }
+                }
+              }
+            }
+          }
+        }
+
         if (!isSideChannelSessionRole(sessionRole)) {
           const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
           if (isLatest) {
@@ -5260,7 +5432,7 @@ export class SessionService {
               taskId: env.taskId,
               sessionId: env.sessionId,
               sessionStatus: 'released',
-              releaseReason: typeof payload.reason === 'string' ? payload.reason : 'idle_timeout',
+              releaseReason,
             }),
           );
         }
@@ -5269,6 +5441,14 @@ export class SessionService {
       if (env.taskId && statusStr === 'idle') {
         if (env.sessionId) {
           this.cancelExtendedAcpTurnWatcher(env.sessionId);
+          const nowMs = Date.now();
+          this.lastSessionActivity.set(env.sessionId, {
+            lastAt: nowMs,
+            lastEventType: 'status',
+            pendingCallIds: new Set(),
+            idleSinceAt: nowMs,
+            postIdleLiveEvents: 0,
+          });
           await this.recordSessionWatermark(env.taskId, env.sessionId).catch(() => {});
           if (isAcpManagedHarness(sessionHarness)) {
             this.armIdleAcpReleaseTimer(hostId, env.taskId, env.sessionId);

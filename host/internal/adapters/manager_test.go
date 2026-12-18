@@ -77,10 +77,14 @@ func (f *fakeACPHandle) Close() error {
 type fakeACPAdapter struct {
 	kind   protocol.HarnessKind
 	closed *atomic.Bool
+	onCB   func(cb SessionCallbacks)
 }
 
 func (a *fakeACPAdapter) Kind() protocol.HarnessKind { return a.kind }
-func (a *fakeACPAdapter) StartSession(_ context.Context, _ StartParams, _ SessionCallbacks) (SessionHandle, error) {
+func (a *fakeACPAdapter) StartSession(_ context.Context, _ StartParams, cb SessionCallbacks) (SessionHandle, error) {
+	if a.onCB != nil {
+		a.onCB(cb)
+	}
 	return &fakeACPHandle{closed: a.closed}, nil
 }
 func (a *fakeACPAdapter) PollQuota(_ context.Context, _ string) ([]protocol.QuotaSnapshotItem, error) {
@@ -135,5 +139,79 @@ func TestManagerAutoReleasesIdleACPSessions(t *testing.T) {
 				t.Fatalf("expected ActiveCount=0 after idle release, got %d", got)
 			}
 		})
+	}
+}
+
+func TestManagerDelaysIdleReleaseDuringPostTurnAutonomousActivity(t *testing.T) {
+	var closed atomic.Bool
+	var capturedCB SessionCallbacks
+	var cbMu sync.Mutex
+	releasedCh := make(chan map[string]any, 1)
+
+	mgr := NewManager(nil, func(_ string, _ string, evType protocol.UnifiedEventType, payload any) {
+		if evType == protocol.UnifiedEventTypeStatus {
+			if m, ok := payload.(map[string]any); ok && m["status"] == "released" {
+				select {
+				case releasedCh <- m:
+				default:
+				}
+			}
+		}
+	}, nil)
+	mgr.SetACPIdleReleaseDelay(90 * time.Millisecond)
+	mgr.Register(&fakeACPAdapter{
+		kind:   protocol.HarnessKindDroid,
+		closed: &closed,
+		onCB: func(cb SessionCallbacks) {
+			cbMu.Lock()
+			capturedCB = cb
+			cbMu.Unlock()
+		},
+	})
+
+	const sid = "ses_bg_wakeup_droid"
+	const tid = "t_bg_wakeup_droid"
+	if _, err := mgr.StartSession(protocol.SessionStartCommand{
+		SessionID:    sid,
+		TaskID:       tid,
+		Harness:      protocol.HarnessKindDroid,
+		WorktreePath: t.TempDir(),
+	}); err != nil {
+		t.Fatalf("StartSession failed: %v", err)
+	}
+
+	// Simulate an autonomous post-turn background wakeup (inTurn == false) streaming
+	// reasoning & tool_call events for 180ms (> 2x idle release delay).
+	cbMu.Lock()
+	cb := capturedCB
+	cbMu.Unlock()
+	for i := 0; i < 6; i++ {
+		time.Sleep(30 * time.Millisecond)
+		if i%2 == 0 {
+			cb.Emit(sid, tid, protocol.UnifiedEventTypeReasoning, map[string]any{"delta": true, "text": "thinking"})
+		} else {
+			cb.Emit(sid, tid, protocol.UnifiedEventTypeToolCall, map[string]any{"callId": "c1", "toolName": "Execute"})
+		}
+	}
+
+	if closed.Load() {
+		t.Fatalf("expected session NOT to be closed while autonomous post-turn live events are streaming")
+	}
+	if got := mgr.ActiveCount(); got != 1 {
+		t.Fatalf("expected ActiveCount=1 during active post-turn streaming, got %d", got)
+	}
+
+	// Once streaming stops, idle timer should fire cleanly after the 90ms quiet delay.
+	select {
+	case ev := <-releasedCh:
+		if ev["reason"] != "idle_timeout" {
+			t.Fatalf("expected reason=idle_timeout after quiet period, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for idle auto-release after autonomous activity ended")
+	}
+
+	if !closed.Load() {
+		t.Fatalf("expected handle.Close() after quiet period")
 	}
 }

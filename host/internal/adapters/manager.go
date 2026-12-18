@@ -201,6 +201,19 @@ func (m *Manager) idleReleaseDelayFor(harness protocol.HarnessKind) time.Duratio
 	}
 }
 
+func isLiveActivityEvent(evType protocol.UnifiedEventType) bool {
+	switch evType {
+	case protocol.UnifiedEventTypeMessage,
+		protocol.UnifiedEventTypeReasoning,
+		protocol.UnifiedEventTypeToolCall,
+		protocol.UnifiedEventTypeToolResult,
+		protocol.UnifiedEventTypeFileChange:
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *Manager) maybeArmIdleTimer(as *activeSession) {
 	if as == nil {
 		return
@@ -375,8 +388,22 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 	}
 
 	cb := SessionCallbacks{
-		Emit:            m.emit,
-		OnCommandOutput: onCmdOut,
+		Emit: func(sessionID, taskID string, eventType protocol.UnifiedEventType, payload any) {
+			if isLiveActivityEvent(eventType) && !as.isInTurn() {
+				m.maybeArmIdleTimer(as)
+			}
+			if m.emit != nil {
+				m.emit(sessionID, taskID, eventType, payload)
+			}
+		},
+		OnCommandOutput: func(delta protocol.CommandOutputDeltaPayload) {
+			if !as.isInTurn() {
+				m.maybeArmIdleTimer(as)
+			}
+			if onCmdOut != nil {
+				onCmdOut(delta)
+			}
+		},
 		EvaluatePolicy:  policyFn,
 		OnQuotaUpdate: func(item protocol.QuotaSnapshotItem) {
 			if cmd.Channel != nil && strings.TrimSpace(cmd.Channel.ChannelId) != "" {
