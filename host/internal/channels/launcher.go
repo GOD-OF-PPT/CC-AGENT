@@ -230,6 +230,23 @@ func PrepareLaunch(
 		if strings.HasPrefix(strings.ToLower(rawModel), "custom:") {
 			rawModel = strings.TrimSpace(rawModel[len("custom:"):])
 		}
+		if ch.WireProtocol == protocol.ChannelWireProtocolFactorySubscription {
+			apiKey := strings.TrimSpace(ch.ApiKey)
+			if apiKey == "" {
+				_ = out.Close()
+				return nil, fmt.Errorf("factory subscription channel %q requires an API key (fk-...)", firstNonEmpty(ch.Name, ch.Slug, ch.ChannelId))
+			}
+			if rawModel == "" || strings.EqualFold(rawModel, "auto") || strings.EqualFold(rawModel, "default") {
+				out.EffectiveModel = ""
+			} else {
+				out.EffectiveModel = rawModel
+			}
+			out.Env.Set["FACTORY_API_KEY"] = apiKey
+			if base := strings.TrimRight(strings.TrimSpace(ch.BaseUrl), "/"); base != "" && !strings.EqualFold(base, "https://api.factory.ai") {
+				out.Env.Set["FACTORY_API_BASE_URL"] = base
+			}
+			return out, nil
+		}
 		if rawModel == "" {
 			rawModel = "default"
 		}

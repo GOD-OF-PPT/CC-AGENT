@@ -1,5 +1,9 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import type { QuotaStateItem } from './api';
+import type {
+  FactoryDualPoolSummary,
+  ModelChannelItem,
+  QuotaStateItem,
+} from './api';
 
 export function formatQuotaCountdown(resetAt?: string | null, nowMs = Date.now()): string {
   if (!resetAt) return '';
@@ -381,6 +385,39 @@ function resolveCodexQuotaMeta(q: QuotaStateItem, nowMs: number): ResolvedCodexQ
   };
 }
 
+const DROID_CORE_MODEL_RE =
+  /^(?:deepseek-|qwen|kimi-|glm-|minimax-|nemotron-|inkling)/i;
+
+export function isDroidCoreModel(modelId?: string | null): boolean {
+  const raw = (modelId ?? '').trim().toLowerCase();
+  if (!raw) return false;
+  const stripped = raw
+    .replace(/^custom:/, '')
+    .replace(/^factory\//, '')
+    .replace(/^cc-channel\//, '');
+  const short = stripped.includes('/')
+    ? stripped.slice(stripped.lastIndexOf('/') + 1)
+    : stripped;
+  return DROID_CORE_MODEL_RE.test(short);
+}
+
+export function extractFactoryDualPools(
+  quota?: QuotaStateItem | null,
+  channel?: ModelChannelItem | null,
+): FactoryDualPoolSummary | null {
+  const fromQuota = (quota?.detail as Record<string, unknown> | undefined)?.factoryPools as
+    | FactoryDualPoolSummary
+    | undefined;
+  if (fromQuota?.standard && fromQuota?.core) {
+    return fromQuota;
+  }
+  const fromChannel = channel?.usageSummary?.factoryPools;
+  if (fromChannel?.standard && fromChannel?.core) {
+    return fromChannel;
+  }
+  return null;
+}
+
 export function inferAntigravityPoolKeyForModel(
   modelId?: string | null,
 ): 'gemini-models' | 'claude-gpt-models' | null {
@@ -397,6 +434,16 @@ export function resolveOverviewShortHarnessName(q: QuotaStateItem): string {
     if (lowKey === 'gemini-models') return 'agy · gemini';
     if (lowKey === 'claude-gpt-models') return 'agy · claude';
   }
+  if ((q.modelKey ?? '').trim().toLowerCase().startsWith('channel:')) {
+    const detailObj = q.detail as Record<string, unknown> | undefined;
+    if (detailObj?.wireProtocol === 'factory_subscription') {
+      const chName =
+        typeof detailObj.channelName === 'string' && detailObj.channelName.trim()
+          ? detailObj.channelName.trim()
+          : q.modelKey.slice('channel:'.length);
+      return `droid · ${chName}`;
+    }
+  }
   return q.harness;
 }
 
@@ -404,10 +451,14 @@ function resolveDisplayTargetLabel(q: QuotaStateItem): string {
   const rawKey = (q.modelKey ?? '').trim();
   const lowKey = rawKey.toLowerCase();
   if (lowKey.startsWith('channel:')) {
+    const detailObj = q.detail as Record<string, unknown> | undefined;
     const nameFromDetail =
-      typeof q.detail?.channelName === 'string' && q.detail.channelName.trim()
-        ? q.detail.channelName.trim()
+      typeof detailObj?.channelName === 'string' && detailObj.channelName.trim()
+        ? detailObj.channelName.trim()
         : rawKey.slice('channel:'.length);
+    if (detailObj?.wireProtocol === 'factory_subscription') {
+      return `Droid 订阅 · ${nameFromDetail}`;
+    }
     return `自定义渠道 · ${nameFromDetail}`;
   }
   if (

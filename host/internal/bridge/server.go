@@ -934,7 +934,8 @@ func ResolveEffectiveWireProtocol(
 	switch configured {
 	case protocol.ChannelWireProtocolAnthropicMessages,
 		protocol.ChannelWireProtocolOpenaiResponses,
-		protocol.ChannelWireProtocolOpenaiChatCompletions:
+		protocol.ChannelWireProtocolOpenaiChatCompletions,
+		protocol.ChannelWireProtocolFactorySubscription:
 		return configured
 	}
 

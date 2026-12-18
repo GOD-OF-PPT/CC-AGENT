@@ -1236,7 +1236,7 @@ func (s *Session) SetModelWithChannel(model, effort string, ch *protocol.Runtime
 	}
 	if model != "" {
 		next := strings.TrimSpace(model)
-		if s.params.Channel == nil && s.cfg.ModelNormalizer != nil {
+		if (s.params.Channel == nil || s.params.Channel.WireProtocol == protocol.ChannelWireProtocolFactorySubscription) && s.cfg.ModelNormalizer != nil {
 			next = s.cfg.ModelNormalizer(next, eff)
 		}
 		if next != s.model || channelChanged {

@@ -1419,6 +1419,31 @@ export interface ChannelBudgetDef {
   autoSwitchOnExceed?: boolean;
 }
 
+export interface FactoryPoolQuotaSnapshot {
+  fiveHourUsedPct: number | null;
+  fiveHourResetAt: string | null;
+  weeklyUsedPct: number | null;
+  weeklyResetAt: string | null;
+  monthlyUsedPct: number | null;
+  monthlyResetAt: string | null;
+  effectiveUsedPct: number;
+  effectiveRemainingPct: number;
+  exhausted: boolean;
+  warning: boolean;
+  primaryResetAt: string | null;
+}
+
+export interface FactoryDualPoolSummary {
+  standard: FactoryPoolQuotaSnapshot;
+  core: FactoryPoolQuotaSnapshot;
+  overagePreference?: string | null;
+  extraUsageBalanceCents?: number | null;
+  extraUsageAllowed?: boolean | null;
+  accountEmail?: string | null;
+  orgName?: string | null;
+  sampledAt: string;
+}
+
 export interface ModelChannelItem {
   id: string;
   slug: string;
@@ -1450,6 +1475,7 @@ export interface ModelChannelItem {
     estimatedCostUsd: number;
     budgetUsedPercent: number | null;
     status: 'normal' | 'warning' | 'exhausted';
+    factoryPools?: FactoryDualPoolSummary;
   };
 }
 

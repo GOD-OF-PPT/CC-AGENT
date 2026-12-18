@@ -62,6 +62,7 @@ import {
   hostEvents,
   hosts,
   modelCatalogs,
+  modelChannels,
   projects,
   quotaStates,
   sessions,
@@ -130,6 +131,39 @@ export function lookupHarnessAnchor(
     }
   }
   return null;
+}
+
+export function lookupSharedDroidAnchor(
+  anchors: Record<string, HarnessThreadAnchor> | null | undefined,
+  channelId: string | null | undefined,
+  sourceRefJson: unknown,
+  factorySubChannelIds: ReadonlySet<string>,
+): HarnessThreadAnchor | null {
+  let best: HarnessThreadAnchor | null = null;
+  let bestTs = -1;
+  const consider = (cand: HarnessThreadAnchor | null | undefined) => {
+    if (!cand?.externalThreadId?.trim()) return;
+    const rawTs = cand.updatedAt || cand.lastSeenTimestamp || '';
+    const ts = rawTs ? Date.parse(rawTs) : 0;
+    const normTs = Number.isFinite(ts) ? ts : 0;
+    if (!best || normTs >= bestTs) {
+      best = cand;
+      bestTs = normTs;
+    }
+  };
+
+  if (anchors && typeof anchors === 'object') {
+    consider(anchors['droid::native']);
+    consider(anchors['droid']);
+    if (channelId?.trim()) {
+      consider(anchors[buildHarnessAnchorKey('droid', channelId)]);
+    }
+    for (const cid of factorySubChannelIds) {
+      consider(anchors[buildHarnessAnchorKey('droid', cid)]);
+    }
+  }
+  if (best) return best;
+  return lookupHarnessAnchor(anchors, 'droid', channelId, sourceRefJson);
 }
 
 export function isCodexActiveWriterError(err: unknown): boolean {
@@ -397,6 +431,7 @@ export class SessionService {
   private readonly acpIdleReleaseMs: number;
   private readonly offlineReconcileTimers = new Map<string, NodeJS.Timeout>();
   private readonly hostEventChains = new Map<string, Promise<void>>();
+  private readonly anchorUpdateLocks = new Map<string, Promise<void>>();
   private readonly lastSessionActivity = new Map<
     string,
     { lastAt: number; lastEventType: string; pendingCallIds: Set<string> }
@@ -1366,17 +1401,21 @@ export class SessionService {
     const permissionLevel = (opts.permissionLevel ?? task.permissionLevel) as PermissionLevel;
 
     let runtimeChannel: RuntimeChannelConfig | undefined;
+    let isFactorySubChannel = false;
     if (channelId) {
       if (!this.channelService) {
         throw new Error('Model channel service is not configured');
       }
-      this.channelService.assertHostSupportsCustomChannels(task.hostId);
       const resolved = await this.channelService.resolveRuntimeConfig(channelId, model, harness);
-      // Respect user-selected landing harness (codex / claude / droid) since host PrepareLaunch
-      // supports local protocol bridging across all three; fall back to channel default otherwise.
-      harness = SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(harness)
-        ? harness
-        : (resolved.row.carrierHarness as HarnessKind);
+      this.channelService.assertHostSupportsCustomChannels(task.hostId, resolved.row.wireProtocol);
+      isFactorySubChannel = resolved.row.wireProtocol === 'factory_subscription';
+      // Respect user-selected landing harness (codex / claude / droid) for BYOK channels;
+      // Factory official subscription channels (fk-...) always execute on Droid CLI.
+      harness = isFactorySubChannel
+        ? 'droid'
+        : SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(harness)
+          ? harness
+          : (resolved.row.carrierHarness as HarnessKind);
       model = resolved.effectiveModel;
       runtimeChannel = resolved.runtime;
     }
@@ -1426,12 +1465,20 @@ export class SessionService {
     let effectiveBridgeMcps = Array.isArray(opts.bridgeMcpNames) ? opts.bridgeMcpNames : undefined;
     let effectiveBridgeSkills = Array.isArray(opts.bridgeSkillSlugs) ? opts.bridgeSkillSlugs : undefined;
     if (effectiveBridgeMcps === undefined || effectiveBridgeSkills === undefined) {
-      const existingAnchor = lookupHarnessAnchor(
-        task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
-        harness,
-        channelId,
-        task.sourceRefJson,
-      );
+      const existingAnchor =
+        harness === 'droid' && (!channelId || isFactorySubChannel)
+          ? lookupSharedDroidAnchor(
+              task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+              channelId,
+              task.sourceRefJson,
+              await this.listFactorySubscriptionChannelIds(),
+            )
+          : lookupHarnessAnchor(
+              task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+              harness,
+              channelId,
+              task.sourceRefJson,
+            );
       if (effectiveBridgeMcps === undefined && Array.isArray(existingAnchor?.bridgedMcps)) {
         effectiveBridgeMcps = existingAnchor.bridgedMcps;
       }
@@ -2073,6 +2120,18 @@ export class SessionService {
     }
   }
 
+  private async listFactorySubscriptionChannelIds(): Promise<Set<string>> {
+    try {
+      const rows = await this.db
+        .select({ id: modelChannels.id })
+        .from(modelChannels)
+        .where(eq(modelChannels.wireProtocol, 'factory_subscription'));
+      return new Set(rows.map((r) => r.id));
+    } catch {
+      return new Set();
+    }
+  }
+
   async updateTaskHarnessAnchor(
     taskId: string,
     harness: string,
@@ -2091,6 +2150,37 @@ export class SessionService {
     if (isSideChannelSessionRole(patch.role)) return;
     const bareKey = harness.trim().toLowerCase();
     if (!bareKey) return;
+
+    const prevChain = this.anchorUpdateLocks.get(taskId) ?? Promise.resolve();
+    const run = prevChain
+      .catch(() => {})
+      .then(() => this.applyTaskHarnessAnchorUpdate(taskId, harness, patch));
+    this.anchorUpdateLocks.set(taskId, run);
+    try {
+      await run;
+    } finally {
+      if (this.anchorUpdateLocks.get(taskId) === run) {
+        this.anchorUpdateLocks.delete(taskId);
+      }
+    }
+  }
+
+  private async applyTaskHarnessAnchorUpdate(
+    taskId: string,
+    harness: string,
+    patch: {
+      channelId?: string | null;
+      role?: string | null;
+      externalThreadId?: string | null;
+      lastSeenEventId?: string | null;
+      captureSnapshot?: boolean;
+      model?: string;
+      effort?: string;
+      bridgedMcps?: string[];
+      bridgedSkills?: string[];
+    },
+  ): Promise<void> {
+    const bareKey = harness.trim().toLowerCase();
     const compositeKey = buildHarnessAnchorKey(harness, patch.channelId);
     const [taskRow] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
     if (!taskRow) return;
@@ -3173,14 +3263,13 @@ export class SessionService {
         let runtimeChannel: RuntimeChannelConfig | undefined;
         const activeChannelId = latest.channelId ?? task.channelId ?? null;
         if (activeChannelId && this.channelService) {
-          this.channelService.assertHostSupportsCustomChannels(task.hostId);
-          runtimeChannel = (
-            await this.channelService.resolveRuntimeConfig(
-              activeChannelId,
-              patch.model ?? latest.model,
-              latest.harness,
-            )
-          ).runtime;
+          const resolved = await this.channelService.resolveRuntimeConfig(
+            activeChannelId,
+            patch.model ?? latest.model,
+            latest.harness,
+          );
+          this.channelService.assertHostSupportsCustomChannels(task.hostId, resolved.row.wireProtocol);
+          runtimeChannel = resolved.runtime;
         }
         await this.hub.requestHost(
           task.hostId,
@@ -3489,6 +3578,32 @@ export class SessionService {
     const fromEffort = prevStaged?.fromEffort || task.effort;
     const effectiveForceFresh = Boolean(opts.forceFreshSession);
 
+    const factorySubChannelIds = await this.listFactorySubscriptionChannelIds();
+    const targetChannelIsFactorySub = Boolean(
+      nextChannelId && factorySubChannelIds.has(nextChannelId),
+    );
+    const resolvedTargetHarness: HarnessKind = targetChannelIsFactorySub
+      ? 'droid'
+      : opts.targetHarness;
+    const sourceIsSharedDroidSub =
+      fromHarnessLabel === 'droid' && (!fromChannelId || factorySubChannelIds.has(fromChannelId));
+    const targetIsSharedDroidSub =
+      resolvedTargetHarness === 'droid' && (!nextChannelId || targetChannelIsFactorySub);
+    const findTargetAnchor = () =>
+      targetIsSharedDroidSub
+        ? lookupSharedDroidAnchor(
+            task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+            nextChannelId,
+            task.sourceRefJson,
+            factorySubChannelIds,
+          )
+        : lookupHarnessAnchor(
+            task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+            resolvedTargetHarness,
+            nextChannelId,
+            task.sourceRefJson,
+          );
+
     if (opts.bridgeMcpNames === undefined || opts.bridgeSkillSlugs === undefined || ruleFilesToAnchor.length === 0) {
       const lineage = this.collectTaskBridgeLineage(task);
       const preflight = await evaluateSwitchPreflight(this.db, this.hub, {
@@ -3497,20 +3612,12 @@ export class SessionService {
         excludeTaskId: task.id,
         sourceHarness: fromHarnessLabel,
         ...lineage,
-        targetHarness: opts.targetHarness,
+        targetHarness: resolvedTargetHarness,
         targetChannelId: nextChannelId,
         targetModel: opts.targetModel,
         events: normalizedLiveEvents,
         importedEvents,
-        hasNativeAnchor: Boolean(
-          !effectiveForceFresh &&
-            lookupHarnessAnchor(
-              task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
-              opts.targetHarness,
-              nextChannelId,
-              task.sourceRefJson,
-            )?.externalThreadId,
-        ),
+        hasNativeAnchor: Boolean(!effectiveForceFresh && findTargetAnchor()?.externalThreadId),
       }).catch(() => null);
       if (preflight) {
         if (opts.bridgeMcpNames === undefined) bridgeMcpNames = preflight.autoBridgeMcps;
@@ -3571,17 +3678,20 @@ export class SessionService {
 
     // Mode 1: Staged Switch (待命模式) — prepare target harness/model + bridge metadata without spawning a turn yet!
     if (executionMode === 'stage') {
-      let effectiveHarness: HarnessKind = opts.targetHarness;
+      let effectiveHarness: HarnessKind = resolvedTargetHarness;
       let effectiveModel = nextModel;
       if (nextChannelId && this.channelService) {
         const resolved = await this.channelService.resolveRuntimeConfig(
           nextChannelId,
           nextModel,
-          opts.targetHarness,
+          resolvedTargetHarness,
         );
-        effectiveHarness = SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(opts.targetHarness)
-          ? opts.targetHarness
-          : (resolved.row.carrierHarness as HarnessKind);
+        effectiveHarness =
+          resolved.row.wireProtocol === 'factory_subscription'
+            ? 'droid'
+            : SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(resolvedTargetHarness)
+              ? resolvedTargetHarness
+              : (resolved.row.carrierHarness as HarnessKind);
         effectiveModel = resolved.effectiveModel;
       }
 
@@ -3626,12 +3736,19 @@ export class SessionService {
 
       const stagedHasNativeAnchor = Boolean(
         !effectiveForceFresh &&
-          lookupHarnessAnchor(
-            task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
-            effectiveHarness,
-            nextChannelId,
-            task.sourceRefJson,
-          )?.externalThreadId,
+          (effectiveHarness === 'droid' && (!nextChannelId || targetChannelIsFactorySub)
+            ? lookupSharedDroidAnchor(
+                task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+                nextChannelId,
+                task.sourceRefJson,
+                factorySubChannelIds,
+              )?.externalThreadId
+            : lookupHarnessAnchor(
+                task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+                effectiveHarness,
+                nextChannelId,
+                task.sourceRefJson,
+              )?.externalThreadId),
       );
 
       if (isRevertingToSource) {
@@ -3733,17 +3850,20 @@ export class SessionService {
       }
 
       if (!followUp) {
-        let effectiveHarness: HarnessKind = opts.targetHarness;
+        let effectiveHarness: HarnessKind = resolvedTargetHarness;
         let effectiveModel = nextModel;
         if (nextChannelId && this.channelService) {
           const resolved = await this.channelService.resolveRuntimeConfig(
             nextChannelId,
             nextModel,
-            opts.targetHarness,
+            resolvedTargetHarness,
           );
-          effectiveHarness = SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(opts.targetHarness)
-            ? opts.targetHarness
-            : (resolved.row.carrierHarness as HarnessKind);
+          effectiveHarness =
+            resolved.row.wireProtocol === 'factory_subscription'
+              ? 'droid'
+              : SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(resolvedTargetHarness)
+                ? resolvedTargetHarness
+                : (resolved.row.carrierHarness as HarnessKind);
           effectiveModel = resolved.effectiveModel;
         }
         await this.db
@@ -3868,14 +3988,7 @@ export class SessionService {
       trigger: executionMode === 'resume_interrupted' ? 'turn_failed' : 'executor_switch',
     });
 
-    const targetAnchor = !effectiveForceFresh
-      ? lookupHarnessAnchor(
-          task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
-          opts.targetHarness,
-          nextChannelId,
-          task.sourceRefJson,
-        )
-      : null;
+    const targetAnchor = !effectiveForceFresh ? findTargetAnchor() : null;
     const workspaceDelta = targetAnchor
       ? diffWorkspaceSnapshots(targetAnchor.workspaceSnapshot, currentSnapshot)
       : null;
@@ -3884,7 +3997,7 @@ export class SessionService {
     const handoff = buildDynamicPortableHandoff({
       task,
       fromHarness: fromHarnessLabel,
-      toHarness: opts.targetHarness,
+      toHarness: resolvedTargetHarness,
       targetChannelId: nextChannelId,
       targetModel: nextModel,
       targetContextWindowTokens: opts.targetContextWindowTokens,
@@ -3906,28 +4019,56 @@ export class SessionService {
     });
     const handoffMarkdown = handoff.markdown;
 
-    const [handoffWriteRes, ledgerWriteRes] = await Promise.all([
-      this.hub
-        .requestHost<{ path: string }>(
-          task.hostId,
-          createWSFrame<WriteHandoffCommand>('git.write_handoff', {
-            worktreePath,
-            content: handoffMarkdown,
-          }),
-        )
-        .catch(() => null),
-      this.hub
-        .requestHost<{ path: string }>(
-          task.hostId,
-          createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
-            worktreePath,
-            relPath: LEDGER_REL_PATH,
-            content: ledger.markdown,
-          }),
-          10_000,
-        )
-        .catch(() => null),
-    ]);
+    // Zero-Handoff Same-Thread Droid Account Swap:
+    // All Factory Droid subscription accounts on the same host share ~/.factory/sessions/*.jsonl.
+    // When swapping accounts directly without intervening other-harness turns or offline file edits,
+    // resume the exact local threadId under the new FACTORY_API_KEY with zero handoff prompt bloat!
+    const isZeroHandoffDroidSwap =
+      sourceIsSharedDroidSub &&
+      targetIsSharedDroidSub &&
+      !effectiveForceFresh &&
+      Boolean(targetAnchor?.externalThreadId) &&
+      handoff.mode === 'delta_since_target_last_seen' &&
+      handoff.includedEventCount === 0 &&
+      !workspaceDelta?.hasChanges;
+
+    const [handoffWriteRes, ledgerWriteRes] = isZeroHandoffDroidSwap
+      ? [
+          null,
+          await this.hub
+            .requestHost<{ path: string }>(
+              task.hostId,
+              createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+                worktreePath,
+                relPath: LEDGER_REL_PATH,
+                content: ledger.markdown,
+              }),
+              10_000,
+            )
+            .catch(() => null),
+        ]
+      : await Promise.all([
+          this.hub
+            .requestHost<{ path: string }>(
+              task.hostId,
+              createWSFrame<WriteHandoffCommand>('git.write_handoff', {
+                worktreePath,
+                content: handoffMarkdown,
+              }),
+            )
+            .catch(() => null),
+          this.hub
+            .requestHost<{ path: string }>(
+              task.hostId,
+              createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+                worktreePath,
+                relPath: LEDGER_REL_PATH,
+                content: ledger.markdown,
+              }),
+              10_000,
+            )
+            .catch(() => null),
+        ]);
     const handoffPath = handoffWriteRes?.path ?? '';
     const ledgerWritten = Boolean(ledgerWriteRes?.path);
 
@@ -3968,18 +4109,28 @@ export class SessionService {
     const inlineFallbackBody = `${ledger.markdown}\n\n---\n\n${handoffMarkdown}`.slice(0, 12_000);
 
     let handoffPrompt: string;
-    if (executionMode === 'resume_interrupted' && !followUp) {
+    if (isZeroHandoffDroidSwap) {
+      if (followUp) {
+        handoffPrompt = followUp;
+      } else if (executionMode === 'resume_interrupted') {
+        handoffPrompt =
+          '当前会话已无缝切换至备用 Factory Droid 订阅账号（原线程完整上下文与工具记忆已保留），请直接从上一轮中断处继续推进剩余未完成的步骤，严禁重复已完成工作。';
+      } else {
+        handoffPrompt =
+          '当前会话已无缝切换至备用 Factory Droid 订阅账号（原线程完整上下文与工具记忆已保留），请基于当前进度继续推进。';
+      }
+    } else if (executionMode === 'resume_interrupted' && !followUp) {
       handoffPrompt = fileReadInstruction
-        ? `你正在断点接管会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${opts.targetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}请重点核查账本中「中断现场 (Interrupted Turn State)」涉及的文件是否处于半成品状态，确认无残缺后直接从断点继续推进剩余待办，严禁从头重做已完成步骤。`
-        : `你正在断点接管原 ${fromHarnessLabel} 会话（切换至 ${opts.targetHarness}）。${bridgeSuffix}\n\n${inlineFallbackBody}\n\n请先核查上述中断现场涉及的文件状态，随后从断点继续推进剩余待办，严禁重做已完成步骤。`;
+        ? `你正在断点接管会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}请重点核查账本中「中断现场 (Interrupted Turn State)」涉及的文件是否处于半成品状态，确认无残缺后直接从断点继续推进剩余待办，严禁从头重做已完成步骤。`
+        : `你正在断点接管原 ${fromHarnessLabel} 会话（切换至 ${resolvedTargetHarness}）。${bridgeSuffix}\n\n${inlineFallbackBody}\n\n请先核查上述中断现场涉及的文件状态，随后从断点继续推进剩余待办，严禁重做已完成步骤。`;
     } else if (fileReadInstruction) {
       handoffPrompt = followUp
-        ? `你正在接手会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${opts.targetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}请直接执行用户的最新指令：\n\n${followUp}`
-        : `你正在接手会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${opts.targetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}请基于当前进度继续处理：${task.title}`;
+        ? `你正在接手会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}请直接执行用户的最新指令：\n\n${followUp}`
+        : `你正在接手会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}请基于当前进度继续处理：${task.title}`;
     } else {
       handoffPrompt = followUp
-        ? `以下是此前任务的结构化进度账本与交接摘要（由 ${fromHarnessLabel} 切换至 ${opts.targetHarness}）：${bridgeSuffix}\n\n${inlineFallbackBody}\n\n请基于以上上下文直接回复用户最新消息：\n\n${followUp}`
-        : `以下是此前任务的结构化进度账本与交接摘要（由 ${fromHarnessLabel} 切换至 ${opts.targetHarness}）：${bridgeSuffix}\n\n${inlineFallbackBody}\n\n请基于以上上下文继续处理：${task.title}`;
+        ? `以下是此前任务的结构化进度账本与交接摘要（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness}）：${bridgeSuffix}\n\n${inlineFallbackBody}\n\n请基于以上上下文直接回复用户最新消息：\n\n${followUp}`
+        : `以下是此前任务的结构化进度账本与交接摘要（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness}）：${bridgeSuffix}\n\n${inlineFallbackBody}\n\n请基于以上上下文继续处理：${task.title}`;
     }
 
     // Record original preferred executor on manual/auto breakpoint recovery switches so
@@ -4028,7 +4179,7 @@ export class SessionService {
     let newSession: SessionRow;
     try {
       newSession = await this.startSessionForTask(task, project, {
-        harness: opts.targetHarness,
+        harness: resolvedTargetHarness,
         channelId: nextChannelId,
         model: nextModel,
         effort: nextEffort,
@@ -4036,9 +4187,12 @@ export class SessionService {
         // Zero timeline pollution: only record user's clean text (or null on breakpoint auto-resume)
         userVisiblePrompt: cleanFollowUp ? cleanFollowUp : null,
         attachments: opts.attachments,
-        resumeThreadId: effectiveForceFresh ? undefined : handoff.resumeExternalThreadId,
+        resumeThreadId: effectiveForceFresh
+          ? undefined
+          : (handoff.resumeExternalThreadId ||
+            (isZeroHandoffDroidSwap ? targetAnchor?.externalThreadId : undefined)),
         parentSessionId: prevSession?.id,
-        handoffSummary: handoffMarkdown,
+        handoffSummary: isZeroHandoffDroidSwap ? '' : handoffMarkdown,
         chips: opts.chips,
         collaborationMode: nextCollaborationMode,
         bridgeMcpNames,

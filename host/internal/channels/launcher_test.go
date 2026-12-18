@@ -336,3 +336,126 @@ func TestPrepareLaunchAutoMultiProtocolRouting(t *testing.T) {
 		t.Fatalf("expected auto Codex + deepseek-reasoner to use loopback bridge")
 	}
 }
+
+func TestPrepareLaunchFactoryDroidSubscriptionNativeEnvInjection(t *testing.T) {
+	fkKey := "fk-" + "FACTORY_SUB_ACCOUNT_2_SECRET_999"
+	launch, err := PrepareLaunch(protocol.HarnessKindDroid, "claude-opus-5-5", &protocol.RuntimeChannelConfig{
+		ChannelId:    "ch_droid_sub2",
+		Slug:         "droid-sub-2",
+		Name:         "Droid 订阅账号 2",
+		WireProtocol: protocol.ChannelWireProtocolFactorySubscription,
+		AuthMode:     protocol.ChannelAuthModeBearer,
+		BaseUrl:      "https://api.factory.ai",
+		ApiKey:       fkKey,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch factory_subscription: %v", err)
+	}
+
+	if launch.EffectiveModel != "claude-opus-5-5" {
+		t.Fatalf("expected bare native model ID without custom: prefix, got %q", launch.EffectiveModel)
+	}
+	if launch.BridgeURL != "" {
+		t.Fatalf("expected no loopback bridge for factory_subscription, got %q", launch.BridgeURL)
+	}
+	if len(launch.ExtraArgs) != 0 {
+		t.Fatalf("expected no --settings ExtraArgs for factory_subscription, got %v", launch.ExtraArgs)
+	}
+	if got := launch.Env.Set["FACTORY_API_KEY"]; got != fkKey {
+		t.Fatalf("expected FACTORY_API_KEY injected into subprocess env, got %q", got)
+	}
+	if _, hasCustomBase := launch.Env.Set["FACTORY_API_BASE_URL"]; hasCustomBase {
+		t.Fatalf("expected default api.factory.ai not to set FACTORY_API_BASE_URL")
+	}
+	if red := redact.String("leak " + fkKey); strings.Contains(red, fkKey) {
+		t.Fatalf("expected factory API key registered in dynamic redactor")
+	}
+	_ = launch.Close()
+	if red := redact.String("after close " + fkKey); !strings.Contains(red, fkKey) {
+		t.Fatalf("expected dynamic redactor entry removed after Close()")
+	}
+
+	// Custom EU base URL sets FACTORY_API_BASE_URL and strips accidental custom: prefix
+	euLaunch, err := PrepareLaunch(protocol.HarnessKindDroid, "custom:deepseek-v4.1-flash-1017", &protocol.RuntimeChannelConfig{
+		ChannelId:    "ch_droid_eu",
+		Slug:         "droid-eu",
+		Name:         "Droid EU",
+		WireProtocol: protocol.ChannelWireProtocolFactorySubscription,
+		AuthMode:     protocol.ChannelAuthModeBearer,
+		BaseUrl:      "https://api.eu.factory.ai/",
+		ApiKey:       fkKey,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch EU factory_subscription: %v", err)
+	}
+	defer euLaunch.Close()
+	if euLaunch.EffectiveModel != "deepseek-v4.1-flash-1017" {
+		t.Fatalf("expected custom: prefix stripped, got %q", euLaunch.EffectiveModel)
+	}
+	if got := euLaunch.Env.Set["FACTORY_API_BASE_URL"]; got != "https://api.eu.factory.ai" {
+		t.Fatalf("expected EU FACTORY_API_BASE_URL set, got %q", got)
+	}
+
+	// Missing API key must fail loudly instead of falling back to host OAuth login
+	if _, err := PrepareLaunch(protocol.HarnessKindDroid, "claude-opus-5-5", &protocol.RuntimeChannelConfig{
+		ChannelId:    "ch_droid_empty",
+		Name:         "Missing Key",
+		WireProtocol: protocol.ChannelWireProtocolFactorySubscription,
+		AuthMode:     protocol.ChannelAuthModeBearer,
+		BaseUrl:      "https://api.factory.ai",
+		ApiKey:       "   ",
+	}); err == nil {
+		t.Fatalf("expected error when factory_subscription channel has empty API key")
+	}
+}
+
+func TestProbeFactorySubscriptionBillingLimits(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/billing/limits" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer fk-valid-sub" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid token"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"limits": {
+				"standard": {
+					"fiveHour": { "usedPercent": 0, "windowEnd": "2099-01-01T00:00:00Z" },
+					"weekly": { "usedPercent": 7, "windowEnd": "2099-01-07T00:00:00Z" },
+					"monthly": { "usedPercent": 2, "windowEnd": "2099-01-31T00:00:00Z" }
+				},
+				"core": {
+					"fiveHour": { "usedPercent": 0, "windowEnd": "2099-01-01T00:00:00Z" }
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	okRes := Probe(context.Background(), protocol.ChannelProbeCommand{
+		WireProtocol: protocol.ChannelWireProtocolFactorySubscription,
+		AuthMode:     protocol.ChannelAuthModeBearer,
+		BaseUrl:      srv.URL,
+		ApiKey:       "fk-valid-sub",
+	})
+	if !okRes.Ok || !okRes.InferenceOk {
+		t.Fatalf("expected successful factory probe, got: %+v", okRes)
+	}
+	if !strings.Contains(okRes.InferencePreview, "Standard 剩余 93%") || !strings.Contains(okRes.InferencePreview, "Droid Core 剩余 100%") {
+		t.Fatalf("unexpected factory probe preview: %q", okRes.InferencePreview)
+	}
+
+	badRes := Probe(context.Background(), protocol.ChannelProbeCommand{
+		WireProtocol: protocol.ChannelWireProtocolFactorySubscription,
+		AuthMode:     protocol.ChannelAuthModeBearer,
+		BaseUrl:      srv.URL,
+		ApiKey:       "fk-bad",
+	})
+	if badRes.Ok || !strings.Contains(badRes.Error, "401") {
+		t.Fatalf("expected 401 auth failure, got: %+v", badRes)
+	}
+}

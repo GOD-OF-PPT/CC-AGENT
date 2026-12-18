@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -74,8 +77,9 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	if err != nil {
 		return nil, fmt.Errorf("droid binary not found: %w", err)
 	}
+	isFactorySub := params.Channel != nil && params.Channel.WireProtocol == protocol.ChannelWireProtocolFactorySubscription
 	model := params.Model
-	if params.Channel == nil {
+	if params.Channel == nil || isFactorySub {
 		model = NormalizeModel(params.Model)
 	}
 	effort := normalizeDroidEffort(params.Effort)
@@ -141,7 +145,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 			return retryHandle, nil
 		}
 	}
-	if err != nil && params.Channel == nil && model != "" && isInvalidModelErr(err) {
+	if err != nil && (params.Channel == nil || isFactorySub) && model != "" && isInvalidModelErr(err) {
 		// Older droid CLIs (e.g. v0.188.0) reject newer model IDs like claude-opus-5-5;
 		// retry once without -m so droid uses the session's or local default supported model.
 		if retryHandle, retryErr := startWith("", effort); retryErr == nil {
@@ -473,6 +477,159 @@ func (a *Adapter) listModelsViaRPC(pCtx context.Context, cwd, bin string) ([]ada
 	return out, nil
 }
 
-func (a *Adapter) PollQuota(_ context.Context, _ string) ([]protocol.QuotaSnapshotItem, error) {
-	return nil, nil
+type factoryBillingBucket struct {
+	UsedPercent *float64 `json:"usedPercent"`
+	WindowEnd   string   `json:"windowEnd"`
+}
+
+type factoryBillingPool struct {
+	FiveHour *factoryBillingBucket `json:"fiveHour"`
+	Weekly   *factoryBillingBucket `json:"weekly"`
+	Monthly  *factoryBillingBucket `json:"monthly"`
+}
+
+type factoryBillingLimitsResp struct {
+	Limits struct {
+		Standard *factoryBillingPool `json:"standard"`
+		Core     *factoryBillingPool `json:"core"`
+	} `json:"limits"`
+	ExtraUsageBalanceCents float64 `json:"extraUsageBalanceCents"`
+	OveragePreference      string  `json:"overagePreference"`
+	ExtraUsageAllowed      bool    `json:"extraUsageAllowed"`
+}
+
+func summarizeFactoryPool(pool *factoryBillingPool, now time.Time) (usedPct float64, resetAt string, detail map[string]any) {
+	detail = map[string]any{
+		"sampledAt": now.UTC().Format(time.RFC3339),
+	}
+	if pool == nil {
+		return 0, "", detail
+	}
+	evalBucket := func(b *factoryBillingBucket) (float64, string, bool) {
+		if b == nil || b.UsedPercent == nil {
+			return 0, "", false
+		}
+		endStr := strings.TrimSpace(b.WindowEnd)
+		if endStr != "" {
+			if ts, err := time.Parse(time.RFC3339, endStr); err == nil && !ts.After(now) {
+				return 0, "", true
+			}
+		}
+		v := math.Max(0, math.Min(100, *b.UsedPercent))
+		return v, endStr, true
+	}
+
+	fhUsed, fhReset, fhOk := evalBucket(pool.FiveHour)
+	wkUsed, wkReset, wkOk := evalBucket(pool.Weekly)
+	moUsed, moReset, moOk := evalBucket(pool.Monthly)
+
+	if fhOk {
+		detail["primaryUsedPercent"] = fhUsed
+		detail["windowDurationMins"] = 300
+		if fhReset != "" {
+			detail["primaryResetAt"] = fhReset
+		}
+	}
+	if wkOk {
+		detail["weeklyPercent"] = wkUsed
+		if wkReset != "" {
+			detail["weeklyResetAt"] = wkReset
+		}
+	}
+	if moOk {
+		detail["monthlyPercent"] = moUsed
+		if moReset != "" {
+			detail["monthlyResetAt"] = moReset
+		}
+	}
+
+	usedPct = math.Max(fhUsed, math.Max(wkUsed, moUsed))
+	if usedPct >= 100 {
+		for _, pair := range []struct {
+			u float64
+			r string
+		}{{moUsed, moReset}, {wkUsed, wkReset}, {fhUsed, fhReset}} {
+			if pair.u >= 100 && pair.r != "" {
+				resetAt = pair.r
+				break
+			}
+		}
+	} else {
+		for _, r := range []string{fhReset, wkReset, moReset} {
+			if r != "" {
+				resetAt = r
+				break
+			}
+		}
+	}
+	return usedPct, resetAt, detail
+}
+
+func (a *Adapter) PollQuota(ctx context.Context, _ string) ([]protocol.QuotaSnapshotItem, error) {
+	// Never shell out to OS Keychain helpers (would pop GUI dialogs on macOS); only poll
+	// natively when FACTORY_API_KEY is explicitly present in the daemon environment.
+	apiKey := strings.TrimSpace(os.Getenv("FACTORY_API_KEY"))
+	if apiKey == "" {
+		return nil, nil
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("FACTORY_API_BASE_URL")), "/")
+	if baseURL == "" {
+		baseURL = "https://api.factory.ai"
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/api/billing/limits", nil)
+	if err != nil {
+		return nil, nil
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Accept", "application/json")
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		return nil, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		return nil, nil
+	}
+	var parsed factoryBillingLimitsResp
+	if json.Unmarshal(raw, &parsed) != nil {
+		return nil, nil
+	}
+	now := time.Now().UTC()
+	makeItem := func(modelKey, groupName string, pool *factoryBillingPool) protocol.QuotaSnapshotItem {
+		used, resetAt, detail := summarizeFactoryPool(pool, now)
+		detail["groupName"] = groupName
+		if parsed.OveragePreference != "" {
+			detail["overagePreference"] = parsed.OveragePreference
+		}
+		status := protocol.QuotaStatusNormal
+		if used >= 100 {
+			status = protocol.QuotaStatusExhausted
+		} else if used >= 80 {
+			status = protocol.QuotaStatusWarning
+		}
+		rawDetail, _ := json.Marshal(detail)
+		return protocol.QuotaSnapshotItem{
+			Harness:     protocol.HarnessKindDroid,
+			ModelKey:    modelKey,
+			UsedPercent: used,
+			Status:      status,
+			ResetAt:     resetAt,
+			Source:      "active_rpc",
+			Detail:      rawDetail,
+		}
+	}
+	var items []protocol.QuotaSnapshotItem
+	if parsed.Limits.Standard != nil {
+		items = append(items, makeItem("standard-models", "Standard", parsed.Limits.Standard))
+	}
+	if parsed.Limits.Core != nil {
+		items = append(items, makeItem("core-models", "Droid Core", parsed.Limits.Core))
+	}
+	return items, nil
 }

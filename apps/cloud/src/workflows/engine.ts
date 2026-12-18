@@ -7,6 +7,8 @@ import {
 } from '@cc-agent/protocol';
 import { and, desc, eq } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
+import { isDroidCoreModel } from '../channels/factorySubscription.js';
+import type { ModelChannelService } from '../channels/service.js';
 import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
 import {
@@ -203,6 +205,7 @@ export class WorkflowEngine {
   private readonly contextService: ContextService;
   private readonly push: PushService;
   private teamService: TeamService | null = null;
+  private channelService: ModelChannelService | null = null;
   private readonly activeStepsBySession = new Map<string, ActiveStepTracker>();
   private readonly switchingTasks = new Set<string>();
   private readonly handledAutoSwitchSessions = new Set<string>();
@@ -229,6 +232,10 @@ export class WorkflowEngine {
 
   setTeamService(teamService: TeamService): void {
     this.teamService = teamService;
+  }
+
+  setChannelService(channelService: ModelChannelService): void {
+    this.channelService = channelService;
   }
 
   async seedBuiltins(): Promise<void> {
@@ -278,6 +285,12 @@ export class WorkflowEngine {
     const channelsById = new Map(channels.map((c) => [c.id, c]));
     const hostSupportsChannels =
       !this.hub.isHostOnline(hostId) || this.hub.hasHostCapability(hostId, 'channels.custom');
+    const hostSupportsFactorySub =
+      !this.hub.isHostOnline(hostId) ||
+      this.hub.hasHostCapability(hostId, 'channels.factory_subscription');
+    const factorySubChannels = channels
+      .filter((c) => c.enabled && c.wireProtocol === 'factory_subscription')
+      .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
 
     const installedByHarness = new Map<string, boolean>();
     const rawClis = hostRows[0]?.clisJson;
@@ -303,6 +316,19 @@ export class WorkflowEngine {
         if (!hostSupportsChannels) return true;
         const ch = channelsById.get(cid);
         if (!ch || !ch.enabled) return true;
+        if (ch.wireProtocol === 'factory_subscription') {
+          if (!hostSupportsFactorySub) return true;
+          const qRow = quotas.find((q) => q.modelKey === `channel:${cid}`);
+          const fp = (qRow?.detailJson as Record<string, unknown> | null | undefined)?.factoryPools as
+            | { standard?: { exhausted?: boolean }; core?: { exhausted?: boolean } }
+            | undefined;
+          if (fp?.standard && fp?.core) {
+            return isDroidCoreModel(candidateModel)
+              ? Boolean(fp.core.exhausted)
+              : Boolean(fp.standard.exhausted);
+          }
+          return qRow?.status === 'exhausted';
+        }
         return quotas.some((q) => q.modelKey === `channel:${cid}` && q.status === 'exhausted');
       }
       const harnessRows = quotas.filter(
@@ -324,6 +350,11 @@ export class WorkflowEngine {
           if (poolRow) return poolRow.status === 'exhausted';
         }
         return harnessRows.every((q) => q.status === 'exhausted');
+      }
+      if (harness === 'droid') {
+        const targetPool = isDroidCoreModel(candidateModel) ? 'core-models' : 'standard-models';
+        const poolRow = harnessRows.find((q) => q.modelKey === targetPool);
+        if (poolRow) return poolRow.status === 'exhausted';
       }
       return harnessRows.some((q) => q.status === 'exhausted');
     };
@@ -356,13 +387,32 @@ export class WorkflowEngine {
       results.push(cand);
     };
 
+    // 0. Factory Droid multi-subscription account rotation (same model, zero-handoff thread resume!)
+    if (currentHarness === 'droid' && factorySubChannels.length > 0) {
+      const targetModel = currentModel.trim() || 'claude-opus-5-5';
+      for (const ch of factorySubChannels) {
+        if (!isSameExec('droid', ch.id) && !isUnavailable('droid', ch.id, targetModel)) {
+          pushCandidate({
+            harness: 'droid',
+            channelId: ch.id,
+            model: targetModel,
+            effort: 'high',
+            via: `droid_account_rotation:${ch.slug}`,
+          });
+        }
+      }
+    }
+
     // 1. Same equivalence group first
     for (const grp of groups.filter((g) => g.kind === 'equivalence')) {
       const members = (grp.membersJson ?? []) as ModelGroupMember[];
       const belongs = members.some(
         (m) =>
           m.harness === currentHarness &&
-          (m.channelId ?? null) === (currentChannelId ?? null) &&
+          ((m.channelId ?? null) === (currentChannelId ?? null) ||
+            (currentHarness === 'droid' &&
+              Boolean(currentChannelId && channelsById.get(currentChannelId)?.wireProtocol === 'factory_subscription') &&
+              !m.channelId)) &&
           (m.model.toLowerCase() === currentModel.toLowerCase() ||
             currentModel.toLowerCase().includes('opus') ||
             m.model.toLowerCase().includes('opus')),
@@ -384,6 +434,19 @@ export class WorkflowEngine {
               });
             } else {
               pushCandidate(await resolveBuiltIn(candHarness, cand.model, cand.effort || 'high', `equivalence:${grp.slug}`));
+            }
+          }
+          if (candHarness === 'droid' && !candCh) {
+            for (const fch of factorySubChannels) {
+              if (!isSameExec('droid', fch.id) && !isUnavailable('droid', fch.id, cand.model)) {
+                pushCandidate({
+                  harness: 'droid',
+                  channelId: fch.id,
+                  model: cand.model,
+                  effort: cand.effort || 'high',
+                  via: `equivalence:${grp.slug}`,
+                });
+              }
             }
           }
         }
@@ -411,6 +474,55 @@ export class WorkflowEngine {
             pushCandidate(await resolveBuiltIn(candHarness, cand.model, cand.effort || 'high', `fallback_chain:${grp.slug}`));
           }
         }
+        if (candHarness === 'droid' && !candCh) {
+          for (const fch of factorySubChannels) {
+            if (!isSameExec('droid', fch.id) && !isUnavailable('droid', fch.id, cand.model)) {
+              pushCandidate({
+                harness: 'droid',
+                channelId: fch.id,
+                model: cand.model,
+                effort: cand.effort || 'high',
+                via: `fallback_chain:${grp.slug}`,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 2.5 Factory Droid Standard -> Droid Core dual-pool fallback (open-weight pool)
+    const pickCoreModelForChannel = (modelsJson: unknown): string => {
+      if (Array.isArray(modelsJson)) {
+        const preferred = modelsJson.find(
+          (m) =>
+            m &&
+            typeof m === 'object' &&
+            typeof (m as { id?: unknown }).id === 'string' &&
+            (m as { id: string }).id.toLowerCase().includes('deepseek-v4.1-flash-1017'),
+        ) as { id: string } | undefined;
+        if (preferred) return preferred.id;
+        const anyCore = modelsJson.find(
+          (m) =>
+            m &&
+            typeof m === 'object' &&
+            typeof (m as { id?: unknown }).id === 'string' &&
+            isDroidCoreModel((m as { id: string }).id),
+        ) as { id: string } | undefined;
+        if (anyCore) return anyCore.id;
+      }
+      return 'deepseek-v4.1-flash-1017';
+    };
+    for (const fch of factorySubChannels) {
+      const coreModel = pickCoreModelForChannel(fch.modelsJson);
+      const alreadyOnSameCore = isSameExec('droid', fch.id) && isDroidCoreModel(currentModel);
+      if (!alreadyOnSameCore && !isUnavailable('droid', fch.id, coreModel)) {
+        pushCandidate({
+          harness: 'droid',
+          channelId: fch.id,
+          model: coreModel,
+          effort: 'high',
+          via: `droid_core_pool:${fch.slug}`,
+        });
       }
     }
 
@@ -767,6 +879,11 @@ export class WorkflowEngine {
           this.handledAutoSwitchSessions.add(failedSessionId);
           return;
         }
+      }
+
+      // Refresh live Factory Droid dual-pool quotas before choosing a fallback candidate
+      if (this.channelService && (task.harness === 'droid' || task.channelId)) {
+        await this.channelService.pollFactorySubscriptionQuotas().catch(() => {});
       }
 
       const candidates = await this.collectFallbackCandidates(

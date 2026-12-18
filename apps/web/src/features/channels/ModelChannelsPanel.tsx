@@ -10,10 +10,12 @@ import {
   type ChannelModelDef,
   type ChannelProbeResult,
   type ChannelSlotMappingDef,
+  type FactoryPoolQuotaSnapshot,
   type HostItem,
   type ModelChannelInput,
   type ModelChannelItem,
 } from '../../lib/api';
+import { formatQuotaCountdown } from '../../lib/quotaDisplay';
 
 export interface ChannelPresetTemplate {
   id: string;
@@ -27,7 +29,29 @@ export interface ChannelPresetTemplate {
   models: ChannelModelDef[];
 }
 
+export const FACTORY_DROID_SUBSCRIPTION_PRESET: ChannelPresetTemplate = {
+  id: 'factory_droid_subscription',
+  label: 'Factory Droid 官方订阅账号',
+  subtitle: 'fk-... 订阅密钥 · 多号免登出轮换 · Standard + Droid Core 双池',
+  name: 'Droid 订阅账号 1',
+  wireProtocol: 'factory_subscription',
+  carrierHarness: 'droid',
+  authMode: 'bearer',
+  baseUrl: 'https://api.factory.ai',
+  models: [
+    { id: 'claude-opus-5-5', displayName: 'Opus 5.5', isDefault: true },
+    { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' },
+    { id: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol' },
+    { id: 'claude-fable-5.2', displayName: 'Fable 5.2' },
+    { id: 'deepseek-v4.1-flash-1017', displayName: 'DeepSeek V4.1 Flash 1017 (Droid Core)' },
+    { id: 'qwen3.8-max', displayName: 'Qwen 3.8 Max (Droid Core)' },
+    { id: 'kimi-k3', displayName: 'Kimi K3 (Droid Core)' },
+    { id: 'glm-5.3', displayName: 'GLM-5.3 (Droid Core)' },
+  ],
+};
+
 export const CHANNEL_PRESETS: ReadonlyArray<ChannelPresetTemplate> = [
+  FACTORY_DROID_SUBSCRIPTION_PRESET,
   {
     id: 'anthropic_relay',
     label: 'Anthropic / Claude 中转',
@@ -115,6 +139,7 @@ export const CHANNEL_PRESETS: ReadonlyArray<ChannelPresetTemplate> = [
 
 export const WIRE_PROTOCOL_LABELS: Record<ChannelWireProtocol, string> = {
   auto: '自动适配 / 全协议兼容（推荐）',
+  factory_subscription: 'Factory Droid 官方订阅密钥 (FACTORY_API_KEY)',
   anthropic_messages: 'Anthropic Messages (/v1/messages)',
   openai_responses: 'OpenAI Responses (/v1/responses)',
   openai_chat_completions: 'OpenAI Chat Completions (/chat/completions)',
@@ -122,6 +147,7 @@ export const WIRE_PROTOCOL_LABELS: Record<ChannelWireProtocol, string> = {
 
 export const WIRE_PROTOCOL_SHORT: Record<ChannelWireProtocol, string> = {
   auto: '全协议自动',
+  factory_subscription: 'Droid 官方订阅',
   anthropic_messages: 'Anthropic Messages',
   openai_responses: 'OpenAI Responses',
   openai_chat_completions: 'Chat Completions',
@@ -146,6 +172,14 @@ export function describeChannelRouting(
   authMode: ChannelAuthMode,
   hasCustomHeaders: boolean,
 ): { bridged: boolean; label: string; detail: string } {
+  if (wireProtocol === 'factory_subscription') {
+    return {
+      bridged: false,
+      label: 'CLI 进程级原生订阅',
+      detail:
+        '仅向该会话的 droid 子进程注入 FACTORY_API_KEY，原生享用该账号的 Standard + Droid Core 双池额度，免登出且同机多账号免 Handoff 原线程秒切',
+    };
+  }
   if (wireProtocol === 'auto') {
     if (carrierHarness === 'claude') {
       return {
@@ -236,6 +270,19 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
         (h) => Array.isArray(h.capabilities) && !h.capabilities.includes('channels.custom'),
       ),
     [onlineHosts],
+  );
+  const legacyFactorySubOnlineHosts = useMemo(
+    () =>
+      onlineHosts.filter(
+        (h) =>
+          Array.isArray(h.capabilities) &&
+          !h.capabilities.includes('channels.factory_subscription'),
+      ),
+    [onlineHosts],
+  );
+  const existingFactorySubCount = useMemo(
+    () => channels.filter((c) => c.wireProtocol === 'factory_subscription').length,
+    [channels],
   );
 
   const [formOpen, setFormOpen] = useState(false);
@@ -343,13 +390,26 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     setFormOpen(true);
   }
 
+  function openCreateFactoryDroidAccount() {
+    openCreateWithPreset({
+      ...FACTORY_DROID_SUBSCRIPTION_PRESET,
+      name: `Droid 订阅账号 ${existingFactorySubCount + 1}`,
+    });
+  }
+
   function applyPresetToCurrentForm(preset: ChannelPresetTemplate) {
-    if (!name.trim()) setName(preset.name);
+    if (!name.trim() || preset.wireProtocol === 'factory_subscription') {
+      setName(
+        preset.wireProtocol === 'factory_subscription'
+          ? `Droid 订阅账号 ${existingFactorySubCount + 1}`
+          : preset.name,
+      );
+    }
     setWireProtocol(preset.wireProtocol);
     setCarrierHarness(preset.carrierHarness);
     setAuthMode(preset.authMode);
     setBaseUrl(preset.baseUrl);
-    if (models.length === 0) {
+    if (models.length === 0 || preset.wireProtocol === 'factory_subscription') {
       setModels(preset.models.map((m) => ({ ...m })));
     }
     setProbeResult(null);
@@ -448,12 +508,15 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
       const discovered = Array.isArray(rawRes?.discoveredModels) ? rawRes.discoveredModels : [];
       const res: ChannelProbeResult = { ...rawRes, discoveredModels: discovered };
       setProbeResult(res);
-      if (res.ok && discovered.length > 0 && models.length === 0) {
+      if (res.ok && discovered.length > 0 && (models.length === 0 || wireProtocol === 'factory_subscription')) {
         setModels(
-          discovered.slice(0, 12).map((m, idx) => ({
+          discovered.slice(0, wireProtocol === 'factory_subscription' ? 40 : 12).map((m, idx) => ({
             id: m.id,
             displayName: m.displayName || m.id,
-            isDefault: idx === 0,
+            efforts: m.efforts,
+            defaultEffort: m.defaultEffort,
+            supportsImageInput: m.supportsImageInput,
+            isDefault: Boolean(m.isDefault) || idx === 0,
           })),
         );
       }
@@ -478,7 +541,9 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
       const discovered = Array.isArray(res?.discoveredModels) ? res.discoveredModels : [];
       if (res.ok) {
         setNotice(
-          `渠道「${ch.name}」连通正常 · 耗时 ${res.latencyMs}ms · 发现 ${discovered.length} 个模型${res.inferenceOk ? ' · 1-token 推理握手通过' : ''}`,
+          ch.wireProtocol === 'factory_subscription'
+            ? `账号「${ch.name}」密钥有效 · 耗时 ${res.latencyMs}ms${res.inferencePreview ? ` · ${res.inferencePreview}` : ''}`
+            : `渠道「${ch.name}」连通正常 · 耗时 ${res.latencyMs}ms · 发现 ${discovered.length} 个模型${res.inferenceOk ? ' · 1-token 推理握手通过' : ''}`,
         );
       } else {
         setError(`渠道「${ch.name}」探测未通过：${res.error || '未知错误'}`);
@@ -504,8 +569,14 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
 
   async function handleSaveForm(e: FormEvent) {
     e.preventDefault();
-    if (!name.trim() || !baseUrl.trim()) {
+    const isFactorySub = wireProtocol === 'factory_subscription';
+    const effectiveBaseUrl = baseUrl.trim() || (isFactorySub ? 'https://api.factory.ai' : '');
+    if (!name.trim() || !effectiveBaseUrl) {
       setError('请填写渠道名称与 Base URL');
+      return;
+    }
+    if (isFactorySub && !editingId && !apiKey.trim()) {
+      setError('请粘贴该 Droid 订阅账号的 Factory API Key (fk-...)');
       return;
     }
     let finalModels = [...models];
@@ -516,11 +587,11 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
         isDefault: finalModels.length === 0,
       });
     }
-    if (finalModels.length === 0) {
+    if (!isFactorySub && finalModels.length === 0) {
       setError('请至少添加或导入 1 个可用模型 ID');
       return;
     }
-    if (!finalModels.some((m) => m.isDefault)) {
+    if (finalModels.length > 0 && !finalModels.some((m) => m.isDefault)) {
       finalModels = finalModels.map((m, idx) => ({ ...m, isDefault: idx === 0 }));
     }
 
@@ -544,12 +615,12 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
       name: name.trim(),
       enabled,
       wireProtocol,
-      carrierHarness,
-      authMode,
-      baseUrl: baseUrl.trim(),
+      carrierHarness: isFactorySub ? 'droid' : carrierHarness,
+      authMode: isFactorySub ? 'bearer' : authMode,
+      baseUrl: effectiveBaseUrl,
       models: finalModels,
       slotMapping:
-        carrierHarness === 'claude'
+        !isFactorySub && carrierHarness === 'claude'
           ? {
               defaultModel: finalModels.find((m) => m.isDefault)?.id || finalModels[0]?.id,
               ...(slotMapping.opusModel?.trim() ? { opusModel: slotMapping.opusModel.trim() } : {}),
@@ -606,12 +677,53 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     }
   }
 
+  const isFactorySubForm = wireProtocol === 'factory_subscription';
   const formRouting = describeChannelRouting(
     wireProtocol,
-    carrierHarness,
-    authMode,
-    customHeaders.some((h) => h.key.trim().length > 0) || (!replaceCustomHeaders && editingHeaderKeys.length > 0),
+    isFactorySubForm ? 'droid' : carrierHarness,
+    isFactorySubForm ? 'bearer' : authMode,
+    !isFactorySubForm &&
+      (customHeaders.some((h) => h.key.trim().length > 0) ||
+        (!replaceCustomHeaders && editingHeaderKeys.length > 0)),
   );
+
+  const renderFactoryPoolRow = (label: string, pool: FactoryPoolQuotaSnapshot) => {
+    const tone = pool.exhausted ? 'var(--red)' : pool.warning ? 'var(--amber)' : 'var(--green)';
+    const parts: string[] = [];
+    if (pool.fiveHourUsedPct !== null) {
+      parts.push(`5h 余 ${Math.max(0, Math.round(100 - pool.fiveHourUsedPct))}%`);
+    }
+    if (pool.weeklyUsedPct !== null) {
+      parts.push(`周余 ${Math.max(0, Math.round(100 - pool.weeklyUsedPct))}%`);
+    }
+    if (pool.monthlyUsedPct !== null) {
+      parts.push(`月余 ${Math.max(0, Math.round(100 - pool.monthlyUsedPct))}%`);
+    }
+    const cd = formatQuotaCountdown(pool.primaryResetAt);
+    return (
+      <div key={label} style={{ display: 'grid', gap: 3 }}>
+        <div className="v3-channel-budget-meta mono">
+          <span>
+            <strong>{label}</strong>
+            {parts.length > 0 ? ` · ${parts.join(' · ')}` : ''}
+            {cd && cd !== '即将重置' ? ` · ${cd}后重置` : ''}
+          </span>
+          <span style={{ color: tone, fontWeight: 600 }}>
+            {pool.exhausted ? '已耗尽' : `剩余 ${pool.effectiveRemainingPct}%`}
+          </span>
+        </div>
+        <div className="v3-channel-budget-bar">
+          <div
+            style={{
+              width: `${Math.min(100, Math.max(0, pool.exhausted ? 100 : pool.effectiveUsedPct))}%`,
+              height: '100%',
+              background: tone,
+            }}
+          />
+        </div>
+      </div>
+    );
+  };
 
   const probeDiscoveredModels = useMemo(
     () => (Array.isArray(probeResult?.discoveredModels) ? probeResult.discoveredModels : []),
@@ -639,9 +751,14 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
           </div>
         </div>
         {!formOpen && (
-          <Button type="button" size="sm" variant="primary" onClick={() => openCreateWithPreset()}>
-            + 添加自定义渠道
-          </Button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <Button type="button" size="sm" variant="primary" onClick={openCreateFactoryDroidAccount}>
+              + 添加 Droid 订阅账号
+            </Button>
+            <Button type="button" size="sm" onClick={() => openCreateWithPreset()}>
+              + 添加自定义渠道
+            </Button>
+          </div>
         )}
       </div>
 
@@ -649,6 +766,14 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
         <Banner tone="amber">
           检测到在线宿主机（{legacyOnlineHosts.map((h) => h.name).join('、')}）尚未升级至支持自定义渠道的{' '}
           <code className="mono">cc-host v0.4.0+</code>，请重新编译或更新宿主机守护进程后再派发自定义渠道会话。
+        </Banner>
+      )}
+
+      {(existingFactorySubCount > 0 || isFactorySubForm) && legacyFactorySubOnlineHosts.length > 0 && (
+        <Banner tone="amber">
+          密钥保存与 <code className="mono">Standard / Droid Core</code> 双池配额监控立即可用；若要使用新账号直接派发 Droid 会话，请稍后前往「设置 → 宿主机」复制一键升级命令，将{' '}
+          {legacyFactorySubOnlineHosts.map((h) => h.name).join('、')} 升级至{' '}
+          <code className="mono">cc-host v0.4.15+</code>。
         </Banner>
       )}
 
@@ -778,6 +903,21 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                   </span>
                 </div>
 
+                {ch.wireProtocol === 'factory_subscription' && ch.usageSummary?.factoryPools && (
+                  <div className="v3-channel-budget-strip" style={{ display: 'grid', gap: 6 }}>
+                    {ch.usageSummary.factoryPools.accountEmail && (
+                      <div style={{ fontSize: 11.5, color: 'var(--dim)' }} className="mono">
+                        绑定账号：{ch.usageSummary.factoryPools.accountEmail}
+                        {ch.usageSummary.factoryPools.orgName
+                          ? ` (${ch.usageSummary.factoryPools.orgName})`
+                          : ''}
+                      </div>
+                    )}
+                    {renderFactoryPoolRow('Standard 池 (Claude/GPT)', ch.usageSummary.factoryPools.standard)}
+                    {renderFactoryPoolRow('Droid Core 池 (DeepSeek/Qwen)', ch.usageSummary.factoryPools.core)}
+                  </div>
+                )}
+
                 {(hasSoftBudget || (ch.usageSummary && ch.usageSummary.sessions > 0)) && (
                   <div className="v3-channel-budget-strip">
                     <div className="v3-channel-budget-meta mono">
@@ -857,23 +997,31 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
 
           <div className="v3-channel-form-grid-2">
             <label className="cc-field">
-              <span className="cc-label">渠道显示名称</span>
+              <span className="cc-label">
+                {isFactorySubForm ? '订阅账号名称' : '渠道显示名称'}
+              </span>
               <input
                 className="cc-input"
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="例如：OpenRouter / DeepSeek / 公司内部 Claude 网关"
+                placeholder={
+                  isFactorySubForm
+                    ? '例如：Droid 订阅账号 1 / Droid 订阅账号 2'
+                    : '例如：OpenRouter / DeepSeek / 公司内部 Claude 网关'
+                }
               />
             </label>
             <label className="cc-field">
-              <span className="cc-label">Base URL</span>
+              <span className="cc-label">
+                {isFactorySubForm ? 'Factory API 地址（默认即可）' : 'Base URL'}
+              </span>
               <input
                 className="cc-input mono"
                 required
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
-                placeholder="https://api.example.com/v1"
+                placeholder={isFactorySubForm ? 'https://api.factory.ai' : 'https://api.example.com/v1'}
               />
             </label>
           </div>
@@ -887,7 +1035,16 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                 onChange={(e) => {
                   const nextProto = e.target.value as ChannelWireProtocol;
                   setWireProtocol(nextProto);
-                  if (nextProto === 'anthropic_messages' && authMode === 'bearer' && !editingId && !apiKey) {
+                  if (nextProto === 'factory_subscription') {
+                    setCarrierHarness('droid');
+                    setAuthMode('bearer');
+                    if (!baseUrl.trim() || !baseUrl.includes('factory.ai')) {
+                      setBaseUrl('https://api.factory.ai');
+                    }
+                    if (models.length === 0) {
+                      setModels(FACTORY_DROID_SUBSCRIPTION_PRESET.models.map((m) => ({ ...m })));
+                    }
+                  } else if (nextProto === 'anthropic_messages' && authMode === 'bearer' && !editingId && !apiKey) {
                     setAuthMode('x_api_key');
                   } else if (nextProto !== 'anthropic_messages' && authMode === 'x_api_key' && !editingId && !apiKey) {
                     setAuthMode('bearer');
@@ -895,6 +1052,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                 }}
               >
                 <option value="auto">{WIRE_PROTOCOL_LABELS.auto}</option>
+                <option value="factory_subscription">{WIRE_PROTOCOL_LABELS.factory_subscription}</option>
                 <option value="anthropic_messages">{WIRE_PROTOCOL_LABELS.anthropic_messages}</option>
                 <option value="openai_responses">{WIRE_PROTOCOL_LABELS.openai_responses}</option>
                 <option value="openai_chat_completions">{WIRE_PROTOCOL_LABELS.openai_chat_completions}</option>
@@ -905,7 +1063,8 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
               <span className="cc-label">承载执行器 CLI (Carrier Harness)</span>
               <select
                 className="cc-input"
-                value={carrierHarness}
+                value={isFactorySubForm ? 'droid' : carrierHarness}
+                disabled={isFactorySubForm}
                 onChange={(e) => setCarrierHarness(e.target.value as CarrierHarnessKind)}
               >
                 <option value="claude">Claude Code (claude)</option>
@@ -919,7 +1078,8 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
               <span className="cc-label">鉴权模式</span>
               <select
                 className="cc-input"
-                value={authMode}
+                value={isFactorySubForm ? 'bearer' : authMode}
+                disabled={isFactorySubForm}
                 onChange={(e) => setAuthMode(e.target.value as ChannelAuthMode)}
               >
                 <option value="bearer">{AUTH_MODE_LABELS.bearer}</option>
@@ -934,11 +1094,18 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
             <span>{formRouting.detail}</span>
           </div>
 
-          {authMode !== 'none' && (
+          {isFactorySubForm && (
+            <Banner tone="info">
+              前往 <code className="mono">https://app.factory.ai/settings/api-keys</code> 为每个 Droid 订阅账号生成一个{' '}
+              <code className="mono">fk-...</code> 密钥并粘贴到下方。添加 2 个账号后，不仅可在模型选择器随时免 Handoff 秒切，Standard 耗尽时还会自动按「账号 2 Standard → Droid Core 开源池」顺序容灾。
+            </Banner>
+          )}
+
+          {(isFactorySubForm || authMode !== 'none') && (
             <div className="v3-channel-form-grid-2">
               <label className="cc-field">
                 <span className="cc-label">
-                  API Key
+                  {isFactorySubForm ? 'Factory API Key (fk-...)' : 'API Key'}
                   {editingId && editingMaskedKey && !clearSavedApiKey
                     ? `（已加密保存 ${editingMaskedKey}，留空保持不变）`
                     : ''}
@@ -953,7 +1120,9 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                   placeholder={
                     editingId && editingMaskedKey
                       ? `已保存 ${editingMaskedKey} · 输入新密钥可覆盖`
-                      : '输入上游订阅或 API Key（仅加密落库，前端不回显明文）'
+                      : isFactorySubForm
+                        ? '粘贴 fk-... 订阅密钥（仅 AES-256-GCM 加密落库，前端不回显明文）'
+                        : '输入上游订阅或 API Key（仅加密落库，前端不回显明文）'
                   }
                 />
               </label>
@@ -984,7 +1153,8 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
             </div>
           )}
 
-          {/* Custom HTTP Headers */}
+          {/* Custom HTTP Headers (hidden for Factory official subscriptions) */}
+          {!isFactorySubForm && (
           <div className="v3-channel-subbox">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <div>
@@ -1060,42 +1230,53 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
               </div>
             )}
           </div>
+          )}
 
           {/* Connectivity Probe & /models Auto-Discovery */}
           <div className="v3-channel-subbox">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span className="cc-label">连通性测试与 /models 自动拉取</span>
+              <span className="cc-label">
+                {isFactorySubForm ? '订阅密钥验证与双池配额同步（零消耗校验）' : '连通性测试与 /models 自动拉取'}
+              </span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
-                <select
-                  className="cc-inline-select"
-                  style={{ maxWidth: '100%', minWidth: 0 }}
-                  aria-label="探测执行节点"
-                  value={probeHostId}
-                  onChange={(e) => setProbeHostId(e.target.value)}
-                >
-                  {onlineHosts.map((h) => (
-                    <option key={h.id} value={h.id}>
-                      经宿主机探测：{h.name}（支持本机/内网网关）
-                    </option>
-                  ))}
-                  <option value="cloud">云端直连探测（仅公网 HTTPS · SSRF 防护）</option>
-                </select>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
-                  <input
-                    type="checkbox"
-                    checked={verifyInference}
-                    onChange={(e) => setVerifyInference(e.target.checked)}
-                  />
-                  <span>1-token 推理验证</span>
-                </label>
+                {!isFactorySubForm && (
+                  <>
+                    <select
+                      className="cc-inline-select"
+                      style={{ maxWidth: '100%', minWidth: 0 }}
+                      aria-label="探测执行节点"
+                      value={probeHostId}
+                      onChange={(e) => setProbeHostId(e.target.value)}
+                    >
+                      {onlineHosts.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          经宿主机探测：{h.name}（支持本机/内网网关）
+                        </option>
+                      ))}
+                      <option value="cloud">云端直连探测（仅公网 HTTPS · SSRF 防护）</option>
+                    </select>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
+                      <input
+                        type="checkbox"
+                        checked={verifyInference}
+                        onChange={(e) => setVerifyInference(e.target.checked)}
+                      />
+                      <span>1-token 推理验证</span>
+                    </label>
+                  </>
+                )}
                 <Button
                   type="button"
                   size="sm"
-                  disabled={formProbeBusy || !baseUrl.trim()}
+                  disabled={formProbeBusy || (!isFactorySubForm && !baseUrl.trim())}
                   onClick={() => void handleProbeForm()}
                 >
                   <RefreshIcon size={12} className={formProbeBusy ? 'v3-spin-icon' : ''} />{' '}
-                  {formProbeBusy ? '探测中…' : '测试连接 & 拉取 /models'}
+                  {formProbeBusy
+                    ? '验证中…'
+                    : isFactorySubForm
+                      ? '验证 fk-... 密钥 & 同步双池配额'
+                      : '测试连接 & 拉取 /models'}
                 </Button>
               </div>
             </div>
@@ -1207,28 +1388,30 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                     <code className="mono" style={{ fontSize: 12, color: 'var(--ink)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {m.id}
                     </code>
-                    <div className="v3-channel-price-inputs">
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        className="cc-input mono"
-                        placeholder="In $/1M"
-                        aria-label={`${m.id} 输入百万 Token 单价`}
-                        value={m.inputPricePer1M ?? ''}
-                        onChange={(e) => updateModelPrice(m.id, 'inputPricePer1M', e.target.value)}
-                      />
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        className="cc-input mono"
-                        placeholder="Out $/1M"
-                        aria-label={`${m.id} 输出百万 Token 单价`}
-                        value={m.outputPricePer1M ?? ''}
-                        onChange={(e) => updateModelPrice(m.id, 'outputPricePer1M', e.target.value)}
-                      />
-                    </div>
+                    {!isFactorySubForm && (
+                      <div className="v3-channel-price-inputs">
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          className="cc-input mono"
+                          placeholder="In $/1M"
+                          aria-label={`${m.id} 输入百万 Token 单价`}
+                          value={m.inputPricePer1M ?? ''}
+                          onChange={(e) => updateModelPrice(m.id, 'inputPricePer1M', e.target.value)}
+                        />
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          className="cc-input mono"
+                          placeholder="Out $/1M"
+                          aria-label={`${m.id} 输出百万 Token 单价`}
+                          value={m.outputPricePer1M ?? ''}
+                          onChange={(e) => updateModelPrice(m.id, 'outputPricePer1M', e.target.value)}
+                        />
+                      </div>
+                    )}
                     <button
                       type="button"
                       className="cc-mini-btn"
@@ -1244,7 +1427,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
           </div>
 
           {/* Claude Code Slot Mapping */}
-          {carrierHarness === 'claude' && (
+          {!isFactorySubForm && carrierHarness === 'claude' && (
             <div className="v3-channel-subbox">
               <div className="cc-label">Claude Code 槽位映射（可选）</div>
               <div style={{ fontSize: 11.5, color: 'var(--quiet)', margin: '2px 0 8px' }}>

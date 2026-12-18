@@ -260,6 +260,7 @@ export class QuotaService {
           }
         })
         .catch(() => {});
+      void this.runRefreshHooks().catch(() => {});
     }, intervalMs);
     this.periodicTimer.unref?.();
   }

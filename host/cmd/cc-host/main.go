@@ -40,7 +40,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.4.14"
+const HostVersion = "0.4.15"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -62,6 +62,7 @@ var HostCapabilities = []string{
 	"channels.custom",
 	"channels.bridge",
 	"channels.probe",
+	"channels.factory_subscription",
 	"mcp.inject",
 	"host.stop",
 	"capabilities.inspect",

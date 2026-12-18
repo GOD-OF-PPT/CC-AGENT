@@ -10,13 +10,15 @@ import {
   type ChannelWireProtocol,
   type HarnessKind,
   type ModelCatalogEntry,
+  type QuotaSnapshotItem,
   type RuntimeChannelConfig,
 } from '@cc-agent/protocol';
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
 import {
   hosts,
+  modelCatalogs,
   modelChannels,
   quotaStates,
   sessions,
@@ -28,6 +30,14 @@ import {
 import type { HostHub } from '../hosts/hub.js';
 import { decryptSecret, encryptSecret, maskSecret } from '../lib/crypto.js';
 import { assertSafePublicEndpoint } from '../lib/ssrf.js';
+import {
+  DEFAULT_FACTORY_API_BASE_URL,
+  FALLBACK_FACTORY_DROID_MODELS,
+  fetchFactoryBillingLimits,
+  formatFactoryDualPoolPreview,
+  normalizeFactoryApiBaseUrl,
+  type FactoryDualPoolSummary,
+} from './factorySubscription.js';
 
 export type CarrierHarnessKind = 'claude' | 'codex' | 'droid' | 'dsh';
 const SUPPORTED_CARRIER_HARNESSES = new Set<string>(['claude', 'codex', 'droid', 'dsh']);
@@ -124,6 +134,7 @@ export interface PublicModelChannelItem {
     estimatedCostUsd: number;
     budgetUsedPercent: number | null;
     status: 'normal' | 'warning' | 'exhausted';
+    factoryPools?: FactoryDualPoolSummary;
   };
 }
 
@@ -247,6 +258,7 @@ export class ModelChannelService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
   private readonly sessionSecret: string;
+  private lastFactoryPollAtMs = 0;
 
   constructor(db: AppDb, hub: HostHub, sessionSecret: string) {
     this.db = db;
@@ -292,11 +304,219 @@ export class ModelChannelService {
     return { apiKey, customHeaders };
   }
 
-  assertHostSupportsCustomChannels(hostId: string): void {
+  assertHostSupportsCustomChannels(
+    hostId: string,
+    wireProtocol?: ChannelWireProtocol | string | null,
+  ): void {
     if (this.hub.isHostOnline(hostId) && !this.hub.hasHostCapability(hostId, 'channels.custom')) {
       throw new Error(
         '目标宿主机 cc-host 版本过旧（缺少 channels.custom 能力），请升级宿主机 cc-host 至 v0.4.0+，以防静默回退扣取官方订阅额度',
       );
+    }
+    if (
+      wireProtocol === 'factory_subscription' &&
+      this.hub.isHostOnline(hostId) &&
+      !this.hub.hasHostCapability(hostId, 'channels.factory_subscription')
+    ) {
+      throw new Error(
+        '当前宿主机 cc-host 版本需升级至 v0.4.15+ 以支持 Factory Droid 多订阅账号进程级注入，请在「设置 → 宿主机」复制一键升级命令执行后再启动该账号会话。',
+      );
+    }
+  }
+
+  async resolveDroidCatalogModels(): Promise<ChannelModelDef[]> {
+    try {
+      const rows = await this.db
+        .select({ modelsJson: modelCatalogs.modelsJson, updatedAt: modelCatalogs.updatedAt })
+        .from(modelCatalogs)
+        .where(eq(modelCatalogs.harness, 'droid'))
+        .orderBy(desc(modelCatalogs.updatedAt))
+        .limit(5);
+      for (const row of rows) {
+        if (!Array.isArray(row.modelsJson) || row.modelsJson.length === 0) continue;
+        const mapped: ChannelModelDef[] = [];
+        for (const entry of row.modelsJson) {
+          if (!entry || typeof entry !== 'object') continue;
+          const obj = entry as Record<string, unknown>;
+          const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+          if (!id || id.toLowerCase().startsWith('custom:')) continue;
+          const displayName =
+            typeof obj.displayName === 'string' && obj.displayName.trim()
+              ? obj.displayName.trim()
+              : id;
+          const efforts = Array.isArray(obj.efforts)
+            ? obj.efforts.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+            : undefined;
+          const defaultEffort =
+            typeof obj.defaultEffort === 'string' && obj.defaultEffort.trim()
+              ? obj.defaultEffort.trim()
+              : undefined;
+          mapped.push({
+            id,
+            displayName,
+            ...(efforts && efforts.length > 0 ? { efforts } : {}),
+            ...(defaultEffort ? { defaultEffort } : {}),
+            supportsImageInput:
+              typeof obj.supportsImageInput === 'boolean' ? obj.supportsImageInput : true,
+            isDefault: Boolean(obj.isDefault),
+          });
+        }
+        if (mapped.length > 0) {
+          return normalizeChannelModels(mapped);
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+    return normalizeChannelModels(FALLBACK_FACTORY_DROID_MODELS.map((m) => ({ ...m })));
+  }
+
+  private async upsertFactorySubscriptionQuotaForHosts(
+    row: ModelChannelRow,
+    summary: FactoryDualPoolSummary,
+  ): Promise<void> {
+    const allHosts = await this.db.select().from(hosts);
+    const activeHosts = allHosts.filter((h) => !h.revokedAt);
+    if (activeHosts.length === 0) return;
+
+    const modelKey = `channel:${row.id}`;
+    const now = new Date();
+    const status: 'normal' | 'warning' | 'exhausted' =
+      summary.standard.exhausted && summary.core.exhausted
+        ? 'exhausted'
+        : summary.standard.exhausted || summary.standard.warning
+          ? 'warning'
+          : 'normal';
+    const resetAtDate = summary.standard.primaryResetAt
+      ? new Date(summary.standard.primaryResetAt)
+      : null;
+    const validResetAt =
+      resetAtDate && !Number.isNaN(resetAtDate.getTime()) ? resetAtDate : null;
+
+    const detail: Record<string, unknown> = {
+      channelId: row.id,
+      channelName: row.name,
+      wireProtocol: 'factory_subscription',
+      sampledAt: summary.sampledAt,
+      windowDurationMins: 300,
+      ...(summary.accountEmail ? { accountEmail: summary.accountEmail } : {}),
+      ...(summary.orgName ? { orgName: summary.orgName } : {}),
+      ...(summary.overagePreference ? { overagePreference: summary.overagePreference } : {}),
+      ...(summary.extraUsageBalanceCents !== undefined
+        ? { extraUsageBalanceCents: summary.extraUsageBalanceCents }
+        : {}),
+      ...(summary.extraUsageAllowed !== undefined
+        ? { extraUsageAllowed: summary.extraUsageAllowed }
+        : {}),
+      ...(summary.standard.fiveHourUsedPct !== null
+        ? { primaryUsedPercent: summary.standard.fiveHourUsedPct }
+        : {}),
+      ...(summary.standard.fiveHourResetAt
+        ? { primaryResetAt: summary.standard.fiveHourResetAt }
+        : {}),
+      ...(summary.standard.weeklyUsedPct !== null
+        ? { weeklyPercent: summary.standard.weeklyUsedPct }
+        : {}),
+      ...(summary.standard.weeklyResetAt ? { weeklyResetAt: summary.standard.weeklyResetAt } : {}),
+      ...(summary.standard.monthlyUsedPct !== null
+        ? { monthlyPercent: summary.standard.monthlyUsedPct }
+        : {}),
+      ...(summary.standard.monthlyResetAt
+        ? { monthlyResetAt: summary.standard.monthlyResetAt }
+        : {}),
+      factoryPools: summary,
+    };
+
+    for (const h of activeHosts) {
+      const [existing] = await this.db
+        .select()
+        .from(quotaStates)
+        .where(
+          and(
+            eq(quotaStates.hostId, h.id),
+            eq(quotaStates.harness, 'droid'),
+            eq(quotaStates.modelKey, modelKey),
+          ),
+        )
+        .limit(1);
+
+      if (existing) {
+        await this.db
+          .update(quotaStates)
+          .set({
+            usedPercent: summary.standard.effectiveUsedPct,
+            status,
+            resetAt: validResetAt,
+            source: 'active_rpc',
+            detailJson: detail,
+            updatedAt: now,
+          })
+          .where(eq(quotaStates.id, existing.id));
+      } else {
+        await this.db.insert(quotaStates).values({
+          id: `quo_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          hostId: h.id,
+          harness: 'droid',
+          modelKey,
+          usedPercent: summary.standard.effectiveUsedPct,
+          status,
+          resetAt: validResetAt,
+          source: 'active_rpc',
+          detailJson: detail,
+          updatedAt: now,
+        });
+      }
+
+      const item: QuotaSnapshotItem = {
+        harness: 'droid',
+        modelKey,
+        usedPercent: summary.standard.effectiveUsedPct,
+        status,
+        ...(validResetAt ? { resetAt: validResetAt.toISOString() } : {}),
+        source: 'active_rpc',
+        detail,
+      };
+      this.hub.broadcastToClients(createWSFrame('quota.report', { hostId: h.id, item }));
+    }
+  }
+
+  async pollFactorySubscriptionQuotas(
+    onlyChannelId?: string,
+    opts?: { minIntervalMs?: number },
+  ): Promise<void> {
+    const minIntervalMs = opts?.minIntervalMs ?? 0;
+    const nowMs = Date.now();
+    if (!onlyChannelId && minIntervalMs > 0 && nowMs - this.lastFactoryPollAtMs < minIntervalMs) {
+      return;
+    }
+    if (!onlyChannelId) {
+      this.lastFactoryPollAtMs = nowMs;
+    }
+
+    const rows = onlyChannelId
+      ? await this.db.select().from(modelChannels).where(eq(modelChannels.id, onlyChannelId))
+      : await this.db
+          .select()
+          .from(modelChannels)
+          .where(
+            and(
+              eq(modelChannels.wireProtocol, 'factory_subscription'),
+              eq(modelChannels.enabled, true),
+            ),
+          );
+
+    const targets = rows.filter((r) => r.wireProtocol === 'factory_subscription');
+    for (const row of targets) {
+      const { apiKey } = this.decryptCredentials(row);
+      if (!apiKey) continue;
+      try {
+        const res = await fetchFactoryBillingLimits(row.baseUrl || DEFAULT_FACTORY_API_BASE_URL, apiKey);
+        if (res.ok && res.summary) {
+          await this.upsertFactorySubscriptionQuotaForHosts(row, res.summary);
+        }
+      } catch {
+        // Non-fatal background quota poll
+      }
     }
   }
 
@@ -321,30 +541,36 @@ export class ModelChannelService {
       defaultEntry?.id?.trim() ||
       'default';
 
-    const effectiveHarness =
-      targetHarness && SUPPORTED_CARRIER_HARNESSES.has(targetHarness)
-        ? targetHarness
-        : row.carrierHarness;
     const configuredWire: ChannelWireProtocol = (CHANNEL_WIRE_PROTOCOLS as readonly string[]).includes(row.wireProtocol)
       ? (row.wireProtocol as ChannelWireProtocol)
       : 'auto';
-    const concreteWire = resolveEffectiveWireProtocol(configuredWire, effectiveHarness, effectiveModel);
+    const isFactorySub = configuredWire === 'factory_subscription';
+    const effectiveHarness = isFactorySub
+      ? 'droid'
+      : targetHarness && SUPPORTED_CARRIER_HARNESSES.has(targetHarness)
+        ? targetHarness
+        : row.carrierHarness;
+    const runtimeWire: ChannelWireProtocol = isFactorySub
+      ? 'factory_subscription'
+      : resolveEffectiveWireProtocol(configuredWire, effectiveHarness, effectiveModel);
 
     const runtime: RuntimeChannelConfig = {
       channelId: row.id,
       slug: row.slug,
       name: row.name,
-      wireProtocol: concreteWire,
-      authMode: (CHANNEL_AUTH_MODES as readonly string[]).includes(row.authMode)
-        ? (row.authMode as ChannelAuthMode)
-        : 'bearer',
-      baseUrl: row.baseUrl,
+      wireProtocol: runtimeWire,
+      authMode: isFactorySub
+        ? 'bearer'
+        : (CHANNEL_AUTH_MODES as readonly string[]).includes(row.authMode)
+          ? (row.authMode as ChannelAuthMode)
+          : 'bearer',
+      baseUrl: isFactorySub ? normalizeFactoryApiBaseUrl(row.baseUrl) : row.baseUrl,
       ...(apiKey ? { apiKey } : {}),
-      ...(customHeaders.length > 0 ? { customHeaders } : {}),
-      ...(row.slotMappingJson && Object.keys(row.slotMappingJson).length > 0
+      ...(!isFactorySub && customHeaders.length > 0 ? { customHeaders } : {}),
+      ...(!isFactorySub && row.slotMappingJson && Object.keys(row.slotMappingJson).length > 0
         ? { claudeSlots: row.slotMappingJson }
         : {}),
-      ...(typeof row.maxOutputTokens === 'number' && row.maxOutputTokens > 0
+      ...(!isFactorySub && typeof row.maxOutputTokens === 'number' && row.maxOutputTokens > 0
         ? { maxOutputTokens: row.maxOutputTokens }
         : {}),
     };
@@ -403,8 +629,34 @@ export class ModelChannelService {
     }
 
     const warnAt = row.budgetJson?.warnAtPercent ?? 80;
+    let factoryPools: FactoryDualPoolSummary | undefined;
+    if (row.wireProtocol === 'factory_subscription') {
+      let freshestTs = -1;
+      for (const q of channelQuotas) {
+        const d = q.detailJson as Record<string, unknown> | null | undefined;
+        const fp = d?.factoryPools as FactoryDualPoolSummary | undefined;
+        if (fp && fp.standard && fp.core) {
+          const ts = Date.parse(fp.sampledAt || '') || 0;
+          if (ts >= freshestTs) {
+            freshestTs = ts;
+            factoryPools = fp;
+          }
+        }
+      }
+    }
+
     let status: 'normal' | 'warning' | 'exhausted' = 'normal';
-    if (channelQuotas.some((q) => q.status === 'exhausted') || (pct !== null && pct >= 100)) {
+    if (factoryPools) {
+      if (factoryPools.standard.exhausted && factoryPools.core.exhausted) {
+        status = 'exhausted';
+      } else if (
+        factoryPools.standard.exhausted ||
+        factoryPools.standard.warning ||
+        factoryPools.core.warning
+      ) {
+        status = 'warning';
+      }
+    } else if (channelQuotas.some((q) => q.status === 'exhausted') || (pct !== null && pct >= 100)) {
       status = 'exhausted';
     } else if (channelQuotas.some((q) => q.status === 'warning') || (pct !== null && pct >= warnAt)) {
       status = 'warning';
@@ -419,6 +671,7 @@ export class ModelChannelService {
       estimatedCostUsd: Math.round(costUsd * 10_000) / 10_000,
       budgetUsedPercent: pct,
       status,
+      ...(factoryPools ? { factoryPools } : {}),
     };
   }
 
@@ -511,11 +764,20 @@ export class ModelChannelService {
       cleanHeaders.length > 0 ? encryptSecret(JSON.stringify(cleanHeaders), this.sessionSecret) : null;
     const customHeaderKeys = cleanHeaders.map((h) => h.key);
 
-    const cleanModels = normalizeChannelModels(input.models ?? []);
-
     const wireProtocol: ChannelWireProtocol = input.wireProtocol ?? 'auto';
-    const authMode: ChannelAuthMode =
-      input.authMode ?? (wireProtocol === 'anthropic_messages' ? 'x_api_key' : 'bearer');
+    const isFactorySub = wireProtocol === 'factory_subscription';
+    const carrierHarness: CarrierHarnessKind = isFactorySub ? 'droid' : input.carrierHarness;
+    const authMode: ChannelAuthMode = isFactorySub
+      ? 'bearer'
+      : input.authMode ?? (wireProtocol === 'anthropic_messages' ? 'x_api_key' : 'bearer');
+    const normalizedBaseUrl = isFactorySub
+      ? normalizeFactoryApiBaseUrl(input.baseUrl)
+      : input.baseUrl.trim();
+    const rawCleanModels = normalizeChannelModels(input.models ?? []);
+    const cleanModels =
+      isFactorySub && rawCleanModels.length === 0
+        ? await this.resolveDroidCatalogModels()
+        : rawCleanModels;
 
     await this.db.insert(modelChannels).values({
       id,
@@ -523,17 +785,17 @@ export class ModelChannelService {
       name: input.name.trim(),
       enabled: input.enabled ?? true,
       wireProtocol,
-      carrierHarness: input.carrierHarness,
+      carrierHarness,
       authMode,
-      baseUrl: input.baseUrl.trim(),
+      baseUrl: normalizedBaseUrl,
       apiKeyEnc,
       apiKeyMasked,
-      customHeadersEnc,
-      customHeaderKeysJson: customHeaderKeys,
+      customHeadersEnc: isFactorySub ? null : customHeadersEnc,
+      customHeaderKeysJson: isFactorySub ? [] : customHeaderKeys,
       modelsJson: cleanModels,
-      slotMappingJson: input.slotMapping ?? {},
+      slotMappingJson: isFactorySub ? {} : (input.slotMapping ?? {}),
       budgetJson: input.budget ?? {},
-      maxOutputTokens: input.maxOutputTokens ?? null,
+      maxOutputTokens: isFactorySub ? null : (input.maxOutputTokens ?? null),
       sortOrder: input.sortOrder ?? 0,
     });
 
@@ -546,18 +808,21 @@ export class ModelChannelService {
         slug,
         name: input.name.trim(),
         wireProtocol,
-        carrierHarness: input.carrierHarness,
+        carrierHarness,
         authMode,
-        origin: safeOriginForAudit(input.baseUrl),
+        origin: safeOriginForAudit(normalizedBaseUrl),
         modelCount: cleanModels.length,
         hasApiKey: Boolean(apiKeyEnc),
-        customHeaderKeys,
+        customHeaderKeys: isFactorySub ? [] : customHeaderKeys,
       },
       ip: meta.ip,
       userAgent: meta.userAgent,
     });
 
     this.hub.broadcastToClients(createWSFrame('channels.updated', { channelId: id, action: 'created' }));
+    if (isFactorySub && apiKeyEnc) {
+      void this.pollFactorySubscriptionQuotas(id).catch(() => {});
+    }
     const all = await this.listPublicChannels();
     return all.find((x) => x.id === id)!;
   }
@@ -575,15 +840,34 @@ export class ModelChannelService {
     if (patch.slug !== undefined && patch.slug.trim() !== existing.slug) {
       updates.slug = await this.ensureUniqueSlug(patch.slug, id);
     }
+    const effectiveWire: ChannelWireProtocol =
+      (patch.wireProtocol ?? (existing.wireProtocol as ChannelWireProtocol)) || 'auto';
+    const isFactorySub = effectiveWire === 'factory_subscription';
     if (patch.enabled !== undefined) updates.enabled = patch.enabled;
     if (patch.wireProtocol !== undefined) updates.wireProtocol = patch.wireProtocol;
-    if (patch.carrierHarness !== undefined) updates.carrierHarness = patch.carrierHarness;
-    if (patch.authMode !== undefined) updates.authMode = patch.authMode;
-    if (patch.baseUrl !== undefined) updates.baseUrl = patch.baseUrl.trim();
-    if (patch.models !== undefined) updates.modelsJson = normalizeChannelModels(patch.models);
-    if (patch.slotMapping !== undefined) updates.slotMappingJson = patch.slotMapping;
+    if (isFactorySub) {
+      updates.carrierHarness = 'droid';
+      updates.authMode = 'bearer';
+      updates.baseUrl = normalizeFactoryApiBaseUrl(patch.baseUrl ?? existing.baseUrl);
+    } else {
+      if (patch.carrierHarness !== undefined) updates.carrierHarness = patch.carrierHarness;
+      if (patch.authMode !== undefined) updates.authMode = patch.authMode;
+      if (patch.baseUrl !== undefined) updates.baseUrl = patch.baseUrl.trim();
+    }
+    if (patch.models !== undefined) {
+      const normalized = normalizeChannelModels(patch.models);
+      updates.modelsJson =
+        isFactorySub && normalized.length === 0
+          ? await this.resolveDroidCatalogModels()
+          : normalized;
+    } else if (isFactorySub && (!Array.isArray(existing.modelsJson) || existing.modelsJson.length === 0)) {
+      updates.modelsJson = await this.resolveDroidCatalogModels();
+    }
+    if (patch.slotMapping !== undefined) updates.slotMappingJson = isFactorySub ? {} : patch.slotMapping;
     if (patch.budget !== undefined) updates.budgetJson = patch.budget;
-    if (patch.maxOutputTokens !== undefined) updates.maxOutputTokens = patch.maxOutputTokens;
+    if (patch.maxOutputTokens !== undefined) {
+      updates.maxOutputTokens = isFactorySub ? null : patch.maxOutputTokens;
+    }
     if (patch.sortOrder !== undefined) updates.sortOrder = patch.sortOrder;
 
     // Only overwrite encrypted API key when explicitly supplied (non-undefined)
@@ -624,6 +908,9 @@ export class ModelChannelService {
     });
 
     this.hub.broadcastToClients(createWSFrame('channels.updated', { channelId: id, action: 'updated' }));
+    if (isFactorySub) {
+      void this.pollFactorySubscriptionQuotas(id).catch(() => {});
+    }
     const all = await this.listPublicChannels();
     return all.find((x) => x.id === id) ?? null;
   }
@@ -774,6 +1061,56 @@ export class ModelChannelService {
       input.apiKey !== undefined && input.apiKey.trim() !== '' ? input.apiKey.trim() : storedCreds.apiKey;
     const customHeaders =
       input.customHeaders !== undefined ? input.customHeaders : storedCreds.customHeaders;
+
+    // Factory Droid Official Subscription Accounts probe directly from Cloud against api.factory.ai
+    // so fk-... key validation, official model sync, and live Standard + Droid Core dual-pool quotas
+    // work immediately regardless of cc-host version.
+    if (wireProtocol === 'factory_subscription') {
+      const startMs = Date.now();
+      const targetBase = normalizeFactoryApiBaseUrl(baseUrl || DEFAULT_FACTORY_API_BASE_URL);
+      const billing = await fetchFactoryBillingLimits(targetBase, apiKey);
+      const droidModels = billing.ok ? await this.resolveDroidCatalogModels() : [];
+      const discoveredModels: ModelCatalogEntry[] = droidModels.map((m) => ({
+        id: m.id,
+        displayName: m.displayName || m.id,
+        provider: 'factory',
+        efforts: m.efforts && m.efforts.length > 0 ? m.efforts : ['low', 'medium', 'high'],
+        defaultEffort: m.defaultEffort || 'high',
+        supportsImageInput: m.supportsImageInput ?? true,
+        isDefault: Boolean(m.isDefault),
+      }));
+      const report: ChannelProbeReportPayload = {
+        ok: billing.ok,
+        latencyMs: Date.now() - startMs,
+        discoveredModels,
+        normalizedBaseUrl: billing.normalizedBaseUrl,
+        ...(billing.ok && billing.summary
+          ? {
+              inferenceOk: true,
+              inferencePreview: formatFactoryDualPoolPreview(billing.summary),
+            }
+          : {
+              inferenceOk: false,
+              error: billing.error || 'Factory 订阅密钥校验失败',
+            }),
+      };
+
+      if (existing) {
+        await this.db
+          .update(modelChannels)
+          .set({
+            lastProbedAt: new Date(),
+            lastProbeOk: report.ok,
+            lastProbeError: report.error ?? null,
+            updatedAt: new Date(),
+          })
+          .where(eq(modelChannels.id, existing.id));
+        if (billing.ok && billing.summary) {
+          await this.upsertFactorySubscriptionQuotaForHosts(existing, billing.summary);
+        }
+      }
+      return { ...report, executedVia: 'cloud' };
+    }
 
     let targetHostId: string | null = null;
     if (input.preferredHostId && input.preferredHostId !== 'cloud') {

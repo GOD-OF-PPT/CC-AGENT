@@ -22,6 +22,8 @@ import {
   resolveHarnessModels,
 } from '../../../lib/modelCatalog';
 import {
+  extractFactoryDualPools,
+  formatQuotaCountdown,
   selectAntigravityPoolQuotas,
   selectChannelQuotaDisplay,
   selectHostQuotasByHarness,
@@ -259,8 +261,11 @@ export function ModelPicker({
     [browsedTarget, modelChannels],
   );
   const browsedChannelId: string | null = browsedChannel ? browsedChannel.id : null;
+  const browsedIsFactorySub = browsedChannel?.wireProtocol === 'factory_subscription';
   const browsedHarness: HarnessKind = browsedChannel
-    ? (channelCarrierOverrides[browsedChannel.id] ?? browsedChannel.carrierHarness)
+    ? browsedIsFactorySub
+      ? 'droid'
+      : (channelCarrierOverrides[browsedChannel.id] ?? browsedChannel.carrierHarness)
     : browsedTarget.kind === 'builtin'
       ? browsedTarget.harness
       : effectiveHarness;
@@ -473,6 +478,9 @@ export function ModelPicker({
   const browsedQuota = browsedChannel
     ? selectChannelQuotaDisplay(quotas, browsedChannel.id, activeHost?.id)
     : getHarnessQuotaMeta(browsedHarness);
+  const browsedFactoryPools = browsedIsFactorySub
+    ? extractFactoryDualPools(browsedQuota?.quota ?? null, browsedChannel)
+    : null;
 
   const activeChannel = useMemo(
     () => (effectiveChannelId ? modelChannels.find((c) => c.id === effectiveChannelId) ?? null : null),
@@ -566,12 +574,21 @@ export function ModelPicker({
                 const isSelectedRail =
                   browsedTarget.kind === 'channel' && browsedTarget.channelId === ch.id;
                 const chQuota = selectChannelQuotaDisplay(quotas, ch.id, activeHost?.id);
+                const chFactoryPools =
+                  ch.wireProtocol === 'factory_subscription'
+                    ? extractFactoryDualPools(chQuota?.quota ?? null, ch)
+                    : null;
                 const budgetPct = ch.usageSummary?.budgetUsedPercent ?? null;
-                const isExhausted =
-                  Boolean(chQuota?.exhausted) || ch.usageSummary?.status === 'exhausted';
+                const isExhausted = chFactoryPools
+                  ? chFactoryPools.standard.exhausted && chFactoryPools.core.exhausted
+                  : Boolean(chQuota?.exhausted) || ch.usageSummary?.status === 'exhausted';
                 const isWarn =
                   !isExhausted &&
-                  (Boolean(chQuota?.warning) || ch.usageSummary?.status === 'warning');
+                  (chFactoryPools
+                    ? chFactoryPools.standard.exhausted ||
+                      chFactoryPools.standard.warning ||
+                      chFactoryPools.core.warning
+                    : Boolean(chQuota?.warning) || ch.usageSummary?.status === 'warning');
                 const cliInfo = activeHost?.clis?.find((c) => c.kind === ch.carrierHarness);
                 const notInstalled = Boolean(cliInfo && cliInfo.installed === false);
 
@@ -581,7 +598,11 @@ export function ModelPicker({
                     type="button"
                     role="tab"
                     aria-selected={isSelectedRail}
-                    title={`${ch.name} · 承载 CLI: ${HARNESS_SHORT[ch.carrierHarness]} · ${ch.baseUrl}`}
+                    title={
+                      chFactoryPools
+                        ? `${ch.name} · Standard 剩余 ${chFactoryPools.standard.effectiveRemainingPct}% · Droid Core 剩余 ${chFactoryPools.core.effectiveRemainingPct}%`
+                        : `${ch.name} · 承载 CLI: ${HARNESS_SHORT[ch.carrierHarness]} · ${ch.baseUrl}`
+                    }
                     className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''} ${notInstalled ? 'is-missing' : ''}`}
                     onClick={() => setBrowsedTarget({ kind: 'channel', channelId: ch.id })}
                   >
@@ -592,6 +613,16 @@ export function ModelPicker({
                       )}
                       {isExhausted ? (
                         <span className="v3-model-quota-tag mono danger">已耗尽</span>
+                      ) : chFactoryPools ? (
+                        chFactoryPools.standard.exhausted ? (
+                          <span className="v3-model-quota-tag mono warn">
+                            Core {chFactoryPools.core.effectiveRemainingPct}%
+                          </span>
+                        ) : (
+                          <span className={`v3-model-quota-tag mono ${isWarn ? 'warn' : ''}`}>
+                            剩余 {chFactoryPools.standard.effectiveRemainingPct}%
+                          </span>
+                        )
                       ) : budgetPct !== null ? (
                         <span className={`v3-model-quota-tag mono ${isWarn ? 'warn' : ''}`}>
                           {Math.max(0, Math.round(100 - budgetPct))}%
@@ -656,7 +687,70 @@ export function ModelPicker({
                 }
               }}
             />
-            {browsedChannel ? (
+            {browsedChannel && browsedIsFactorySub ? (
+            <div
+              className={`v3-model-quota-strip mono ${
+                browsedFactoryPools?.standard.exhausted && browsedFactoryPools?.core.exhausted
+                  ? 'danger'
+                  : browsedFactoryPools?.standard.exhausted ||
+                      browsedFactoryPools?.standard.warning ||
+                      browsedFactoryPools?.core.warning
+                    ? 'warn'
+                    : ''
+              }`}
+              style={{ flexDirection: 'column', alignItems: 'stretch', gap: 3 }}
+            >
+              {browsedFactoryPools ? (
+                <>
+                  {(
+                    [
+                      {
+                        label: 'Standard（Claude/GPT）',
+                        pool: browsedFactoryPools.standard,
+                      },
+                      {
+                        label: 'Droid Core（DeepSeek/Qwen）',
+                        pool: browsedFactoryPools.core,
+                      },
+                    ] as const
+                  ).map(({ label, pool }) => {
+                    const details: string[] = [];
+                    if (pool.fiveHourUsedPct !== null) {
+                      details.push(`5h 余 ${Math.max(0, Math.round(100 - pool.fiveHourUsedPct))}%`);
+                    }
+                    if (pool.weeklyUsedPct !== null) {
+                      details.push(`周余 ${Math.max(0, Math.round(100 - pool.weeklyUsedPct))}%`);
+                    }
+                    if (pool.monthlyUsedPct !== null) {
+                      details.push(`月余 ${Math.max(0, Math.round(100 - pool.monthlyUsedPct))}%`);
+                    }
+                    const resetCd = formatQuotaCountdown(pool.primaryResetAt);
+                    return (
+                      <div
+                        key={label}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 8,
+                        }}
+                      >
+                        <span>
+                          {label}：
+                          {pool.exhausted
+                            ? '已耗尽'
+                            : `剩余 ${pool.effectiveRemainingPct}%${details.length > 0 ? `（${details.join(' · ')}）` : ''}`}
+                        </span>
+                        {resetCd && resetCd !== '即将重置' && <span>{resetCd} 后重置</span>}
+                      </div>
+                    );
+                  })}
+                </>
+              ) : (
+                <span>Droid 官方订阅账号 · 点击右侧刷新同步 Standard / Droid Core 双池配额</span>
+              )}
+            </div>
+          ) : browsedChannel ? (
               onProbeChannelModels && (
                 <button
                   type="button"
@@ -692,7 +786,70 @@ export function ModelPicker({
             )}
           </div>
 
-          {browsedChannel ? (
+          {browsedChannel && browsedIsFactorySub ? (
+            <div
+              className={`v3-model-quota-strip mono ${
+                browsedFactoryPools?.standard.exhausted && browsedFactoryPools?.core.exhausted
+                  ? 'danger'
+                  : browsedFactoryPools?.standard.exhausted ||
+                      browsedFactoryPools?.standard.warning ||
+                      browsedFactoryPools?.core.warning
+                    ? 'warn'
+                    : ''
+              }`}
+              style={{ flexDirection: 'column', alignItems: 'stretch', gap: 3 }}
+            >
+              {browsedFactoryPools ? (
+                <>
+                  {(
+                    [
+                      {
+                        label: 'Standard（Claude/GPT）',
+                        pool: browsedFactoryPools.standard,
+                      },
+                      {
+                        label: 'Droid Core（DeepSeek/Qwen）',
+                        pool: browsedFactoryPools.core,
+                      },
+                    ] as const
+                  ).map(({ label, pool }) => {
+                    const details: string[] = [];
+                    if (pool.fiveHourUsedPct !== null) {
+                      details.push(`5h 余 ${Math.max(0, Math.round(100 - pool.fiveHourUsedPct))}%`);
+                    }
+                    if (pool.weeklyUsedPct !== null) {
+                      details.push(`周余 ${Math.max(0, Math.round(100 - pool.weeklyUsedPct))}%`);
+                    }
+                    if (pool.monthlyUsedPct !== null) {
+                      details.push(`月余 ${Math.max(0, Math.round(100 - pool.monthlyUsedPct))}%`);
+                    }
+                    const resetCd = formatQuotaCountdown(pool.primaryResetAt);
+                    return (
+                      <div
+                        key={label}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 8,
+                        }}
+                      >
+                        <span>
+                          {label}：
+                          {pool.exhausted
+                            ? '已耗尽'
+                            : `剩余 ${pool.effectiveRemainingPct}%${details.length > 0 ? `（${details.join(' · ')}）` : ''}`}
+                        </span>
+                        {resetCd && resetCd !== '即将重置' && <span>{resetCd} 后重置</span>}
+                      </div>
+                    );
+                  })}
+                </>
+              ) : (
+                <span>Droid 官方订阅账号 · 点击右侧刷新同步 Standard / Droid Core 双池配额</span>
+              )}
+            </div>
+          ) : browsedChannel ? (
             <div
               className={`v3-model-quota-strip v3-model-channel-strip mono ${
                 browsedQuota?.exhausted || browsedChannel.usageSummary?.status === 'exhausted'
@@ -875,7 +1032,12 @@ export function ModelPicker({
                     ? '多选模式：点击模型可勾选并行创建'
                     : '点击右侧「多选」可并行创建多模型会话'
                   : 'Shift+点击可多选并行创建独立 Worktree 会话'
-                : '跨引擎选择将通过 Portable Handoff 自动交接'}
+                : effectiveHarness === 'droid' &&
+                    browsedHarness === 'droid' &&
+                    (!browsedChannel || browsedIsFactorySub) &&
+                    (!activeChannel || activeChannel.wireProtocol === 'factory_subscription')
+                  ? '同机 Droid 多账号共享本地会话，切换将免 Handoff 原线程无损续接'
+                  : '跨引擎选择将通过 Portable Handoff 自动交接'}
             </span>
             <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
               {composerMode === 'new' && isMobileSheet && (

@@ -14,6 +14,7 @@ const (
 	ChannelWireProtocolAnthropicMessages ChannelWireProtocol = "anthropic_messages"
 	ChannelWireProtocolOpenaiResponses ChannelWireProtocol = "openai_responses"
 	ChannelWireProtocolOpenaiChatCompletions ChannelWireProtocol = "openai_chat_completions"
+	ChannelWireProtocolFactorySubscription ChannelWireProtocol = "factory_subscription"
 )
 
 var AllChannelWireProtocols = []ChannelWireProtocol{
@@ -21,6 +22,7 @@ var AllChannelWireProtocols = []ChannelWireProtocol{
 	ChannelWireProtocolAnthropicMessages,
 	ChannelWireProtocolOpenaiResponses,
 	ChannelWireProtocolOpenaiChatCompletions,
+	ChannelWireProtocolFactorySubscription,
 }
 
 type ChannelAuthMode string

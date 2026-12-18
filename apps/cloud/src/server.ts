@@ -94,6 +94,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   sessionService.onTaskTurnSettled(({ hostId }) => {
     void taskService.drainConcurrencyQueue(hostId).catch(() => {});
     quotaService.requestHostQuotaPoll(hostId, { minIntervalMs: 45_000 });
+    void channelService.pollFactorySubscriptionQuotas(undefined, { minIntervalMs: 45_000 }).catch(() => {});
   });
   externalService.setSessionService(sessionService);
   sessionService.setBeforeReattachReleasedTask(async (task) => {
@@ -101,6 +102,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   });
   externalService.setQuotaService(quotaService);
   quotaService.onRefreshRequest(() => externalService.refreshCodexQuotasFromHosts());
+  quotaService.onRefreshRequest(() => channelService.pollFactorySubscriptionQuotas());
+  void channelService.pollFactorySubscriptionQuotas().catch(() => {});
   await sessionService.reconcileZombieTasks();
   await sessionService.scheduleStartupOfflineReconcile();
   const githubService = new GithubService(dbHandle.db, hub, taskService);
@@ -108,6 +111,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   const imageService = new ImageCapabilityService(dbHandle.db, hub, sessionService, contextService);
   const workflowEngine = new WorkflowEngine(dbHandle.db, hub, taskService, sessionService, contextService, pushService);
   workflowEngine.setTeamService(teamService);
+  workflowEngine.setChannelService(channelService);
   teamService.setFallbackResolver((hostId, harness, model, channelId) =>
     workflowEngine.selectFallbackTarget(hostId, harness, model, channelId),
   );

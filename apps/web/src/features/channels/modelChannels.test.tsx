@@ -359,7 +359,7 @@ describe('Custom Model Channels Web UI & Quota Isolation', () => {
 
     const presetBtn = Array.from(
       container.querySelectorAll<HTMLButtonElement>('.v3-channel-preset-chips button'),
-    )[0]!;
+    ).find((b) => b.textContent?.includes('Anthropic'))!;
     act(() => presetBtn.click());
 
     const probeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -380,5 +380,132 @@ describe('Custom Model Channels Web UI & Quota Isolation', () => {
       root.unmount();
     });
     vi.restoreAllMocks();
+  });
+
+  it('renders Factory Droid subscription account dual-pool quotas in ModelChannelsPanel and ModelPicker', () => {
+    const droidAcc1: ModelChannelItem = {
+      id: 'ch_droid_acc1',
+      slug: 'droid-acc-1',
+      name: 'Droid 订阅账号 1',
+      enabled: true,
+      wireProtocol: 'factory_subscription',
+      carrierHarness: 'droid',
+      authMode: 'bearer',
+      baseUrl: 'https://api.factory.ai',
+      hasApiKey: true,
+      apiKeyMasked: 'fk-a••••1111',
+      customHeaderKeys: [],
+      models: [
+        { id: 'claude-opus-5-5', displayName: 'Opus 5.5', isDefault: true },
+        { id: 'deepseek-v4.1-flash-1017', displayName: 'DeepSeek V4.1 Flash 1017 (Droid Core)' },
+      ],
+      slotMapping: {},
+      budget: {},
+      maxOutputTokens: null,
+      sortOrder: 0,
+      lastProbedAt: NOW_ISO,
+      lastProbeOk: true,
+      lastProbeError: null,
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+      usageSummary: {
+        period: 'monthly',
+        sessions: 2,
+        inputTokens: 1000,
+        outputTokens: 500,
+        totalTokens: 1500,
+        estimatedCostUsd: 0,
+        budgetUsedPercent: null,
+        status: 'warning',
+        factoryPools: {
+          accountEmail: 'acc1@example.com',
+          sampledAt: NOW_ISO,
+          standard: {
+            fiveHourUsedPct: 100,
+            fiveHourResetAt: '2099-01-01T00:00:00Z',
+            weeklyUsedPct: 40,
+            weeklyResetAt: '2099-01-07T00:00:00Z',
+            monthlyUsedPct: 15,
+            monthlyResetAt: '2099-01-31T00:00:00Z',
+            effectiveUsedPct: 100,
+            effectiveRemainingPct: 0,
+            exhausted: true,
+            warning: false,
+            primaryResetAt: '2099-01-01T00:00:00Z',
+          },
+          core: {
+            fiveHourUsedPct: 0,
+            fiveHourResetAt: null,
+            weeklyUsedPct: 0,
+            weeklyResetAt: null,
+            monthlyUsedPct: 0,
+            monthlyResetAt: null,
+            effectiveUsedPct: 0,
+            effectiveRemainingPct: 100,
+            exhausted: false,
+            warning: false,
+            primaryResetAt: null,
+          },
+        },
+      },
+    };
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <ModelChannelsPanel
+          hosts={[SAMPLE_HOST]}
+          channels={[droidAcc1]}
+          onChanged={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('Standard 池 (Claude/GPT)');
+    expect(container.textContent).toContain('Droid Core 池 (DeepSeek/Qwen)');
+    expect(container.textContent).toContain('acc1@example.com');
+    expect(container.textContent).toContain('v0.4.15+');
+
+    const quickAddBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('+ 添加 Droid 订阅账号'),
+    )!;
+    act(() => quickAddBtn.click());
+    expect(container.textContent).toContain('Factory API Key (fk-...)');
+    expect(container.textContent).toContain('验证 fk-... 密钥 & 同步双池配额');
+
+    // Render ModelPicker on a Droid task browsing Droid Subscription Account 1
+    act(() => {
+      root.render(
+        <ModelPicker
+          open
+          onOpenChange={vi.fn()}
+          composerMode="task"
+          activeHost={SAMPLE_HOST}
+          modelCatalogs={[]}
+          modelChannels={[droidAcc1]}
+          quotas={[]}
+          effectiveHarness="droid"
+          effectiveChannelId={droidAcc1.id}
+          effectiveModel="deepseek-v4.1-flash-1017"
+          effectiveEffort="high"
+          pendingCrossHarness={false}
+          parallelChoices={[]}
+          onChangeParallelChoices={vi.fn()}
+          onSelectModel={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('Core 100%');
+    expect(container.textContent).toContain('Standard（Claude/GPT）');
+    expect(container.textContent).toContain('Droid Core（DeepSeek/Qwen）');
+    expect(container.textContent).toContain('免 Handoff 原线程无损续接');
+
+    act(() => {
+      root.unmount();
+    });
   });
 });

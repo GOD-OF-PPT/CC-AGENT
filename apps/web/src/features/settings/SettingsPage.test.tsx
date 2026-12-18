@@ -73,7 +73,7 @@ describe('SettingsPage host upgrade command button', () => {
     const root = createRoot(container);
 
     const stoppedHost = {
-      ...makeHost('0.4.14'),
+      ...makeHost('0.4.15'),
       id: 'hst_mac_stopped',
       name: 'MAC-DEV',
       os: 'darwin',
@@ -85,7 +85,7 @@ describe('SettingsPage host upgrade command button', () => {
       root.render(
         <SettingsPage
           user={MOCK_USER}
-          hosts={[makeHost('0.4.13'), makeHost('0.4.14'), stoppedHost]}
+          hosts={[makeHost('0.4.13'), makeHost('0.4.15'), stoppedHost]}
           onRefreshHosts={vi.fn(async () => {})}
           onUserUpdated={vi.fn()}
         />,
@@ -98,9 +98,9 @@ describe('SettingsPage host upgrade command button', () => {
     // Older v0.4.13 host shows prominent upgrade banner with one-click copy command
     expect(cards[0]!.querySelector('.cc-host-upgrade-banner')).toBeTruthy();
     expect(cards[0]!.textContent).toContain('复制一键升级命令');
-    expect(cards[0]!.textContent).toContain('v0.4.14');
+    expect(cards[0]!.textContent).toContain('v0.4.15');
 
-    // Already-latest v0.4.14 online host hides banner, keeps copy upgrade + explicit 停止连接 action
+    // Already-latest v0.4.15 online host hides banner, keeps copy upgrade + explicit 停止连接 action
     expect(cards[1]!.querySelector('.cc-host-upgrade-banner')).toBeNull();
     expect(cards[1]!.querySelector('.cc-host-card-actions')?.textContent).toContain('复制升级命令');
     expect(cards[1]!.querySelector('.cc-host-card-actions')?.textContent).toContain('停止连接');

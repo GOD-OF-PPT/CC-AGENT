@@ -136,6 +136,9 @@ func Probe(ctx context.Context, cmd protocol.ChannelProbeCommand) protocol.Chann
 	}()
 
 	base := strings.TrimSpace(cmd.BaseUrl)
+	if cmd.WireProtocol == protocol.ChannelWireProtocolFactorySubscription {
+		return probeFactorySubscription(ctx, start, cmd)
+	}
 	if base == "" {
 		return protocol.ChannelProbeReportPayload{
 			Ok:               false,
@@ -322,6 +325,193 @@ func runMinimalInferenceProbe(
 		preview = preview[:160] + "..."
 	}
 	return true, preview, ""
+}
+
+func probeFactorySubscription(
+	ctx context.Context,
+	start time.Time,
+	cmd protocol.ChannelProbeCommand,
+) protocol.ChannelProbeReportPayload {
+	apiKey := strings.TrimSpace(cmd.ApiKey)
+	if apiKey == "" {
+		return protocol.ChannelProbeReportPayload{
+			Ok:               false,
+			LatencyMs:        time.Since(start).Milliseconds(),
+			DiscoveredModels: []protocol.ModelCatalogEntry{},
+			Error:            "请填写 Factory API Key (fk-...)",
+		}
+	}
+	base := strings.TrimRight(strings.TrimSpace(cmd.BaseUrl), "/")
+	if base == "" {
+		base = "https://api.factory.ai"
+	}
+	base = strings.TrimSuffix(base, "/v1")
+
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/api/billing/limits", nil)
+	if err != nil {
+		return protocol.ChannelProbeReportPayload{
+			Ok:                false,
+			LatencyMs:         time.Since(start).Milliseconds(),
+			DiscoveredModels:  []protocol.ModelCatalogEntry{},
+			NormalizedBaseUrl: base,
+			Error:             redact.String(err.Error()),
+		}
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	httpReq.Header.Set("Accept", "application/json")
+
+	client := &http.Client{Timeout: 12 * time.Second}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return protocol.ChannelProbeReportPayload{
+			Ok:                false,
+			LatencyMs:         time.Since(start).Milliseconds(),
+			DiscoveredModels:  []protocol.ModelCatalogEntry{},
+			NormalizedBaseUrl: base,
+			Error:             redact.String(err.Error()),
+		}
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return protocol.ChannelProbeReportPayload{
+			Ok:                false,
+			LatencyMs:         time.Since(start).Milliseconds(),
+			DiscoveredModels:  []protocol.ModelCatalogEntry{},
+			NormalizedBaseUrl: base,
+			Error:             redact.String(fmt.Sprintf("Factory 订阅密钥鉴权失败 (HTTP %d): %s", resp.StatusCode, compactProbeErrorBody(raw))),
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return protocol.ChannelProbeReportPayload{
+			Ok:                false,
+			LatencyMs:         time.Since(start).Milliseconds(),
+			DiscoveredModels:  []protocol.ModelCatalogEntry{},
+			NormalizedBaseUrl: base,
+			Error:             redact.String(fmt.Sprintf("Factory 配额接口请求失败 (HTTP %d): %s", resp.StatusCode, compactProbeErrorBody(raw))),
+		}
+	}
+
+	var limits struct {
+		Limits struct {
+			Standard *struct {
+				FiveHour *struct {
+					UsedPercent float64 `json:"usedPercent"`
+					WindowEnd   string  `json:"windowEnd"`
+				} `json:"fiveHour"`
+				Weekly *struct {
+					UsedPercent float64 `json:"usedPercent"`
+					WindowEnd   string  `json:"windowEnd"`
+				} `json:"weekly"`
+				Monthly *struct {
+					UsedPercent float64 `json:"usedPercent"`
+					WindowEnd   string  `json:"windowEnd"`
+				} `json:"monthly"`
+			} `json:"standard"`
+			Core *struct {
+				FiveHour *struct {
+					UsedPercent float64 `json:"usedPercent"`
+					WindowEnd   string  `json:"windowEnd"`
+				} `json:"fiveHour"`
+				Weekly *struct {
+					UsedPercent float64 `json:"usedPercent"`
+					WindowEnd   string  `json:"windowEnd"`
+				} `json:"weekly"`
+				Monthly *struct {
+					UsedPercent float64 `json:"usedPercent"`
+					WindowEnd   string  `json:"windowEnd"`
+				} `json:"monthly"`
+			} `json:"core"`
+		} `json:"limits"`
+	}
+	now := time.Now().UTC()
+	calcRem := func(vals []struct {
+		used float64
+		end  string
+	}) int {
+		maxUsed := 0.0
+		for _, v := range vals {
+			if end := strings.TrimSpace(v.end); end != "" {
+				if ts, err := time.Parse(time.RFC3339, end); err == nil && !ts.After(now) {
+					continue
+				}
+			}
+			if v.used > maxUsed {
+				maxUsed = v.used
+			}
+		}
+		if maxUsed >= 100 {
+			return 0
+		}
+		if maxUsed <= 0 {
+			return 100
+		}
+		return int(100 - maxUsed + 0.5)
+	}
+
+	preview := "Factory 订阅密钥有效"
+	if json.Unmarshal(raw, &limits) == nil {
+		stdVals := make([]struct {
+			used float64
+			end  string
+		}, 0, 3)
+		if s := limits.Limits.Standard; s != nil {
+			if s.FiveHour != nil {
+				stdVals = append(stdVals, struct {
+					used float64
+					end  string
+				}{s.FiveHour.UsedPercent, s.FiveHour.WindowEnd})
+			}
+			if s.Weekly != nil {
+				stdVals = append(stdVals, struct {
+					used float64
+					end  string
+				}{s.Weekly.UsedPercent, s.Weekly.WindowEnd})
+			}
+			if s.Monthly != nil {
+				stdVals = append(stdVals, struct {
+					used float64
+					end  string
+				}{s.Monthly.UsedPercent, s.Monthly.WindowEnd})
+			}
+		}
+		coreVals := make([]struct {
+			used float64
+			end  string
+		}, 0, 3)
+		if c := limits.Limits.Core; c != nil {
+			if c.FiveHour != nil {
+				coreVals = append(coreVals, struct {
+					used float64
+					end  string
+				}{c.FiveHour.UsedPercent, c.FiveHour.WindowEnd})
+			}
+			if c.Weekly != nil {
+				coreVals = append(coreVals, struct {
+					used float64
+					end  string
+				}{c.Weekly.UsedPercent, c.Weekly.WindowEnd})
+			}
+			if c.Monthly != nil {
+				coreVals = append(coreVals, struct {
+					used float64
+					end  string
+				}{c.Monthly.UsedPercent, c.Monthly.WindowEnd})
+			}
+		}
+		preview = fmt.Sprintf("Standard 剩余 %d%% · Droid Core 剩余 %d%%", calcRem(stdVals), calcRem(coreVals))
+	}
+
+	return protocol.ChannelProbeReportPayload{
+		Ok:                true,
+		LatencyMs:         time.Since(start).Milliseconds(),
+		DiscoveredModels:  []protocol.ModelCatalogEntry{},
+		InferenceOk:       true,
+		InferencePreview:  preview,
+		NormalizedBaseUrl: base,
+	}
 }
 
 func compactProbeErrorBody(raw []byte) string {
