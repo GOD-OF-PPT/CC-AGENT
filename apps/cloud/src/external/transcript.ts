@@ -6,7 +6,7 @@ import type {
   ToolQuestionOption,
 } from '@cc-agent/protocol';
 
-export const TRANSCRIPT_PARSER_VERSION = 7;
+export const TRANSCRIPT_PARSER_VERSION = 8;
 
 export interface ExternalPreviewImage {
   mimeType: string;
@@ -1934,6 +1934,48 @@ export function parseExternalTranscript(
     }
   };
 
+  const pendingAgyToolCallIds: string[] = [];
+
+  const extractAntigravityModelAndEffort = (rawModel: string) => {
+    const trimmed = rawModel.trim();
+    if (!trimmed) return;
+    const effortMatch = trimmed.match(/^(.*?)-(off|none|minimal|low|medium|high|xhigh|max)$/i);
+    if (effortMatch && effortMatch[1]) {
+      contextMeta.detectedModel = effortMatch[1].trim();
+      contextMeta.detectedEffort = effortMatch[2]!.toLowerCase();
+    } else {
+      contextMeta.detectedModel = trimmed;
+    }
+  };
+
+  const extractAntigravityUserPrompt = (rawContent: string): string => {
+    const wsMatch = rawContent.match(/Active Workspaces:\s*\r?\n-\s+([^\r\n]+)/);
+    if (wsMatch?.[1]?.trim()) {
+      setCwd(wsMatch[1].trim());
+    }
+    const settingsMatch = rawContent.match(
+      /<USER_SETTINGS_CHANGE>[\s\S]*?Model Selection`?\s+from\s+[^\n]+?\s+to\s+([^\n.(]+?)(?:\s*\((Low|Medium|High|XHigh|Max)\))?(?:\.|\r?\n|<)/i,
+    );
+    if (settingsMatch?.[1]?.trim() && !contextMeta.detectedModel) {
+      contextMeta.detectedModel = settingsMatch[1].trim();
+      if (settingsMatch[2]?.trim() && !contextMeta.detectedEffort) {
+        contextMeta.detectedEffort = settingsMatch[2].trim().toLowerCase();
+      }
+    }
+    const reqMatch = rawContent.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+    if (reqMatch && reqMatch[1]) {
+      return redactSecrets(reqMatch[1].trim());
+    }
+    const stripped = rawContent
+      .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/g, '')
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
+      .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
+      .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, '')
+      .replace(/<identity>[\s\S]*?<\/user_information>/g, '')
+      .trim();
+    return redactSecrets(stripped);
+  };
+
   const processRecord = (obj: Record<string, unknown>) => {
     if (typeof obj.cwd === 'string') setCwd(obj.cwd);
     const ts =
@@ -1941,12 +1983,86 @@ export function parseExternalTranscript(
         ? obj.timestamp
         : typeof obj.createdAt === 'string'
           ? obj.createdAt
-          : typeof obj.time === 'number' && Number.isFinite(obj.time) && obj.time > 0
-            ? new Date(obj.time > 1e12 ? obj.time : obj.time * 1000).toISOString()
-            : typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt) && obj.createdAt > 0
-              ? new Date(obj.createdAt > 1e12 ? obj.createdAt : obj.createdAt * 1000).toISOString()
-              : undefined;
+          : typeof obj.created_at === 'string'
+            ? obj.created_at
+            : typeof obj.time === 'number' && Number.isFinite(obj.time) && obj.time > 0
+              ? new Date(obj.time > 1e12 ? obj.time : obj.time * 1000).toISOString()
+              : typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt) && obj.createdAt > 0
+                ? new Date(obj.createdAt > 1e12 ? obj.createdAt : obj.createdAt * 1000).toISOString()
+                : undefined;
     const type = typeof obj.type === 'string' ? obj.type : '';
+
+    // Antigravity Desktop / IDE brain transcript.jsonl step format
+    if (typeof obj.step_index === 'number' && typeof obj.source === 'string' && type) {
+      const src = obj.source;
+      if (src === 'SYSTEM') {
+        if (typeof obj.content === 'string') {
+          const wsMatch = obj.content.match(/Active Workspaces:\s*\r?\n-\s+([^\r\n]+)/);
+          if (wsMatch?.[1]?.trim()) setCwd(wsMatch[1].trim());
+        }
+        return;
+      }
+      if (src === 'USER_EXPLICIT' && type === 'USER_INPUT') {
+        pendingAgyToolCallIds.length = 0;
+        const rawContent = typeof obj.content === 'string' ? obj.content : '';
+        const cleanUser = extractAntigravityUserPrompt(rawContent);
+        if (cleanUser) {
+          pushDialogue('user', cleanUser, ts);
+          if (!inferredTitle) {
+            const cand = cleanTitleCandidate(cleanUser);
+            if (cand) inferredTitle = cand;
+          }
+        }
+        return;
+      }
+      if (
+        src === 'MODEL' &&
+        (type === 'PLANNER_RESPONSE' || type === 'MODEL_RESPONSE' || type === 'ASSISTANT_RESPONSE')
+      ) {
+        if (typeof obj.model === 'string' && obj.model.trim()) {
+          extractAntigravityModelAndEffort(obj.model);
+        }
+        if (typeof obj.thinking === 'string' && obj.thinking.trim()) {
+          const redactedThinking = redactSecrets(obj.thinking.trim());
+          messages.push({
+            role: 'reasoning',
+            text:
+              redactedThinking.length > 16_000
+                ? `${redactedThinking.slice(0, 16_000)}\n…(已截断)`
+                : redactedThinking,
+            timestamp: ts,
+          });
+        }
+        if (Array.isArray(obj.tool_calls)) {
+          obj.tool_calls.forEach((rawTc, idx) => {
+            if (!rawTc || typeof rawTc !== 'object' || Array.isArray(rawTc)) return;
+            const tc = rawTc as Record<string, unknown>;
+            const toolName = typeof tc.name === 'string' && tc.name.trim() ? tc.name.trim() : 'tool';
+            const callId = `agy_${obj.step_index}_${idx}`;
+            pushToolCall(buildToolMeta(toolName, tc.args ?? tc.arguments, callId), ts);
+            pendingAgyToolCallIds.push(callId);
+          });
+        }
+        if (typeof obj.content === 'string' && obj.content.trim()) {
+          const cleanAssistant = sanitizeDialogueBlock(obj.content, contextMeta, setCwd) || redactSecrets(obj.content.trim());
+          if (cleanAssistant) {
+            pushDialogue('assistant', cleanAssistant, ts);
+          }
+        }
+        return;
+      }
+      if (src === 'MODEL' && type === 'GENERIC') {
+        const matchedCallId = pendingAgyToolCallIds.shift();
+        if (matchedCallId && typeof obj.content === 'string' && obj.content.trim()) {
+          const rawOut = redactSecrets(obj.content.trim());
+          const cleaned = cleanToolOutputPreview(rawOut);
+          const preview = cleaned.length > 600 ? `${cleaned.slice(0, 600)}…` : cleaned;
+          attachToolResult(matchedCallId, preview, false, rawOut);
+        }
+        return;
+      }
+      return;
+    }
 
     // DeepSeek Harness (dsh) SessionEvent JSONL format
     if (type === 'session' && typeof obj.version === 'number' && typeof obj.id === 'string') {
@@ -2810,6 +2926,10 @@ export function inspectTranscriptLiveState(
   let dshSeenLifecycle = false;
   let dshInTurn = false;
 
+  // Antigravity IDE step lifecycle tracking
+  let agySeenSteps = false;
+  let agyInTurn = false;
+
   // Claude / Droid turn lifecycle tracking
   let openToolCalls = 0;
   let lastTerminalState: 'unknown' | 'active' | 'done' = 'unknown';
@@ -2909,6 +3029,35 @@ export function inspectTranscriptLiveState(
       continue;
     }
 
+    if (harness === 'antigravity' || (typeof obj.step_index === 'number' && typeof obj.source === 'string')) {
+      const src = typeof obj.source === 'string' ? obj.source : '';
+      if (src === 'USER_EXPLICIT' && type === 'USER_INPUT') {
+        agySeenSteps = true;
+        hasDialogueMessages = true;
+        agyInTurn = true;
+      } else if (
+        src === 'MODEL' &&
+        (type === 'PLANNER_RESPONSE' || type === 'MODEL_RESPONSE' || type === 'ASSISTANT_RESPONSE')
+      ) {
+        agySeenSteps = true;
+        const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
+        const hasContent = typeof obj.content === 'string' && obj.content.trim().length > 0;
+        if (hasTools || hasContent) {
+          hasDialogueMessages = true;
+        }
+        const statusStr = typeof obj.status === 'string' ? obj.status.toUpperCase() : '';
+        if (hasTools || (statusStr && statusStr !== 'DONE')) {
+          agyInTurn = true;
+        } else if (hasContent) {
+          agyInTurn = false;
+        }
+      } else if (src === 'MODEL' && type === 'GENERIC') {
+        agySeenSteps = true;
+        agyInTurn = true;
+      }
+      continue;
+    }
+
     // Claude / Droid / generic JSONL
     if (type === 'result' || type === 'turn_complete' || type === 'session_end') {
       lastTerminalState = 'done';
@@ -2975,6 +3124,9 @@ export function inspectTranscriptLiveState(
     } else if (latestEventMs > 0) {
       turnInProgress = nowMs - latestEventMs < GENERIC_FALLBACK_ACTIVE_WINDOW_MS;
     }
+  } else if (harness === 'antigravity' && agySeenSteps) {
+    turnInProgress =
+      agyInTurn && (latestEventMs === 0 || nowMs - latestEventMs < 15 * 60 * 1000);
   } else if (lastTerminalState === 'done') {
     turnInProgress = false;
   } else if (latestEventMs > 0) {

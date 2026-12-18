@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -561,7 +562,343 @@ var (
 	}
 	listAGYConversationsFn      = fetchAGYConversationsList
 	listAGYConversationsCustom  = false
+
+	agyDesktopCacheMu sync.Mutex
+	agyDesktopCache   struct {
+		dbPath      string
+		fingerprint string
+		fetchedAt   time.Time
+		hasRunning  bool
+		ok          bool
+		rows        []agyDesktopSummaryRow
+	}
+	agyUserReqRe      = regexp.MustCompile(`(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>`)
+	agyActiveWsRe     = regexp.MustCompile(`(?m)Active Workspaces:\s*\r?\n-\s+([^\r\n]+)`)
 )
+
+type agyDesktopSummaryRow struct {
+	ConversationID   string `json:"conversation_id"`
+	Title            string `json:"title"`
+	StepCount        int    `json:"step_count"`
+	LastModifiedTime string `json:"last_modified_time"`
+	WorkspaceURIs    string `json:"workspace_uris"`
+	Status           string `json:"status"`
+	NotFullyIdle     int    `json:"not_fully_idle"`
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func fileURIToLocalPath(rawURI string) string {
+	trimmed := strings.TrimSpace(rawURI)
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		return filepath.Clean(trimmed)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		rawPath := strings.TrimPrefix(trimmed, "file://")
+		if unesc, uerr := url.PathUnescape(rawPath); uerr == nil {
+			rawPath = unesc
+		}
+		return filepath.Clean(rawPath)
+	}
+	p := u.Path
+	if unesc, uerr := url.PathUnescape(p); uerr == nil {
+		p = unesc
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		p = "//" + u.Host + p
+	}
+	if len(p) >= 3 && p[0] == '/' && isASCIIAlpha(p[1]) && p[2] == ':' {
+		p = p[1:]
+		return strings.ReplaceAll(p, "/", `\`)
+	}
+	if p == "" {
+		return ""
+	}
+	return filepath.Clean(p)
+}
+
+func firstWorkspacePathFromURIsJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var uris []string
+	if json.Unmarshal([]byte(trimmed), &uris) == nil {
+		for _, uri := range uris {
+			if p := fileURIToLocalPath(uri); p != "" {
+				return p
+			}
+		}
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		return fileURIToLocalPath(trimmed)
+	}
+	return ""
+}
+
+func parseAntigravitySummaryTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	}
+	for _, layout := range layouts {
+		if ts, err := time.Parse(layout, s); err == nil {
+			return ts.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func resolveSQLite3Binary() string {
+	if p, err := exec.LookPath("sqlite3"); err == nil && p != "" {
+		return p
+	}
+	for _, cand := range []string{"/usr/bin/sqlite3", "/opt/homebrew/bin/sqlite3", "/usr/local/bin/sqlite3"} {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func computeAntigravitySummariesFingerprint(dbPath string) string {
+	var b strings.Builder
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if st, err := os.Stat(p); err == nil {
+			fmt.Fprintf(&b, "%s:%d:%d;", filepath.Base(p), st.Size(), st.ModTime().UnixNano())
+		}
+	}
+	return b.String()
+}
+
+func loadAntigravityDesktopSummariesCached(dbPath string, now time.Time) ([]agyDesktopSummaryRow, bool) {
+	fp := computeAntigravitySummariesFingerprint(dbPath)
+	if fp == "" {
+		return nil, false
+	}
+	agyDesktopCacheMu.Lock()
+	if agyDesktopCache.ok && agyDesktopCache.dbPath == dbPath && agyDesktopCache.fingerprint == fp {
+		ttl := 60 * time.Second
+		if agyDesktopCache.hasRunning {
+			ttl = 5 * time.Second
+		}
+		if now.Sub(agyDesktopCache.fetchedAt) < ttl {
+			rows := agyDesktopCache.rows
+			agyDesktopCacheMu.Unlock()
+			return rows, true
+		}
+	}
+	agyDesktopCacheMu.Unlock()
+
+	sqliteBin := resolveSQLite3Binary()
+	if sqliteBin == "" {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	const query = `SELECT conversation_id, title, step_count, last_modified_time, workspace_uris, status, not_fully_idle FROM conversation_summaries WHERE parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0 AND step_count > 0 ORDER BY last_modified_time DESC;`
+	cmd := exec.CommandContext(ctx, sqliteBin, "-json", dbPath, query)
+	cmd.Env = rpc.DefaultEnv()
+	raw, err := cmd.Output()
+	if err != nil {
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	var rows []agyDesktopSummaryRow
+	if len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, &rows); err != nil {
+			return nil, false
+		}
+	}
+	hasRunning := false
+	for _, r := range rows {
+		if isAntigravityRunningStatus(r.Status) || strings.Contains(strings.ToUpper(r.Status), "RUNNING") || r.NotFullyIdle != 0 {
+			hasRunning = true
+			break
+		}
+	}
+	agyDesktopCacheMu.Lock()
+	agyDesktopCache.dbPath = dbPath
+	agyDesktopCache.fingerprint = fp
+	agyDesktopCache.fetchedAt = now
+	agyDesktopCache.hasRunning = hasRunning
+	agyDesktopCache.ok = true
+	agyDesktopCache.rows = rows
+	agyDesktopCacheMu.Unlock()
+	return rows, true
+}
+
+func peekAntigravityBrainTranscriptMeta(transcriptPath string) (title, cwd string, isUserChat bool) {
+	f, err := os.Open(transcriptPath)
+	if err != nil {
+		return "", "", false
+	}
+	defer f.Close()
+	br := bufio.NewReaderSize(f, 64*1024)
+	for i := 0; i < 12; i++ {
+		line, rerr := br.ReadBytes('\n')
+		if len(line) > 0 {
+			var step struct {
+				Source  string `json:"source"`
+				Type    string `json:"type"`
+				Content string `json:"content"`
+			}
+			if json.Unmarshal(line, &step) == nil {
+				if step.Source == "USER_EXPLICIT" && step.Type == "USER_INPUT" {
+					isUserChat = true
+					if title == "" {
+						if m := agyUserReqRe.FindStringSubmatch(step.Content); len(m) == 2 {
+							title = cleanTitleLine(m[1])
+						}
+					}
+				}
+				if cwd == "" && step.Content != "" {
+					if m := agyActiveWsRe.FindStringSubmatch(step.Content); len(m) == 2 {
+						cand := strings.TrimSpace(m[1])
+						if cand != "" {
+							cwd = filepath.Clean(cand)
+						}
+					}
+				}
+			}
+		}
+		if rerr != nil || (isUserChat && title != "" && cwd != "") {
+			break
+		}
+	}
+	return title, cwd, isUserChat
+}
+
+func scanAntigravityDesktop(home string, now time.Time) []protocol.ExternalSessionSummary {
+	appDir := filepath.Join(home, ".gemini", "antigravity")
+	if _, err := os.Stat(appDir); err != nil {
+		return nil
+	}
+
+	dbPath := filepath.Join(appDir, "conversation_summaries.db")
+	if rows, ok := loadAntigravityDesktopSummariesCached(dbPath, now); ok {
+		out := make([]protocol.ExternalSessionSummary, 0, len(rows))
+		for _, r := range rows {
+			extID := strings.TrimSpace(r.ConversationID)
+			if extID == "" {
+				continue
+			}
+			cwd := firstWorkspacePathFromURIsJSON(r.WorkspaceURIs)
+			transcriptPath := filepath.Join(appDir, "brain", extID, ".system_generated", "logs", "transcript.jsonl")
+			filePath := ""
+			var fileMod time.Time
+			if st, serr := os.Stat(transcriptPath); serr == nil && !st.IsDir() {
+				filePath = transcriptPath
+				fileMod = st.ModTime().UTC()
+			} else {
+				convDB := filepath.Join(appDir, "conversations", extID+".db")
+				if st, serr := os.Stat(convDB); serr == nil && !st.IsDir() {
+					filePath = convDB
+					fileMod = st.ModTime().UTC()
+				}
+			}
+
+			running := isAntigravityRunningStatus(r.Status) ||
+				strings.Contains(strings.ToUpper(r.Status), "RUNNING") ||
+				r.NotFullyIdle != 0
+			title := strings.TrimSpace(r.Title)
+			if isAntigravityUntitled(title) && strings.HasSuffix(filePath, ".jsonl") {
+				if peekTitle, peekCwd, _ := peekAntigravityBrainTranscriptMeta(filePath); peekTitle != "" {
+					title = peekTitle
+					if cwd == "" && peekCwd != "" {
+						cwd = peekCwd
+					}
+				}
+			}
+			if isAntigravityUntitled(title) {
+				if !running && cwd == "" {
+					continue
+				}
+				title = "Antigravity Conversation " + shortID(extID)
+			} else {
+				title = truncate(redact.String(title), 120)
+			}
+
+			updatedAt, hasTS := parseAntigravitySummaryTimestamp(r.LastModifiedTime)
+			if !hasTS {
+				updatedAt = fileMod
+			} else if !fileMod.IsZero() && fileMod.After(updatedAt) {
+				updatedAt = fileMod
+			}
+			if updatedAt.IsZero() {
+				updatedAt = now.UTC()
+			}
+
+			out = append(out, protocol.ExternalSessionSummary{
+				Harness:       protocol.HarnessKindAntigravity,
+				ExternalId:    extID,
+				Title:         title,
+				Cwd:           cwd,
+				UpdatedAt:     updatedAt.UTC().Format(time.RFC3339),
+				ActiveWriting: running,
+				FilePath:      filePath,
+			})
+		}
+		return out
+	}
+
+	// Pure-Go fallback when sqlite3 CLI or conversation_summaries.db is unavailable.
+	brainDir := filepath.Join(appDir, "brain")
+	entries, err := os.ReadDir(brainDir)
+	if err != nil {
+		return nil
+	}
+	var out []protocol.ExternalSessionSummary
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		extID := strings.TrimSpace(entry.Name())
+		if extID == "" || strings.HasPrefix(extID, ".") {
+			continue
+		}
+		transcriptPath := filepath.Join(brainDir, extID, ".system_generated", "logs", "transcript.jsonl")
+		st, serr := os.Stat(transcriptPath)
+		if serr != nil || st.IsDir() || st.Size() == 0 {
+			continue
+		}
+		title, cwd, isUserChat := peekAntigravityBrainTranscriptMeta(transcriptPath)
+		if !isUserChat {
+			continue
+		}
+		if title == "" {
+			title = "Antigravity Conversation " + shortID(extID)
+		} else {
+			title = truncate(redact.String(title), 120)
+		}
+		mod := st.ModTime().UTC()
+		out = append(out, protocol.ExternalSessionSummary{
+			Harness:       protocol.HarnessKindAntigravity,
+			ExternalId:    extID,
+			Title:         title,
+			Cwd:           cwd,
+			UpdatedAt:     mod.Format(time.RFC3339),
+			ActiveWriting: now.Sub(mod) < activeWriteWindow,
+			FilePath:      transcriptPath,
+		})
+	}
+	return out
+}
 
 func isAntigravitySidecarName(name string) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
@@ -679,10 +1016,22 @@ func loadAGYConversationsCached(home, fingerprint string, now time.Time) (map[st
 }
 
 func scanAntigravity(home string, now time.Time) []protocol.ExternalSessionSummary {
+	var out []protocol.ExternalSessionSummary
+	seen := make(map[string]bool)
+
+	for _, item := range scanAntigravityDesktop(home, now) {
+		key := strings.ToLower(strings.TrimSpace(item.ExternalId))
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, item)
+	}
+
 	root := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil
+		return out
 	}
 
 	type convEntry struct {
@@ -713,7 +1062,7 @@ func scanAntigravity(home string, now time.Time) []protocol.ExternalSessionSumma
 		candidates = append(candidates, convEntry{name: name, info: info})
 	}
 	if len(candidates) == 0 {
-		return nil
+		return out
 	}
 
 	var agyMeta map[string]agyConversationMeta
@@ -722,8 +1071,6 @@ func scanAntigravity(home string, now time.Time) []protocol.ExternalSessionSumma
 		agyMeta, agyMetaOK = loadAGYConversationsCached(home, fpBuilder.String(), now)
 	}
 
-	var out []protocol.ExternalSessionSummary
-	seen := make(map[string]bool, len(candidates))
 	for _, cand := range candidates {
 		extID := strings.TrimSuffix(cand.name, filepath.Ext(cand.name))
 		if extID == "" {
@@ -1013,17 +1360,25 @@ func locateTranscriptPath(home string, harness protocol.HarnessKind, externalID 
 		})
 		return found
 	case protocol.HarnessKindAntigravity:
-		root := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			return ""
+		brainTranscript := filepath.Join(home, ".gemini", "antigravity", "brain", externalID, ".system_generated", "logs", "transcript.jsonl")
+		if st, err := os.Stat(brainTranscript); err == nil && !st.IsDir() {
+			return brainTranscript
 		}
-		for _, e := range entries {
-			if e.IsDir() || isAntigravitySidecarName(e.Name()) {
+		for _, root := range []string{
+			filepath.Join(home, ".gemini", "antigravity-cli", "conversations"),
+			filepath.Join(home, ".gemini", "antigravity", "conversations"),
+		} {
+			entries, err := os.ReadDir(root)
+			if err != nil {
 				continue
 			}
-			if strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())) == externalID || strings.Contains(e.Name(), externalID) {
-				return filepath.Join(root, e.Name())
+			for _, e := range entries {
+				if e.IsDir() || isAntigravitySidecarName(e.Name()) {
+					continue
+				}
+				if strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())) == externalID || strings.Contains(e.Name(), externalID) {
+					return filepath.Join(root, e.Name())
+				}
 			}
 		}
 	case protocol.HarnessKindDsh:
@@ -1044,6 +1399,8 @@ func ReadTranscript(cmd protocol.ExternalReadCommand) (map[string]any, error) {
 		filepath.Join(home, ".claude", "projects"),
 		filepath.Join(home, ".factory", "sessions"),
 		filepath.Join(home, ".gemini", "antigravity-cli", "conversations"),
+		filepath.Join(home, ".gemini", "antigravity", "brain"),
+		filepath.Join(home, ".gemini", "antigravity", "conversations"),
 		resolveDshSessionsRoot(home),
 	}
 

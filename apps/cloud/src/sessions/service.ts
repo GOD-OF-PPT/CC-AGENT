@@ -1675,6 +1675,7 @@ export class SessionService {
       }
 
       if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role)) {
+        const nextTaskStatus = prompt ? 'running' : 'review';
         await this.db
           .update(tasks)
           .set({
@@ -1685,10 +1686,21 @@ export class SessionService {
             permissionLevel,
             ...(opts.collaborationMode ? { collaborationMode: opts.collaborationMode } : {}),
             stagedSwitchJson: null,
-            status: prompt ? 'running' : 'review',
+            status: nextTaskStatus,
             updatedAt: new Date(),
           })
           .where(eq(tasks.id, task.id));
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', {
+            taskId: task.id,
+            sessionId,
+            status: nextTaskStatus,
+            harness,
+            channelId,
+            model: effectiveModel,
+            effort,
+          }),
+        );
       }
     } catch (err) {
       await this.db
@@ -5426,15 +5438,15 @@ export class SessionService {
                 .set({ status: 'review', updatedAt: new Date() })
                 .where(eq(tasks.id, env.taskId));
             }
+            this.hub.broadcastToClients(
+              createWSFrame('task.updated', {
+                taskId: env.taskId,
+                sessionId: env.sessionId,
+                sessionStatus: 'released',
+                releaseReason,
+              }),
+            );
           }
-          this.hub.broadcastToClients(
-            createWSFrame('task.updated', {
-              taskId: env.taskId,
-              sessionId: env.sessionId,
-              sessionStatus: 'released',
-              releaseReason,
-            }),
-          );
         }
       }
 

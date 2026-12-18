@@ -587,3 +587,81 @@ func TestReadTranscriptRecoversLatestTurnContextOutsideTailAndHead(t *testing.T)
 		t.Fatalf("expected backward turn_context rescue to append latest xhigh turn_context to headContent, got len=%d tail=%q", len(headContent), headContent[max(0, len(headContent)-300):])
 	}
 }
+
+func TestFileURIToLocalPath(t *testing.T) {
+	if got := fileURIToLocalPath("file:///Users/gordon/githome/CC-AGENT"); got != filepath.Clean("/Users/gordon/githome/CC-AGENT") {
+		t.Fatalf("unexpected unix path: %q", got)
+	}
+	if got := fileURIToLocalPath("file:///E:/githome/tuilan-code-recall-poc"); got != `E:\githome\tuilan-code-recall-poc` {
+		t.Fatalf("unexpected windows drive path: %q", got)
+	}
+	if got := firstWorkspacePathFromURIsJSON(`["file:///Users/gordon/githome/CC-AGENT"]`); got != filepath.Clean("/Users/gordon/githome/CC-AGENT") {
+		t.Fatalf("unexpected json array workspace path: %q", got)
+	}
+}
+
+func TestScanAntigravityDesktopBrainAndReadTranscript(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CC_SCAN_HOME", home)
+
+	convID := "151aac0f-f034-40f9-beff-69ede11f7a9e"
+	subID := "1e12165a-73e4-4659-a359-8386fe803f3a"
+	logDir := filepath.Join(home, ".gemini", "antigravity", "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcriptPath := filepath.Join(logDir, "transcript.jsonl")
+	transcript := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T08:44:56Z","content":"<USER_REQUEST>\n帮我检查 MAC-DEV 列表\n</USER_REQUEST>\nActive Workspaces:\n- /Users/gordon/githome/CC-AGENT"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T08:45:01Z","model":"gemini-4-carbon-high","content":"已定位问题"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(transcript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subagent transcript (no USER_EXPLICIT USER_INPUT) must be excluded in fallback scan
+	subDir := filepath.Join(home, ".gemini", "antigravity", "brain", subID, ".system_generated", "logs")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "transcript.jsonl"), []byte(`{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"subagent"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	items := ScanAll()
+	var hit *protocol.ExternalSessionSummary
+	for i := range items {
+		if items[i].Harness == protocol.HarnessKindAntigravity && items[i].ExternalId == convID {
+			hit = &items[i]
+		}
+		if items[i].ExternalId == subID {
+			t.Fatalf("expected subagent conversation %s to be excluded", subID)
+		}
+	}
+	if hit == nil {
+		t.Fatalf("expected Antigravity desktop conversation %s to be discovered, got %+v", convID, items)
+	}
+	if hit.Cwd != filepath.Clean("/Users/gordon/githome/CC-AGENT") {
+		t.Fatalf("expected Cwd=/Users/gordon/githome/CC-AGENT, got %q", hit.Cwd)
+	}
+	if !strings.Contains(hit.Title, "帮我检查 MAC-DEV 列表") {
+		t.Fatalf("unexpected title: %q", hit.Title)
+	}
+	if hit.FilePath != transcriptPath {
+		t.Fatalf("expected FilePath=%q, got %q", transcriptPath, hit.FilePath)
+	}
+
+	// Verify ReadTranscript allows and reads brain transcript.jsonl
+	res, err := ReadTranscript(protocol.ExternalReadCommand{
+		Harness:    protocol.HarnessKindAntigravity,
+		ExternalId: convID,
+		FilePath:   transcriptPath,
+	})
+	if err != nil {
+		t.Fatalf("ReadTranscript failed for Antigravity desktop transcript: %v", err)
+	}
+	content, _ := res["content"].(string)
+	if !strings.Contains(content, "已定位问题") {
+		t.Fatalf("expected transcript content to include assistant reply, got %q", content)
+	}
+}
