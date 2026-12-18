@@ -38,6 +38,7 @@ import {
   NewChatIcon,
   PanelRightIcon,
   PinIcon,
+  PlusIcon,
   RefreshIcon,
   ReplyIcon,
   RewindIcon,
@@ -51,12 +52,13 @@ import { isImageFilePath } from '../../components/ui/MarkdownContent';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
+  copyTextToClipboard,
   useBackDismiss,
   useIsMobileTouch,
 } from '../../lib/mobileTouch';
 import { DharmaLotusBuddhaBackdrop } from '../../components/dharma/DharmaLotusBuddhaBackdrop';
 import { DharmaWoodenFishWidget } from '../../components/dharma/DharmaWoodenFishWidget';
-import { Banner, Badge, Button, StatusDot } from '../../components/ui/primitives';
+import { Banner, Badge, Button, StatusDot, StudioSelect } from '../../components/ui/primitives';
 import {
   getDharmaVariant,
   isDharmaLightTheme,
@@ -97,7 +99,9 @@ import {
 import { Composer, type ComposerAttachment, type ComposerHandle } from './Composer';
 import { StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
 import { formatPromptWithChips } from './composer/composerFormat';
+import { getHistoryForThread } from './composer/promptHistory';
 import { extractLatestContextUsage } from './composer/ContextUsageRing';
+import { findPrecedingCheckpoint } from './timeline/MessageActions';
 import type { DockedQuestionDescriptor } from './composer/DockedQuestionTray';
 import type { ParallelModelChoice } from './composer/ModelPicker';
 import { resolveQuotaDisplay, selectHostQuotasByHarness } from '../../lib/quotaDisplay';
@@ -224,7 +228,10 @@ function batchHasVisibleItemsForMode(
   return items.some((it) => {
     if (it.role === 'user' || it.role === 'assistant') return true;
     if (it.toolMeta?.isError) return true;
-    if (it.eventType === 'message' || it.eventType === 'error') return true;
+    if (it.eventType === 'message') return true;
+    if (it.eventType === 'error') {
+      return !(it.payload?.willRetry === true || it.payload?.will_retry === true);
+    }
     if (it.eventType === 'tool_call' || it.eventType === 'tool_result') {
       return Boolean(it.payload?.isError);
     }
@@ -278,7 +285,10 @@ export interface TakeoverSubmitOptions {
 export type WorkspaceCommandRequest =
   | { kind: 'open_file'; path: string; line?: number; seq: number }
   | { kind: 'toggle_inspector'; seq: number }
+  | { kind: 'open_diff_inspector'; seq: number }
   | { kind: 'open_terminal'; seq: number }
+  | { kind: 'attach_review_comments'; seq: number }
+  | { kind: 'focus_composer'; seq: number }
   | { kind: 'timeline_mode'; mode: 'showAll' | 'zen'; seq: number }
   | { kind: 'seed_new_prompt'; prompt: string; seq: number };
 
@@ -326,6 +336,7 @@ interface WorkbenchPageProps {
   onDecideApproval: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onTakeoverExternal: (ext: ExternalSessionItem, opts?: TakeoverSubmitOptions) => Promise<void>;
   onTaskCreated: (task: TaskItem) => void;
+  onTaskCreatedInBackground?: (tasks: TaskItem[]) => void;
   onOpenDiffReview: () => void;
   onOpenPlanApproval?: () => void;
   onOpenTimeline?: () => void;
@@ -373,6 +384,7 @@ export function WorkbenchPage({
   onDecideApproval,
   onTakeoverExternal,
   onTaskCreated,
+  onTaskCreatedInBackground,
   onOpenDiffReview,
   onOpenPlanApproval,
   onOpenTimeline,
@@ -389,6 +401,12 @@ export function WorkbenchPage({
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
   const [dockWidth, setDockWidth] = useState<number>(loadSavedDockWidth);
   const [dockWide, setDockWide] = useState(false);
+  const [liveDiffSummary, setLiveDiffSummary] = useState<{
+    taskId: string;
+    files: number;
+    add: number;
+    del: number;
+  } | null>(null);
   const [pendingTerminalCommand, setPendingTerminalCommand] = useState<{
     text: string;
     seq: number;
@@ -580,13 +598,27 @@ export function WorkbenchPage({
     onConsumeDroppedFiles?.();
   }, [droppedFilesRequest, attachmentsOwnerKey, threadDraftKey, onConsumeDroppedFiles]);
 
-  // Consume global JumpPalette workbench commands (⌘P file:line jump, dock/terminal/zen/seed prompt)
+  const attachPendingCommentsRef = useRef<() => void>(() => {});
+  const toggleTerminalRef = useRef<() => void>(() => {});
+  const copyLatestAssistantRef = useRef<() => void>(() => {});
+
+  // Consume global JumpPalette workbench commands (⌘P file:line jump, dock/terminal/diff/zen/seed prompt)
   useEffect(() => {
     if (!workspaceCommandRequest) return;
     if (workspaceCommandRequest.kind === 'seed_new_prompt') {
       if (!threadDraftKey.startsWith('new:') || draftOwnerKey !== threadDraftKey) return;
       setPrompt(workspaceCommandRequest.prompt);
       composerApiRef.current?.focus();
+      onConsumeWorkspaceCommand?.();
+      return;
+    }
+    if (workspaceCommandRequest.kind === 'focus_composer') {
+      window.setTimeout(() => composerApiRef.current?.focus(), 0);
+      onConsumeWorkspaceCommand?.();
+      return;
+    }
+    if (workspaceCommandRequest.kind === 'attach_review_comments') {
+      attachPendingCommentsRef.current();
       onConsumeWorkspaceCommand?.();
       return;
     }
@@ -600,9 +632,11 @@ export function WorkbenchPage({
       );
     } else if (workspaceCommandRequest.kind === 'toggle_inspector') {
       setInspectorOpen((v) => !v);
-    } else if (workspaceCommandRequest.kind === 'open_terminal') {
+    } else if (workspaceCommandRequest.kind === 'open_diff_inspector') {
       setInspectorOpen(true);
-      setInspectorTab('terminal');
+      setInspectorTab('diff');
+    } else if (workspaceCommandRequest.kind === 'open_terminal') {
+      toggleTerminalRef.current();
     } else if (workspaceCommandRequest.kind === 'timeline_mode') {
       setTimelineMode(workspaceCommandRequest.mode);
       try {
@@ -790,9 +824,15 @@ export function WorkbenchPage({
     targetChannelId?: string | null;
   } | null>(null);
 
+  // Interactive loading & inline recovery state for StagedSwitchBanner "立即从断点继续执行"
+  const [stagedResuming, setStagedResuming] = useState(false);
+  const [stagedResumeError, setStagedResumeError] = useState<string | null>(null);
+
   useEffect(() => {
     setStagedExternalSwitch(null);
     setPreflightPrompt(null);
+    setStagedResuming(false);
+    setStagedResumeError(null);
   }, [selectedExternal?.id, selection.kind, selection.kind === 'task' ? selection.id : null]);
 
   // Close Lightbox on Esc
@@ -808,20 +848,58 @@ export function WorkbenchPage({
     return () => window.removeEventListener('keydown', onKey);
   }, [lightbox]);
 
-  // Global focus-on-type, Cmd/Ctrl+\ right dock toggle, Cmd/Ctrl+Shift+M model picker & paste-anywhere forwarding
+  // Global focus-on-type, Cmd/Ctrl+\ right dock toggle, Ctrl+J / ⌘⇧J terminal toggle,
+  // ⌘⇧M model picker, ⌘⇧E effort cycle, ⌘⇧A permission cycle, Ctrl+O copy latest reply & paste-anywhere forwarding
   useEffect(() => {
     const onGlobalKeyDown = (e: globalThis.KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === '\\') {
-        if (!document.querySelector('[role="dialog"]')) {
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+      const hasDialog = Boolean(document.querySelector('[role="dialog"]'));
+      const inTerminal = Boolean(
+        document.activeElement instanceof Element && document.activeElement.closest('.xterm'),
+      );
+
+      if (mod && !e.shiftKey && !e.altKey && e.key === '\\') {
+        if (!hasDialog) {
           e.preventDefault();
           setInspectorOpen((v) => !v);
         }
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
-        if (!document.querySelector('[role="dialog"]')) {
+      if (
+        ((e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && key === 'j') ||
+          (mod && e.shiftKey && !e.altKey && key === 'j')) &&
+        !hasDialog
+      ) {
+        e.preventDefault();
+        toggleTerminalRef.current();
+        return;
+      }
+      if (mod && e.shiftKey && !e.altKey && key === 'm') {
+        if (!hasDialog) {
           e.preventDefault();
           composerApiRef.current?.openModelPicker();
+        }
+        return;
+      }
+      if (mod && e.shiftKey && !e.altKey && key === 'e') {
+        if (!hasDialog && !inTerminal) {
+          e.preventDefault();
+          composerApiRef.current?.cycleEffort();
+        }
+        return;
+      }
+      if (mod && e.shiftKey && !e.altKey && key === 'a') {
+        if (!hasDialog && !inTerminal) {
+          e.preventDefault();
+          composerApiRef.current?.cyclePermission();
+        }
+        return;
+      }
+      if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && key === 'o') {
+        if (!hasDialog && !inTerminal) {
+          e.preventDefault();
+          copyLatestAssistantRef.current();
         }
         return;
       }
@@ -1006,6 +1084,10 @@ export function WorkbenchPage({
     selection.kind === 'task'
       ? matchedDetail?.task ?? tasks.find((t) => t.id === selection.id) ?? null
       : null;
+
+  useEffect(() => {
+    setStagedResumeError(null);
+  }, [activeTask?.stagedSwitch?.targetHarness, activeTask?.stagedSwitch?.targetChannelId]);
   const activeTaskProject = activeTask
     ? projects.find((p) => p.id === activeTask.projectId) ?? null
     : null;
@@ -1323,6 +1405,7 @@ export function WorkbenchPage({
 
   async function handleComposerSubmit(opts: {
     dispatchMode: 'auto' | 'queue' | 'steer';
+    backgroundLaunch?: boolean;
     targetHarness?: HarnessKind;
     targetChannelId?: string | null;
     targetModel?: string;
@@ -1603,15 +1686,20 @@ export function WorkbenchPage({
         setChips([]);
         setAttachments([]);
         setParallelChoices([]);
-        if (createdList[0]) {
-          onTaskCreated(createdList[0]);
+        if (opts.backgroundLaunch && onTaskCreatedInBackground) {
+          onTaskCreatedInBackground(createdList);
+          window.setTimeout(() => composerApiRef.current?.focus(), 0);
+        } else {
+          if (createdList[0]) {
+            onTaskCreated(createdList[0]);
+          }
+          showTransientNotice(
+            isFreeChat
+              ? `已并行开启 ${createdList.length} 个自由对话会话`
+              : `已并行创建 ${createdList.length} 个独立 Worktree 会话`,
+          );
+          await onRefreshWorkspace();
         }
-        showTransientNotice(
-          isFreeChat
-            ? `已并行开启 ${createdList.length} 个自由对话会话`
-            : `已并行创建 ${createdList.length} 个独立 Worktree 会话`,
-        );
-        await onRefreshWorkspace();
         return;
       }
 
@@ -1640,8 +1728,13 @@ export function WorkbenchPage({
       clearThreadFullDraft(threadDraftKey);
       setChips([]);
       setAttachments([]);
-      onTaskCreated(created);
-      void onRefreshWorkspace();
+      if (opts.backgroundLaunch && onTaskCreatedInBackground) {
+        onTaskCreatedInBackground([created]);
+        window.setTimeout(() => composerApiRef.current?.focus(), 0);
+      } else {
+        onTaskCreated(created);
+        void onRefreshWorkspace();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '创建任务失败');
     } finally {
@@ -1659,6 +1752,7 @@ export function WorkbenchPage({
     bridgeMcpNames: string[];
     bridgeSkillSlugs: string[];
     interruptConflictingTasks?: boolean;
+    forceFreshSession?: boolean;
   }) {
     const chName = params.targetChannelId
       ? modelChannels.find((c) => c.id === params.targetChannelId)?.name
@@ -1681,7 +1775,10 @@ export function WorkbenchPage({
         return;
       }
       setBusy(true);
+      setStagedResuming(true);
+      setStagedResumeError(null);
       setError(null);
+      showTransientNotice(`正在唤醒 ${switchLabel} 从断点继续执行…`);
       try {
         await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
           targetHarness: params.targetHarness,
@@ -1697,15 +1794,28 @@ export function WorkbenchPage({
         setStagedExternalSwitch(null);
         showTransientNotice(`已切换至 ${switchLabel} 并从断点继续执行${bridgeNote}`);
       } catch (err) {
-        setError(err instanceof Error ? err.message : '跨执行器切换失败');
+        const msg = err instanceof Error ? err.message : '跨执行器切换失败';
+        setError(msg);
+        setStagedResumeError(msg);
       } finally {
+        setStagedResuming(false);
         setBusy(false);
       }
       return;
     }
 
     if (!activeTask) return;
+    const isResume = params.intent === 'resume_interrupted';
     setBusy(true);
+    if (isResume) {
+      setStagedResuming(true);
+      setStagedResumeError(null);
+      showTransientNotice(
+        params.forceFreshSession
+          ? `正在为 ${switchLabel} 创建清爽新线程并注入进度账本…`
+          : `正在唤醒 ${switchLabel} 从断点继续执行…`,
+      );
+    }
     setError(null);
     try {
       await tasksApi.switchExecutor(activeTask.id, {
@@ -1718,11 +1828,13 @@ export function WorkbenchPage({
         bridgeMcpNames: params.bridgeMcpNames,
         bridgeSkillSlugs: params.bridgeSkillSlugs,
         ...(params.interruptConflictingTasks ? { interruptConflictingTasks: true } : {}),
+        ...(params.forceFreshSession ? { forceFreshSession: true } : {}),
         reason:
           params.intent === 'stage'
             ? '输入框切换执行器进入待命模式'
             : '原执行器中断/限流，切换至目标引擎从断点继续执行',
       });
+      setStagedResumeError(null);
       showTransientNotice(
         params.intent === 'stage'
           ? `已切换至 ${switchLabel} 待命${bridgeNote}`
@@ -1731,8 +1843,17 @@ export function WorkbenchPage({
       await onRefreshDetail();
       await onRefreshWorkspace();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '切换执行器失败');
+      const msg = err instanceof Error ? err.message : '切换执行器失败';
+      setError(msg);
+      if (isResume) {
+        setStagedResumeError(msg);
+      }
+      await onRefreshDetail().catch(() => {});
+      await onRefreshWorkspace().catch(() => {});
     } finally {
+      if (isResume) {
+        setStagedResuming(false);
+      }
       setBusy(false);
     }
   }
@@ -2538,6 +2659,76 @@ export function WorkbenchPage({
     },
     [inspectorOpen, inspectorTab],
   );
+  toggleTerminalRef.current = () => toggleInspectorTab('terminal');
+
+  attachPendingCommentsRef.current = () => {
+    const pending = (matchedDetail?.comments ?? []).filter((c) => !c.sentToAgent && !c.resolvedAt);
+    if (pending.length > 0) {
+      handleAttachReviewComments(pending);
+    }
+  };
+
+  const handleEditLastUserMessage = useCallback(() => {
+    const blocks = composerMode === 'task' ? taskTimelineBlocks : externalTimelineBlocks;
+    let lastUser: Extract<(typeof blocks)[number], { type: 'message' }> | null = null;
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b?.type === 'message' && b.role === 'user' && b.text.trim()) {
+        lastUser = b;
+        break;
+      }
+    }
+    if (composerMode === 'task' && activeTask && activeTask.status !== 'running' && lastUser) {
+      const cp = findPrecedingCheckpoint(checkpoints, lastUser.timestamp);
+      if (cp) {
+        void handleRewindAndEdit(cp.turnSeq, false, {
+          text: lastUser.text,
+          chips: lastUser.chips,
+        });
+        return;
+      }
+    }
+    const history = getHistoryForThread(threadDraftKey);
+    const latestHist = history[history.length - 1];
+    if (latestHist && latestHist.prompt.trim()) {
+      setPrompt(latestHist.prompt);
+      setChips(latestHist.chips);
+      composerApiRef.current?.focus();
+      showTransientNotice('已回填上一条指令草稿（Esc×2）');
+      return;
+    }
+    if (lastUser) {
+      setPrompt(lastUser.text);
+      if (Array.isArray(lastUser.chips)) setChips(lastUser.chips);
+      composerApiRef.current?.focus();
+      showTransientNotice('已回填上一条用户消息（Esc×2）');
+      return;
+    }
+    showTransientNotice('当前会话暂无可重编的上一条用户消息');
+  }, [
+    composerMode,
+    taskTimelineBlocks,
+    externalTimelineBlocks,
+    activeTask,
+    checkpoints,
+    handleRewindAndEdit,
+    threadDraftKey,
+    showTransientNotice,
+  ]);
+
+  copyLatestAssistantRef.current = () => {
+    const blocks = composerMode === 'task' ? taskTimelineBlocks : externalTimelineBlocks;
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b?.type === 'message' && b.role === 'assistant' && b.text.trim()) {
+        void copyTextToClipboard(b.text).then((ok) => {
+          showTransientNotice(ok ? '已复制最新 AI 回复 (⌃O)' : '复制失败，请检查剪贴板权限');
+        });
+        return;
+      }
+    }
+    showTransientNotice('当前会话暂无可复制的 AI 回复');
+  };
 
   const handleExportMarkdown = useCallback(() => {
     const blocks = composerMode === 'task' ? taskTimelineBlocks : externalTimelineBlocks;
@@ -2875,6 +3066,59 @@ export function WorkbenchPage({
     );
   }
 
+  // Quietly sync live uncommitted Diff summary for the active task so topbar Diff pill shows +add / -del (Codex Desktop style)
+  useEffect(() => {
+    if (!activeTask || !activeHost?.online) {
+      setLiveDiffSummary(null);
+      return;
+    }
+    const taskId = activeTask.id;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void tasksApi
+        .diff(taskId)
+        .then((res) => {
+          if (cancelled) return;
+          setLiveDiffSummary({
+            taskId,
+            files: Array.isArray(res.files) ? res.files.length : 0,
+            add: res.totalAdditions ?? 0,
+            del: res.totalDeletions ?? 0,
+          });
+        })
+        .catch(() => {
+          // keep quiet on transient offline/non-git repo errors
+        });
+    }, 240);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeTask?.id, activeTask?.status, checkpoints.length, activeHost?.online]);
+
+  const handleDockDiffStatsChange = useCallback(
+    (stats: { files: number; add: number; del: number } | null) => {
+      const tid = activeTask?.id ?? null;
+      if (!tid || !stats) {
+        setLiveDiffSummary((prev) => (prev === null ? prev : null));
+        return;
+      }
+      setLiveDiffSummary((prev) =>
+        prev &&
+        prev.taskId === tid &&
+        prev.files === stats.files &&
+        prev.add === stats.add &&
+        prev.del === stats.del
+          ? prev
+          : { taskId: tid, ...stats },
+      );
+    },
+    [activeTask?.id],
+  );
+
+  const activeDiffSummary =
+    activeTask && liveDiffSummary?.taskId === activeTask.id ? liveDiffSummary : null;
+
   function renderDockSegTrigger() {
     const toggleTab = (tab: InspectorTab) => {
       if (inspectorOpen && inspectorTab === tab) {
@@ -2884,6 +3128,10 @@ export function WorkbenchPage({
         setInspectorOpen(true);
       }
     };
+    const hasDiffStats = Boolean(
+      activeDiffSummary &&
+        (activeDiffSummary.files > 0 || activeDiffSummary.add > 0 || activeDiffSummary.del > 0),
+    );
     return (
       <div className="v5-top-icon-seg" role="group" aria-label="右侧检视面板">
         <button
@@ -2899,14 +3147,28 @@ export function WorkbenchPage({
         </button>
         <button
           type="button"
-          className={`v5-seg-icon-btn ${inspectorOpen && inspectorTab === 'diff' ? 'active' : ''}`}
+          className={`v5-seg-icon-btn ${hasDiffStats ? 'v5-topbar-diff-pill' : ''} ${inspectorOpen && inspectorTab === 'diff' ? 'active' : ''}`}
           aria-pressed={inspectorOpen && inspectorTab === 'diff'}
-          aria-label="代码 Diff 检视"
-          data-tip="展开 Diff 检视"
+          aria-label={
+            hasDiffStats && activeDiffSummary
+              ? `代码 Diff 检视（${activeDiffSummary.files} 文件，+${activeDiffSummary.add} -${activeDiffSummary.del}）`
+              : '代码 Diff 检视'
+          }
+          data-tip={
+            hasDiffStats && activeDiffSummary
+              ? `展开 Diff 检视（${activeDiffSummary.files} 文件）`
+              : '展开 Diff 检视'
+          }
           data-kbd="⌘\"
           onClick={() => toggleTab('diff')}
         >
           <DiffIcon size={13} />
+          {hasDiffStats && activeDiffSummary && (
+            <span className="v5-topbar-diff-counts mono">
+              <span className="add">+{activeDiffSummary.add}</span>
+              <span className="del">-{activeDiffSummary.del}</span>
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -2914,6 +3176,7 @@ export function WorkbenchPage({
           aria-pressed={inspectorOpen && inspectorTab === 'terminal'}
           aria-label="宿主机终端"
           data-tip="宿主机终端"
+          data-kbd="⌃J"
           onClick={() => toggleTab('terminal')}
         >
           <TerminalIcon size={13} />
@@ -2998,7 +3261,13 @@ export function WorkbenchPage({
             type="button"
             className="v5-mob-icon-btn"
             aria-label="新建会话"
-            onClick={() => onSelectSession({ kind: 'new', projectId: null })}
+            onClick={() => {
+              const inheritPid =
+                activeTask && activeTaskProject && !isScratchChatProject(activeTaskProject)
+                  ? activeTaskProject.id
+                  : activeExternalProject?.id ?? null;
+              onSelectSession({ kind: 'new', projectId: inheritPid });
+            }}
           >
             <NewChatIcon size={16} />
           </button>
@@ -3320,6 +3589,35 @@ export function WorkbenchPage({
                     确认计划
                   </Button>
                 )}
+                {activeSessionItem &&
+                  onToggleSettleSession &&
+                  (activeTask.status === 'review' ||
+                    activeTask.status === 'completed' ||
+                    activeSessionItem.lifecycleState === 'settled') && (
+                    <button
+                      type="button"
+                      className={`v4-header-ghost-btn v5-topbar-settle-btn ${activeSessionItem.lifecycleState === 'settled' ? 'is-settled' : ''}`}
+                      data-tip={
+                        activeSessionItem.lifecycleState === 'settled'
+                          ? '恢复到活跃列表 (5s 可 ⌘Z 撤销)'
+                          : '审阅完成，一键结案归档 (5s 可 ⌘Z 撤销)'
+                      }
+                      aria-label={activeSessionItem.lifecycleState === 'settled' ? '恢复到活跃' : '结案归档'}
+                      onClick={() => onToggleSettleSession(activeSessionItem)}
+                    >
+                      {activeSessionItem.lifecycleState === 'settled' ? (
+                        <>
+                          <ReplyIcon size={12} />
+                          <span>恢复</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckIcon size={12} />
+                          <span>结案</span>
+                        </>
+                      )}
+                    </button>
+                  )}
                 {renderDockSegTrigger()}
                 <div className="v3-session-more-wrap" ref={headerMoreRef}>
                   <button
@@ -3997,22 +4295,20 @@ export function WorkbenchPage({
                 <header className="cc-session-bar v5-mobile-single-bar">
                   <div className="v5-mob-new-select-wrap">
                     <FolderIcon size={14} className="v5-mob-new-ic" />
-                    <select
-                      className="cc-inline-select v5-mob-project-select"
+                    <StudioSelect
+                      variant="inline"
+                      className="v5-mob-project-select"
                       value={draftProject?.id ?? ''}
-                      onChange={(e) => {
-                        setDraftProjectId(e.target.value);
-                        onSelectSession({ kind: 'new', projectId: e.target.value || null });
+                      onChange={(val) => {
+                        setDraftProjectId(val);
+                        onSelectSession({ kind: 'new', projectId: val || null });
                       }}
-                      aria-label="选择对话上下文或项目"
-                    >
-                      <option value="">自由对话（不绑定项目）</option>
-                      {selectableProjects.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
+                      ariaLabel="选择对话上下文或项目"
+                      options={[
+                        { value: '', label: '自由对话（不绑定项目）' },
+                        ...selectableProjects.map((p) => ({ value: p.id, label: p.name })),
+                      ]}
+                    />
                   </div>
                   <div className="v5-mob-bar-right">
                     <button
@@ -4041,23 +4337,20 @@ export function WorkbenchPage({
                 <strong style={{ color: 'var(--ink)', fontSize: 13.5, whiteSpace: 'nowrap', flexShrink: 0 }}>
                   新建会话
                 </strong>
-                <select
-                  className="cc-inline-select"
-                  style={{ maxWidth: 210 }}
+                <StudioSelect
+                  variant="inline"
+                  style={{ maxWidth: 224 }}
                   value={draftProject?.id ?? ''}
-                  onChange={(e) => {
-                    setDraftProjectId(e.target.value);
-                    onSelectSession({ kind: 'new', projectId: e.target.value || null });
+                  onChange={(val) => {
+                    setDraftProjectId(val);
+                    onSelectSession({ kind: 'new', projectId: val || null });
                   }}
-                  aria-label="选择对话上下文或项目"
-                >
-                  <option value="">自由对话（暂不绑定项目）</option>
-                  {selectableProjects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
+                  ariaLabel="选择对话上下文或项目"
+                  options={[
+                    { value: '', label: '自由对话（暂不绑定项目）' },
+                    ...selectableProjects.map((p) => ({ value: p.id, label: p.name })),
+                  ]}
+                />
                 {draftProject && (
                   <span
                     className="mono"
@@ -4104,13 +4397,57 @@ export function WorkbenchPage({
                       : '自由对话 · 随时开始讨论'}
                   </strong>
                 </div>
-                <p style={{ margin: 0, fontSize: 12.5, color: 'var(--dim)' }}>
-                  {draftProject
-                    ? `右侧已同步挂载 ${draftProject.repoPath} 的实时目录树；下方支持切换执行器/模型/权限、粘贴长文案与 Ctrl+V 截图、/ 斜杠命令与 @ 检索文件（非 Git 目录自动直连，不强制 Worktree）。`
-                    : activeHost
-                      ? `无需提前确定任务或绑定 Git 仓库，直接选择模型来源与落地的 Harness 即可在 ${activeHost.name} 开始对话；后续随时可在上方切换具体项目或点击右上角进入高级任务/团队编排。`
-                      : '请先在左侧「设置」中配对一台宿主机，配对后即可直接开始自由对话或绑定本地仓库。'}
-                </p>
+                  <p style={{ margin: 0, fontSize: 12.5, color: 'var(--dim)' }}>
+                    {draftProject
+                      ? `右侧已同步挂载 ${draftProject.repoPath} 的实时目录树；下方支持 ⌘⏎ 后台并发派发、! 终端命令、@ 引用文件与 $ Skill（非 Git 目录自动直连）。`
+                      : activeHost
+                        ? `无需提前绑定 Git 仓库，直接选择模型即可在 ${activeHost.name} 开始对话；下方快捷标签可一键切换本地项目或高级编排。`
+                        : '请先在左侧「设置」中配对一台宿主机，配对后即可直接开始自由对话或绑定本地仓库。'}
+                  </p>
+
+                  {/* Codex Desktop-style 1-Click Project / Free-Chat Context Switcher */}
+                  <div className="cc-new-project-strip" role="group" aria-label="快速切换项目上下文">
+                    <button
+                      type="button"
+                      className={`cc-new-project-pill ${!draftProject ? 'active' : ''}`}
+                      aria-pressed={!draftProject}
+                      onClick={() => {
+                        setDraftProjectId('');
+                        onSelectSession({ kind: 'new', projectId: null });
+                        composerApiRef.current?.focus();
+                      }}
+                    >
+                      <span>自由对话</span>
+                    </button>
+                    {selectableProjects.slice(0, 6).map((p) => {
+                      const isSel = draftProject?.id === p.id;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className={`cc-new-project-pill ${isSel ? 'active' : ''}`}
+                          aria-pressed={isSel}
+                          title={p.repoPath}
+                          onClick={() => {
+                            setDraftProjectId(p.id);
+                            onSelectSession({ kind: 'new', projectId: p.id });
+                            composerApiRef.current?.focus();
+                          }}
+                        >
+                          <FolderIcon size={11} />
+                          <span>{p.name}</span>
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      className="cc-new-project-pill is-add"
+                      onClick={() => onOpenNewTask(draftProject?.id ?? null)}
+                    >
+                      <PlusIcon size={11} />
+                      <span>高级 / 克隆仓库</span>
+                    </button>
+                  </div>
 
                 {/* Quick Model-Source & Landing-Harness Picker for instant chat */}
                 {(() => {
@@ -4260,6 +4597,8 @@ export function WorkbenchPage({
                   bridgeSkillSlugs={st.bridgeSkillSlugs}
                   willResumeNativeThread={willResumeNativeThread}
                   busy={busy}
+                  resuming={stagedResuming}
+                  resumeError={stagedResumeError}
                   onResumeNow={() => {
                     void commitCrossHarnessAction({
                       mode: 'task',
@@ -4272,7 +4611,21 @@ export function WorkbenchPage({
                       bridgeSkillSlugs: st.bridgeSkillSlugs,
                     });
                   }}
+                  onForceFreshResume={() => {
+                    void commitCrossHarnessAction({
+                      mode: 'task',
+                      intent: 'resume_interrupted',
+                      targetHarness: st.targetHarness,
+                      targetChannelId: st.targetChannelId,
+                      targetModel: st.targetModel,
+                      targetEffort: st.targetEffort,
+                      bridgeMcpNames: st.bridgeMcpNames,
+                      bridgeSkillSlugs: st.bridgeSkillSlugs,
+                      forceFreshSession: true,
+                    });
+                  }}
                   onCancel={() => {
+                    setStagedResumeError(null);
                     void handleImmediateSwitchHarness(
                       st.fromHarness as HarnessKind,
                       st.fromModel || '',
@@ -4355,6 +4708,8 @@ export function WorkbenchPage({
                   bridgeSkillSlugs={stagedExternalSwitch.bridgeSkillSlugs}
                   willResumeNativeThread={false}
                   busy={busy}
+                  resuming={stagedResuming}
+                  resumeError={stagedResumeError}
                   onResumeNow={() => {
                     void commitCrossHarnessAction({
                       mode: 'external',
@@ -4367,7 +4722,10 @@ export function WorkbenchPage({
                       bridgeSkillSlugs: stagedExternalSwitch.bridgeSkillSlugs,
                     });
                   }}
-                  onCancel={() => setStagedExternalSwitch(null)}
+                  onCancel={() => {
+                    setStagedResumeError(null);
+                    setStagedExternalSwitch(null);
+                  }}
                 />
               );
             }
@@ -4504,8 +4862,10 @@ export function WorkbenchPage({
           workspaceFiles={workspaceFiles}
           recentTasks={tasks}
           busy={busy}
-          canCreateNew={Boolean(draftProject)}
+          canCreateNew={Boolean(draftProject || activeHost)}
           onSubmit={handleComposerSubmit}
+          onRunShellCommand={handleRunCommandInTerminal}
+          onEditLastUserMessage={handleEditLastUserMessage}
           onImmediateSwitchHarness={handleImmediateSwitchHarness}
           onImmediateResumeHarness={handleImmediateResumeHarness}
           onInterrupt={handleInterrupt}
@@ -4566,6 +4926,7 @@ export function WorkbenchPage({
         onQuoteTerminalOutput={(text) => handleQuoteText(text)}
         onAttachReviewComments={handleAttachReviewComments}
         onFilesLoaded={handleFilesLoaded}
+        onDiffStatsChange={handleDockDiffStatsChange}
         onZoomImage={handleZoomImage}
         hosts={hosts}
         selectedHostId={selectedHostId}

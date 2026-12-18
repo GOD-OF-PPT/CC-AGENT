@@ -18,6 +18,7 @@ import {
 import { and, eq, isNull } from 'drizzle-orm';
 import { WebSocket, WebSocketServer } from 'ws';
 import { resolveSessionFromToken, sha256Hex } from '../auth/session.js';
+import { isExhaustedRateLimitEventPayload } from '../context/ledger.js';
 import type { AppDb } from '../db/index.js';
 import { hostEvents, hosts } from '../db/schema.js';
 import { projectEventPayloadForWire } from '../sessions/wireProjection.js';
@@ -772,18 +773,24 @@ export class HostHub {
           return;
         }
 
-        await this.db
-          .insert(hostEvents)
-          .values({
-            id: `hev_${crypto.randomUUID().replace(/-/g, '')}`,
-            hostId,
-            seq,
-            sessionId: env.sessionId ?? null,
-            taskId: env.taskId ?? null,
-            eventType: env.eventType ?? 'status',
-            payloadJson: env.payload ?? {},
-          })
-          .onConflictDoNothing({ target: [hostEvents.hostId, hostEvents.seq] });
+        const isBenignRateLimitTelemetry =
+          env.eventType === 'rate_limit' &&
+          !isExhaustedRateLimitEventPayload((env.payload ?? {}) as Record<string, unknown>);
+
+        if (!isBenignRateLimitTelemetry) {
+          await this.db
+            .insert(hostEvents)
+            .values({
+              id: `hev_${crypto.randomUUID().replace(/-/g, '')}`,
+              hostId,
+              seq,
+              sessionId: env.sessionId ?? null,
+              taskId: env.taskId ?? null,
+              eventType: env.eventType ?? 'status',
+              payloadJson: env.payload ?? {},
+            })
+            .onConflictDoNothing({ target: [hostEvents.hostId, hostEvents.seq] });
+        }
 
         const [h] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
         const nextAck = Math.max(Number(h?.lastAckSeq ?? 0), seq);
@@ -801,6 +808,10 @@ export class HostHub {
 
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify(createWSFrame<AckFrame>('cloud.ack', { ackSeq: nextAck }, { ackSeq: nextAck })));
+        }
+
+        if (isBenignRateLimitTelemetry) {
+          return;
         }
 
         const fullEnv: SequencedEventEnvelope = {

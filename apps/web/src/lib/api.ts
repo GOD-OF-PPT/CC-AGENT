@@ -1043,6 +1043,7 @@ export const tasksApi = {
       bridgeMcpNames?: string[];
       bridgeSkillSlugs?: string[];
       interruptConflictingTasks?: boolean;
+      forceFreshSession?: boolean;
       followUpPrompt?: string;
       reason?: string;
     },

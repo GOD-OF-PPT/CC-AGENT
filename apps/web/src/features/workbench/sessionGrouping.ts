@@ -149,11 +149,26 @@ export function buildUnifiedSessions(
   const taskIdSet = new Set(tasks.map((t) => t.id));
   const resumedExtKeys = new Set<string>();
   const winnerByExtKey = new Map<string, TaskItem>();
+  const extractTaskOriginHarnesses = (t: TaskItem): string[] => {
+    const ref = t.sourceRef as Record<string, unknown> | undefined;
+    const srcH = typeof ref?.sourceHarness === 'string' ? ref.sourceHarness.trim().toLowerCase() : '';
+    const origH = (t.originalHarness ?? '').trim().toLowerCase();
+    const curH = (t.harness ?? '').trim().toLowerCase();
+    return Array.from(new Set([srcH, origH, curH].filter(Boolean)));
+  };
+  const canonicalTaskExtKey = (t: TaskItem, extId: string): string => {
+    const harnesses = extractTaskOriginHarnesses(t);
+    const originH = harnesses[0] || (t.harness ?? '').trim().toLowerCase();
+    return `${t.hostId}::${originH}::${extId}`;
+  };
+
   for (const t of tasks) {
     const extId = extractTaskExternalId(t);
     if (!extId) continue;
-    const extKey = `${t.hostId}::${t.harness}::${extId}`;
-    resumedExtKeys.add(extKey);
+    for (const h of extractTaskOriginHarnesses(t)) {
+      resumedExtKeys.add(`${t.hostId}::${h}::${extId}`);
+    }
+    const extKey = canonicalTaskExtKey(t, extId);
     const prev = winnerByExtKey.get(extKey);
     if (!prev) {
       winnerByExtKey.set(extKey, t);
@@ -184,7 +199,7 @@ export function buildUnifiedSessions(
     seenTaskIds.add(t.id);
     const extId = extractTaskExternalId(t);
     if (extId) {
-      const extKey = `${t.hostId}::${t.harness}::${extId}`;
+      const extKey = canonicalTaskExtKey(t, extId);
       if (winnerByExtKey.get(extKey)?.id !== t.id) {
         continue;
       }

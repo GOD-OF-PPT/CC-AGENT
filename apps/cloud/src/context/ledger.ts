@@ -11,6 +11,58 @@ export const LEDGER_NOTES_END = '<!-- cc-ledger:notes-end -->';
 const LEDGER_MAX_BYTES = 12_000;
 const LEDGER_CMD_TAIL_CHARS = 320;
 
+function isRateLimitBlockExhausted(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const rl = raw as Record<string, unknown>;
+  if (rl.spendControlReached === true || rl.spend_control_reached === true) return true;
+  const reachedType = rl.rateLimitReachedType ?? rl.rate_limit_reached_type;
+  if (typeof reachedType === 'string' && reachedType.trim() !== '') return true;
+  const checkWindow = (win: unknown): boolean => {
+    if (!win || typeof win !== 'object') return false;
+    const w = win as Record<string, unknown>;
+    const pct = Number(w.usedPercent ?? w.used_percent);
+    return Number.isFinite(pct) && pct >= 100;
+  };
+  if (checkWindow(rl.primary) || checkWindow(rl.secondary)) return true;
+  return false;
+}
+
+/**
+ * Distinguishes genuine quota exhaustion / 429 `rate_limit` failure events from benign Codex
+ * `account/rateLimits/updated` telemetry ticks (e.g. 2% used or custom-provider all-null rateLimits).
+ */
+export function isExhaustedRateLimitEventPayload(
+  payload: Record<string, unknown> | null | undefined,
+): boolean {
+  const p = payload ?? {};
+  if (p.willRetry === true || p.will_retry === true) return false;
+
+  const hasTelemetryBlocks =
+    'rateLimits' in p ||
+    'rate_limits' in p ||
+    'rateLimitsByLimitId' in p ||
+    'rate_limits_by_limit_id' in p;
+  const hasExplicitFailure =
+    p.turnFailed === true ||
+    p.error !== undefined ||
+    p.failure !== undefined ||
+    (typeof p.message === 'string' && p.message.trim() !== '');
+
+  if (hasTelemetryBlocks && !hasExplicitFailure) {
+    const single = p.rateLimits ?? p.rate_limits;
+    if (isRateLimitBlockExhausted(single)) return true;
+    const byId = p.rateLimitsByLimitId ?? p.rate_limits_by_limit_id;
+    if (byId && typeof byId === 'object') {
+      for (const blk of Object.values(byId as Record<string, unknown>)) {
+        if (isRateLimitBlockExhausted(blk)) return true;
+      }
+    }
+    return false;
+  }
+
+  return true;
+}
+
 export type LedgerRefreshTrigger =
   | 'turn_completed'
   | 'turn_failed'
@@ -355,6 +407,7 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
         });
       }
     } else if (ev.eventType === 'rate_limit') {
+      if (!isExhaustedRateLimitEventPayload(p)) continue;
       const msg =
         typeof p.message === 'string' && p.message.trim()
           ? p.message.trim()
@@ -369,12 +422,17 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
         turns[turns.length - 1].hadError = true;
       }
     } else if (ev.eventType === 'error') {
+      if (p.willRetry === true || p.will_retry === true) continue;
+      const nestedErrMsg =
+        p.error && typeof p.error === 'object' && typeof (p.error as Record<string, unknown>).message === 'string'
+          ? String((p.error as Record<string, unknown>).message).trim()
+          : '';
       const msg =
         typeof p.message === 'string' && p.message.trim()
           ? p.message.trim()
           : typeof p.error === 'string' && p.error.trim()
             ? p.error.trim()
-            : '';
+            : nestedErrMsg;
       if (msg) {
         const clean = redactSecrets(msg.replace(/\s+/g, ' ').slice(0, 320));
         errors.push(clean);

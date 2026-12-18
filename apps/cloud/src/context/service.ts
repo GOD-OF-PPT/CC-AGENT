@@ -22,6 +22,7 @@ import {
   type TaskRow,
 } from '../db/schema.js';
 import type { WorkspaceDeltaSummary } from './preflight.js';
+import { isExhaustedRateLimitEventPayload } from './ledger.js';
 import { redactSecrets } from '../external/transcript.js';
 import type { HostHub } from '../hosts/hub.js';
 import {
@@ -378,14 +379,21 @@ export function buildDynamicPortableHandoff(
         dialogueTurns.push({ who, text: cleanText });
       }
     } else if (ev.eventType === 'error' || ev.eventType === 'rate_limit') {
+      if (ev.eventType === 'rate_limit' && !isExhaustedRateLimitEventPayload(p)) continue;
+      if (ev.eventType === 'error' && (p.willRetry === true || p.will_retry === true)) continue;
+      const nestedErrMsg =
+        p.error && typeof p.error === 'object' && typeof (p.error as Record<string, unknown>).message === 'string'
+          ? String((p.error as Record<string, unknown>).message).trim()
+          : '';
       const msg =
         typeof p.message === 'string' && p.message.trim()
           ? p.message.trim()
           : typeof p.error === 'string' && p.error.trim()
             ? p.error.trim()
-            : ev.eventType === 'rate_limit'
-              ? '上游订阅额度已耗尽或触发速率限制 (rate_limit)'
-              : '';
+            : nestedErrMsg ||
+              (ev.eventType === 'rate_limit'
+                ? '上游订阅额度已耗尽或触发速率限制 (rate_limit)'
+                : '');
       if (msg) {
         const prefix = ev.eventType === 'rate_limit' ? '[额度耗尽 / Rate Limit] ' : '';
         errorLines.push(redactSecrets((prefix + msg).slice(0, 600)));

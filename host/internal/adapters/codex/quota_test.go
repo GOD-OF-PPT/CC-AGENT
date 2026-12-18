@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"cc-agent/host/internal/adapters"
 	"cc-agent/host/internal/protocol"
+	"cc-agent/host/internal/rpc"
 )
 
 func TestParseCodexRateLimitsPrimaryAndWeeklyWindows(t *testing.T) {
@@ -371,5 +373,47 @@ experimental_bearer_token = "SECRET_TOML_BEARER"
 	}
 	if parsed.LocalChatgptAuth.Email != "personal-free@example.com" || parsed.LocalChatgptAuth.PlanType != "free" {
 		t.Fatalf("expected separated localChatgptAuth metadata: %+v", parsed)
+	}
+}
+
+func TestHandleNotificationRateLimitsUpdatedOnlyEmitsRateLimitWhenExhausted(t *testing.T) {
+	var emitted []protocol.UnifiedEventType
+	var quotaUpdates []protocol.QuotaSnapshotItem
+	s := &codexSession{
+		params: adapters.StartParams{SessionID: "ses_rl_1", TaskID: "t_rl_1"},
+		cb: adapters.SessionCallbacks{
+			Emit: func(_, _ string, eventType protocol.UnifiedEventType, _ any) {
+				emitted = append(emitted, eventType)
+			},
+			OnQuotaUpdate: func(item protocol.QuotaSnapshotItem) {
+				quotaUpdates = append(quotaUpdates, item)
+			},
+		},
+	}
+
+	// 1. Custom-provider all-null rateLimits push must NOT emit UnifiedEventTypeRateLimit
+	s.handleNotification(rpc.RawMessage{
+		Method: "account/rateLimits/updated",
+		Params: json.RawMessage(`{"rateLimits":{"credits":null,"limitId":"codex","primary":null,"secondary":null,"spendControlReached":null,"rateLimitReachedType":null}}`),
+	})
+	// 2. Healthy 2% usage push updates quota snapshot, but must NOT emit UnifiedEventTypeRateLimit
+	s.handleNotification(rpc.RawMessage{
+		Method: "account/rateLimits/updated",
+		Params: json.RawMessage(`{"rateLimits":{"limitId":"codex","primary":{"usedPercent":2,"resetsAt":1797200000,"windowDurationMins":300},"secondary":null}}`),
+	})
+	if len(emitted) != 0 {
+		t.Fatalf("expected 0 rate_limit events for null/healthy telemetry pushes, got %v", emitted)
+	}
+	if len(quotaUpdates) == 0 {
+		t.Fatalf("expected OnQuotaUpdate to still be invoked for healthy rateLimits push")
+	}
+
+	// 3. Exhausted 100% push MUST emit UnifiedEventTypeRateLimit
+	s.handleNotification(rpc.RawMessage{
+		Method: "account/rateLimits/updated",
+		Params: json.RawMessage(`{"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"resetsAt":1797200000,"windowDurationMins":300},"secondary":null}}`),
+	})
+	if len(emitted) != 1 || emitted[0] != protocol.UnifiedEventTypeRateLimit {
+		t.Fatalf("expected 1 rate_limit event when exhausted, got %v", emitted)
 	}
 }

@@ -33,6 +33,7 @@ import {
 import {
   captureHostWorkspaceSnapshot,
   evaluateSwitchPreflight,
+  normalizeWorkspacePathForCompare,
 } from '../context/preflight.js';
 import {
   buildDynamicPortableHandoff,
@@ -4000,7 +4001,7 @@ export function createExternalSessionRoutes(
     const hostId = c.req.query('hostId')?.trim();
     const harness = c.req.query('harness')?.trim();
 
-    const [rows, managedSessionLinks, resumedTaskLinks] = await Promise.all([
+    const [rows, managedSessionLinks, managedTaskRows] = await Promise.all([
       db
         .select()
         .from(externalSessions)
@@ -4010,6 +4011,7 @@ export function createExternalSessionRoutes(
           hostId: sessions.hostId,
           harness: sessions.harness,
           externalThreadId: sessions.externalThreadId,
+          status: sessions.status,
           taskId: sessions.taskId,
         })
         .from(sessions)
@@ -4017,29 +4019,75 @@ export function createExternalSessionRoutes(
         .where(and(isNotNull(sessions.externalThreadId), isNull(tasks.archivedAt))),
       db
         .select({
+          taskId: tasks.id,
           hostId: tasks.hostId,
           harness: tasks.harness,
+          originalHarness: tasks.originalHarness,
           originExternalId: tasks.originExternalId,
-          taskId: tasks.id,
+          sourceRefJson: tasks.sourceRefJson,
+          harnessAnchorsJson: tasks.harnessAnchorsJson,
+          title: tasks.title,
+          worktreePath: tasks.worktreePath,
         })
         .from(tasks)
-        .where(and(isNotNull(tasks.originExternalId), isNull(tasks.archivedAt))),
+        .where(isNull(tasks.archivedAt)),
     ]);
 
     const managedTaskByExtKey = new Map<string, string>();
-    for (const link of resumedTaskLinks) {
-      if (!link.originExternalId) continue;
+    const codexManagedTaskIds = new Set<string>();
+    const codexActiveTaskIds = new Set<string>();
+
+    for (const link of managedSessionLinks) {
+      if (link.harness.trim().toLowerCase() === 'codex') {
+        codexManagedTaskIds.add(link.taskId);
+        if (link.status === 'running' || link.status === 'starting') {
+          codexActiveTaskIds.add(link.taskId);
+        }
+      }
+      if (!link.externalThreadId) continue;
       managedTaskByExtKey.set(
-        `${link.hostId}::${link.harness}::${link.originExternalId.trim().toLowerCase()}`,
+        `${link.hostId}::${link.harness.trim().toLowerCase()}::${link.externalThreadId.trim().toLowerCase()}`,
         link.taskId,
       );
     }
-    for (const link of managedSessionLinks) {
-      if (!link.externalThreadId) continue;
-      managedTaskByExtKey.set(
-        `${link.hostId}::${link.harness}::${link.externalThreadId.trim().toLowerCase()}`,
-        link.taskId,
-      );
+
+    const codexManagedTaskByTitleCwd = new Map<string, string>();
+    for (const link of managedTaskRows) {
+      const ref =
+        link.sourceRefJson && typeof link.sourceRefJson === 'object'
+          ? (link.sourceRefJson as Record<string, unknown>)
+          : null;
+      const srcHarness = typeof ref?.sourceHarness === 'string' ? ref.sourceHarness.trim().toLowerCase() : '';
+      const origHarness = (link.originalHarness ?? '').trim().toLowerCase();
+      const curHarness = (link.harness ?? '').trim().toLowerCase();
+      if (srcHarness === 'codex' || origHarness === 'codex' || curHarness === 'codex') {
+        codexManagedTaskIds.add(link.taskId);
+      }
+      if (link.originExternalId) {
+        const normExt = link.originExternalId.trim().toLowerCase();
+        for (const h of new Set([curHarness, origHarness, srcHarness].filter(Boolean))) {
+          managedTaskByExtKey.set(`${link.hostId}::${h}::${normExt}`, link.taskId);
+        }
+      }
+      const anchors = (link.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null) ?? {};
+      for (const [anchorKey, anchor] of Object.entries(anchors)) {
+        const prefix = anchorKey.split('::')[0]?.trim().toLowerCase() ?? '';
+        if (prefix === 'codex') codexManagedTaskIds.add(link.taskId);
+        const extId = typeof anchor?.externalThreadId === 'string' ? anchor.externalThreadId.trim().toLowerCase() : '';
+        if (prefix && extId) {
+          managedTaskByExtKey.set(`${link.hostId}::${prefix}::${extId}`, link.taskId);
+        }
+      }
+      if (codexManagedTaskIds.has(link.taskId)) {
+        const cleanTitle = link.title.replace(/^\[接管\]\s*/, '').trim().toLowerCase();
+        const normCwd = normalizeWorkspacePathForCompare(link.worktreePath);
+        if (cleanTitle && normCwd) {
+          const tcKey = `${link.hostId}::${cleanTitle}::${normCwd}`;
+          if (!codexManagedTaskByTitleCwd.has(tcKey)) {
+            codexManagedTaskByTitleCwd.set(tcKey, link.taskId);
+          }
+        }
+      }
     }
 
     const filtered = rows.filter((r) => {
@@ -4064,10 +4112,26 @@ export function createExternalSessionRoutes(
           typeof summary.takenOverTaskId === 'string' && summary.takenOverTaskId.trim()
             ? String(summary.takenOverTaskId)
             : null;
-        const takenOverTaskId =
+        let takenOverTaskId =
           summaryTakenOver ??
-          managedTaskByExtKey.get(`${r.hostId}::${r.harness}::${r.externalId.trim().toLowerCase()}`) ??
+          managedTaskByExtKey.get(
+            `${r.hostId}::${r.harness.trim().toLowerCase()}::${r.externalId.trim().toLowerCase()}`,
+          ) ??
           null;
+        let suppressOrphanActiveWriting = false;
+        if (!takenOverTaskId && r.harness.trim().toLowerCase() === 'codex') {
+          const cleanTitle = r.title.replace(/^\[接管\]\s*/, '').trim().toLowerCase();
+          const normCwd = normalizeWorkspacePathForCompare(r.cwd);
+          if (cleanTitle && normCwd) {
+            const matchedTaskId = codexManagedTaskByTitleCwd.get(`${r.hostId}::${cleanTitle}::${normCwd}`) ?? null;
+            if (matchedTaskId) {
+              takenOverTaskId = matchedTaskId;
+              if (!codexActiveTaskIds.has(matchedTaskId)) {
+                suppressOrphanActiveWriting = true;
+              }
+            }
+          }
+        }
         const ctxMeta =
           summary.contextMeta && typeof summary.contextMeta === 'object'
             ? (summary.contextMeta as ExternalContextMeta)
@@ -4080,7 +4144,7 @@ export function createExternalSessionRoutes(
           title: r.title,
           cwd: r.cwd,
           updatedAt: r.updatedAtExt instanceof Date ? r.updatedAtExt.toISOString() : String(r.updatedAtExt),
-          activeWriting: extService.isHostOnline(r.hostId) && Boolean(r.activeWriting),
+          activeWriting: !suppressOrphanActiveWriting && extService.isHostOnline(r.hostId) && Boolean(r.activeWriting),
           takenOverTaskId,
           snippet: typeof summary.snippet === 'string' ? String(summary.snippet) : null,
           detectedModel:

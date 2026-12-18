@@ -136,6 +136,7 @@ const switchExecutorSchema = z.object({
   bridgeMcpNames: z.array(z.string().max(120)).max(32).optional(),
   bridgeSkillSlugs: z.array(z.string().max(120)).max(32).optional(),
   interruptConflictingTasks: z.boolean().optional(),
+  forceFreshSession: z.boolean().optional(),
   followUpPrompt: z.string().max(200_000).optional(),
   reason: z.string().max(400).optional(),
 });

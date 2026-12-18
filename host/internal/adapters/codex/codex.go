@@ -1406,6 +1406,12 @@ func applyCodexMCPConfig(mcp *adapters.SessionMCPConfig, extras []adapters.Sessi
 	return out
 }
 
+var (
+	codexInitializeTimeout = 30 * time.Second
+	codexThreadCallTimeout = 45 * time.Second
+	codexForkCallTimeout   = 60 * time.Second
+)
+
 func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams, cb adapters.SessionCallbacks) (adapters.SessionHandle, error) {
 	bin, err := rpc.ResolveBinary("CC_BIN_CODEX", "codex")
 	if err != nil {
@@ -1448,21 +1454,25 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	proc.SetServerRequestHandler(s.handleApprovalRPC)
 	proc.SetLineHandler(s.handleNotification)
 
-	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	if _, err := proc.Call(initCtx, "initialize", map[string]any{
+	initCtx, initCancel := context.WithTimeout(ctx, codexInitializeTimeout)
+	_, initErr := proc.Call(initCtx, "initialize", map[string]any{
 		"clientInfo": map[string]any{"name": "cc-agent", "version": "0.3.0"},
 		"capabilities": map[string]any{
 			"experimentalApi": true,
 		},
-	}); err != nil {
+	})
+	initCancel()
+	if initErr != nil {
 		// Graceful fallback for older Codex CLI builds that reject capabilities
-		if _, fallbackErr := proc.Call(initCtx, "initialize", map[string]any{
+		fbCtx, fbCancel := context.WithTimeout(ctx, codexInitializeTimeout)
+		_, fallbackErr := proc.Call(fbCtx, "initialize", map[string]any{
 			"clientInfo": map[string]any{"name": "cc-agent", "version": "0.3.0"},
-		}); fallbackErr != nil {
+		})
+		fbCancel()
+		if fallbackErr != nil {
 			_ = proc.Close()
 			_ = launch.Close()
-			return nil, fmt.Errorf("codex initialize: %w", err)
+			return nil, fmt.Errorf("codex initialize: %w", fallbackErr)
 		}
 	}
 	_ = proc.Notify("initialized", map[string]any{})
@@ -1471,16 +1481,20 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	var threadResp rpc.RawMessage
 	forkedFromThreadID := ""
 	if params.ResumeThreadID != "" {
-		threadResp, err = proc.Call(initCtx, "thread/resume", map[string]any{
+		resumeCtx, resumeCancel := context.WithTimeout(ctx, codexThreadCallTimeout)
+		threadResp, err = proc.Call(resumeCtx, "thread/resume", map[string]any{
 			"threadId":       params.ResumeThreadID,
 			"cwd":            params.WorktreePath,
 			"approvalPolicy": approvalPolicy,
 			"sandbox":        sandbox,
 		})
+		resumeCancel()
 		if isCodexActiveWriterError(err) {
 			forkedFromThreadID = params.ResumeThreadID
-			// Preserve full conversation history when forking a desktop-locked thread!
-			threadResp, err = proc.Call(initCtx, "thread/fork", buildCodexForkParams(
+			// Preserve full conversation history when forking a desktop-locked thread;
+			// large multi-hour rollouts on Windows NTFS need their own dedicated timeout budget.
+			forkCtx, forkCancel := context.WithTimeout(ctx, codexForkCallTimeout)
+			threadResp, err = proc.Call(forkCtx, "thread/fork", buildCodexForkParams(
 				params.ResumeThreadID,
 				params.WorktreePath,
 				approvalPolicy,
@@ -1488,9 +1502,11 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 				s.model,
 				true,
 			))
+			forkCancel()
 			if err != nil && isCodexUnknownFieldError(err) {
 				// Fallback for older Codex CLI builds that reject explicit `excludeTurns` param
-				threadResp, err = proc.Call(initCtx, "thread/fork", buildCodexForkParams(
+				forkFbCtx, forkFbCancel := context.WithTimeout(ctx, codexForkCallTimeout)
+				threadResp, err = proc.Call(forkFbCtx, "thread/fork", buildCodexForkParams(
 					params.ResumeThreadID,
 					params.WorktreePath,
 					approvalPolicy,
@@ -1498,15 +1514,18 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 					s.model,
 					false,
 				))
+				forkFbCancel()
 			}
 		}
 	} else {
-		threadResp, err = proc.Call(initCtx, "thread/start", map[string]any{
+		startCtx, startCancel := context.WithTimeout(ctx, codexThreadCallTimeout)
+		threadResp, err = proc.Call(startCtx, "thread/start", map[string]any{
 			"cwd":            params.WorktreePath,
 			"approvalPolicy": approvalPolicy,
 			"sandbox":        sandbox,
 			"model":          s.model,
 		})
+		startCancel()
 	}
 	if err != nil {
 		_ = proc.Close()
@@ -1994,12 +2013,21 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 			return
 		}
 		items := parseCodexRateLimits(msg.Params, "active_push")
+		anyExhausted := false
 		for _, item := range items {
 			if s.cb.OnQuotaUpdate != nil {
 				s.cb.OnQuotaUpdate(item)
 			}
+			if item.Status == protocol.QuotaStatusExhausted {
+				anyExhausted = true
+			}
 		}
-		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Params))
+		// Only emit a task-level `rate_limit` event when quota is genuinely exhausted;
+		// routine telemetry ticks (e.g. 2% used or custom-provider all-null rateLimits)
+		// must NOT masquerade as terminal rate-limit errors or trip auto-failover.
+		if anyExhausted && s.cb.Emit != nil {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Params))
+		}
 	case "turn/completed":
 		if s.cb.OnTurnFinished != nil {
 			s.cb.OnTurnFinished()

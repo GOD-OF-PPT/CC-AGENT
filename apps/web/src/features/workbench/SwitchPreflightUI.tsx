@@ -19,7 +19,10 @@ export interface StagedSwitchBannerProps {
   bridgeSkillSlugs: string[];
   willResumeNativeThread?: boolean;
   busy?: boolean;
+  resuming?: boolean;
+  resumeError?: string | null;
   onResumeNow: () => void;
+  onForceFreshResume?: () => void;
   onCancel?: () => void;
 }
 
@@ -31,28 +34,36 @@ export function StagedSwitchBanner({
   bridgeSkillSlugs,
   willResumeNativeThread,
   busy,
+  resuming,
+  resumeError,
   onResumeNow,
+  onForceFreshResume,
   onCancel,
 }: StagedSwitchBannerProps) {
   const targetLabel = HARNESS_DISPLAY_LABELS[targetHarness] ?? targetHarness;
   const fromLabel =
     HARNESS_DISPLAY_LABELS[fromHarness as HarnessKind] ?? fromHarness;
   const hasBridges = bridgeMcpNames.length > 0 || bridgeSkillSlugs.length > 0;
+  const isActionDisabled = Boolean(busy || resuming);
 
   return (
     <div
-      className="cc-staged-switch-banner"
+      className={`cc-staged-switch-banner${resuming ? ' is-resuming' : ''}`}
       role="status"
       aria-live="polite"
+      aria-busy={resuming ? true : undefined}
     >
       <div className="cc-staged-switch-meta">
         <span className="cc-staged-switch-title">
-          <CheckIcon size={12} />
-          已切至 {targetLabel}
-          {targetModel ? ` · ${targetModel}` : ''} 待命
+          {resuming ? <span className="v3-spinner" aria-hidden="true" /> : <CheckIcon size={12} />}
+          {resuming
+            ? `正在唤醒 ${targetLabel}${targetModel ? ` · ${targetModel}` : ''}…`
+            : `已切至 ${targetLabel}${targetModel ? ` · ${targetModel}` : ''} 待命`}
         </span>
         <span className="cc-staged-switch-sub">
-          （自 {fromLabel} · {willResumeNativeThread ? '将热恢复原生线程 + 离线磁盘对账' : '将携带账本交接'}）
+          {resuming
+            ? '（正在连接宿主机恢复线程并同步增量账本，大会话首次唤醒约需数秒…）'
+            : `（自 ${fromLabel} · ${willResumeNativeThread ? '将热恢复原生线程 + 离线磁盘对账' : '将携带账本交接'}）`}
         </span>
         {hasBridges && (
           <span className="cc-staged-switch-bridges">
@@ -68,25 +79,66 @@ export function StagedSwitchBanner({
             ))}
           </span>
         )}
+        {!resuming && resumeError && (
+          <div
+            className="cc-staged-switch-error"
+            role="alert"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              marginTop: '4px',
+              padding: '4px 8px',
+              borderRadius: '8px',
+              fontSize: '12px',
+              color: 'var(--danger, #b42318)',
+              background: 'color-mix(in srgb, var(--danger, #b42318) 10%, transparent)',
+              border: '1px solid color-mix(in srgb, var(--danger, #b42318) 28%, transparent)',
+            }}
+          >
+            <AlertCircleIcon size={12} />
+            <span>断点唤醒失败：{resumeError}</span>
+          </div>
+        )}
       </div>
 
       <div className="cc-staged-switch-actions">
-        <span className="cc-staged-switch-hint">输入新指令发送，或</span>
+        <span className="cc-staged-switch-hint">
+          {resuming ? '请稍候，无需重复点击' : '输入新指令发送，或'}
+        </span>
         <button
           type="button"
           className="cc-mini-btn v3-error-primary-btn"
-          disabled={busy}
+          disabled={isActionDisabled}
+          aria-busy={resuming ? true : undefined}
           onClick={onResumeNow}
           style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
         >
-          <ArrowRightIcon size={11} />
-          <span>立即从断点继续执行</span>
+          {resuming ? <span className="v3-spinner" aria-hidden="true" /> : <ArrowRightIcon size={11} />}
+          <span>
+            {resuming
+              ? `正在唤醒 ${targetLabel} 恢复断点…`
+              : resumeError
+                ? '重试断点恢复'
+                : '立即从断点继续执行'}
+          </span>
         </button>
+        {!resuming && resumeError && onForceFreshResume && (
+          <button
+            type="button"
+            className="cc-mini-btn"
+            disabled={isActionDisabled}
+            title="跳过锁定的本地原生线程，新建干净线程并携带完整进度账本继续"
+            onClick={onForceFreshResume}
+          >
+            新建清爽线程接力
+          </button>
+        )}
         {onCancel && (
           <button
             type="button"
             className="cc-mini-btn"
-            disabled={busy}
+            disabled={isActionDisabled}
             title="取消待命切换，恢复原执行器"
             onClick={onCancel}
           >

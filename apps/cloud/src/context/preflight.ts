@@ -95,6 +95,41 @@ const EFFORT_RANK: Record<string, number> = {
   max: 6,
 };
 
+const HARNESS_INTERNAL_BUILTIN_SKILL_SLUGS = new Set([
+  'agy-customizations',
+  'antigravity-guide',
+  'antigravity_guide',
+  'automation',
+  'conversations',
+  'document_deliverables',
+  'generative_ui',
+  'mcp-app-development',
+  'migrate-agent-settings',
+  'migrate-workflows',
+  'permissioned-github',
+  'plugin',
+  'run-workflow',
+  'swarm',
+  'swarm_monitor',
+  'swarm_narrator',
+  'swarm_pane',
+  'theme',
+  'ui-plugin-navigation',
+]);
+
+export function isHarnessInternalBuiltinSkillSlug(slug: string | null | undefined): boolean {
+  const norm = (slug ?? '').trim().toLowerCase();
+  if (!norm) return false;
+  return HARNESS_INTERNAL_BUILTIN_SKILL_SLUGS.has(norm);
+}
+
+export function isHarnessInternalBuiltinSkill(entry: Pick<SkillCapabilityEntry, 'slug' | 'filePath'>): boolean {
+  if (isHarnessInternalBuiltinSkillSlug(entry.slug)) return true;
+  const p = (entry.filePath ?? '').trim();
+  if (p && /[/\\]antigravity[/\\]builtin[/\\]skills[/\\]/i.test(p)) return true;
+  return false;
+}
+
 function normalizeEffortToken(raw: string | undefined | null): string {
   const t = (raw ?? '').trim().toLowerCase();
   if (!t) return '';
@@ -501,6 +536,7 @@ function evaluateParityForTarget(
     additionalSourceHarnesses?: string[];
     inheritedBridgeMcps?: string[];
     inheritedBridgeSkills?: string[];
+    returningToOriginHarness?: boolean;
   },
 ): {
   autoBridgeMcps: string[];
@@ -510,11 +546,13 @@ function evaluateParityForTarget(
 } {
   const targetKey = targetHarness.toLowerCase();
   const sourceKey = sourceHarness.toLowerCase();
-  const sourceKeys = new Set<string>(
-    [sourceKey, ...(lineage?.additionalSourceHarnesses ?? []).map((h) => h.trim().toLowerCase())].filter(
-      (h) => Boolean(h) && h !== targetKey,
-    ),
-  );
+  const sourceKeys = lineage?.returningToOriginHarness
+    ? new Set<string>()
+    : new Set<string>(
+        [sourceKey, ...(lineage?.additionalSourceHarnesses ?? []).map((h) => h.trim().toLowerCase())].filter(
+          (h) => Boolean(h) && h !== targetKey,
+        ),
+      );
   const inheritedMcpLower = new Set(
     (lineage?.inheritedBridgeMcps ?? []).map((x) => x.trim().toLowerCase()).filter(Boolean),
   );
@@ -625,6 +663,7 @@ function evaluateParityForTarget(
     if (evaluatedSkill.has(key)) return;
     evaluatedSkill.add(key);
 
+    if (isHarnessInternalBuiltinSkill(entry)) return;
     const nativeInTarget = (entry.nativeHarnesses ?? []).some((h) => h.toLowerCase() === targetKey);
     if (nativeInTarget) return;
     autoBridgeSkills.push(entry.slug);
@@ -800,6 +839,7 @@ export async function evaluateSwitchPreflight(
     additionalSourceHarnesses?: string[];
     inheritedBridgeMcps?: string[];
     inheritedBridgeSkills?: string[];
+    returningToOriginHarness?: boolean;
     targetHarness: HarnessKind;
     targetChannelId?: string | null;
     targetModel?: string | null;
@@ -845,6 +885,7 @@ export async function evaluateSwitchPreflight(
       additionalSourceHarnesses: input.additionalSourceHarnesses,
       inheritedBridgeMcps: input.inheritedBridgeMcps,
       inheritedBridgeSkills: input.inheritedBridgeSkills,
+      returningToOriginHarness: input.returningToOriginHarness,
     },
   );
 

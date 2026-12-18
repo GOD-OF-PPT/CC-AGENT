@@ -495,4 +495,46 @@ describe('sessionGrouping unified Thread model & Jump Palette ranking', () => {
     const buckets = partitionLifecycleBuckets(unified);
     expect(buckets.find((b) => b.key === 'working')?.rows.map((r) => r.id)).toEqual(['t-dup-running']);
   });
+
+  it('deduplicates original codex external session even after managed task switched harness to droid', () => {
+    const switchedTask: TaskItem = {
+      id: 't-d1694dd2',
+      projectId: 'prj_1',
+      hostId: 'h_1',
+      title: '推栏全量召回｜总控｜63 项',
+      description: '',
+      status: 'review',
+      mode: 'main_dir',
+      branchName: 'main',
+      worktreePath: 'E:\\githome\\CC-AGENT',
+      baseBranch: 'main',
+      harness: 'droid',
+      originalHarness: 'codex',
+      originKind: 'external_resumed',
+      originExternalId: '01a21ba0-16ca-7270-9eb7-c0dd937e51be',
+      model: 'deepseek-v4.1-flash-1017',
+      effort: 'high',
+      permissionLevel: 'full_auto',
+      queueOrder: 0,
+      queuedOffline: false,
+      lifecycleState: 'active',
+      createdAt: '2026-12-18T00:00:00Z',
+      updatedAt: '2026-12-18T10:13:57Z',
+    };
+    const exts: ExternalSessionItem[] = [
+      {
+        id: 'ext_orig_codex',
+        hostId: 'h_1',
+        harness: 'codex',
+        externalId: '01a21ba0-16ca-7270-9eb7-c0dd937e51be',
+        title: '推栏全量召回｜总控｜63 项',
+        cwd: 'E:\\githome\\CC-AGENT',
+        updatedAt: '2026-12-18T07:50:00Z',
+        activeWriting: false,
+        syncedAt: '2026-12-18T10:44:00Z',
+      },
+    ];
+    const unified = buildUnifiedSessions([switchedTask], exts, PROJECTS);
+    expect(unified.map((u) => u.id)).toEqual(['t-d1694dd2']);
+  });
 });

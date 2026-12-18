@@ -550,4 +550,105 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
       stripMarkdownForPreview('已完成对账，写入 [ledger.md](file:///E:/githome/tuilan/.agents/task/ledger.md#L44-L52) **保留区**'),
     ).toBe('已完成对账，写入 ledger.md 保留区');
   });
+
+  it('shows immediate spinner & waking label while resuming and inline error + fresh-thread button on failure', () => {
+    const onResumeNow = vi.fn();
+    const onForceFreshResume = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    // 1. Active resuming state shows spinner + live waking text
+    act(() => {
+      root.render(
+        <StagedSwitchBanner
+          fromHarness="droid"
+          targetHarness="codex"
+          targetModel="gpt-6.1-sol"
+          bridgeMcpNames={[]}
+          bridgeSkillSlugs={[]}
+          willResumeNativeThread={true}
+          resuming={true}
+          onResumeNow={onResumeNow}
+          onForceFreshResume={onForceFreshResume}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('正在唤醒 Codex 恢复断点…');
+    expect(container.textContent).toContain('正在连接宿主机恢复线程并同步增量账本');
+    expect(container.querySelector('.v3-spinner')).toBeTruthy();
+    const busyBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('正在唤醒 Codex 恢复断点…'),
+    );
+    expect(busyBtn?.disabled).toBe(true);
+
+    // 2. Failure state surfaces inline alert + retry & fresh-thread recovery action
+    act(() => {
+      root.render(
+        <StagedSwitchBanner
+          fromHarness="droid"
+          targetHarness="codex"
+          targetModel="gpt-6.1-sol"
+          bridgeMcpNames={[]}
+          bridgeSkillSlugs={[]}
+          willResumeNativeThread={true}
+          resuming={false}
+          resumeError="codex thread start/resume: timeout waiting for thread/fork"
+          onResumeNow={onResumeNow}
+          onForceFreshResume={onForceFreshResume}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('断点唤醒失败：codex thread start/resume: timeout waiting for thread/fork');
+    const freshBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('新建清爽线程接力'),
+    );
+    expect(freshBtn).toBeTruthy();
+    act(() => {
+      freshBtn!.click();
+    });
+    expect(onForceFreshResume).toHaveBeenCalledTimes(1);
+    act(() => root.unmount());
+  });
+
+  it('suppresses transient willRetry=true Codex reconnect events and formats nested error objects cleanly', () => {
+    const blocks = buildTimelineBlocks({
+      harness: 'codex',
+      liveEvents: [
+        {
+          id: 'ev_retry_1',
+          seq: 1,
+          sessionId: 's1',
+          eventType: 'error',
+          payload: {
+            error: {
+              message: 'Reconnecting... 2/5',
+              codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 404 } },
+            },
+            willRetry: true,
+          },
+          createdAt: '2026-12-18T10:51:10Z',
+        },
+        {
+          id: 'ev_terminal_1',
+          seq: 2,
+          sessionId: 's1',
+          eventType: 'error',
+          payload: {
+            error: {
+              message: 'Upstream gateway rejected request',
+              additionalDetails: 'HTTP 502 Bad Gateway',
+            },
+            willRetry: false,
+          },
+          createdAt: '2026-12-18T10:51:20Z',
+        },
+      ],
+    });
+    const errorBlocks = blocks.filter((b) => b.type === 'error');
+    expect(errorBlocks).toHaveLength(1);
+    expect(errorBlocks[0]!.type === 'error' && errorBlocks[0]!.text).toBe(
+      'Upstream gateway rejected request (HTTP 502 Bad Gateway)',
+    );
+  });
 });

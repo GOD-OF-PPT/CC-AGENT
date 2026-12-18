@@ -15,7 +15,7 @@ import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../comp
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 
-const LATEST_HOST_VERSION = '0.4.15';
+const LATEST_HOST_VERSION = '0.4.16';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
   return h.os.toLowerCase().includes('win')
@@ -43,6 +43,7 @@ function isHostVersionBelow(current: string, target: string): boolean {
 interface SettingsPageProps {
   user: AuthUser;
   hosts: HostItem[];
+  section?: 'all' | 'hosts' | 'security';
   onRefreshHosts: () => Promise<void>;
   onUserUpdated: (user: AuthUser) => void;
 }
@@ -50,6 +51,7 @@ interface SettingsPageProps {
 export function SettingsPage({
   user,
   hosts,
+  section = 'all',
   onRefreshHosts,
   onUserUpdated,
 }: SettingsPageProps) {
@@ -224,32 +226,42 @@ export function SettingsPage({
   }
 
   const loginFactorCount = credentials.filter((c) => c.kind === 'passkey' || c.kind === 'totp').length;
+  const showHostsSection = section === 'all' || section === 'hosts';
+  const showSecuritySection = section === 'all' || section === 'security';
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16, maxWidth: 1120 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
-        <div style={{ minWidth: 0, flex: '1 1 200px' }}>
-          <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>设置与安全中心</h1>
-          <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
-            管理宿主机配对、默认代码仓库根目录、Passkey 凭证、免打扰时段与只读审计日志
-          </p>
+      {section !== 'hosts' && (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+          <div style={{ minWidth: 0, flex: '1 1 200px' }}>
+            <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>
+              {section === 'security' ? '安全认证与只读审计日志' : '设置与安全中心'}
+            </h1>
+            <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
+              {section === 'security'
+                ? '管理 Passkey 多设备安全凭证与不可篡改安全审计日志'
+                : '管理宿主机配对、默认代码仓库根目录、Passkey 凭证、免打扰时段与只读审计日志'}
+            </p>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => {
+              void onRefreshHosts();
+              void loadSecurityData();
+            }}
+          >
+            <RefreshIcon size={14} /> 刷新
+          </Button>
         </div>
-        <Button
-          type="button"
-          size="sm"
-          onClick={() => {
-            void onRefreshHosts();
-            void loadSecurityData();
-          }}
-        >
-          <RefreshIcon size={14} /> 刷新
-        </Button>
-      </div>
+      )}
 
       {error && <Banner tone="error">{error}</Banner>}
       {notice && <Banner tone="green">{notice}</Banner>}
 
       <div className="cc-settings-grid">
+        {showHostsSection && (
+        <>
         <Card
           title="主机配对与设备令牌"
           subtitle="宿主机主动出站 WSS 连接 Cloud，无需内网穿透或公网入站端口"
@@ -470,7 +482,11 @@ export function SettingsPage({
             </div>
           </form>
         </Card>
+        </>
+        )}
 
+        {showSecuritySection && (
+        <>
         <Card
           title="Passkey 与认证凭证"
           subtitle="支持在 iPhone / MacBook / Windows 等多设备分别绑定 Passkey"
@@ -569,7 +585,11 @@ export function SettingsPage({
             )}
           </div>
         </Card>
+        </>
+        )}
       </div>
+      {showHostsSection && (
+      <>
       <ConfirmModal
         open={Boolean(stopTarget)}
         title="停止宿主机 cc-host 连接"
@@ -611,6 +631,8 @@ export function SettingsPage({
           if (target) await handleRevokeHost(target);
         }}
       />
+      </>
+      )}
     </div>
   );
 }

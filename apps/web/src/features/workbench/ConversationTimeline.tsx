@@ -1012,12 +1012,31 @@ export function buildTimelineBlocks(params: {
           timestamp: ev.createdAt,
         });
       } else if (ev.eventType === 'error') {
+        if (p.willRetry === true || p.will_retry === true) {
+          continue;
+        }
+        const nestedErr =
+          p.error && typeof p.error === 'object' ? (p.error as Record<string, unknown>) : null;
+        const nestedMsg =
+          nestedErr && typeof nestedErr.message === 'string' && nestedErr.message.trim()
+            ? nestedErr.message.trim()
+            : '';
+        const extraDetails =
+          typeof nestedErr?.additionalDetails === 'string' && nestedErr.additionalDetails.trim()
+            ? nestedErr.additionalDetails.trim()
+            : typeof p.additionalDetails === 'string' && p.additionalDetails.trim()
+              ? p.additionalDetails.trim()
+              : '';
         const errMsg =
           typeof p.message === 'string' && p.message.trim()
             ? p.message
             : typeof p.error === 'string' && p.error.trim()
               ? p.error
-              : JSON.stringify(p);
+              : nestedMsg
+                ? extraDetails && !nestedMsg.includes(extraDetails)
+                  ? `${nestedMsg} (${extraDetails})`
+                  : nestedMsg
+                : JSON.stringify(p);
         raw.push({ type: 'error', id: ev.id, text: errMsg, timestamp: ev.createdAt });
       }
     }
@@ -2483,11 +2502,7 @@ export function ConversationTimeline({
                 }
                 if (ap.status === 'pending') {
                   return (
-                    <div
-                      data-block-id={block.id}
-                      className="v3-security-surface"
-                      data-security-surface="true"
-                    >
+                    <div data-block-id={block.id}>
                       {onDecideApproval && <ApprovalCard approval={ap} onDecide={onDecideApproval} />}
                     </div>
                   );

@@ -9,6 +9,7 @@ import { and, desc, eq } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import { isDroidCoreModel } from '../channels/factorySubscription.js';
 import type { ModelChannelService } from '../channels/service.js';
+import { isExhaustedRateLimitEventPayload } from '../context/ledger.js';
 import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
 import {
@@ -824,9 +825,9 @@ export class WorkflowEngine {
   private async handleHostEvent(_hostId: string, env: SequencedEventEnvelope): Promise<void> {
     const p = (env.payload ?? {}) as Record<string, unknown>;
 
-    // 1. Auto Quota Switch on rate_limit, status=failed(rate_limit), or quota-classified terminal error (FR-ORC-05, FR-QUO-05)
+    // 1. Auto Quota Switch on genuine exhausted rate_limit, status=failed(rate_limit), or quota-classified terminal error (FR-ORC-05, FR-QUO-05)
     const isQuotaTrigger =
-      env.eventType === 'rate_limit' ||
+      (env.eventType === 'rate_limit' && isExhaustedRateLimitEventPayload(p)) ||
       (env.eventType === 'status' && p.status === 'failed' && p.reason === 'rate_limit') ||
       (env.eventType === 'error' &&
         p.blocked !== true &&

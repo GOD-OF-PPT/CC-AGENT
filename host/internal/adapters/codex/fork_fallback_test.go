@@ -58,12 +58,18 @@ func runMockCodexAppServer() {
 
 		switch req.Method {
 		case "initialize":
+			if d, err := time.ParseDuration(os.Getenv("CC_TEST_MOCK_INIT_DELAY")); err == nil && d > 0 {
+				time.Sleep(d)
+			}
 			_ = enc.Encode(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
 				"result":  map[string]any{"serverInfo": map[string]any{"name": "mock-codex"}},
 			})
 		case "thread/resume":
+			if d, err := time.ParseDuration(os.Getenv("CC_TEST_MOCK_RESUME_DELAY")); err == nil && d > 0 {
+				time.Sleep(d)
+			}
 			var p struct {
 				ThreadID string `json:"threadId"`
 			}
@@ -77,6 +83,9 @@ func runMockCodexAppServer() {
 				},
 			})
 		case "thread/fork":
+			if d, err := time.ParseDuration(os.Getenv("CC_TEST_MOCK_FORK_DELAY")); err == nil && d > 0 {
+				time.Sleep(d)
+			}
 			_ = enc.Encode(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
@@ -158,5 +167,53 @@ func TestStartSessionAutoForksOnActiveWriterConflict(t *testing.T) {
 	}
 	if !strings.Contains(logStr, `turn/start `) || !strings.Contains(logStr, `"threadId":"forked-thread-2"`) {
 		t.Fatalf("expected turn/start to use forked-thread-2, got:\n%s", logStr)
+	}
+}
+
+func TestStartSessionForkGetsIndependentTimeoutBudget(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	tmpDir := t.TempDir()
+
+	origInit, origThread, origFork := codexInitializeTimeout, codexThreadCallTimeout, codexForkCallTimeout
+	codexInitializeTimeout = 350 * time.Millisecond
+	codexThreadCallTimeout = 350 * time.Millisecond
+	codexForkCallTimeout = 500 * time.Millisecond
+	t.Cleanup(func() {
+		codexInitializeTimeout = origInit
+		codexThreadCallTimeout = origThread
+		codexForkCallTimeout = origFork
+	})
+
+	// Combined initialize (200ms) + resume (200ms) + fork (250ms) = 650ms > any single phase budget,
+	// proving thread/fork receives its own fresh timeout instead of sharing initialize's deadline.
+	t.Setenv("CC_BIN_CODEX", exe)
+	t.Setenv("CC_TEST_MOCK_CODEX_SERVER", "1")
+	t.Setenv("CC_TEST_MOCK_INIT_DELAY", "200ms")
+	t.Setenv("CC_TEST_MOCK_RESUME_DELAY", "200ms")
+	t.Setenv("CC_TEST_MOCK_FORK_DELAY", "250ms")
+
+	adapter := New()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	handle, err := adapter.StartSession(ctx, adapters.StartParams{
+		SessionID:       "ses_test_fork_budget",
+		TaskID:          "t_test_fork_budget",
+		WorktreePath:    tmpDir,
+		Model:           "gpt-6.1-sol",
+		PermissionLevel: protocol.PermissionLevelFullAuto,
+		ResumeThreadID:  "locked-thread-1",
+		InitialPrompt:   "resume from checkpoint",
+	}, adapters.SessionCallbacks{})
+	if err != nil {
+		t.Fatalf("expected StartSession to succeed with independent per-RPC timeouts, got: %v", err)
+	}
+	defer func() { _ = handle.Close() }()
+
+	if got := handle.ExternalThreadID(); got != "forked-thread-2" {
+		t.Fatalf("expected forked-thread-2, got %q", got)
 	}
 }

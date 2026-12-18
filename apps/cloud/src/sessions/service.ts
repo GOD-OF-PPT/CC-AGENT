@@ -36,6 +36,7 @@ import { recordAudit } from '../audit/service.js';
 import type { ModelChannelService } from '../channels/service.js';
 import {
   buildTaskProgressLedger,
+  isExhaustedRateLimitEventPayload,
   LEDGER_FILE_PATH,
   LEDGER_REL_PATH,
 } from '../context/ledger.js';
@@ -45,6 +46,8 @@ import {
   diffWorkspaceSnapshots,
   evaluateSwitchPreflight,
   findConflictingDirectoryTasks,
+  isHarnessInternalBuiltinSkillSlug,
+  normalizeWorkspacePathForCompare,
 } from '../context/preflight.js';
 import {
   buildDynamicPortableHandoff,
@@ -416,6 +419,14 @@ function isMissingResumeSessionError(errMsg: string): boolean {
     low.includes('thread not found')
   );
 }
+
+export function isCodexResumeOrForkTimeoutError(errMsg: string): boolean {
+  return /codex thread start\/resume:.*(?:timeout waiting for thread\/(?:fork|resume)|context deadline exceeded)/i.test(
+    errMsg,
+  );
+}
+
+export { isExhaustedRateLimitEventPayload };
 
 export class SessionService {
   private readonly db: AppDb;
@@ -1445,6 +1456,29 @@ export class SessionService {
 
     // Persist initial user prompt (including image/file attachment previews) into host_events
     const prompt = opts.initialPrompt ?? task.description;
+    if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role) && prompt) {
+      await this.db
+        .update(tasks)
+        .set({ status: 'running', updatedAt: new Date() })
+        .where(eq(tasks.id, task.id))
+        .catch(() => {});
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', {
+          taskId: task.id,
+          status: 'running',
+          harness,
+          channelId,
+          model,
+          effort,
+        }),
+      );
+      await this.recordExecutorMilestoneEvent(task.hostId, task.id, sessionId, {
+        status: 'starting',
+        harness,
+        model,
+        resumingThread: Boolean(opts.resumeThreadId),
+      }).catch(() => {});
+    }
     const visiblePrompt =
       opts.userVisiblePrompt !== undefined ? opts.userVisiblePrompt : prompt;
     if (
@@ -1517,6 +1551,10 @@ export class SessionService {
       }
     }
 
+    if (effectiveBridgeSkills) {
+      effectiveBridgeSkills = effectiveBridgeSkills.filter((s) => !isHarnessInternalBuiltinSkillSlug(s));
+    }
+
     const requestSessionStart = (
       chosenModel: string,
       resumeThreadId: string | undefined,
@@ -1548,7 +1586,7 @@ export class SessionService {
             ? { bridgeSkillSlugs: effectiveBridgeSkills }
             : {}),
         }),
-        45_000,
+        90_000,
       );
 
     try {
@@ -1559,10 +1597,14 @@ export class SessionService {
         resp = await requestSessionStart(effectiveModel, effectiveResumeThreadId, prompt || undefined);
       } catch (firstErr) {
         const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr ?? '');
-        if (harness === 'codex' && effectiveResumeThreadId && isCodexActiveWriterError(errMsg)) {
-          // Legacy cc-host (<= 0.3.4) or locked desktop Codex thread: seamlessly start a fresh
-          // unlocked Codex thread in the same workspace hydrated with prior conversation context,
-          // while keeping the UI user message bubble clean.
+        const isForkTimeout = isCodexResumeOrForkTimeoutError(errMsg);
+        if (harness === 'codex' && effectiveResumeThreadId && (isCodexActiveWriterError(errMsg) || isForkTimeout)) {
+          // Legacy cc-host (<= 0.4.15) or locked/oversized desktop Codex thread whose thread/fork
+          // timed out on Windows NTFS: mark any freshly created orphan fork rollout as taken over
+          // and seamlessly start a fresh unlocked Codex thread hydrated with prior conversation context.
+          if (isForkTimeout) {
+            await this.markOrphanCodexForkRolloutsTakenOver(task).catch(() => {});
+          }
           const fallbackWirePrompt = await this.buildCodexLockedThreadFallbackPrompt(
             task,
             effectiveResumeThreadId,
@@ -3306,10 +3348,51 @@ export class SessionService {
     return { forwarded };
   }
 
-  private collectTaskBridgeLineage(task: TaskRow): {
+  private async markOrphanCodexForkRolloutsTakenOver(task: TaskRow): Promise<void> {
+    const targetTitle = task.title.replace(/^\[接管\]\s*/, '').trim();
+    const targetCwd = normalizeWorkspacePathForCompare(task.worktreePath);
+    if (!targetTitle && !targetCwd) return;
+    const cutoff = new Date(Date.now() - 5 * 60_000);
+    const candidates = await this.db
+      .select()
+      .from(externalSessions)
+      .where(
+        and(
+          eq(externalSessions.hostId, task.hostId),
+          eq(externalSessions.harness, 'codex'),
+          gt(externalSessions.updatedAtExt, cutoff),
+        ),
+      );
+    for (const row of candidates) {
+      const rowTitle = row.title.replace(/^\[接管\]\s*/, '').trim();
+      const rowCwd = normalizeWorkspacePathForCompare(row.cwd);
+      const titleMatch = Boolean(targetTitle && rowTitle === targetTitle);
+      const cwdMatch = Boolean(targetCwd && rowCwd === targetCwd);
+      if (!titleMatch && !cwdMatch) continue;
+      const prevSummary =
+        row.summaryJson && typeof row.summaryJson === 'object'
+          ? (row.summaryJson as Record<string, unknown>)
+          : {};
+      if (prevSummary.takenOverTaskId === task.id && !row.activeWriting) continue;
+      await this.db
+        .update(externalSessions)
+        .set({
+          activeWriting: false,
+          summaryJson: { ...prevSummary, takenOverTaskId: task.id },
+        })
+        .where(eq(externalSessions.id, row.id))
+        .catch(() => {});
+    }
+  }
+
+  private collectTaskBridgeLineage(
+    task: TaskRow,
+    targetHarness?: HarnessKind,
+  ): {
     additionalSourceHarnesses: string[];
     inheritedBridgeMcps: string[];
     inheritedBridgeSkills: string[];
+    returningToOriginHarness: boolean;
   } {
     const additionalSourceHarnesses = new Set<string>();
     const inheritedBridgeMcps = new Set<string>();
@@ -3320,33 +3403,51 @@ export class SessionService {
       if (h) additionalSourceHarnesses.add(h);
     };
 
-    addHarness(task.originalHarness);
     const sourceRef =
       task.sourceRefJson && typeof task.sourceRefJson === 'object'
         ? (task.sourceRefJson as Record<string, unknown>)
         : null;
+    const originHarness = (
+      task.originalHarness?.trim() ||
+      (typeof sourceRef?.sourceHarness === 'string' ? sourceRef.sourceHarness.trim() : '')
+    ).toLowerCase();
+
+    if (targetHarness && originHarness && targetHarness.toLowerCase() === originHarness) {
+      return {
+        additionalSourceHarnesses: [],
+        inheritedBridgeMcps: [],
+        inheritedBridgeSkills: [],
+        returningToOriginHarness: true,
+      };
+    }
+
+    addHarness(task.originalHarness);
     if (typeof sourceRef?.sourceHarness === 'string') {
       addHarness(sourceRef.sourceHarness);
     }
 
     const prevStaged = task.stagedSwitchJson as StagedSwitchState | null | undefined;
-    if (prevStaged?.fromHarness) addHarness(prevStaged.fromHarness);
+    if (prevStaged?.fromHarness && (!originHarness || prevStaged.fromHarness.toLowerCase() === originHarness)) {
+      addHarness(prevStaged.fromHarness);
+    }
     for (const m of prevStaged?.bridgeMcpNames ?? []) {
       if (typeof m === 'string' && m.trim()) inheritedBridgeMcps.add(m.trim());
     }
     for (const s of prevStaged?.bridgeSkillSlugs ?? []) {
-      if (typeof s === 'string' && s.trim()) inheritedBridgeSkills.add(s.trim());
+      if (typeof s === 'string' && s.trim() && !isHarnessInternalBuiltinSkillSlug(s)) {
+        inheritedBridgeSkills.add(s.trim());
+      }
     }
 
     const anchors = (task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null) ?? {};
-    for (const [key, anchor] of Object.entries(anchors)) {
-      const prefix = key.split('::')[0];
-      if (prefix) addHarness(prefix);
+    for (const [, anchor] of Object.entries(anchors)) {
       for (const m of anchor?.bridgedMcps ?? []) {
         if (typeof m === 'string' && m.trim()) inheritedBridgeMcps.add(m.trim());
       }
       for (const s of anchor?.bridgedSkills ?? []) {
-        if (typeof s === 'string' && s.trim()) inheritedBridgeSkills.add(s.trim());
+        if (typeof s === 'string' && s.trim() && !isHarnessInternalBuiltinSkillSlug(s)) {
+          inheritedBridgeSkills.add(s.trim());
+        }
       }
     }
 
@@ -3354,6 +3455,7 @@ export class SessionService {
       additionalSourceHarnesses: Array.from(additionalSourceHarnesses),
       inheritedBridgeMcps: Array.from(inheritedBridgeMcps),
       inheritedBridgeSkills: Array.from(inheritedBridgeSkills),
+      returningToOriginHarness: false,
     };
   }
 
@@ -3397,7 +3499,7 @@ export class SessionService {
       opts.targetChannelId ?? null,
       task.sourceRefJson,
     );
-    const lineage = this.collectTaskBridgeLineage(task);
+    const lineage = this.collectTaskBridgeLineage(task, opts.targetHarness);
     return evaluateSwitchPreflight(this.db, this.hub, {
       hostId: task.hostId,
       targetHostId: opts.targetHostId,
@@ -3567,7 +3669,9 @@ export class SessionService {
 
     // Auto-resolve capability bridge plan whenever caller did not pass explicit lists
     let bridgeMcpNames = Array.isArray(opts.bridgeMcpNames) ? opts.bridgeMcpNames : [];
-    let bridgeSkillSlugs = Array.isArray(opts.bridgeSkillSlugs) ? opts.bridgeSkillSlugs : [];
+    let bridgeSkillSlugs = Array.isArray(opts.bridgeSkillSlugs)
+      ? opts.bridgeSkillSlugs.filter((s) => !isHarnessInternalBuiltinSkillSlug(s))
+      : [];
     let ruleFilesToAnchor: string[] = prevStaged?.ruleFilesToAnchor ?? [];
 
     const prevChannelId = task.channelId ?? null;
@@ -3604,8 +3708,13 @@ export class SessionService {
             task.sourceRefJson,
           );
 
-    if (opts.bridgeMcpNames === undefined || opts.bridgeSkillSlugs === undefined || ruleFilesToAnchor.length === 0) {
-      const lineage = this.collectTaskBridgeLineage(task);
+    const lineage = this.collectTaskBridgeLineage(task, resolvedTargetHarness);
+    const shouldRecomputeBridges =
+      lineage.returningToOriginHarness ||
+      opts.bridgeMcpNames === undefined ||
+      opts.bridgeSkillSlugs === undefined ||
+      ruleFilesToAnchor.length === 0;
+    if (shouldRecomputeBridges) {
       const preflight = await evaluateSwitchPreflight(this.db, this.hub, {
         hostId: task.hostId,
         worktreePath: task.worktreePath,
@@ -3620,9 +3729,16 @@ export class SessionService {
         hasNativeAnchor: Boolean(!effectiveForceFresh && findTargetAnchor()?.externalThreadId),
       }).catch(() => null);
       if (preflight) {
-        if (opts.bridgeMcpNames === undefined) bridgeMcpNames = preflight.autoBridgeMcps;
-        if (opts.bridgeSkillSlugs === undefined) bridgeSkillSlugs = preflight.autoBridgeSkills;
+        if (lineage.returningToOriginHarness || opts.bridgeMcpNames === undefined) {
+          bridgeMcpNames = preflight.autoBridgeMcps;
+        }
+        if (lineage.returningToOriginHarness || opts.bridgeSkillSlugs === undefined) {
+          bridgeSkillSlugs = preflight.autoBridgeSkills;
+        }
         if (ruleFilesToAnchor.length === 0) ruleFilesToAnchor = preflight.ruleFilesToAnchor;
+      } else if (lineage.returningToOriginHarness) {
+        bridgeMcpNames = [];
+        bridgeSkillSlugs = [];
       }
     }
 
