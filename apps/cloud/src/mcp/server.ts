@@ -554,9 +554,13 @@ export class McpOrchestrationService {
         let modelArg = typeof args.model === 'string' ? args.model : undefined;
         let effortArg: string | undefined;
         let channelIdArg: string | null | undefined;
+        let permissionLevelArg: PermissionLevel | undefined;
         if (effectiveTaskId) {
           const [parent] = await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1);
           if (parent) {
+            if (parent.permissionLevel === 'full_auto') {
+              permissionLevelArg = 'full_auto';
+            }
             const sw = await this.isParentCrossHarnessSwitched(parent);
             if ((!harnessArg && sw.switched) || harnessArg === parent.harness) {
               harnessArg = parent.harness as HarnessKind;
@@ -574,6 +578,7 @@ export class McpOrchestrationService {
           channelId: channelIdArg,
           model: modelArg,
           effort: effortArg,
+          permissionLevel: permissionLevelArg,
           role: typeof args.role === 'string' ? args.role : undefined,
           teamTemplateId: typeof args.teamTemplateId === 'string' ? args.teamTemplateId : undefined,
           actor,
@@ -768,6 +773,29 @@ export class McpOrchestrationService {
           actor,
         });
 
+        if (parentTask?.permissionLevel === 'full_auto' && taken.taskId) {
+          await db
+            .update(tasks)
+            .set({ permissionLevel: 'full_auto', updatedAt: new Date() })
+            .where(eq(tasks.id, taken.taskId));
+          if (taken.sessionId) {
+            await db
+              .update(sessions)
+              .set({ permissionLevel: 'full_auto' })
+              .where(eq(sessions.id, taken.sessionId));
+          }
+          const [takenTaskRow] = await db
+            .select()
+            .from(tasks)
+            .where(eq(tasks.id, taken.taskId))
+            .limit(1);
+          if (takenTaskRow) {
+            await this.deps.sessionService
+              .applyLiveSettings(takenTaskRow, { permissionLevel: 'full_auto' })
+              .catch(() => {});
+          }
+        }
+
         return {
           ok: true,
           taskId: taken.taskId,
@@ -826,8 +854,20 @@ export class McpOrchestrationService {
               ? parentTask?.effort
               : undefined;
 
-        if (effectiveHarness !== targetTask.harness) {
-          const switched = await this.deps.sessionService.switchExecutor(targetTask, this.deps.taskService, {
+        let effectiveTarget = targetTask;
+        if (parentTask?.permissionLevel === 'full_auto' && targetTask.permissionLevel !== 'full_auto') {
+          await db
+            .update(tasks)
+            .set({ permissionLevel: 'full_auto', updatedAt: new Date() })
+            .where(eq(tasks.id, targetTask.id));
+          await this.deps.sessionService
+            .applyLiveSettings(targetTask, { permissionLevel: 'full_auto' })
+            .catch(() => {});
+          effectiveTarget = { ...effectiveTarget, permissionLevel: 'full_auto' };
+        }
+
+        if (effectiveHarness !== effectiveTarget.harness) {
+          const switched = await this.deps.sessionService.switchExecutor(effectiveTarget, this.deps.taskService, {
             targetHarness: effectiveHarness,
             targetChannelId: alignWithParent ? (parentTask?.channelId ?? null) : null,
             targetModel: desiredModel,
@@ -839,7 +879,7 @@ export class McpOrchestrationService {
           });
           return {
             ok: true,
-            taskId: targetTask.id,
+            taskId: effectiveTarget.id,
             sessionId: switched.sessionId,
             harness: effectiveHarness,
             model: desiredModel ?? null,
@@ -847,22 +887,21 @@ export class McpOrchestrationService {
           };
         }
 
-        let effectiveTarget = targetTask;
         if (
-          (desiredModel && desiredModel !== targetTask.model) ||
-          (desiredEffort && desiredEffort !== targetTask.effort)
+          (desiredModel && desiredModel !== effectiveTarget.model) ||
+          (desiredEffort && desiredEffort !== effectiveTarget.effort)
         ) {
-          const nextModel = desiredModel || targetTask.model;
-          const nextEffort = desiredEffort || targetTask.effort;
+          const nextModel = desiredModel || effectiveTarget.model;
+          const nextEffort = desiredEffort || effectiveTarget.effort;
           await db
             .update(tasks)
             .set({ model: nextModel, effort: nextEffort, updatedAt: new Date() })
-            .where(eq(tasks.id, targetTask.id));
-          await this.deps.sessionService.applyLiveSettings(targetTask, {
+            .where(eq(tasks.id, effectiveTarget.id));
+          await this.deps.sessionService.applyLiveSettings(effectiveTarget, {
             model: desiredModel,
             effort: desiredEffort,
           });
-          effectiveTarget = { ...targetTask, model: nextModel, effort: nextEffort };
+          effectiveTarget = { ...effectiveTarget, model: nextModel, effort: nextEffort };
         }
 
         const sent = await this.deps.sessionService.sendMessage(effectiveTarget, prompt, undefined, actor);
@@ -1063,6 +1102,7 @@ export class McpOrchestrationService {
       role,
     );
     const sw = await this.isParentCrossHarnessSwitched(parent);
+    const inheritedFullAuto = parent.permissionLevel === 'full_auto' && role !== 'supervisor';
     if ((!explicit.harness && sw.switched) || explicit.harness === parent.harness) {
       const inheritedHarness = parent.harness as HarnessKind;
       const inheritedChannelId =
@@ -1079,8 +1119,9 @@ export class McpOrchestrationService {
               reqModel,
               reqEffort,
             ).catch(() => ({ model: reqModel, effort: reqEffort }));
-      const perm: PermissionLevel =
-        role === 'reviewer' || role === 'supervisor'
+      const perm: PermissionLevel = inheritedFullAuto
+        ? 'full_auto'
+        : role === 'reviewer' || role === 'supervisor'
           ? 'read_only'
           : (roleResolved.permissionLevel ?? (parent.permissionLevel as PermissionLevel) ?? 'auto_in_worktree');
       return {
@@ -1099,7 +1140,7 @@ export class McpOrchestrationService {
         explicit.channelId !== undefined ? (explicit.channelId?.trim() || null) : roleResolved.channelId,
       model: explicit.model ?? roleResolved.model,
       effort: explicit.effort ?? roleResolved.effort,
-      permissionLevel: roleResolved.permissionLevel,
+      permissionLevel: inheritedFullAuto ? 'full_auto' : roleResolved.permissionLevel,
       originHarness: sw.originHarness,
     };
   }
@@ -1724,7 +1765,7 @@ export class McpOrchestrationService {
         role: 'orchestrator',
         model: wakeModel,
         effort: wakeEffort,
-        permissionLevel: parentTask.permissionLevel as 'auto_in_worktree',
+        permissionLevel: (parentTask.permissionLevel as PermissionLevel) || 'auto_in_worktree',
         resumeThreadId: orchSession.externalThreadId,
         parentSessionId: orchSession.id,
         initialPrompt: eventMessage,
