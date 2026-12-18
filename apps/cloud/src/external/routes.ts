@@ -3108,6 +3108,9 @@ export class ExternalSessionService {
       collaborationMode?: 'plan' | 'default';
       bridgeMcpNames?: string[];
       bridgeSkillSlugs?: string[];
+      parentTaskId?: string | null;
+      role?: string | null;
+      cwdOverride?: string | null;
       attachments?: AttachmentPayload[];
       actor: string;
       ip?: string;
@@ -3166,6 +3169,9 @@ export class ExternalSessionService {
       collaborationMode?: 'plan' | 'default';
       bridgeMcpNames?: string[];
       bridgeSkillSlugs?: string[];
+      parentTaskId?: string | null;
+      role?: string | null;
+      cwdOverride?: string | null;
       attachments?: AttachmentPayload[];
       actor: string;
       ip?: string;
@@ -3203,13 +3209,14 @@ export class ExternalSessionService {
       .from(tasks)
       .where(eq(tasks.hostId, ext.hostId))
       .orderBy(desc(tasks.updatedAt));
-    const existingTask = candidateTasks.find((t) => {
+    const foundExistingTask = candidateTasks.find((t) => {
       if (t.archivedAt) return false;
       if (t.originExternalId === ext.externalId) return true;
       const ref = (t.sourceRefJson ?? {}) as Record<string, unknown>;
       return typeof ref.externalId === 'string' && ref.externalId.trim() === ext.externalId;
     });
-    if (existingTask) {
+    if (foundExistingTask) {
+      let existingTask = foundExistingTask;
       const updates: Record<string, unknown> = {};
       if (existingTask.lifecycleState === 'settled') {
         updates.lifecycleState = 'active';
@@ -3218,9 +3225,24 @@ export class ExternalSessionService {
         updates.originKind = 'external_resumed';
         updates.originExternalId = ext.externalId;
       }
+      if (
+        opts.parentTaskId &&
+        opts.parentTaskId !== existingTask.id &&
+        existingTask.parentTaskId !== opts.parentTaskId
+      ) {
+        updates.parentTaskId = opts.parentTaskId;
+        if (opts.role && !existingTask.role) {
+          updates.role = opts.role;
+        }
+      }
+      const overrideCwd = opts.cwdOverride?.trim();
+      if (overrideCwd && overrideCwd !== existingTask.worktreePath) {
+        updates.worktreePath = overrideCwd;
+      }
       if (Object.keys(updates).length > 0) {
         updates.updatedAt = new Date();
         await this.db.update(tasks).set(updates).where(eq(tasks.id, existingTask.id));
+        existingTask = { ...existingTask, ...(updates as Partial<typeof existingTask>) };
       }
       const followUp = opts.initialPrompt?.trim();
       let sessionId = '';
@@ -3342,6 +3364,29 @@ export class ExternalSessionService {
           targetChannelId,
           existingTask.sourceRefJson,
         );
+        let existingBridgeMcps = Array.isArray(opts.bridgeMcpNames) ? opts.bridgeMcpNames : [];
+        let existingBridgeSkills = Array.isArray(opts.bridgeSkillSlugs) ? opts.bridgeSkillSlugs : [];
+        let existingRuleFiles: string[] = [];
+        if (opts.bridgeMcpNames === undefined || opts.bridgeSkillSlugs === undefined) {
+          const preflight = await evaluateSwitchPreflight(this.db, this.hub, {
+            hostId: existingTask.hostId,
+            worktreePath: existingTask.worktreePath,
+            excludeTaskId: existingTask.id,
+            sourceHarness: existingTask.harness,
+            targetHarness,
+            targetChannelId,
+            targetModel: nextModel,
+            events: normalizedLiveEvents,
+            importedEvents,
+            hasNativeAnchor: Boolean(existingTargetAnchor?.externalThreadId),
+          }).catch(() => null);
+          if (preflight) {
+            if (opts.bridgeMcpNames === undefined) existingBridgeMcps = preflight.autoBridgeMcps;
+            if (opts.bridgeSkillSlugs === undefined) existingBridgeSkills = preflight.autoBridgeSkills;
+            existingRuleFiles = preflight.ruleFilesToAnchor;
+          }
+        }
+        const existingBridgedSkillPaths = existingBridgeSkills.map((s) => `.agents/task/skills/${s}/SKILL.md`);
         const handoff = buildDynamicPortableHandoff({
           task: existingTask,
           fromHarness: existingTask.harness,
@@ -3354,8 +3399,9 @@ export class ExternalSessionService {
           diffFiles,
           ledgerPath: LEDGER_FILE_PATH,
           targetAnchor: existingTargetAnchor,
-          bridgedMcpNames: opts.bridgeMcpNames,
-          bridgedSkillPaths: (opts.bridgeSkillSlugs ?? []).map((s) => `.agents/task/skills/${s}/SKILL.md`),
+          bridgedMcpNames: existingBridgeMcps,
+          bridgedSkillPaths: existingBridgedSkillPaths,
+          ruleFilesToAnchor: existingRuleFiles,
           reason: '跨执行器便携接管本地会话',
           followUpPrompt: followUp,
         });
@@ -3395,14 +3441,25 @@ export class ExternalSessionService {
               : wroteHandoffFile
                 ? '请先阅读 `.agents/task/handoff.md` 了解上下文'
                 : '';
+        const existingBridgeHints: string[] = [];
+        if (existingBridgeMcps.length > 0) {
+          existingBridgeHints.push(`已自动桥接激活原引擎 MCP：${existingBridgeMcps.map((n) => `\`${n}\``).join('、')}`);
+        }
+        if (existingBridgedSkillPaths.length > 0) {
+          existingBridgeHints.push(`已镜像激活 Skill：${existingBridgedSkillPaths.map((p) => `\`${p}\``).join('、')}`);
+        }
+        if (existingRuleFiles.length > 0) {
+          existingBridgeHints.push(`项目规范锚点：${existingRuleFiles.map((r) => `\`${r}\``).join('、')}`);
+        }
+        const existingBridgeSuffix = existingBridgeHints.length > 0 ? ` ${existingBridgeHints.join('；')}。` : '';
         const inlineFallback = `${ledger.markdown}\n\n---\n\n${handoff.markdown}`.slice(0, 12_000);
         const handoffPrompt = readGuide
           ? followUp
-            ? `你正在接手本地会话任务 ${existingTask.id}（由 ${existingTask.harness} 切换至 ${targetHarness}，沿用同一工作目录）。${readGuide}，并直接执行用户的最新指令：\n\n${followUp}`
-            : `你正在接手本地会话任务 ${existingTask.id}（由 ${existingTask.harness} 切换至 ${targetHarness}，沿用同一工作目录）。${readGuide}并继续任务：${existingTask.title}`
+            ? `你正在接手本地会话任务 ${existingTask.id}（由 ${existingTask.harness} 切换至 ${targetHarness}，沿用同一工作目录）。${readGuide}。${existingBridgeSuffix}请直接执行用户的最新指令：\n\n${followUp}`
+            : `你正在接手本地会话任务 ${existingTask.id}（由 ${existingTask.harness} 切换至 ${targetHarness}，沿用同一工作目录）。${readGuide}。${existingBridgeSuffix}请继续任务：${existingTask.title}`
           : followUp
-            ? `以下是此前由 ${existingTask.harness} 执行的结构化进度账本与交接摘要：\n\n${inlineFallback}\n\n请基于以上上下文直接执行用户的最新指令：\n\n${followUp}`
-            : `以下是此前由 ${existingTask.harness} 执行的结构化进度账本与交接摘要：\n\n${inlineFallback}\n\n请简述当前进度并准备继续执行。`;
+            ? `以下是此前由 ${existingTask.harness} 执行的结构化进度账本与交接摘要：${existingBridgeSuffix}\n\n${inlineFallback}\n\n请基于以上上下文直接执行用户的最新指令：\n\n${followUp}`
+            : `以下是此前由 ${existingTask.harness} 执行的结构化进度账本与交接摘要：${existingBridgeSuffix}\n\n${inlineFallback}\n\n请简述当前进度并准备继续执行。`;
 
         const newSession = await this.sessionService.startSessionForTask(existingTask, projRow, {
           harness: targetHarness,
@@ -3417,8 +3474,8 @@ export class ExternalSessionService {
           parentSessionId: prevSession?.id,
           handoffSummary: handoff.markdown,
           collaborationMode: opts.collaborationMode,
-          bridgeMcpNames: opts.bridgeMcpNames,
-          bridgeSkillSlugs: opts.bridgeSkillSlugs,
+          bridgeMcpNames: existingBridgeMcps,
+          bridgeSkillSlugs: existingBridgeSkills,
         });
         await upsertTaskLedgerArtifact(this.db, existingTask.id, newSession.id, ledger, 'executor_switch');
         await this.db
@@ -3522,7 +3579,7 @@ export class ExternalSessionService {
     // Resolve or auto-register project for this host + cwd
     const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, ext.hostId)).limit(1);
     const isWin = hostRow?.os?.toLowerCase().includes('win') ?? false;
-    const targetCwd = ext.cwd?.trim() || hostRow?.cloneRoot?.trim() || '.';
+    const targetCwd = opts.cwdOverride?.trim() || ext.cwd?.trim() || hostRow?.cloneRoot?.trim() || '.';
 
     let project = opts.projectId
       ? (await this.db.select().from(projects).where(eq(projects.id, opts.projectId)).limit(1))[0]
@@ -3685,6 +3742,8 @@ export class ExternalSessionService {
       effort: chosenEffort,
       permissionLevel: chosenPermission,
       collaborationMode: opts.collaborationMode ?? 'default',
+      parentTaskId: opts.parentTaskId ?? null,
+      role: opts.role ?? null,
       source: 'external_takeover',
       originKind: 'external_resumed',
       originExternalId: ext.externalId,
@@ -3809,6 +3868,9 @@ export class ExternalSessionService {
               ? '请先阅读 `.agents/task/handoff.md` 了解上下文与当前进度'
               : '';
       const bridgeHints: string[] = [];
+      if (bridgeMcpNames.length > 0) {
+        bridgeHints.push(`已自动桥接激活原引擎 MCP：${bridgeMcpNames.map((n) => `\`${n}\``).join('、')}`);
+      }
       if (bridgedSkillPaths.length > 0) {
         bridgeHints.push(`已镜像激活 Skill：${bridgedSkillPaths.map((p) => `\`${p}\``).join('、')}（请优先读取）`);
       }

@@ -7,15 +7,20 @@ import {
   type HarnessKind,
   type McpToolCallCommand,
   type McpToolResultPayload,
+  type PermissionLevel,
+  type WorktreeMode,
 } from '@cc-agent/protocol';
 import { and, asc, desc, eq } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { ImageCapabilityService } from '../capabilities/image.js';
+import { evaluateSwitchPreflight } from '../context/preflight.js';
 import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
 import {
   approvals,
   artifacts,
+  executorSwitches,
+  externalSessions,
   hostEvents,
   hosts,
   modelChannels,
@@ -25,16 +30,23 @@ import {
   supervisorNotes,
   taskPlans,
   tasks,
+  type HarnessThreadAnchor,
   type TaskPlanRow,
   type TaskRow,
 } from '../db/schema.js';
+import type { ExternalSessionService } from '../external/routes.js';
 import { redactSecrets } from '../external/transcript.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { PushService } from '../push/service.js';
-import type { SessionService } from '../sessions/service.js';
+import { lookupHarnessAnchor, type SessionService } from '../sessions/service.js';
 import { coalesceTaskEventsForWire, sortAndFilterTaskEvents } from '../sessions/wireProjection.js';
 import type { TaskService } from '../tasks/service.js';
-import { STANDARD_ROLES, type StandardRole, type TeamService } from '../teams/routes.js';
+import {
+  resolveLiveHarnessModel,
+  STANDARD_ROLES,
+  type StandardRole,
+  type TeamService,
+} from '../teams/routes.js';
 
 export interface PlanStepItem {
   stepNo: number;
@@ -141,7 +153,8 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: 'dispatch',
-    description: '按角色非阻塞派发子任务至隔离 worktree，自动结合团队模板与额度选择执行器并立即返回 subtaskId。',
+    description:
+      '按角色非阻塞派发子任务至隔离 worktree 或指定目录，若主控已跨引擎切换则自动沿用主控当前引擎（如 Antigravity）与已桥接的 MCP/Skill，立即返回 subtaskId。',
     inputSchema: {
       type: 'object',
       required: ['role', 'title', 'goal'],
@@ -154,8 +167,63 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
         channelId: { type: 'string' },
         model: { type: 'string' },
         effort: { type: 'string' },
+        worktreeMode: { type: 'string', enum: ['worktree', 'main_dir'] },
+        cwd: { type: 'string' },
         designArtifactId: { type: 'string' },
         stepNo: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'list_external_sessions',
+    description: '列出当前宿主机上已扫描到的本地外部 CLI 历史会话（如 Codex 子线程 UUID、标题、工作目录与已接管任务 ID）。',
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        externalId: { type: 'string' },
+        harness: { type: 'string', enum: [...HARNESS_KINDS] },
+        cwd: { type: 'string' },
+        limit: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'takeover_external_session',
+    description:
+      '将宿主机上已有的外部 CLI 子会话（如原 Codex 子线程 UUID Main 39 / Main 50）原地跨引擎接管至指定或当前主控引擎（如 Antigravity）继续执行，自动导入历史上下文账本并桥接 MCP/Skill，子回合完成后自动唤醒主控会话（零原引擎额度消耗）。',
+    inputSchema: {
+      type: 'object',
+      required: ['prompt'],
+      properties: {
+        externalId: { type: 'string' },
+        externalSessionId: { type: 'string' },
+        prompt: { type: 'string' },
+        cwd: { type: 'string' },
+        harness: { type: 'string', enum: [...HARNESS_KINDS] },
+        channelId: { type: 'string' },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        role: { type: 'string', enum: [...STANDARD_ROLES] },
+        linkAsSubtask: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'send_task_message',
+    description:
+      '向已创建或已接管的子任务会话发送后续指令；若主控已跨引擎切换（如切至 Antigravity）且子任务仍在旧引擎，默认自动将子任务同步切换至主控引擎继续执行。',
+    inputSchema: {
+      type: 'object',
+      required: ['targetTaskId', 'prompt'],
+      properties: {
+        targetTaskId: { type: 'string' },
+        prompt: { type: 'string' },
+        harness: { type: 'string', enum: [...HARNESS_KINDS] },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        autoAlignHarness: { type: 'boolean' },
       },
     },
   },
@@ -291,6 +359,7 @@ export interface McpOrchestrationDeps {
   imageService: ImageCapabilityService;
   teamService: TeamService;
   pushService: PushService;
+  externalService?: ExternalSessionService;
 }
 
 export class McpOrchestrationService {
@@ -480,12 +549,30 @@ export class McpOrchestrationService {
         const projectId = typeof args.projectId === 'string' ? args.projectId : '';
         const title = typeof args.title === 'string' ? args.title : '';
         if (!projectId || !title) throw new Error('create_task requires projectId and title');
+        let harnessArg = typeof args.harness === 'string' ? (args.harness as HarnessKind) : undefined;
+        let modelArg = typeof args.model === 'string' ? args.model : undefined;
+        let effortArg: string | undefined;
+        let channelIdArg: string | null | undefined;
+        if (!harnessArg && effectiveTaskId) {
+          const [parent] = await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1);
+          if (parent) {
+            const sw = await this.isParentCrossHarnessSwitched(parent);
+            if (sw.switched) {
+              harnessArg = parent.harness as HarnessKind;
+              channelIdArg = parent.channelId ?? null;
+              if (!modelArg) modelArg = parent.model;
+              effortArg = parent.effort;
+            }
+          }
+        }
         const created = await this.deps.taskService.createTask({
           projectId,
           title,
           description: typeof args.description === 'string' ? args.description : '',
-          harness: typeof args.harness === 'string' ? (args.harness as HarnessKind) : undefined,
-          model: typeof args.model === 'string' ? args.model : undefined,
+          harness: harnessArg,
+          channelId: channelIdArg,
+          model: modelArg,
+          effort: effortArg,
           role: typeof args.role === 'string' ? args.role : undefined,
           teamTemplateId: typeof args.teamTemplateId === 'string' ? args.teamTemplateId : undefined,
           actor,
@@ -506,6 +593,9 @@ export class McpOrchestrationService {
         const role = (typeof args.role === 'string' ? args.role : 'implementer') as StandardRole;
         const title = typeof args.title === 'string' ? args.title : `${role} subtask`;
         const goal = typeof args.goal === 'string' ? args.goal : title;
+        const rawMode = typeof args.worktreeMode === 'string' ? args.worktreeMode.trim() : '';
+        const worktreeMode: WorktreeMode | undefined =
+          rawMode === 'main_dir' || rawMode === 'worktree' ? rawMode : undefined;
         return this.dispatchSubtask({
           parentTaskId,
           role,
@@ -515,11 +605,256 @@ export class McpOrchestrationService {
           channelId: typeof args.channelId === 'string' ? args.channelId : undefined,
           model: typeof args.model === 'string' ? args.model : undefined,
           effort: typeof args.effort === 'string' ? args.effort : undefined,
+          worktreeMode,
+          cwd: typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined,
           designArtifactId:
             typeof args.designArtifactId === 'string' ? args.designArtifactId : undefined,
           stepNo: typeof args.stepNo === 'number' ? args.stepNo : undefined,
           actor,
         });
+      }
+
+      case 'list_external_sessions': {
+        let resolvedHostId = ctx.hostId;
+        if (!resolvedHostId && effectiveTaskId) {
+          const [t] = await db.select({ hostId: tasks.hostId }).from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1);
+          resolvedHostId = t?.hostId;
+        }
+        const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+        const externalIdFilter = typeof args.externalId === 'string' ? args.externalId.trim() : '';
+        const harnessFilter = typeof args.harness === 'string' ? args.harness.trim().toLowerCase() : '';
+        const cwdFilter = typeof args.cwd === 'string' ? args.cwd.trim().toLowerCase() : '';
+        const rawLimit = Number(args.limit ?? 20);
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : 20;
+
+        const rows = resolvedHostId
+          ? await db
+              .select()
+              .from(externalSessions)
+              .where(eq(externalSessions.hostId, resolvedHostId))
+              .orderBy(desc(externalSessions.updatedAtExt))
+          : await db.select().from(externalSessions).orderBy(desc(externalSessions.updatedAtExt));
+
+        const filtered = rows
+          .filter((r) => {
+            if (externalIdFilter && r.externalId !== externalIdFilter) return false;
+            if (harnessFilter && r.harness.toLowerCase() !== harnessFilter) return false;
+            if (cwdFilter && !(r.cwd ?? '').toLowerCase().includes(cwdFilter)) return false;
+            if (query) {
+              const hay = `${r.title} ${r.externalId} ${r.cwd ?? ''}`.toLowerCase();
+              if (!hay.includes(query)) return false;
+            }
+            return true;
+          })
+          .slice(0, limit);
+
+        return {
+          sessions: filtered.map((r) => {
+            const sum = (r.summaryJson ?? {}) as Record<string, unknown>;
+            return {
+              externalSessionId: r.id,
+              externalId: r.externalId,
+              harness: r.harness,
+              title: r.title,
+              cwd: r.cwd ?? null,
+              updatedAt: r.updatedAtExt instanceof Date ? r.updatedAtExt.toISOString() : String(r.updatedAtExt),
+              takenOverTaskId: typeof sum.takenOverTaskId === 'string' ? sum.takenOverTaskId : null,
+            };
+          }),
+        };
+      }
+
+      case 'takeover_external_session': {
+        if (!this.deps.externalService) {
+          throw new Error('External session service is not available');
+        }
+        const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+        if (!prompt) throw new Error('takeover_external_session requires prompt');
+
+        const externalSessionIdArg =
+          typeof args.externalSessionId === 'string' ? args.externalSessionId.trim() : '';
+        const externalIdArg = typeof args.externalId === 'string' ? args.externalId.trim() : '';
+        if (!externalSessionIdArg && !externalIdArg) {
+          throw new Error('takeover_external_session requires externalId or externalSessionId');
+        }
+
+        const [parentTask] = effectiveTaskId
+          ? await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1)
+          : [];
+        const resolvedHostId = ctx.hostId || parentTask?.hostId;
+
+        let extRow: typeof externalSessions.$inferSelect | undefined;
+        if (externalSessionIdArg) {
+          const [found] = await db
+            .select()
+            .from(externalSessions)
+            .where(eq(externalSessions.id, externalSessionIdArg))
+            .limit(1);
+          extRow = found;
+        } else if (externalIdArg) {
+          const candidates = resolvedHostId
+            ? await db
+                .select()
+                .from(externalSessions)
+                .where(and(eq(externalSessions.hostId, resolvedHostId), eq(externalSessions.externalId, externalIdArg)))
+                .limit(1)
+            : await db
+                .select()
+                .from(externalSessions)
+                .where(eq(externalSessions.externalId, externalIdArg))
+                .limit(1);
+          extRow = candidates[0];
+        }
+        if (!extRow) {
+          throw new Error(
+            `External session not found (${externalSessionIdArg || externalIdArg}); call list_external_sessions to inspect available sessions`,
+          );
+        }
+        if (resolvedHostId && extRow.hostId !== resolvedHostId) {
+          throw new Error('External session belongs to a different host');
+        }
+        if (parentTask) {
+          const parentRef = (parentTask.sourceRefJson ?? {}) as Record<string, unknown>;
+          if (
+            parentTask.originExternalId === extRow.externalId ||
+            (typeof parentRef.externalId === 'string' && parentRef.externalId === extRow.externalId)
+          ) {
+            throw new Error('Cannot takeover the current parent session itself');
+          }
+        }
+
+        const targetHarness = (
+          (typeof args.harness === 'string' && args.harness.trim()) ||
+          parentTask?.harness ||
+          'antigravity'
+        ) as HarnessKind;
+        const sameAsParent = Boolean(parentTask && parentTask.harness === targetHarness);
+        const targetChannelId =
+          args.channelId !== undefined
+            ? String(args.channelId ?? '').trim() || null
+            : sameAsParent
+              ? (parentTask?.channelId ?? null)
+              : null;
+        const targetModel =
+          typeof args.model === 'string' && args.model.trim()
+            ? args.model.trim()
+            : sameAsParent
+              ? parentTask?.model
+              : undefined;
+        const targetEffort =
+          typeof args.effort === 'string' && args.effort.trim()
+            ? args.effort.trim()
+            : sameAsParent
+              ? parentTask?.effort
+              : undefined;
+        const role = (
+          typeof args.role === 'string' && STANDARD_ROLES.includes(args.role as StandardRole)
+            ? args.role
+            : 'implementer'
+        ) as StandardRole;
+        const cwdOverride = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : null;
+
+        const taken = await this.deps.externalService.takeover(extRow.id, {
+          force: true,
+          targetHarness,
+          targetChannelId,
+          model: targetModel,
+          effort: targetEffort,
+          initialPrompt: prompt,
+          parentTaskId: args.linkAsSubtask === false ? null : (parentTask?.id ?? null),
+          role,
+          cwdOverride,
+          actor,
+        });
+
+        return {
+          ok: true,
+          taskId: taken.taskId,
+          sessionId: taken.sessionId,
+          harness: taken.harness,
+          model: targetModel ?? null,
+          externalId: extRow.externalId,
+          title: extRow.title,
+          cwd: cwdOverride ?? extRow.cwd ?? null,
+          status: 'running',
+        };
+      }
+
+      case 'send_task_message': {
+        const targetTaskId = typeof args.targetTaskId === 'string' ? args.targetTaskId.trim() : '';
+        const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+        if (!targetTaskId || !prompt) {
+          throw new Error('send_task_message requires targetTaskId and prompt');
+        }
+        if (effectiveTaskId && targetTaskId === effectiveTaskId) {
+          throw new Error('Cannot send_task_message to the current parent task itself');
+        }
+
+        const [targetTask] = await db.select().from(tasks).where(eq(tasks.id, targetTaskId)).limit(1);
+        if (!targetTask) throw new Error(`Target task ${targetTaskId} not found`);
+
+        const [parentTask] = effectiveTaskId
+          ? await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1)
+          : [];
+        const callerHostId = ctx.hostId || parentTask?.hostId;
+        if (callerHostId && targetTask.hostId !== callerHostId) {
+          throw new Error('Target task belongs to a different host');
+        }
+
+        let desiredHarness = (
+          typeof args.harness === 'string' && args.harness.trim() ? args.harness.trim() : ''
+        ) as HarnessKind | '';
+        if (!desiredHarness && args.autoAlignHarness !== false && parentTask) {
+          const sw = await this.isParentCrossHarnessSwitched(parentTask);
+          if (sw.switched && targetTask.harness !== parentTask.harness) {
+            desiredHarness = parentTask.harness as HarnessKind;
+          }
+        }
+        const effectiveHarness = (desiredHarness || targetTask.harness) as HarnessKind;
+        const alignWithParent = Boolean(parentTask && parentTask.harness === effectiveHarness);
+        const desiredModel =
+          typeof args.model === 'string' && args.model.trim()
+            ? args.model.trim()
+            : alignWithParent
+              ? parentTask?.model
+              : undefined;
+        const desiredEffort =
+          typeof args.effort === 'string' && args.effort.trim()
+            ? args.effort.trim()
+            : alignWithParent
+              ? parentTask?.effort
+              : undefined;
+
+        if (effectiveHarness !== targetTask.harness) {
+          const switched = await this.deps.sessionService.switchExecutor(targetTask, this.deps.taskService, {
+            targetHarness: effectiveHarness,
+            targetChannelId: alignWithParent ? (parentTask?.channelId ?? null) : null,
+            targetModel: desiredModel,
+            targetEffort: desiredEffort,
+            executionMode: 'execute',
+            followUpPrompt: prompt,
+            reason: `主控任务同步子会话至 ${effectiveHarness}`,
+            actor,
+          });
+          return {
+            ok: true,
+            taskId: targetTask.id,
+            sessionId: switched.sessionId,
+            harness: effectiveHarness,
+            model: desiredModel ?? null,
+            switched: true,
+          };
+        }
+
+        const sent = await this.deps.sessionService.sendMessage(targetTask, prompt, undefined, actor);
+        return {
+          ok: true,
+          taskId: targetTask.id,
+          sessionId: sent.sessionId,
+          harness: targetTask.harness,
+          model: targetTask.model,
+          switched: false,
+        };
       }
 
       case 'wait_result': {
@@ -654,6 +989,145 @@ export class McpOrchestrationService {
     }
   }
 
+  private async isParentCrossHarnessSwitched(
+    parent: TaskRow,
+  ): Promise<{ switched: boolean; originHarness: string | null }> {
+    const parentHarnessLow = parent.harness.trim().toLowerCase();
+    if (parent.originalHarness && parent.originalHarness.trim().toLowerCase() !== parentHarnessLow) {
+      return { switched: true, originHarness: parent.originalHarness.trim() };
+    }
+    const sourceRef =
+      parent.sourceRefJson && typeof parent.sourceRefJson === 'object'
+        ? (parent.sourceRefJson as Record<string, unknown>)
+        : null;
+    const extSourceHarness =
+      typeof sourceRef?.sourceHarness === 'string' ? sourceRef.sourceHarness.trim() : '';
+    if (extSourceHarness && extSourceHarness.toLowerCase() !== parentHarnessLow) {
+      return { switched: true, originHarness: extSourceHarness };
+    }
+    const [latestSwitch] = await this.deps.db
+      .select({ fromHarness: executorSwitches.fromHarness, toHarness: executorSwitches.toHarness })
+      .from(executorSwitches)
+      .where(eq(executorSwitches.taskId, parent.id))
+      .orderBy(desc(executorSwitches.createdAt))
+      .limit(1);
+    if (
+      latestSwitch &&
+      latestSwitch.toHarness.trim().toLowerCase() === parentHarnessLow &&
+      latestSwitch.fromHarness.trim().toLowerCase() !== parentHarnessLow
+    ) {
+      return { switched: true, originHarness: latestSwitch.fromHarness.trim() };
+    }
+    return { switched: false, originHarness: null };
+  }
+
+  private async resolveChildExecutor(
+    parent: TaskRow,
+    role: StandardRole,
+    explicit: {
+      harness?: HarnessKind;
+      channelId?: string | null;
+      model?: string;
+      effort?: string;
+    },
+  ): Promise<{
+    harness: HarnessKind;
+    channelId: string | null;
+    model: string;
+    effort: string;
+    permissionLevel: PermissionLevel;
+    originHarness: string | null;
+  }> {
+    const roleResolved = await this.deps.teamService.resolveRoleExecutor(
+      parent.hostId,
+      parent.teamTemplateId,
+      role,
+    );
+    const sw = await this.isParentCrossHarnessSwitched(parent);
+    if (!explicit.harness && sw.switched) {
+      const inheritedHarness = parent.harness as HarnessKind;
+      const inheritedChannelId =
+        explicit.channelId !== undefined ? (explicit.channelId?.trim() || null) : (parent.channelId ?? null);
+      const reqModel = explicit.model?.trim() || parent.model;
+      const reqEffort = explicit.effort?.trim() || parent.effort || 'high';
+      const live =
+        inheritedChannelId || inheritedHarness === 'pty'
+          ? { model: reqModel, effort: reqEffort }
+          : await resolveLiveHarnessModel(
+              this.deps.db,
+              parent.hostId,
+              inheritedHarness,
+              reqModel,
+              reqEffort,
+            ).catch(() => ({ model: reqModel, effort: reqEffort }));
+      const perm: PermissionLevel =
+        role === 'reviewer' || role === 'supervisor'
+          ? 'read_only'
+          : (roleResolved.permissionLevel ?? (parent.permissionLevel as PermissionLevel) ?? 'auto_in_worktree');
+      return {
+        harness: inheritedHarness,
+        channelId: inheritedChannelId,
+        model: live.model,
+        effort: live.effort,
+        permissionLevel: perm,
+        originHarness: sw.originHarness,
+      };
+    }
+
+    return {
+      harness: explicit.harness ?? roleResolved.harness,
+      channelId:
+        explicit.channelId !== undefined ? (explicit.channelId?.trim() || null) : roleResolved.channelId,
+      model: explicit.model ?? roleResolved.model,
+      effort: explicit.effort ?? roleResolved.effort,
+      permissionLevel: roleResolved.permissionLevel,
+      originHarness: sw.originHarness,
+    };
+  }
+
+  private async resolveInheritedBridgeCapabilities(
+    parent: TaskRow,
+    targetHarness: HarnessKind,
+    targetChannelId: string | null,
+    worktreePath: string | null,
+    originHarness: string | null,
+  ): Promise<{ bridgeMcpNames?: string[]; bridgeSkillSlugs?: string[] }> {
+    const parentAnchor = lookupHarnessAnchor(
+      parent.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+      targetHarness,
+      targetChannelId,
+      parent.sourceRefJson,
+    );
+    if (parentAnchor && (parentAnchor.bridgedMcps?.length || parentAnchor.bridgedSkills?.length)) {
+      return {
+        ...(parentAnchor.bridgedMcps?.length ? { bridgeMcpNames: parentAnchor.bridgedMcps } : {}),
+        ...(parentAnchor.bridgedSkills?.length ? { bridgeSkillSlugs: parentAnchor.bridgedSkills } : {}),
+      };
+    }
+    if (
+      originHarness &&
+      originHarness.toLowerCase() !== targetHarness.toLowerCase() &&
+      this.deps.hub.isHostOnline(parent.hostId)
+    ) {
+      const preflight = await evaluateSwitchPreflight(this.deps.db, this.deps.hub, {
+        hostId: parent.hostId,
+        worktreePath: worktreePath ?? parent.worktreePath,
+        sourceHarness: originHarness,
+        targetHarness,
+        targetChannelId,
+        events: [],
+        importedEvents: [],
+      }).catch(() => null);
+      if (preflight) {
+        return {
+          ...(preflight.autoBridgeMcps.length > 0 ? { bridgeMcpNames: preflight.autoBridgeMcps } : {}),
+          ...(preflight.autoBridgeSkills.length > 0 ? { bridgeSkillSlugs: preflight.autoBridgeSkills } : {}),
+        };
+      }
+    }
+    return {};
+  }
+
   async submitPlan(
     taskId: string,
     rawSteps: Partial<PlanStepItem>[],
@@ -670,20 +1144,21 @@ export class McpOrchestrationService {
       const role = (STANDARD_ROLES.includes(s.role as StandardRole)
         ? s.role
         : 'implementer') as StandardRole;
-      const resolved = await this.deps.teamService.resolveRoleExecutor(
-        task.hostId,
-        task.teamTemplateId,
-        role,
-      );
+      const resolved = await this.resolveChildExecutor(task, role, {
+        harness: s.harness as HarnessKind | undefined,
+        channelId: s.channelId,
+        model: s.model,
+        effort: s.effort,
+      });
       normalized.push({
         stepNo: typeof s.stepNo === 'number' && s.stepNo > 0 ? Math.floor(s.stepNo) : i + 1,
         title: (s.title || `步骤 ${i + 1}`).trim(),
         role,
         goal: (s.goal || s.title || '').trim(),
-        harness: (s.harness as HarnessKind) || resolved.harness,
-        channelId: s.channelId !== undefined ? s.channelId : resolved.channelId,
-        model: s.model || resolved.model,
-        effort: s.effort || resolved.effort,
+        harness: resolved.harness,
+        channelId: resolved.channelId,
+        model: resolved.model,
+        effort: resolved.effort,
         dependsOn: Array.isArray(s.dependsOn)
           ? s.dependsOn.map((d) => Number(d)).filter((n) => Number.isFinite(n) && n > 0)
           : [],
@@ -978,6 +1453,8 @@ export class McpOrchestrationService {
     channelId?: string | null;
     model?: string;
     effort?: string;
+    worktreeMode?: WorktreeMode;
+    cwd?: string;
     designArtifactId?: string;
     stepNo?: number;
     actor: string;
@@ -988,24 +1465,26 @@ export class McpOrchestrationService {
     const [proj] = await db.select().from(projects).where(eq(projects.id, parent.projectId)).limit(1);
     if (!proj) throw new Error('Project not found');
 
-    const resolved = await this.deps.teamService.resolveRoleExecutor(
-      parent.hostId,
-      parent.teamTemplateId,
-      opts.role,
-    );
-    const chosenHarness = opts.harness ?? resolved.harness;
-    const chosenChannelId =
-      opts.channelId !== undefined ? (opts.channelId?.trim() || null) : resolved.channelId;
-    const chosenModel = opts.model ?? resolved.model;
-    const chosenEffort = opts.effort ?? resolved.effort;
+    const resolved = await this.resolveChildExecutor(parent, opts.role, {
+      harness: opts.harness,
+      channelId: opts.channelId,
+      model: opts.model,
+      effort: opts.effort,
+    });
+    const chosenHarness = resolved.harness;
+    const chosenChannelId = resolved.channelId;
+    const chosenModel = resolved.model;
+    const chosenEffort = resolved.effort;
     const chosenPerm = resolved.permissionLevel;
+    const customCwd = opts.cwd?.trim() || '';
+    const effectiveMode: WorktreeMode = customCwd ? 'main_dir' : (opts.worktreeMode ?? 'worktree');
 
     // Create child task without auto-starting default session so we can attach multimodal design images if needed
-    const child = await this.deps.taskService.createTask({
+    let child = await this.deps.taskService.createTask({
       projectId: parent.projectId,
       title: opts.title,
       description: opts.goal,
-      mode: 'worktree',
+      mode: effectiveMode,
       baseBranch: parent.baseBranch,
       harness: chosenHarness,
       channelId: chosenChannelId,
@@ -1018,6 +1497,14 @@ export class McpOrchestrationService {
       autoStart: false,
       actor: opts.actor,
     });
+
+    if (customCwd && child.worktreePath !== customCwd) {
+      await db
+        .update(tasks)
+        .set({ worktreePath: customCwd, updatedAt: new Date() })
+        .where(eq(tasks.id, child.id));
+      child = { ...child, worktreePath: customCwd };
+    }
 
     let attachments: AttachmentPayload[] | undefined;
     let attachedImagePath: string | null = null;
@@ -1061,9 +1548,18 @@ export class McpOrchestrationService {
 
     let sessionId: string | null = null;
     if (child.worktreePath && child.status !== 'queued') {
+      const inheritedBridge = await this.resolveInheritedBridgeCapabilities(
+        parent,
+        chosenHarness,
+        chosenChannelId,
+        child.worktreePath,
+        resolved.originHarness,
+      );
+      const workspaceHint =
+        effectiveMode === 'main_dir' ? `当前目录（${child.worktreePath}）` : '当前隔离 worktree';
       const prompt = attachedImagePath
-        ? `[ROLE:${opts.role.toUpperCase()}] 请参照附带的设计稿图片（${attachedImagePath}）完成以下子任务：\n\n${opts.goal}`
-        : `[ROLE:${opts.role.toUpperCase()}] 请在当前隔离 worktree 中完成以下子任务：\n\n${opts.goal}`;
+        ? `[ROLE:${opts.role.toUpperCase()}] 请参照附带的设计稿图片（${attachedImagePath}）在${workspaceHint}中完成以下子任务：\n\n${opts.goal}`
+        : `[ROLE:${opts.role.toUpperCase()}] 请在${workspaceHint}中完成以下子任务：\n\n${opts.goal}`;
 
       const ses = await this.deps.sessionService.startSessionForTask(child, proj, {
         harness: chosenHarness,
@@ -1074,6 +1570,8 @@ export class McpOrchestrationService {
         permissionLevel: chosenPerm,
         initialPrompt: prompt,
         attachments,
+        bridgeMcpNames: inheritedBridge.bridgeMcpNames,
+        bridgeSkillSlugs: inheritedBridge.bridgeSkillSlugs,
       });
       sessionId = ses.id;
     }
@@ -1128,18 +1626,21 @@ export class McpOrchestrationService {
     const [proj] = await db.select().from(projects).where(eq(projects.id, parentTask.projectId)).limit(1);
     if (!proj) return null;
 
-    // Look for latest orchestrator session (or any non-supervisor session) on parent task
+    // Prefer the latest primary session matching parentTask's current harness so a cross-harness
+    // switch (e.g. codex -> antigravity) never wakes an older pre-switch orchestrator session.
     const parentSessions = await db
       .select()
       .from(sessions)
       .where(eq(sessions.taskId, parentTask.id))
       .orderBy(desc(sessions.startedAt));
+    const isPrimary = (s: { role: string | null }) => s.role !== 'supervisor' && s.role !== 'cross_reviewer';
     const orchSession =
+      parentSessions.find((s) => isPrimary(s) && s.harness === parentTask.harness) ??
       parentSessions.find((s) => s.role === 'orchestrator') ??
-      parentSessions.find((s) => s.role !== 'supervisor');
+      parentSessions.find((s) => isPrimary(s));
 
     if (orchSession && orchSession.externalThreadId) {
-      // Stateless resume wakeup: startSessionForTask with resumeThreadId or sendMessage
+      // Stateless resume wakeup: startSessionForTask with resumeThreadId (automatically re-attaches bridged MCPs/Skills)
       const created = await this.deps.sessionService.startSessionForTask(parentTask, proj, {
         harness: orchSession.harness as HarnessKind,
         channelId: orchSession.channelId ?? parentTask.channelId ?? null,

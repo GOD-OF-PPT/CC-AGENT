@@ -587,6 +587,14 @@ function evaluateParityForTarget(
       inspectMcpCandidate(entry, false);
     }
   }
+  if (sourceKey && sourceKey !== targetKey) {
+    for (const entry of report.mcpServers) {
+      const inSource = (entry.configuredIn ?? []).some((h) => h.toLowerCase() === sourceKey);
+      if (inSource && !usedMcpLower.has(entry.name.toLowerCase())) {
+        inspectMcpCandidate(entry, false);
+      }
+    }
+  }
 
   // 2. Evaluate Skill parity:
   //    - Any actively used skill not natively visible to targetHarness -> auto-mirror into .agents/task/skills/<slug>/
@@ -607,7 +615,11 @@ function evaluateParityForTarget(
     if (entry) inspectSkillCandidate(entry);
   }
   for (const entry of report.skills) {
-    if (entry.source === 'project_skill' && !usedSkillLower.has(entry.slug.toLowerCase())) {
+    if (entry.portable === false || usedSkillLower.has(entry.slug.toLowerCase())) continue;
+    const inSource =
+      Boolean(sourceKey && sourceKey !== targetKey) &&
+      (entry.nativeHarnesses ?? []).some((h) => h.toLowerCase() === sourceKey);
+    if (entry.source === 'project_skill' || inSource) {
       inspectSkillCandidate(entry);
     }
   }

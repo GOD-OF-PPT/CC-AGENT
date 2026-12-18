@@ -877,6 +877,53 @@ export class SessionService {
       );
     }
 
+    let effectiveBridgeMcps = Array.isArray(opts.bridgeMcpNames) ? opts.bridgeMcpNames : undefined;
+    let effectiveBridgeSkills = Array.isArray(opts.bridgeSkillSlugs) ? opts.bridgeSkillSlugs : undefined;
+    if (effectiveBridgeMcps === undefined || effectiveBridgeSkills === undefined) {
+      const existingAnchor = lookupHarnessAnchor(
+        task.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null,
+        harness,
+        channelId,
+        task.sourceRefJson,
+      );
+      if (effectiveBridgeMcps === undefined && Array.isArray(existingAnchor?.bridgedMcps)) {
+        effectiveBridgeMcps = existingAnchor.bridgedMcps;
+      }
+      if (effectiveBridgeSkills === undefined && Array.isArray(existingAnchor?.bridgedSkills)) {
+        effectiveBridgeSkills = existingAnchor.bridgedSkills;
+      }
+    }
+    if (effectiveBridgeMcps === undefined || effectiveBridgeSkills === undefined) {
+      const sourceRef =
+        task.sourceRefJson && typeof task.sourceRefJson === 'object'
+          ? (task.sourceRefJson as Record<string, unknown>)
+          : null;
+      const originSourceHarness =
+        task.originalHarness?.trim() ||
+        (typeof sourceRef?.sourceHarness === 'string' ? sourceRef.sourceHarness.trim() : '');
+      if (
+        originSourceHarness &&
+        originSourceHarness.toLowerCase() !== harness.toLowerCase() &&
+        this.hub.isHostOnline(task.hostId)
+      ) {
+        const preflight = await evaluateSwitchPreflight(this.db, this.hub, {
+          hostId: task.hostId,
+          worktreePath: task.worktreePath,
+          excludeTaskId: task.id,
+          sourceHarness: originSourceHarness,
+          targetHarness: harness,
+          targetChannelId: channelId,
+          targetModel: model,
+          events: [],
+          importedEvents: [],
+        }).catch(() => null);
+        if (preflight) {
+          if (effectiveBridgeMcps === undefined) effectiveBridgeMcps = preflight.autoBridgeMcps;
+          if (effectiveBridgeSkills === undefined) effectiveBridgeSkills = preflight.autoBridgeSkills;
+        }
+      }
+    }
+
     const requestSessionStart = (
       chosenModel: string,
       resumeThreadId: string | undefined,
@@ -901,11 +948,11 @@ export class SessionService {
           attachments: opts.attachments,
           ...(opts.collaborationMode ? { collaborationMode: opts.collaborationMode } : {}),
           ...(runtimeChannel ? { channel: runtimeChannel } : {}),
-          ...(opts.bridgeMcpNames && opts.bridgeMcpNames.length > 0
-            ? { bridgeMcpNames: opts.bridgeMcpNames }
+          ...(effectiveBridgeMcps && effectiveBridgeMcps.length > 0
+            ? { bridgeMcpNames: effectiveBridgeMcps }
             : {}),
-          ...(opts.bridgeSkillSlugs && opts.bridgeSkillSlugs.length > 0
-            ? { bridgeSkillSlugs: opts.bridgeSkillSlugs }
+          ...(effectiveBridgeSkills && effectiveBridgeSkills.length > 0
+            ? { bridgeSkillSlugs: effectiveBridgeSkills }
             : {}),
         }),
         45_000,
@@ -970,6 +1017,8 @@ export class SessionService {
           externalThreadId: resolvedExtThreadId,
           model: effectiveModel,
           effort,
+          bridgedMcps: effectiveBridgeMcps,
+          bridgedSkills: effectiveBridgeSkills,
           captureSnapshot: false,
         }).catch(() => {});
       }
@@ -1464,6 +1513,8 @@ export class SessionService {
       captureSnapshot?: boolean;
       model?: string;
       effort?: string;
+      bridgedMcps?: string[];
+      bridgedSkills?: string[];
     },
   ): Promise<void> {
     if (isSideChannelSessionRole(patch.role)) return;
@@ -1505,6 +1556,9 @@ export class SessionService {
       delete anchors[bareKey];
     }
 
+    const nextBridgedMcps = patch.bridgedMcps !== undefined ? patch.bridgedMcps : prev?.bridgedMcps;
+    const nextBridgedSkills = patch.bridgedSkills !== undefined ? patch.bridgedSkills : prev?.bridgedSkills;
+
     anchors[compositeKey] = {
       externalThreadId: extId,
       lastSeenEventId,
@@ -1512,6 +1566,8 @@ export class SessionService {
       ...(workspaceSnapshot ? { workspaceSnapshot } : {}),
       ...(patch.model ? { model: patch.model } : prev?.model ? { model: prev.model } : {}),
       ...(patch.effort ? { effort: patch.effort } : prev?.effort ? { effort: prev.effort } : {}),
+      ...(nextBridgedMcps && nextBridgedMcps.length > 0 ? { bridgedMcps: nextBridgedMcps } : {}),
+      ...(nextBridgedSkills && nextBridgedSkills.length > 0 ? { bridgedSkills: nextBridgedSkills } : {}),
       updatedAt: nowIso,
     };
 
@@ -1561,6 +1617,7 @@ export class SessionService {
             createWSFrame<SessionCloseCommand>('session.close', {
               sessionId: s.id,
               taskId: task.id,
+              reason: opts?.reason || 'executor_switch',
             }),
             5_000,
           );
@@ -3227,6 +3284,9 @@ export class SessionService {
         : `结构化账本 + 动态交接（账本约 ${ledger.estimatedTokens} tokens）`;
 
     const bridgeHints: string[] = [];
+    if (bridgeMcpNames.length > 0) {
+      bridgeHints.push(`已自动桥接激活原引擎 MCP：${bridgeMcpNames.map((n) => `\`${n}\``).join('、')}`);
+    }
     if (bridgedSkillPaths.length > 0) {
       bridgeHints.push(`已镜像激活 Skill：${bridgedSkillPaths.map((p) => `\`${p}\``).join('、')}（请优先读取）`);
     }

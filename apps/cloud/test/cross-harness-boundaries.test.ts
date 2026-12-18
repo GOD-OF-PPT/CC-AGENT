@@ -13,7 +13,7 @@ import {
   clampEffortForModel,
   clearCapabilityInspectCache,
 } from '../src/context/preflight.js';
-import { artifacts, hostEvents, modelCatalogs, sessions, tasks } from '../src/db/schema.js';
+import { artifacts, externalSessions, hostEvents, modelCatalogs, sessions, tasks } from '../src/db/schema.js';
 import { serializeCatalog } from '../src/models/routes.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import {
@@ -41,9 +41,10 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
   let nextHostSeq = 1;
 
   const receivedStarts: SessionStartCommand[] = [];
-  const receivedCloses: Array<{ sessionId: string; taskId: string }> = [];
+  const receivedCloses: Array<{ sessionId: string; taskId: string; reason?: string }> = [];
   const writtenHandoffs: string[] = [];
   const writtenArtifacts: Array<{ relPath: string; content: string; isBase64?: boolean }> = [];
+  let mockCapabilityOverride: Partial<CapabilitiesReportPayload> | null = null;
 
   const mockSnapshot: WorkspaceSnapshotPayload = {
     headSha: '1111111111111111111111111111111111111111',
@@ -52,9 +53,9 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
 
   async function apiJson<T>(
     pathname: string,
-    opts: { method?: string; body?: unknown } = {},
+    opts: { method?: string; body?: unknown; headers?: Record<string, string> } = {},
   ): Promise<{ status: number; data: T; setCookie: string | null; rawText: string }> {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...(opts.headers ?? {}) };
     if (opts.body !== undefined) headers['content-type'] = 'application/json';
     if (sessionCookie) headers.cookie = sessionCookie;
     if (csrfToken && opts.method && !['GET', 'HEAD'].includes(opts.method)) {
@@ -229,12 +230,18 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
           const report: CapabilitiesReportPayload = {
             hostId,
             worktreePath: 'C:\\work\\repo',
-            mcpServers: [],
-            skills: [],
-            plugins: [],
-            ruleFiles: [],
+            mcpServers: mockCapabilityOverride?.mcpServers ?? [],
+            skills: mockCapabilityOverride?.skills ?? [],
+            plugins: mockCapabilityOverride?.plugins ?? [],
+            ruleFiles: mockCapabilityOverride?.ruleFiles ?? [],
           };
           hostWs!.send(JSON.stringify(createWSFrame('capabilities.report', report, { id: frame.id })));
+        } else if (frame.type === 'external.check_lock') {
+          hostWs!.send(
+            JSON.stringify(
+              createWSFrame('external.report', { ok: true, data: { found: true, activeWriting: false } }, { id: frame.id }),
+            ),
+          );
         } else if (frame.type === 'git.workspace.snapshot') {
           hostWs!.send(
             JSON.stringify(createWSFrame('git.response', { ok: true, data: mockSnapshot }, { id: frame.id })),
@@ -327,7 +334,7 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
             ),
           );
         } else if (frame.type === 'session.close') {
-          const p = (frame.payload ?? {}) as { sessionId: string; taskId: string };
+          const p = (frame.payload ?? {}) as { sessionId: string; taskId: string; reason?: string };
           receivedCloses.push(p);
           hostWs!.send(
             JSON.stringify(createWSFrame('session.response', { ok: true, data: { closed: true } }, { id: frame.id })),
@@ -375,6 +382,22 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
             provider: 'anthropic',
             efforts: ['low', 'medium', 'high', 'max'],
             defaultEffort: 'high',
+            supportsImageInput: true,
+            isDefault: true,
+          },
+        ],
+      },
+      {
+        harness: 'antigravity' as const,
+        defaultModel: 'gemini-4-neon',
+        defaultEffort: 'xhigh',
+        models: [
+          {
+            id: 'gemini-4-neon',
+            displayName: 'Gemini 4 Neon',
+            provider: 'google',
+            efforts: ['low', 'medium', 'high', 'xhigh'],
+            defaultEffort: 'xhigh',
             supportsImageInput: true,
             isDefault: true,
           },
@@ -1000,5 +1023,282 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
     expect(afterResume!.originalHarness).toBe('codex');
     expect(afterResume!.originalChannelId).toBeNull();
     expect(afterResume!.originalModel).toBe('gpt-6.2-sol');
+  });
+
+  it('Full Antigravity Migration: auto-bridges global source MCPs/skills with 0 tool_calls, persists bridge across stateless resume, closes running sessions with reason, and routes child MCP sessions onto Antigravity', async () => {
+    clearCapabilityInspectCache();
+    mockCapabilityOverride = {
+      mcpServers: [
+        {
+          name: 'tuilan_recall',
+          transport: 'stdio',
+          configuredIn: ['codex'],
+          commandBase: 'node',
+          portable: true,
+        },
+        {
+          name: 'wechat_devtools',
+          transport: 'stdio',
+          configuredIn: ['codex'],
+          commandBase: 'npx',
+          portable: true,
+        },
+        {
+          name: 'unused_missing_env',
+          transport: 'http',
+          configuredIn: ['codex'],
+          urlHost: 'https://unused.example',
+          requiredEnvKeys: ['SECRET_MISSING'],
+          missingEnvKeys: ['SECRET_MISSING'],
+          portable: true,
+        },
+      ],
+      skills: [
+        {
+          slug: 'wechatide-skill',
+          trigger: '/wechatide-skill',
+          name: 'wechatide-skill',
+          description: 'Codex-only WeChat IDE skill',
+          source: 'global_skill',
+          nativeHarnesses: ['codex'],
+          filePath: 'C:\\Users\\KSG\\.codex\\skills\\wechatide-skill\\SKILL.md',
+          portable: true,
+        },
+        {
+          slug: 'tuilan-recall',
+          trigger: '/tuilan-recall',
+          name: 'tuilan-recall',
+          description: 'Shared across all harnesses',
+          source: 'global_skill',
+          nativeHarnesses: ['codex', 'claude', 'droid', 'antigravity', 'dsh'],
+          filePath: 'C:\\Users\\KSG\\.agents\\skills\\tuilan-recall\\SKILL.md',
+          portable: true,
+        },
+      ],
+    };
+
+    try {
+      // 1. Create a Codex master task with 0 prior MCP tool_calls (isolated worktree so prior test's main_dir task doesn't conflict)
+      const created = await apiJson<{ id: string }>('/api/tasks', {
+        method: 'POST',
+        body: {
+          projectId,
+          title: '推栏全量召回总控测试',
+          description: '主控任务（初始在 Codex 上运行）',
+          mode: 'worktree',
+          harness: 'codex',
+          model: 'gpt-6.2-sol',
+          effort: 'xhigh',
+          autoStart: true,
+        },
+      });
+      expect(created.status).toBe(201);
+      const parentTaskId = created.data.id;
+      const initialCodexSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+
+      // 2. Switch running Codex task -> Antigravity:
+      //    - MUST send session.close with reason='executor_switch'
+      //    - MUST auto-bridge global portable Codex MCPs ('tuilan_recall', 'wechat_devtools') & Codex-only skill ('wechatide-skill')
+      //    - MUST NOT warn on unused_missing_env or redundantly mirror shared 'tuilan-recall'
+      const closesBefore = receivedCloses.length;
+      const pf = await apiJson<{
+        status: string;
+        autoBridgeMcps: string[];
+        autoBridgeSkills: string[];
+        warnings: unknown[];
+      }>(`/api/tasks/${parentTaskId}/switch-preflight`, {
+        method: 'POST',
+        body: { targetHarness: 'antigravity', targetModel: 'gemini-4-neon' },
+      });
+      expect(pf.status).toBe(200);
+      expect(pf.data.status).toBe('compatible');
+      expect(pf.data.autoBridgeMcps).toEqual(['tuilan_recall', 'wechat_devtools']);
+      expect(pf.data.autoBridgeSkills).toEqual(['wechatide-skill']);
+
+      const sw = await apiJson<{ ok: boolean; sessionId: string; bridgedMcps?: string[]; bridgedSkills?: string[] }>(
+        `/api/tasks/${parentTaskId}/switch-executor`,
+        {
+          method: 'POST',
+          body: {
+            targetHarness: 'antigravity',
+            targetModel: 'gemini-4-neon',
+            targetEffort: 'xhigh',
+            executionMode: 'execute',
+            followUpPrompt: '全量切换至 Antigravity 并接管子会话',
+          },
+        },
+      );
+      expect(sw.status).toBe(200);
+      const closeCmd = receivedCloses.slice(closesBefore).find((c) => c.sessionId === initialCodexSesId);
+      expect(closeCmd).toBeTruthy();
+      expect(closeCmd?.reason).toBe('executor_switch');
+
+      const agyStart1 = receivedStarts[receivedStarts.length - 1]!;
+      expect(agyStart1.harness).toBe('antigravity');
+      expect(agyStart1.bridgeMcpNames).toEqual(['tuilan_recall', 'wechat_devtools']);
+      expect(agyStart1.bridgeSkillSlugs).toEqual(['wechatide-skill']);
+
+      // 3. Simulate session release & stateless resume via sendMessage -> MUST preserve bridgedMcps & bridgedSkills!
+      await server.dbHandle.db
+        .update(sessions)
+        .set({ status: 'released', endedAt: new Date() })
+        .where(eq(sessions.id, sw.data.sessionId));
+      const [parentAfterSwitch] = await server.dbHandle.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, parentTaskId))
+        .limit(1);
+      const agyAnchor = lookupHarnessAnchor(parentAfterSwitch!.harnessAnchorsJson, 'antigravity', null);
+      expect(agyAnchor?.bridgedMcps).toEqual(['tuilan_recall', 'wechat_devtools']);
+      expect(agyAnchor?.bridgedSkills).toEqual(['wechatide-skill']);
+
+      const msgRes = await apiJson<{ sessionId: string }>(`/api/tasks/${parentTaskId}/messages`, {
+        method: 'POST',
+        body: { prompt: '继续推进第 39 项' },
+      });
+      expect(msgRes.status).toBe(200);
+      const agyStart2 = receivedStarts[receivedStarts.length - 1]!;
+      expect(agyStart2.harness).toBe('antigravity');
+      expect(agyStart2.bridgeMcpNames).toEqual(['tuilan_recall', 'wechat_devtools']);
+      expect(agyStart2.bridgeSkillSlugs).toEqual(['wechatide-skill']);
+
+      // 4. Seed an external Codex child thread (Main 39) on this host & test cc_agent MCP tools!
+      const extNow = new Date();
+      await server.dbHandle.db.insert(externalSessions).values({
+        id: 'ext_main39_test',
+        hostId,
+        harness: 'codex',
+        externalId: '01a252fd-4dfd-7910-85d3-eed25d8087d1',
+        title: '推栏 39｜主控｜我的阅读与互动记录',
+        cwd: 'C:\\work\\repo',
+        updatedAtExt: extNow,
+        activeWriting: false,
+        summaryJson: {
+          snippet: 'Main 39 paused at storage adapter',
+          lastMessages: [
+            { role: 'user', text: '修复第 39 项 Taro Storage 适配', timestamp: extNow.toISOString() },
+          ],
+        },
+        syncedAt: extNow,
+      });
+
+      const startsBeforeMcp = receivedStarts.length;
+
+      // 4a. list_external_sessions
+      const listRes = await apiJson<{ result?: { structuredContent?: { sessions?: Array<{ externalId: string }> } } }>(
+        '/api/mcp',
+        {
+          method: 'POST',
+          headers: { 'x-cc-task-id': parentTaskId },
+          body: {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'list_external_sessions', arguments: { query: '推栏 39' } },
+          },
+        },
+      );
+      expect(listRes.status).toBe(200);
+      expect(listRes.data.result?.structuredContent?.sessions?.some((s) => s.externalId === '01a252fd-4dfd-7910-85d3-eed25d8087d1')).toBe(true);
+
+      // 4b. takeover_external_session -> MUST run on Antigravity (inheriting parent harness), link parentTaskId, and bridge MCPs/skills!
+      const takeoverRes = await apiJson<{
+        result?: { structuredContent?: { ok: boolean; taskId: string; harness: string } };
+      }>('/api/mcp', {
+        method: 'POST',
+        headers: { 'x-cc-task-id': parentTaskId },
+        body: {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'takeover_external_session',
+            arguments: {
+              externalId: '01a252fd-4dfd-7910-85d3-eed25d8087d1',
+              cwd: 'C:\\work\\tuilan-wt-39',
+              prompt: '请在 Antigravity 上继续完成第 39 项修复与验收',
+            },
+          },
+        },
+      });
+      expect(takeoverRes.status).toBe(200);
+      const child39Id = takeoverRes.data.result?.structuredContent?.taskId;
+      expect(child39Id).toBeTruthy();
+      expect(takeoverRes.data.result?.structuredContent?.harness).toBe('antigravity');
+      const [child39Row] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, child39Id!)).limit(1);
+      expect(child39Row?.parentTaskId).toBe(parentTaskId);
+      expect(child39Row?.worktreePath).toBe('C:\\work\\tuilan-wt-39');
+
+      // 4c. dispatch without explicit harness -> MUST inherit parent's antigravity harness & bridged MCPs/skills!
+      const dispatchRes = await apiJson<{
+        result?: { structuredContent?: { subtaskId: string; harness: string; model: string } };
+      }>('/api/mcp', {
+        method: 'POST',
+        headers: { 'x-cc-task-id': parentTaskId },
+        body: {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: {
+            name: 'dispatch',
+            arguments: {
+              role: 'reviewer',
+              title: '第 58 项隐私 Gate 独立审查',
+              goal: '审查第 58 项启动隐私 Gate 逻辑',
+              worktreeMode: 'main_dir',
+            },
+          },
+        },
+      });
+      expect(dispatchRes.status).toBe(200);
+      expect(dispatchRes.data.result?.structuredContent?.harness).toBe('antigravity');
+
+      // 4d. send_task_message to an older Codex task -> autoAlignHarness MUST switch it to Antigravity!
+      const oldCodexChild = await apiJson<{ id: string }>('/api/tasks', {
+        method: 'POST',
+        body: {
+          projectId,
+          title: '旧 Codex 子任务 50',
+          description: '历史任务',
+          mode: 'main_dir',
+          harness: 'codex',
+          model: 'gpt-6.2-sol',
+          autoStart: false,
+        },
+      });
+      const startsAfterCreateOld = receivedStarts.length;
+      const sendMsgRes = await apiJson<{
+        result?: { structuredContent?: { ok: boolean; harness: string; switched: boolean } };
+      }>('/api/mcp', {
+        method: 'POST',
+        headers: { 'x-cc-task-id': parentTaskId },
+        body: {
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: {
+            name: 'send_task_message',
+            arguments: {
+              targetTaskId: oldCodexChild.data.id,
+              prompt: '请在 Antigravity 下收口第 50 项素材依赖',
+            },
+          },
+        },
+      });
+      expect(sendMsgRes.status).toBe(200);
+      expect(sendMsgRes.data.result?.structuredContent?.harness).toBe('antigravity');
+      expect(sendMsgRes.data.result?.structuredContent?.switched).toBe(true);
+
+      // Verify ZERO codex sessions were spawned by any of the MCP child calls!
+      const mcpStarts = receivedStarts.slice(startsBeforeMcp);
+      expect(mcpStarts.length).toBeGreaterThanOrEqual(3);
+      expect(mcpStarts.every((s) => s.harness === 'antigravity')).toBe(true);
+      expect(mcpStarts[0]!.bridgeMcpNames).toEqual(['tuilan_recall', 'wechat_devtools']);
+      expect(mcpStarts[0]!.bridgeSkillSlugs).toEqual(['wechatide-skill']);
+      void startsAfterCreateOld;
+    } finally {
+      mockCapabilityOverride = null;
+      clearCapabilityInspectCache();
+    }
   });
 });

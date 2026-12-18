@@ -119,6 +119,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     imageService,
     teamService,
     pushService,
+    externalService,
   });
   const supervisorEngine = new SupervisorEngine({
     db: dbHandle.db,

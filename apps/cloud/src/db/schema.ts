@@ -176,6 +176,8 @@ export interface HarnessThreadAnchor {
   workspaceSnapshot?: WorkspaceSnapshotState;
   model?: string;
   effort?: string;
+  bridgedMcps?: string[];
+  bridgedSkills?: string[];
   updatedAt: string;
 }
 
