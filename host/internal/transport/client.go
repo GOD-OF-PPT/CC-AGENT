@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -135,7 +136,11 @@ func (c *Client) SendFrame(frame protocol.WSFrame) error {
 func (c *Client) writeJSON(conn *websocket.Conn, frame protocol.WSFrame) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	wt := c.keepalive.WriteTimeout
+	if wt <= 0 {
+		wt = 20 * time.Second
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(wt))
 	return conn.WriteJSON(frame)
 }
 
@@ -170,7 +175,7 @@ func (c *Client) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 
-		err := c.runOnce(ctx, wsURL)
+		healthy, err := c.runOnce(ctx, wsURL)
 		if err == nil {
 			return nil
 		}
@@ -184,6 +189,12 @@ func (c *Client) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 
+		// Reset exponential backoff once a previous connection proved healthy so
+		// transient proxy/network drops recover quickly instead of staying pinned
+		// at MaxBackoff (30s) for the rest of the process lifetime.
+		if healthy {
+			attempt = 0
+		}
 		delay := BackoffDuration(c.keepalive, attempt)
 		attempt++
 		fmt.Printf("[cc-host] wss disconnected (%s); reconnecting in %s\n", redact.String(err.Error()), delay)
@@ -198,7 +209,7 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 }
 
-func (c *Client) runOnce(ctx context.Context, wsURL string) error {
+func (c *Client) runOnce(ctx context.Context, wsURL string) (bool, error) {
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+c.cfg.DeviceToken)
 	headers.Set("X-Host-ID", c.cfg.HostID)
@@ -211,9 +222,19 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) error {
 	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
 	if err != nil {
 		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
-			return ErrTokenRevoked
+			return false, ErrTokenRevoked
 		}
-		return err
+		return false, err
+	}
+
+	connectedAt := time.Now()
+	var welcomeReceived atomic.Bool
+	stableReset := c.keepalive.StableConnResetDuration
+	if stableReset <= 0 {
+		stableReset = 10 * time.Second
+	}
+	isHealthy := func() bool {
+		return welcomeReceived.Load() && time.Since(connectedAt) >= stableReset
 	}
 
 	c.connMu.Lock()
@@ -238,6 +259,23 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) error {
 		_ = conn.SetReadDeadline(readDeadline())
 		return nil
 	})
+	// Handle server-initiated Ping frames under writeMu so gorilla/websocket's
+	// default PingHandler never overwrites an in-flight writeJSON deadline with 1s,
+	// and so incoming server pings refresh our read liveness deadline.
+	conn.SetPingHandler(func(appData string) error {
+		_ = conn.SetReadDeadline(readDeadline())
+		pongTimeout := c.keepalive.PongTimeout
+		if pongTimeout <= 0 {
+			pongTimeout = 10 * time.Second
+		}
+		c.writeMu.Lock()
+		defer c.writeMu.Unlock()
+		err := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(pongTimeout))
+		if err == websocket.ErrCloseSent {
+			return nil
+		}
+		return err
+	})
 
 	// Send host.hello
 	var clis []protocol.CLIProbeInfo
@@ -261,23 +299,41 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) error {
 	}
 	helloFrame, err := makeFrame(protocol.WSFrameTypeHostHello, hello, 0)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := c.writeJSON(conn, helloFrame); err != nil {
-		return err
+		return false, err
 	}
 
 	loopCtx, cancelLoop := context.WithCancel(ctx)
 	defer cancelLoop()
 
+	var loopErrMu sync.Mutex
+	var loopErr error
+	failLoop := func(cause string, err error) {
+		loopErrMu.Lock()
+		if loopErr == nil && err != nil {
+			loopErr = fmt.Errorf("%s: %w", cause, err)
+		}
+		loopErrMu.Unlock()
+		cancelLoop()
+	}
+	getLoopErr := func() error {
+		loopErrMu.Lock()
+		defer loopErrMu.Unlock()
+		return loopErr
+	}
+
 	// Cancel read loop cleanly on context cancellation
 	go func() {
 		<-loopCtx.Done()
+		c.writeMu.Lock()
 		_ = conn.WriteControl(
 			websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseNormalClosure, "shutdown"),
 			time.Now().Add(2*time.Second),
 		)
+		c.writeMu.Unlock()
 		_ = conn.Close()
 	}()
 
@@ -298,7 +354,7 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) error {
 				err := conn.WriteMessage(websocket.PingMessage, nil)
 				c.writeMu.Unlock()
 				if err != nil {
-					cancelLoop()
+					failLoop("ping write failed", err)
 					return
 				}
 			case <-hbTicker.C:
@@ -311,7 +367,7 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) error {
 					}
 					if f, err := makeFrame(protocol.WSFrameTypeHostHeartbeat, hb, 0); err == nil {
 						if err := c.writeJSON(conn, f); err != nil {
-							cancelLoop()
+							failLoop("heartbeat write failed", err)
 							return
 						}
 					}
@@ -327,21 +383,25 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) error {
 			var closeErr *websocket.CloseError
 			if errors.As(err, &closeErr) {
 				if closeErr.Code == CloseCodeTokenRevoked {
-					return ErrTokenRevoked
+					return isHealthy(), ErrTokenRevoked
 				}
 				if closeErr.Code == CloseCodeHostStopped {
-					return ErrHostStopped
+					return isHealthy(), ErrHostStopped
 				}
 			}
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return isHealthy(), ctx.Err()
 			}
-			return err
+			if cause := getLoopErr(); cause != nil {
+				return isHealthy(), cause
+			}
+			return isHealthy(), err
 		}
 		_ = conn.SetReadDeadline(readDeadline())
 
 		switch frame.Type {
 		case protocol.WSFrameTypeCloudWelcome:
+			welcomeReceived.Store(true)
 			var welcome protocol.CloudWelcomePayload
 			if len(frame.Payload) > 0 {
 				_ = json.Unmarshal(frame.Payload, &welcome)

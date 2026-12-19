@@ -171,6 +171,42 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
     expect(dividers[1].type === 'divider' && dividers[1].label).toContain('原生增量回切 · 磁盘对账 2 文件');
   });
 
+  it('renders host_interrupted status events as visible timeline dividers', () => {
+    const blocks = buildTimelineBlocks({
+      harness: 'antigravity',
+      liveEvents: [
+        {
+          id: 'sev_host_restart',
+          seq: -200,
+          sessionId: 'ses_1',
+          eventType: 'status',
+          payload: {
+            kind: 'host_interrupted',
+            reason: 'host_process_restarted',
+            text: '宿主机 cc-host 已重启，本轮执行已中断；发送任意消息可继续恢复',
+          },
+          createdAt: '2026-12-19T02:11:30Z',
+        },
+        {
+          id: 'sev_host_offline',
+          seq: -100,
+          sessionId: 'ses_2',
+          eventType: 'status',
+          payload: {
+            kind: 'host_interrupted',
+            reason: 'host_offline',
+          },
+          createdAt: '2026-12-19T02:12:00Z',
+        },
+      ],
+    });
+
+    const dividers = blocks.filter((b) => b.type === 'divider');
+    expect(dividers).toHaveLength(2);
+    expect(dividers[0].type === 'divider' && dividers[0].label).toContain('cc-host 已重启');
+    expect(dividers[1].type === 'divider' && dividers[1].label).toContain('宿主机离线断连');
+  });
+
   it('renders directory_occupied modal actions (interrupt conflicting vs fork to independent worktree) with icon-only close', () => {
     const onConfirmProceed = vi.fn();
     const onForkToWorktree = vi.fn();

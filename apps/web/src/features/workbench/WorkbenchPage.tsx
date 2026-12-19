@@ -5714,21 +5714,23 @@ export function WorkbenchPage({
                     <span>右侧打开</span>
                   </button>
                 )}
-                <a
-                  href={lightbox.src}
-                  download={
-                    (lightbox.filePath || lightbox.alt || 'image.png')
-                      .replace(/\\/g, '/')
-                      .split('/')
-                      .filter(Boolean)
-                      .pop() || 'image.png'
-                  }
-                  className="cc-mini-btn"
-                  title="下载原图"
-                >
-                  <DownloadIcon size={13} />
-                  <span>下载</span>
-                </a>
+                {!lightbox.loadError && (
+                  <a
+                    href={lightbox.src}
+                    download={
+                      (lightbox.filePath || lightbox.alt || 'image.png')
+                        .replace(/\\/g, '/')
+                        .split('/')
+                        .filter(Boolean)
+                        .pop() || 'image.png'
+                    }
+                    className="cc-mini-btn"
+                    title="下载原图"
+                  >
+                    <DownloadIcon size={13} />
+                    <span>下载</span>
+                  </a>
+                )}
                 <button
                   type="button"
                   className="v3-modal-close-btn"
@@ -5743,7 +5745,7 @@ export function WorkbenchPage({
             {lightbox.loadError ? (
               <div className="cc-lightbox-error">
                 <div style={{ fontSize: 13, color: 'var(--ink)', fontWeight: 500 }}>
-                  图片暂时无法加载
+                  图片暂时无法加载（文件可能不在当前宿主机、已被移动或超出允许预览目录）
                 </div>
                 <div className="mono" style={{ fontSize: 11.5, color: 'var(--dim)', wordBreak: 'break-all' }}>
                   {lightbox.filePath || lightbox.alt || lightbox.src}

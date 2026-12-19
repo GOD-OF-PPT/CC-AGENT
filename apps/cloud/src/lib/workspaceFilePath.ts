@@ -350,6 +350,8 @@ export function resolveCliGeneratedMediaDirs(
   }
   if (geminiDir) {
     candidates.push(joinChild(geminiDir, 'generated-images'));
+    candidates.push(joinChild(joinChild(geminiDir, 'antigravity'), 'brain'));
+    candidates.push(joinChild(joinChild(geminiDir, 'antigravity-cli'), 'brain'));
   }
   if (dshDir) {
     candidates.push(joinChild(dshDir, 'attachments'));

@@ -220,6 +220,67 @@ describe('resolveCliGeneratedMediaDirs & buildRawImageResponse', () => {
       false,
     );
     expect(mediaDirs).toContain('/Users/gordon/.factory/generated-images');
+    expect(mediaDirs).toContain('/Users/gordon/.gemini/antigravity/brain');
+    expect(mediaDirs).toContain('/Users/gordon/.gemini/antigravity-cli/brain');
+  });
+
+  it('allows Antigravity desktop and CLI brain media images while keeping .gemini credentials and conversation DBs forbidden', () => {
+    const mediaDirs = resolveCliGeneratedMediaDirs(
+      [{ kind: 'antigravity', credentialDir: '/Users/gordon/.gemini' }],
+      false,
+    );
+    expect(mediaDirs).toContain('/Users/gordon/.gemini/generated-images');
+    expect(mediaDirs).toContain('/Users/gordon/.gemini/antigravity/brain');
+    expect(mediaDirs).toContain('/Users/gordon/.gemini/antigravity-cli/brain');
+
+    const desktopEvidence = resolveWorkspaceFileTargets(
+      'file:///Users/gordon/.gemini/antigravity/brain/151aac0f-f034-40f9-beff-69ede11f7a9e/browser_evidence/final_step_133.png',
+      {
+        relativeRoots: ['/Users/gordon/githome/CC-AGENT'],
+        allowedAbsoluteRoots: mediaDirs,
+        isWin: false,
+      },
+    );
+    expect(desktopEvidence.isAbsolute).toBe(true);
+    expect(desktopEvidence.attempts).toEqual([
+      {
+        rootPath: '/Users/gordon/.gemini/antigravity/brain',
+        relPath: '151aac0f-f034-40f9-beff-69ede11f7a9e/browser_evidence/final_step_133.png',
+      },
+    ]);
+
+    const cliScreenshot = resolveWorkspaceFileTargets(
+      '/Users/gordon/.gemini/antigravity-cli/brain/f5fc39a0-cb76-491f-bd6c-289d5f5630cc/scratch/screenshots_after/pc1440_board.png',
+      {
+        relativeRoots: ['/Users/gordon/githome/CC-AGENT'],
+        allowedAbsoluteRoots: mediaDirs,
+        isWin: false,
+      },
+    );
+    expect(cliScreenshot.isAbsolute).toBe(true);
+    expect(cliScreenshot.attempts).toEqual([
+      {
+        rootPath: '/Users/gordon/.gemini/antigravity-cli/brain',
+        relPath: 'f5fc39a0-cb76-491f-bd6c-289d5f5630cc/scratch/screenshots_after/pc1440_board.png',
+      },
+    ]);
+
+    // Credential files & conversation SQLite DBs inside .gemini MUST remain strictly forbidden!
+    expect(() =>
+      resolveWorkspaceFileTargets('/Users/gordon/.gemini/oauth_creds.json', {
+        relativeRoots: ['/Users/gordon/githome/CC-AGENT'],
+        allowedAbsoluteRoots: mediaDirs,
+        isWin: false,
+      }),
+    ).toThrow(WorkspacePathForbiddenError);
+
+    expect(() =>
+      resolveWorkspaceFileTargets('/Users/gordon/.gemini/antigravity/conversations/151aac0f.db', {
+        relativeRoots: ['/Users/gordon/githome/CC-AGENT'],
+        allowedAbsoluteRoots: mediaDirs,
+        isWin: false,
+      }),
+    ).toThrow(WorkspacePathForbiddenError);
   });
 
   it('builds safe binary/SVG responses and rejects non-image files', async () => {

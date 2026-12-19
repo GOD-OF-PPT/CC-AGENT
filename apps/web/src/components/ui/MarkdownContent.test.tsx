@@ -102,4 +102,18 @@ describe('MarkdownContent P1 GFM & code toolbar enhancements', () => {
     expect(imgHtml).toContain('class="cc-md-local-img-card"');
     expect(imgHtml).not.toContain('class="cc-md-local-img-gallery"');
   });
+
+  it('ignores dual-viewport slash shorthand image names like album-320/390.png in auto gallery extraction', () => {
+    const md = `完成 \`album-320/390.png\` 与 \`blueprints-home-320/390.jpg\` 双视口实测，同时保留真实截图 \`/Users/gordon/.gemini/antigravity/brain/151aac0f/final_step_133.png\``;
+    const html = renderToStaticMarkup(
+      <MarkdownContent
+        text={md}
+        onZoomImage={() => {}}
+        resolveLocalImageUrl={(fp) => `/api/tasks/t-1/file-raw?path=${encodeURIComponent(fp)}`}
+      />,
+    );
+    expect(html).toContain('final_step_133.png');
+    expect(html).not.toContain('album-320%2F390.png');
+    expect(html).not.toContain('blueprints-home-320%2F390.jpg');
+  });
 });

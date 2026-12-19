@@ -700,7 +700,13 @@ export class HostHub {
         }
 
         const lastAckSeq = Number(existing.lastAckSeq ?? 0);
-        const processRestarted = lastAckSeq > 0 && Number(payload.lastSeq ?? 0) === 0;
+        const reportedLastSeq = Number(payload.lastSeq ?? 0);
+        // A fresh cc-host OS process starts its ReplayBuffer at seq=0 and may buffer
+        // `host_started` as seq=1 before sending `host.hello`, whereas a reconnecting
+        // same process calls AdvanceMinSeq(welcome.LastAckSeq) so reportedLastSeq >= lastAckSeq.
+        const processRestarted =
+          lastAckSeq > 0 &&
+          (reportedLastSeq === 0 || (Number.isFinite(reportedLastSeq) && reportedLastSeq < lastAckSeq));
         const welcome: CloudWelcomePayload = {
           hostId,
           lastAckSeq,

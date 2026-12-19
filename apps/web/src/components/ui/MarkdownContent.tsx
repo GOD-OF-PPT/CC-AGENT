@@ -41,12 +41,14 @@ function LocalImagePreviewCard({
   filePath,
   onZoomImage,
   onOpenFilePath,
+  onLoadFailed,
 }: {
   src: string;
   alt: string;
   filePath: string;
   onZoomImage?: (src: string, alt?: string, filePath?: string) => void;
   onOpenFilePath?: (filePath: string) => void;
+  onLoadFailed?: () => void;
 }) {
   const [failed, setFailed] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
@@ -54,6 +56,9 @@ function LocalImagePreviewCard({
   const label = alt || getFileBasename(filePath);
 
   if (failed) {
+    if (onLoadFailed) {
+      return null;
+    }
     return (
       <div className="cc-md-local-img-fallback">
         <ImageIcon size={13} />
@@ -99,12 +104,17 @@ function LocalImagePreviewCard({
         alt={label}
         className="cc-md-local-img"
         loading="lazy"
-        onError={() => setFailed(true)}
+        onError={() => {
+          setFailed(true);
+          onLoadFailed?.();
+        }}
       />
       <span className="cc-md-local-img-caption mono">{getFileBasename(filePath)}</span>
     </button>
   );
 }
+
+const IMAGE_VARIANT_SHORTHAND_RE = /(?:^|[-_])\d{2,4}\/\d{2,4}\.(?:png|jpe?g|gif|webp|bmp|ico|svg)$/i;
 
 /**
  * Collects unique local image paths referenced via backtick file chips or Markdown links
@@ -160,7 +170,7 @@ export function extractReferencedLocalImages(markdown: string): Array<{ path: st
       } else if (tok.startsWith('`') && tok.endsWith('`')) {
         const inner = tok.slice(1, -1);
         const ref = extractClickableFileRef(inner);
-        if (ref && !ref.line && isImageFilePath(ref.path)) {
+        if (ref && !ref.line && isImageFilePath(ref.path) && !IMAGE_VARIANT_SHORTHAND_RE.test(ref.path)) {
           const k = normKey(ref.path);
           if (!seenKeys.has(k)) {
             seenKeys.add(k);
@@ -762,6 +772,7 @@ export function MarkdownContent({
   onRunCommandInTerminal,
   resolveLocalImageUrl,
 }: MarkdownContentProps) {
+  const [failedGalleryPaths, setFailedGalleryPaths] = useState<Record<string, true>>({});
   if (!text) return null;
 
   const lines = text.replace(/\r\n/g, '\n').split('\n');
@@ -1110,6 +1121,7 @@ export function MarkdownContent({
 
   const referencedImages = resolveLocalImageUrl
     ? extractReferencedLocalImages(text)
+        .filter((item) => !failedGalleryPaths[item.path])
         .map((item) => {
           const url = resolveLocalImageUrl(item.path);
           return url ? { ...item, url } : null;
@@ -1130,6 +1142,11 @@ export function MarkdownContent({
               filePath={img.path}
               onZoomImage={onZoomImage}
               onOpenFilePath={onOpenFilePath}
+              onLoadFailed={() =>
+                setFailedGalleryPaths((prev) =>
+                  prev[img.path] ? prev : { ...prev, [img.path]: true },
+                )
+              }
             />
           ))}
         </div>

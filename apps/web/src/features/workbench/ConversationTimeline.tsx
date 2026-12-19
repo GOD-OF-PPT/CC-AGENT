@@ -987,6 +987,19 @@ export function buildTimelineBlocks(params: {
           label,
           timestamp: ev.createdAt,
         });
+      } else if (ev.eventType === 'status' && p.kind === 'host_interrupted') {
+        const label =
+          typeof p.text === 'string' && p.text.trim()
+            ? p.text.trim()
+            : p.reason === 'host_process_restarted'
+              ? '宿主机 cc-host 已重启，本轮执行已中断；发送任意消息可继续恢复'
+              : '宿主机离线断连，本轮执行已中断；待宿主机恢复在线后发送消息可继续恢复';
+        raw.push({
+          type: 'divider',
+          id: `host-int-${ev.id}`,
+          label,
+          timestamp: ev.createdAt,
+        });
       } else if (
         ev.eventType === 'status' &&
         (p.kind === 'executor_staged' || p.kind === 'executor_switched')

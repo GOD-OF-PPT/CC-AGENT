@@ -1073,7 +1073,7 @@ export class SessionService {
     }
     const now = new Date();
     const liveSessions = await this.db
-      .select({ id: sessions.id, taskId: sessions.taskId })
+      .select({ id: sessions.id, taskId: sessions.taskId, role: sessions.role })
       .from(sessions)
       .where(
         and(
@@ -1081,7 +1081,14 @@ export class SessionService {
           inArray(sessions.status, ['starting', 'running']),
         ),
       );
+    const interruptedSessionByTask = new Map<string, string>();
     if (liveSessions.length > 0) {
+      for (const s of liveSessions) {
+        this.clearSessionTimers(s.id);
+        if (!isSideChannelSessionRole(s.role) && !interruptedSessionByTask.has(s.taskId)) {
+          interruptedSessionByTask.set(s.taskId, s.id);
+        }
+      }
       await this.db
         .update(sessions)
         .set({ status: 'interrupted', endedAt: now })
@@ -1108,6 +1115,11 @@ export class SessionService {
         .update(tasks)
         .set({ status: 'review', updatedAt: now })
         .where(eq(tasks.id, t.id));
+      await this.recordExecutorMilestoneEvent(hostId, t.id, interruptedSessionByTask.get(t.id) ?? null, {
+        kind: 'host_interrupted',
+        reason,
+        text: '宿主机离线断连，本轮执行已中断；待宿主机恢复在线后发送消息可继续恢复',
+      }).catch(() => {});
       this.hub.broadcastToClients(
         createWSFrame('task.updated', {
           taskId: t.id,
@@ -1144,10 +1156,11 @@ export class SessionService {
   }> {
     const LIVE_SESSION_STATUSES = new Set(['starting', 'running', 'waiting_approval']);
     let interruptedOrphans = 0;
+    const restartedSessionByTask = new Map<string, string>();
 
     if (opts?.hostProcessRestarted && hostId) {
       const liveRows = await this.db
-        .select({ id: sessions.id })
+        .select({ id: sessions.id, taskId: sessions.taskId, role: sessions.role })
         .from(sessions)
         .where(
           and(
@@ -1157,6 +1170,12 @@ export class SessionService {
         );
       if (liveRows.length > 0) {
         const now = new Date();
+        for (const r of liveRows) {
+          this.clearSessionTimers(r.id);
+          if (!isSideChannelSessionRole(r.role) && !restartedSessionByTask.has(r.taskId)) {
+            restartedSessionByTask.set(r.taskId, r.id);
+          }
+        }
         await this.db
           .update(sessions)
           .set({ status: 'interrupted', endedAt: now })
@@ -1387,6 +1406,13 @@ export class SessionService {
         .update(tasks)
         .set({ status: nextStatus, updatedAt: new Date() })
         .where(eq(tasks.id, t.id));
+      if (opts?.hostProcessRestarted && hostId && restartedSessionByTask.has(t.id)) {
+        await this.recordExecutorMilestoneEvent(hostId, t.id, restartedSessionByTask.get(t.id) ?? null, {
+          kind: 'host_interrupted',
+          reason: 'host_process_restarted',
+          text: '宿主机 cc-host 已重启，本轮执行已中断；发送任意消息可继续恢复',
+        }).catch(() => {});
+      }
       this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: t.id, status: nextStatus }));
       reconciledStatuses++;
     }

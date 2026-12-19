@@ -480,5 +480,89 @@ describe('Zombie duplicate Codex takeover reconciliation, concurrency lock & hos
       .where(eq(sessions.id, 'ses_orphaned_restart'))
       .limit(1);
     expect(ses?.status).toBe('interrupted');
+
+    const notices = await server.dbHandle.db
+      .select()
+      .from(hostEvents)
+      .where(eq(hostEvents.taskId, 't-orphaned-host-restart'));
+    const restartNotice = notices.find(
+      (ev) =>
+        ev.eventType === 'status' &&
+        (ev.payloadJson as Record<string, unknown> | null)?.kind === 'host_interrupted',
+    );
+    expect(restartNotice).toBeDefined();
+    expect((restartNotice?.payloadJson as Record<string, unknown>)?.reason).toBe('host_process_restarted');
+    expect(String((restartNotice?.payloadJson as Record<string, unknown>)?.text ?? '')).toContain('cc-host');
+  });
+
+  it('detects cc-host restart even when fresh process sends lastSeq=1 (after host_started) while lastAckSeq>1, and does not falsely interrupt on same-process reconnect (lastSeq>=lastAckSeq)', async () => {
+    await server.dbHandle.db
+      .update(hosts)
+      .set({ lastAckSeq: 120 })
+      .where(eq(hosts.id, hostId));
+
+    await server.dbHandle.db.insert(tasks).values({
+      id: 't-orphaned-seq1-restart',
+      projectId,
+      hostId,
+      title: 'Orphaned across real cc-host restart (lastSeq=1)',
+      description: 'Running when cc-host restarted and emitted host_started as seq 1',
+      status: 'running',
+      mode: 'worktree',
+      branchName: 'feat/orphan-seq1',
+      worktreePath: 'E:\\githome\\tuilan-code-recall-poc',
+      baseBranch: 'main',
+      harness: 'antigravity',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      source: 'manual',
+    });
+    await server.dbHandle.db.insert(sessions).values({
+      id: 'ses_orphaned_seq1',
+      taskId: 't-orphaned-seq1-restart',
+      hostId,
+      harness: 'antigravity',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      status: 'running',
+    });
+
+    // 1. Same-process reconnect (lastSeq=120 >= lastAckSeq=120) must keep session running
+    await connectHostSocket(120);
+    await new Promise((r) => setTimeout(r, 120));
+
+    let [ses] = await server.dbHandle.db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.id, 'ses_orphaned_seq1'))
+      .limit(1);
+    expect(ses?.status).toBe('running');
+
+    // 2. Fresh process restart (lastSeq=1 < lastAckSeq=120) must interrupt + notify timeline
+    await connectHostSocket(1);
+    await new Promise((r) => setTimeout(r, 120));
+
+    const taskRes = await apiJson<{ items: Array<{ id: string; status: string }> }>('/api/tasks');
+    const t = taskRes.data.items.find((x) => x.id === 't-orphaned-seq1-restart');
+    expect(t?.status).toBe('review');
+
+    [ses] = await server.dbHandle.db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.id, 'ses_orphaned_seq1'))
+      .limit(1);
+    expect(ses?.status).toBe('interrupted');
+
+    const notices = await server.dbHandle.db
+      .select()
+      .from(hostEvents)
+      .where(eq(hostEvents.taskId, 't-orphaned-seq1-restart'));
+    const restartNotices = notices.filter(
+      (ev) =>
+        ev.eventType === 'status' &&
+        (ev.payloadJson as Record<string, unknown> | null)?.kind === 'host_interrupted',
+    );
+    expect(restartNotices).toHaveLength(1);
+    expect((restartNotices[0]?.payloadJson as Record<string, unknown>)?.reason).toBe('host_process_restarted');
   });
 });

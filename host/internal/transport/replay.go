@@ -11,20 +11,24 @@ import (
 
 // KeepaliveConfig defines Cloudflare-safe WSS heartbeat and backoff parameters.
 type KeepaliveConfig struct {
-	PingInterval time.Duration
-	PongTimeout  time.Duration
-	BaseBackoff  time.Duration
-	MaxBackoff   time.Duration
-	MaxBuffered  int
+	PingInterval            time.Duration
+	PongTimeout             time.Duration
+	WriteTimeout            time.Duration
+	BaseBackoff             time.Duration
+	MaxBackoff              time.Duration
+	StableConnResetDuration time.Duration
+	MaxBuffered             int
 }
 
 func DefaultKeepaliveConfig() KeepaliveConfig {
 	return KeepaliveConfig{
-		PingInterval: 30 * time.Second,
-		PongTimeout:  10 * time.Second,
-		BaseBackoff:  1 * time.Second,
-		MaxBackoff:   30 * time.Second,
-		MaxBuffered:  4096,
+		PingInterval:            30 * time.Second,
+		PongTimeout:             10 * time.Second,
+		WriteTimeout:            20 * time.Second,
+		BaseBackoff:             1 * time.Second,
+		MaxBackoff:              30 * time.Second,
+		StableConnResetDuration: 10 * time.Second,
+		MaxBuffered:             4096,
 	}
 }
 

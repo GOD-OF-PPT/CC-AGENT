@@ -665,3 +665,77 @@ func TestScanAntigravityDesktopBrainAndReadTranscript(t *testing.T) {
 		t.Fatalf("expected transcript content to include assistant reply, got %q", content)
 	}
 }
+
+func TestScanAllCachesUnchangedFilesAndInvalidatesOnUpdate(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CC_SCAN_HOME", home)
+
+	// Seed a historical Codex rollout (>2m old) + Droid session
+	codexDir := filepath.Join(home, ".codex", "sessions", "2026", "12", "01")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexID := "01a20000-1111-7222-8333-444455556666"
+	codexPath := filepath.Join(codexDir, "rollout-2026-12-01-"+codexID+".jsonl")
+	codexBody := `{"timestamp":"2026-12-01T10:00:00Z","type":"session_meta","payload":{"id":"` + codexID + `","cwd":"/tmp/repo","source":"cli"}}` + "\n" +
+		`{"timestamp":"2026-12-01T10:00:01Z","type":"event_msg","payload":{"type":"task_complete"}}` + "\n" +
+		`{"title":"Initial Codex Title","cwd":"/tmp/repo"}` + "\n"
+	if err := os.WriteFile(codexPath, []byte(codexBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-10 * time.Minute)
+	_ = os.Chtimes(codexPath, oldTime, oldTime)
+
+	droidDir := filepath.Join(home, ".factory", "sessions", "proj-a")
+	if err := os.MkdirAll(droidDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	droidPath := filepath.Join(droidDir, "droid-cache-test.jsonl")
+	droidBody := `{"type":"message","title":"Initial Droid Title","cwd":"/tmp/droid-repo","message":{"role":"user","content":"hello"}}` + "\n"
+	if err := os.WriteFile(droidPath, []byte(droidBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First scan populates caches
+	items1 := ScanAll()
+	findByID := func(items []protocol.ExternalSessionSummary, id string) *protocol.ExternalSessionSummary {
+		for i := range items {
+			if items[i].ExternalId == id {
+				return &items[i]
+			}
+		}
+		return nil
+	}
+	if got := findByID(items1, codexID); got == nil || got.Title != "Initial Codex Title" || got.ActiveWriting {
+		t.Fatalf("unexpected first codex scan result: %+v", got)
+	}
+	if got := findByID(items1, "droid-cache-test"); got == nil || got.Title != "Initial Droid Title" {
+		t.Fatalf("unexpected first droid scan result: %+v", got)
+	}
+
+	codexRolloutCacheMu.Lock()
+	_, hasCodexCache := codexRolloutCache[codexPath]
+	codexRolloutCacheMu.Unlock()
+	fileMetaCacheMu.Lock()
+	_, hasDroidCache := fileMetaCache["droid:"+droidPath]
+	fileMetaCacheMu.Unlock()
+	if !hasCodexCache || !hasDroidCache {
+		t.Fatalf("expected scanner caches to be populated (codex=%v, droid=%v)", hasCodexCache, hasDroidCache)
+	}
+
+	// Second scan hits cache and returns identical metadata
+	items2 := ScanAll()
+	if got := findByID(items2, "droid-cache-test"); got == nil || got.Title != "Initial Droid Title" {
+		t.Fatalf("unexpected cached droid scan result: %+v", got)
+	}
+
+	// Mutating file size/mtime must invalidate cache immediately
+	updatedDroid := `{"type":"message","title":"Updated Droid Title v2","cwd":"/tmp/droid-repo","message":{"role":"user","content":"updated"}}` + "\n"
+	if err := os.WriteFile(droidPath, []byte(updatedDroid), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	items3 := ScanAll()
+	if got := findByID(items3, "droid-cache-test"); got == nil || got.Title != "Updated Droid Title v2" {
+		t.Fatalf("expected cache invalidation after file update, got %+v", got)
+	}
+}

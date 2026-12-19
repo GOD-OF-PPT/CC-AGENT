@@ -92,6 +92,56 @@ func indexCodexRolloutFiles(home string) map[string]string {
 	return byID
 }
 
+var (
+	codexIndexCacheMu sync.Mutex
+	codexIndexCache   struct {
+		path string
+		stat fileStatKey
+		byID map[string]codexIndexMeta
+	}
+
+	codexRolloutCacheMu sync.Mutex
+	codexRolloutCache   = make(map[string]cachedCodexRollout)
+
+	fileMetaCacheMu sync.Mutex
+	fileMetaCache   = make(map[string]cachedFileMeta)
+)
+
+type fileStatKey struct {
+	size    int64
+	modNano int64
+}
+
+type cachedCodexRollout struct {
+	stat          fileStatKey
+	isSubagent    bool
+	hasTailState  bool
+	lastEventTS   time.Time
+	seenLifecycle bool
+	inTurn        bool
+	hasPeekMeta   bool
+	inferredTitle string
+	inferredCwd   string
+}
+
+type cachedFileMeta struct {
+	stat         fileStatKey
+	isSubagent   bool
+	isEmptyProbe bool
+	title        string
+	cwd          string
+	isUserChat   bool
+}
+
+const maxScannerFileCacheEntries = 4096
+
+func statKeyFromFileInfo(fi fs.FileInfo) fileStatKey {
+	return fileStatKey{
+		size:    fi.Size(),
+		modNano: fi.ModTime().UnixNano(),
+	}
+}
+
 func readCodexSessionIndex(home string) map[string]codexIndexMeta {
 	byID := make(map[string]codexIndexMeta)
 	idxPath := filepath.Join(home, ".codex", "session_index.jsonl")
@@ -99,6 +149,15 @@ func readCodexSessionIndex(home string) map[string]codexIndexMeta {
 	if err != nil || st.IsDir() {
 		return byID
 	}
+	sk := statKeyFromFileInfo(st)
+	codexIndexCacheMu.Lock()
+	if codexIndexCache.path == idxPath && codexIndexCache.stat == sk && codexIndexCache.byID != nil {
+		cached := codexIndexCache.byID
+		codexIndexCacheMu.Unlock()
+		return cached
+	}
+	codexIndexCacheMu.Unlock()
+
 	f, err := os.Open(idxPath)
 	if err != nil {
 		return byID
@@ -156,6 +215,11 @@ func readCodexSessionIndex(home string) map[string]codexIndexMeta {
 			break
 		}
 	}
+	codexIndexCacheMu.Lock()
+	codexIndexCache.path = idxPath
+	codexIndexCache.stat = sk
+	codexIndexCache.byID = byID
+	codexIndexCacheMu.Unlock()
 	return byID
 }
 
@@ -172,7 +236,23 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 		if err != nil || fi.IsDir() {
 			continue
 		}
-		if isCodexSubagentOrInternalRollout(filePath) {
+		sk := statKeyFromFileInfo(fi)
+		codexRolloutCacheMu.Lock()
+		cached, hit := codexRolloutCache[filePath]
+		codexRolloutCacheMu.Unlock()
+		if !hit || cached.stat != sk {
+			cached = cachedCodexRollout{
+				stat:       sk,
+				isSubagent: isCodexSubagentOrInternalRollout(filePath),
+			}
+		}
+		if cached.isSubagent {
+			codexRolloutCacheMu.Lock()
+			if len(codexRolloutCache) > maxScannerFileCacheEntries {
+				clear(codexRolloutCache)
+			}
+			codexRolloutCache[filePath] = cached
+			codexRolloutCacheMu.Unlock()
 			continue
 		}
 		meta, hasMeta := indexByID[lowerID]
@@ -184,7 +264,27 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 		if hasMeta && !meta.updatedAt.IsZero() && meta.updatedAt.After(upd) {
 			upd = meta.updatedAt
 		}
-		upd, activeWriting := inspectCodexRolloutState(filePath, upd, now)
+		var activeWriting bool
+		// Reuse cached tail lifecycle for quiescent historical rollouts (>2m old, not inTurn,
+		// unchanged size+mtime) while still live-inspecting active/recent files (NTFS-safe).
+		if cached.hasTailState && !cached.inTurn && now.Sub(fi.ModTime().UTC()) >= activeWriteWindow*2 {
+			if !cached.lastEventTS.IsZero() && cached.lastEventTS.After(upd) {
+				upd = cached.lastEventTS
+			}
+			if cached.seenLifecycle {
+				activeWriting = false
+			} else {
+				activeWriting = now.Sub(upd) < activeWriteWindow
+			}
+		} else {
+			var lastEvTS time.Time
+			var seenLC, inTurn bool
+			upd, activeWriting, lastEvTS, seenLC, inTurn = inspectCodexRolloutStateDetailed(filePath, upd, now)
+			cached.hasTailState = true
+			cached.lastEventTS = lastEvTS
+			cached.seenLifecycle = seenLC
+			cached.inTurn = inTurn
+		}
 		title := ""
 		cwd := ""
 		if hasMeta {
@@ -192,14 +292,23 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 			cwd = meta.cwd
 		}
 		if title == "" || cwd == "" {
-			inferredTitle, inferredCwd := peekJSONLTitleAndCwd(filePath, "Codex Session "+shortID(extID))
+			if !cached.hasPeekMeta {
+				cached.inferredTitle, cached.inferredCwd = peekJSONLTitleAndCwd(filePath, "")
+				cached.hasPeekMeta = true
+			}
 			if title == "" {
-				title = inferredTitle
+				title = cached.inferredTitle
 			}
 			if cwd == "" {
-				cwd = inferredCwd
+				cwd = cached.inferredCwd
 			}
 		}
+		codexRolloutCacheMu.Lock()
+		if len(codexRolloutCache) > maxScannerFileCacheEntries {
+			clear(codexRolloutCache)
+		}
+		codexRolloutCache[filePath] = cached
+		codexRolloutCacheMu.Unlock()
 		if title == "" {
 			title = "Codex Session " + shortID(extID)
 		}
@@ -220,15 +329,20 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 // using an open handle (bypassing stale Windows NTFS directory ModTime on active handles)
 // to extract the latest event timestamp and turn lifecycle state (task_started vs task_complete/turn_aborted).
 func inspectCodexRolloutState(filePath string, baseUpd time.Time, now time.Time) (time.Time, bool) {
+	upd, active, _, _, _ := inspectCodexRolloutStateDetailed(filePath, baseUpd, now)
+	return upd, active
+}
+
+func inspectCodexRolloutStateDetailed(filePath string, baseUpd time.Time, now time.Time) (time.Time, bool, time.Time, bool, bool) {
 	f, err := os.Open(filePath)
 	if err != nil {
-		return baseUpd, now.Sub(baseUpd) < activeWriteWindow
+		return baseUpd, now.Sub(baseUpd) < activeWriteWindow, time.Time{}, false, false
 	}
 	defer f.Close()
 
 	st, err := f.Stat()
 	if err != nil {
-		return baseUpd, now.Sub(baseUpd) < activeWriteWindow
+		return baseUpd, now.Sub(baseUpd) < activeWriteWindow, time.Time{}, false, false
 	}
 	upd := baseUpd
 	if mt := st.ModTime().UTC(); mt.After(upd) {
@@ -242,7 +356,7 @@ func inspectCodexRolloutState(filePath string, baseUpd time.Time, now time.Time)
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, tailCap))
 	if err != nil || len(raw) == 0 {
-		return upd, now.Sub(upd) < activeWriteWindow
+		return upd, now.Sub(upd) < activeWriteWindow, time.Time{}, false, false
 	}
 	text := string(raw)
 	if size > tailCap {
@@ -307,9 +421,9 @@ func inspectCodexRolloutState(filePath string, baseUpd time.Time, now time.Time)
 		upd = lastEventTS
 	}
 	if seenLifecycle {
-		return upd, inTurn && now.Sub(upd) < codexTurnLivenessWindow
+		return upd, inTurn && now.Sub(upd) < codexTurnLivenessWindow, lastEventTS, true, inTurn
 	}
-	return upd, now.Sub(upd) < activeWriteWindow
+	return upd, now.Sub(upd) < activeWriteWindow, lastEventTS, false, inTurn
 }
 
 // isCodexSubagentOrInternalRollout inspects the opening session_meta line of a Codex
@@ -441,21 +555,44 @@ func scanClaude(home string, now time.Time) []protocol.ExternalSessionSummary {
 		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
 			return nil
 		}
-		if isClaudeSubagentFile(p, d.Name()) {
-			return nil
-		}
 		info, ierr := d.Info()
 		if ierr != nil {
 			return nil
 		}
 		extID := strings.TrimSuffix(d.Name(), ".jsonl")
-		title, cwd := peekJSONLTitleAndCwd(p, "Claude Session "+shortID(extID))
+		sk := statKeyFromFileInfo(info)
+		cacheKey := "claude:" + p
+		fileMetaCacheMu.Lock()
+		cached, hit := fileMetaCache[cacheKey]
+		fileMetaCacheMu.Unlock()
+		if !hit || cached.stat != sk {
+			sub := isClaudeSubagentFile(p, d.Name())
+			title, cwd := "", ""
+			if !sub {
+				title, cwd = peekJSONLTitleAndCwd(p, "Claude Session "+shortID(extID))
+			}
+			cached = cachedFileMeta{
+				stat:       sk,
+				isSubagent: sub,
+				title:      title,
+				cwd:        cwd,
+			}
+			fileMetaCacheMu.Lock()
+			if len(fileMetaCache) > maxScannerFileCacheEntries {
+				clear(fileMetaCache)
+			}
+			fileMetaCache[cacheKey] = cached
+			fileMetaCacheMu.Unlock()
+		}
+		if cached.isSubagent {
+			return nil
+		}
 		mod := info.ModTime().UTC()
 		out = append(out, protocol.ExternalSessionSummary{
 			Harness:       protocol.HarnessKindClaude,
 			ExternalId:    extID,
-			Title:         redact.String(truncate(title, 120)),
-			Cwd:           cwd,
+			Title:         redact.String(truncate(cached.title, 120)),
+			Cwd:           cached.cwd,
 			UpdatedAt:     mod.Format(time.RFC3339),
 			ActiveWriting: now.Sub(mod) < activeWriteWindow,
 			FilePath:      p,
@@ -487,16 +624,36 @@ func scanDroid(home string, now time.Time) []protocol.ExternalSessionSummary {
 			return nil
 		}
 		extID := strings.TrimSuffix(strings.TrimSuffix(d.Name(), ".jsonl"), ".json")
-		title, cwd := peekJSONLTitleAndCwd(p, "Droid Session "+shortID(extID))
-		if isEmptyDroidProbeFile(p, title, info.Size()) {
+		sk := statKeyFromFileInfo(info)
+		cacheKey := "droid:" + p
+		fileMetaCacheMu.Lock()
+		cached, hit := fileMetaCache[cacheKey]
+		fileMetaCacheMu.Unlock()
+		if !hit || cached.stat != sk {
+			title, cwd := peekJSONLTitleAndCwd(p, "Droid Session "+shortID(extID))
+			emptyProbe := isEmptyDroidProbeFile(p, title, info.Size())
+			cached = cachedFileMeta{
+				stat:         sk,
+				isEmptyProbe: emptyProbe,
+				title:        title,
+				cwd:          cwd,
+			}
+			fileMetaCacheMu.Lock()
+			if len(fileMetaCache) > maxScannerFileCacheEntries {
+				clear(fileMetaCache)
+			}
+			fileMetaCache[cacheKey] = cached
+			fileMetaCacheMu.Unlock()
+		}
+		if cached.isEmptyProbe {
 			return nil
 		}
 		mod := info.ModTime().UTC()
 		out = append(out, protocol.ExternalSessionSummary{
 			Harness:       protocol.HarnessKindDroid,
 			ExternalId:    extID,
-			Title:         redact.String(truncate(title, 120)),
-			Cwd:           cwd,
+			Title:         redact.String(truncate(cached.title, 120)),
+			Cwd:           cached.cwd,
 			UpdatedAt:     mod.Format(time.RFC3339),
 			ActiveWriting: now.Sub(mod) < activeWriteWindow,
 			FilePath:      p,
@@ -744,6 +901,19 @@ func loadAntigravityDesktopSummariesCached(dbPath string, now time.Time) ([]agyD
 }
 
 func peekAntigravityBrainTranscriptMeta(transcriptPath string) (title, cwd string, isUserChat bool) {
+	st, err := os.Stat(transcriptPath)
+	if err != nil || st.IsDir() {
+		return "", "", false
+	}
+	sk := statKeyFromFileInfo(st)
+	cacheKey := "agy_brain:" + transcriptPath
+	fileMetaCacheMu.Lock()
+	if cached, hit := fileMetaCache[cacheKey]; hit && cached.stat == sk {
+		fileMetaCacheMu.Unlock()
+		return cached.title, cached.cwd, cached.isUserChat
+	}
+	fileMetaCacheMu.Unlock()
+
 	f, err := os.Open(transcriptPath)
 	if err != nil {
 		return "", "", false
@@ -781,6 +951,17 @@ func peekAntigravityBrainTranscriptMeta(transcriptPath string) (title, cwd strin
 			break
 		}
 	}
+	fileMetaCacheMu.Lock()
+	if len(fileMetaCache) > maxScannerFileCacheEntries {
+		clear(fileMetaCache)
+	}
+	fileMetaCache[cacheKey] = cachedFileMeta{
+		stat:       sk,
+		title:      title,
+		cwd:        cwd,
+		isUserChat: isUserChat,
+	}
+	fileMetaCacheMu.Unlock()
 	return title, cwd, isUserChat
 }
 
@@ -1135,32 +1316,40 @@ func peekJSONLTitleAndCwd(filePath, fallbackTitle string) (string, string) {
 	for i := 0; i < 25; i++ {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 {
-			var obj map[string]any
-			if json.Unmarshal(line, &obj) == nil {
+			var rec struct {
+				Cwd          string `json:"cwd"`
+				Title        string `json:"title"`
+				Summary      string `json:"summary"`
+				SessionTitle string `json:"sessionTitle"`
+				Prompt       string `json:"prompt"`
+				Payload      *struct {
+					Cwd string `json:"cwd"`
+				} `json:"payload"`
+				Message *struct {
+					Role    string `json:"role"`
+					Content any    `json:"content"`
+				} `json:"message"`
+			}
+			if json.Unmarshal(line, &rec) == nil {
 				if cwd == "" {
-					if v, ok := obj["cwd"].(string); ok {
-						cwd = v
-					} else if pObj, ok := obj["payload"].(map[string]any); ok {
-						if v, ok := pObj["cwd"].(string); ok {
-							cwd = v
-						}
+					if rec.Cwd != "" {
+						cwd = rec.Cwd
+					} else if rec.Payload != nil && rec.Payload.Cwd != "" {
+						cwd = rec.Payload.Cwd
 					}
 				}
 				if title == "" {
-					for _, key := range []string{"title", "summary", "sessionTitle", "prompt"} {
-						if v, ok := obj[key].(string); ok && strings.TrimSpace(v) != "" {
+					for _, v := range []string{rec.Title, rec.Summary, rec.SessionTitle, rec.Prompt} {
+						if strings.TrimSpace(v) != "" {
 							title = strings.TrimSpace(v)
 							break
 						}
 					}
 				}
-				if title == "" {
-					if msg, ok := obj["message"].(map[string]any); ok {
-						role, _ := msg["role"].(string)
-						if role == "" || role == "user" {
-							if extracted := extractMessageText(msg["content"]); extracted != "" {
-								title = extracted
-							}
+				if title == "" && rec.Message != nil {
+					if rec.Message.Role == "" || rec.Message.Role == "user" {
+						if extracted := extractMessageText(rec.Message.Content); extracted != "" {
+							title = extracted
 						}
 					}
 				}
