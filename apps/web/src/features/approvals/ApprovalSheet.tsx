@@ -1,8 +1,8 @@
 import type { ApprovalDecisionKind, HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { ChevronRightIcon, CloseIcon, ShieldIcon } from '../../components/ui/icons';
-import { Badge, Button, HarnessBadge } from '../../components/ui/primitives';
+import { ChevronRightIcon, CloseIcon, FileTextIcon, ShieldIcon } from '../../components/ui/icons';
+import { Badge, Banner, Button, HarnessBadge } from '../../components/ui/primitives';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
@@ -49,6 +49,7 @@ export function ApprovalCard({
   const [showRawJson, setShowRawJson] = useState(false);
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const noteInputRef = useRef<HTMLInputElement | null>(null);
 
   const questions = extractQuestionsFromApproval(approval.rawInputJson);
@@ -67,16 +68,19 @@ export function ApprovalCard({
   async function act(decision: ApprovalDecisionKind) {
     if (busy) return;
     setBusy(true);
+    setError(null);
     try {
       await onDecide(approval.id, decision, decision === 'deny_with_note' ? note.trim() : undefined);
       setShowNote(false);
       setNote('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '审批操作提交失败，请检查网络连接');
     } finally {
       setBusy(false);
     }
   }
 
-  // Keyboard accelerated security decision flow inside ApprovalSheet (Y / ⌘⏎ allow, N deny, E explain)
+  // Keyboard accelerated security decision flow inside ApprovalSheet (⌘⏎ allow, E explain, Esc close)
   useEffect(() => {
     if (!enableKeyboardShortcuts || approval.status !== 'pending' || (questions && questions.length > 0)) {
       return;
@@ -88,6 +92,7 @@ export function ApprovalCard({
 
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         if (showNote) {
           setShowNote(false);
         } else {
@@ -107,21 +112,14 @@ export function ApprovalCard({
       }
 
       if (inTextInput || e.metaKey || e.ctrlKey || e.altKey) return;
-      const key = e.key.toLowerCase();
-      if (key === 'y') {
-        e.preventDefault();
-        void act('allow_once');
-      } else if (key === 'n') {
-        e.preventDefault();
-        void act('deny');
-      } else if (key === 'e') {
+      if (e.key.toLowerCase() === 'e') {
         e.preventDefault();
         setShowNote(true);
         window.setTimeout(() => noteInputRef.current?.focus(), 0);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [enableKeyboardShortcuts, approval.status, approval.id, questions, busy, showNote, note, onDismiss]);
 
   if (questions && questions.length > 0) {
@@ -160,10 +158,34 @@ export function ApprovalCard({
         </Badge>
       </div>
 
+      {approval.filePath && approval.commandText && (
+        <div style={{ marginBottom: 6 }}>
+          {onOpenFilePath ? (
+            <button
+              type="button"
+              className="cc-md-file-chip mono"
+              onClick={() => onOpenFilePath(approval.filePath!)}
+            >
+              <FileTextIcon size={11} /> {approval.filePath}
+            </button>
+          ) : (
+            <span className="cc-md-file-chip mono">
+              <FileTextIcon size={11} /> {approval.filePath}
+            </span>
+          )}
+        </div>
+      )}
+
       {(approval.commandText || approval.filePath) && (
         <pre className="cc-code-block v3-approval-code">
           {approval.commandText || approval.filePath}
         </pre>
+      )}
+
+      {error && (
+        <div style={{ marginTop: 8 }}>
+          <Banner tone="error">{error}</Banner>
+        </div>
       )}
 
       {formattedRawJson && (
@@ -185,7 +207,34 @@ export function ApprovalCard({
 
       {approval.status === 'pending' ? (
         <div className="v3-approval-actions-wrap">
-          <div className="v3-approval-actions">
+          <div className="v3-approval-actions v3-approval-actions-split">
+            <div className="v3-approval-actions-reject">
+              <Button
+                type="button"
+                variant="danger"
+                size="sm"
+                disabled={busy}
+                onClick={() => void act('deny')}
+              >
+                拒绝
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={busy}
+                onClick={() => {
+                  if (showNote) {
+                    setShowNote(false);
+                  } else {
+                    flushSync(() => setShowNote(true));
+                    noteInputRef.current?.focus();
+                  }
+                }}
+              >
+                附说明拒绝
+                {enableKeyboardShortcuts && <span className="v3-kbd">E</span>}
+              </Button>
+            </div>
             <Button
               type="button"
               variant="primary"
@@ -194,33 +243,7 @@ export function ApprovalCard({
               onClick={() => void act('allow_once')}
             >
               允许本次
-              {enableKeyboardShortcuts && <span className="v3-kbd">Y</span>}
-            </Button>
-            <Button
-              type="button"
-              variant="danger"
-              size="sm"
-              disabled={busy}
-              onClick={() => void act('deny')}
-            >
-              拒绝
-              {enableKeyboardShortcuts && <span className="v3-kbd">N</span>}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              disabled={busy}
-              onClick={() => {
-                if (showNote) {
-                  setShowNote(false);
-                } else {
-                  flushSync(() => setShowNote(true));
-                  noteInputRef.current?.focus();
-                }
-              }}
-            >
-              附说明拒绝
-              {enableKeyboardShortcuts && <span className="v3-kbd">E</span>}
+              {enableKeyboardShortcuts && <span className="v3-kbd">⌘⏎</span>}
             </Button>
           </div>
           {showNote && (
@@ -300,10 +323,19 @@ export function ApprovalSheet({
         }),
       );
     }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
     return () => {
+      window.removeEventListener('keydown', onKey, true);
       for (const fn of cleanups) fn();
     };
-  }, [approval]);
+  }, [approval, onClose]);
 
   if (!approval) return null;
   return (

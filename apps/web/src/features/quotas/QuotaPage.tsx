@@ -9,7 +9,8 @@ import {
   type StoredHarnessCatalogItem,
 } from '../../lib/api';
 import { RefreshIcon } from '../../components/ui/icons';
-import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
+import { Badge, Banner, Button, Card, HarnessBadge, StatusDot, StudioSelect } from '../../components/ui/primitives';
+import { useIsMobileTouch } from '../../lib/mobileTouch';
 import {
   EFFORT_LABELS,
   EMERGENCY_BASELINES,
@@ -33,6 +34,7 @@ export function QuotaPage({
   embedded?: boolean;
 }) {
   const [items, setItems] = useState<QuotaStateItem[]>(() => liveQuotas ?? []);
+  const isMobileTouch = useIsMobileTouch();
   const [groups, setGroups] = useState<ModelGroupItem[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [dragIdx, setDragIdx] = useState<number | null>(null);
@@ -175,6 +177,7 @@ export function QuotaPage({
         m.model === nextMember.model,
     );
     if (exists) {
+      setNotice(`「${cleanModel}」已在「${group.name}」中，无需重复添加`);
       setAddingSlug(null);
       return;
     }
@@ -222,29 +225,22 @@ export function QuotaPage({
         }}
       >
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(140px, 100%), 1fr))', gap: 6 }}>
-          <select
-            className="cc-input"
-            aria-label="选择执行器或自定义渠道"
+          <StudioSelect
+            ariaLabel="选择执行器或自定义渠道"
             value={addTargetKey}
-            onChange={(e) => handleSelectAddTarget(e.target.value)}
-          >
-            <optgroup label="内置订阅 CLI">
-              <option value="builtin:codex">Codex (官方订阅)</option>
-              <option value="builtin:claude">Claude Code (官方订阅)</option>
-              <option value="builtin:droid">Factory Droid (官方订阅)</option>
-              <option value="builtin:antigravity">Antigravity</option>
-              <option value="builtin:dsh">DeepSeek (dsh)</option>
-            </optgroup>
-            {enabledChannels.length > 0 && (
-              <optgroup label="自定义模型渠道">
-                {enabledChannels.map((ch) => (
-                  <option key={ch.id} value={`channel:${ch.id}`}>
-                    {ch.name} ({ch.carrierHarness})
-                  </option>
-                ))}
-              </optgroup>
-            )}
-          </select>
+            onChange={handleSelectAddTarget}
+            options={[
+              { value: 'builtin:codex', label: 'Codex (官方订阅)' },
+              { value: 'builtin:claude', label: 'Claude Code (官方订阅)' },
+              { value: 'builtin:droid', label: 'Factory Droid (官方订阅)' },
+              { value: 'builtin:antigravity', label: 'Antigravity' },
+              { value: 'builtin:dsh', label: 'DeepSeek (dsh)' },
+              ...enabledChannels.map((ch) => ({
+                value: `channel:${ch.id}`,
+                label: `${ch.name} (${ch.carrierHarness})`,
+              })),
+            ]}
+          />
 
           <input
             className="cc-input mono"
@@ -259,17 +255,15 @@ export function QuotaPage({
             ))}
           </datalist>
 
-          <select
-            className="cc-input"
+          <StudioSelect
+            ariaLabel="推理强度"
             value={addEffort}
-            onChange={(e) => setAddEffort(e.target.value)}
-          >
-            {['low', 'medium', 'high', 'xhigh'].map((eff) => (
-              <option key={eff} value={eff}>
-                {EFFORT_LABELS[eff] ?? eff}
-              </option>
-            ))}
-          </select>
+            onChange={setAddEffort}
+            options={['low', 'medium', 'high', 'xhigh'].map((eff) => ({
+              value: eff,
+              label: EFFORT_LABELS[eff] ?? eff,
+            }))}
+          />
         </div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
           <Button type="button" size="sm" variant="ghost" onClick={() => setAddingSlug(null)}>
@@ -396,7 +390,6 @@ export function QuotaPage({
                                     : disp.remainingPct !== null
                                       ? `剩余 ${disp.remainingPct}%（已用 ${disp.usedPct}%）`
                                       : q.status}
-                                  {disp.resetText ? ` · ${disp.resetText}` : ''}
                                 </Badge>
                                 {(q.source === 'passive_event' || q.source === 'soft_budget') && disp.exhausted && (
                                   <button
@@ -418,22 +411,43 @@ export function QuotaPage({
                                 )}
                               </div>
                             </div>
-                            <div style={{ height: 6, borderRadius: 99, background: 'var(--raised)', overflow: 'hidden' }}>
-                              <div style={{ width: `${primaryBarPct}%`, height: '100%', background: color }} />
+                            <div
+                              style={{
+                                height: 6,
+                                borderRadius: 99,
+                                background: primaryExhausted ? 'var(--redwash)' : 'var(--raised)',
+                                border: primaryExhausted ? '1px solid var(--redline)' : 'none',
+                                overflow: 'hidden',
+                              }}
+                            >
+                              <div
+                                style={{
+                                  width: `${primaryExhausted ? 100 : Math.max(primaryBarPct, 2)}%`,
+                                  height: '100%',
+                                  background: color,
+                                  opacity: primaryExhausted ? 0.65 : 1,
+                                }}
+                              />
                             </div>
                             {disp.weeklyRemainingPct !== null && (
                               <div className="v3-quota-window-row mono">
-                                <span>周配额 剩余 {disp.weeklyRemainingPct}%（已用 {disp.weeklyUsedPct}%）</span>
-                                <div className="v3-quota-mini-bar">
+                                <span>
+                                  周配额 {disp.weeklyRemainingPct <= 0 ? '已耗尽' : `剩余 ${disp.weeklyRemainingPct}%（已用 ${disp.weeklyUsedPct}%）`}
+                                </span>
+                                <div
+                                  className="v3-quota-mini-bar"
+                                  style={disp.weeklyRemainingPct <= 0 ? { background: 'var(--redwash)' } : undefined}
+                                >
                                   <div
                                     style={{
-                                      width: `${disp.weeklyRemainingPct}%`,
+                                      width: `${disp.weeklyRemainingPct <= 0 ? 100 : disp.weeklyRemainingPct}%`,
                                       background:
                                         disp.weeklyRemainingPct <= 0
                                           ? 'var(--red)'
                                           : disp.weeklyRemainingPct <= 20
                                             ? 'var(--amber)'
                                             : 'var(--blue)',
+                                      opacity: disp.weeklyRemainingPct <= 0 ? 0.65 : 1,
                                     }}
                                   />
                                 </div>
@@ -513,9 +527,10 @@ export function QuotaPage({
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                         <Badge>{m.effort}</Badge>
                         {group.members.length > 1 && (
-                          <button
+                          <Button
                             type="button"
-                            className="cc-mini-btn"
+                            size="sm"
+                            variant="ghost"
                             aria-label={`移除 ${m.model}`}
                             onClick={() =>
                               void saveGroupMembers(
@@ -526,7 +541,7 @@ export function QuotaPage({
                             }
                           >
                             ×
-                          </button>
+                          </Button>
                         )}
                       </div>
                     </div>
@@ -546,11 +561,15 @@ export function QuotaPage({
                     <div
                       key={`${m.channelId ?? m.harness}-${m.model}-${i}`}
                       role="listitem"
-                      draggable
-                      onDragStart={() => setDragIdx(i)}
-                      onDragOver={(e) => e.preventDefault()}
+                      draggable={!isMobileTouch}
+                      onDragStart={() => {
+                        if (!isMobileTouch) setDragIdx(i);
+                      }}
+                      onDragOver={(e) => {
+                        if (!isMobileTouch) e.preventDefault();
+                      }}
                       onDrop={() => {
-                        if (dragIdx !== null) {
+                        if (!isMobileTouch && dragIdx !== null) {
                           void reorderFallback(dragIdx, i);
                           setDragIdx(null);
                         }
@@ -565,12 +584,14 @@ export function QuotaPage({
                         borderRadius: 8,
                         background: 'var(--well)',
                         border: '1px solid var(--hair)',
-                        cursor: 'grab',
+                        cursor: isMobileTouch ? 'default' : 'grab',
                         minWidth: 0,
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: '1 1 160px' }}>
-                        <span className="mono" style={{ color: 'var(--quiet)' }}>⋮⋮ 0{i + 1}</span>
+                        <span className="mono" style={{ color: 'var(--quiet)' }}>
+                          {isMobileTouch ? `0${i + 1}` : `⋮⋮ 0${i + 1}`}
+                        </span>
                         <HarnessBadge kind={m.harness} />
                         {m.channelId && (
                           <Badge tone="purple">{ch?.name ?? `渠道 ${m.channelId}`}</Badge>

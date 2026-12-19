@@ -21,6 +21,7 @@ type mcpStdioOptions struct {
 	DeviceToken  string
 	TaskID       string
 	SessionID    string
+	Cwd          string
 	ReadyFile    string
 	Client       *http.Client
 }
@@ -43,6 +44,7 @@ func cmdMcpStdio(args []string) error {
 	cfgPath := fs.String("config", config.DefaultPath(), "Path to host.json config file")
 	taskFlag := fs.String("task", os.Getenv("CC_TASK_ID"), "Default taskId context")
 	sessionFlag := fs.String("session", os.Getenv("CC_SESSION_ID"), "Default sessionId context")
+	cwdFlag := fs.String("cwd", os.Getenv("CC_CWD"), "Working directory context for external CLI auto-binding")
 	readyFlag := fs.String("ready-file", os.Getenv("CC_MCP_READY_FILE"), "Optional sentinel file written after tools/list succeeds")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -67,13 +69,21 @@ func cmdMcpStdio(args []string) error {
 		return errors.New("mcp-stdio requires --cloud and --token (or a valid paired host.json config)")
 	}
 
+	resolvedCwd := strings.TrimSpace(*cwdFlag)
+	if resolvedCwd == "" {
+		if wd, err := os.Getwd(); err == nil {
+			resolvedCwd = strings.TrimSpace(wd)
+		}
+	}
+
 	return runMcpStdioLoop(os.Stdin, os.Stdout, mcpStdioOptions{
 		CloudHTTPURL: cloudURL,
 		DeviceToken:  token,
 		TaskID:       strings.TrimSpace(*taskFlag),
 		SessionID:    strings.TrimSpace(*sessionFlag),
+		Cwd:          resolvedCwd,
 		ReadyFile:    strings.TrimSpace(*readyFlag),
-		Client:       &http.Client{Timeout: 30 * time.Second},
+		Client:       &http.Client{Timeout: 90 * time.Second},
 	})
 }
 
@@ -83,7 +93,7 @@ func cmdMcpStdio(args []string) error {
 func runMcpStdioLoop(in io.Reader, out io.Writer, opts mcpStdioOptions) error {
 	client := opts.Client
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{Timeout: 90 * time.Second}
 	}
 	endpoint := strings.TrimRight(opts.CloudHTTPURL, "/") + "/api/mcp/host"
 
@@ -130,6 +140,9 @@ func runMcpStdioLoop(in io.Reader, out io.Writer, opts mcpStdioOptions) error {
 		}
 		if opts.SessionID != "" {
 			req.Header.Set("X-CC-Session-Id", opts.SessionID)
+		}
+		if opts.Cwd != "" {
+			req.Header.Set("X-CC-Cwd", opts.Cwd)
 		}
 
 		resp, err := client.Do(req)

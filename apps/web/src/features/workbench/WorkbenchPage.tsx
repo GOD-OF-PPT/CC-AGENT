@@ -68,6 +68,7 @@ import {
 } from '../../lib/theme';
 import {
   externalApi,
+  formatHostOsShort,
   isScratchChatProject,
   projectsApi,
   tasksApi,
@@ -567,6 +568,7 @@ export function WorkbenchPage({
     setAttachmentsOwnerKey(null);
     setHeaderMoreOpen(false);
     setViewFilterOpen(false);
+    setTimelineFindOpen(false);
     setEditingHeaderTitle(false);
     if (typeof window !== 'undefined' && window.innerWidth <= 920) {
       setInspectorOpen(false);
@@ -704,7 +706,9 @@ export function WorkbenchPage({
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (
         e.key === 'Escape' &&
-        !document.querySelector('.v3-modal-backdrop, .v3-approval-backdrop, .v3-model-sheet-backdrop, .v3-mobile-sheet-backdrop')
+        !document.querySelector(
+          '.v3-modal-backdrop, .v3-approval-sheet-backdrop, .v3-model-sheet-backdrop, .v3-mobile-sheet-backdrop, .v3-terminal-shell.is-fullscreen',
+        )
       ) {
         e.preventDefault();
         setInspectorOpen(false);
@@ -1565,6 +1569,19 @@ export function WorkbenchPage({
         setAttachments([]);
       }
       try {
+        const acceptChip = savedChips.find(
+          (c) => c.kind === 'thread' && c.snippet === 'handoff:accept',
+        );
+        const handoffContract = acceptChip
+          ? {
+              reviewerTaskId:
+                !acceptChip.value || acceptChip.value === 'auto' ? null : acceptChip.value,
+              disposalPolicy: 'merge_push_deploy' as const,
+              maxRounds: 5,
+              triggerMode: 'on_turn_settle' as const,
+            }
+          : undefined;
+
         const res = await tasksApi.sendMessage(
           activeTask.id,
           finalSendText,
@@ -1577,8 +1594,14 @@ export function WorkbenchPage({
             targetModel: opts.targetModel,
             targetEffort: opts.targetEffort,
             collaborationMode,
+            ...(handoffContract ? { handoffContract } : {}),
           },
         );
+        if (handoffContract) {
+          showTransientNotice(
+            '已登记完工验收契约：本轮完成后自动移交独立验收，通过即提交合并推送部署（最多 5 轮自动返工）',
+          );
+        }
         if (Array.isArray(res.items)) {
           setQueueItems(res.items);
         }
@@ -1807,6 +1830,18 @@ export function WorkbenchPage({
       }
 
       const { text, collaborationMode } = applyPlanForHarness(sampleText, draftHarness);
+      const acceptChip = chips.find(
+        (c) => c.kind === 'thread' && c.snippet === 'handoff:accept',
+      );
+      const handoffContract = acceptChip
+        ? {
+            reviewerTaskId:
+              !acceptChip.value || acceptChip.value === 'auto' ? null : acceptChip.value,
+            disposalPolicy: 'merge_push_deploy' as const,
+            maxRounds: 5,
+            triggerMode: 'on_turn_settle' as const,
+          }
+        : undefined;
       const hasFollowupAtts = Boolean(apiAtts && apiAtts.length > 0);
       const created = await tasksApi.create({
         ...(pid ? { projectId: pid } : { hostId: activeHost!.id, chatOnly: true }),
@@ -1820,6 +1855,7 @@ export function WorkbenchPage({
         effort: draftEffort,
         permissionLevel: draftPerm,
         collaborationMode,
+        ...(handoffContract ? { handoffContract } : {}),
         ...(!hasFollowupAtts ? { asyncStart: true } : {}),
       });
       if (hasFollowupAtts) {
@@ -3140,32 +3176,52 @@ export function WorkbenchPage({
   }, [tasks, activeTask?.id]);
 
   function renderTimelineFilterBar() {
-    const viewIcons: Record<TimelineViewMode, { icon: ReactNode; tip: string }> = {
-      showAll: { icon: <LayersIcon size={13} />, tip: '全部消息' },
-      hideSuccessful: { icon: <AlertCircleIcon size={13} />, tip: '仅看异常与待办' },
-      hideAll: { icon: <EyeOffIcon size={13} />, tip: '隐藏工具过程' },
-      zen: { icon: <LotusIcon size={13} />, tip: '禅意精简阅读' },
+    const viewIcons: Record<TimelineViewMode, { icon: ReactNode; tip: string; short: string }> = {
+      showAll: { icon: <LayersIcon size={13} />, tip: '全部消息', short: '全部' },
+      hideSuccessful: { icon: <AlertCircleIcon size={13} />, tip: '仅看异常与待办', short: '异常' },
+      hideAll: { icon: <EyeOffIcon size={13} />, tip: '隐藏工具过程', short: '精简' },
+      zen: { icon: <LotusIcon size={13} />, tip: '禅意精简阅读', short: '禅意' },
     };
+    const activeMeta = viewIcons[timelineMode] ?? viewIcons.showAll;
     return (
-      <div className="v5-top-icon-seg" role="radiogroup" aria-label="对话降噪视图" ref={viewFilterRef}>
-        {TIMELINE_VIEW_OPTIONS.map((opt) => {
-          const meta = viewIcons[opt.id];
-          const isActive = timelineMode === opt.id;
-          return (
-            <button
-              key={opt.id}
-              type="button"
-              role="radio"
-              aria-checked={isActive}
-              aria-label={meta.tip}
-              data-tip={meta.tip}
-              className={`v5-seg-icon-btn ${isActive ? 'active' : ''}`}
-              onClick={() => handleChangeTimelineMode(opt.id)}
-            >
-              {meta.icon}
-            </button>
-          );
-        })}
+      <div className="v4-view-filter-wrap" ref={viewFilterRef}>
+        <button
+          type="button"
+          className={`v4-header-ghost-btn v5-view-filter-trigger ${timelineMode !== 'showAll' ? 'is-active' : ''}`}
+          aria-haspopup="menu"
+          aria-expanded={viewFilterOpen}
+          aria-label={`对话降噪视图：${activeMeta.tip}`}
+          data-tip={`视图：${activeMeta.tip}（点击切换）`}
+          onClick={() => setViewFilterOpen((v) => !v)}
+        >
+          {activeMeta.icon}
+          {timelineMode !== 'showAll' && centerWidthBand === 'normal' && <span>{activeMeta.short}</span>}
+        </button>
+        {viewFilterOpen && (
+          <div className="v4-view-filter-menu" role="menu" aria-label="对话降噪视图">
+            {TIMELINE_VIEW_OPTIONS.map((opt) => {
+              const meta = viewIcons[opt.id];
+              const isActive = timelineMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={isActive}
+                  className={`v3-session-more-item ${isActive ? 'active' : ''}`}
+                  onClick={() => {
+                    handleChangeTimelineMode(opt.id);
+                    setViewFilterOpen(false);
+                  }}
+                >
+                  {meta.icon}
+                  <span>{meta.tip}</span>
+                  {isActive && <CheckIcon size={12} style={{ marginLeft: 'auto' }} />}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     );
   }
@@ -3290,7 +3346,26 @@ export function WorkbenchPage({
   }
 
   function renderMobileAttentionStrip() {
-    if (!isMobileTouch || !otherPendingApprovalTask) return null;
+    if (!isMobileTouch) return null;
+    if (composerMode === 'task' && activeTask?.status === 'plan_review' && onOpenPlanApproval) {
+      return (
+        <button
+          type="button"
+          className="v5-mobile-attention-strip is-plan-review"
+          onClick={onOpenPlanApproval}
+          aria-label="审阅并确认当前任务的执行计划"
+        >
+          <span className="v5-attn-left">
+            <ShieldAlertIcon size={14} className="v5-attn-ic" />
+            <span className="v5-attn-title">经理执行计划待确认 · 点击审阅并派发</span>
+          </span>
+          <span className="v5-attn-go" aria-hidden="true">
+            <ArrowRightIcon size={13} />
+          </span>
+        </button>
+      );
+    }
+    if (!otherPendingApprovalTask) return null;
     return (
       <button
         type="button"
@@ -3385,7 +3460,7 @@ export function WorkbenchPage({
     if (!el || typeof ResizeObserver === 'undefined') return;
     const syncBand = (w: number) => {
       const next: 'normal' | 'compact' | 'tight' =
-        w > 0 && w < 470 ? 'tight' : w > 0 && w < 590 ? 'compact' : 'normal';
+        w > 0 && w < 580 ? 'tight' : w > 0 && w < 760 ? 'compact' : 'normal';
       setCenterWidthBand((cur) => (cur === next ? cur : next));
     };
     syncBand(el.getBoundingClientRect().width);
@@ -3687,22 +3762,18 @@ export function WorkbenchPage({
                     <span>{checkpoints.length}</span>
                   </button>
                 )}
-                {!(activeTask.status === 'cancelled' && !activeTask.watchdogEnabled) && (
+                {activeTask.watchdogEnabled && (
                   <button
                     type="button"
-                    className={`v4-header-ghost-btn cc-watchdog-toggle-btn ${activeTask.watchdogEnabled ? 'is-active' : ''}`}
+                    className="v4-header-ghost-btn cc-watchdog-toggle-btn is-active"
                     disabled={togglingWatchdog}
-                    aria-pressed={Boolean(activeTask.watchdogEnabled)}
-                    data-tip={
-                      activeTask.watchdogEnabled
-                        ? '云端 24h 防停守护已开启（每 3 分钟巡检，点击关闭）'
-                        : '开启云端 24h 防停守护（落盘 Postgres，停下自动续跑）'
-                    }
-                    aria-label={activeTask.watchdogEnabled ? '关闭云端防停守护' : '开启云端防停守护'}
+                    aria-pressed={true}
+                    data-tip="云端 24h 防停守护已开启（每 3 分钟巡检，点击关闭）"
+                    aria-label="关闭云端防停守护"
                     onClick={() => void handleToggleTaskWatchdog()}
                   >
                     <ShieldIcon size={12} />
-                    <span>{activeTask.watchdogEnabled ? '守护中' : '防停守护'}</span>
+                    {centerWidthBand === 'normal' && <span>守护中</span>}
                   </button>
                 )}
                 {renderTimelineFilterBar()}
@@ -3754,6 +3825,21 @@ export function WorkbenchPage({
                   </button>
                   {headerMoreOpen && (
                     <div className="v3-session-more-menu" role="menu">
+                      {!(activeTask.status === 'cancelled' && !activeTask.watchdogEnabled) && (
+                        <button
+                          type="button"
+                          className="v3-session-more-item"
+                          role="menuitem"
+                          disabled={togglingWatchdog}
+                          onClick={() => {
+                            setHeaderMoreOpen(false);
+                            void handleToggleTaskWatchdog();
+                          }}
+                        >
+                          <ShieldIcon size={13} />
+                          <span>{activeTask.watchdogEnabled ? '关闭 24h 防停守护' : '开启 24h 防停守护'}</span>
+                        </button>
+                      )}
                       {onRenameSession && (
                         <button
                           type="button"
@@ -3872,6 +3958,21 @@ export function WorkbenchPage({
                         <span>在对话中搜索</span>
                         <span className="v3-kbd">⌘F</span>
                       </button>
+                      {!(activeTask.status === 'cancelled' && !activeTask.watchdogEnabled) && (
+                        <button
+                          type="button"
+                          className="v3-session-more-item"
+                          role="menuitem"
+                          disabled={togglingWatchdog}
+                          onClick={() => {
+                            setHeaderMoreOpen(false);
+                            void handleToggleTaskWatchdog();
+                          }}
+                        >
+                          <ShieldIcon size={13} />
+                          <span>{activeTask.watchdogEnabled ? '关闭 24h 防停守护' : '开启 24h 防停守护'}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="v3-session-more-item"
@@ -4016,16 +4117,79 @@ export function WorkbenchPage({
               </div>
             )}
 
-            {error && (
-              <div style={{ padding: '8px 16px 0' }}>
-                <Banner tone="error">{error}</Banner>
-              </div>
-            )}
-            {settingsNotice && (
-              <div style={{ padding: '8px 16px 0' }}>
-                <Banner tone="green">{settingsNotice}</Banner>
-              </div>
-            )}
+            {(() => {
+              const activeContract = matchedDetail?.handoffOverview?.asSource?.find(
+                (c) =>
+                  c.status === 'armed' ||
+                  c.status === 'in_review' ||
+                  c.status === 'approved' ||
+                  c.status === 'disposed' ||
+                  c.status === 'escalated',
+              );
+              const reviewerContract = matchedDetail?.handoffOverview?.asReviewer?.find(
+                (c) => c.status === 'in_review',
+              );
+              if (!activeContract && !reviewerContract) return null;
+              const c = activeContract ?? reviewerContract!;
+              const isReviewerView = !activeContract && Boolean(reviewerContract);
+              const peerId = isReviewerView ? c.sourceTaskId : c.reviewerTaskId;
+              const peerTitle = isReviewerView
+                ? c.sourceTitle || c.sourceTaskId
+                : c.reviewerTitle || c.reviewerTaskId;
+              const statusLabel =
+                c.status === 'armed'
+                  ? `已挂载完工自动验收契约（上限 ${c.maxRounds} 轮）`
+                  : c.status === 'in_review'
+                    ? isReviewerView
+                      ? `正在独立验收源任务（第 ${c.currentRound}/${c.maxRounds} 轮）`
+                      : `已移交独立验收中（第 ${c.currentRound}/${c.maxRounds} 轮）`
+                    : c.status === 'disposed'
+                      ? `验收已通过并完成自动处置（${c.disposalPolicy}）`
+                      : c.status === 'escalated'
+                        ? `跨会话验收已触发熔断升级（${c.currentRound}/${c.maxRounds} 轮）`
+                        : '跨会话验收已通过（待人工确认）';
+              const toneClass =
+                c.status === 'disposed'
+                  ? 'is-disposed'
+                  : c.status === 'escalated'
+                    ? 'is-escalated'
+                    : 'is-active';
+
+              return (
+                <div className={`v3-handoff-contract-bar ${toneClass}`} role="status">
+                  <div className="v3-handoff-contract-info">
+                    <span className="v3-handoff-contract-badge">⇄ 跨会话验收</span>
+                    <span className="v3-handoff-contract-status">{statusLabel}</span>
+                    {peerId && (
+                      <button
+                        type="button"
+                        className="v3-handoff-peer-link"
+                        onClick={() => onSelectSession({ kind: 'task', id: peerId })}
+                      >
+                        {isReviewerView ? `源会话：「${peerTitle}」→` : `验收会话：「${peerTitle}」→`}
+                      </button>
+                    )}
+                  </div>
+                  {!isReviewerView && (c.status === 'armed' || c.status === 'in_review') && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={async () => {
+                        try {
+                          await tasksApi.cancelHandoffContract(activeTask.id, c.id);
+                          showTransientNotice('已取消当前完工移交验收契约');
+                          await onRefreshDetail();
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : '取消契约失败');
+                        }
+                      }}
+                    >
+                      取消移交
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Task Conversation Timeline (Semantic Tool Groups + Lazy Detail + 4-Tier Zen) */}
             <div className="v3-timeline-area" data-workspace-area="timeline">
@@ -4416,7 +4580,6 @@ export function WorkbenchPage({
               <>
                 <header className="cc-session-bar v5-mobile-single-bar">
                   <div className="v5-mob-new-select-wrap">
-                    <FolderIcon size={14} className="v5-mob-new-ic" />
                     <StudioSelect
                       variant="inline"
                       className="v5-mob-project-select"
@@ -4438,14 +4601,6 @@ export function WorkbenchPage({
                     />
                   </div>
                   <div className="v5-mob-bar-right">
-                    <button
-                      type="button"
-                      className={`v5-mob-icon-btn ${inspectorOpen ? 'active' : ''}`}
-                      aria-label="展开右侧检视面板"
-                      onClick={() => setInspectorOpen((v) => !v)}
-                    >
-                      <PanelRightIcon size={17} />
-                    </button>
                     {onOpenAddProject && (
                       <button
                         type="button"
@@ -4453,16 +4608,16 @@ export function WorkbenchPage({
                         aria-label="新建项目"
                         onClick={() => onOpenAddProject(activeHost?.id ?? null)}
                       >
-                        <FolderIcon size={16} />
+                        <PlusIcon size={17} />
                       </button>
                     )}
                     <button
                       type="button"
-                      className="v5-mob-icon-btn"
-                      aria-label="打开新建会话弹窗"
-                      onClick={() => onOpenNewTask(draftProject?.id ?? null)}
+                      className={`v5-mob-icon-btn ${inspectorOpen ? 'active' : ''}`}
+                      aria-label="展开右侧检视面板"
+                      onClick={() => setInspectorOpen((v) => !v)}
                     >
-                      <NewChatIcon size={16} />
+                      <PanelRightIcon size={17} />
                     </button>
                   </div>
                 </header>
@@ -4562,12 +4717,6 @@ export function WorkbenchPage({
             </header>
             )}
 
-            {error && (
-              <div style={{ padding: '8px 16px 0' }}>
-                <Banner tone="error">{error}</Banner>
-              </div>
-            )}
-
             <div className="cc-feed cc-ide-feed cc-new-hero" data-workspace-area="timeline">
               <div className={`cc-new-hero-card ${isMobileTouch ? 'is-mobile-compact' : ''}`}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -4635,28 +4784,18 @@ export function WorkbenchPage({
                       );
                     })}
                     {!isMobileTouch && (
-                      <>
-                        <button
-                          type="button"
-                          className="cc-new-project-pill is-add"
-                          onClick={() =>
-                            onOpenAddProject
-                              ? onOpenAddProject(activeHost?.id ?? null)
-                              : onOpenNewTask(draftProject?.id ?? null)
-                          }
-                        >
-                          <PlusIcon size={11} />
-                          <span>新建项目</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="cc-new-project-pill is-add"
-                          onClick={() => onOpenNewTask(draftProject?.id ?? null)}
-                        >
-                          <NewChatIcon size={11} />
-                          <span>新建会话弹窗</span>
-                        </button>
-                      </>
+                      <button
+                        type="button"
+                        className="cc-new-project-pill is-add"
+                        onClick={() =>
+                          onOpenAddProject
+                            ? onOpenAddProject(activeHost?.id ?? null)
+                            : onOpenNewTask(draftProject?.id ?? null)
+                        }
+                      >
+                        <PlusIcon size={11} />
+                        <span>新建项目</span>
+                      </button>
                     )}
                   </div>
 
@@ -4694,11 +4833,7 @@ export function WorkbenchPage({
                                 ? (h.clis ?? []).find((c) => c.kind === draftHarness)
                                 : undefined;
                               const missingCli = Boolean(hCli && !hCli.installed);
-                              const osShort = h.os.toLowerCase().includes('win')
-                                ? 'Win'
-                                : h.os.toLowerCase().includes('darwin')
-                                  ? 'Mac'
-                                  : h.os;
+                              const osShort = formatHostOsShort(h.os);
                               return (
                                 <button
                                   key={h.id}
@@ -5303,6 +5438,45 @@ export function WorkbenchPage({
                   </button>
                 ))}
               </div>
+
+              {activeTask && activeTask.status === 'plan_review' && onOpenPlanApproval && (
+                <button
+                  type="button"
+                  className="cc-mobile-watchdog-bar is-active"
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    onOpenPlanApproval();
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <ShieldAlertIcon size={15} />
+                    <span>经理执行计划待确认</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 11.5 }}>
+                    立即审阅 →
+                  </span>
+                </button>
+              )}
+
+              {activeTask && codexLockState === 'held_idle' && (
+                <button
+                  type="button"
+                  className="cc-mobile-watchdog-bar"
+                  disabled={releasingLock}
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    void handleReleaseCodexLock();
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <UnlockIcon size={15} />
+                    <span>交还本地 Codex 写入锁</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 11.5 }}>
+                    {releasingLock ? '释放中…' : '立即释放'}
+                  </span>
+                </button>
+              )}
 
               {activeTask && !(activeTask.status === 'cancelled' && !activeTask.watchdogEnabled) && (
                 <button

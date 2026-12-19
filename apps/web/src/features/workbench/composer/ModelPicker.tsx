@@ -492,7 +492,15 @@ export function ModelPicker({
     ? `并行 ${parallelChoices.length} 个模型`
     : activeChannel
       ? `${activeChannel.name}${effectiveHarness !== activeChannel.carrierHarness ? ` (${HARNESS_SHORT[effectiveHarness]})` : ''} · ${effectiveModel || '未配置'}`
-      : `${HARNESS_SHORT[effectiveHarness] ?? effectiveHarness} · ${effectiveModel || '未安装'}`;
+      : isMobileSheet
+        ? effectiveModel || HARNESS_SHORT[effectiveHarness] || '未安装'
+        : `${HARNESS_SHORT[effectiveHarness] ?? effectiveHarness} · ${effectiveModel || '未安装'}`;
+
+  useEffect(() => {
+    if (!open || !popoverRef.current) return;
+    const el = popoverRef.current.querySelector<HTMLElement>('.v3-model-row.highlighted');
+    el?.scrollIntoView?.({ block: 'nearest' });
+  }, [open, highlightIdx]);
 
   const popoverContent = open ? (
     <div
@@ -687,76 +695,17 @@ export function ModelPicker({
                 }
               }}
             />
-            {browsedChannel && browsedIsFactorySub ? (
-            <div
-              className={`v3-model-quota-strip mono ${
-                browsedFactoryPools?.standard.exhausted && browsedFactoryPools?.core.exhausted
-                  ? 'danger'
-                  : browsedFactoryPools?.standard.exhausted ||
-                      browsedFactoryPools?.standard.warning ||
-                      browsedFactoryPools?.core.warning
-                    ? 'warn'
-                    : ''
-              }`}
-              style={{ flexDirection: 'column', alignItems: 'stretch', gap: 3 }}
-            >
-              {browsedFactoryPools ? (
-                <>
-                  {(
-                    [
-                      {
-                        label: 'Standard（Claude/GPT）',
-                        pool: browsedFactoryPools.standard,
-                      },
-                      {
-                        label: 'Droid Core（DeepSeek/Qwen）',
-                        pool: browsedFactoryPools.core,
-                      },
-                    ] as const
-                  ).map(({ label, pool }) => {
-                    const details: string[] = [];
-                    if (pool.fiveHourUsedPct !== null) {
-                      details.push(`5h 余 ${Math.max(0, Math.round(100 - pool.fiveHourUsedPct))}%`);
-                    }
-                    if (pool.weeklyUsedPct !== null) {
-                      details.push(`周余 ${Math.max(0, Math.round(100 - pool.weeklyUsedPct))}%`);
-                    }
-                    if (pool.monthlyUsedPct !== null) {
-                      details.push(`月余 ${Math.max(0, Math.round(100 - pool.monthlyUsedPct))}%`);
-                    }
-                    const resetCd = formatQuotaCountdown(pool.primaryResetAt);
-                    return (
-                      <div
-                        key={label}
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          gap: 8,
-                        }}
-                      >
-                        <span>
-                          {label}：
-                          {pool.exhausted
-                            ? '已耗尽'
-                            : `剩余 ${pool.effectiveRemainingPct}%${details.length > 0 ? `（${details.join(' · ')}）` : ''}`}
-                        </span>
-                        {resetCd && resetCd !== '即将重置' && <span>{resetCd} 后重置</span>}
-                      </div>
-                    );
-                  })}
-                </>
-              ) : (
-                <span>Droid 官方订阅账号 · 点击右侧刷新同步 Standard / Droid Core 双池配额</span>
-              )}
-            </div>
-          ) : browsedChannel ? (
+            {browsedChannel ? (
               onProbeChannelModels && (
                 <button
                   type="button"
                   className="cc-mini-btn"
                   disabled={channelProbing}
-                  title={`探测并刷新 ${browsedChannel.name} 的 /models 列表`}
+                  title={
+                    browsedIsFactorySub
+                      ? `刷新 ${browsedChannel.name} 的 Standard / Droid Core 双池配额与模型目录`
+                      : `探测并刷新 ${browsedChannel.name} 的 /models 列表`
+                  }
                   aria-label="探测自定义渠道模型列表"
                   onClick={async () => {
                     setChannelProbing(true);

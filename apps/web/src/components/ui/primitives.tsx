@@ -11,6 +11,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import type { HarnessKind } from '@cc-agent/protocol';
+import { VISUAL_VIEWPORT_EVENT, useBackDismiss } from '../../lib/mobileTouch';
 import { CheckIcon, ChevronDownIcon, MoonIcon, SunIcon } from './icons';
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -195,21 +196,27 @@ export function StudioSelect({
     const el = triggerRef.current;
     if (!el || typeof window === 'undefined') return;
     const rect = el.getBoundingClientRect();
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 800;
+    const vv = window.visualViewport;
+    const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
+    const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
+    const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
     const margin = 8;
     const width = Math.min(vw - margin * 2, Math.max(rect.width, 168));
     const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
-    const spaceBelow = Math.max(0, vh - rect.bottom - margin - 4);
-    const spaceAbove = Math.max(0, rect.top - margin - 4);
+    const visibleTop = offsetTop + margin;
+    const visibleBottom = offsetTop + vh - margin;
+    const spaceBelow = Math.max(0, visibleBottom - rect.bottom - 4);
+    const spaceAbove = Math.max(0, rect.top - visibleTop - 4);
     const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(120, Math.min(280, openUp ? spaceAbove : spaceBelow));
+    const maxHeight = Math.max(108, Math.min(280, openUp ? spaceAbove : spaceBelow));
     if (openUp) {
-      setMenuPos({ left, width, bottom: vh - rect.top + 4, maxHeight });
+      setMenuPos({ left, width, bottom: (window.innerHeight || vh) - rect.top + 4, maxHeight });
     } else {
       setMenuPos({ left, width, top: rect.bottom + 4, maxHeight });
     }
   };
+
+  useBackDismiss(open, () => setOpen(false), 'studio-select');
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -217,6 +224,12 @@ export function StudioSelect({
     const activeIdx = options.findIndex((o) => o.value === value && !o.disabled);
     setHighlightIdx(activeIdx >= 0 ? activeIdx : (enabledIndices[0] ?? -1));
   }, [open]);
+
+  useEffect(() => {
+    if (!open || highlightIdx < 0 || !menuRef.current) return;
+    const highlighted = menuRef.current.querySelector<HTMLElement>('.cc-studio-select-opt.highlighted');
+    highlighted?.scrollIntoView?.({ block: 'nearest' });
+  }, [open, highlightIdx]);
 
   useEffect(() => {
     if (!open) return;
@@ -238,16 +251,36 @@ export function StudioSelect({
       if (e.type === 'scroll' && menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
         return;
       }
+      if (e.type === 'scroll' && triggerRef.current) {
+        const rect = triggerRef.current.getBoundingClientRect();
+        const vv = window.visualViewport;
+        const topBound = vv ? vv.offsetTop : 0;
+        const bottomBound = vv ? vv.offsetTop + vv.height : window.innerHeight || 800;
+        if (rect.bottom < topBound + 4 || rect.top > bottomBound - 4) {
+          setOpen(false);
+          return;
+        }
+        const scrollTarget = e.target instanceof HTMLElement ? e.target : null;
+        if (scrollTarget && scrollTarget.contains(triggerRef.current)) {
+          const sr = scrollTarget.getBoundingClientRect();
+          if (rect.bottom < sr.top + 4 || rect.top > sr.bottom - 4) {
+            setOpen(false);
+            return;
+          }
+        }
+      }
       computeMenuPosition();
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyCapture, true);
     window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener(VISUAL_VIEWPORT_EVENT, onScrollOrResize);
     window.addEventListener('scroll', onScrollOrResize, true);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyCapture, true);
       window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener(VISUAL_VIEWPORT_EVENT, onScrollOrResize);
       window.removeEventListener('scroll', onScrollOrResize, true);
     };
   }, [open]);
@@ -295,6 +328,8 @@ export function StudioSelect({
         e.preventDefault();
         setOpen(true);
       }
+    } else if (e.key === 'Tab' && open) {
+      setOpen(false);
     } else if (e.key === 'Escape' && open) {
       e.preventDefault();
       e.stopPropagation();

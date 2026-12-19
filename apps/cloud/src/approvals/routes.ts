@@ -170,16 +170,30 @@ export function redactSecretQuestionNote(
   }
 }
 
+export type CustomApprovalDecisionHandler = (info: {
+  approval: typeof approvals.$inferSelect;
+  decision: 'allow_once' | 'deny' | 'deny_with_note';
+  note?: string;
+  actor: string;
+  ip?: string;
+  userAgent?: string;
+}) => Promise<boolean | void>;
+
 export class ApprovalService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
   private readonly push: PushService;
+  private readonly customHandlers: CustomApprovalDecisionHandler[] = [];
 
   constructor(db: AppDb, hub: HostHub, push: PushService) {
     this.db = db;
     this.hub = hub;
     this.push = push;
     this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
+  }
+
+  onCustomApprovalDecided(handler: CustomApprovalDecisionHandler): void {
+    this.customHandlers.push(handler);
   }
 
   private async handleHostEvent(hostId: string, env: SequencedEventEnvelope): Promise<void> {
@@ -336,25 +350,44 @@ export class ApprovalService {
       })
       .where(eq(approvals.id, approvalId));
 
-    await this.db
-      .update(tasks)
-      .set({ status: 'running', updatedAt: now })
-      .where(eq(tasks.id, row.taskId));
+    let handledByCustom = false;
+    for (const handler of this.customHandlers) {
+      const consumed = await handler({
+        approval: row,
+        decision,
+        note,
+        actor,
+        ip,
+        userAgent,
+      });
+      if (consumed === true) {
+        handledByCustom = true;
+      }
+    }
 
-    // Forward resolution (with unredacted note for secret questions) to suspended Host adapter channel
-    await this.hub
-      .requestHost(
-        row.hostId,
-        createWSFrame<ApprovalDecisionCommand>('session.approve', {
-          approvalId: row.id,
-          sessionId: row.sessionId,
-          rpcRequestId: row.rpcRequestId,
-          decision,
-          note,
-        }),
-        10_000,
-      )
-      .catch(() => {});
+    if (!handledByCustom) {
+      await this.db
+        .update(tasks)
+        .set({ status: 'running', updatedAt: now })
+        .where(eq(tasks.id, row.taskId));
+
+      // Forward resolution (with unredacted note for secret questions) to suspended Host adapter channel
+      if (!row.rpcRequestId.startsWith('mcp_')) {
+        await this.hub
+          .requestHost(
+            row.hostId,
+            createWSFrame<ApprovalDecisionCommand>('session.approve', {
+              approvalId: row.id,
+              sessionId: row.sessionId,
+              rpcRequestId: row.rpcRequestId,
+              decision,
+              note,
+            }),
+            10_000,
+          )
+          .catch(() => {});
+      }
+    }
 
     await recordAudit(this.db, {
       actor,

@@ -71,6 +71,7 @@ import {
 import { WsSupervisor, type WsPhaseSnapshot } from './lib/wsSupervisor';
 import {
   attachBackdropTouchLock,
+  attachTouchScrollGuard,
   useBackDismiss,
   useVisualViewport,
 } from './lib/mobileTouch';
@@ -262,7 +263,9 @@ export function App() {
   );
   const [secondaryView, setSecondaryView] = useState<SecondaryModalView>(null);
   const secondaryBackdropRef = useRef<HTMLDivElement | null>(null);
+  const secondaryCardRef = useRef<HTMLDivElement | null>(null);
   const takeoverBackdropRef = useRef<HTMLDivElement | null>(null);
+  const takeoverCardRef = useRef<HTMLDivElement | null>(null);
   const [syncing, setSyncing] = useState(false);
 
   useVisualViewport();
@@ -551,17 +554,24 @@ export function App() {
       );
       const hasDialog = Boolean(document.querySelector('[role="dialog"]'));
 
+      const hasSecurityDialog = Boolean(
+        document.querySelector('.v3-approval-sheet-backdrop, .v3-confirm-modal-backdrop, .v3-takeover-backdrop'),
+      );
+
       if (mod && !e.shiftKey && !e.altKey && (key === 'j' || key === 'k')) {
         // Note: Ctrl+J (without Cmd on macOS) is reserved for T3 Code terminal toggle when not Mac Cmd+J
         if (key === 'j' && e.ctrlKey && !e.metaKey) return;
+        if (hasSecurityDialog) return;
         e.preventDefault();
         setJumpMode('all');
         setJumpOpen((v) => !v);
       } else if (mod && e.shiftKey && !e.altKey && key === 'p') {
+        if (hasSecurityDialog) return;
         e.preventDefault();
         setJumpMode('commands');
         setJumpOpen(true);
       } else if (mod && !e.shiftKey && !e.altKey && key === 'p') {
+        if (hasSecurityDialog) return;
         e.preventDefault();
         setJumpMode('files');
         setJumpOpen(true);
@@ -582,9 +592,11 @@ export function App() {
         (mod && !e.shiftKey && !e.altKey && e.key === '/') ||
         (!mod && !e.altKey && e.key === '?' && !inEditable && !hasDialog)
       ) {
+        if (hasSecurityDialog) return;
         e.preventDefault();
         setShortcutsHelpOpen((v) => !v);
       } else if (mod && e.key === ',') {
+        if (hasSecurityDialog) return;
         e.preventDefault();
         setSettingsOpen((v) => !v);
       } else if (
@@ -600,15 +612,29 @@ export function App() {
         setUndoToast(null);
         fn();
       } else if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
-        setJumpOpen(false);
-        setSettingsOpen(false);
-        setShortcutsHelpOpen(false);
-        setSecondaryView(null);
+        // Never dismiss underlying modals when a higher-priority overlay (ConfirmModal, ApprovalSheet, Takeover, PR draft, AddProject, NewTask, Fullscreen Terminal) is active
+        if (
+          document.querySelector(
+            '.v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v3-takeover-backdrop, .cc-ap-backdrop, .v3-pr-modal-card, .v3-new-task-card, .v3-terminal-shell.is-fullscreen, .v3-switch-preflight-backdrop',
+          )
+        ) {
+          return;
+        }
+        // LIFO: close only the topmost open top-level modal
+        if (shortcutsHelpOpen) {
+          setShortcutsHelpOpen(false);
+        } else if (jumpOpen) {
+          setJumpOpen(false);
+        } else if (secondaryView) {
+          setSecondaryView(null);
+        } else if (settingsOpen) {
+          setSettingsOpen(false);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [undoToast]);
+  }, [undoToast, shortcutsHelpOpen, jumpOpen, secondaryView, settingsOpen]);
 
   const refreshWorkspace = useCallback(async () => {
     try {
@@ -1187,14 +1213,38 @@ export function App() {
   }, 'takeover-conflict');
 
   useEffect(() => {
-    if (!secondaryView || !secondaryBackdropRef.current) return;
-    return attachBackdropTouchLock(secondaryBackdropRef.current);
+    if (!secondaryView) return;
+    const d1 = secondaryBackdropRef.current ? attachBackdropTouchLock(secondaryBackdropRef.current) : undefined;
+    const d2 = secondaryCardRef.current
+      ? attachTouchScrollGuard(secondaryCardRef.current, {
+          verticalScrollSelectors: ['.v3-secondary-modal-body', '.cc-kanban-col', '.cc-review-tree'],
+          horizontalScrollSelectors: ['.cc-kanban-grid', '.cc-diff-table', '.cc-secondary-tabs'],
+        })
+      : undefined;
+    return () => {
+      d1?.();
+      d2?.();
+    };
   }, [secondaryView]);
 
   useEffect(() => {
-    if (!takeoverConflict || !takeoverBackdropRef.current) return;
-    return attachBackdropTouchLock(takeoverBackdropRef.current);
-  }, [takeoverConflict]);
+    if (!takeoverConflict) return;
+    const d1 = takeoverBackdropRef.current ? attachBackdropTouchLock(takeoverBackdropRef.current) : undefined;
+    const d2 = takeoverCardRef.current ? attachTouchScrollGuard(takeoverCardRef.current) : undefined;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!takeoverBusy) setTakeoverConflict(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      d1?.();
+      d2?.();
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [takeoverConflict, takeoverBusy]);
 
   const handleRefreshChannels = useCallback(async () => {
     try {
@@ -1959,54 +2009,6 @@ export function App() {
         />
       </AppShell>
 
-      {/* Freeze-Order All-in-One Jump Palette (⌘J / ⌘K / ⌘P) */}
-      <JumpPaletteModal
-        open={jumpOpen}
-        initialMode={jumpMode}
-        unifiedSessions={unifiedSessions}
-        activeTaskId={selectedTaskId}
-        activeProjectId={activePaletteProjectId}
-        onClose={() => setJumpOpen(false)}
-        onSelectSession={handleSelectSession}
-        onOpenWorkspaceFile={(path, line) => {
-          setWorkspaceCommandReq({ kind: 'open_file', path, line, seq: Date.now() });
-        }}
-        onStartSessionWithPrompt={(initialPrompt) => {
-          handleSelectSession({ kind: 'new', projectId: activePaletteProjectId });
-          setWorkspaceCommandReq({
-            kind: 'seed_new_prompt',
-            prompt: initialPrompt,
-            seq: Date.now(),
-          });
-        }}
-        onOpenNewTask={() => openNewTaskModal(inheritedProjectId)}
-        onOpenAddProject={() => openAddProjectModal(selectedHostId, false)}
-        onNewThreadInContext={startNewThreadInContext}
-        onOpenSettings={() => openSettingsModal('hosts')}
-        onOpenSecondaryView={(v) => setSecondaryView(v)}
-        onToggleSidebar={handleToggleSidebar}
-        onToggleInspector={() =>
-          setWorkspaceCommandReq({ kind: 'toggle_inspector', seq: Date.now() })
-        }
-        onOpenDiffInspector={() =>
-          setWorkspaceCommandReq({ kind: 'open_diff_inspector', seq: Date.now() })
-        }
-        onOpenTerminal={() => setWorkspaceCommandReq({ kind: 'open_terminal', seq: Date.now() })}
-        onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
-        onSetTimelineMode={(mode) =>
-          setWorkspaceCommandReq({ kind: 'timeline_mode', mode, seq: Date.now() })
-        }
-        onRefreshModelsAndQuotas={() => {
-          void handleRefreshModels(selectedHostId);
-          void quotasApi.refresh().then(() => refreshWorkspace()).catch(() => {});
-          showToast('已触发宿主机模型与额度实时刷新');
-        }}
-        onToggleTheme={toggleTheme}
-        themePreset={themePreset}
-        onToggleThemePreset={toggleThemePreset}
-        onSelectThemePreset={selectThemePreset}
-      />
-
       {/* Independent Orca-style Settings Modal (⌘,) */}
       <SettingsModal
         open={settingsOpen}
@@ -2037,6 +2039,7 @@ export function App() {
         onRefreshChannels={handleRefreshChannels}
         onUserUpdated={setUser}
         onToggleTheme={toggleTheme}
+        onLogout={handleLogout}
       />
 
       {/* Secondary Views Modal (Kanban Board / Automations / Workflows / Full Diff / Plan / Timeline) */}
@@ -2051,7 +2054,7 @@ export function App() {
             if (e.target === e.currentTarget) setSecondaryView(null);
           }}
         >
-          <div className="v3-modal-card xl">
+          <div ref={secondaryCardRef} className={`v3-modal-card xl${secondaryView === 'board' ? ' is-board-view' : ''}`}>
             <div className="v3-modal-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: '1 1 0%', minWidth: 0, overflowX: 'auto' }}>
                 {secondaryView === 'board' ||
@@ -2060,6 +2063,8 @@ export function App() {
                   <div className="v3-segmented cc-secondary-tabs" role="tablist" aria-label="工作台视图">
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={secondaryView === 'board'}
                       className={secondaryView === 'board' ? 'active' : ''}
                       onClick={() => setSecondaryView('board')}
                     >
@@ -2067,6 +2072,8 @@ export function App() {
                     </button>
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={secondaryView === 'automations'}
                       className={secondaryView === 'automations' ? 'active' : ''}
                       onClick={() => setSecondaryView('automations')}
                     >
@@ -2074,6 +2081,8 @@ export function App() {
                     </button>
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={secondaryView === 'workflows'}
                       className={secondaryView === 'workflows' ? 'active' : ''}
                       onClick={() => setSecondaryView('workflows')}
                     >
@@ -2145,7 +2154,6 @@ export function App() {
                   task={taskDetail.task}
                   comments={taskDetail.comments}
                   onRefresh={() => refreshTaskDetail(selectedTaskId)}
-                  onBack={() => setSecondaryView(null)}
                   onAttachToComposer={() => {
                     setSecondaryView(null);
                     setWorkspaceCommandReq({ kind: 'attach_review_comments', seq: Date.now() });
@@ -2154,7 +2162,6 @@ export function App() {
               ) : secondaryView === 'plan' && taskDetail ? (
                 <PlanApprovalPage
                   task={taskDetail.task}
-                  onBack={() => setSecondaryView(null)}
                   onOpenSubtask={(subId) => {
                     handleSelectSession({ kind: 'task', id: subId });
                     setSecondaryView(null);
@@ -2167,13 +2174,16 @@ export function App() {
               ) : secondaryView === 'timeline' && taskDetail ? (
                 <TaskTimelinePage
                   task={taskDetail.task}
-                  onBack={() => setSecondaryView(null)}
                   onOpenSubtask={(subId) => {
                     handleSelectSession({ kind: 'task', id: subId });
                     setSecondaryView(null);
                   }}
                 />
-              ) : null}
+              ) : (
+                <div style={{ padding: 28, textAlign: 'center', fontSize: 13, color: 'var(--dim)' }}>
+                  正在加载任务详情，或当前未选中托管任务会话…
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -2236,10 +2246,67 @@ export function App() {
         }}
       />
 
+      {/* Global Command Overlays (layered above Settings / Secondary / NewTask modals) */}
+      <JumpPaletteModal
+        open={jumpOpen}
+        initialMode={jumpMode}
+        unifiedSessions={unifiedSessions}
+        activeTaskId={selectedTaskId}
+        activeProjectId={activePaletteProjectId}
+        onClose={() => setJumpOpen(false)}
+        onSelectSession={handleSelectSession}
+        onOpenWorkspaceFile={(path, line) => {
+          setWorkspaceCommandReq({ kind: 'open_file', path, line, seq: Date.now() });
+        }}
+        onStartSessionWithPrompt={(initialPrompt) => {
+          handleSelectSession({ kind: 'new', projectId: activePaletteProjectId });
+          setWorkspaceCommandReq({
+            kind: 'seed_new_prompt',
+            prompt: initialPrompt,
+            seq: Date.now(),
+          });
+        }}
+        onOpenNewTask={() => openNewTaskModal(inheritedProjectId)}
+        onOpenAddProject={() => openAddProjectModal(selectedHostId, false)}
+        onNewThreadInContext={startNewThreadInContext}
+        onOpenSettings={() => openSettingsModal('models')}
+        onOpenSecondaryView={(v) => setSecondaryView(v)}
+        onToggleSidebar={handleToggleSidebar}
+        onToggleInspector={() =>
+          setWorkspaceCommandReq({ kind: 'toggle_inspector', seq: Date.now() })
+        }
+        onOpenDiffInspector={() =>
+          setWorkspaceCommandReq({ kind: 'open_diff_inspector', seq: Date.now() })
+        }
+        onOpenTerminal={() => setWorkspaceCommandReq({ kind: 'open_terminal', seq: Date.now() })}
+        onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
+        onSetTimelineMode={(mode) =>
+          setWorkspaceCommandReq({ kind: 'timeline_mode', mode, seq: Date.now() })
+        }
+        onRefreshModelsAndQuotas={() => {
+          void handleRefreshModels(selectedHostId);
+          void quotasApi.refresh().then(() => refreshWorkspace()).catch(() => {});
+          showToast('已触发宿主机模型与额度实时刷新');
+        }}
+        onToggleTheme={toggleTheme}
+        themePreset={themePreset}
+        onToggleThemePreset={toggleThemePreset}
+        onSelectThemePreset={selectThemePreset}
+      />
+
+      <ShortcutsHelpModal
+        open={shortcutsHelpOpen}
+        onClose={() => setShortcutsHelpOpen(false)}
+      />
+
       <ApprovalSheet
         approval={activeApproval}
         onClose={() => setActiveApproval(null)}
         onDecide={handleDecideApproval}
+        onOpenFilePath={(filePath, line) => {
+          setActiveApproval(null);
+          setWorkspaceCommandReq({ kind: 'open_file', path: filePath, line, seq: Date.now() });
+        }}
       />
 
       {takeoverConflict && (
@@ -2248,15 +2315,30 @@ export function App() {
           role="dialog"
           aria-modal="true"
           aria-label="本地活跃写入冲突警告"
-          className="v3-modal-backdrop"
-          style={{ zIndex: 150 }}
+          className="v3-modal-backdrop v3-takeover-backdrop"
+          style={{ zIndex: 155 }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !takeoverBusy) setTakeoverConflict(null);
+          }}
         >
           <div
+            ref={takeoverCardRef}
             className="v3-modal-card v3-security-surface"
             data-security-surface="true"
             style={{ maxWidth: 440, padding: 16, display: 'grid', gap: 12 }}
           >
-            <strong style={{ color: 'var(--amber)' }}>检测到本机终端正在活跃写入</strong>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <strong style={{ color: 'var(--amber)' }}>检测到本机终端正在活跃写入</strong>
+              <button
+                type="button"
+                className="v3-modal-close-btn"
+                aria-label="关闭冲突警告"
+                disabled={takeoverBusy}
+                onClick={() => setTakeoverConflict(null)}
+              >
+                <CloseIcon size={15} />
+              </button>
+            </div>
             <div style={{ fontSize: 13, color: 'var(--text)' }}>
               本地会话「{takeoverConflict.ext.title}」正在被桌面 CLI 写入：{takeoverConflict.reason}
             </div>
@@ -2264,7 +2346,7 @@ export function App() {
               为避免双端并发写乱上下文，建议先停止桌面 CLI 再继续，或确认强制续聊。
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <Button type="button" size="sm" variant="ghost" onClick={() => setTakeoverConflict(null)}>
+              <Button type="button" size="sm" variant="ghost" disabled={takeoverBusy} onClick={() => setTakeoverConflict(null)}>
                 取消
               </Button>
               <Button
@@ -2291,11 +2373,6 @@ export function App() {
           setSettingsTab('hosts');
           setSettingsOpen(true);
         }}
-      />
-
-      <ShortcutsHelpModal
-        open={shortcutsHelpOpen}
-        onClose={() => setShortcutsHelpOpen(false)}
       />
 
       {/* 5-second Undo / Action Toast Host */}

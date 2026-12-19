@@ -92,6 +92,7 @@
       "git.worktree.search_files",
       "git.worktree.read_file",
       "git.worktree.finish",
+      "git.worktree.verify",
       "git.write_handoff",
       "git.artifact.read",
       "git.artifact.write",
@@ -347,14 +348,25 @@
       ]
     },
     "WorktreeFinishCommand": {
-      "description": "Commit, merge to baseBranch, or discard and clean up a task worktree.",
+      "description": "Commit, merge to baseBranch, optionally push to origin and run deploy command, or discard and clean up a task worktree.",
       "fields": [
         { "name": "repoPath", "type": "string", "required": true },
         { "name": "worktreePath", "type": "string", "required": true },
         { "name": "branchName", "type": "string", "required": true },
         { "name": "baseBranch", "type": "string", "required": true },
         { "name": "action", "type": "string", "required": true },
-        { "name": "commitMessage", "type": "string", "required": false }
+        { "name": "commitMessage", "type": "string", "required": false },
+        { "name": "push", "type": "boolean", "required": false },
+        { "name": "deployCommand", "type": "string", "required": false }
+      ]
+    },
+    "WorktreeVerifyCommand": {
+      "description": "Execute a non-destructive acceptance verification command (e.g. unit tests, typecheck, lint) inside a target task worktree.",
+      "fields": [
+        { "name": "worktreePath", "type": "string", "required": true },
+        { "name": "command", "type": "string", "required": true },
+        { "name": "safeCommands", "type": "string[]", "required": false },
+        { "name": "timeoutSeconds", "type": "integer", "required": false }
       ]
     },
     "WriteHandoffCommand": {

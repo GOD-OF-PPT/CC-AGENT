@@ -405,10 +405,10 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     const navBtns = Array.from(container.querySelectorAll('.v3-settings-nav button'));
     expect(navBtns).toHaveLength(4);
     expect(navBtns.map((b) => b.querySelector('.cc-settings-nav-title')?.textContent)).toEqual([
-      '宿主机与连接',
       '模型与配额',
-      '安全与审计',
+      '宿主机与连接',
       '外观与偏好',
+      '安全与审计',
     ]);
 
     // Primary Host Pairing card sits above collapsed Worktree disclosure
@@ -427,7 +427,7 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
 
     // Deep-link tab="quotas" highlights "模型与配额" & activates "实时额度与切换" subtab
     await renderSettings('quotas');
-    expect(navBtns[1]!.className).toContain('active');
+    expect(navBtns[0]!.className).toContain('active');
     const subtabs = Array.from(container.querySelectorAll('.cc-settings-subtab'));
     expect(subtabs.map((s) => s.textContent)).toEqual([
       '自定义渠道1',

@@ -3,7 +3,7 @@ import { FilterFunnelIcon, PlusIcon } from '../../components/ui/icons';
 import { Badge, Button, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
 import { useIsMobileTouch } from '../../lib/mobileTouch';
 import type { HostItem, ProjectItem, StandardRole, TaskItem } from '../../lib/api';
-import type { UnifiedSessionItem } from '../workbench/sessionGrouping';
+import { formatShortTime, type UnifiedSessionItem } from '../workbench/sessionGrouping';
 
 interface KanbanBoardPageProps {
   hosts: HostItem[];
@@ -32,12 +32,45 @@ const KANBAN_COLUMNS: ColumnDef[] = [
   { key: 'failed', label: '失败', tone: 'red', match: (s) => s === 'failed' || s === 'cancelled' },
 ];
 
-export const ROLE_META: Record<StandardRole, { short: string; label: string; bg: string; fg: string }> = {
-  orchestrator: { short: '编', label: '编排者', bg: 'rgba(168,85,247,0.18)', fg: '#c084fc' },
-  designer: { short: '设', label: '设计者', bg: 'rgba(236,72,153,0.18)', fg: '#f472b6' },
-  implementer: { short: '实', label: '实施者', bg: 'rgba(59,130,246,0.18)', fg: '#60a5fa' },
-  reviewer: { short: '审', label: '审查者', bg: 'rgba(16,185,129,0.18)', fg: '#34d399' },
-  supervisor: { short: '监', label: '监督者', bg: 'rgba(245,158,11,0.18)', fg: '#fbbf24' },
+export const ROLE_META: Record<
+  StandardRole,
+  { short: string; label: string; className: string; bg: string; fg: string }
+> = {
+  orchestrator: {
+    short: '编',
+    label: '编排者',
+    className: 'cc-role-orchestrator',
+    bg: 'var(--role-orchestrator-bg, rgba(168,85,247,0.16))',
+    fg: 'var(--role-orchestrator-fg, var(--purple))',
+  },
+  designer: {
+    short: '设',
+    label: '设计者',
+    className: 'cc-role-designer',
+    bg: 'var(--role-designer-bg, rgba(219,39,119,0.14))',
+    fg: 'var(--role-designer-fg, #db2777)',
+  },
+  implementer: {
+    short: '实',
+    label: '实施者',
+    className: 'cc-role-implementer',
+    bg: 'var(--role-implementer-bg, var(--bluewash))',
+    fg: 'var(--role-implementer-fg, var(--blue))',
+  },
+  reviewer: {
+    short: '审',
+    label: '审查者',
+    className: 'cc-role-reviewer',
+    bg: 'var(--role-reviewer-bg, var(--greenwash))',
+    fg: 'var(--role-reviewer-fg, var(--green))',
+  },
+  supervisor: {
+    short: '监',
+    label: '监督者',
+    className: 'cc-role-supervisor',
+    bg: 'var(--role-supervisor-bg, var(--amberwash))',
+    fg: 'var(--role-supervisor-fg, var(--amber))',
+  },
 };
 
 export function KanbanBoardPage({
@@ -62,7 +95,8 @@ export function KanbanBoardPage({
     (projectFilter ? 1 : 0) +
     (hostFilter ? 1 : 0) +
     (roleFilter ? 1 : 0) +
-    (includeLocalExternal ? 1 : 0);
+    (includeLocalExternal ? 1 : 0) +
+    (hideEmptyCols ? 1 : 0);
 
   const filteredTasks = useMemo(() => {
     return tasks.filter((t) => {
@@ -100,6 +134,12 @@ export function KanbanBoardPage({
     return map;
   }, [projects]);
 
+  const hostNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const h of hosts) map.set(h.id, h.name);
+    return map;
+  }, [hosts]);
+
   const columnsWithItems = useMemo(() => {
     return KANBAN_COLUMNS.map((col) => {
       const colTasks = filteredTasks.filter((t) => col.match(t.status));
@@ -121,6 +161,18 @@ export function KanbanBoardPage({
     ? columnsWithItems.filter((c) => c.totalCount > 0)
     : columnsWithItems;
   const hiddenColCount = columnsWithItems.length - visibleColumns.length;
+
+  const urgentSummaryPills = useMemo(() => {
+    const priorityOrder = ['waiting_approval', 'plan_review', 'running', 'review', 'failed'];
+    return priorityOrder
+      .map((key) => columnsWithItems.find((c) => c.col.key === key))
+      .filter((c): c is NonNullable<typeof c> => Boolean(c && c.totalCount > 0));
+  }, [columnsWithItems]);
+
+  function jumpToColumn(colKey: string) {
+    const el = document.querySelector(`[data-testid="kanban-col-${colKey}"]`);
+    el?.scrollIntoView({ behavior: 'smooth', inline: 'start', block: 'nearest' });
+  }
 
   return (
     <div className="v4-kanban-shell">
@@ -216,11 +268,41 @@ export function KanbanBoardPage({
             >
               隐藏空列{hideEmptyCols && hiddenColCount > 0 ? ` (${hiddenColCount})` : ''}
             </button>
+            {(projectFilter || hostFilter || roleFilter || includeLocalExternal) && (
+              <button
+                type="button"
+                className="v4-kanban-filter-chip"
+                onClick={() => {
+                  setProjectFilter('');
+                  setHostFilter('');
+                  setRoleFilter('');
+                  setIncludeLocalExternal(false);
+                }}
+              >
+                重置筛选
+              </button>
+            )}
             {!isMobileTouch && (
               <Button type="button" variant="primary" size="sm" onClick={onOpenNewTask}>
                 <PlusIcon size={12} /> 新建任务
               </Button>
             )}
+          </div>
+        )}
+        {urgentSummaryPills.length > 0 && (
+          <div className="v4-kanban-summary-strip" aria-label="关键状态快跳">
+            {urgentSummaryPills.map(({ col, totalCount }) => (
+              <button
+                key={col.key}
+                type="button"
+                className={`v4-kanban-summary-pill tone-${col.tone}`}
+                onClick={() => jumpToColumn(col.key)}
+              >
+                <span className={`v4-kanban-dot tone-${col.tone}`} />
+                <span>{col.label}</span>
+                <strong className="mono">{totalCount}</strong>
+              </button>
+            ))}
           </div>
         )}
       </div>
@@ -284,9 +366,8 @@ export function KanbanBoardPage({
                           <div className="v4-kanban-card-top">
                             {roleInfo && (
                               <span
-                                className="cc-role-avatar"
+                                className={`cc-role-avatar ${roleInfo.className}`}
                                 title={roleInfo.label}
-                                style={{ background: roleInfo.bg, color: roleInfo.fg }}
                               >
                                 {roleInfo.short}
                               </span>
@@ -305,9 +386,10 @@ export function KanbanBoardPage({
                           <div className="v4-kanban-card-foot">
                             <span className="v4-kanban-card-proj">
                               {projectNameById.get(t.projectId) || t.projectId}
+                              {hostNameById.get(t.hostId) ? ` · ${hostNameById.get(t.hostId)}` : ''}
                             </span>
                             <span className="v4-kanban-card-branch mono">
-                              {t.branchName || t.model || t.id}
+                              {formatShortTime(t.updatedAt)}
                             </span>
                           </div>
                         </button>

@@ -480,36 +480,44 @@ export function QuestionCard({
   }
 
   function toggleOption(qIdx: number, label: string, multiSelect: boolean) {
+    let deselected = false;
     updateDraft((prev) => {
       const cur = prev.selectedByIdx[qIdx] ?? [];
       const nextChosen = multiSelect
         ? cur.includes(label)
           ? cur.filter((x) => x !== label)
           : [...cur, label]
-        : [label];
+        : cur.length === 1 && cur[0] === label
+          ? ((deselected = true), [])
+          : [label];
       return {
         ...prev,
         activeQ: qIdx,
         selectedByIdx: { ...prev.selectedByIdx, [qIdx]: nextChosen },
+        ...(!multiSelect && nextChosen.length > 0
+          ? { customByIdx: { ...prev.customByIdx, [qIdx]: '' } }
+          : {}),
       };
     });
 
-    if (!multiSelect && qIdx < questions.length - 1) {
+    if (!multiSelect && !deselected && qIdx < questions.length - 1) {
       if (advanceTimerRef.current !== null) {
         window.clearTimeout(advanceTimerRef.current);
       }
       advanceTimerRef.current = window.setTimeout(() => {
-        // Advance to next unanswered question if one exists, otherwise qIdx + 1
-        let nextTarget = qIdx + 1;
-        for (let i = qIdx + 1; i < questions.length; i++) {
-          const hasSel = (selectedByIdx[i] ?? []).length > 0 || (customByIdx[i] ?? '').trim().length > 0;
-          if (!hasSel) {
-            nextTarget = i;
-            break;
+        updateDraft((prev) => {
+          let nextTarget = qIdx + 1;
+          for (let i = qIdx + 1; i < questions.length; i++) {
+            const hasSel =
+              (prev.selectedByIdx[i] ?? []).length > 0 || (prev.customByIdx[i] ?? '').trim().length > 0;
+            if (!hasSel) {
+              nextTarget = i;
+              break;
+            }
           }
-        }
-        setActiveQ(nextTarget);
-      }, 180);
+          return { ...prev, activeQ: Math.min(nextTarget, questions.length - 1) };
+        });
+      }, 300);
     }
   }
 

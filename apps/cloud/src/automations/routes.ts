@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { createWSFrame, HARNESS_KINDS, type HarnessKind } from '@cc-agent/protocol';
-import { and, desc, eq, inArray, notInArray } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, notInArray } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -25,7 +25,11 @@ export const AUTOMATION_MODES = ['task', 'workflow', 'watchdog_task', 'wake_task
 export type AutomationMode = (typeof AUTOMATION_MODES)[number];
 
 const DEFAULT_WATCHDOG_PROMPT =
-  '【云端防停守护续跑】检测到当前任务已停在待复核/空闲状态且未输出 `[WATCHDOG_DONE]`。请立即从中断处继续调用工具推进执行，每完成一批验证即提交并推送。任务全量完成前严禁仅输出过渡文字结束回合；仅在全部闭环后在回复末尾输出 `[WATCHDOG_DONE]`。';
+  '【云端防停守护续跑】检测到当前任务已停在待复核/空闲状态。请立即从中断处继续调用工具推进执行，每完成一批验证即提交并推送。任务全量完成前严禁仅输出过渡文字结束回合，也不要在正文中提及或拼出完成标记词；仅在全部闭环后另起单独一行输出 `[WATCHDOG_DONE]`。';
+
+export function hasStandaloneWatchdogDoneMarker(text: string): boolean {
+  return /^[ \t]*\[WATCHDOG_DONE\][ \t]*$/m.test(text);
+}
 
 function isSideChannelRole(role: string | null | undefined): boolean {
   return role === 'supervisor' || role === 'cross_reviewer';
@@ -859,11 +863,18 @@ export class AutomationScheduler {
         return { ok: true, runId, status: 'skipped_user_interrupted', taskId: targetTask.id };
       }
 
-      // 3. Completion marker auto-stop ([WATCHDOG_DONE])
+      // 3. Completion marker auto-stop (standalone `[WATCHDOG_DONE]` line only)
+      const msgWhere = latestPrimary
+        ? and(
+            eq(hostEvents.taskId, targetTask.id),
+            eq(hostEvents.sessionId, latestPrimary.id),
+            eq(hostEvents.eventType, 'message'),
+          )
+        : and(eq(hostEvents.taskId, targetTask.id), eq(hostEvents.eventType, 'message'));
       const recentMsgs = await this.db
         .select({ payloadJson: hostEvents.payloadJson })
         .from(hostEvents)
-        .where(and(eq(hostEvents.taskId, targetTask.id), eq(hostEvents.eventType, 'message')))
+        .where(msgWhere)
         .orderBy(desc(hostEvents.createdAt))
         .limit(25);
       const assistantText = recentMsgs
@@ -873,7 +884,7 @@ export class AutomationScheduler {
           return p.role === 'assistant' && typeof p.text === 'string' ? p.text : '';
         })
         .join('');
-      if (assistantText.includes('[WATCHDOG_DONE]')) {
+      if (hasStandaloneWatchdogDoneMarker(assistantText)) {
         const runId = `arun_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
         await this.db.insert(automationRuns).values({
           id: runId,
@@ -953,7 +964,7 @@ export class AutomationScheduler {
           .orderBy(desc(automationRuns.triggeredAt))
           .limit(3);
         const cutoffMs = now.getTime() - 45 * 60_000;
-        const hitBackoff =
+        const threeRecentRevivals =
           recentRuns.length === 3 &&
           recentRuns.every(
             (r) =>
@@ -961,26 +972,53 @@ export class AutomationScheduler {
               r.triggeredAt instanceof Date &&
               r.triggeredAt.getTime() >= cutoffMs,
           );
+        let hitBackoff = false;
+        if (threeRecentRevivals && recentRuns[0]?.triggeredAt instanceof Date) {
+          const [progressEv] = await this.db
+            .select({ id: hostEvents.id })
+            .from(hostEvents)
+            .where(
+              and(
+                eq(hostEvents.taskId, targetTask.id),
+                eq(hostEvents.eventType, 'tool_call'),
+                gt(hostEvents.createdAt, recentRuns[0].triggeredAt),
+              ),
+            )
+            .limit(1);
+          hitBackoff = !progressEv;
+        }
         if (hitBackoff) {
           const runId = await this.recordRunAndTouch(
             auto.id,
             now,
             'skipped_backoff',
             targetTask.id,
-            'Backed off after 3 consecutive failed revivals',
+            'Backed off after 3 consecutive revivals with zero tool_call progress since last revival',
             true,
           );
           return { ok: true, runId, status: 'skipped_backoff', taskId: targetTask.id };
         }
       }
 
-      // 7. Revive target task
+      // 7. Revive target task (if a live session stalled >= 15m, interrupt it first to release turnMu)
       let status = 'revived';
-      let note = `Revived task from status=${targetTask.status}`;
+      let note = hasLiveSession
+        ? `Interrupted stalled live session (idle ${Math.round(idleMs / 60_000)}m) and revived`
+        : `Revived task from status=${targetTask.status}`;
       try {
+        let taskForRevive = targetTask;
+        if (hasLiveSession && typeof this.sessionService.interruptTask === 'function') {
+          await this.sessionService.interruptTask(targetTask, actor).catch(() => {});
+          const [freshTask] = await this.db
+            .select()
+            .from(tasks)
+            .where(eq(tasks.id, targetTask.id))
+            .limit(1);
+          taskForRevive = freshTask ?? { ...targetTask, status: 'review' };
+        }
         const renderedPrompt = await this.expandPromptMacros(auto.prompt || DEFAULT_WATCHDOG_PROMPT);
         await this.sessionService.sendMessage(
-          targetTask,
+          taskForRevive,
           renderedPrompt,
           undefined,
           actor,

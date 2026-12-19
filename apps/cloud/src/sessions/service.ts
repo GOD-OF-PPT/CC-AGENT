@@ -68,10 +68,12 @@ import {
   modelChannels,
   projects,
   quotaStates,
+  sessionMessages,
   sessions,
   tasks,
   threadCheckpoints,
   threadQueueItems,
+  type CrossSessionMessageMeta,
   type HarnessThreadAnchor,
   type ProjectRow,
   type SessionRow,
@@ -305,7 +307,24 @@ export function formatPromptWithChips(
       const target = ch.value || ch.label.replace(/^@/, '');
       contextLines.push(`- 引用目录: \`${target}\``);
     } else if (ch.kind === 'thread') {
-      contextLines.push(`- 关联会话: ${ch.label}${ch.snippet ? ` — ${ch.snippet}` : ''}`);
+      const tid = (ch.value || '').trim();
+      if (ch.snippet === 'handoff:accept') {
+        const targetDesc =
+          !tid || tid === 'auto'
+            ? '自动新建独立交叉模型验收会话'
+            : `「${ch.label}」 (taskId: \`${tid}\`)`;
+        contextLines.push(
+          `- 完工移交验收目标: ${targetDesc}（本轮完成后将自动移交独立验收，通过即提交合并推送部署，最多 5 轮自动返工）`,
+        );
+      } else {
+        const idSuffix = tid && tid !== ch.label ? ` (taskId: \`${tid}\`)` : '';
+        contextLines.push(
+          `- 关联会话: 「${ch.label}」${idSuffix}${ch.snippet ? ` — ${ch.snippet}` : ''}` +
+            (tid
+              ? '（可通过 cc_agent MCP 工具 read_task_context / send_session_message / request_task_acceptance 与该会话通信或移交验收）'
+              : ''),
+        );
+      }
     } else if (ch.kind === 'reply') {
       const body = (ch.snippet || ch.value || ch.label).trim();
       contextLines.push(`> 回复此前消息：\n> ${body.replace(/\r?\n/g, '\n> ')}`);
@@ -1414,6 +1433,7 @@ export class SessionService {
       collaborationMode?: 'plan' | 'default';
       bridgeMcpNames?: string[];
       bridgeSkillSlugs?: string[];
+      crossSession?: CrossSessionMessageMeta;
       /** Optional richer dialogue history (e.g. from external takeover transcript) for missing-session hydration fallback. */
       fallbackHistoryMessages?: Array<{ role: 'user' | 'assistant'; text: string }>;
     } = {},
@@ -1512,7 +1532,12 @@ export class SessionService {
         sessionId,
         visiblePrompt || '（附件消息）',
         opts.attachments,
-        { steer: opts.steer, chips: opts.chips, worktreePath: task.worktreePath },
+        {
+          steer: opts.steer,
+          chips: opts.chips,
+          worktreePath: task.worktreePath,
+          crossSession: opts.crossSession,
+        },
       );
     }
 
@@ -1762,6 +1787,7 @@ export class SessionService {
     userAgent?: string,
     chips?: ComposerChipPayload[],
     collaborationMode?: 'plan' | 'default',
+    crossSession?: CrossSessionMessageMeta,
   ): Promise<{ sessionId: string }> {
     const [project] = await this.db
       .select()
@@ -1834,6 +1860,7 @@ export class SessionService {
         parentSessionId: latest?.id,
         chips,
         collaborationMode,
+        crossSession,
       });
       return { sessionId: created.id };
     }
@@ -1848,6 +1875,7 @@ export class SessionService {
     await this.recordUserMessageEvent(task.hostId, task.id, latest.id, prompt, attachments, {
       chips,
       worktreePath: task.worktreePath,
+      crossSession,
     });
 
     try {
@@ -1872,6 +1900,7 @@ export class SessionService {
         chips,
         skipInitialUserEvent: true,
         collaborationMode,
+        crossSession,
       });
       return { sessionId: resumed.id };
     }
@@ -2524,12 +2553,44 @@ export class SessionService {
     return rows.map(formatQueueRow);
   }
 
+  async isTaskActivelyBusy(taskId: string): Promise<boolean> {
+    const [[task], taskSessions, [pendingApproval]] = await Promise.all([
+      this.db.select({ status: tasks.status }).from(tasks).where(eq(tasks.id, taskId)).limit(1),
+      this.db
+        .select({ status: sessions.status, role: sessions.role, endedAt: sessions.endedAt })
+        .from(sessions)
+        .where(eq(sessions.taskId, taskId))
+        .orderBy(desc(sessions.startedAt))
+        .limit(10),
+      this.db
+        .select({ id: approvals.id })
+        .from(approvals)
+        .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending')))
+        .limit(1),
+    ]);
+    if (pendingApproval) return true;
+    if (task && (task.status === 'waiting_approval' || task.status === 'plan_review')) {
+      return true;
+    }
+    const latestPrimary = taskSessions.find((s) => !isSideChannelSessionRole(s.role));
+    if (
+      latestPrimary &&
+      latestPrimary.endedAt == null &&
+      (latestPrimary.status === 'running' ||
+        latestPrimary.status === 'starting' ||
+        latestPrimary.status === 'waiting_approval')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   async enqueueMessage(
     taskId: string,
     prompt: string,
     attachments?: AttachmentPayload[],
     chips?: ComposerChipPayload[],
-    opts?: { forceQueued?: boolean },
+    opts?: { forceQueued?: boolean; crossSession?: CrossSessionMessageMeta },
   ): Promise<{ queued: true; item: ThreadQueueItemPayload; items: ThreadQueueItemPayload[] }> {
     const existing = await this.listQueue(taskId);
     const maxPos = existing.reduce((acc, it) => Math.max(acc, it.position), 0);
@@ -2544,6 +2605,7 @@ export class SessionService {
       prompt: prompt.trim(),
       attachmentsJson: attachments ?? [],
       chipsJson: chips ?? [],
+      metaJson: opts?.crossSession ? { crossSession: opts.crossSession } : {},
       status: isPaused ? 'paused' : 'queued',
       createdAt: now,
       updatedAt: now,
@@ -2593,10 +2655,28 @@ export class SessionService {
 
   async unpauseSubtaskEventQueueItems(taskId: string): Promise<number> {
     const paused = await this.db
-      .select({ id: threadQueueItems.id, prompt: threadQueueItems.prompt })
+      .select({
+        id: threadQueueItems.id,
+        prompt: threadQueueItems.prompt,
+        metaJson: threadQueueItems.metaJson,
+      })
       .from(threadQueueItems)
       .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'paused')));
-    const ids = paused.filter((r) => r.prompt.startsWith('[SUBTASK_EVENT]')).map((r) => r.id);
+    const ids = paused
+      .filter((r) => {
+        const hasCrossMeta = Boolean(
+          r.metaJson &&
+            typeof r.metaJson === 'object' &&
+            (r.metaJson as Record<string, unknown>).crossSession,
+        );
+        return (
+          hasCrossMeta ||
+          r.prompt.startsWith('[SUBTASK_EVENT]') ||
+          r.prompt.startsWith('[CROSS_SESSION') ||
+          r.prompt.startsWith('[ACCEPTANCE_')
+        );
+      })
+      .map((r) => r.id);
     if (ids.length === 0) return 0;
     await this.db
       .update(threadQueueItems)
@@ -2679,9 +2759,36 @@ export class SessionService {
     const attachments = Array.isArray(nextItem.attachmentsJson)
       ? (nextItem.attachmentsJson as AttachmentPayload[])
       : undefined;
+    const crossSession =
+      nextItem.metaJson &&
+      typeof nextItem.metaJson === 'object' &&
+      (nextItem.metaJson as Record<string, unknown>).crossSession
+        ? ((nextItem.metaJson as Record<string, unknown>).crossSession as CrossSessionMessageMeta)
+        : undefined;
     const composedPrompt = formatPromptWithChips(nextItem.prompt, chips, task.harness as HarnessKind);
 
-    await this.sendMessage(task, composedPrompt, attachments, actor, ip, userAgent, chips);
+    const sent = await this.sendMessage(
+      task,
+      composedPrompt,
+      attachments,
+      actor,
+      ip,
+      userAgent,
+      chips,
+      undefined,
+      crossSession,
+    );
+    if (crossSession?.messageId) {
+      await this.db
+        .update(sessionMessages)
+        .set({
+          deliveryStatus: 'delivered',
+          toSessionId: sent.sessionId,
+          deliveredAt: new Date(),
+        })
+        .where(eq(sessionMessages.id, crossSession.messageId))
+        .catch(() => {});
+    }
     return true;
   }
 
@@ -4879,7 +4986,12 @@ export class SessionService {
     sessionId: string,
     text: string,
     attachments?: AttachmentPayload[],
-    extra?: { steer?: boolean; chips?: ComposerChipPayload[]; worktreePath?: string | null },
+    extra?: {
+      steer?: boolean;
+      chips?: ComposerChipPayload[];
+      worktreePath?: string | null;
+      crossSession?: CrossSessionMessageMeta;
+    },
   ): Promise<void> {
     // Use negative monotonic timestamp-based seq so user messages never collide with positive host seqs
     const virtualSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
@@ -4954,6 +5066,7 @@ export class SessionService {
       ...(savedAttachments ? { attachments: savedAttachments } : {}),
       ...(extra?.steer ? { steer: true } : {}),
       ...(extra?.chips && extra.chips.length > 0 ? { chips: extra.chips } : {}),
+      ...(extra?.crossSession ? { crossSession: extra.crossSession } : {}),
     };
 
     await this.db.insert(hostEvents).values({

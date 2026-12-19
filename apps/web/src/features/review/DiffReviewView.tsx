@@ -10,7 +10,46 @@ import {
   attachTouchScrollGuard,
   isFinePointerDevice,
   useBackDismiss,
+  useIsMobileTouch,
 } from '../../lib/mobileTouch';
+
+type SplitDiffPair = {
+  left: GitDiffFile['lines'][number] | null;
+  right: GitDiffFile['lines'][number] | null;
+};
+
+function buildSplitDiffRows(lines: GitDiffFile['lines']): SplitDiffPair[] {
+  const out: SplitDiffPair[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const cur = lines[i]!;
+    if (cur.kind === 'del') {
+      const dels: GitDiffFile['lines'] = [];
+      const adds: GitDiffFile['lines'] = [];
+      while (i < lines.length && lines[i]!.kind === 'del') {
+        dels.push(lines[i]!);
+        i++;
+      }
+      while (i < lines.length && lines[i]!.kind === 'add') {
+        adds.push(lines[i]!);
+        i++;
+      }
+      const maxLen = Math.max(dels.length, adds.length);
+      for (let k = 0; k < maxLen; k++) {
+        out.push({ left: dels[k] ?? null, right: adds[k] ?? null });
+      }
+      continue;
+    }
+    if (cur.kind === 'add') {
+      out.push({ left: null, right: cur });
+      i++;
+      continue;
+    }
+    out.push({ left: cur, right: cur });
+    i++;
+  }
+  return out;
+}
 
 interface DiffReviewViewProps {
   task: TaskItem;
@@ -21,10 +60,13 @@ interface DiffReviewViewProps {
 }
 
 export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToComposer }: DiffReviewViewProps) {
+  const isNarrowSplit = useIsMobileTouch(768);
+  const isCompactTree = useIsMobileTouch(980);
   const [files, setFiles] = useState<GitDiffFile[]>([]);
   const [totals, setTotals] = useState({ add: 0, del: 0 });
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [mode, setMode] = useState<'unified' | 'split'>('unified');
+  const effectiveMode = isNarrowSplit ? 'unified' : mode;
   const [fileQuery, setFileQuery] = useState('');
   const [hideNoise, setHideNoise] = useState(false);
   const [viewedFiles, setViewedFiles] = useState<Record<string, boolean>>({});
@@ -58,17 +100,18 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !busy) {
         e.preventDefault();
+        e.stopPropagation();
         setPrDraftOpen(false);
       }
     };
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     const cleanups: Array<() => void> = [];
     if (prBackdropRef.current) cleanups.push(attachBackdropTouchLock(prBackdropRef.current));
     if (prCardRef.current) {
       cleanups.push(attachTouchScrollGuard(prCardRef.current, { allowSelfVerticalScroll: true }));
     }
     return () => {
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
       for (const fn of cleanups) fn();
     };
   }, [prDraftOpen, busy]);
@@ -320,6 +363,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
     lineNumber: number,
     side: 'old' | 'new',
   ) {
+    if (!isFinePointerDevice()) return;
     if (lineNumber <= 0) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest('button, textarea, input, a')) return;
@@ -382,22 +426,24 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
         </div>
 
         <div className="cc-diff-review-controls">
-          <div className="cc-segment cc-diff-mode-seg">
-            <button
-              type="button"
-              className={mode === 'unified' ? 'active' : ''}
-              onClick={() => setMode('unified')}
-            >
-              统一
-            </button>
-            <button
-              type="button"
-              className={mode === 'split' ? 'active' : ''}
-              onClick={() => setMode('split')}
-            >
-              分栏
-            </button>
-          </div>
+          {!isNarrowSplit && (
+            <div className="cc-segment cc-diff-mode-seg">
+              <button
+                type="button"
+                className={effectiveMode === 'unified' ? 'active' : ''}
+                onClick={() => setMode('unified')}
+              >
+                统一
+              </button>
+              <button
+                type="button"
+                className={effectiveMode === 'split' ? 'active' : ''}
+                onClick={() => setMode('split')}
+              >
+                分栏
+              </button>
+            </div>
+          )}
           <Button type="button" size="sm" aria-label="刷新 Diff" title="刷新 Diff" onClick={loadDiff}>
             <RefreshIcon size={13} />
             <span className="cc-diff-btn-label">刷新</span>
@@ -418,6 +464,62 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
         </Card>
       ) : (
         <div className="cc-review-grid">
+          {isCompactTree ? (
+            <details className="cc-card cc-review-tree cc-review-tree-disclosure">
+              <summary className="cc-review-tree-summary">
+                <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 }}>
+                  {activeFile ? activeFile.path : `变更文件 (${filteredFiles.length})`}
+                </span>
+                <span className="mono" style={{ fontSize: 11, color: 'var(--dim)', flexShrink: 0 }}>
+                  {filteredFiles.length > 0 ? `${selectedIdx + 1}/${filteredFiles.length}` : '0'} · 切换文件
+                </span>
+              </summary>
+              <div style={{ display: 'grid', gap: 8, marginTop: 10 }}>
+                <div className="v3-diff-filter-input-wrap">
+                  <SearchIcon size={12} style={{ color: 'var(--quiet)', flexShrink: 0 }} />
+                  <input
+                    ref={fileSearchRef}
+                    value={fileQuery}
+                    onChange={(e) => setFileQuery(e.target.value)}
+                    placeholder="筛选变更文件…"
+                    aria-label="筛选变更文件"
+                  />
+                  {fileQuery && (
+                    <button
+                      type="button"
+                      className="v4-search-clear-btn"
+                      aria-label="清空文件筛选"
+                      onClick={() => setFileQuery('')}
+                    >
+                      <CloseIcon size={10} />
+                    </button>
+                  )}
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 4, maxHeight: 220, overflowY: 'auto' }}>
+                  {filteredFiles.map((f, idx) => {
+                    const isViewed = Boolean(viewedFiles[f.path]);
+                    return (
+                      <button
+                        key={f.path}
+                        type="button"
+                        className={`cc-nav-item ${idx === selectedIdx ? 'active' : ''} ${isViewed ? 'is-viewed-file' : ''}`}
+                        onClick={() => setSelectedIdx(idx)}
+                        style={{ justifyContent: 'space-between', minWidth: 0 }}
+                      >
+                        <span className="mono" style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
+                          {f.path}
+                        </span>
+                        <span className="mono" style={{ fontSize: 11, flexShrink: 0 }}>
+                          <span style={{ color: 'var(--green)' }}>+{f.additions}</span>{' '}
+                          <span style={{ color: 'var(--red)' }}>-{f.deletions}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </details>
+          ) : (
           <Card
             title={`变更文件 (${filteredFiles.length}/${files.length})`}
             action={<span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>已阅 {viewedCount}/{files.length}</span>}
@@ -523,10 +625,11 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
               )}
             </div>
           </Card>
+          )}
 
           <Card
             title={activeFile ? activeFile.path : ''}
-            subtitle="点击代码行或 + 添加评论（Shift+点击框选多行，移动端长按 340ms）"
+            subtitle={isFinePointerDevice() ? '点击代码行或 + 添加评论（Shift+点击框选多行）' : '长按代码行 340ms 或点 + 添加评论'}
             action={
               activeFile ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -554,134 +657,140 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
           >
             {activeFile && (
               <div
-                className="cc-diff-table"
+                className={`cc-diff-table ${effectiveMode === 'split' ? 'is-split' : ''}`}
                 style={
-                  mode === 'split'
+                  effectiveMode === 'split'
                     ? {
                         display: 'grid',
-                        gridTemplateColumns: 'repeat(2, minmax(260px, 1fr))',
-                        gap: 1,
-                        background: 'var(--hair)',
+                        gridTemplateColumns: 'minmax(0, 1fr)',
+                        background: 'var(--surface)',
                         overflowX: 'auto',
                       }
                     : undefined
                 }
               >
-                {mode === 'split' ? (
-                  <>
-                    <div style={{ minWidth: 0 }}>
-                      {activeFile.lines
-                        .filter((l) => l.kind !== 'add')
-                        .map((line, i) => {
-                          const anchorEnd = draftLine?.endLine ?? draftLine?.lineNumber;
-                          const inSelectedRange = Boolean(
-                            draftLine &&
-                              draftLine.filePath === activeFile.path &&
-                              draftLine.side === 'old' &&
-                              line.oldLine >= draftLine.lineNumber &&
-                              line.oldLine <= (anchorEnd ?? draftLine.lineNumber),
-                          );
-                          const isDraftHere = Boolean(
-                            draftLine &&
-                              draftLine.filePath === activeFile.path &&
-                              draftLine.side === 'old' &&
-                              anchorEnd === line.oldLine,
-                          );
-                          return (
-                            <div key={`l-${i}`}>
-                              <div
-                                className={`cc-diff-row ${line.kind} ${inSelectedRange ? 'v3-diff-row-selected' : ''}`}
-                                onClick={(e) => handleRowClickComment(e, activeFile.path, line.oldLine, 'old')}
-                                onTouchStart={(e) =>
-                                  line.oldLine > 0 && startLongPress(e, activeFile.path, line.oldLine, 'old')
-                                }
-                                onTouchMove={handleLongPressMove}
-                                onTouchEnd={cancelLongPress}
-                                onTouchCancel={cancelLongPress}
-                                onContextMenu={(e) => {
-                                  if (!isFinePointerDevice()) e.preventDefault();
-                                }}
-                              >
-                                <span className="cc-diff-ln">{line.oldLine || ''}</span>
-                                <span className="cc-diff-sig">{line.kind === 'del' ? '−' : ' '}</span>
-                                <span className="cc-diff-code">{line.text}</span>
-                                {line.oldLine > 0 && (
-                                  <button
-                                    type="button"
-                                    className="cc-diff-cmt-btn"
-                                    title="添加行内评论"
-                                    aria-label={`在旧第 ${line.oldLine} 行添加评论`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      selectCommentLine(activeFile.path, line.oldLine, 'old', e.shiftKey);
-                                    }}
-                                  >
-                                    +
-                                  </button>
-                                )}
-                              </div>
-                              {isDraftHere && renderInlineDraftCard()}
+                {effectiveMode === 'split' ? (
+                  buildSplitDiffRows(activeFile.lines).map((pair, i) => {
+                    const leftLine = pair.left;
+                    const rightLine = pair.right;
+                    const anchorEnd = draftLine?.endLine ?? draftLine?.lineNumber;
+                    const leftComments =
+                      leftLine && leftLine.oldLine > 0
+                        ? comments.filter(
+                            (c) =>
+                              c.filePath === activeFile.path &&
+                              c.side === 'old' &&
+                              (c.endLine ?? c.lineNumber) === leftLine.oldLine,
+                          )
+                        : [];
+                    const rightComments =
+                      rightLine && rightLine.newLine > 0
+                        ? comments.filter(
+                            (c) =>
+                              c.filePath === activeFile.path &&
+                              c.side !== 'old' &&
+                              (c.endLine ?? c.lineNumber) === rightLine.newLine,
+                          )
+                        : [];
+                    const isLeftDraft = Boolean(
+                      leftLine &&
+                        draftLine &&
+                        draftLine.filePath === activeFile.path &&
+                        draftLine.side === 'old' &&
+                        anchorEnd === leftLine.oldLine,
+                    );
+                    const isRightDraft = Boolean(
+                      rightLine &&
+                        draftLine &&
+                        draftLine.filePath === activeFile.path &&
+                        draftLine.side === 'new' &&
+                        anchorEnd === rightLine.newLine,
+                    );
+                    return (
+                      <div key={`sp-${i}`} className="cc-diff-split-pair">
+                        <div className="cc-diff-split-cell">
+                          {leftLine ? (
+                            <div
+                              className={`cc-diff-row ${leftLine.kind}`}
+                              onClick={(e) => handleRowClickComment(e, activeFile.path, leftLine.oldLine, 'old')}
+                            >
+                              <span className="cc-diff-ln">{leftLine.oldLine || ''}</span>
+                              <span className="cc-diff-sig">{leftLine.kind === 'del' ? '−' : ' '}</span>
+                              <span className="cc-diff-code">{leftLine.text}</span>
+                              {leftLine.oldLine > 0 && (
+                                <button
+                                  type="button"
+                                  className="cc-diff-cmt-btn"
+                                  title="添加行内评论"
+                                  aria-label={`在旧第 ${leftLine.oldLine} 行添加评论`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    selectCommentLine(activeFile.path, leftLine.oldLine, 'old', e.shiftKey);
+                                  }}
+                                >
+                                  +
+                                </button>
+                              )}
                             </div>
-                          );
-                        })}
-                    </div>
-                    <div>
-                      {activeFile.lines
-                        .filter((l) => l.kind !== 'del')
-                        .map((line, i) => {
-                          const anchorEnd = draftLine?.endLine ?? draftLine?.lineNumber;
-                          const inSelectedRange = Boolean(
-                            draftLine &&
-                              draftLine.filePath === activeFile.path &&
-                              draftLine.side === 'new' &&
-                              line.newLine >= draftLine.lineNumber &&
-                              line.newLine <= (anchorEnd ?? draftLine.lineNumber),
-                          );
-                          const isDraftHere = Boolean(
-                            draftLine &&
-                              draftLine.filePath === activeFile.path &&
-                              draftLine.side === 'new' &&
-                              anchorEnd === line.newLine,
-                          );
-                          return (
-                            <div key={`r-${i}`}>
-                              <div
-                                className={`cc-diff-row ${line.kind} ${inSelectedRange ? 'v3-diff-row-selected' : ''}`}
-                                onClick={(e) => handleRowClickComment(e, activeFile.path, line.newLine, 'new')}
-                                onTouchStart={(e) =>
-                                  line.newLine > 0 && startLongPress(e, activeFile.path, line.newLine, 'new')
-                                }
-                                onTouchMove={handleLongPressMove}
-                                onTouchEnd={cancelLongPress}
-                                onTouchCancel={cancelLongPress}
-                                onContextMenu={(e) => {
-                                  if (!isFinePointerDevice()) e.preventDefault();
-                                }}
-                              >
-                                <span className="cc-diff-ln">{line.newLine || ''}</span>
-                                <span className="cc-diff-sig">{line.kind === 'add' ? '+' : ' '}</span>
-                                <span className="cc-diff-code">{line.text}</span>
-                                {line.newLine > 0 && (
-                                  <button
-                                    type="button"
-                                    className="cc-diff-cmt-btn"
-                                    title="添加行内评论"
-                                    aria-label={`在第 ${line.newLine} 行添加评论`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      selectCommentLine(activeFile.path, line.newLine, 'new', e.shiftKey);
-                                    }}
-                                  >
-                                    +
-                                  </button>
-                                )}
+                          ) : (
+                            <div className="cc-diff-row cc-diff-row-filler" />
+                          )}
+                          {isLeftDraft && renderInlineDraftCard()}
+                          {leftComments.map((cm) => (
+                            <div key={cm.id} className="cc-comment-card">
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <strong style={{ color: 'var(--ink)' }}>你 · 旧行 {cm.lineNumber}</strong>
+                                <Badge tone={cm.resolvedAt ? 'default' : cm.sentToAgent ? 'green' : 'blue'}>
+                                  {cm.resolvedAt ? '已解决' : cm.sentToAgent ? '已发回' : '待发回'}
+                                </Badge>
                               </div>
-                              {isDraftHere && renderInlineDraftCard()}
+                              <p style={{ margin: '4px 0 0', color: 'var(--text)' }}>{cm.body}</p>
                             </div>
-                          );
-                        })}
-                    </div>
-                  </>
+                          ))}
+                        </div>
+                        <div className="cc-diff-split-cell">
+                          {rightLine ? (
+                            <div
+                              className={`cc-diff-row ${rightLine.kind}`}
+                              onClick={(e) => handleRowClickComment(e, activeFile.path, rightLine.newLine, 'new')}
+                            >
+                              <span className="cc-diff-ln">{rightLine.newLine || ''}</span>
+                              <span className="cc-diff-sig">{rightLine.kind === 'add' ? '+' : ' '}</span>
+                              <span className="cc-diff-code">{rightLine.text}</span>
+                              {rightLine.newLine > 0 && (
+                                <button
+                                  type="button"
+                                  className="cc-diff-cmt-btn"
+                                  title="添加行内评论"
+                                  aria-label={`在第 ${rightLine.newLine} 行添加评论`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    selectCommentLine(activeFile.path, rightLine.newLine, 'new', e.shiftKey);
+                                  }}
+                                >
+                                  +
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="cc-diff-row cc-diff-row-filler" />
+                          )}
+                          {isRightDraft && renderInlineDraftCard()}
+                          {rightComments.map((cm) => (
+                            <div key={cm.id} className="cc-comment-card">
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <strong style={{ color: 'var(--ink)' }}>你 · 行 {cm.lineNumber}</strong>
+                                <Badge tone={cm.resolvedAt ? 'default' : cm.sentToAgent ? 'green' : 'blue'}>
+                                  {cm.resolvedAt ? '已解决' : cm.sentToAgent ? '已发回' : '待发回'}
+                                </Badge>
+                              </div>
+                              <p style={{ margin: '4px 0 0', color: 'var(--text)' }}>{cm.body}</p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })
                 ) : (
                   activeFile.lines.map((line, i) => {
                     const lineNum = line.newLine || line.oldLine;
@@ -765,9 +874,6 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
 
       <div className="cc-card cc-diff-footer-bar">
         <div className="cc-diff-footer-secondary">
-          <span className="cc-diff-footer-count">
-            待发评论：{unsentCount} 条
-          </span>
           <Button
             type="button"
             variant="danger"
@@ -777,6 +883,11 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
           >
             丢弃 worktree
           </Button>
+          <span className="cc-diff-footer-count">
+            待发评论：{unsentCount} 条
+          </span>
+        </div>
+        <div className="cc-diff-footer-primary">
           {unsentCount > 0 && (
             <Button
               type="button"
@@ -791,6 +902,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
             <Button
               type="button"
               size="sm"
+              variant="ghost"
               disabled={busy}
               title="关闭全屏 Diff 并将待发评论作为 Chip 挂入底部输入框，方便补充指示后再发"
               onClick={onAttachToComposer}
@@ -798,8 +910,6 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
               挂入输入框 ({unsentCount})
             </Button>
           )}
-        </div>
-        <div className="cc-diff-footer-primary">
           <Button
             type="button"
             variant={mergeConfirm.armed ? 'danger' : 'default'}

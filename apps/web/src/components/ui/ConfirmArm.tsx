@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Button } from './primitives';
 import { CloseIcon } from './icons';
-import { attachBackdropTouchLock, useBackDismiss } from '../../lib/mobileTouch';
+import { attachBackdropTouchLock, attachTouchScrollGuard, useBackDismiss } from '../../lib/mobileTouch';
 
 /**
  * Two-step arm-then-confirm hook for destructive actions.
@@ -31,6 +31,15 @@ export function useConfirmArm(timeoutMs = 3500) {
       timerRef.current = null;
     }, timeoutMs);
   }, [timeoutMs]);
+
+  useEffect(() => {
+    if (!armed) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') disarm();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [armed, disarm]);
 
   useEffect(() => {
     return () => {
@@ -91,6 +100,15 @@ export function useKeyedConfirmArm(timeoutMs = 3500) {
   );
 
   useEffect(() => {
+    if (armedKey === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') disarm();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [armedKey, disarm]);
+
+  useEffect(() => {
     return () => {
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
@@ -131,6 +149,7 @@ export function ConfirmModal({
   onConfirm,
 }: ConfirmModalProps) {
   const backdropRef = useRef<HTMLDivElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
 
   useBackDismiss(open, () => {
     if (!busy) onCancel();
@@ -138,19 +157,59 @@ export function ConfirmModal({
 
   useEffect(() => {
     if (!open) return;
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    document.documentElement.setAttribute('data-overlay-open', '1');
+    const raf = window.requestAnimationFrame(() => {
+      const cancelBtn = cardRef.current?.querySelector<HTMLButtonElement>('.v3-confirm-modal-foot button');
+      cancelBtn?.focus();
+    });
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
+      if (e.key === 'Escape') {
         e.preventDefault();
-        onCancel();
+        e.stopPropagation();
+        if (!busy) onCancel();
+        return;
+      }
+      if (e.key === 'Tab' && cardRef.current) {
+        const focusables = Array.from(
+          cardRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('keydown', onKey, true);
+      if (!document.querySelector('.v3-modal-backdrop, .v3-approval-sheet-backdrop, .v5-mobile-control-sheet')) {
+        document.documentElement.removeAttribute('data-overlay-open');
+      }
+      prevFocused?.focus?.();
+    };
   }, [open, busy, onCancel]);
 
   useEffect(() => {
-    if (!open || !backdropRef.current) return;
-    return attachBackdropTouchLock(backdropRef.current);
+    if (!open) return;
+    const d1 = backdropRef.current ? attachBackdropTouchLock(backdropRef.current) : undefined;
+    const d2 = cardRef.current
+      ? attachTouchScrollGuard(cardRef.current, { verticalScrollSelectors: ['.v3-confirm-modal-body'] })
+      : undefined;
+    return () => {
+      d1?.();
+      d2?.();
+    };
   }, [open]);
 
   if (!open) return null;
@@ -167,8 +226,9 @@ export function ConfirmModal({
       }}
     >
       <div
-        className="v3-modal-card v3-confirm-modal-card v3-security-surface"
-        data-security-surface="true"
+        ref={cardRef}
+        className={`v3-modal-card v3-confirm-modal-card${danger ? ' v3-security-surface' : ''}`}
+        data-security-surface={danger ? 'true' : undefined}
       >
         <div className="v3-modal-head">
           <strong style={{ fontSize: 14, color: danger ? 'var(--red)' : 'var(--ink)' }}>

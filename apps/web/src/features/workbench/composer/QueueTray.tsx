@@ -89,8 +89,9 @@ export function QueueTray({
 
   if (items.length === 0) return null;
 
-  const hiddenCount = !expanded && items.length > COLLAPSE_THRESHOLD ? items.length - COLLAPSE_THRESHOLD : 0;
-  const visibleItems = hiddenCount > 0 ? items.slice(0, COLLAPSE_THRESHOLD) : items;
+  const effectiveThreshold = isTouch ? 1 : COLLAPSE_THRESHOLD;
+  const hiddenCount = !expanded && items.length > effectiveThreshold ? items.length - effectiveThreshold : 0;
+  const visibleItems = hiddenCount > 0 ? items.slice(0, effectiveThreshold) : items;
 
   async function commitSave(itemId: string) {
     const trimmed = editDraft.trim();

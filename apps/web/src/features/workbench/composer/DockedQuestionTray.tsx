@@ -39,6 +39,7 @@ export interface DockedQuestionTrayProps {
   onSkip?: (descriptor: DockedQuestionDescriptor) => Promise<void>;
   onOpenFilePath?: (filePath: string, line?: number) => void;
   onJumpToBlock?: (blockId: string) => void;
+  onCollapsedChange?: (collapsed: boolean) => void;
 }
 
 export function DockedQuestionTray({
@@ -48,12 +49,23 @@ export function DockedQuestionTray({
   onSkip,
   onOpenFilePath,
   onJumpToBlock,
+  onCollapsedChange,
 }: DockedQuestionTrayProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [draftsByKey, setDraftsByKey] = useState<Record<string, QuestionDraftState>>({});
   const trayRef = useRef<HTMLDivElement | null>(null);
 
   const currentDraft = draftsByKey[question.key] ?? createEmptyQuestionDraft();
+
+  useEffect(() => {
+    onCollapsedChange?.(collapsed);
+  }, [collapsed, onCollapsedChange]);
+
+  useEffect(() => {
+    return () => {
+      onCollapsedChange?.(true);
+    };
+  }, [onCollapsedChange]);
 
   // Auto-expand whenever a new question appears
   useEffect(() => {

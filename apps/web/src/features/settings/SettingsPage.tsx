@@ -4,21 +4,22 @@ import {
   authApi,
   buildHostResumeCommand,
   hostsApi,
+  isWindowsOs,
   type AuditLogItem,
   type AuthUser,
   type CredentialItem,
   type HostItem,
   type PairingCodeResponse,
 } from '../../lib/api';
-import { CopyIcon, KeyIcon, RefreshIcon, StopSquareIcon, UnlockIcon } from '../../components/ui/icons';
+import { CopyIcon, KeyIcon, LogoutIcon, PlusIcon, RefreshIcon, StopSquareIcon, UnlockIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 
-const LATEST_HOST_VERSION = '0.4.18';
+const LATEST_HOST_VERSION = '0.4.19';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
-  return h.os.toLowerCase().includes('win')
+  return isWindowsOs(h.os)
     ? `$svc = Get-Service -Name 'CC-AGENT-Host' -ErrorAction SilentlyContinue; $hpids = @(Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id); $exe = (Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); if (-not $exe) { $exe = "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" }; $kids = if ($hpids.Count -gt 0) { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $hpids -contains $_.ParentProcessId } | Select-Object -ExpandProperty ProcessId) } else { @() }; if ($svc) { Stop-Service -Name 'CC-AGENT-Host' -Force -ErrorAction SilentlyContinue }; Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; foreach ($k in $kids) { taskkill /F /T /PID $k 2>$null | Out-Null }; Start-Sleep -Seconds 1; New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile $exe; if ($svc) { Start-Service -Name 'CC-AGENT-Host' } else { Start-Process $exe -ArgumentList "run" -WindowStyle Hidden }`
     : `curl -fsSL "${origin}/downloads/cc-host-darwin-${h.arch === 'arm64' ? 'arm64' : 'amd64'}" -o /usr/local/bin/cc-host && chmod +x /usr/local/bin/cc-host`;
 }
@@ -47,6 +48,7 @@ interface SettingsPageProps {
   embedded?: boolean;
   onRefreshHosts: () => Promise<void>;
   onUserUpdated: (user: AuthUser) => void;
+  onLogout?: () => void;
 }
 
 export function SettingsPage({
@@ -56,11 +58,14 @@ export function SettingsPage({
   embedded = false,
   onRefreshHosts,
   onUserUpdated,
+  onLogout,
 }: SettingsPageProps) {
   const [labelHint, setLabelHint] = useState('');
   const [pairingCode, setPairingCode] = useState<PairingCodeResponse | null>(null);
+  const [pairingOpen, setPairingOpen] = useState(() => hosts.length === 0);
   const [credentials, setCredentials] = useState<CredentialItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [auditVisibleCount, setAuditVisibleCount] = useState(8);
   const [passkeyLabel, setPasskeyLabel] = useState('');
   const [winClone, setWinClone] = useState(user.preferences.defaultCloneRootWindows);
   const [macClone, setMacClone] = useState(user.preferences.defaultCloneRootMac);
@@ -72,10 +77,12 @@ export function SettingsPage({
   const [busy, setBusy] = useState(false);
   const [stopTarget, setStopTarget] = useState<HostItem | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<HostItem | null>(null);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [auditQuery, setAuditQuery] = useState('');
   const passkeyDeleteConfirm = useKeyedConfirmArm(3500);
 
   async function loadSecurityData() {
+    if (section === 'hosts') return;
     try {
       const [credsRes, auditRes] = await Promise.all([
         authApi.listCredentials(),
@@ -89,8 +96,9 @@ export function SettingsPage({
   }
 
   useEffect(() => {
+    if (section === 'hosts') return;
     void loadSecurityData();
-  }, []);
+  }, [section]);
 
   async function handleGeneratePairingCode(e: FormEvent) {
     e.preventDefault();
@@ -280,44 +288,31 @@ export function SettingsPage({
         <Card
           title="主机配对与设备令牌"
           subtitle="宿主机主动出站 WSS 连接 Cloud，无需内网穿透或公网入站端口"
-        >
-          <form onSubmit={handleGeneratePairingCode} className="cc-inline-form-row" style={{ marginBottom: 12 }}>
-            <input
-              className="cc-input"
-              value={labelHint}
-              onChange={(e) => setLabelHint(e.target.value)}
-              placeholder="主机别名（如 Win11-PC / Mac-Dev）"
-            />
-            <Button type="submit" variant="primary" disabled={busy}>
-              生成配对码
-            </Button>
-          </form>
-
-          {pairingCode && (
-            <div style={{ display: 'grid', gap: 8, marginBottom: 14 }}>
-              <Banner tone="amber">
-                一次性配对码：<strong className="mono">{pairingCode.code}</strong>（有效期至{' '}
-                {new Date(pairingCode.expiresAt).toLocaleTimeString()}）
-              </Banner>
-              <div className="cc-code-block">{pairingCode.cliCommand}</div>
-              <div>
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={async () => {
-                    const ok = await copyTextToClipboard(pairingCode.cliCommand);
-                    setNotice(ok ? '已复制配对命令到剪贴板' : '复制失败，请长按上方命令手动选择');
-                  }}
-                >
-                  <CopyIcon size={13} /> 复制配对命令
-                </Button>
-              </div>
+          action={
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => void onRefreshHosts()}
+              >
+                <RefreshIcon size={12} /> 刷新
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={pairingOpen ? 'default' : 'primary'}
+                onClick={() => setPairingOpen((v) => !v)}
+              >
+                <PlusIcon size={12} /> {pairingOpen ? '收起配对' : '配对新主机'}
+              </Button>
             </div>
-          )}
-
+          }
+        >
           <div className="cc-host-list">
             {hosts.length === 0 ? (
-              <div style={{ color: 'var(--dim)', fontSize: 12.5 }}>尚未配对任何宿主机。</div>
+              <div style={{ color: 'var(--dim)', fontSize: 12.5 }}>尚未配对任何宿主机，请在下方生成一次性配对码。</div>
             ) : (
               hosts.map((h) => {
                 const needsUpgrade = !h.revokedAt && isHostVersionBelow(h.version, LATEST_HOST_VERSION);
@@ -345,6 +340,22 @@ export function SettingsPage({
                         .map((c) => (
                           <HarnessBadge key={c.kind} kind={c.kind} />
                         ))}
+                    </div>
+                  )}
+                  {needsUpgrade && (
+                    <div className="cc-host-upgrade-banner">
+                      <span className="cc-host-upgrade-text">
+                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        style={{ flexShrink: 0 }}
+                        onClick={() => void handleCopyUpgrade()}
+                      >
+                        <CopyIcon size={12} /> 复制一键升级命令
+                      </Button>
                     </div>
                   )}
                   {!h.revokedAt && (
@@ -406,26 +417,11 @@ export function SettingsPage({
                         type="button"
                         variant="danger"
                         size="sm"
+                        style={{ marginLeft: 'auto' }}
                         disabled={busy}
                         onClick={() => setRevokeTarget(h)}
                       >
                         吊销令牌
-                      </Button>
-                    </div>
-                  )}
-                  {needsUpgrade && (
-                    <div className="cc-host-upgrade-banner">
-                      <span className="cc-host-upgrade-text">
-                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}
-                      </span>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        style={{ flexShrink: 0 }}
-                        onClick={() => void handleCopyUpgrade()}
-                      >
-                        <CopyIcon size={12} /> 复制一键升级命令
                       </Button>
                     </div>
                   )}
@@ -440,6 +436,47 @@ export function SettingsPage({
               })
             )}
           </div>
+
+          {(pairingOpen || pairingCode || hosts.length === 0) && (
+            <div className="cc-host-pair-section" style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--hair)' }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)', marginBottom: 8 }}>
+                配对新宿主机
+              </div>
+              <form onSubmit={handleGeneratePairingCode} className="cc-inline-form-row" style={{ marginBottom: pairingCode ? 12 : 0 }}>
+                <input
+                  className="cc-input"
+                  value={labelHint}
+                  onChange={(e) => setLabelHint(e.target.value)}
+                  placeholder="主机别名（如 Win11-PC / Mac-Dev）"
+                />
+                <Button type="submit" variant="primary" disabled={busy}>
+                  生成配对码
+                </Button>
+              </form>
+
+              {pairingCode && (
+                <div style={{ display: 'grid', gap: 8 }}>
+                  <Banner tone="amber">
+                    一次性配对码：<strong className="mono">{pairingCode.code}</strong>（有效期至{' '}
+                    {new Date(pairingCode.expiresAt).toLocaleTimeString()}）
+                  </Banner>
+                  <div className="cc-code-block">{pairingCode.cliCommand}</div>
+                  <div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={async () => {
+                        const ok = await copyTextToClipboard(pairingCode.cliCommand);
+                        setNotice(ok ? '已复制配对命令到剪贴板' : '复制失败，请长按上方命令手动选择');
+                      }}
+                    >
+                      <CopyIcon size={13} /> 复制配对命令
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </Card>
 
         <Card
@@ -480,6 +517,7 @@ export function SettingsPage({
                 <input
                   className="cc-input mono"
                   type="time"
+                  disabled={!dndEnabled}
                   value={dndStart}
                   onChange={(e) => setDndStart(e.target.value)}
                 />
@@ -489,6 +527,7 @@ export function SettingsPage({
                 <input
                   className="cc-input mono"
                   type="time"
+                  disabled={!dndEnabled}
                   value={dndEnd}
                   onChange={(e) => setDndEnd(e.target.value)}
                 />
@@ -517,7 +556,7 @@ export function SettingsPage({
               onChange={(e) => setPasskeyLabel(e.target.value)}
               placeholder="新设备名称（如 iPhone Face ID）"
             />
-            <Button type="button" onClick={handleAddPasskey} disabled={busy}>
+            <Button type="button" variant="primary" onClick={handleAddPasskey} disabled={busy}>
               <KeyIcon size={14} /> 添加 Passkey
             </Button>
           </div>
@@ -586,49 +625,101 @@ export function SettingsPage({
                 aria-label="筛选审计日志"
                 placeholder="筛选操作、目标或 IP…"
                 value={auditQuery}
-                onChange={(e) => setAuditQuery(e.target.value)}
+                onChange={(e) => {
+                  setAuditQuery(e.target.value);
+                  setAuditVisibleCount(8);
+                }}
               />
             </div>
           )}
-          <div style={{ maxHeight: 320, overflowY: 'auto', display: 'grid', gap: 6 }}>
+          <div style={{ display: 'grid', gap: 6 }}>
             {filteredAuditLogs.length === 0 ? (
               <div style={{ color: 'var(--dim)', fontSize: 12 }}>
                 {auditLogs.length === 0 ? '暂无审计记录。' : '未找到匹配的审计记录。'}
               </div>
             ) : (
-              filteredAuditLogs.map((log) => (
-                <div
-                  key={log.id}
-                  style={{
-                    padding: '7px 10px',
-                    borderRadius: 6,
-                    border: '1px solid var(--hair)',
-                    background: 'var(--well)',
-                    fontSize: 12,
-                    minWidth: 0,
-                    overflowWrap: 'anywhere',
-                  }}
-                >
-                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '2px 8px' }}>
-                    <span className="mono" style={{ color: 'var(--blue)' }}>
-                      {log.action}
-                    </span>
-                    <span style={{ color: 'var(--quiet)', fontSize: 11 }}>
-                      {new Date(log.createdAt).toLocaleString()}
-                    </span>
+              <>
+                {filteredAuditLogs.slice(0, auditVisibleCount).map((log) => (
+                  <div
+                    key={log.id}
+                    style={{
+                      padding: '7px 10px',
+                      borderRadius: 6,
+                      border: '1px solid var(--hair)',
+                      background: 'var(--well)',
+                      fontSize: 12,
+                      minWidth: 0,
+                      overflowWrap: 'anywhere',
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '2px 8px' }}>
+                      <span className="mono" style={{ color: 'var(--blue)' }}>
+                        {log.action}
+                      </span>
+                      <span style={{ color: 'var(--quiet)', fontSize: 11 }}>
+                        {new Date(log.createdAt).toLocaleString()}
+                      </span>
+                    </div>
+                    <div style={{ color: 'var(--dim)', fontSize: 11.5, marginTop: 2 }}>
+                      actor={log.actor} · target={log.targetType}
+                      {log.targetId ? `/${log.targetId.slice(0, 12)}` : ''} · ip={log.ip || '—'}
+                    </div>
                   </div>
-                  <div style={{ color: 'var(--dim)', fontSize: 11.5, marginTop: 2 }}>
-                    actor={log.actor} · target={log.targetType}
-                    {log.targetId ? `/${log.targetId.slice(0, 12)}` : ''} · ip={log.ip || '—'}
+                ))}
+                {filteredAuditLogs.length > auditVisibleCount && (
+                  <div style={{ display: 'flex', justifyContent: 'center', marginTop: 4 }}>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setAuditVisibleCount((c) => c + 12)}
+                    >
+                      显示更多（剩余 {filteredAuditLogs.length - auditVisibleCount} 条）
+                    </Button>
                   </div>
-                </div>
-              ))
+                )}
+              </>
             )}
           </div>
         </Card>
+
+        {onLogout && (
+          <Card
+            title="当前登录会话"
+            subtitle={`已登录账户：${user.displayName || user.username}（@${user.username}）`}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                退出后需重新使用 Passkey 或 TOTP 验证码登录。
+              </span>
+              <Button
+                type="button"
+                variant="danger"
+                size="sm"
+                onClick={() => setLogoutConfirmOpen(true)}
+              >
+                <LogoutIcon size={13} /> 退出登录
+              </Button>
+            </div>
+          </Card>
+        )}
         </>
         )}
       </div>
+      {showSecuritySection && onLogout && (
+        <ConfirmModal
+          open={logoutConfirmOpen}
+          title="退出当前登录"
+          description="确定要退出当前设备的 CC-AGENT 登录状态吗？运行中的宿主机任务不受影响。"
+          confirmLabel="确认退出登录"
+          danger
+          onCancel={() => setLogoutConfirmOpen(false)}
+          onConfirm={() => {
+            setLogoutConfirmOpen(false);
+            onLogout();
+          }}
+        />
+      )}
       {showHostsSection && (
       <>
       <ConfirmModal

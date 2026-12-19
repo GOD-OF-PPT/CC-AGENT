@@ -5,7 +5,25 @@ import {
   attachTouchScrollGuard,
   isFinePointerDevice,
   useBackDismiss,
+  useIsMobileTouch,
 } from '../../lib/mobileTouch';
+
+function isApplePlatform(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  const plat = `${navigator.platform || ''} ${navigator.userAgent || ''}`.toLowerCase();
+  return /mac|iphone|ipad|ipod/.test(plat);
+}
+
+function formatShortcutKeyForOs(key: string, apple: boolean): string {
+  if (apple) return key;
+  return key
+    .replace(/⌘/g, 'Ctrl+')
+    .replace(/⌥/g, 'Alt+')
+    .replace(/⌃/g, 'Ctrl+')
+    .replace(/⇧/g, 'Shift+')
+    .replace(/\+\+/g, '+')
+    .replace(/\+$/, '');
+}
 
 export interface ShortcutItem {
   keys: string[];
@@ -89,6 +107,8 @@ export interface ShortcutsHelpModalProps {
 
 export function ShortcutsHelpModal({ open, onClose }: ShortcutsHelpModalProps) {
   const [query, setQuery] = useState('');
+  const isMobileTouch = useIsMobileTouch();
+  const isApple = useMemo(() => isApplePlatform(), []);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
@@ -123,19 +143,24 @@ export function ShortcutsHelpModal({ open, onClose }: ShortcutsHelpModalProps) {
   }, [open, onClose]);
 
   const filteredGroups = useMemo(() => {
+    const ordered = isMobileTouch
+      ? [...SHORTCUT_GROUPS].sort((a, b) => (a.id === 'composer' ? -1 : b.id === 'composer' ? 1 : 0))
+      : SHORTCUT_GROUPS;
     const q = query.trim().toLowerCase();
-    if (!q) return SHORTCUT_GROUPS;
-    return SHORTCUT_GROUPS.map((grp) => ({
-      ...grp,
-      items: grp.items.filter(
-        (it) =>
-          it.label.toLowerCase().includes(q) ||
-          (it.note && it.note.toLowerCase().includes(q)) ||
-          it.keys.some((k) => k.toLowerCase().includes(q)) ||
-          grp.title.toLowerCase().includes(q),
-      ),
-    })).filter((grp) => grp.items.length > 0);
-  }, [query]);
+    if (!q) return ordered;
+    return ordered
+      .map((grp) => ({
+        ...grp,
+        items: grp.items.filter(
+          (it) =>
+            it.label.toLowerCase().includes(q) ||
+            (it.note && it.note.toLowerCase().includes(q)) ||
+            it.keys.some((k) => k.toLowerCase().includes(q) || formatShortcutKeyForOs(k, isApple).toLowerCase().includes(q)) ||
+            grp.title.toLowerCase().includes(q),
+        ),
+      }))
+      .filter((grp) => grp.items.length > 0);
+  }, [query, isMobileTouch, isApple]);
 
   if (!open) return null;
 
@@ -145,7 +170,7 @@ export function ShortcutsHelpModal({ open, onClose }: ShortcutsHelpModalProps) {
       role="dialog"
       aria-modal="true"
       aria-label="快捷键与交互速查表"
-      className="v3-modal-backdrop"
+      className="v3-modal-backdrop v3-shortcuts-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -155,7 +180,7 @@ export function ShortcutsHelpModal({ open, onClose }: ShortcutsHelpModalProps) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <CommandIcon size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
             <strong style={{ fontSize: 14, color: 'var(--ink)' }}>快捷键与交互速查表</strong>
-            <span className="v3-kbd">⌘/</span>
+            <span className="v3-kbd">{formatShortcutKeyForOs('⌘/', isApple)}</span>
           </div>
           <button
             type="button"
@@ -209,7 +234,7 @@ export function ShortcutsHelpModal({ open, onClose }: ShortcutsHelpModalProps) {
                         <div className="v3-shortcut-keys">
                           {item.keys.map((k, idx) => (
                             <span key={`${k}-${idx}`} className="v3-kbd">
-                              {k}
+                              {formatShortcutKeyForOs(k, isApple)}
                             </span>
                           ))}
                         </div>

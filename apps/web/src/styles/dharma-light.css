@@ -79,8 +79,8 @@
     rgba(214, 174, 102, 0.08) 48%,
     transparent 74%
   );
-  --dharma-buddha-opacity: 0.30;
-  --dharma-buddha-opacity-hero: 0.42;
+  --dharma-buddha-opacity: 0.16;
+  --dharma-buddha-opacity-hero: 0.34;
   --dharma-buddha-filter: sepia(0.08) saturate(1.06);
 
   /* Dunhuang Mineral Secondary Palette */
@@ -192,8 +192,8 @@
     rgba(204, 213, 206, 0.24) 0%,
     transparent 72%
   );
-  --dharma-buddha-opacity: 0.27;
-  --dharma-buddha-opacity-hero: 0.38;
+  --dharma-buddha-opacity: 0.15;
+  --dharma-buddha-opacity-hero: 0.32;
   --dharma-buddha-filter: contrast(1.04);
 
   --blue: #3a6661;
@@ -359,7 +359,7 @@
   box-shadow: 0 1px 0 rgba(255, 254, 249, 0.72);
 }
 
-:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .v3-timeline-wrap,
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .v3-timeline-area,
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .cc-new-hero,
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-center-pane > .cc-feed {
   position: relative;
@@ -436,7 +436,7 @@
   opacity: 0.72;
 }
 
-:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-code-block,
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-codewrap,
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-code-block {
   background: var(--well);
   border-color: var(--line-strong);
@@ -586,6 +586,9 @@
 .dharma-muyu-root.is-tight-corner:not(.is-collapsed) {
   right: calc(8px - var(--dharma-drag-x, 0px));
   bottom: calc(4px - var(--dharma-drag-y, 0px));
+}
+
+.dharma-muyu-root.is-tight-corner:not(.is-collapsed) .dharma-muyu-stage-art {
   transform: scale(0.84);
   transform-origin: bottom right;
 }
@@ -607,11 +610,15 @@
 
 .dharma-muyu-root.is-reader-open {
   z-index: 56;
+  transform: none !important;
 }
 
 .dharma-muyu-root.is-lifted {
   right: calc(8px - var(--dharma-drag-x, 0px));
   bottom: calc(var(--dharma-composer-h, 124px) - 5px - var(--dharma-drag-y, 0px));
+}
+
+.dharma-muyu-root.is-lifted .dharma-muyu-stage-art {
   transform: scale(0.74);
   transform-origin: bottom right;
 }
@@ -1398,8 +1405,7 @@
   }
 
   .dharma-corner-orn {
-    width: 12px;
-    height: 12px;
+    display: none;
   }
 
   .dharma-corner-orn.tl { top: 6px; left: 6px; }

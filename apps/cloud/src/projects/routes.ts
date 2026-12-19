@@ -38,6 +38,7 @@ const createProjectSchema = z.object({
   githubRepo: z.string().max(200).optional(),
   defaultBranch: z.string().min(1).max(120).default('main'),
   safeCommands: z.array(z.string().min(1).max(200)).default([]),
+  deployCommand: z.string().max(1000).nullable().optional(),
   maxConcurrentTasks: z.number().int().min(1).max(100).nullable().optional(),
 });
 
@@ -46,6 +47,7 @@ const patchProjectSchema = z.object({
   githubRepo: z.string().max(200).nullable().optional(),
   defaultBranch: z.string().min(1).max(120).optional(),
   safeCommands: z.array(z.string().min(1).max(200)).optional(),
+  deployCommand: z.string().max(1000).nullable().optional(),
   maxConcurrentTasks: z.number().int().min(1).max(100).nullable().optional(),
 });
 
@@ -72,6 +74,7 @@ export function createProjectRoutes(
         githubRepo: p.githubRepo,
         defaultBranch: p.defaultBranch,
         safeCommands: p.safeCommandsJson,
+        deployCommand: p.deployCommand ?? null,
         maxConcurrentTasks: p.maxConcurrentTasks ?? null,
         createdAt: p.createdAt instanceof Date ? p.createdAt.toISOString() : String(p.createdAt),
       })),
@@ -146,6 +149,7 @@ export function createProjectRoutes(
       githubRepo: parsed.data.githubRepo ?? null,
       defaultBranch: parsed.data.defaultBranch,
       safeCommandsJson: parsed.data.safeCommands,
+      deployCommand: parsed.data.deployCommand?.trim() || null,
       maxConcurrentTasks: parsed.data.maxConcurrentTasks ?? null,
     });
 
@@ -192,6 +196,9 @@ export function createProjectRoutes(
     if (parsed.data.githubRepo !== undefined) updates.githubRepo = parsed.data.githubRepo;
     if (parsed.data.defaultBranch !== undefined) updates.defaultBranch = parsed.data.defaultBranch;
     if (parsed.data.safeCommands !== undefined) updates.safeCommandsJson = parsed.data.safeCommands;
+    if (parsed.data.deployCommand !== undefined) {
+      updates.deployCommand = parsed.data.deployCommand?.trim() || null;
+    }
     if (parsed.data.maxConcurrentTasks !== undefined) updates.maxConcurrentTasks = parsed.data.maxConcurrentTasks;
 
     if (Object.keys(updates).length > 0) {

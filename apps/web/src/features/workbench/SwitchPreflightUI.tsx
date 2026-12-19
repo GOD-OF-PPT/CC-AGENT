@@ -1,6 +1,8 @@
+import { useEffect, useRef } from 'react';
 import type { HarnessKind } from '@cc-agent/protocol';
 import { AlertCircleIcon, ArrowRightIcon, CheckIcon, CloseIcon } from '../../components/ui/icons';
 import type { SwitchPreflightResponse, SwitchRecommendedAlternativeItem } from '../../lib/api';
+import { attachBackdropTouchLock, attachTouchScrollGuard, useBackDismiss } from '../../lib/mobileTouch';
 
 const HARNESS_DISPLAY_LABELS: Record<HarnessKind, string> = {
   codex: 'Codex',
@@ -91,9 +93,9 @@ export function StagedSwitchBanner({
               padding: '4px 8px',
               borderRadius: '8px',
               fontSize: '12px',
-              color: 'var(--danger, #b42318)',
-              background: 'color-mix(in srgb, var(--danger, #b42318) 10%, transparent)',
-              border: '1px solid color-mix(in srgb, var(--danger, #b42318) 28%, transparent)',
+              color: 'var(--red)',
+              background: 'var(--redwash)',
+              border: '1px solid color-mix(in srgb, var(--red) 32%, transparent)',
             }}
           >
             <AlertCircleIcon size={12} />
@@ -172,128 +174,155 @@ export function SwitchPreflightModal({
   const targetLabel = HARNESS_DISPLAY_LABELS[preflight.targetHarness] ?? preflight.targetHarness;
   const hasDirectoryConflict = preflight.warnings.some((w) => w.kind === 'directory_occupied');
   const effectiveActionLabel = hasDirectoryConflict ? '中断占用会话并继续' : actionLabel;
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+
+  useBackDismiss(true, () => {
+    if (!busy) onClose();
+  }, 'switch-preflight-modal');
+
+  useEffect(() => {
+    const d1 = backdropRef.current ? attachBackdropTouchLock(backdropRef.current) : undefined;
+    const d2 = cardRef.current
+      ? attachTouchScrollGuard(cardRef.current, { verticalScrollSelectors: ['.v3-switch-preflight-body'] })
+      : undefined;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!busy) onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      d1?.();
+      d2?.();
+    };
+  }, [busy, onClose]);
 
   return (
     <div
-      className="cc-modal-backdrop"
+      ref={backdropRef}
+      className="v3-modal-backdrop v3-switch-preflight-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label="跨平台切换能力预检"
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 80,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        background: 'var(--scrim)',
-        padding: '16px',
+      style={{ zIndex: 136 }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
       <div
-        className="cc-modal-card"
+        ref={cardRef}
+        className="v3-modal-card v3-switch-preflight-card"
         style={{
           width: '100%',
           maxWidth: '500px',
-          borderRadius: '14px',
-          background: 'var(--surface)',
-          border: '1px solid var(--line-strong)',
-          boxShadow: 'var(--shadow-floating)',
-          padding: '16px 18px',
-          color: 'var(--ink)',
+          maxHeight: 'calc(var(--vvh, 100dvh) - 32px)',
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
         }}
       >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            marginBottom: '10px',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '14px' }}>
+        <div className="v3-modal-head">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '14px', minWidth: 0 }}>
             <AlertCircleIcon size={16} />
             <span>切换至 {targetLabel} 前的环境预检</span>
           </div>
           <button
             type="button"
-            className="cc-icon-btn"
+            className="v3-modal-close-btn"
             aria-label="关闭"
             title="关闭"
+            disabled={busy}
             onClick={onClose}
           >
             <CloseIcon size={15} />
           </button>
         </div>
 
-        {(preflight.autoBridgeMcps.length > 0 ||
-          preflight.autoBridgeSkills.length > 0 ||
-          preflight.ruleFilesToAnchor.length > 0) && (
+        <div className="v3-switch-preflight-body" style={{ padding: '14px 16px', overflowY: 'auto', flex: '1 1 auto', minHeight: 0 }}>
+          {(preflight.autoBridgeMcps.length > 0 ||
+            preflight.autoBridgeSkills.length > 0 ||
+            preflight.ruleFilesToAnchor.length > 0) && (
+            <div
+              style={{
+                padding: '8px 10px',
+                borderRadius: '8px',
+                background: 'var(--greenwash)',
+                border: '1px solid color-mix(in srgb, var(--green) 26%, transparent)',
+                marginBottom: '10px',
+                fontSize: '12px',
+              }}
+            >
+              <div style={{ fontWeight: 600, marginBottom: '4px' }}>以下能力已自动准备随会话零污染桥接：</div>
+              {preflight.autoBridgeMcps.length > 0 && (
+                <div>• MCP Server：{preflight.autoBridgeMcps.join('、')}</div>
+              )}
+              {preflight.autoBridgeSkills.length > 0 && (
+                <div>• Skill 镜像：{preflight.autoBridgeSkills.join('、')}</div>
+              )}
+              {preflight.ruleFilesToAnchor.length > 0 && (
+                <div>• 规范锚点：{preflight.ruleFilesToAnchor.join('、')}</div>
+              )}
+            </div>
+          )}
+
           <div
             style={{
-              padding: '8px 10px',
+              padding: '10px',
               borderRadius: '8px',
-              background: 'var(--greenwash)',
-              border: '1px solid color-mix(in srgb, var(--green) 26%, transparent)',
-              marginBottom: '10px',
+              background: 'var(--amberwash)',
+              border: '1px solid var(--amberline)',
+              marginBottom: '12px',
               fontSize: '12px',
             }}
           >
-            <div style={{ fontWeight: 600, marginBottom: '4px' }}>以下能力已自动准备随会话零污染桥接：</div>
-            {preflight.autoBridgeMcps.length > 0 && (
-              <div>• MCP Server：{preflight.autoBridgeMcps.join('、')}</div>
-            )}
-            {preflight.autoBridgeSkills.length > 0 && (
-              <div>• Skill 镜像：{preflight.autoBridgeSkills.join('、')}</div>
-            )}
-            {preflight.ruleFilesToAnchor.length > 0 && (
-              <div>• 规范锚点：{preflight.ruleFilesToAnchor.join('、')}</div>
-            )}
+            <div style={{ fontWeight: 600, marginBottom: '6px' }}>发现 {preflight.warnings.length} 项无法自动迁移的环境差异：</div>
+            <ul style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px' }}>
+              {preflight.warnings.map((w, i) => (
+                <li key={`${w.kind}-${w.name}-${i}`}>{w.message}</li>
+              ))}
+            </ul>
           </div>
-        )}
+
+          {preflight.recommendedAlternatives.some((a) => a.compatible && a.harness !== preflight.targetHarness) && (
+            <div style={{ marginBottom: '4px', fontSize: '12px' }}>
+              <div style={{ opacity: 0.78, marginBottom: '6px' }}>同宿主机完全兼容的替代引擎：</div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                {preflight.recommendedAlternatives
+                  .filter((a) => a.compatible && a.harness !== preflight.targetHarness)
+                  .slice(0, 3)
+                  .map((alt) => (
+                    <button
+                      key={alt.harness}
+                      type="button"
+                      className="cc-mini-btn"
+                      disabled={busy}
+                      onClick={() => onSelectAlternative(alt)}
+                    >
+                      改选 {HARNESS_DISPLAY_LABELS[alt.harness] ?? alt.harness}
+                      {alt.remainingPercent !== null ? ` (${alt.remainingPercent}%)` : ''}
+                    </button>
+                  ))}
+              </div>
+            </div>
+          )}
+        </div>
 
         <div
           style={{
-            padding: '10px',
-            borderRadius: '8px',
-            background: 'var(--amberwash)',
-            border: '1px solid var(--amberline)',
-            marginBottom: '12px',
-            fontSize: '12px',
+            display: 'flex',
+            flexWrap: 'wrap',
+            justifyContent: 'flex-end',
+            gap: '8px',
+            padding: '12px 16px max(12px, env(safe-area-inset-bottom, 12px))',
+            borderTop: '1px solid var(--hair)',
+            flexShrink: 0,
+            background: 'var(--surface)',
           }}
         >
-          <div style={{ fontWeight: 600, marginBottom: '6px' }}>发现 {preflight.warnings.length} 项无法自动迁移的环境差异：</div>
-          <ul style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px' }}>
-            {preflight.warnings.map((w, i) => (
-              <li key={`${w.kind}-${w.name}-${i}`}>{w.message}</li>
-            ))}
-          </ul>
-        </div>
-
-        {preflight.recommendedAlternatives.some((a) => a.compatible && a.harness !== preflight.targetHarness) && (
-          <div style={{ marginBottom: '14px', fontSize: '12px' }}>
-            <div style={{ opacity: 0.78, marginBottom: '6px' }}>同宿主机完全兼容的替代引擎：</div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-              {preflight.recommendedAlternatives
-                .filter((a) => a.compatible && a.harness !== preflight.targetHarness)
-                .slice(0, 3)
-                .map((alt) => (
-                  <button
-                    key={alt.harness}
-                    type="button"
-                    className="cc-mini-btn"
-                    disabled={busy}
-                    onClick={() => onSelectAlternative(alt)}
-                  >
-                    改选 {HARNESS_DISPLAY_LABELS[alt.harness] ?? alt.harness}
-                    {alt.remainingPercent !== null ? ` (${alt.remainingPercent}%)` : ''}
-                  </button>
-                ))}
-            </div>
-          </div>
-        )}
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: '8px' }}>
           <button type="button" className="cc-mini-btn" disabled={busy} onClick={onClose}>
             取消
           </button>

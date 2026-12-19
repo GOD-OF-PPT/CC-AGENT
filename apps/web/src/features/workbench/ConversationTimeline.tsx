@@ -28,6 +28,7 @@ import { Badge, HarnessBadge } from '../../components/ui/primitives';
 import {
   tasksApi,
   type ComposerChipItem,
+  type CrossSessionEventMeta,
   type ExternalPreviewMessage,
   type LazyEventDetailResponse,
   type TaskDetailResponse,
@@ -117,6 +118,7 @@ export type TimelineBlock =
       turnDuration?: string;
       isDelegated?: boolean;
       isSteer?: boolean;
+      crossSession?: CrossSessionEventMeta;
       chips?: ComposerChipItem[];
       images?: Array<{ mimeType: string; dataUrl: string }>;
       attachments?: SavedEventAttachment[];
@@ -793,13 +795,18 @@ export function buildTimelineBlocks(params: {
         const evAtts = Array.isArray(p.attachments)
           ? (p.attachments as SavedEventAttachment[])
           : undefined;
+        const crossMeta =
+          p.crossSession && typeof p.crossSession === 'object'
+            ? (p.crossSession as CrossSessionEventMeta)
+            : undefined;
         const last = raw[raw.length - 1];
         if (
           role === 'assistant' &&
           p.delta &&
           last &&
           last.type === 'message' &&
-          last.role === 'assistant'
+          last.role === 'assistant' &&
+          !crossMeta
         ) {
           last.text += text;
           if (ev.createdAt) last.timestamp = ev.createdAt;
@@ -813,6 +820,7 @@ export function buildTimelineBlocks(params: {
             harness: role === 'assistant' ? params.harness : undefined,
             model: role === 'assistant' ? params.model : undefined,
             isSteer: role === 'user' ? Boolean(p.steer) : undefined,
+            ...(crossMeta ? { crossSession: crossMeta } : {}),
             chips: role === 'user' && Array.isArray(p.chips) ? (p.chips as ComposerChipItem[]) : undefined,
             attachments: evAtts,
           });
@@ -1893,6 +1901,81 @@ export interface ConversationTimelineProps {
   feedEndRef?: RefObject<HTMLDivElement | null>;
 }
 
+function CrossSessionBanner({
+  meta,
+  currentTaskId,
+  onSelectThread,
+}: {
+  meta: CrossSessionEventMeta;
+  currentTaskId?: string | null;
+  onSelectThread?: (taskId: string) => void;
+}) {
+  const roundLabel = `R${meta.roundNo}${meta.maxRounds ? `/${meta.maxRounds}` : ''}`;
+  const kindTitle =
+    meta.kind === 'acceptance_request'
+      ? `⇄ 跨会话移交验收请求 · ${roundLabel}`
+      : meta.kind === 'verdict_approved'
+        ? `✓ 跨会话验收通过并完成处置 · ${roundLabel}`
+        : meta.kind === 'verdict_changes_requested'
+          ? `↩ 跨会话验收驳回返工 · ${roundLabel}`
+          : meta.kind === 'verdict_escalated'
+            ? `⚠ 跨会话验收升级裁决 · ${roundLabel}`
+            : '⇄ 跨会话协作消息';
+
+  const peerTaskId =
+    meta.fromTaskId && meta.fromTaskId !== currentTaskId
+      ? meta.fromTaskId
+      : meta.toTaskId && meta.toTaskId !== currentTaskId
+        ? meta.toTaskId
+        : null;
+  const peerTitle =
+    peerTaskId === meta.fromTaskId
+      ? meta.fromTitle || meta.fromTaskId
+      : peerTaskId === meta.toTaskId
+        ? meta.toTitle || meta.toTaskId
+        : null;
+
+  const disp =
+    meta.disposalResult && typeof meta.disposalResult === 'object' ? meta.disposalResult : null;
+  const mergedHead = typeof disp?.mergedHead === 'string' ? disp.mergedHead : null;
+  const pushed = disp?.pushed === true;
+  const deployed = disp?.deployed === true;
+  const prUrl = typeof disp?.url === 'string' ? disp.url : null;
+
+  return (
+    <div className={`v3-cross-session-banner kind-${meta.kind}`}>
+      <div className="v3-cross-session-banner-main">
+        <span className="v3-cross-session-kind">{kindTitle}</span>
+        {meta.disposalPolicy && (
+          <span className="v3-cross-session-pill mono">{meta.disposalPolicy}</span>
+        )}
+        {mergedHead && <span className="v3-cross-session-pill mono">merged {mergedHead}</span>}
+        {pushed && <span className="v3-cross-session-pill">已推送远端</span>}
+        {deployed && <span className="v3-cross-session-pill">已触发部署</span>}
+        {prUrl && (
+          <a
+            href={prUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="v3-cross-session-pill mono"
+          >
+            PR ↗
+          </a>
+        )}
+      </div>
+      {peerTaskId && onSelectThread && (
+        <button
+          type="button"
+          className="v3-handoff-peer-link"
+          onClick={() => onSelectThread(peerTaskId)}
+        >
+          <span>跳转至「{peerTitle}」→</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function ConversationTimeline({
   blocks,
   viewMode,
@@ -2644,7 +2727,13 @@ export function ConversationTimeline({
               const dayTime = formatDayAwareTime(block.timestamp);
 
               if (block.role === 'user') {
-                if (block.isDelegated && !block.chips?.length && !block.images?.length && !block.attachments?.length) {
+                if (
+                  block.isDelegated &&
+                  !block.crossSession &&
+                  !block.chips?.length &&
+                  !block.images?.length &&
+                  !block.attachments?.length
+                ) {
                   return (
                     <DelegatedUserBlock
                       blockId={block.id}
@@ -2662,14 +2751,21 @@ export function ConversationTimeline({
                 const userActionsRevealed = tappedActionBlockId === block.id;
                 return (
                   <div
-                    className={`v3-msg-user-wrap ${block.isDelegated ? 'delegated' : ''} ${userActionsRevealed ? 'is-tap-revealed' : ''}`}
+                    className={`v3-msg-user-wrap ${block.isDelegated ? 'delegated' : ''} ${block.crossSession ? 'is-cross-session' : ''} ${userActionsRevealed ? 'is-tap-revealed' : ''}`}
                     onClick={(e) => handleToggleMobileMessageActions(block.id, e.target)}
                   >
                     <article
                       data-block-id={block.id}
-                      className={`v3-msg-user ${block.isDelegated ? 'delegated' : ''}`}
+                      className={`v3-msg-user ${block.isDelegated ? 'delegated' : ''} ${block.crossSession ? 'is-cross-session' : ''}`}
                     >
-                      {(block.isDelegated || block.isSteer) && (
+                      {block.crossSession && (
+                        <CrossSessionBanner
+                          meta={block.crossSession}
+                          currentTaskId={taskId}
+                          onSelectThread={onSelectThread}
+                        />
+                      )}
+                      {(block.isDelegated || block.isSteer) && !block.crossSession && (
                         <div className="v3-msg-meta">
                           {block.isDelegated && <span className="v3-msg-author">主控委托</span>}
                           {block.isDelegated && <span className="v3-origin-tag">Subagent</span>}
@@ -2853,9 +2949,16 @@ export function ConversationTimeline({
               return (
                 <article
                   data-block-id={block.id}
-                  className={`v3-msg-assistant ${isCommentary ? 'is-commentary' : ''} ${assistantActionsRevealed ? 'is-tap-revealed' : ''}`}
+                  className={`v3-msg-assistant ${isCommentary ? 'is-commentary' : ''} ${block.crossSession ? 'is-cross-session' : ''} ${assistantActionsRevealed ? 'is-tap-revealed' : ''}`}
                   onClick={(e) => handleToggleMobileMessageActions(block.id, e.target)}
                 >
+                  {block.crossSession && (
+                    <CrossSessionBanner
+                      meta={block.crossSession}
+                      currentTaskId={taskId}
+                      onSelectThread={onSelectThread}
+                    />
+                  )}
                   {block.modelSwitchedFrom && (
                     <div className="v3-model-switch-pill">
                       <span>模型已切换</span>

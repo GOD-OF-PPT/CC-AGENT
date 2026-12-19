@@ -280,13 +280,7 @@ export function ContextUsageRing({
                 disabled={busy}
                 onClick={() => {
                   setOpen(false);
-                  if (
-                    window.confirm(
-                      '确认执行 /compact？将生成 Portable Handoff 摘要并开启压缩后的新上下文。',
-                    )
-                  ) {
-                    onCompact();
-                  }
+                  onCompact();
                 }}
               >
                 执行 /compact

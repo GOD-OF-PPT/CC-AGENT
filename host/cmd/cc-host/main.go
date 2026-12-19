@@ -40,7 +40,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.4.18"
+const HostVersion = "0.4.19"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -67,6 +67,8 @@ var HostCapabilities = []string{
 	"host.stop",
 	"capabilities.inspect",
 	"git.workspace.snapshot",
+	"git.worktree.push_deploy",
+	"git.worktree.verify",
 }
 
 func main() {
@@ -418,6 +420,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 				protocol.WSFrameTypeGitWorktreeSearchFiles,
 				protocol.WSFrameTypeGitWorktreeReadFile,
 				protocol.WSFrameTypeGitWorktreeFinish,
+				protocol.WSFrameTypeGitWorktreeVerify,
 				protocol.WSFrameTypeGitWriteHandoff,
 				protocol.WSFrameTypeGitArtifactRead,
 				protocol.WSFrameTypeGitArtifactWrite,
@@ -766,8 +769,28 @@ func handleGitCommand(client *transport.Client, hostID string, frame protocol.WS
 			sendResp(false, nil, err)
 			return
 		}
-		res, err := gitops.FinishWorktree(cmd.RepoPath, cmd.WorktreePath, cmd.BranchName, cmd.BaseBranch, cmd.Action, cmd.CommitMessage)
+		res, err := gitops.FinishWorktreeWithOptions(gitops.FinishWorktreeOptions{
+			RepoPath:      cmd.RepoPath,
+			WorktreePath:  cmd.WorktreePath,
+			BranchName:    cmd.BranchName,
+			BaseBranch:    cmd.BaseBranch,
+			Action:        cmd.Action,
+			CommitMessage: cmd.CommitMessage,
+			Push:          cmd.Push,
+			DeployCommand: cmd.DeployCommand,
+		})
 		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitWorktreeVerify:
+		go func() {
+			var cmd protocol.WorktreeVerifyCommand
+			if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+				sendResp(false, nil, err)
+				return
+			}
+			res, err := gitops.VerifyWorktreeCommand(cmd.WorktreePath, cmd.Command, cmd.SafeCommands, int(cmd.TimeoutSeconds))
+			sendResp(err == nil, res, err)
+		}()
 
 	case protocol.WSFrameTypeGitWriteHandoff:
 		var cmd protocol.WriteHandoffCommand

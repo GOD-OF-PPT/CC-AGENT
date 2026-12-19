@@ -210,6 +210,7 @@ const (
 	WSFrameTypeGitWorktreeSearchFiles WSFrameType = "git.worktree.search_files"
 	WSFrameTypeGitWorktreeReadFile WSFrameType = "git.worktree.read_file"
 	WSFrameTypeGitWorktreeFinish WSFrameType = "git.worktree.finish"
+	WSFrameTypeGitWorktreeVerify WSFrameType = "git.worktree.verify"
 	WSFrameTypeGitWriteHandoff WSFrameType = "git.write_handoff"
 	WSFrameTypeGitArtifactRead WSFrameType = "git.artifact.read"
 	WSFrameTypeGitArtifactWrite WSFrameType = "git.artifact.write"
@@ -288,6 +289,7 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeGitWorktreeSearchFiles,
 	WSFrameTypeGitWorktreeReadFile,
 	WSFrameTypeGitWorktreeFinish,
+	WSFrameTypeGitWorktreeVerify,
 	WSFrameTypeGitWriteHandoff,
 	WSFrameTypeGitArtifactRead,
 	WSFrameTypeGitArtifactWrite,
@@ -521,7 +523,7 @@ type WorktreeReadFileCommand struct {
 	RelPath string `json:"relPath"`
 }
 
-// WorktreeFinishCommand: Commit, merge to baseBranch, or discard and clean up a task worktree.
+// WorktreeFinishCommand: Commit, merge to baseBranch, optionally push to origin and run deploy command, or discard and clean up a task worktree.
 type WorktreeFinishCommand struct {
 	RepoPath string `json:"repoPath"`
 	WorktreePath string `json:"worktreePath"`
@@ -529,6 +531,16 @@ type WorktreeFinishCommand struct {
 	BaseBranch string `json:"baseBranch"`
 	Action string `json:"action"`
 	CommitMessage string `json:"commitMessage,omitempty"`
+	Push bool `json:"push,omitempty"`
+	DeployCommand string `json:"deployCommand,omitempty"`
+}
+
+// WorktreeVerifyCommand: Execute a non-destructive acceptance verification command (e.g. unit tests, typecheck, lint) inside a target task worktree.
+type WorktreeVerifyCommand struct {
+	WorktreePath string `json:"worktreePath"`
+	Command string `json:"command"`
+	SafeCommands []string `json:"safeCommands,omitempty"`
+	TimeoutSeconds int64 `json:"timeoutSeconds,omitempty"`
 }
 
 // WriteHandoffCommand: Write .agents/task/handoff.md into a worktree before cross-executor switch.

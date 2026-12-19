@@ -30,7 +30,24 @@ export function formatPromptWithChips(
       const target = ch.value || ch.label.replace(/^@/, '');
       contextLines.push(`- 引用目录: \`${target}\``);
     } else if (ch.kind === 'thread') {
-      contextLines.push(`- 关联会话: ${ch.label}${ch.snippet ? ` — ${ch.snippet}` : ''}`);
+      const tid = (ch.value || '').trim();
+      if (ch.snippet === 'handoff:accept') {
+        const targetDesc =
+          !tid || tid === 'auto'
+            ? '自动新建独立交叉模型验收会话'
+            : `「${ch.label}」 (taskId: \`${tid}\`)`;
+        contextLines.push(
+          `- 完工移交验收目标: ${targetDesc}（本轮完成后将自动移交独立验收，通过即提交合并推送部署，最多 5 轮自动返工）`,
+        );
+      } else {
+        const idSuffix = tid && tid !== ch.label ? ` (taskId: \`${tid}\`)` : '';
+        contextLines.push(
+          `- 关联会话: 「${ch.label}」${idSuffix}${ch.snippet ? ` — ${ch.snippet}` : ''}` +
+            (tid
+              ? '（可通过 cc_agent MCP 工具 read_task_context / send_session_message / request_task_acceptance 与该会话通信或移交验收）'
+              : ''),
+        );
+      }
     } else if (ch.kind === 'reply') {
       const body = (ch.snippet || ch.value || ch.label).trim();
       contextLines.push(`> 回复此前消息：\n> ${body.replace(/\r?\n/g, '\n> ')}`);

@@ -63,8 +63,14 @@ export function CodexQuotaInfoButton({
       const trigger = triggerRef.current;
       if (!trigger) return;
       const rect = trigger.getBoundingClientRect();
+      // Auto-close if trigger scrolled completely out of viewport
+      if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
+        setOpen(false);
+        return;
+      }
       const popWidth = Math.min(368, window.innerWidth - 24);
-      const estHeight = popoverRef.current?.getBoundingClientRect().height || 360;
+      const measuredHeight = popoverRef.current?.getBoundingClientRect().height ?? 0;
+      const estHeight = measuredHeight > 40 ? measuredHeight : 360;
 
       let left = rect.left;
       if (left + popWidth > window.innerWidth - 12) {
@@ -90,9 +96,11 @@ export function CodexQuotaInfoButton({
     };
 
     updatePosition();
+    const rafId = window.requestAnimationFrame(updatePosition);
     window.addEventListener('resize', updatePosition);
     window.addEventListener('scroll', updatePosition, true);
     return () => {
+      window.cancelAnimationFrame(rafId);
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
     };
@@ -324,20 +332,8 @@ export function CodexQuotaInfoButton({
               <span>
                 {isLegacyHost
                   ? `当前主机${hostName ? ` ${hostName}` : ''} 运行旧版 cc-host (v${hostVersion})，不支持采集订阅邮箱、重置卡及自定义通道识别；升级至 v0.3.9+ 后自动生效。`
-                  : '尚未通过宿主机 Codex RPC 采集重置卡与邮箱；点击刷新获取最新账户状态。'}
+                  : '尚未通过宿主机 Codex RPC 采集重置卡与邮箱；点击底部「刷新」即可重新采集最新账户状态。'}
               </span>
-              {onRefresh && (
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                  disabled={refreshing}
-                  onClick={() => void onRefresh()}
-                >
-                  <RefreshIcon size={11} className={refreshing ? 'v3-spin-icon' : ''} />
-                  {refreshing ? '采集中…' : '立即采集'}
-                </button>
-              )}
             </div>
           ) : meta.resetCredits.credits.length > 0 ? (
             <div className="v4-quota-reset-cards">
@@ -476,7 +472,7 @@ export function CodexQuotaInfoButton({
             onClick={() => void onRefresh()}
           >
             <RefreshIcon size={11} className={refreshing ? 'v3-spin-icon' : ''} />
-            <span>刷新</span>
+            <span>{refreshing ? '采集中…' : meta.resetCredits === null && !isCustomProvider ? '立即采集' : '刷新'}</span>
           </button>
         )}
       </div>

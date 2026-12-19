@@ -19,8 +19,17 @@ import { ROLE_META } from '../board/KanbanBoardPage';
 const WORKFLOW_PERMISSION_LABELS: Record<string, string> = {
   read_only: '只读独立会话',
   approve_writes: '写操作需审批',
+  approve_each: '逐项审批',
   auto_in_worktree: 'Worktree 自动',
   full_auto: '全自动',
+};
+
+const WORKFLOW_RUN_STATUS_LABELS: Record<string, string> = {
+  running: '运行中',
+  completed: '已完成',
+  failed: '失败',
+  paused: '已暂停',
+  queued: '排队中',
 };
 
 interface WorkflowPageProps {
@@ -182,148 +191,33 @@ export function WorkflowPage({
         </Banner>
       )}
 
-      {activeTeam && (
-        <Card
-          title="5 角色团队模板"
-          subtitle="映射编排 / 设计 / 实施 / 审查 / 监督角色至各 CLI 执行器，限流时按备选链自动切换"
-          action={
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-              {teamTemplates.map((tpl) => (
-                <Button
-                  key={tpl.id}
-                  type="button"
-                  size="sm"
-                  variant={tpl.id === activeTeam.id ? 'primary' : 'ghost'}
-                  onClick={() => handleSelectTeam(tpl)}
-                >
-                  {tpl.name}
-                </Button>
-              ))}
-              <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => void handleSaveTeamTemplate()}>
-                保存角色绑定
-              </Button>
-            </div>
-          }
-        >
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(228px, 1fr))', gap: 10 }}>
-            {rolesDraft.map((rb, idx) => {
-              const meta = ROLE_META[rb.role];
-              return (
-                <div
-                  key={rb.role}
-                  style={{
-                    padding: 10,
-                    borderRadius: 10,
-                    background: 'var(--well)',
-                    border: '1px solid var(--hair)',
-                    display: 'grid',
-                    gap: 8,
-                  }}
-                >
-                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                      <span className="cc-role-avatar" style={{ background: meta.bg, color: meta.fg }}>
-                        {meta.short}
-                      </span>
-                      <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{rb.label || meta.label}</strong>
-                    </div>
-                    <Badge tone={rb.permissionLevel === 'read_only' ? 'green' : 'blue'}>
-                      {WORKFLOW_PERMISSION_LABELS[rb.permissionLevel] ?? rb.permissionLevel}
-                    </Badge>
-                  </div>
-
-                  <div className="cc-wf-role-grid">
-                    <StudioSelect
-                      ariaLabel={`选择 ${rb.label || meta.label} 的执行器或渠道`}
-                      style={{ minHeight: 32, height: 32, fontSize: 12 }}
-                      value={rb.channelId ? `channel:${rb.channelId}` : `builtin:${rb.harness}`}
-                      onChange={(raw) => {
-                        if (raw.startsWith('channel:')) {
-                          const cid = raw.slice('channel:'.length);
-                          const ch = channelById.get(cid);
-                          if (!ch) return;
-                          const cat = resolveChannelModels(ch);
-                          updateRoleField(idx, {
-                            harness: ch.carrierHarness,
-                            channelId: ch.id,
-                            ...(cat.defaultModel ? { model: cat.defaultModel } : {}),
-                          });
-                        } else {
-                          const nextH = (raw.replace(/^builtin:/, '') || 'claude') as HarnessKind;
-                          const liveCat = resolveHarnessModels(modelCatalogs, targetHostId, nextH);
-                          updateRoleField(idx, {
-                            harness: nextH,
-                            channelId: null,
-                            ...(liveCat.defaultModel ? { model: liveCat.defaultModel } : {}),
-                          });
-                        }
-                      }}
-                      options={[
-                        { value: 'builtin:claude', label: 'Claude Code', group: '内置订阅 CLI' },
-                        { value: 'builtin:codex', label: 'Codex', group: '内置订阅 CLI' },
-                        { value: 'builtin:droid', label: 'Factory Droid', group: '内置订阅 CLI' },
-                        { value: 'builtin:antigravity', label: 'Antigravity', group: '内置订阅 CLI' },
-                        { value: 'builtin:dsh', label: 'DeepSeek (dsh)', group: '内置订阅 CLI' },
-                        ...enabledChannels.map((ch) => ({
-                          value: `channel:${ch.id}`,
-                          label: `${ch.name} (${ch.carrierHarness})`,
-                          group: '自定义模型渠道',
-                        })),
-                      ]}
-                    />
-                    <input
-                      className="cc-input mono"
-                      style={{ minHeight: 32, height: 32, fontSize: 11.5 }}
-                      list={`cc-role-models-${rb.role}`}
-                      value={rb.model}
-                      onChange={(e) => updateRoleField(idx, { model: e.target.value })}
-                    />
-                    <datalist id={`cc-role-models-${rb.role}`}>
-                      {(rb.channelId && channelById.get(rb.channelId)
-                        ? resolveChannelModels(channelById.get(rb.channelId)!, rb.model).models
-                        : resolveHarnessModels(modelCatalogs, targetHostId, rb.harness, rb.model).models
-                      ).map((m) => (
-                        <option key={m.id} value={m.id} />
-                      ))}
-                    </datalist>
-                  </div>
-
-                  <div style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}>
-                    备选链：
-                    {rb.fallbacks && rb.fallbacks.length > 0
-                      ? rb.fallbacks.map((f) => `${f.harness}/${f.model}`).join(' → ')
-                      : '使用全局等效/兜底链'}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </Card>
-      )}
-
       {activeWf && (
         <Card
           title={activeWf.name}
           subtitle={activeWf.description}
           action={
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-              {items.length > 1 &&
-                items.map((wf) => (
-                  <Button
-                    key={wf.id}
-                    type="button"
-                    size="sm"
-                    variant={wf.id === activeWf.id ? 'primary' : 'ghost'}
-                    onClick={() => setSelectedWfId(wf.id)}
-                  >
-                    {wf.name}
-                  </Button>
-                ))}
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              {items.length > 1 && (
+                <div className="v3-segmented" role="tablist" aria-label="切换工作流模板">
+                  {items.map((wf) => (
+                    <button
+                      key={wf.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={wf.id === activeWf.id}
+                      className={wf.id === activeWf.id ? 'active' : ''}
+                      onClick={() => setSelectedWfId(wf.id)}
+                    >
+                      {wf.name}
+                    </button>
+                  ))}
+                </div>
+              )}
               {activeWf.isBuiltin ? <Badge tone="purple">内置模板</Badge> : <Badge>自定义</Badge>}
             </div>
           }
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '8px 0' }}>
+          <div className="cc-wf-steps-flow">
             {activeWf.steps.map((step, idx) => {
               const roleBind =
                 useTeamBindings && step.role && !step.channelId
@@ -333,19 +227,16 @@ export function WorkflowPage({
               const effChannelId = roleBind ? (roleBind.channelId ?? null) : (step.channelId ?? null);
               const effModel = roleBind?.model || step.model || 'default';
               return (
-                <div key={`${step.name}-${idx}`} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  {idx > 0 && <span style={{ color: 'var(--quiet)', fontWeight: 600 }}>→</span>}
+                <div key={`${step.name}-${idx}`} className="cc-wf-step-item">
+                  {idx > 0 && (
+                    <span className="cc-wf-step-arrow" aria-hidden="true">
+                      <span className="cc-wf-arrow-h">→</span>
+                      <span className="cc-wf-arrow-v">↓</span>
+                    </span>
+                  )}
                   <div
                     data-testid={`workflow-step-${idx}`}
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 10,
-                      background: 'var(--well)',
-                      border: '1px solid var(--line)',
-                      minWidth: 148,
-                      display: 'grid',
-                      gap: 5,
-                    }}
+                    className="cc-wf-step-card"
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                       <strong style={{ color: 'var(--ink)', fontSize: 13 }}>
@@ -375,20 +266,22 @@ export function WorkflowPage({
             })}
           </div>
 
-          <div
-            style={{
-              marginTop: 8,
-              padding: '6px 10px',
-              borderRadius: 8,
-              background: 'var(--bluewash)',
-              border: '1px solid var(--blueborder)',
-              fontSize: 12,
-              color: 'var(--blue)',
-              display: 'inline-block',
-            }}
-          >
-            ↺ 修复后重新审查 · 审查通过（VERDICT: PASS）自动结束循环
-          </div>
+          {activeWf.steps.some((s) => typeof s.loopBackToStep === 'number' || s.reviewGate) && (
+            <div
+              style={{
+                marginTop: 8,
+                padding: '6px 10px',
+                borderRadius: 8,
+                background: 'var(--bluewash)',
+                border: '1px solid var(--blueborder)',
+                fontSize: 12,
+                color: 'var(--blue)',
+                display: 'inline-block',
+              }}
+            >
+              ↺ 修复后重新审查 · 审查通过（VERDICT: PASS）自动结束循环
+            </div>
+          )}
 
           <div
             style={{
@@ -422,7 +315,7 @@ export function WorkflowPage({
             </div>
             <textarea
               className="cc-input"
-              style={{ height: 64, padding: 8, resize: 'vertical' }}
+              style={{ minHeight: 68, padding: 8, resize: 'vertical' }}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="输入详细任务目标（将注入 {{task_goal}} 供规划步骤使用）…"
@@ -436,16 +329,16 @@ export function WorkflowPage({
                       checked={useTeamBindings}
                       onChange={(e) => setUseTeamBindings(e.target.checked)}
                     />
-                    使用团队模板「{activeTeam.name}」角色模型绑定（支持自定义渠道）
+                    使用团队模板「{activeTeam.name}」角色绑定
                   </label>
                 )}
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                   <input type="checkbox" checked={autoSwitch} onChange={(e) => setAutoSwitch(e.target.checked)} />
-                  限流/故障自动切换执行器 (FR-QUO-05)
+                  限流/故障自动切换执行器
                 </label>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                   <input type="checkbox" checked={safeReturn} onChange={(e) => setSafeReturn(e.target.checked)} />
-                  额度恢复后安全点切回 (FR-QUO-06)
+                  额度恢复后安全点切回
                 </label>
               </div>
               <Button type="button" variant="primary" size="sm" disabled={busy} onClick={() => void handleRunWorkflow()}>
@@ -461,41 +354,176 @@ export function WorkflowPage({
           <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>尚未运行过工作流。</div>
         ) : (
           <div style={{ display: 'grid', gap: 6 }}>
-            {runs.map((r) => (
-              <div
-                key={r.id}
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  padding: '8px 10px',
-                  borderRadius: 8,
-                  background: 'var(--well)',
-                  border: '1px solid var(--hair)',
-                  minWidth: 0,
-                }}
-              >
-                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0, flex: '1 1 180px' }}>
-                  <Badge tone={r.status === 'completed' ? 'green' : r.status === 'failed' ? 'red' : 'blue'}>
-                    {r.status}
-                  </Badge>
-                  <span className="mono" style={{ fontSize: 12, color: 'var(--ink)', overflowWrap: 'anywhere' }}>
-                    {r.id}
-                  </span>
-                  <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                    步骤 {r.currentStepIndex + 1} · 循环 {r.loopCount} 次
-                  </span>
+            {runs.map((r) => {
+              const wfName = items.find((w) => w.id === r.workflowId)?.name ?? '工作流';
+              return (
+                <div
+                  key={r.id}
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: 'var(--well)',
+                    border: '1px solid var(--hair)',
+                    minWidth: 0,
+                  }}
+                >
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0, flex: '1 1 200px' }}>
+                    <Badge tone={r.status === 'completed' ? 'green' : r.status === 'failed' ? 'red' : 'blue'}>
+                      {WORKFLOW_RUN_STATUS_LABELS[r.status] ?? r.status}
+                    </Badge>
+                    <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>{wfName}</strong>
+                    <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                      步骤 {r.currentStepIndex + 1} · 循环 {r.loopCount} 次
+                    </span>
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                      {r.id}
+                    </span>
+                  </div>
+                  <Button type="button" size="sm" variant="ghost" onClick={() => onOpenTask(r.taskId)}>
+                    查看任务 →
+                  </Button>
                 </div>
-                <Button type="button" size="sm" variant="ghost" onClick={() => onOpenTask(r.taskId)}>
-                  查看任务 →
-                </Button>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </Card>
+
+      {activeTeam && (
+        <details
+          className="cc-card cc-auto-create-details"
+          open={typeof window === 'undefined' ? false : window.innerWidth > 900}
+        >
+          <summary className="cc-auto-create-summary">
+            <div>
+              <strong>5 角色团队模板配置（{activeTeam.name}）</strong>
+              <span>映射编排 / 设计 / 实施 / 审查 / 监督角色至各 CLI 与自定义渠道</span>
+            </div>
+            <span className="cc-auto-create-toggle-pill">展开配置</span>
+          </summary>
+          <div style={{ display: 'grid', gap: 12, marginTop: 12 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
+              {teamTemplates.length > 1 ? (
+                <div className="v3-segmented" role="tablist" aria-label="选择团队模板">
+                  {teamTemplates.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={tpl.id === activeTeam.id}
+                      className={tpl.id === activeTeam.id ? 'active' : ''}
+                      onClick={() => handleSelectTeam(tpl)}
+                    >
+                      {tpl.name}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span style={{ fontSize: 12, color: 'var(--dim)' }}>当前模板：{activeTeam.name}</span>
+              )}
+              <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => void handleSaveTeamTemplate()}>
+                保存角色绑定
+              </Button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(228px, 1fr))', gap: 10 }}>
+              {rolesDraft.map((rb, idx) => {
+                const meta = ROLE_META[rb.role];
+                return (
+                  <div
+                    key={rb.role}
+                    style={{
+                      padding: 10,
+                      borderRadius: 10,
+                      background: 'var(--well)',
+                      border: '1px solid var(--hair)',
+                      display: 'grid',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                        <span className={`cc-role-avatar ${meta.className}`}>
+                          {meta.short}
+                        </span>
+                        <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{rb.label || meta.label}</strong>
+                      </div>
+                      <Badge tone={rb.permissionLevel === 'read_only' ? 'green' : 'blue'}>
+                        {WORKFLOW_PERMISSION_LABELS[rb.permissionLevel] ?? rb.permissionLevel}
+                      </Badge>
+                    </div>
+
+                    <div className="cc-wf-role-grid">
+                      <StudioSelect
+                        ariaLabel={`选择 ${rb.label || meta.label} 的执行器或渠道`}
+                        value={rb.channelId ? `channel:${rb.channelId}` : `builtin:${rb.harness}`}
+                        onChange={(raw) => {
+                          if (raw.startsWith('channel:')) {
+                            const cid = raw.slice('channel:'.length);
+                            const ch = channelById.get(cid);
+                            if (!ch) return;
+                            const cat = resolveChannelModels(ch);
+                            updateRoleField(idx, {
+                              harness: ch.carrierHarness,
+                              channelId: ch.id,
+                              ...(cat.defaultModel ? { model: cat.defaultModel } : {}),
+                            });
+                          } else {
+                            const nextH = (raw.replace(/^builtin:/, '') || 'claude') as HarnessKind;
+                            const liveCat = resolveHarnessModels(modelCatalogs, targetHostId, nextH);
+                            updateRoleField(idx, {
+                              harness: nextH,
+                              channelId: null,
+                              ...(liveCat.defaultModel ? { model: liveCat.defaultModel } : {}),
+                            });
+                          }
+                        }}
+                        options={[
+                          { value: 'builtin:claude', label: 'Claude Code', group: '内置订阅 CLI' },
+                          { value: 'builtin:codex', label: 'Codex', group: '内置订阅 CLI' },
+                          { value: 'builtin:droid', label: 'Factory Droid', group: '内置订阅 CLI' },
+                          { value: 'builtin:antigravity', label: 'Antigravity', group: '内置订阅 CLI' },
+                          { value: 'builtin:dsh', label: 'DeepSeek (dsh)', group: '内置订阅 CLI' },
+                          ...enabledChannels.map((ch) => ({
+                            value: `channel:${ch.id}`,
+                            label: `${ch.name} (${ch.carrierHarness})`,
+                            group: '自定义模型渠道',
+                          })),
+                        ]}
+                      />
+                      <input
+                        className="cc-input mono"
+                        list={`cc-role-models-${rb.role}`}
+                        value={rb.model}
+                        onChange={(e) => updateRoleField(idx, { model: e.target.value })}
+                      />
+                      <datalist id={`cc-role-models-${rb.role}`}>
+                        {(rb.channelId && channelById.get(rb.channelId)
+                          ? resolveChannelModels(channelById.get(rb.channelId)!, rb.model).models
+                          : resolveHarnessModels(modelCatalogs, targetHostId, rb.harness, rb.model).models
+                        ).map((m) => (
+                          <option key={m.id} value={m.id} />
+                        ))}
+                      </datalist>
+                    </div>
+
+                    <div style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}>
+                      备选链：
+                      {rb.fallbacks && rb.fallbacks.length > 0
+                        ? rb.fallbacks.map((f) => `${f.harness}/${f.model}`).join(' → ')
+                        : '使用全局等效/兜底链'}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </details>
+      )}
     </div>
   );
 }

@@ -13,7 +13,7 @@ import {
 } from '../../components/ui/icons';
 import { ErrorBoundary } from '../../components/ui/ErrorBoundary';
 import { Button, StudioSelect } from '../../components/ui/primitives';
-import { attachBackdropTouchLock, useBackDismiss } from '../../lib/mobileTouch';
+import { attachBackdropTouchLock, attachTouchScrollGuard, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
 import { resolveQuotaDisplay } from '../../lib/quotaDisplay';
 import {
   getThemePresetDefinition,
@@ -64,6 +64,7 @@ export interface SettingsModalProps {
   onUserUpdated: (user: AuthUser) => void;
   onToggleTheme: () => void;
   onSelectThemePreset?: (preset: ThemePreset) => void;
+  onLogout?: () => void;
 }
 
 const PHASE_LABEL: Record<WsPhaseSnapshot['phase'], string> = {
@@ -106,17 +107,21 @@ export function SettingsModal({
   onUserUpdated,
   onToggleTheme,
   onSelectThemePreset,
+  onLogout,
 }: SettingsModalProps) {
+  const isMobileTouch = useIsMobileTouch();
   const [wtProjId, setWtProjId] = useState<string>('');
   const [wtConfig, setWtConfig] = useState<WorktreeConfigInspectionItem | null>(null);
   const [wtBusy, setWtBusy] = useState(false);
   const [wtMsg, setWtMsg] = useState<string | null>(null);
   const [wtAdvancedOpen, setWtAdvancedOpen] = useState(false);
+  const [pwaGuideOpen, setPwaGuideOpen] = useState(false);
   const [modelsSubTab, setModelsSubTab] = useState<ModelsSubTab>(() =>
     tab === 'quotas' ? 'quotas' : 'channels',
   );
   const [expandedCatalogKeys, setExpandedCatalogKeys] = useState<Record<string, boolean>>({});
   const backdropRef = useRef<HTMLDivElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
 
   const activePrimaryMenu: PrimarySettingsMenu = tab === 'quotas' ? 'models' : tab;
 
@@ -131,8 +136,20 @@ export function SettingsModal({
   }, [tab]);
 
   useEffect(() => {
-    if (!open || !backdropRef.current) return;
-    return attachBackdropTouchLock(backdropRef.current);
+    if (!open) return;
+    const cleanups: Array<() => void> = [];
+    if (backdropRef.current) cleanups.push(attachBackdropTouchLock(backdropRef.current));
+    if (cardRef.current) {
+      cleanups.push(
+        attachTouchScrollGuard(cardRef.current, {
+          verticalScrollSelectors: ['.v3-settings-content'],
+          horizontalScrollSelectors: ['.v3-settings-nav', '.cc-settings-subtabs'],
+        }),
+      );
+    }
+    return () => {
+      for (const fn of cleanups) fn();
+    };
   }, [open]);
 
   useEffect(() => {
@@ -206,15 +223,6 @@ export function SettingsModal({
     onSelect: () => void;
   }> = [
     {
-      key: 'hosts',
-      label: '宿主机与连接',
-      sub: '主机配对、目录与连接',
-      icon: <ServerIcon size={15} />,
-      badge: `${onlineHostCount}/${activeHosts.length}`,
-      badgeTone: 'neutral',
-      onSelect: () => onTabChange('hosts'),
-    },
-    {
       key: 'models',
       label: '模型与配额',
       sub: '渠道、额度与切换备选链',
@@ -227,16 +235,23 @@ export function SettingsModal({
             : null,
       badgeTone: quotaWarnCount > 0 ? 'warn' : 'neutral',
       onSelect: () => {
-        setModelsSubTab('channels');
-        onTabChange('models');
+        if (quotaWarnCount > 0) {
+          setModelsSubTab('quotas');
+          onTabChange('quotas');
+        } else {
+          setModelsSubTab('channels');
+          onTabChange('models');
+        }
       },
     },
     {
-      key: 'security',
-      label: '安全与审计',
-      sub: 'Passkey 凭证与审计日志',
-      icon: <ShieldIcon size={15} />,
-      onSelect: () => onTabChange('security'),
+      key: 'hosts',
+      label: '宿主机与连接',
+      sub: '主机配对、目录与连接',
+      icon: <ServerIcon size={15} />,
+      badge: `${onlineHostCount}/${activeHosts.length}`,
+      badgeTone: 'neutral',
+      onSelect: () => onTabChange('hosts'),
     },
     {
       key: 'appearance',
@@ -244,6 +259,13 @@ export function SettingsModal({
       sub: '主题风格、明暗与快捷键',
       icon: <ContrastIcon size={15} />,
       onSelect: () => onTabChange('appearance'),
+    },
+    {
+      key: 'security',
+      label: '安全与审计',
+      sub: 'Passkey 凭证、审计与登出',
+      icon: <ShieldIcon size={15} />,
+      onSelect: () => onTabChange('security'),
     },
   ];
 
@@ -258,7 +280,7 @@ export function SettingsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="v3-modal-card wide">
+      <div ref={cardRef} className="v3-modal-card wide">
         <div className="v3-modal-head">
           <strong style={{ fontSize: 14, color: 'var(--ink)' }}>设置中心</strong>
           <button
@@ -387,6 +409,7 @@ export function SettingsModal({
                           <StudioSelect
                             variant="inline"
                             style={{ maxWidth: 190 }}
+                            disabled={realProjects.length === 0}
                             value={wtProjId}
                             onChange={(val) => {
                               setWtProjId(val);
@@ -680,6 +703,7 @@ export function SettingsModal({
                     embedded
                     onRefreshHosts={onRefreshHosts}
                     onUserUpdated={onUserUpdated}
+                    onLogout={onLogout}
                   />
                 </>
               )}
@@ -797,7 +821,32 @@ export function SettingsModal({
                         </div>
                       </div>
 
-                      <AddToHomeScreenGuide />
+                      <div className="cc-settings-disclosure">
+                        <button
+                          type="button"
+                          className="cc-settings-disclosure-head"
+                          aria-expanded={pwaGuideOpen}
+                          onClick={() => setPwaGuideOpen((v) => !v)}
+                        >
+                          <ChevronRightIcon
+                            size={13}
+                            className={`v3-chev-svg ${pwaGuideOpen ? 'open' : ''}`}
+                          />
+                          <span className="cc-settings-disclosure-copy">
+                            <strong>安装为手机 / 桌面应用（PWA 主屏幕）</strong>
+                            <span>
+                              {isMobileTouch
+                                ? '添加到主屏幕后可全屏无地址栏使用，支持手势与原生通知'
+                                : '在手机浏览器或桌面 Chrome 安装 PWA 独立应用窗口'}
+                            </span>
+                          </span>
+                        </button>
+                        {pwaGuideOpen && (
+                          <div style={{ marginTop: 8 }}>
+                            <AddToHomeScreenGuide />
+                          </div>
+                        )}
+                      </div>
                     </>
                   );
                 })()}

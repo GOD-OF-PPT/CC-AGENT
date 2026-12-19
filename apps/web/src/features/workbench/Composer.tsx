@@ -258,6 +258,7 @@ interface AtMentionItem {
   label: string;
   value: string;
   sublabel?: string;
+  snippet?: string;
 }
 
 export function getUtf8ByteLength(text: string): number {
@@ -836,10 +837,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (overflowWrapRef.current && target && overflowWrapRef.current.contains(target)) {
         return;
       }
-      // Keep overflow open if user is interacting with a portaled mobile child sheet (e.g. BaseBranchPicker)
+      // Keep overflow open if user is interacting with a portaled mobile child sheet or StudioSelect menu
       if (
         target?.closest(
-          '.v3-branch-popover.is-mobile-sheet, .v3-model-popover.is-mobile-sheet, .v3-stash-popover.is-mobile-sheet, .v3-model-sheet-backdrop.is-child-sheet, .v5-composer-deck-sheet',
+          '.v3-branch-popover.is-mobile-sheet, .v3-model-popover.is-mobile-sheet, .v3-stash-popover.is-mobile-sheet, .v3-model-sheet-backdrop.is-child-sheet, .v5-composer-deck-sheet, .cc-studio-select-menu',
         )
       ) {
         return;
@@ -1019,7 +1020,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       byTrigger.set(w.trigger.toLowerCase(), w);
     }
     for (const s of skills) {
-      const trig = s.trigger.startsWith('/') ? s.trigger : `/${s.trigger}`;
+      const rawTrig = (s.trigger ?? '').trim();
+      if (!rawTrig) continue;
+      const trig = rawTrig.startsWith('/') ? rawTrig : `/${rawTrig}`;
       const low = trig.toLowerCase();
       if (low === '/compact' || byTrigger.has(low)) continue;
       byTrigger.set(low, {
@@ -1171,7 +1174,25 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       });
     }
 
-    // 3. Recent threads
+    // 3. Recent threads + one-tap auto-acceptance reviewer option
+    const matchesAcceptKeyword =
+      !qLow ||
+      '验收处置'.includes(qLow) ||
+      '独立验收'.includes(qLow) ||
+      'accept'.includes(qLow) ||
+      'review'.includes(qLow) ||
+      'handoff'.includes(qLow);
+    if (matchesAcceptKeyword) {
+      items.push({
+        id: 'thread:__auto_reviewer__',
+        kind: 'thread',
+        label: '独立验收会话 (自动新建)',
+        value: 'auto',
+        snippet: 'handoff:accept',
+        sublabel: '完工自动移交跨模型验收 · 通过即提交合并推送部署 (5轮上限)',
+      });
+    }
+
     const threadHits = recentTasks
       .filter((t) => {
         if (activeTask && t.id === activeTask.id) return false;
@@ -1186,7 +1207,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         kind: 'thread',
         label: t.title.slice(0, 32),
         value: t.id,
-        sublabel: `${HARNESS_DISPLAY[t.harness] ?? t.harness} · ${t.id}`,
+        sublabel: `${HARNESS_DISPLAY[t.harness] ?? t.harness} · ${t.id}（选中后可切为完工验收方）`,
       });
     }
     return items;
@@ -1286,6 +1307,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       kind: item.kind,
       label: item.label,
       value: item.value,
+      ...(item.snippet ? { snippet: item.snippet } : {}),
     });
     const next = replaceRange(prompt, atToken.start, atToken.end, '');
     syncPromptAndCaret(next.text, next.caret);
@@ -2013,8 +2035,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onChangeModel(nextModel, nextEffort);
   }
 
+  const [dockedQuestionCollapsed, setDockedQuestionCollapsed] = useState(false);
+
   const isCompactBar = barWidth < 680;
   const isNarrowBar = barWidth < 560;
+  const hideInlineTriggerIcons =
+    isNarrowBar || isCompactBar || isRunning || (composerMode === 'new' && Boolean(activeProjectId));
   const moveCtxRingToOverflow = (isNarrowBar && isRunning) || barWidth < 360;
   const isMultiParallel = composerMode === 'new' && parallelChoices.length > 1;
   const showBaseBranch =
@@ -2154,17 +2180,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     [pendingChannelId, modelChannels],
   );
 
-  return (
-    <div
-      ref={composerRootRef}
-      className={`cc-ide-composer ${dragOver ? 'drag-over' : ''}`}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDragOver(true);
-      }}
-      onDragLeave={() => setDragOver(false)}
-      onDrop={handleDrop}
-    >
+  const completionPopoversNode = (
+    <>
       {/* Floating Dynamic `/` Built-in Workbench Commands & Local Skills Popover */}
       {showSlashPopover && (
         <div
@@ -2368,7 +2385,24 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           ))}
         </div>
       )}
+    </>
+  );
 
+  const hidePodForMobileQuestion = Boolean(
+    isMobileTouch && dockedQuestion && onSubmitDockedQuestion && !dockedQuestionCollapsed,
+  );
+
+  return (
+    <div
+      ref={composerRootRef}
+      className={`cc-ide-composer ${dragOver ? 'drag-over' : ''}`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={handleDrop}
+    >
       {/* Integrated Top Lips docked seamlessly above Composer Pod */}
       <div className="cc-composer-lips">
       {topBannerSlot}
@@ -2411,6 +2445,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           onSkip={onSkipDockedQuestion}
           onOpenFilePath={onOpenFilePath}
           onJumpToBlock={onJumpToBlock}
+          onCollapsedChange={setDockedQuestionCollapsed}
         />
       )}
 
@@ -2725,7 +2760,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       </div>
 
       {/* Unified Seamless Floating Composer Pod */}
-      <div className={`cc-composer-pod ${shellMode ? 'is-shell-mode' : ''}`}>
+      <div className={`cc-composer-pod ${shellMode ? 'is-shell-mode' : ''} ${hidePodForMobileQuestion ? 'is-question-collapsed' : ''}`}>
+      {completionPopoversNode}
       {/* Codex Desktop-style Leading `!` Shell Command Banner */}
       {shellMode && (
         <div className="cc-shell-mode-banner" role="status">
@@ -2766,11 +2802,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         : chip.kind === 'reply'
                           ? '↩'
                           : '❝';
+            const isAcceptHandoffChip =
+              chip.kind === 'thread' && chip.snippet === 'handoff:accept';
             return (
               <span
                 key={chip.id}
-                className={`v3-ctx-chip kind-${chip.kind}`}
-                title={jumpBlockId ? `${chip.value || chip.label}\n（点击跳回原消息）` : chip.value || chip.label}
+                className={`v3-ctx-chip kind-${chip.kind} ${isAcceptHandoffChip ? 'is-handoff-accept' : ''}`}
+                title={
+                  jumpBlockId
+                    ? `${chip.value || chip.label}\n（点击跳回原消息）`
+                    : isAcceptHandoffChip
+                      ? `完工后自动移交「${chip.label}」验收处置（通过即提交推送部署 · 最多 5 轮返工）`
+                      : chip.value || chip.label
+                }
               >
                 {jumpBlockId && onJumpToBlock ? (
                   <button
@@ -2786,6 +2830,34 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     <span className="v3-ctx-chip-icon">{icon}</span>
                     <span className="v3-ctx-chip-label mono">{chip.label}</span>
                   </>
+                )}
+                {chip.kind === 'thread' && chip.value !== 'auto' && (
+                  <button
+                    type="button"
+                    className={`v3-ctx-chip-mode-btn ${isAcceptHandoffChip ? 'is-active' : ''}`}
+                    title={
+                      isAcceptHandoffChip
+                        ? '当前：本轮完成后自动移交该会话验收并提交推送部署（点击切回仅引用）'
+                        : '点击设为本轮完成后的自动验收处置会话'
+                    }
+                    onClick={() =>
+                      onChangeChips((prev) =>
+                        prev.map((c) =>
+                          c.id === chip.id
+                            ? {
+                                ...c,
+                                snippet: c.snippet === 'handoff:accept' ? undefined : 'handoff:accept',
+                              }
+                            : c,
+                        ),
+                      )
+                    }
+                  >
+                    {isAcceptHandoffChip ? '✓完工验收' : '设为验收'}
+                  </button>
+                )}
+                {chip.kind === 'thread' && chip.value === 'auto' && (
+                  <span className="v3-ctx-chip-mode-badge">✓完工验收·部署</span>
                 )}
                 <button
                   type="button"
@@ -3035,7 +3107,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               <PaperclipIcon size={13} />
             </button>
 
-            {isMobileTouch && (
+            {isMobileTouch && !(isRunning && Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0)) && (
               <button
                 type="button"
                 className={`cc-mini-btn v5-icon-pill-btn ${quickPickerMode ? 'active' : ''}`}
@@ -3050,7 +3122,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               </button>
             )}
 
-            {!isMobileTouch && !isNarrowBar && (
+            {!isMobileTouch && !hideInlineTriggerIcons && (
               <>
                 <button
                   type="button"
@@ -3275,7 +3347,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             <ContextUsageRing
               usage={contextUsage}
               busy={busy}
-              onCompact={onResetContext ? () => void onResetContext('compact') : undefined}
+              onCompact={onResetContext ? () => armContextConfirm('compact') : undefined}
             />
           )}
           {historyIdx !== null && !isNarrowBar && (
@@ -3290,7 +3362,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               isMobileTouch && isRunning && !pendingCrossHarness && !hasDraftContent && !isComposing;
 
             if (composerMode === 'task' && isRunning && !pendingCrossHarness && !shellMode) {
-              const showLabeledPills = !isMobileTouch && !isNarrowBar;
+              const showLabeledPills = !isNarrowBar;
+              const showRunKbds = !isMobileTouch && barWidth >= 760;
               const queueSubmitting = localSubmittingMode === 'queue';
               const steerSubmitting = localSubmittingMode === 'steer';
               return (
@@ -3333,7 +3406,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         {showLabeledPills && (
                           <>
                             <span>排队</span>
-                            <span className="v3-kbd">{runningEnterMode === 'queue' ? '⏎' : '⌘⏎'}</span>
+                            {showRunKbds && (
+                              <span className="v3-kbd">{runningEnterMode === 'queue' ? '⏎' : '⌘⏎'}</span>
+                            )}
                           </>
                         )}
                       </button>
@@ -3356,7 +3431,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         {showLabeledPills && (
                           <>
                             <span>纠偏</span>
-                            <span className="v3-kbd">{runningEnterMode === 'steer' ? '⏎' : '⌘⏎'}</span>
+                            {showRunKbds && (
+                              <span className="v3-kbd">{runningEnterMode === 'steer' ? '⏎' : '⌘⏎'}</span>
+                            )}
                           </>
                         )}
                       </button>
@@ -3508,19 +3585,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 </button>
               </div>
 
-              {/* Top Row: 5 Evenly Spaced Quick-Insert Icon Tiles */}
+              {/* Top Row: 5 Non-Duplicated Quick-Insert Icon Tiles (File / Skill / Terminal / Voice / Stash) */}
               <div className="v5-deck-top-strip">
-                <button
-                  type="button"
-                  className="v5-cc-tile compact"
-                  onClick={() => {
-                    setOverflowOpen(false);
-                    fileInputRef.current?.click();
-                  }}
-                >
-                  <PaperclipIcon size={16} />
-                  <span>附件</span>
-                </button>
                 <button
                   type="button"
                   className="v5-cc-tile compact"
@@ -3548,17 +3614,41 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   <span className="mono" style={{ fontSize: 15, fontWeight: 700, lineHeight: 1 }}>$</span>
                   <span>Skill</span>
                 </button>
+                {onRunShellCommand ? (
+                  <button
+                    type="button"
+                    className={`v5-cc-tile compact ${shellMode ? 'accent' : ''}`}
+                    onClick={() => {
+                      toggleShellCommandPrefix();
+                      setOverflowOpen(false);
+                    }}
+                  >
+                    <TerminalIcon size={16} />
+                    <span>终端</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="v5-cc-tile compact"
+                    onClick={() => {
+                      setOverflowOpen(false);
+                      fileInputRef.current?.click();
+                    }}
+                  >
+                    <PaperclipIcon size={16} />
+                    <span>附件</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="v5-cc-tile compact"
+                  className={`v5-cc-tile compact ${isDictating ? 'accent' : ''}`}
                   onClick={() => {
+                    toggleVoiceDictation();
                     setOverflowOpen(false);
-                    setQuickPickerQuery('');
-                    setQuickPickerMode('slash');
                   }}
                 >
-                  <SlashBoxIcon size={16} />
-                  <span>内置功能</span>
+                  <MicIcon size={16} />
+                  <span>{isDictating ? '录音中' : '语音'}</span>
                 </button>
                 <button
                   type="button"
@@ -3701,7 +3791,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         aria-label="压缩上下文"
                         onClick={() => {
                           setOverflowOpen(false);
-                          void onResetContext('compact');
+                          armContextConfirm('compact');
                         }}
                       >
                         <CompressIcon size={14} />

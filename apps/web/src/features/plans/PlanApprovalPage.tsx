@@ -7,12 +7,20 @@ import {
   type TaskItem,
   type TaskPlanResponse,
 } from '../../lib/api';
-import { Badge, Banner, Button, Card, HarnessBadge } from '../../components/ui/primitives';
+import { Badge, Banner, Button, Card, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
 import { ROLE_META } from '../board/KanbanBoardPage';
+
+const STEP_STATUS_LABELS: Record<string, string> = {
+  pending: '待派发',
+  dispatched: '已派发',
+  running: '运行中',
+  completed: '已完成',
+  failed: '失败',
+};
 
 interface PlanApprovalPageProps {
   task: TaskItem;
-  onBack: () => void;
+  onBack?: () => void;
   onOpenSubtask: (taskId: string) => void;
   onPlanChanged: () => Promise<void>;
 }
@@ -132,13 +140,15 @@ export function PlanApprovalPage({
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, minWidth: 0, flex: '1 1 220px' }}>
-          <Button type="button" size="sm" variant="ghost" onClick={onBack}>
-            ← 返回工作台
-          </Button>
+          {onBack && (
+            <Button type="button" size="sm" variant="ghost" onClick={onBack}>
+              ← 返回工作台
+            </Button>
+          )}
           <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
             <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>经理计划确认 · {task.title}</h1>
             <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--dim)' }}>
-              审批并按需调整子任务角色、执行器与前置依赖后，系统将并行派发就绪子任务并在完成时无状态 resume 唤醒编排者
+              审批并按需调整子任务角色、执行器与前置依赖后，系统将并行派发就绪子任务并在完成时自动唤醒编排者
             </p>
           </div>
         </div>
@@ -171,7 +181,7 @@ export function PlanApprovalPage({
       ) : !plan ? (
         <Card title="暂无待确认计划">
           <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>
-            当编排者调用平台 MCP 工具 `submit_plan` 后，拆解后的子任务计划会在此展示等待您确认。
+            当编排者调用平台 MCP 工具 <code className="mono">submit_plan</code> 后，拆解后的子任务计划会在此展示等待您确认。
           </div>
         </Card>
       ) : (
@@ -185,7 +195,7 @@ export function PlanApprovalPage({
                   title={`${String(st.stepNo).padStart(2, '0')} · ${st.title}`}
                   action={
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <span className="cc-role-avatar" style={{ background: meta.bg, color: meta.fg }}>
+                      <span className={`cc-role-avatar ${meta.className}`}>
                         {meta.short}
                       </span>
                       <Badge
@@ -199,7 +209,7 @@ export function PlanApprovalPage({
                                 : 'default'
                         }
                       >
-                        {st.status || 'pending'}
+                        {STEP_STATUS_LABELS[st.status || 'pending'] ?? st.status ?? '待派发'}
                       </Badge>
                       {st.harness && <HarnessBadge kind={st.harness} />}
                     </div>
@@ -216,36 +226,35 @@ export function PlanApprovalPage({
                           onChange={(e) => updateStep(idx, { title: e.target.value })}
                         />
                       </label>
-                      <label className="cc-field">
+                      <div className="cc-field">
                         <span className="cc-label">角色</span>
-                        <select
-                          className="cc-input"
+                        <StudioSelect
+                          ariaLabel={`步骤 ${st.stepNo} 角色`}
                           disabled={!editable}
                           value={st.role}
-                          onChange={(e) => updateStep(idx, { role: e.target.value as StandardRole })}
-                        >
-                          {(Object.keys(ROLE_META) as StandardRole[]).map((rk) => (
-                            <option key={rk} value={rk}>
-                              {ROLE_META[rk].label}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <label className="cc-field">
+                          onChange={(val) => updateStep(idx, { role: val as StandardRole })}
+                          options={(Object.keys(ROLE_META) as StandardRole[]).map((rk) => ({
+                            value: rk,
+                            label: ROLE_META[rk].label,
+                          }))}
+                        />
+                      </div>
+                      <div className="cc-field">
                         <span className="cc-label">执行器</span>
-                        <select
-                          className="cc-input"
+                        <StudioSelect
+                          ariaLabel={`步骤 ${st.stepNo} 执行器`}
                           disabled={!editable}
                           value={st.harness || 'codex'}
-                          onChange={(e) => updateStep(idx, { harness: e.target.value as HarnessKind })}
-                        >
-                          <option value="claude">Claude Code</option>
-                          <option value="codex">Codex</option>
-                          <option value="droid">Factory Droid</option>
-                          <option value="antigravity">Antigravity</option>
-                          <option value="dsh">DeepSeek (dsh)</option>
-                        </select>
-                      </label>
+                          onChange={(val) => updateStep(idx, { harness: val as HarnessKind })}
+                          options={[
+                            { value: 'claude', label: 'Claude Code' },
+                            { value: 'codex', label: 'Codex' },
+                            { value: 'droid', label: 'Factory Droid' },
+                            { value: 'antigravity', label: 'Antigravity' },
+                            { value: 'dsh', label: 'DeepSeek (dsh)' },
+                          ]}
+                        />
+                      </div>
                       <label className="cc-field">
                         <span className="cc-label">模型</span>
                         <input
@@ -262,7 +271,7 @@ export function PlanApprovalPage({
                       <textarea
                         className="cc-input"
                         disabled={!editable}
-                        style={{ height: 58, padding: 8, resize: 'vertical' }}
+                        style={{ minHeight: 62, padding: 8, resize: 'vertical' }}
                         value={st.goal}
                         onChange={(e) => updateStep(idx, { goal: e.target.value })}
                       />
@@ -279,7 +288,7 @@ export function PlanApprovalPage({
                           autoCorrect="off"
                           spellCheck={false}
                           placeholder="如 1, 2"
-                          style={{ width: 132, minHeight: 32 }}
+                          style={{ width: 132 }}
                           value={depDrafts[idx] ?? st.dependsOn.join(', ')}
                           onChange={(e) => {
                             const raw = e.target.value;
@@ -312,7 +321,7 @@ export function PlanApprovalPage({
             })}
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, minWidth: 0 }}>
+          <div className="cc-plan-sidebar">
             <Card title="依赖与派发概览" subtitle={`共 ${steps.length} 个子任务步骤`}>
               <div style={{ display: 'grid', gap: 6, fontSize: 12, color: 'var(--text)' }}>
                 <div>
@@ -342,18 +351,34 @@ export function PlanApprovalPage({
                 <div style={{ display: 'grid', gap: 8 }}>
                   <textarea
                     className="cc-input"
-                    style={{ height: 76, padding: 8, resize: 'vertical' }}
+                    style={{ minHeight: 76, padding: 8, resize: 'vertical' }}
                     value={feedback}
                     onChange={(e) => setFeedback(e.target.value)}
-                    placeholder="指出需要拆分、合并或调整执行器的步骤，编排者将无状态 resume 重拟…"
+                    placeholder="指出需要拆分、合并或调整执行器的步骤，编排者将自动重拟…"
                   />
-                  <Button type="button" variant="danger" size="sm" disabled={busy} onClick={() => void handleReject()}>
+                  <Button
+                    type="button"
+                    variant="danger"
+                    size="sm"
+                    disabled={busy || !feedback.trim()}
+                    onClick={() => void handleReject()}
+                  >
                     退回修改
                   </Button>
                 </div>
               </Card>
             )}
           </div>
+        </div>
+      )}
+      {plan && editable && (
+        <div className="cc-plan-mobile-sticky-bar">
+          <Button type="button" size="sm" disabled={busy} onClick={() => void handleSave()}>
+            保存修改
+          </Button>
+          <Button type="button" variant="primary" size="sm" disabled={busy} onClick={() => void handleApprove()}>
+            {busy ? '正在派发…' : '确认并派发'}
+          </Button>
         </div>
       )}
     </div>

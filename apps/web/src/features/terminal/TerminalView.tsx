@@ -107,6 +107,7 @@ export function TerminalView({
   const [fullscreen, setFullscreen] = useState(false);
   const isTouch = useIsMobileTouch(860);
   const disconnectConfirm = useConfirmArm(3500);
+  const reopenConfirm = useConfirmArm(3500);
 
   useBackDismiss(fullscreen, () => setFullscreen(false), 'terminal-fullscreen');
 
@@ -248,12 +249,19 @@ export function TerminalView({
                   selectionBackground: 'rgba(250, 250, 250, 0.18)',
                 }
             : theme === 'light'
-              ? {
-                  background: '#eae2cc',
-                  foreground: '#1e1915',
-                  cursor: '#b83b2b',
-                  selectionBackground: 'rgba(184, 59, 43, 0.20)',
-                }
+              ? themePreset === 'song_zen'
+                ? {
+                    background: '#efeee6',
+                    foreground: '#1a1a17',
+                    cursor: '#3a6661',
+                    selectionBackground: 'rgba(58, 102, 97, 0.20)',
+                  }
+                : {
+                    background: '#eae2cc',
+                    foreground: '#1e1915',
+                    cursor: '#b83b2b',
+                    selectionBackground: 'rgba(184, 59, 43, 0.20)',
+                  }
               : {
                   background: '#0b0d12',
                   foreground: '#dcdad5',
@@ -366,11 +374,16 @@ export function TerminalView({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && fullscreen) {
+        // Don't hijack Escape while typing inside Vim/TUI in xterm; Shift+Esc or button exits fullscreen
+        const active = document.activeElement instanceof Element ? document.activeElement : null;
+        if (active?.closest('.xterm') && !e.shiftKey) return;
+        e.preventDefault();
+        e.stopPropagation();
         setFullscreen(false);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [fullscreen]);
 
   const cwdDrifted = Boolean(
@@ -440,7 +453,12 @@ export function TerminalView({
             variant="inline"
             style={{ maxWidth: 165 }}
             value={targetHost?.id ?? ''}
-            onChange={onSelectHost}
+            onChange={(nextHostId) => {
+              if (nextHostId !== targetHost?.id && ptyState === 'open') {
+                closeCurrentPty();
+              }
+              onSelectHost(nextHostId);
+            }}
             ariaLabel="选择目标宿主机"
             placeholder="暂无已配对主机"
             options={activeHosts.map((h) => ({
@@ -457,12 +475,18 @@ export function TerminalView({
         <div className="v3-terminal-header-right">
           <Button
             type="button"
-            variant="primary"
+            variant={ptyState === 'open' ? 'ghost' : 'primary'}
             size="sm"
             disabled={!targetHost || !targetHost.online}
-            onClick={() => openNewPty()}
+            onClick={() => {
+              if (ptyState === 'open') {
+                reopenConfirm.trigger(() => openNewPty());
+              } else {
+                openNewPty();
+              }
+            }}
           >
-            {ptyState === 'open' ? '重开' : '启动终端'}
+            {ptyState === 'open' ? (reopenConfirm.armed ? '确认重开？' : '重开') : '启动终端'}
           </Button>
           {ptyState === 'open' && (
             <Button
@@ -584,7 +608,9 @@ export function TerminalView({
                 ? '#f7f7f8'
                 : '#0a0a0a'
               : theme === 'light'
-                ? '#eae2cc'
+                ? themePreset === 'song_zen'
+                  ? '#efeee6'
+                  : '#eae2cc'
                 : '#0b0d12',
         }}
       />
@@ -606,21 +632,22 @@ export function TerminalView({
         </div>
 
         <div className="v3-terminal-keys-row" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }} aria-label="终端快捷控制键">
-          {MOBILE_KEYS.map((k) => (
-            <Button
-              key={k.label}
-              type="button"
-              size="sm"
-              disabled={ptyState !== 'open'}
-              onPointerDown={(e) => e.preventDefault()}
-              onClick={() => {
-                sendInputText(k.seq);
-                if (isFinePointerDevice()) termRef.current?.focus();
-              }}
-            >
-              <span className="mono">{k.label}</span>
-            </Button>
-          ))}
+          {isTouch &&
+            MOBILE_KEYS.map((k) => (
+              <Button
+                key={k.label}
+                type="button"
+                size="sm"
+                disabled={ptyState !== 'open'}
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  sendInputText(k.seq);
+                  if (isFinePointerDevice()) termRef.current?.focus();
+                }}
+              >
+                <span className="mono">{k.label}</span>
+              </Button>
+            ))}
           <Button
             type="button"
             size="sm"

@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
-import { CheckIcon, CloseIcon, WifiOffIcon } from './icons';
+import { CheckIcon, ChevronRightIcon, CloseIcon, WifiOffIcon } from './icons';
 import { Button } from './primitives';
+import { useIsMobileTouch } from '../../lib/mobileTouch';
 
 export interface HostStatusSnapshot {
   id: string;
@@ -147,15 +147,7 @@ export function HostOfflineNotifications({
   onDismiss,
   onOpenHostSettings,
 }: HostOfflineNotificationsProps) {
-  const [isCompact, setIsCompact] = useState<boolean>(
-    () => typeof window !== 'undefined' && window.innerWidth <= 860,
-  );
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const sync = () => setIsCompact(window.innerWidth <= 860);
-    window.addEventListener('resize', sync);
-    return () => window.removeEventListener('resize', sync);
-  }, []);
+  const isCompact = useIsMobileTouch(860);
   if (notifications.length === 0) return null;
 
   // On compact mobile screens, collapse multiple offline/recovery alerts into a single slim banner
@@ -179,24 +171,29 @@ export function HostOfflineNotifications({
           <div className="v3-host-notify-icon" aria-hidden="true">
             {isOffline ? <WifiOffIcon size={15} /> : <CheckIcon size={15} />}
           </div>
-          <button
-            type="button"
-            className="v5-notify-compact-body"
-            onClick={() => {
-              if (!isOffline) return;
-              for (const item of notifications) onDismiss(item);
-              onOpenHostSettings();
-            }}
-          >
-            <strong className="v5-notify-compact-title">
-              {isOffline ? '远端主机已掉线' : '远端主机已恢复'}
-            </strong>
-            <span className="v5-notify-compact-host mono">
-              {offlineItems.length > 1
-                ? `${offlineItems.length} 台 · ${primary.hostName}…`
-                : primary.hostName}
-            </span>
-          </button>
+          {isOffline ? (
+            <button
+              type="button"
+              className="v5-notify-compact-body"
+              onClick={() => {
+                for (const item of notifications) onDismiss(item);
+                onOpenHostSettings();
+              }}
+            >
+              <strong className="v5-notify-compact-title">远端主机已掉线</strong>
+              <span className="v5-notify-compact-host mono">
+                {offlineItems.length > 1
+                  ? `${offlineItems.length} 台 · ${primary.hostName}…`
+                  : primary.hostName}
+              </span>
+              <ChevronRightIcon size={12} className="v5-notify-compact-chev" />
+            </button>
+          ) : (
+            <div className="v5-notify-compact-body is-static">
+              <strong className="v5-notify-compact-title">远端主机已恢复</strong>
+              <span className="v5-notify-compact-host mono">{primary.hostName}</span>
+            </div>
+          )}
           <button
             type="button"
             className="v3-modal-close-btn v3-host-notify-close"

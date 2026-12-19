@@ -1,8 +1,8 @@
 import type { ChannelAuthMode, ChannelHeaderEntry, ChannelWireProtocol } from '@cc-agent/protocol';
 import { useMemo, useState, type FormEvent } from 'react';
 import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
-import { CheckIcon, CloseIcon, RefreshIcon } from '../../components/ui/icons';
-import { Badge, Banner, Button, HarnessBadge } from '../../components/ui/primitives';
+import { CheckIcon, RefreshIcon } from '../../components/ui/icons';
+import { Badge, Banner, Button, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
 import {
   modelChannelsApi,
   type CarrierHarnessKind,
@@ -302,6 +302,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
   const [models, setModels] = useState<ChannelModelDef[]>([]);
   const [manualModelInput, setManualModelInput] = useState('');
   const [slotMapping, setSlotMapping] = useState<ChannelSlotMappingDef>({});
+  const [slotMappingOpen, setSlotMappingOpen] = useState(false);
   const [budgetOpen, setBudgetOpen] = useState(false);
   const [budgetPeriod, setBudgetPeriod] = useState<NonNullable<ChannelBudgetDef['period']>>('monthly');
   const [budgetMaxTokens, setBudgetMaxTokens] = useState('');
@@ -338,6 +339,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     setModels([]);
     setManualModelInput('');
     setSlotMapping({});
+    setSlotMappingOpen(false);
     setBudgetOpen(false);
     setBudgetPeriod('monthly');
     setBudgetMaxTokens('');
@@ -376,7 +378,9 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     setEditingMaskedKey(ch.apiKeyMasked || '');
     setEditingHeaderKeys(ch.customHeaderKeys ?? []);
     setModels((ch.models ?? []).map((m) => ({ ...m })));
-    setSlotMapping({ ...(ch.slotMapping ?? {}) });
+    const sm = ch.slotMapping ?? {};
+    setSlotMapping({ ...sm });
+    setSlotMappingOpen(Boolean(sm.opusModel || sm.sonnetModel || sm.haikuModel));
     const hasBudget = Boolean(ch.budget?.maxTokens || ch.budget?.maxCostUsd);
     setBudgetOpen(hasBudget);
     setBudgetPeriod(ch.budget?.period ?? 'monthly');
@@ -752,11 +756,11 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
         </div>
         {!formOpen && (
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <Button type="button" size="sm" variant="primary" onClick={openCreateFactoryDroidAccount}>
-              + 添加 Droid 订阅账号
-            </Button>
-            <Button type="button" size="sm" onClick={() => openCreateWithPreset()}>
+            <Button type="button" size="sm" variant="primary" onClick={() => openCreateWithPreset()}>
               + 添加自定义渠道
+            </Button>
+            <Button type="button" size="sm" variant="default" onClick={openCreateFactoryDroidAccount}>
+              + 添加 Droid 订阅账号
             </Button>
           </div>
         )}
@@ -801,8 +805,8 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
         </div>
       )}
 
-      {/* Existing Channels List */}
-      {channels.length > 0 && (
+      {/* Existing Channels List (hidden while focused form sub-view is active so editor always opens in-viewport) */}
+      {!formOpen && channels.length > 0 && (
         <div className="v3-channel-card-list">
           {channels.map((ch) => {
             const routing = describeChannelRouting(
@@ -863,7 +867,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                     </button>
                     <button
                       type="button"
-                      className={`cc-mini-btn ${deleteConfirm.armedKey === ch.id ? 'v3-inline-confirm-danger' : ''}`}
+                      className={`cc-mini-btn ${deleteConfirm.armedKey === ch.id ? 'v3-inline-confirm-danger' : 'cc-mini-btn-danger'}`}
                       onClick={() =>
                         deleteConfirm.trigger(ch.id, async () => {
                           await modelChannelsApi.remove(ch.id);
@@ -972,7 +976,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                 resetForm();
               }}
             >
-              <CloseIcon size={12} /> 收起
+              ← 返回渠道列表
             </button>
           </div>
 
@@ -1027,13 +1031,13 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
           </div>
 
           <div className="v3-channel-form-grid-3">
-            <label className="cc-field">
+            <div className="cc-field">
               <span className="cc-label">上游接口协议 (Wire Protocol)</span>
-              <select
-                className="cc-input"
+              <StudioSelect
+                ariaLabel="上游接口协议"
                 value={wireProtocol}
-                onChange={(e) => {
-                  const nextProto = e.target.value as ChannelWireProtocol;
+                onChange={(val) => {
+                  const nextProto = val as ChannelWireProtocol;
                   setWireProtocol(nextProto);
                   if (nextProto === 'factory_subscription') {
                     setCarrierHarness('droid');
@@ -1050,43 +1054,46 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                     setAuthMode('bearer');
                   }
                 }}
-              >
-                <option value="auto">{WIRE_PROTOCOL_LABELS.auto}</option>
-                <option value="factory_subscription">{WIRE_PROTOCOL_LABELS.factory_subscription}</option>
-                <option value="anthropic_messages">{WIRE_PROTOCOL_LABELS.anthropic_messages}</option>
-                <option value="openai_responses">{WIRE_PROTOCOL_LABELS.openai_responses}</option>
-                <option value="openai_chat_completions">{WIRE_PROTOCOL_LABELS.openai_chat_completions}</option>
-              </select>
-            </label>
+                options={[
+                  { value: 'auto', label: WIRE_PROTOCOL_LABELS.auto },
+                  { value: 'factory_subscription', label: WIRE_PROTOCOL_LABELS.factory_subscription },
+                  { value: 'anthropic_messages', label: WIRE_PROTOCOL_LABELS.anthropic_messages },
+                  { value: 'openai_responses', label: WIRE_PROTOCOL_LABELS.openai_responses },
+                  { value: 'openai_chat_completions', label: WIRE_PROTOCOL_LABELS.openai_chat_completions },
+                ]}
+              />
+            </div>
 
-            <label className="cc-field">
+            <div className="cc-field">
               <span className="cc-label">承载执行器 CLI (Carrier Harness)</span>
-              <select
-                className="cc-input"
+              <StudioSelect
+                ariaLabel="承载执行器 CLI"
                 value={isFactorySubForm ? 'droid' : carrierHarness}
                 disabled={isFactorySubForm}
-                onChange={(e) => setCarrierHarness(e.target.value as CarrierHarnessKind)}
-              >
-                <option value="claude">Claude Code (claude)</option>
-                <option value="codex">Codex CLI (codex)</option>
-                <option value="droid">Factory Droid (droid)</option>
-                <option value="dsh">DeepSeek Harness (dsh)</option>
-              </select>
-            </label>
+                onChange={(val) => setCarrierHarness(val as CarrierHarnessKind)}
+                options={[
+                  { value: 'claude', label: 'Claude Code (claude)' },
+                  { value: 'codex', label: 'Codex CLI (codex)' },
+                  { value: 'droid', label: 'Factory Droid (droid)' },
+                  { value: 'dsh', label: 'DeepSeek Harness (dsh)' },
+                ]}
+              />
+            </div>
 
-            <label className="cc-field">
+            <div className="cc-field">
               <span className="cc-label">鉴权模式</span>
-              <select
-                className="cc-input"
+              <StudioSelect
+                ariaLabel="鉴权模式"
                 value={isFactorySubForm ? 'bearer' : authMode}
                 disabled={isFactorySubForm}
-                onChange={(e) => setAuthMode(e.target.value as ChannelAuthMode)}
-              >
-                <option value="bearer">{AUTH_MODE_LABELS.bearer}</option>
-                <option value="x_api_key">{AUTH_MODE_LABELS.x_api_key}</option>
-                <option value="none">{AUTH_MODE_LABELS.none}</option>
-              </select>
-            </label>
+                onChange={(val) => setAuthMode(val as ChannelAuthMode)}
+                options={[
+                  { value: 'bearer', label: AUTH_MODE_LABELS.bearer },
+                  { value: 'x_api_key', label: AUTH_MODE_LABELS.x_api_key },
+                  { value: 'none', label: AUTH_MODE_LABELS.none },
+                ]}
+              />
+            </div>
           </div>
 
           <div className="v3-channel-routing-banner">
@@ -1241,20 +1248,20 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
                 {!isFactorySubForm && (
                   <>
-                    <select
-                      className="cc-inline-select"
+                    <StudioSelect
+                      variant="inline"
                       style={{ maxWidth: '100%', minWidth: 0 }}
-                      aria-label="探测执行节点"
+                      ariaLabel="探测执行节点"
                       value={probeHostId}
-                      onChange={(e) => setProbeHostId(e.target.value)}
-                    >
-                      {onlineHosts.map((h) => (
-                        <option key={h.id} value={h.id}>
-                          经宿主机探测：{h.name}（支持本机/内网网关）
-                        </option>
-                      ))}
-                      <option value="cloud">云端直连探测（仅公网 HTTPS · SSRF 防护）</option>
-                    </select>
+                      onChange={setProbeHostId}
+                      options={[
+                        ...onlineHosts.map((h) => ({
+                          value: h.id,
+                          label: `经宿主机探测：${h.name}（支持本机/内网网关）`,
+                        })),
+                        { value: 'cloud', label: '云端直连探测（仅公网 HTTPS · SSRF 防护）' },
+                      ]}
+                    />
                     <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
                       <input
                         type="checkbox"
@@ -1385,7 +1392,11 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                     >
                       {m.isDefault ? '★ 默认' : '设为默认'}
                     </button>
-                    <code className="mono" style={{ fontSize: 12, color: 'var(--ink)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    <code
+                      className="mono"
+                      title={m.id}
+                      style={{ fontSize: 12, color: 'var(--ink)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                    >
                       {m.id}
                     </code>
                     {!isFactorySubForm && (
@@ -1426,50 +1437,66 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
             )}
           </div>
 
-          {/* Claude Code Slot Mapping */}
+          {/* Claude Code Slot Mapping (collapsible disclosure by default) */}
           {!isFactorySubForm && carrierHarness === 'claude' && (
             <div className="v3-channel-subbox">
-              <div className="cc-label">Claude Code 槽位映射（可选）</div>
-              <div style={{ fontSize: 11.5, color: 'var(--quiet)', margin: '2px 0 8px' }}>
-                Claude Code 后台摘要与子 Agent 会请求 Haiku/Sonnet/Opus 槽位。留空时将自动回退到当前选中的主模型，防止第三方中转站返回模型不存在 (404)。
-              </div>
-              <div className="v3-channel-form-grid-3">
-                <label className="cc-field">
-                  <span className="cc-label">Opus 槽位模型</span>
-                  <input
-                    className="cc-input mono"
-                    list="cc-channel-models-datalist"
-                    value={slotMapping.opusModel ?? ''}
-                    onChange={(e) => setSlotMapping((prev) => ({ ...prev, opusModel: e.target.value }))}
-                    placeholder="留空跟随当前选中模型"
-                  />
-                </label>
-                <label className="cc-field">
-                  <span className="cc-label">Sonnet 槽位模型</span>
-                  <input
-                    className="cc-input mono"
-                    list="cc-channel-models-datalist"
-                    value={slotMapping.sonnetModel ?? ''}
-                    onChange={(e) => setSlotMapping((prev) => ({ ...prev, sonnetModel: e.target.value }))}
-                    placeholder="留空跟随当前选中模型"
-                  />
-                </label>
-                <label className="cc-field">
-                  <span className="cc-label">Haiku / 快速小模型槽位</span>
-                  <input
-                    className="cc-input mono"
-                    list="cc-channel-models-datalist"
-                    value={slotMapping.haikuModel ?? ''}
-                    onChange={(e) => setSlotMapping((prev) => ({ ...prev, haikuModel: e.target.value }))}
-                    placeholder="例如轻量高速模型 ID"
-                  />
-                </label>
-              </div>
-              <datalist id="cc-channel-models-datalist">
-                {models.map((m) => (
-                  <option key={m.id} value={m.id} />
-                ))}
-              </datalist>
+              <button
+                type="button"
+                className="v3-channel-collapse-trigger"
+                aria-expanded={slotMappingOpen}
+                onClick={() => setSlotMappingOpen((v) => !v)}
+              >
+                <span className="cc-label" style={{ margin: 0 }}>
+                  Claude Code 槽位映射（可选 · 默认跟随主模型）
+                </span>
+                <span className="mono" style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                  {slotMappingOpen ? '收起 ▲' : '展开配置 ▼'}
+                </span>
+              </button>
+              {slotMappingOpen && (
+                <>
+                  <div style={{ fontSize: 11.5, color: 'var(--quiet)', margin: '6px 0 8px' }}>
+                    Claude Code 后台摘要与子 Agent 会请求 Haiku/Sonnet/Opus 槽位。留空时将自动回退到当前选中的主模型，防止第三方中转站返回模型不存在 (404)。
+                  </div>
+                  <div className="v3-channel-form-grid-3">
+                    <label className="cc-field">
+                      <span className="cc-label">Opus 槽位模型</span>
+                      <input
+                        className="cc-input mono"
+                        list="cc-channel-models-datalist"
+                        value={slotMapping.opusModel ?? ''}
+                        onChange={(e) => setSlotMapping((prev) => ({ ...prev, opusModel: e.target.value }))}
+                        placeholder="留空跟随当前选中模型"
+                      />
+                    </label>
+                    <label className="cc-field">
+                      <span className="cc-label">Sonnet 槽位模型</span>
+                      <input
+                        className="cc-input mono"
+                        list="cc-channel-models-datalist"
+                        value={slotMapping.sonnetModel ?? ''}
+                        onChange={(e) => setSlotMapping((prev) => ({ ...prev, sonnetModel: e.target.value }))}
+                        placeholder="留空跟随当前选中模型"
+                      />
+                    </label>
+                    <label className="cc-field">
+                      <span className="cc-label">Haiku / 快速小模型槽位</span>
+                      <input
+                        className="cc-input mono"
+                        list="cc-channel-models-datalist"
+                        value={slotMapping.haikuModel ?? ''}
+                        onChange={(e) => setSlotMapping((prev) => ({ ...prev, haikuModel: e.target.value }))}
+                        placeholder="例如轻量高速模型 ID"
+                      />
+                    </label>
+                  </div>
+                  <datalist id="cc-channel-models-datalist">
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id} />
+                    ))}
+                  </datalist>
+                </>
+              )}
             </div>
           )}
 
@@ -1492,19 +1519,20 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
             {budgetOpen && (
               <div style={{ marginTop: 10, display: 'grid', gap: 10 }}>
                 <div className="v3-channel-form-grid-3">
-                  <label className="cc-field">
+                  <div className="cc-field">
                     <span className="cc-label">预算统计周期</span>
-                    <select
-                      className="cc-input"
+                    <StudioSelect
+                      ariaLabel="预算统计周期"
                       value={budgetPeriod}
-                      onChange={(e) => setBudgetPeriod(e.target.value as NonNullable<ChannelBudgetDef['period']>)}
-                    >
-                      <option value="daily">每日重置</option>
-                      <option value="weekly">每周重置</option>
-                      <option value="monthly">每月重置</option>
-                      <option value="total">累计总额</option>
-                    </select>
-                  </label>
+                      onChange={(val) => setBudgetPeriod(val as NonNullable<ChannelBudgetDef['period']>)}
+                      options={[
+                        { value: 'daily', label: '每日重置' },
+                        { value: 'weekly', label: '每周重置' },
+                        { value: 'monthly', label: '每月重置' },
+                        { value: 'total', label: '累计总额' },
+                      ]}
+                    />
+                  </div>
                   <label className="cc-field">
                     <span className="cc-label">周期 Token 上限</span>
                     <input
@@ -1556,7 +1584,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
             )}
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+          <div className="v3-channel-form-footer">
             <Button
               type="button"
               variant="ghost"

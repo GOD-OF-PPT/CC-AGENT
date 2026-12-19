@@ -14,6 +14,7 @@ import {
   diffComments,
   executorSwitches,
   hostEvents,
+  projects,
   sessions,
   tasks,
   type StagedSwitchState,
@@ -24,7 +25,7 @@ import type { ContextService } from '../context/service.js';
 import type { ExternalSessionService } from '../external/routes.js';
 import type { GithubService } from '../github/routes.js';
 import { buildRawImageResponse } from '../lib/workspaceFilePath.js';
-import { mountPlanRoutes } from '../mcp/routes.js';
+import { handoffContractInputSchema, mountPlanRoutes } from '../mcp/routes.js';
 import type { McpOrchestrationService } from '../mcp/server.js';
 import {
   classifySessionError,
@@ -56,6 +57,7 @@ const sendMessageSchema = z.object({
   targetModel: z.string().max(120).optional(),
   targetEffort: z.string().max(40).optional(),
   collaborationMode: z.enum(['plan', 'default']).optional(),
+  handoffContract: handoffContractInputSchema.optional(),
   attachments: z
     .array(
       z.object({
@@ -175,6 +177,7 @@ const createTaskSchema = z.object({
   approveSetupHash: z.string().max(128).optional(),
   skipSetupScript: z.boolean().optional(),
   collaborationMode: z.enum(['plan', 'default']).optional(),
+  handoffContract: handoffContractInputSchema.optional(),
 });
 
 const patchWatchdogSchema = z.object({
@@ -189,8 +192,16 @@ const reorderSchema = z.object({
 });
 
 const finishSchema = z.object({
-  action: z.enum(['commit', 'merge', 'discard']),
+  action: z.enum([
+    'commit',
+    'commit_and_push',
+    'merge',
+    'merge_and_push',
+    'merge_push_deploy',
+    'discard',
+  ]),
   commitMessage: z.string().max(500).optional(),
+  deployCommand: z.string().max(1000).nullable().optional(),
 });
 
 const createPrSchema = z.object({
@@ -382,12 +393,57 @@ export function createTaskRoutes(
     }
 
     try {
+      const hasInitialContract = Boolean(parsed.data.handoffContract && mcpService);
+      const shouldDeferAutoStart =
+        hasInitialContract &&
+        parsed.data.autoStart !== false &&
+        Boolean(parsed.data.description?.trim());
+
       const task = await taskService.createTask({
         ...parsed.data,
+        ...(shouldDeferAutoStart ? { autoStart: false } : {}),
         actor: auth.user.username,
         ip: getClientIp(c),
         userAgent: c.req.header('user-agent'),
       });
+
+      if (parsed.data.handoffContract && mcpService) {
+        await mcpService.requestTaskAcceptance({
+          sourceTaskId: task.id,
+          reviewerTaskId: parsed.data.handoffContract.reviewerTaskId ?? undefined,
+          reviewerHarness: parsed.data.handoffContract.reviewerHarness,
+          reviewerModel: parsed.data.handoffContract.reviewerModel,
+          summary: parsed.data.handoffContract.summary,
+          criteria: parsed.data.handoffContract.criteria,
+          disposalPolicy: parsed.data.handoffContract.disposalPolicy,
+          deployCommand: parsed.data.handoffContract.deployCommand ?? undefined,
+          maxRounds: parsed.data.handoffContract.maxRounds,
+          triggerMode: 'on_turn_settle',
+          actor: auth.user.username,
+        });
+      }
+
+      if (shouldDeferAutoStart && sessionService && task.worktreePath && task.status !== 'queued') {
+        const [proj] = await db
+          .select()
+          .from(projects)
+          .where(eq(projects.id, task.projectId))
+          .limit(1);
+        if (proj) {
+          const startRun = () =>
+            sessionService.startSessionForTask(task, proj, {
+              ...(parsed.data.collaborationMode
+                ? { collaborationMode: parsed.data.collaborationMode }
+                : {}),
+            });
+          if (parsed.data.asyncStart) {
+            void startRun().catch(() => {});
+          } else {
+            await startRun();
+          }
+        }
+      }
+
       if (parsed.data.watchdogEnabled && automationScheduler) {
         await automationScheduler
           .syncTaskWatchdog(task.id, {
@@ -398,10 +454,9 @@ export function createTaskRoutes(
             userAgent: c.req.header('user-agent'),
           })
           .catch(() => {});
-        const [refreshed] = await db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
-        return c.json(formatTask(refreshed ?? { ...task, watchdogEnabled: true }), 201);
       }
-      return c.json(formatTask(task), 201);
+      const [refreshed] = await db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+      return c.json(formatTask(refreshed ?? task), 201);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
     }
@@ -441,21 +496,31 @@ export function createTaskRoutes(
       }
     }
 
-    const [taskSessions, events, taskApprovals, comments, taskArtifacts, switches, queueItems, checkpoints] =
-      await Promise.all([
-        db.select().from(sessions).where(eq(sessions.taskId, id)).orderBy(asc(sessions.startedAt)),
-        db
-          .select()
-          .from(hostEvents)
-          .where(eq(hostEvents.taskId, id))
-          .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq)),
-        db.select().from(approvals).where(eq(approvals.taskId, id)).orderBy(desc(approvals.requestedAt)),
-        db.select().from(diffComments).where(eq(diffComments.taskId, id)).orderBy(asc(diffComments.createdAt)),
-        db.select().from(artifacts).where(eq(artifacts.taskId, id)).orderBy(desc(artifacts.createdAt)),
-        db.select().from(executorSwitches).where(eq(executorSwitches.taskId, id)).orderBy(asc(executorSwitches.createdAt)),
-        sessionService ? sessionService.listQueue(id) : Promise.resolve([]),
-        sessionService ? sessionService.listCheckpoints(id) : Promise.resolve([]),
-      ]);
+    const [
+      taskSessions,
+      events,
+      taskApprovals,
+      comments,
+      taskArtifacts,
+      switches,
+      queueItems,
+      checkpoints,
+      handoffOverview,
+    ] = await Promise.all([
+      db.select().from(sessions).where(eq(sessions.taskId, id)).orderBy(asc(sessions.startedAt)),
+      db
+        .select()
+        .from(hostEvents)
+        .where(eq(hostEvents.taskId, id))
+        .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq)),
+      db.select().from(approvals).where(eq(approvals.taskId, id)).orderBy(desc(approvals.requestedAt)),
+      db.select().from(diffComments).where(eq(diffComments.taskId, id)).orderBy(asc(diffComments.createdAt)),
+      db.select().from(artifacts).where(eq(artifacts.taskId, id)).orderBy(desc(artifacts.createdAt)),
+      db.select().from(executorSwitches).where(eq(executorSwitches.taskId, id)).orderBy(asc(executorSwitches.createdAt)),
+      sessionService ? sessionService.listQueue(id) : Promise.resolve([]),
+      sessionService ? sessionService.listCheckpoints(id) : Promise.resolve([]),
+      mcpService ? mcpService.getTaskHandoffOverview(id) : Promise.resolve(null),
+    ]);
 
     const orderedEvents = sortAndFilterTaskEvents(events, task.harness);
     const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
@@ -485,6 +550,7 @@ export function createTaskRoutes(
       switches,
       queueItems,
       checkpoints,
+      ...(handoffOverview ? { handoffOverview } : {}),
     });
   });
 
@@ -820,6 +886,7 @@ export function createTaskRoutes(
         auth.user.username,
         getClientIp(c),
         c.req.header('user-agent'),
+        { deployCommand: parsed.data.deployCommand },
       );
       if (sessionService) {
         void sessionService
@@ -880,6 +947,35 @@ export function createTaskRoutes(
     if (!task) return c.json({ error: 'Task not found' }, 404);
 
     try {
+      let contractPromptSuffix = '';
+      if (parsed.data.handoffContract && mcpService) {
+        const armed = await mcpService.requestTaskAcceptance({
+          sourceTaskId: task.id,
+          reviewerTaskId: parsed.data.handoffContract.reviewerTaskId ?? undefined,
+          reviewerHarness: parsed.data.handoffContract.reviewerHarness,
+          reviewerModel: parsed.data.handoffContract.reviewerModel,
+          summary: parsed.data.handoffContract.summary,
+          criteria: parsed.data.handoffContract.criteria,
+          disposalPolicy: parsed.data.handoffContract.disposalPolicy,
+          deployCommand: parsed.data.handoffContract.deployCommand ?? undefined,
+          maxRounds: parsed.data.handoffContract.maxRounds,
+          triggerMode: 'on_turn_settle',
+          actor: auth.user.username,
+        });
+        const revInfo = armed.reviewerTask as
+          | { taskId?: string; title?: string; harness?: string }
+          | undefined;
+        const cInfo = armed.contract as
+          | { id?: string; disposalPolicy?: string; maxRounds?: number }
+          | undefined;
+        if (revInfo?.taskId && cInfo?.id) {
+          contractPromptSuffix =
+            `\n\n[系统已登记完工验收契约 ${cInfo.id}：当你完成本轮任务并结束回合时，平台将自动把你的改动移交会话「${revInfo.title ?? revInfo.taskId}」(${revInfo.taskId}) 进行独立验收；通过后自动执行 ${cInfo.disposalPolicy ?? 'merge_push_deploy'}（未通过最多自动打回 ${cInfo.maxRounds ?? 5} 轮返工）。请专注完成实施与自测。]`;
+        }
+      }
+
+      const effectiveRawPrompt = `${parsed.data.prompt}${contractPromptSuffix}`;
+
       // Mid-thread cross-harness or cross-channel switch with 16k dynamic Portable Handoff + follow-up prompt
       const channelChanged =
         parsed.data.targetChannelId !== undefined &&
@@ -892,7 +988,7 @@ export function createTaskRoutes(
             parsed.data.targetChannelId !== undefined ? parsed.data.targetChannelId : null,
           targetModel: parsed.data.targetModel,
           targetEffort: parsed.data.targetEffort,
-          followUpPrompt: parsed.data.prompt,
+          followUpPrompt: effectiveRawPrompt,
           attachments: parsed.data.attachments,
           chips: parsed.data.chips,
           collaborationMode: parsed.data.collaborationMode,
@@ -907,7 +1003,7 @@ export function createTaskRoutes(
       if (parsed.data.dispatchMode === 'queue') {
         const queued = await sessionService.enqueueMessage(
           task.id,
-          parsed.data.prompt,
+          effectiveRawPrompt,
           parsed.data.attachments,
           parsed.data.chips,
         );
@@ -917,7 +1013,7 @@ export function createTaskRoutes(
       if (parsed.data.dispatchMode === 'steer') {
         const steered = await sessionService.steerMessage(
           task,
-          parsed.data.prompt,
+          effectiveRawPrompt,
           parsed.data.attachments,
           parsed.data.chips,
           auth.user.username,
@@ -929,7 +1025,7 @@ export function createTaskRoutes(
       }
 
       const composedPrompt = formatPromptWithChips(
-        parsed.data.prompt,
+        effectiveRawPrompt,
         parsed.data.chips,
         task.harness as HarnessKind,
       );

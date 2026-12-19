@@ -15,9 +15,11 @@ import {
 } from '../../components/ui/icons';
 import { Banner, Button } from '../../components/ui/primitives';
 import {
+  formatHostOsShort,
   githubApi,
   hostsApi,
   isScratchChatProject,
+  isWindowsOs,
   projectsApi,
   type GithubRepoItem,
   type HostBrowseDirEntry,
@@ -177,7 +179,7 @@ export function AddProjectModal({
     () => activeHosts.find((h) => h.id === hostId) ?? activeHosts.find((h) => h.online) ?? activeHosts[0] ?? null,
     [activeHosts, hostId],
   );
-  const isWinHost = Boolean(selectedHost?.os.toLowerCase().includes('win'));
+  const isWinHost = isWindowsOs(selectedHost?.os);
 
   const hostProjects = useMemo(
     () => projects.filter((p) => !isScratchChatProject(p) && p.hostId === selectedHost?.id),
@@ -392,7 +394,10 @@ export function AddProjectModal({
       : undefined;
     if (existing) {
       onSelectHost?.(existing.hostId);
-      onProjectAdded({ ...existing, alreadyExisted: true }, { openNewChat: true });
+      onProjectAdded(
+        { ...existing, alreadyExisted: true },
+        { openNewChat: openedFromNewSession ? true : openNewChatAfter },
+      );
       onClose();
     } else {
       await registerPath(entry.path, entry.name, `entry:${entry.path}`);
@@ -505,11 +510,7 @@ export function AddProjectModal({
               <div className="cc-ap-host-pills">
                 {activeHosts.map((h) => {
                   const active = selectedHost?.id === h.id;
-                  const osTag = h.os.toLowerCase().includes('win')
-                    ? 'Win'
-                    : h.os.toLowerCase().includes('darwin')
-                      ? 'Mac'
-                      : h.os;
+                  const osTag = formatHostOsShort(h.os);
                   return (
                     <button
                       key={h.id}
@@ -799,16 +800,6 @@ export function AddProjectModal({
                               {rowBusy ? '添加中…' : '选为项目'}
                             </Button>
                           )}
-                          <button
-                            type="button"
-                            className="cc-mini-btn"
-                            title="打开子目录"
-                            aria-label={`进入 ${entry.name}`}
-                            disabled={browseLoading}
-                            onClick={() => void loadDirectory(selectedHost.id, entry.path)}
-                          >
-                            <ChevronRightIcon size={12} />
-                          </button>
                         </div>
                       </div>
                     );
@@ -910,7 +901,19 @@ export function AddProjectModal({
                     aria-label="搜索 GitHub 仓库"
                   />
                 </div>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--dim)', whiteSpace: 'nowrap' }}>
+                <span
+                  className="mono"
+                  title={selectedHost.cloneRoot || '默认目录'}
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--dim)',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    minWidth: 0,
+                    maxWidth: '45%',
+                  }}
+                >
                   目标：{selectedHost.cloneRoot || '默认目录'}
                 </span>
                 <button

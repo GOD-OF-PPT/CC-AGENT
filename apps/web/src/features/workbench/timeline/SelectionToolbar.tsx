@@ -106,7 +106,9 @@ export function SelectionToolbar({
       style={{ left: sel.x, top: sel.y }}
       role="toolbar"
       aria-label="划词快捷操作"
-      onPointerDown={(e) => e.preventDefault()}
+      onPointerDown={(e) => {
+        if (e.pointerType === 'mouse') e.preventDefault();
+      }}
       onMouseDown={(e) => e.preventDefault()}
     >
       <button

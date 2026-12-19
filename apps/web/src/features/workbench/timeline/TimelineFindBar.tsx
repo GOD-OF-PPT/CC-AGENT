@@ -70,6 +70,9 @@ export function TimelineFindBar({
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
         const active = document.activeElement;
+        if (active?.closest('.cc-composer-input') && (active as HTMLTextAreaElement).value?.length > 160) {
+          return;
+        }
         const inCenter =
           !active ||
           active === document.body ||
@@ -135,6 +138,7 @@ export function TimelineFindBar({
       rangesRef.current = [];
       setMatchCount(0);
       setActiveIdx(0);
+      setQuery('');
       clearVisualHighlights();
       return;
     }
@@ -215,6 +219,20 @@ export function TimelineFindBar({
           }
         }}
       />
+      {query.length > 0 && (
+        <button
+          type="button"
+          className="cc-mini-btn"
+          onClick={() => {
+            setQuery('');
+            inputRef.current?.focus();
+          }}
+          title="清空搜索词"
+          aria-label="清空搜索词"
+        >
+          清空
+        </button>
+      )}
       <span className="v3-find-count mono">
         {matchCount > 0 ? `${activeIdx + 1}/${matchCount}` : '0/0'}
       </span>

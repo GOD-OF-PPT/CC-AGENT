@@ -889,13 +889,14 @@ export function MarkdownContent({
       const level = heading[1]!.length;
       const content = renderInline(heading[2]!, `h-${blockIdx}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl);
       const levelCls = `h-lv${Math.min(level, 4)}`;
+      const HeadingTag = level <= 1 ? 'h2' : level === 2 ? 'h3' : level === 3 ? 'h4' : 'h5';
       blocks.push(
-        <div
+        <HeadingTag
           key={`h-${blockIdx++}`}
           className={`cc-md-heading ${levelCls}${blocks.length === 0 ? ' is-first' : ''}`}
         >
           {content}
-        </div>,
+        </HeadingTag>,
       );
       i++;
       continue;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { isFinePointerDevice } from '../../lib/mobileTouch';
 import {
@@ -20,6 +20,7 @@ export function getHarnessMeta(harness: string | null | undefined): {
   if (key.includes('droid') || key.includes('factory')) return { cls: 'droid', label: 'Droid' };
   if (key.includes('antigravity') || key.includes('gemini')) return { cls: 'antigravity', label: 'Antigravity' };
   if (key === 'dsh' || key.includes('deepseek')) return { cls: 'dsh', label: 'DSH' };
+  if (key === 'pty') return { cls: 'other', label: '终端' };
   return { cls: 'other', label: harness || 'Agent' };
 }
 
@@ -73,7 +74,7 @@ interface ActiveTooltip {
   kbd?: string;
   left: number;
   top: number;
-  placement: 'top' | 'bottom';
+  placement: 'top' | 'bottom' | 'right';
 }
 
 /**
@@ -83,6 +84,7 @@ interface ActiveTooltip {
  */
 export function DesktopTooltipLayer() {
   const [tip, setTip] = useState<ActiveTooltip | null>(null);
+  const tipRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -110,10 +112,21 @@ export function DesktopTooltipLayer() {
         clear();
         return;
       }
+      // For left mini-rail buttons, show tooltip cleanly to the right instead of drifting over the timeline
+      if (el.closest('.v5-desktop-mini-rail')) {
+        setTip({
+          text,
+          kbd,
+          left: rect.right + 8,
+          top: rect.top + rect.height / 2,
+          placement: 'right',
+        });
+        return;
+      }
       const preferBottom = rect.top < 54;
       const rawLeft = rect.left + rect.width / 2;
-      const maxHalf = Math.min(144, Math.max(88, Math.floor(window.innerWidth / 2) - 12));
-      const clampedLeft = Math.max(maxHalf, Math.min(window.innerWidth - maxHalf, rawLeft));
+      const estHalf = Math.min(144, Math.max(36, Math.ceil(text.length * 6.5) + (kbd ? 24 : 12)));
+      const clampedLeft = Math.max(estHalf + 8, Math.min(window.innerWidth - estHalf - 8, rawLeft));
       const top = preferBottom ? rect.bottom + 7 : rect.top - 7;
       setTip({
         text,
@@ -157,11 +170,16 @@ export function DesktopTooltipLayer() {
       }
     };
 
+    const onKeyDown = () => {
+      if (activeTarget) clear();
+    };
+
     document.addEventListener('pointerover', onPointerOver, { passive: true });
     document.addEventListener('pointerout', onPointerOut, { passive: true });
     document.addEventListener('pointerdown', clear, { passive: true });
     document.addEventListener('focusin', onFocusIn, { passive: true });
     document.addEventListener('focusout', clear, { passive: true });
+    window.addEventListener('keydown', onKeyDown, { passive: true });
     window.addEventListener('scroll', clear, { passive: true, capture: true });
     window.addEventListener('resize', clear, { passive: true });
 
@@ -172,15 +190,29 @@ export function DesktopTooltipLayer() {
       document.removeEventListener('pointerdown', clear);
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('focusout', clear);
+      window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('scroll', clear, true);
       window.removeEventListener('resize', clear);
     };
   }, []);
 
+  useLayoutEffect(() => {
+    const el = tipRef.current;
+    if (!el || !tip || tip.placement === 'right') return;
+    const rect = el.getBoundingClientRect();
+    const vw = window.innerWidth;
+    if (rect.left < 8) {
+      el.style.left = `${Math.round(tip.left + (8 - rect.left))}px`;
+    } else if (rect.right > vw - 8) {
+      el.style.left = `${Math.round(tip.left - (rect.right - (vw - 8)))}px`;
+    }
+  }, [tip]);
+
   if (!tip || typeof document === 'undefined') return null;
 
   return createPortal(
     <div
+      ref={tipRef}
       className={`v5-desktop-tooltip is-${tip.placement}`}
       style={{ left: tip.left, top: tip.top }}
       role="tooltip"

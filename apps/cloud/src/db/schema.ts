@@ -151,6 +151,7 @@ export const projects = pgTable(
     githubRepo: text('github_repo'),
     defaultBranch: text('default_branch').notNull().default('main'),
     safeCommandsJson: jsonb('safe_commands_json').$type<string[]>().notNull().default([]),
+    deployCommand: text('deploy_command'),
     maxConcurrentTasks: integer('max_concurrent_tasks'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -620,6 +621,7 @@ export const threadQueueItems = pgTable(
     prompt: text('prompt').notNull(),
     attachmentsJson: jsonb('attachments_json').$type<unknown[]>().notNull().default([]),
     chipsJson: jsonb('chips_json').$type<unknown[]>().notNull().default([]),
+    metaJson: jsonb('meta_json').$type<Record<string, unknown>>().notNull().default({}),
     status: text('status').notNull().default('queued'), // 'queued' | 'paused' | 'promoted' | 'dispatched' | 'cancelled'
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -723,6 +725,99 @@ export const modelChannels = pgTable('model_channels', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export interface CrossSessionMessageMeta {
+  messageId: string;
+  contractId?: string | null;
+  correlationId: string;
+  roundNo: number;
+  maxRounds?: number;
+  kind:
+    | 'message'
+    | 'acceptance_request'
+    | 'verdict_approved'
+    | 'verdict_changes_requested'
+    | 'verdict_escalated';
+  fromTaskId?: string | null;
+  fromTitle?: string | null;
+  fromHarness?: string | null;
+  toTaskId: string;
+  toTitle?: string | null;
+  disposalPolicy?: string | null;
+  disposalResult?: Record<string, unknown> | null;
+}
+
+export const sessionMessages = pgTable(
+  'session_messages',
+  {
+    id: text('id').primaryKey(),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    fromTaskId: text('from_task_id').references(() => tasks.id, { onDelete: 'set null' }),
+    fromSessionId: text('from_session_id'),
+    toTaskId: text('to_task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    toSessionId: text('to_session_id'),
+    contractId: text('contract_id'),
+    correlationId: text('correlation_id').notNull(),
+    roundNo: integer('round_no').notNull().default(1),
+    kind: text('kind').notNull().default('message'),
+    body: text('body').notNull(),
+    contextEnvelopeJson: jsonb('context_envelope_json').$type<Record<string, unknown>>().notNull().default({}),
+    deliveryStatus: text('delivery_status').notNull().default('queued'), // 'queued' | 'delivered' | 'cancelled' | 'failed'
+    queueItemId: text('queue_item_id'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    deliveredAt: timestamp('delivered_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('idx_session_messages_to_task_id').on(table.toTaskId),
+    index('idx_session_messages_from_task_id').on(table.fromTaskId),
+    index('idx_session_messages_correlation_id').on(table.correlationId),
+  ],
+);
+
+export const taskHandoffContracts = pgTable(
+  'task_handoff_contracts',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    sourceTaskId: text('source_task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    reviewerTaskId: text('reviewer_task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    correlationId: text('correlation_id').notNull(),
+    triggerMode: text('trigger_mode').notNull().default('on_turn_settle'), // 'on_turn_settle' | 'immediate'
+    criteria: text('criteria').notNull().default(''),
+    disposalPolicy: text('disposal_policy').notNull().default('merge_push_deploy'), // 'merge_push_deploy' | 'merge_and_push' | 'merge' | 'commit' | 'create_pr' | 'require_human_approval' | 'report_only'
+    deployCommand: text('deploy_command'),
+    reworkPolicy: text('rework_policy').notNull().default('auto_return'), // 'auto_return' | 'notify_human'
+    maxRounds: integer('max_rounds').notNull().default(5),
+    currentRound: integer('current_round').notNull().default(0),
+    autoCreatedReviewer: boolean('auto_created_reviewer').notNull().default(false),
+    status: text('status').notNull().default('armed'), // 'armed' | 'in_review' | 'changes_requested' | 'approved' | 'disposed' | 'escalated' | 'cancelled'
+    lastSummary: text('last_summary'),
+    verdictSummary: text('verdict_summary'),
+    findingsJson: jsonb('findings_json').$type<unknown[]>().notNull().default([]),
+    disposalResultJson: jsonb('disposal_result_json').$type<Record<string, unknown>>().notNull().default({}),
+    pendingApprovalId: text('pending_approval_id'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_handoff_contracts_source_task').on(table.sourceTaskId),
+    index('idx_handoff_contracts_reviewer_task').on(table.reviewerTaskId),
+    index('idx_handoff_contracts_status').on(table.status),
+  ],
+);
+
 export const schema = {
   users,
   credentials,
@@ -756,6 +851,8 @@ export const schema = {
   threadQueueItems,
   hostSkillsCatalog,
   threadCheckpoints,
+  sessionMessages,
+  taskHandoffContracts,
 };
 
 export type Schema = typeof schema;
@@ -774,4 +871,6 @@ export type ThreadQueueItemRow = typeof threadQueueItems.$inferSelect;
 export type HostSkillsCatalogRow = typeof hostSkillsCatalog.$inferSelect;
 export type ThreadCheckpointRow = typeof threadCheckpoints.$inferSelect;
 export type ModelChannelRow = typeof modelChannels.$inferSelect;
+export type SessionMessageRow = typeof sessionMessages.$inferSelect;
+export type TaskHandoffContractRow = typeof taskHandoffContracts.$inferSelect;
 export { integer };

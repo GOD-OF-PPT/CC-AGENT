@@ -7,7 +7,13 @@ import { getClientIp, sha256Hex } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
 import { hosts } from '../db/schema.js';
 import { STANDARD_ROLES } from '../teams/routes.js';
-import { MCP_TOOL_DEFINITIONS, type McpOrchestrationService } from './server.js';
+import {
+  DEFAULT_HANDOFF_DISPOSAL_POLICY,
+  DEFAULT_HANDOFF_MAX_ROUNDS,
+  HANDOFF_DISPOSAL_POLICIES,
+  MCP_TOOL_DEFINITIONS,
+  type McpOrchestrationService,
+} from './server.js';
 
 const planStepSchema = z.object({
   stepNo: z.number().int().min(1).optional(),
@@ -32,6 +38,25 @@ const rejectPlanSchema = z.object({
   feedbackNote: z.string().min(1).max(4000),
 });
 
+export const handoffContractInputSchema = z.object({
+  reviewerTaskId: z.string().max(120).nullable().optional(),
+  reviewerHarness: z.enum(HARNESS_KINDS).optional(),
+  reviewerModel: z.string().max(120).optional(),
+  summary: z.string().max(20_000).optional(),
+  criteria: z.string().max(10_000).optional(),
+  disposalPolicy: z.enum(HANDOFF_DISPOSAL_POLICIES).default(DEFAULT_HANDOFF_DISPOSAL_POLICY),
+  deployCommand: z.string().max(1000).nullable().optional(),
+  maxRounds: z.number().int().min(1).max(20).default(DEFAULT_HANDOFF_MAX_ROUNDS),
+  triggerMode: z.enum(['immediate', 'on_turn_settle']).default('on_turn_settle'),
+});
+
+const crossMessageSchema = z.object({
+  targetTaskId: z.string().min(1).max(120),
+  message: z.string().min(1).max(100_000),
+  attachMyContext: z.boolean().optional(),
+  deliveryMode: z.enum(['auto', 'queue']).optional(),
+});
+
 /**
  * Authenticated Web / Owner MCP JSON-RPC 2.0 endpoint (`/api/mcp`).
  */
@@ -50,9 +75,11 @@ export function createMcpRoutes(mcpService: McpOrchestrationService): Hono<AuthE
     }
     const taskId = c.req.header('x-cc-task-id') || undefined;
     const sessionId = c.req.header('x-cc-session-id') || undefined;
+    const cwd = c.req.header('x-cc-cwd') || undefined;
     const resp = await mcpService.handleJsonRpc(body, {
       taskId,
       sessionId,
+      cwd,
       actor: auth.user.username,
     });
     return c.json(resp);
@@ -95,6 +122,7 @@ export function createHostMcpRoute(db: AppDb, mcpService: McpOrchestrationServic
     const toolName = typeof reqObj?.params?.name === 'string' ? reqObj.params.name : '';
     const taskIdHeader = c.req.header('x-cc-task-id') || undefined;
     const sessionIdHeader = c.req.header('x-cc-session-id') || undefined;
+    const cwdHeader = c.req.header('x-cc-cwd') || undefined;
     if (methodName === 'initialize' || methodName === 'tools/list' || methodName === 'tools/call') {
       console.log(
         `[cc-cloud] mcp.host host=${host.id} method=${methodName}${toolName ? ` tool=${toolName}` : ''} task=${taskIdHeader ?? '-'}`,
@@ -105,6 +133,7 @@ export function createHostMcpRoute(db: AppDb, mcpService: McpOrchestrationServic
       hostId: host.id,
       taskId: taskIdHeader,
       sessionId: sessionIdHeader,
+      cwd: cwdHeader,
       actor: `host:${host.name}`,
     });
     return c.json(resp);
@@ -196,6 +225,74 @@ export function mountPlanRoutes(router: Hono<AuthEnv>, mcpService: McpOrchestrat
         getClientIp(c),
         c.req.header('user-agent'),
       );
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  // Cross-session handoff contracts & peer mailbox endpoints
+  router.get('/:id/handoff-contracts', async (c) => {
+    const id = c.req.param('id');
+    const overview = await mcpService.getTaskHandoffOverview(id);
+    return c.json(overview);
+  });
+
+  router.post('/:id/handoff-contracts', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = handoffContractInputSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid handoff contract payload', details: parsed.error.flatten() }, 400);
+    }
+    try {
+      const res = await mcpService.requestTaskAcceptance({
+        sourceTaskId: id,
+        reviewerTaskId: parsed.data.reviewerTaskId ?? undefined,
+        reviewerHarness: parsed.data.reviewerHarness,
+        reviewerModel: parsed.data.reviewerModel,
+        summary: parsed.data.summary,
+        criteria: parsed.data.criteria,
+        disposalPolicy: parsed.data.disposalPolicy,
+        deployCommand: parsed.data.deployCommand ?? undefined,
+        maxRounds: parsed.data.maxRounds,
+        triggerMode: parsed.data.triggerMode,
+        actor: auth.user.username,
+      });
+      return c.json(res, 201);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.delete('/:id/handoff-contracts/:contractId', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const contractId = c.req.param('contractId');
+    try {
+      const res = await mcpService.cancelHandoffContract(id, contractId, auth.user.username);
+      return c.json(res);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 404);
+    }
+  });
+
+  router.post('/:id/cross-message', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = crossMessageSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid cross-session message payload', details: parsed.error.flatten() }, 400);
+    }
+    try {
+      const res = await mcpService.sendPeerSessionMessage({
+        fromTaskId: id,
+        targetTaskOrExtId: parsed.data.targetTaskId,
+        message: parsed.data.message,
+        attachMyContext: parsed.data.attachMyContext,
+        deliveryMode: parsed.data.deliveryMode,
+        actor: auth.user.username,
+      });
       return c.json(res);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);

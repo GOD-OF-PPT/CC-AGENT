@@ -133,6 +133,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     imageService,
     teamService,
     pushService,
+    githubService,
+    approvalService,
     externalService,
     automationScheduler,
   });

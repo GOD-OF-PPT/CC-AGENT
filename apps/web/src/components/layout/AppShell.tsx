@@ -15,6 +15,7 @@ import {
 } from '../../lib/theme';
 import {
   attachBackdropTouchLock,
+  isCoarsePointerDevice,
   useBackDismiss,
 } from '../../lib/mobileTouch';
 import { ConfirmModal } from '../ui/ConfirmArm';
@@ -46,18 +47,6 @@ import {
   WorkflowIcon,
 } from '../ui/icons';
 import { DesktopTooltipLayer } from '../ui/IconFirst';
-
-export type NavTab =
-  | 'workbench'
-  | 'inbox'
-  | 'board'
-  | 'plan'
-  | 'timeline'
-  | 'diff'
-  | 'workflows'
-  | 'automations'
-  | 'quotas'
-  | 'terminal';
 
 const SIDEBAR_WIDTH_KEY = 'cc_sidebar_w_v3';
 
@@ -159,37 +148,33 @@ export function AppShell({
   onLogout,
   children,
 }: AppShellProps) {
-  const [isMobileViewport, setIsMobileViewport] = useState(
-    () => typeof window !== 'undefined' && window.innerWidth <= 860,
-  );
-  const [internalCollapsed, setInternalCollapsed] = useState(
-    () => typeof window !== 'undefined' && window.innerWidth <= 860,
-  );
+  const checkMobileDrawerMode = () =>
+    typeof window !== 'undefined' &&
+    (window.innerWidth <= 860 || (window.innerHeight <= 560 && isCoarsePointerDevice()));
+  const [isMobileViewport, setIsMobileViewport] = useState(checkMobileDrawerMode);
+  const [internalCollapsed, setInternalCollapsed] = useState(checkMobileDrawerMode);
   const sidebarCollapsed = controlledCollapsed ?? internalCollapsed;
   const toggleSidebar = () => {
     if (onToggleSidebarCollapsed) onToggleSidebarCollapsed();
     else setInternalCollapsed((v) => !v);
   };
   const closeMobileSidebarIfOpen = () => {
-    if ((isMobileViewport || (typeof window !== 'undefined' && window.innerWidth <= 860)) && !sidebarCollapsed) {
+    if ((isMobileViewport || checkMobileDrawerMode()) && !sidebarCollapsed) {
       toggleSidebar();
     }
   };
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const update = () => setIsMobileViewport(window.innerWidth <= 860);
+    const update = () => setIsMobileViewport(checkMobileDrawerMode());
     update();
-    if (typeof window.matchMedia === 'function') {
-      const mq = window.matchMedia('(max-width: 860px)');
-      const onChange = (e: MediaQueryListEvent) => setIsMobileViewport(e.matches);
-      if (typeof mq.addEventListener === 'function') {
-        mq.addEventListener('change', onChange);
-        return () => mq.removeEventListener('change', onChange);
-      }
-    }
+    const mq = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 860px)') : null;
+    mq?.addEventListener?.('change', update);
     window.addEventListener('resize', update);
-    return () => window.removeEventListener('resize', update);
+    return () => {
+      mq?.removeEventListener?.('change', update);
+      window.removeEventListener('resize', update);
+    };
   }, []);
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(loadSavedSidebarWidth);
@@ -277,6 +262,12 @@ export function AppShell({
 
   useBackDismiss(mobileDrawerOpen, toggleSidebar, 'mobile-sidebar-drawer');
   useBackDismiss(hostMenuOpen, () => setHostMenuOpen(false), 'host-status-popover');
+  useBackDismiss(themeMenuOpen, () => setThemeMenuOpen(false), 'theme-preset-popover');
+
+  useEffect(() => {
+    setHostMenuOpen(false);
+    setThemeMenuOpen(false);
+  }, [sidebarCollapsed]);
 
   // Lock background timeline touch scrolling, inert main content, & handle Escape while mobile drawer is open
   useEffect(() => {
@@ -301,7 +292,7 @@ export function AppShell({
         !themeMenuOpen &&
         !document.documentElement.hasAttribute('data-overlay-open') &&
         !document.querySelector(
-          '.v3-mobile-sheet-backdrop, .v3-modal-backdrop, .v3-approval-backdrop, .v3-model-sheet-backdrop',
+          '.v3-mobile-sheet-backdrop, .v3-modal-backdrop, .v3-approval-sheet-backdrop, .v3-model-sheet-backdrop, .v3-terminal-shell.is-fullscreen',
         )
       ) {
         e.preventDefault();
@@ -645,19 +636,6 @@ export function AppShell({
               </div>
             )}
           </div>
-          {isMobileViewport && (
-            <button
-              type="button"
-              className="v5-user-avatar-btn"
-              onClick={() => {
-                closeMobileSidebarIfOpen();
-                setLogoutConfirmOpen(true);
-              }}
-              aria-label="退出登录"
-            >
-              {userInitial}
-            </button>
-          )}
           <button
             type="button"
             className="v4-rail-icon-btn"
@@ -703,15 +681,32 @@ export function AppShell({
           >
             <div className="v4-theme-preset-popover-head">
               <span>视觉风格</span>
-              <button
-                type="button"
-                className="v4-rail-icon-btn"
-                onClick={onToggleTheme}
-                aria-label={theme === 'dark' ? '切换浅色' : '切换深色'}
-                data-tip={theme === 'dark' ? '切换浅色' : '切换深色'}
-              >
-                {theme === 'dark' ? <SunIcon size={13} /> : <MoonIcon size={13} />}
-              </button>
+              <div className="v4-theme-mode-seg" role="group" aria-label="明暗模式">
+                <button
+                  type="button"
+                  className={`v4-theme-mode-btn ${theme === 'light' ? 'active' : ''}`}
+                  aria-pressed={theme === 'light'}
+                  aria-label="切换浅色"
+                  onClick={() => {
+                    if (theme !== 'light') onToggleTheme();
+                  }}
+                >
+                  <SunIcon size={12} />
+                  <span>浅色</span>
+                </button>
+                <button
+                  type="button"
+                  className={`v4-theme-mode-btn ${theme === 'dark' ? 'active' : ''}`}
+                  aria-pressed={theme === 'dark'}
+                  aria-label="切换深色"
+                  onClick={() => {
+                    if (theme !== 'dark') onToggleTheme();
+                  }}
+                >
+                  <MoonIcon size={12} />
+                  <span>深色</span>
+                </button>
+              </div>
             </div>
             {THEME_PRESETS.map((preset) => {
               const isActive = preset.id === themePreset;
@@ -751,22 +746,6 @@ export function AppShell({
 
   const sidebarFooterSlot = (
     <div className="v4-rail-footer v5-icon-footer">
-      {pendingApprovalCount > 0 && !isMobileViewport && (
-        <button
-          type="button"
-          className="v4-approval-banner"
-          onClick={() => {
-            closeMobileSidebarIfOpen();
-            onJumpToPendingApproval?.();
-          }}
-          data-tip="跳转到待审批会话"
-          aria-label={`待审批 ${pendingApprovalCount} 项`}
-        >
-          <ShieldAlertIcon size={13} />
-          <span>待审批 {pendingApprovalCount}</span>
-        </button>
-      )}
-
       {warningQuotas.length > 0 && (
         <button
           type="button"
@@ -936,10 +915,15 @@ export function AppShell({
     </div>
   );
 
+  const showMobileFloatingTrigger = sidebarCollapsed && isMobileViewport;
+
   return (
-    <div ref={shellRef} className={`v3-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}>
+    <div
+      ref={shellRef}
+      className={`v3-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''} ${showMobileFloatingTrigger ? 'has-mobile-rail-trigger' : ''}`}
+    >
       {/* Mobile collapsed single-icon drawer trigger with approval count & host status pip */}
-      {sidebarCollapsed && isMobileViewport && (
+      {showMobileFloatingTrigger && (
         <div
           ref={railBarRef}
           className={`v4-collapsed-rail-bar is-mobile-trigger ${pendingApprovalCount > 0 ? 'has-approval' : ''}`}
@@ -1011,17 +995,6 @@ export function AppShell({
               >
                 <NewChatIcon size={15} />
               </button>
-              {onOpenAddProject && (
-                <button
-                  type="button"
-                  className="v4-rail-icon-btn"
-                  data-tip="新建项目"
-                  aria-label="新建项目"
-                  onClick={() => onOpenAddProject(selectedHostId)}
-                >
-                  <FolderIcon size={15} />
-                </button>
-              )}
               <button
                 type="button"
                 className="v4-rail-icon-btn v4-rail-jump-quick"
@@ -1042,6 +1015,43 @@ export function AppShell({
                 >
                   <ShieldAlertIcon size={15} />
                   <span className="v5-mini-rail-badge">{pendingApprovalCount}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className={`v4-rail-icon-btn v5-mini-rail-host-btn ${isDegraded || !currentHost?.online ? 'offline' : ''}`}
+                data-tip={
+                  warningQuotas.length > 0
+                    ? `${currentHost?.name ?? '宿主机'} · ${hostStatusLabel} · 配额预警`
+                    : `${currentHost?.name ?? '未配对主机'} · ${hostStatusLabel}`
+                }
+                aria-label={`宿主机状态：${currentHost?.name ?? '未配对主机'} ${hostStatusLabel}`}
+                onClick={() => {
+                  if (isDegraded) onProbeOrReconnect();
+                  else onOpenSettings(warningQuotas.length > 0 ? 'quotas' : 'hosts');
+                }}
+              >
+                <ServerIcon size={15} />
+                <span
+                  className={`v5-mini-host-dot ${
+                    isDegraded || !currentHost?.online
+                      ? 'offline'
+                      : warningQuotas.length > 0
+                        ? 'warn'
+                        : 'online'
+                  }`}
+                  aria-hidden="true"
+                />
+              </button>
+              {onOpenAddProject && (
+                <button
+                  type="button"
+                  className="v4-rail-icon-btn"
+                  data-tip="新建项目"
+                  aria-label="新建项目"
+                  onClick={() => onOpenAddProject(selectedHostId)}
+                >
+                  <FolderIcon size={15} />
                 </button>
               )}
             </div>
@@ -1073,6 +1083,17 @@ export function AppShell({
               >
                 <ClockIcon size={15} />
               </button>
+              <button
+                type="button"
+                className="v4-rail-icon-btn"
+                data-tip="设置"
+                data-kbd="⌘,"
+                aria-label="设置"
+                onClick={() => onOpenSettings('models')}
+              >
+                <SettingsIcon size={15} />
+              </button>
+              {renderThemePickerTrigger(15)}
               {onOpenShortcutsHelp && (
                 <button
                   type="button"
@@ -1085,26 +1106,6 @@ export function AppShell({
                   <CommandIcon size={15} />
                 </button>
               )}
-              {renderThemePickerTrigger(15)}
-              <button
-                type="button"
-                className="v4-rail-icon-btn"
-                data-tip={theme === 'dark' ? '切换浅色' : '切换深色'}
-                aria-label={theme === 'dark' ? '切换浅色' : '切换深色'}
-                onClick={onToggleTheme}
-              >
-                {theme === 'dark' ? <SunIcon size={15} /> : <MoonIcon size={15} />}
-              </button>
-              <button
-                type="button"
-                className="v4-rail-icon-btn"
-                data-tip="设置"
-                data-kbd="⌘,"
-                aria-label="设置"
-                onClick={() => onOpenSettings('hosts')}
-              >
-                <SettingsIcon size={15} />
-              </button>
               <button
                 type="button"
                 className="v5-user-avatar-btn"

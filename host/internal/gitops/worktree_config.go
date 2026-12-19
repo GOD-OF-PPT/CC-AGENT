@@ -33,6 +33,7 @@ type WorktreeConfig struct {
 	SharedDirectories []string
 	IncludePatterns   []string
 	SetupCommands     []string
+	DeployCommands    []string
 	SetupHash         string
 }
 
@@ -84,6 +85,11 @@ func parseStringOrSlice(raw any) []string {
 
 // parseSimpleWorktreeYAML parses cc-agent.yaml / orca.yaml without external YAML dependencies.
 func parseSimpleWorktreeYAML(content string) (shared []string, includes []string, setup []string) {
+	sh, inc, st, _ := parseSimpleWorktreeYAMLFull(content)
+	return sh, inc, st
+}
+
+func parseSimpleWorktreeYAMLFull(content string) (shared []string, includes []string, setup []string, deploy []string) {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 	section := ""
 	subSection := ""
@@ -111,6 +117,8 @@ func parseSimpleWorktreeYAML(content string) (shared []string, includes []string
 				includes = append(includes, val)
 			case "setup", "runOnWorktreeCreate", "scripts.setup", "scripts.postCreate":
 				setup = append(setup, val)
+			case "deploy", "runOnDeploy", "scripts.deploy":
+				deploy = append(deploy, val)
 			}
 			continue
 		}
@@ -138,6 +146,8 @@ func parseSimpleWorktreeYAML(content string) (shared []string, includes []string
 			switch fullKey {
 			case "setup", "runOnWorktreeCreate", "scripts.setup", "scripts.postCreate":
 				setup = append(setup, val)
+			case "deploy", "runOnDeploy", "scripts.deploy":
+				deploy = append(deploy, val)
 			}
 		} else if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
 			inner := strings.TrimSpace(val[1 : len(val)-1])
@@ -153,17 +163,24 @@ func parseSimpleWorktreeYAML(content string) (shared []string, includes []string
 					includes = append(includes, item)
 				case "setup", "runOnWorktreeCreate", "scripts.setup", "scripts.postCreate":
 					setup = append(setup, item)
+				case "deploy", "runOnDeploy", "scripts.deploy":
+					deploy = append(deploy, item)
 				}
 			}
 		}
 	}
-	return dedupeTrimmed(shared), dedupeTrimmed(includes), dedupeTrimmed(setup)
+	return dedupeTrimmed(shared), dedupeTrimmed(includes), dedupeTrimmed(setup), dedupeTrimmed(deploy)
 }
 
 func parseT3JSON(raw []byte) (shared []string, includes []string, setup []string) {
+	sh, inc, st, _ := parseT3JSONFull(raw)
+	return sh, inc, st
+}
+
+func parseT3JSONFull(raw []byte) (shared []string, includes []string, setup []string, deploy []string) {
 	var body map[string]any
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	shared = append(shared, parseStringOrSlice(body["sharedDirectories"])...)
 	shared = append(shared, parseStringOrSlice(body["shared_directories"])...)
@@ -175,11 +192,14 @@ func parseT3JSON(raw []byte) (shared []string, includes []string, setup []string
 
 	setup = append(setup, parseStringOrSlice(body["setup"])...)
 	setup = append(setup, parseStringOrSlice(body["runOnWorktreeCreate"])...)
+	deploy = append(deploy, parseStringOrSlice(body["deploy"])...)
+	deploy = append(deploy, parseStringOrSlice(body["runOnDeploy"])...)
 	if scripts, ok := body["scripts"].(map[string]any); ok {
 		setup = append(setup, parseStringOrSlice(scripts["setup"])...)
 		setup = append(setup, parseStringOrSlice(scripts["postCreate"])...)
+		deploy = append(deploy, parseStringOrSlice(scripts["deploy"])...)
 	}
-	return dedupeTrimmed(shared), dedupeTrimmed(includes), dedupeTrimmed(setup)
+	return dedupeTrimmed(shared), dedupeTrimmed(includes), dedupeTrimmed(setup), dedupeTrimmed(deploy)
 }
 
 func parseWorktreeIncludeFile(raw string) []string {
@@ -226,6 +246,7 @@ func LoadWorktreeConfig(repoPath string) (*WorktreeConfig, error) {
 		SharedDirectories: []string{},
 		IncludePatterns:   []string{},
 		SetupCommands:     []string{},
+		DeployCommands:    []string{},
 	}
 
 	candidates := []struct {
@@ -246,9 +267,9 @@ func LoadWorktreeConfig(repoPath string) (*WorktreeConfig, error) {
 		}
 		cfg.ConfigSource = c.name
 		if c.kind == "yaml" {
-			cfg.SharedDirectories, cfg.IncludePatterns, cfg.SetupCommands = parseSimpleWorktreeYAML(string(raw))
+			cfg.SharedDirectories, cfg.IncludePatterns, cfg.SetupCommands, cfg.DeployCommands = parseSimpleWorktreeYAMLFull(string(raw))
 		} else {
-			cfg.SharedDirectories, cfg.IncludePatterns, cfg.SetupCommands = parseT3JSON(raw)
+			cfg.SharedDirectories, cfg.IncludePatterns, cfg.SetupCommands, cfg.DeployCommands = parseT3JSONFull(raw)
 		}
 		break
 	}

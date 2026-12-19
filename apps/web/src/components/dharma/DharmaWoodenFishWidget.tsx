@@ -1092,7 +1092,7 @@ export function DharmaWoodenFishWidget({
     <div
       ref={rootRef}
       style={rootStyle}
-      className={`dharma-muyu-root is-variant-${variant} ${isCompactPane ? 'is-lifted' : ''} ${isTightCorner ? 'is-tight-corner' : ''} ${readerOpen ? 'is-reader-open' : ''} ${touchControlsOpen ? 'is-controls-open' : ''} ${isDragging ? 'is-dragging' : ''} ${isMoved ? 'is-moved' : ''} ${isSpeaking ? 'is-speaking' : ''}`}
+      className={`dharma-muyu-root is-variant-${variant} ${isCompactPane ? 'is-lifted' : ''} ${isTightCorner ? 'is-tight-corner' : ''} ${readerOpen ? 'is-reader-open' : ''} ${popoverAlign.alignLeft ? 'is-popover-align-left' : ''} ${touchControlsOpen ? 'is-controls-open' : ''} ${isDragging ? 'is-dragging' : ''} ${isMoved ? 'is-moved' : ''} ${isSpeaking ? 'is-speaking' : ''}`}
       data-testid="dharma-wooden-fish-widget"
       data-dharma-variant={variant}
       data-dharma-voice={voiceEnabled ? 'on' : 'off'}

@@ -284,8 +284,23 @@ export const authApi = {
   },
 };
 
+export function isWindowsOs(os: string | null | undefined): boolean {
+  const low = (os ?? '').trim().toLowerCase();
+  if (!low || low.includes('darwin') || low.includes('mac')) return false;
+  return low.startsWith('win') || low.includes('windows');
+}
+
+export function formatHostOsShort(os: string | null | undefined): string {
+  const raw = (os ?? '').trim();
+  const low = raw.toLowerCase();
+  if (isWindowsOs(low)) return 'Win';
+  if (low.includes('darwin') || low.includes('mac')) return 'Mac';
+  if (low.includes('linux')) return 'Linux';
+  return raw || 'OS';
+}
+
 export function buildHostResumeCommand(host: Pick<HostItem, 'os'>): string {
-  return host.os.toLowerCase().includes('win')
+  return isWindowsOs(host.os)
     ? 'cc-host service start'
     : '~/.local/bin/cc-host service start || cc-host service start';
 }
@@ -359,8 +374,105 @@ export interface ProjectItem {
   githubRepo?: string | null;
   defaultBranch: string;
   safeCommands: string[];
+  deployCommand?: string | null;
   maxConcurrentTasks?: number | null;
   createdAt: string;
+}
+
+export type HandoffDisposalPolicy =
+  | 'merge_push_deploy'
+  | 'merge_and_push'
+  | 'merge'
+  | 'commit'
+  | 'create_pr'
+  | 'require_human_approval'
+  | 'report_only';
+
+export interface HandoffContractPayload {
+  reviewerTaskId?: string | null;
+  reviewerHarness?: HarnessKind;
+  reviewerModel?: string;
+  summary?: string;
+  criteria?: string;
+  disposalPolicy?: HandoffDisposalPolicy;
+  deployCommand?: string | null;
+  maxRounds?: number;
+  triggerMode?: 'immediate' | 'on_turn_settle';
+}
+
+export interface HandoffContractSummaryItem {
+  id: string;
+  sourceTaskId: string;
+  sourceTitle?: string | null;
+  reviewerTaskId: string;
+  reviewerTitle?: string | null;
+  reviewerHarness?: HarnessKind | null;
+  reviewerModel?: string | null;
+  reviewerStatus?: string | null;
+  correlationId: string;
+  triggerMode: 'immediate' | 'on_turn_settle';
+  criteria: string;
+  disposalPolicy: HandoffDisposalPolicy;
+  deployCommand?: string | null;
+  maxRounds: number;
+  currentRound: number;
+  autoCreatedReviewer: boolean;
+  status:
+    | 'armed'
+    | 'in_review'
+    | 'changes_requested'
+    | 'approved'
+    | 'disposed'
+    | 'escalated'
+    | 'cancelled';
+  lastSummary?: string | null;
+  verdictSummary?: string | null;
+  disposalResult?: Record<string, unknown>;
+  pendingApprovalId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CrossSessionEventMeta {
+  messageId: string;
+  contractId?: string | null;
+  correlationId: string;
+  roundNo: number;
+  maxRounds?: number;
+  kind:
+    | 'message'
+    | 'acceptance_request'
+    | 'verdict_approved'
+    | 'verdict_changes_requested'
+    | 'verdict_escalated';
+  fromTaskId?: string | null;
+  fromTitle?: string | null;
+  fromHarness?: string | null;
+  toTaskId: string;
+  toTitle?: string | null;
+  disposalPolicy?: string | null;
+  disposalResult?: Record<string, unknown> | null;
+}
+
+export interface TaskHandoffOverview {
+  asSource: HandoffContractSummaryItem[];
+  asReviewer: HandoffContractSummaryItem[];
+  messages: Array<{
+    id: string;
+    direction: 'inbound' | 'outbound';
+    fromTaskId?: string | null;
+    fromTitle?: string | null;
+    toTaskId: string;
+    toTitle?: string | null;
+    contractId?: string | null;
+    correlationId: string;
+    roundNo: number;
+    kind: string;
+    body: string;
+    deliveryStatus: string;
+    createdAt: string;
+    deliveredAt?: string | null;
+  }>;
 }
 
 export type StandardRole = 'orchestrator' | 'designer' | 'implementer' | 'reviewer' | 'supervisor';
@@ -610,6 +722,7 @@ export interface TaskDetailResponse {
   }>;
   queueItems?: ThreadQueueItem[];
   checkpoints?: ThreadCheckpointItem[];
+  handoffOverview?: TaskHandoffOverview;
 }
 
 export interface HostBrowseDirEntry {
@@ -777,6 +890,7 @@ export const tasksApi = {
     asyncStart?: boolean;
     collaborationMode?: 'plan' | 'default';
     watchdogEnabled?: boolean;
+    handoffContract?: HandoffContractPayload;
   }) {
     return apiFetch<TaskItem>('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
   },
@@ -825,6 +939,7 @@ export const tasksApi = {
       targetModel?: string;
       targetEffort?: string;
       collaborationMode?: 'plan' | 'default';
+      handoffContract?: HandoffContractPayload;
     },
   ) {
     return apiFetch<{
@@ -848,6 +963,7 @@ export const tasksApi = {
         ...(options?.targetModel ? { targetModel: options.targetModel } : {}),
         ...(options?.targetEffort ? { targetEffort: options.targetEffort } : {}),
         ...(options?.collaborationMode ? { collaborationMode: options.collaborationMode } : {}),
+        ...(options?.handoffContract ? { handoffContract: options.handoffContract } : {}),
       }),
     });
   },
@@ -978,10 +1094,73 @@ export const tasksApi = {
       `/api/threads/${encodeURIComponent(id)}/events/${encodeURIComponent(String(seq))}/detail`,
     );
   },
-  finish(id: string, action: 'commit' | 'merge' | 'discard', commitMessage?: string) {
-    return apiFetch<{ ok: true; status: string }>(`/api/tasks/${encodeURIComponent(id)}/finish`, {
+  finish(
+    id: string,
+    action:
+      | 'commit'
+      | 'commit_and_push'
+      | 'merge'
+      | 'merge_and_push'
+      | 'merge_push_deploy'
+      | 'discard',
+    commitMessage?: string,
+    deployCommand?: string | null,
+  ) {
+    return apiFetch<{ ok: true; status: string; result?: Record<string, unknown> }>(
+      `/api/tasks/${encodeURIComponent(id)}/finish`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          action,
+          commitMessage,
+          ...(deployCommand !== undefined ? { deployCommand } : {}),
+        }),
+      },
+    );
+  },
+  handoffContracts(id: string) {
+    return apiFetch<TaskHandoffOverview>(`/api/tasks/${encodeURIComponent(id)}/handoff-contracts`);
+  },
+  createHandoffContract(id: string, payload: HandoffContractPayload) {
+    return apiFetch<{
+      ok: true;
+      contract: HandoffContractSummaryItem;
+      reviewerTask: {
+        taskId: string;
+        title: string;
+        harness: HarnessKind;
+        model: string;
+        autoCreated: boolean;
+      };
+      delivery?: string;
+    }>(`/api/tasks/${encodeURIComponent(id)}/handoff-contracts`, {
       method: 'POST',
-      body: JSON.stringify({ action, commitMessage }),
+      body: JSON.stringify(payload),
+    });
+  },
+  cancelHandoffContract(id: string, contractId: string) {
+    return apiFetch<{ ok: true; contractId: string; status: 'cancelled' }>(
+      `/api/tasks/${encodeURIComponent(id)}/handoff-contracts/${encodeURIComponent(contractId)}`,
+      { method: 'DELETE' },
+    );
+  },
+  sendCrossMessage(
+    id: string,
+    payload: {
+      targetTaskId: string;
+      message: string;
+      attachMyContext?: boolean;
+      deliveryMode?: 'auto' | 'queue';
+    },
+  ) {
+    return apiFetch<{
+      ok: true;
+      messageId: string;
+      targetTaskId: string;
+      delivery: 'queued' | 'delivered';
+    }>(`/api/tasks/${encodeURIComponent(id)}/cross-message`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
   addComment(

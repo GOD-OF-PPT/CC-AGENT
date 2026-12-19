@@ -140,3 +140,86 @@ func TestCreateWorktreeNonGitFallback(t *testing.T) {
 		t.Fatalf("expected empty BranchName on non-git fallback, got %q", wt.BranchName)
 	}
 }
+
+func TestFinishWorktreeMergePushDeployAndVerify(t *testing.T) {
+	repo := initTempRepo(t)
+	bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+	if _, err := runGit(t.TempDir(), "init", "--bare", bareOrigin); err != nil {
+		t.Fatalf("init bare origin failed: %v", err)
+	}
+	if _, err := runGit(repo, "remote", "add", "origin", bareOrigin); err != nil {
+		t.Fatalf("add origin failed: %v", err)
+	}
+	if _, err := runGit(repo, "push", "-u", "origin", "main"); err != nil {
+		t.Fatalf("initial push failed: %v", err)
+	}
+
+	wt, err := CreateWorktree(repo, "t-deploy-1", "main", "worktree")
+	if err != nil {
+		t.Fatalf("CreateWorktree failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.WorktreePath, "ship.txt"), []byte("accepted\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. VerifyWorktreeCommand: safe command succeeds, injection & mutating commands are blocked
+	vres, err := VerifyWorktreeCommand(wt.WorktreePath, "git status", nil, 30)
+	if err != nil {
+		t.Fatalf("expected git status verify to succeed, got: %v", err)
+	}
+	if vres["ok"] != true {
+		t.Fatalf("expected ok=true, got: %+v", vres)
+	}
+	if _, err := VerifyWorktreeCommand(wt.WorktreePath, "git status && rm -rf /", nil, 30); err == nil {
+		t.Fatalf("expected destructive command injection to be blocked")
+	}
+	if _, err := VerifyWorktreeCommand(wt.WorktreePath, "git push origin main", nil, 30); err == nil {
+		t.Fatalf("expected git push inside verify command to be blocked")
+	}
+
+	// 2. Power guard blocks shutdown inside deployCommand
+	if _, err := FinishWorktreeWithOptions(FinishWorktreeOptions{
+		RepoPath:      repo,
+		WorktreePath:  wt.WorktreePath,
+		BranchName:    wt.BranchName,
+		BaseBranch:    "main",
+		Action:        "commit",
+		CommitMessage: "feat: verified ship",
+		DeployCommand: "shutdown -h now",
+	}); err == nil {
+		t.Fatalf("expected shutdown deploy command to be blocked by power guard")
+	}
+
+	// 3. Full merge_push_deploy commits, merges to main, pushes to origin, and runs deploy command
+	res, err := FinishWorktreeWithOptions(FinishWorktreeOptions{
+		RepoPath:      repo,
+		WorktreePath:  wt.WorktreePath,
+		BranchName:    wt.BranchName,
+		BaseBranch:    "main",
+		Action:        "merge_push_deploy",
+		CommitMessage: "feat: verified ship",
+		DeployCommand: "echo DEPLOY_OK_MARKER",
+	})
+	if err != nil {
+		t.Fatalf("merge_push_deploy failed: %v", err)
+	}
+	if res["pushed"] != true || res["pushedBranch"] != "main" {
+		t.Fatalf("expected pushed=true on main, got: %+v", res)
+	}
+	if res["deployed"] != true || !strings.Contains(res["deployOutput"].(string), "DEPLOY_OK_MARKER") {
+		t.Fatalf("expected deployed=true with DEPLOY_OK_MARKER, got: %+v", res)
+	}
+
+	// Confirm bare origin remote received the merged commit
+	originHead, err := runGit(bareOrigin, "rev-parse", "--short", "main")
+	if err != nil {
+		t.Fatalf("origin main rev-parse failed: %v", err)
+	}
+	localHead, err := runGit(repo, "rev-parse", "--short", "main")
+	if err != nil {
+		t.Fatalf("local main rev-parse failed: %v", err)
+	}
+	if originHead != localHead {
+		t.Fatalf("expected origin main (%s) == local main (%s)", originHead, localHead)
+	}
+}

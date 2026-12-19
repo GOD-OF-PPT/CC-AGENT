@@ -192,12 +192,14 @@ export function ThreadSidebar({
   const [addProjError, setAddProjError] = useState<string | null>(null);
   const [pressureOpen, setPressureOpen] = useState(false);
   const [pressureDismissedUntil, setPressureDismissedUntil] = useState(0);
+  const [snoozeMenuPos, setSnoozeMenuPos] = useState<{ left: number; top: number; openUp: boolean } | null>(null);
   const [actionSheetItem, setActionSheetItem] = useState<UnifiedSessionItem | null>(null);
   const [restartingKey, setRestartingKey] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const actionSheetBackdropRef = useRef<HTMLDivElement | null>(null);
   const actionSheetPanelRef = useRef<HTMLDivElement | null>(null);
+  const pressureBackdropRef = useRef<HTMLDivElement | null>(null);
   const rowLongPressTimerRef = useRef<number | null>(null);
   const rowLongPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const rowLongPressFiredRef = useRef(false);
@@ -206,6 +208,25 @@ export function ThreadSidebar({
 
   useBackDismiss(Boolean(actionSheetItem), () => setActionSheetItem(null), 'thread-action-sheet');
   useBackDismiss(pressureOpen, () => setPressureOpen(false), 'host-pressure-modal');
+
+  useEffect(() => {
+    if (!pressureOpen) return;
+    const detach = pressureBackdropRef.current
+      ? attachBackdropTouchLock(pressureBackdropRef.current)
+      : undefined;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPressureOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      detach?.();
+    };
+  }, [pressureOpen]);
 
   useEffect(() => {
     if (!actionSheetItem) return;
@@ -658,7 +679,7 @@ export function ThreadSidebar({
         role="button"
         tabIndex={0}
         draggable={isFinePointerDevice() && !isRenaming}
-        className={`v3-thread-row ${selected ? 'selected' : ''} ${item.unread ? 'unread' : ''} ${isRunningRow ? 'is-running' : ''} ${isAttentionRow ? 'is-attention' : ''} ${isIdleRow ? 'is-idle' : ''} ${isSettled ? 'receded' : ''} ${isChild ? 'is-child' : ''} ${isDragTarget ? 'drag-file-target' : ''} ${draggingThreadKey === item.key ? 'is-dragging' : ''}`}
+        className={`v3-thread-row ${selected ? 'selected' : ''} ${item.unread ? 'unread' : ''} ${isRunningRow ? 'is-running' : ''} ${isAttentionRow ? 'is-attention' : ''} ${isIdleRow ? 'is-idle' : ''} ${isSettled ? 'receded' : ''} ${isChild ? 'is-child' : ''} ${isDragTarget ? 'drag-file-target' : ''} ${draggingThreadKey === item.key ? 'is-dragging' : ''} ${snoozeMenuKey === item.key ? 'has-open-actions' : ''}`}
         onClick={() => {
           if (rowLongPressFiredRef.current) {
             rowLongPressFiredRef.current = false;
@@ -771,8 +792,9 @@ export function ThreadSidebar({
             <HarnessBadge harness={item.harness} size="xs" />
             {item.role && <span className="v3-origin-tag">{item.role}</span>}
             <span className="v3-thread-project">
-              {item.projectLabel}
-              {item.task?.branchName ? ` · ${item.task.branchName}` : ''}
+              {mode === 'project'
+                ? item.task?.branchName || item.subtitle || item.projectLabel
+                : `${item.projectLabel}${item.task?.branchName ? ` · ${item.task.branchName}` : ''}`}
             </span>
             {showRestart && onRestartThread && (
               <button
@@ -869,52 +891,87 @@ export function ThreadSidebar({
                   type="button"
                   className={`v3-thread-action-btn ${isSnoozed ? 'active' : ''}`}
                   title={isSnoozed ? '管理延后提醒' : '延后提醒 Snooze（遇审批/报错自动唤醒）'}
-                  onClick={() => setSnoozeMenuKey((cur) => (cur === item.key ? null : item.key))}
+                  onClick={(e) => {
+                    if (snoozeMenuKey === item.key) {
+                      setSnoozeMenuKey(null);
+                      setSnoozeMenuPos(null);
+                      return;
+                    }
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const menuW = 148;
+                    const menuH = isSnoozed ? 148 : 114;
+                    const openUp = window.innerHeight - rect.bottom < menuH + 12;
+                    const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, rect.right - menuW));
+                    const top = openUp ? Math.max(8, rect.top - menuH - 4) : rect.bottom + 4;
+                    setSnoozeMenuPos({ left, top, openUp });
+                    setSnoozeMenuKey(item.key);
+                  }}
                 >
                   <ClockIcon size={11} />
                 </button>
-                {snoozeMenuKey === item.key && (
-                  <div className="v3-snooze-menu" role="menu">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSnoozeSession(item, Date.now() + 60 * 60 * 1000);
-                        setSnoozeMenuKey(null);
+                {snoozeMenuKey === item.key &&
+                  snoozeMenuPos &&
+                  typeof document !== 'undefined' &&
+                  createPortal(
+                    <div
+                      className="v3-snooze-menu is-portaled"
+                      role="menu"
+                      style={{
+                        position: 'fixed',
+                        left: snoozeMenuPos.left,
+                        top: snoozeMenuPos.top,
+                        right: 'auto',
+                        zIndex: 230,
                       }}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
                     >
-                      延后 1 小时
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSnoozeSession(item, nextMorning9AmMs());
-                        setSnoozeMenuKey(null);
-                      }}
-                    >
-                      明天 09:00
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSnoozeSession(item, 0);
-                        setSnoozeMenuKey(null);
-                      }}
-                    >
-                      无限期延后
-                    </button>
-                    {isSnoozed && (
                       <button
                         type="button"
                         onClick={() => {
-                          onSnoozeSession(item, null);
+                          onSnoozeSession(item, Date.now() + 60 * 60 * 1000);
                           setSnoozeMenuKey(null);
+                          setSnoozeMenuPos(null);
                         }}
                       >
-                        取消延后
+                        延后 1 小时
                       </button>
-                    )}
-                  </div>
-                )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSnoozeSession(item, nextMorning9AmMs());
+                          setSnoozeMenuKey(null);
+                          setSnoozeMenuPos(null);
+                        }}
+                      >
+                        明天 09:00
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSnoozeSession(item, 0);
+                          setSnoozeMenuKey(null);
+                          setSnoozeMenuPos(null);
+                        }}
+                      >
+                        无限期延后
+                      </button>
+                      {isSnoozed && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSnoozeSession(item, null);
+                            setSnoozeMenuKey(null);
+                            setSnoozeMenuPos(null);
+                          }}
+                        >
+                          取消延后
+                        </button>
+                      )}
+                    </div>,
+                    document.body,
+                  )}
               </div>
             )}
             <button
@@ -1032,8 +1089,8 @@ export function ThreadSidebar({
             aria-label="新建项目"
             onClick={triggerAddProject}
           >
-            <FolderIcon size={14} />
-            <span className="cc-sidebar-sec-label">新建项目</span>
+            {isMobileTouch ? <PlusIcon size={13} /> : <FolderIcon size={14} />}
+            <span className="cc-sidebar-sec-label">{isMobileTouch ? '项目' : '新建项目'}</span>
           </button>
         </div>
 
@@ -1239,12 +1296,15 @@ export function ThreadSidebar({
                 {formatSessionCountBadge(harnessCounts.total)}
               </span>
             </button>
-            {SIDEBAR_HARNESS_OPTIONS.filter(
-              (opt) =>
-                opt.alwaysShow ||
-                harnessCounts.byHarness[opt.harness] > 0 ||
-                harnessFilter === opt.harness,
-            ).map((opt) => {
+            {SIDEBAR_HARNESS_OPTIONS.filter((opt) => {
+              const count = harnessCounts.byHarness[opt.harness] ?? 0;
+              if (count > 0 || harnessFilter === opt.harness) return true;
+              const installedSet = new Set(
+                activeHosts.flatMap((h) => (h.clis ?? []).filter((c) => c.installed).map((c) => c.kind)),
+              );
+              if (installedSet.size > 0) return installedSet.has(opt.harness);
+              return opt.alwaysShow;
+            }).map((opt) => {
               const rawCount = harnessCounts.byHarness[opt.harness] ?? 0;
               const isActive = harnessFilter === opt.harness;
               return (
@@ -1265,50 +1325,44 @@ export function ThreadSidebar({
           </div>
         )}
 
-        {/* Mobile expanded filter fold: Mode icon toggle + Sync + Add Project */}
+        {/* Mobile expanded filter fold: Mode toggle + Sync (deduplicated from Tier 1 Add Project) */}
         {isMobileTouch && mobileFiltersOpen && (
           <div className="v3-seg-row v5-mobile-filter-fold">
-            <div className="v3-segmented" role="tablist">
+            <div className="v3-segmented" role="tablist" aria-label="分组视图">
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === 'lifecycle'}
                 className={mode === 'lifecycle' ? 'active' : ''}
                 aria-label="生命周期视图"
                 onClick={() => setMode('lifecycle')}
               >
                 <ActivityIcon size={13} />
-                <span>状态</span>
+                <span>按状态</span>
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === 'project'}
                 className={mode === 'project' ? 'active' : ''}
                 aria-label="按项目分组"
                 onClick={() => setMode('project')}
               >
                 <FolderIcon size={13} />
-                <span>项目</span>
+                <span>按项目</span>
               </button>
             </div>
-            <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+            {onDiscoverProjects && (
               <button
                 type="button"
-                className="v4-rail-icon-btn"
-                aria-label="登记宿主机本地项目目录"
-                onClick={triggerAddProject}
+                className="v4-rail-icon-btn v4-sidebar-sync-btn"
+                disabled={syncing || !currentHost?.online}
+                onClick={onDiscoverProjects}
+                aria-label="同步宿主机项目与本地历史"
               >
-                <PlusIcon size={14} />
+                <RefreshIcon size={14} className={syncing ? 'v5-spin' : undefined} />
               </button>
-              {onDiscoverProjects && (
-                <button
-                  type="button"
-                  className="v4-rail-icon-btn v4-sidebar-sync-btn"
-                  disabled={syncing || !currentHost?.online}
-                  onClick={onDiscoverProjects}
-                  aria-label="同步宿主机项目与本地历史"
-                >
-                  <RefreshIcon size={14} className={syncing ? 'v5-spin' : undefined} />
-                </button>
-              )}
-            </div>
+            )}
           </div>
         )}
 
@@ -1997,6 +2051,7 @@ export function ThreadSidebar({
         typeof document !== 'undefined' &&
         createPortal(
           <div
+            ref={pressureBackdropRef}
             role="dialog"
             aria-modal="true"
             aria-label={`宿主机资源告警 · ${hostPressure.hostName}`}

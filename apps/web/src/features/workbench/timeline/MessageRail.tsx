@@ -94,7 +94,10 @@ export function MessageRail({
   const showPreview = (item: MessageRailItem, btn: HTMLElement) => {
     const navRect = navRef.current?.getBoundingClientRect();
     const btnRect = btn.getBoundingClientRect();
-    const topPx = navRect ? btnRect.top - navRect.top + btnRect.height / 2 : 0;
+    const rawTop = navRect ? btnRect.top - navRect.top + btnRect.height / 2 : 0;
+    const minTop = 56;
+    const maxTop = navRect && navRect.height > 112 ? navRect.height - 56 : Math.max(minTop, rawTop);
+    const topPx = Math.max(minTop, Math.min(maxTop, rawTop));
     setHovered({ item, topPx });
   };
 

@@ -2,15 +2,19 @@ package gitops
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
+	"time"
 
+	"cc-agent/host/internal/guard"
 	"cc-agent/host/internal/protocol"
 )
 
@@ -298,20 +302,107 @@ func WriteHandoff(worktreePath, content string) (string, error) {
 	return targetFile, nil
 }
 
+type FinishWorktreeOptions struct {
+	RepoPath      string
+	WorktreePath  string
+	BranchName    string
+	BaseBranch    string
+	Action        string
+	CommitMessage string
+	Push          bool
+	DeployCommand string
+}
+
+var (
+	reVerifyBlocked = regexp.MustCompile(`(?i)(\brm\s+-[a-z]*[rf][a-z]*\b|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-z]*f|\bgit\s+push\b|\bgit\s+checkout\b|\bgit\s+merge\b|\bgit\s+rebase\b|\bsudo\b|\blaunchctl\b|\bsystemctl\b|\bsc\.exe\b|\breg\s+(add|delete)\b|\b(curl|wget)\b|\b(npm|pnpm|yarn)\s+(i|install|add)\b|\bpip3?\s+install\b)`)
+)
+
+var defaultSafeVerifyPrefixes = []string{
+	"pnpm test",
+	"pnpm run test",
+	"pnpm typecheck",
+	"pnpm run typecheck",
+	"pnpm lint",
+	"pnpm run lint",
+	"pnpm build",
+	"pnpm run build",
+	"pnpm --filter ",
+	"npm test",
+	"npm run test",
+	"npm run typecheck",
+	"npm run lint",
+	"npm run build",
+	"npx tsc",
+	"npx vitest",
+	"yarn test",
+	"yarn typecheck",
+	"yarn lint",
+	"yarn build",
+	"go test",
+	"go vet",
+	"go build",
+	"cargo test",
+	"cargo check",
+	"pytest",
+	"python -m pytest",
+	"python3 -m pytest",
+	"git status",
+	"git diff",
+	"git log",
+}
+
 // FinishWorktree executes commit, merge-to-base, or discard+cleanup (FR-GIT-06).
 func FinishWorktree(repoPath, worktreePath, branchName, baseBranch, action, commitMessage string) (map[string]any, error) {
+	return FinishWorktreeWithOptions(FinishWorktreeOptions{
+		RepoPath:      repoPath,
+		WorktreePath:  worktreePath,
+		BranchName:    branchName,
+		BaseBranch:    baseBranch,
+		Action:        action,
+		CommitMessage: commitMessage,
+	})
+}
+
+// FinishWorktreeWithOptions executes commit, merge-to-base, optional git push to origin,
+// optional deploy script execution, or discard+cleanup.
+func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, error) {
 	worktreeMu.Lock()
 	defer worktreeMu.Unlock()
 
-	absRepo, err := filepath.Abs(repoPath)
+	absRepo, err := filepath.Abs(opts.RepoPath)
 	if err != nil {
 		return nil, err
 	}
-	absWT, err := filepath.Abs(worktreePath)
+	absWT, err := filepath.Abs(opts.WorktreePath)
 	if err != nil {
 		return nil, err
 	}
 	isMainDir := filepath.Clean(absRepo) == filepath.Clean(absWT)
+
+	baseAction := strings.TrimSpace(opts.Action)
+	doPush := opts.Push
+	doDeploy := strings.TrimSpace(opts.DeployCommand) != ""
+
+	switch baseAction {
+	case "commit_and_push":
+		baseAction = "commit"
+		doPush = true
+	case "merge_and_push":
+		baseAction = "merge"
+		doPush = true
+	case "merge_push_deploy":
+		baseAction = "merge"
+		doPush = true
+		doDeploy = true
+	}
+
+	commitLabel := strings.TrimSpace(opts.BranchName)
+	if commitLabel == "" {
+		commitLabel = strings.TrimSpace(opts.BaseBranch)
+	}
+	if commitLabel == "" {
+		commitLabel = "main"
+	}
 
 	commitIfDirty := func() (string, error) {
 		status, err := runGit(absWT, "status", "--porcelain")
@@ -324,9 +415,9 @@ func FinishWorktree(repoPath, worktreePath, branchName, baseBranch, action, comm
 		if _, err := runGit(absWT, "add", "-A"); err != nil {
 			return "", err
 		}
-		msg := strings.TrimSpace(commitMessage)
+		msg := strings.TrimSpace(opts.CommitMessage)
 		if msg == "" {
-			msg = fmt.Sprintf("chore(cc-agent): task %s changes", branchName)
+			msg = fmt.Sprintf("chore(cc-agent): task %s changes", commitLabel)
 		}
 		if _, err := runGit(absWT, "-c", "user.name=CC-AGENT", "-c", "user.email=cc-agent@local", "commit", "-m", msg); err != nil {
 			return "", err
@@ -335,13 +426,102 @@ func FinishWorktree(repoPath, worktreePath, branchName, baseBranch, action, comm
 		return sha, nil
 	}
 
-	switch action {
+	runPushStep := func(pushDir, preferredBranch string, out map[string]any) error {
+		targetBranch := strings.TrimSpace(preferredBranch)
+		if targetBranch == "" {
+			if detected, derr := DetectDefaultBranch(pushDir); derr == nil {
+				targetBranch = detected
+			}
+		}
+		if targetBranch == "" {
+			targetBranch = "main"
+		}
+		if _, rerr := runGit(pushDir, "remote", "get-url", "origin"); rerr != nil {
+			out["pushed"] = false
+			out["pushSkippedReason"] = "no_origin_remote"
+			return nil
+		}
+		if _, perr := runGit(pushDir, "push", "origin", targetBranch); perr != nil {
+			return fmt.Errorf("git push origin %s failed: %w", targetBranch, perr)
+		}
+		out["pushed"] = true
+		out["pushedBranch"] = targetBranch
+		return nil
+	}
+
+	runDeployStep := func(out map[string]any) error {
+		var deployCmds []string
+		if explicit := strings.TrimSpace(opts.DeployCommand); explicit != "" {
+			deployCmds = []string{explicit}
+		} else if cfg, cerr := LoadWorktreeConfig(absRepo); cerr == nil && cfg != nil && len(cfg.DeployCommands) > 0 {
+			deployCmds = cfg.DeployCommands
+		}
+		if len(deployCmds) == 0 {
+			out["deployed"] = false
+			out["deploySkippedReason"] = "no_deploy_command_configured"
+			return nil
+		}
+		var combinedOut strings.Builder
+		for _, rawCmd := range deployCmds {
+			cmdStr := strings.TrimSpace(rawCmd)
+			if cmdStr == "" {
+				continue
+			}
+			if dec := guard.CheckCommand(cmdStr); !dec.Allowed {
+				return fmt.Errorf("deploy command blocked by host power guard (%s): %s", dec.Rule, dec.Reason)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			var cmd *exec.Cmd
+			if runtime.GOOS == "windows" {
+				cmd = exec.CommandContext(ctx, "cmd", "/c", cmdStr)
+			} else {
+				cmd = exec.CommandContext(ctx, "sh", "-c", cmdStr)
+			}
+			cmd.Dir = absRepo
+			var buf bytes.Buffer
+			cmd.Stdout = &buf
+			cmd.Stderr = &buf
+			runErr := cmd.Run()
+			cancel()
+			if combinedOut.Len() > 0 {
+				combinedOut.WriteByte('\n')
+			}
+			combinedOut.WriteString(strings.TrimSpace(buf.String()))
+			if runErr != nil {
+				tail := combinedOut.String()
+				if len(tail) > 1200 {
+					tail = tail[len(tail)-1200:]
+				}
+				return fmt.Errorf("deploy command failed (%s): %w (%s)", cmdStr, runErr, tail)
+			}
+		}
+		tail := combinedOut.String()
+		if len(tail) > 2000 {
+			tail = tail[len(tail)-2000:]
+		}
+		out["deployed"] = true
+		out["deployOutput"] = tail
+		return nil
+	}
+
+	switch baseAction {
 	case "commit":
 		sha, err := commitIfDirty()
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"action": "commit", "commitSha": sha}, nil
+		out := map[string]any{"action": opts.Action, "commitSha": sha}
+		if doPush {
+			if err := runPushStep(absWT, opts.BranchName, out); err != nil {
+				return nil, err
+			}
+		}
+		if doDeploy {
+			if err := runDeployStep(out); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
 
 	case "merge":
 		sha, err := commitIfDirty()
@@ -349,19 +529,32 @@ func FinishWorktree(repoPath, worktreePath, branchName, baseBranch, action, comm
 			return nil, err
 		}
 		if !isMainDir {
-			if baseBranch != "" {
-				if _, err := runGit(absRepo, "checkout", baseBranch); err != nil {
+			if opts.BaseBranch != "" {
+				if _, err := runGit(absRepo, "checkout", opts.BaseBranch); err != nil {
 					return nil, err
 				}
 			}
-			if _, err := runGit(absRepo, "-c", "user.name=CC-AGENT", "-c", "user.email=cc-agent@local", "merge", "--no-ff", branchName, "-m", "Merge "+branchName); err != nil {
+			if _, err := runGit(absRepo, "-c", "user.name=CC-AGENT", "-c", "user.email=cc-agent@local", "merge", "--no-ff", opts.BranchName, "-m", "Merge "+opts.BranchName); err != nil {
 				return nil, err
 			}
 			_, _ = runGit(absRepo, "worktree", "remove", "--force", absWT)
-			_, _ = runGit(absRepo, "branch", "-d", branchName)
+			if opts.BranchName != "" && opts.BranchName != opts.BaseBranch {
+				_, _ = runGit(absRepo, "branch", "-d", opts.BranchName)
+			}
 		}
 		headSha, _ := runGit(absRepo, "rev-parse", "--short", "HEAD")
-		return map[string]any{"action": "merge", "commitSha": sha, "mergedHead": headSha}, nil
+		out := map[string]any{"action": opts.Action, "commitSha": sha, "mergedHead": headSha}
+		if doPush {
+			if err := runPushStep(absRepo, opts.BaseBranch, out); err != nil {
+				return nil, err
+			}
+		}
+		if doDeploy {
+			if err := runDeployStep(out); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
 
 	case "discard":
 		if isMainDir {
@@ -372,13 +565,138 @@ func FinishWorktree(repoPath, worktreePath, branchName, baseBranch, action, comm
 				_ = os.RemoveAll(absWT)
 				_, _ = runGit(absRepo, "worktree", "prune")
 			}
-			if branchName != "" && branchName != baseBranch {
-				_, _ = runGit(absRepo, "branch", "-D", branchName)
+			if opts.BranchName != "" && opts.BranchName != opts.BaseBranch {
+				_, _ = runGit(absRepo, "branch", "-D", opts.BranchName)
 			}
 		}
 		return map[string]any{"action": "discard", "cleaned": true}, nil
 
 	default:
-		return nil, fmt.Errorf("unsupported finish action: %s", action)
+		return nil, fmt.Errorf("unsupported finish action: %s", opts.Action)
 	}
+}
+
+func matchesVerifyPrefix(segment string, allowlist []string) bool {
+	low := strings.ToLower(strings.TrimSpace(segment))
+	if low == "" {
+		return false
+	}
+	for _, entry := range allowlist {
+		e := strings.ToLower(strings.TrimSpace(entry))
+		if e == "" {
+			continue
+		}
+		if low == e || strings.HasPrefix(low, e+" ") {
+			return true
+		}
+	}
+	for _, pref := range defaultSafeVerifyPrefixes {
+		p := strings.ToLower(strings.TrimSpace(pref))
+		if strings.HasSuffix(pref, " ") {
+			if strings.HasPrefix(low, p+" ") {
+				return true
+			}
+		} else if low == p || strings.HasPrefix(low, p+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifyWorktreeCommand runs a strictly allowlisted, non-destructive verification command
+// (tests, typecheck, lint, build, git diff/status) inside a target task worktree so an
+// independent reviewer session can run real acceptance checks across worktrees safely.
+func VerifyWorktreeCommand(worktreePath, command string, safeCommands []string, timeoutSeconds int) (map[string]any, error) {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" {
+		return nil, errors.New("verification command is required")
+	}
+	absWT, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return nil, err
+	}
+	if st, err := os.Stat(absWT); err != nil || !st.IsDir() {
+		return nil, fmt.Errorf("worktree directory does not exist: %s", absWT)
+	}
+	if dec := guard.CheckCommand(trimmed); !dec.Allowed {
+		return nil, fmt.Errorf("command blocked by power guard: %s", dec.Reason)
+	}
+	if strings.Contains(trimmed, "`") || strings.Contains(trimmed, "$(") || strings.ContainsAny(trimmed, "><\n\r") {
+		return nil, errors.New("verification command cannot contain subshells, redirections, or multi-line scripts")
+	}
+	if reVerifyBlocked.MatchString(trimmed) {
+		return nil, errors.New("verification command contains blocked mutating or privileged operations")
+	}
+
+	// Split chained commands on && / ; and verify every segment matches allowlist
+	normalized := strings.ReplaceAll(trimmed, "&&", ";")
+	if strings.Contains(normalized, "||") || strings.Contains(normalized, "|") {
+		return nil, errors.New("verification command cannot contain pipes or || fallbacks")
+	}
+	segments := strings.Split(normalized, ";")
+	validSegs := 0
+	for _, seg := range segments {
+		s := strings.TrimSpace(seg)
+		if s == "" {
+			continue
+		}
+		if !matchesVerifyPrefix(s, safeCommands) {
+			return nil, fmt.Errorf("command %q is not in project safeCommands or standard test/lint/build verification allowlist", s)
+		}
+		validSegs++
+	}
+	if validSegs == 0 {
+		return nil, errors.New("verification command is empty")
+	}
+
+	timeout := timeoutSeconds
+	if timeout <= 0 {
+		timeout = 120
+	}
+	if timeout < 5 {
+		timeout = 5
+	}
+	if timeout > 300 {
+		timeout = 300
+	}
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	defer cancel()
+
+	var execCmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		execCmd = exec.CommandContext(ctx, "cmd", "/c", trimmed)
+	} else {
+		execCmd = exec.CommandContext(ctx, "sh", "-c", trimmed)
+	}
+	execCmd.Dir = absWT
+	var outBuf bytes.Buffer
+	execCmd.Stdout = &outBuf
+	execCmd.Stderr = &outBuf
+	runErr := execCmd.Run()
+	durationMs := time.Since(start).Milliseconds()
+
+	exitCode := 0
+	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = 1
+		}
+	}
+	output := strings.TrimSpace(outBuf.String())
+	if len(output) > 12000 {
+		output = "…(truncated head)\n" + output[len(output)-12000:]
+	}
+
+	return map[string]any{
+		"ok":         runErr == nil && !timedOut,
+		"exitCode":   exitCode,
+		"timedOut":   timedOut,
+		"durationMs": durationMs,
+		"output":     output,
+	}, nil
 }

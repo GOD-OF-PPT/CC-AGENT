@@ -1,8 +1,10 @@
-import { useMemo } from 'react';
-import { CopyIcon } from '../../components/ui/icons';
-import { Badge, Banner, Button, Card } from '../../components/ui/primitives';
+import { useMemo, useState } from 'react';
+import { CheckIcon, CopyIcon } from '../../components/ui/icons';
+import { Banner, Button, Card } from '../../components/ui/primitives';
+import { copyTextToClipboard } from '../../lib/mobileTouch';
 
 export function AddToHomeScreenGuide() {
+  const [copied, setCopied] = useState(false);
   const { isStandalone, isIOS } = useMemo(() => {
     const nav = window.navigator as Navigator & { standalone?: boolean };
     const standalone =
@@ -14,10 +16,12 @@ export function AddToHomeScreenGuide() {
   const currentUrl = typeof window !== 'undefined' ? window.location.origin : '';
 
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16, maxWidth: 720 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, maxWidth: 720 }}>
       <div>
-        <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>添加到 iOS 主屏幕 (PWA)</h1>
-        <p style={{ margin: '3px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
+        <h3 className="v3-settings-group-title" style={{ margin: 0, fontSize: 13.5, color: 'var(--ink)' }}>
+          添加到 iOS 主屏幕 (PWA)
+        </h3>
+        <p style={{ margin: '3px 0 0', fontSize: 12, color: 'var(--dim)' }}>
           安装为主屏幕独立应用后，可使用 Face ID Passkey 快速登录并接收 iOS Web Push 审批推送。
         </p>
       </div>
@@ -45,9 +49,15 @@ export function AddToHomeScreenGuide() {
               <Button
                 type="button"
                 size="sm"
-                onClick={() => navigator.clipboard?.writeText(currentUrl)}
+                onClick={async () => {
+                  const ok = await copyTextToClipboard(currentUrl);
+                  if (ok) {
+                    setCopied(true);
+                    window.setTimeout(() => setCopied(false), 1800);
+                  }
+                }}
               >
-                <CopyIcon size={13} /> 复制
+                {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />} {copied ? '已复制' : '复制'}
               </Button>
             </div>
           </li>
@@ -60,16 +70,10 @@ export function AddToHomeScreenGuide() {
           <li>
             <strong style={{ color: 'var(--ink)' }}>从桌面图标启动，并在「设置」中绑定 iPhone Face ID Passkey</strong>
             <div style={{ fontSize: 12, color: 'var(--dim)', marginTop: 3 }}>
-              独立模式下支持全屏手势审批与后续 M1 阶段的 iOS Web Push 实时通知。
+              独立模式下支持全屏手势审批与 iOS Web Push 实时推送通知。
             </div>
           </li>
         </ol>
-
-        <div style={{ display: 'flex', gap: 8, marginTop: 14, flexWrap: 'wrap' }}>
-          <Badge tone="blue">HTTPS + Passkey</Badge>
-          <Badge tone="green">Standalone 全屏</Badge>
-          <Badge tone="amber">安全区 Safe-Area 适配</Badge>
-        </div>
       </Card>
     </div>
   );

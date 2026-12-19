@@ -22,6 +22,7 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
   let scheduler: AutomationScheduler;
   let hostOnline = true;
   let sendMessageSpy: ReturnType<typeof vi.fn>;
+  let interruptTaskSpy: ReturnType<typeof vi.fn>;
 
   const HOST_ID = 'hst_test_win';
   const SUP_HOST_ID = 'hst_test_mac';
@@ -42,6 +43,7 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
   beforeEach(async () => {
     hostOnline = true;
     sendMessageSpy = vi.fn(async () => ({ sessionId: 'ses_revived' }));
+    interruptTaskSpy = vi.fn(async () => {});
 
     await dbHandle.executeRaw(
       'TRUNCATE TABLE automation_runs, automations, approvals, host_events, sessions, tasks, projects, hosts, audit_logs CASCADE;',
@@ -115,6 +117,7 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
     const mockWorkflowEngine = {} as unknown as WorkflowEngine;
     const mockSessionService = {
       sendMessage: sendMessageSpy,
+      interruptTask: interruptTaskSpy,
       onTaskTurnSettled: vi.fn(),
     } as unknown as SessionService;
 
@@ -240,9 +243,9 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
     expect(sendMessageSpy).not.toHaveBeenCalled();
   });
 
-  it('auto-disables watchdog when assistant emits [WATCHDOG_DONE] across delta chunks', async () => {
+  it('ignores negated inline [WATCHDOG_DONE] mentions and only auto-disables on a standalone marker line', async () => {
     await dbHandle.db.insert(sessions).values({
-      id: 'ses_done',
+      id: 'ses_neg',
       taskId: TASK_ID,
       hostId: HOST_ID,
       harness: 'droid',
@@ -250,28 +253,16 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
       status: 'released',
       endedAt: new Date(),
     });
-    await dbHandle.db.insert(hostEvents).values([
-      {
-        id: 'ev_m1',
-        hostId: HOST_ID,
-        seq: 1,
-        sessionId: 'ses_done',
-        taskId: TASK_ID,
-        eventType: 'message',
-        payloadJson: { role: 'assistant', text: 'All 63 items verified. [WATCHDOG_', delta: true },
-        createdAt: new Date(Date.now() - 2000),
-      },
-      {
-        id: 'ev_m2',
-        hostId: HOST_ID,
-        seq: 2,
-        sessionId: 'ses_done',
-        taskId: TASK_ID,
-        eventType: 'message',
-        payloadJson: { role: 'assistant', text: 'DONE]', delta: true },
-        createdAt: new Date(Date.now() - 1000),
-      },
-    ]);
+    await dbHandle.db.insert(hostEvents).values({
+      id: 'ev_neg',
+      hostId: HOST_ID,
+      seq: 1,
+      sessionId: 'ses_neg',
+      taskId: TASK_ID,
+      eventType: 'message',
+      payloadJson: { role: 'assistant', text: '故不输出 `[WATCHDOG_DONE]`。' },
+      createdAt: new Date(Date.now() - 3000),
+    });
     await dbHandle.db.insert(automations).values({
       id: 'auto_wd_4',
       projectId: PROJECT_ID,
@@ -284,6 +275,45 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
       enabled: true,
     });
 
+    const revRes = await scheduler.trigger('auto_wd_4', 'system:cron');
+    expect(revRes.status).toBe('revived');
+    expect(sendMessageSpy).toHaveBeenCalledTimes(1);
+
+    // Now simulate a new session emitting standalone [WATCHDOG_DONE] across delta chunks
+    sendMessageSpy.mockClear();
+    await dbHandle.db.insert(sessions).values({
+      id: 'ses_done',
+      taskId: TASK_ID,
+      hostId: HOST_ID,
+      harness: 'droid',
+      model: 'deepseek-v4.1-flash-1017',
+      status: 'released',
+      startedAt: new Date(Date.now() + 1000),
+      endedAt: new Date(Date.now() + 2000),
+    });
+    await dbHandle.db.insert(hostEvents).values([
+      {
+        id: 'ev_m1',
+        hostId: HOST_ID,
+        seq: 2,
+        sessionId: 'ses_done',
+        taskId: TASK_ID,
+        eventType: 'message',
+        payloadJson: { role: 'assistant', text: 'All 63 items verified.\n[WATCHDOG_', delta: true },
+        createdAt: new Date(Date.now() - 2000),
+      },
+      {
+        id: 'ev_m2',
+        hostId: HOST_ID,
+        seq: 3,
+        sessionId: 'ses_done',
+        taskId: TASK_ID,
+        eventType: 'message',
+        payloadJson: { role: 'assistant', text: 'DONE]\n', delta: true },
+        createdAt: new Date(Date.now() - 1000),
+      },
+    ]);
+
     const res = await scheduler.trigger('auto_wd_4', 'system:cron');
     expect(res.status).toBe('completed_target');
     expect(sendMessageSpy).not.toHaveBeenCalled();
@@ -293,6 +323,8 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
       .from(automations)
       .where(eq(automations.id, 'auto_wd_4'));
     expect(autoRow.enabled).toBe(false);
+    const [taskRow] = await dbHandle.db.select().from(tasks).where(eq(tasks.id, TASK_ID));
+    expect(taskRow.watchdogEnabled).toBe(false);
   });
 
   it('expands TASK_SNAPSHOT macro on wake_task and skips when supervisor task is busy', async () => {
@@ -423,6 +455,7 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
     } as unknown as HostHub;
     const mockSessionService = {
       sendMessage: sendMessageSpy,
+      interruptTask: interruptTaskSpy,
       onTaskTurnSettled: vi.fn(),
     } as unknown as SessionService;
 
@@ -461,7 +494,7 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
       sessionId: 'ses_x',
       taskId: TASK_ID,
       eventType: 'message',
-      payloadJson: { role: 'assistant', text: 'Finished everything [WATCHDOG_DONE]' },
+      payloadJson: { role: 'assistant', text: 'Finished everything\n[WATCHDOG_DONE]\n' },
       createdAt: new Date(),
     });
     const autoId = (createdRes.schedule as { id: string }).id;
@@ -483,5 +516,98 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
     expect((delRes.deletedIds as string[]).length).toBe(1);
     const [taskAfterDel] = await dbHandle.db.select().from(tasks).where(eq(tasks.id, TASK_ID));
     expect(taskAfterDel.watchdogEnabled).toBe(false);
+  });
+
+  it('only enters skipped_backoff on failed task when zero tool_call progress occurred since last revival', async () => {
+    await dbHandle.db.update(tasks).set({ status: 'failed' }).where(eq(tasks.id, TASK_ID));
+    await dbHandle.db.insert(sessions).values({
+      id: 'ses_bo',
+      taskId: TASK_ID,
+      hostId: HOST_ID,
+      harness: 'droid',
+      model: 'deepseek-v4.1-flash-1017',
+      status: 'failed',
+      endedAt: new Date(),
+    });
+    await dbHandle.db.insert(automations).values({
+      id: 'auto_wd_bo',
+      projectId: PROJECT_ID,
+      hostId: HOST_ID,
+      name: 'watchdog backoff',
+      cronExpr: '*/2 * * * *',
+      mode: 'watchdog_task',
+      targetTaskId: TASK_ID,
+      prompt: 'continue',
+      enabled: true,
+    });
+    const baseMs = Date.now() - 10 * 60_000;
+    const latestRevivalAt = new Date(baseMs + 4 * 60_000);
+    await dbHandle.db.insert(automationRuns).values([
+      { id: 'r1', automationId: 'auto_wd_bo', taskId: TASK_ID, status: 'revived', triggeredAt: new Date(baseMs) },
+      { id: 'r2', automationId: 'auto_wd_bo', taskId: TASK_ID, status: 'revived', triggeredAt: new Date(baseMs + 2 * 60_000) },
+      { id: 'r3', automationId: 'auto_wd_bo', taskId: TASK_ID, status: 'revived', triggeredAt: latestRevivalAt },
+    ]);
+
+    // Case A: Productive tool_call occurred AFTER the most recent revival -> revive again
+    await dbHandle.db.insert(hostEvents).values({
+      id: 'ev_prog',
+      hostId: HOST_ID,
+      seq: 10,
+      sessionId: 'ses_bo',
+      taskId: TASK_ID,
+      eventType: 'tool_call',
+      payloadJson: { toolName: 'Edit', summary: 'fixed css' },
+      createdAt: new Date(latestRevivalAt.getTime() + 60_000),
+    });
+    const productiveRes = await scheduler.trigger('auto_wd_bo', 'system:cron');
+    expect(productiveRes.status).toBe('revived');
+    expect(sendMessageSpy).toHaveBeenCalledTimes(1);
+
+    // Case B: Zero tool_call progress after the 3rd (now latest) revival -> skipped_backoff
+    sendMessageSpy.mockClear();
+    const backoffRes = await scheduler.trigger('auto_wd_bo', 'system:cron');
+    expect(backoffRes.status).toBe('skipped_backoff');
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+  });
+
+  it('interrupts a stalled live session (idle >= 15m) before reviving via sendMessage', async () => {
+    await dbHandle.db.update(tasks).set({ status: 'running' }).where(eq(tasks.id, TASK_ID));
+    await dbHandle.db.insert(sessions).values({
+      id: 'ses_stalled',
+      taskId: TASK_ID,
+      hostId: HOST_ID,
+      harness: 'droid',
+      model: 'deepseek-v4.1-flash-1017',
+      status: 'running',
+    });
+    await dbHandle.db.insert(hostEvents).values({
+      id: 'ev_old',
+      hostId: HOST_ID,
+      seq: 20,
+      sessionId: 'ses_stalled',
+      taskId: TASK_ID,
+      eventType: 'tool_call',
+      payloadJson: { toolName: 'Execute', command: 'npx jest --runInBand' },
+      createdAt: new Date(Date.now() - 16 * 60_000),
+    });
+    await dbHandle.db.insert(automations).values({
+      id: 'auto_wd_stall',
+      projectId: PROJECT_ID,
+      hostId: HOST_ID,
+      name: 'watchdog stall',
+      cronExpr: '*/2 * * * *',
+      mode: 'watchdog_task',
+      targetTaskId: TASK_ID,
+      prompt: 'resume after stall',
+      enabled: true,
+    });
+
+    const res = await scheduler.trigger('auto_wd_stall', 'system:cron');
+    expect(res.status).toBe('revived');
+    expect(interruptTaskSpy).toHaveBeenCalledTimes(1);
+    expect(sendMessageSpy).toHaveBeenCalledTimes(1);
+    expect(interruptTaskSpy.mock.invocationCallOrder[0]).toBeLessThan(
+      sendMessageSpy.mock.invocationCallOrder[0],
+    );
   });
 });

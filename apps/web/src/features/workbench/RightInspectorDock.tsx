@@ -27,7 +27,7 @@ import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { Badge, Banner, Button, HarnessBadge, StatusDot, StudioSelect } from '../../components/ui/primitives';
 import { EFFORT_LABELS } from '../../lib/modelCatalog';
 import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
-import { isFinePointerDevice, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
+import { copyTextToClipboard, isFinePointerDevice, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
 import {
   externalApi,
   projectsApi,
@@ -1155,30 +1155,6 @@ export function RightInspectorDock({
           </button>
         )}
         <div className="cc-dock-tabs v5-dock-icon-tabs" role="tablist" aria-label="检视面板视图">
-          {!isMobileTouch && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'details'}
-              aria-label="会话详情"
-              data-tip="会话详情"
-              className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'details' ? 'active' : ''}`}
-              onClick={() => onTabChange('details')}
-            >
-              <InfoIcon size={14} />
-            </button>
-          )}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'files'}
-            aria-label="文件目录"
-            data-tip="文件目录"
-            className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'files' ? 'active' : ''}`}
-            onClick={() => onTabChange('files')}
-          >
-            <FolderIcon size={14} />
-          </button>
           <button
             type="button"
             role="tab"
@@ -1189,9 +1165,22 @@ export function RightInspectorDock({
             onClick={() => onTabChange('diff')}
           >
             <DiffIcon size={14} />
+            {isMobileTouch && <span className="v5-dock-tab-micro">Diff</span>}
             {(diffFiles.length > 0 || unsentComments > 0) && (
               <span className="v5-dock-tab-badge mono">{unsentComments > 0 ? unsentComments : diffFiles.length}</span>
             )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'files'}
+            aria-label="文件目录"
+            data-tip="文件目录"
+            className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'files' ? 'active' : ''}`}
+            onClick={() => onTabChange('files')}
+          >
+            <FolderIcon size={14} />
+            {isMobileTouch && <span className="v5-dock-tab-micro">文件</span>}
           </button>
           <button
             type="button"
@@ -1203,17 +1192,19 @@ export function RightInspectorDock({
             onClick={() => onTabChange('terminal')}
           >
             <TerminalIcon size={14} />
+            {isMobileTouch && <span className="v5-dock-tab-micro">终端</span>}
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'artifacts'}
             aria-label={`产物画廊${artifactCount > 0 ? ` (${artifactCount})` : ''}`}
-            data-tip="产物画廊"
+            data-tip="产物与工具"
             className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'artifacts' ? 'active' : ''}`}
             onClick={() => onTabChange('artifacts')}
           >
             <ImageIcon size={14} />
+            {isMobileTouch && <span className="v5-dock-tab-micro">产物</span>}
             {artifactCount > 0 && <span className="v5-dock-tab-badge mono">{artifactCount}</span>}
           </button>
           {childTasks.length > 0 && (
@@ -1227,21 +1218,22 @@ export function RightInspectorDock({
               onClick={() => onTabChange('subtasks')}
             >
               <LayersIcon size={14} />
+              {isMobileTouch && <span className="v5-dock-tab-micro">子任务</span>}
               <span className="v5-dock-tab-badge mono">{childTasks.length}</span>
             </button>
           )}
-          {isMobileTouch && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'details'}
-              aria-label="会话详情"
-              className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'details' ? 'active' : ''}`}
-              onClick={() => onTabChange('details')}
-            >
-              <InfoIcon size={14} />
-            </button>
-          )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'details'}
+            aria-label="会话详情"
+            data-tip="会话详情"
+            className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'details' ? 'active' : ''}`}
+            onClick={() => onTabChange('details')}
+          >
+            <InfoIcon size={14} />
+            {isMobileTouch && <span className="v5-dock-tab-micro">详情</span>}
+          </button>
         </div>
         <div className="cc-dock-header-actions">
           {isMobileTouch ? (
@@ -1249,7 +1241,11 @@ export function RightInspectorDock({
               type="button"
               className="cc-dock-close"
               onClick={() => {
-                if (activeTab === 'files') {
+                if (activeTab === 'diff') {
+                  void loadDiffNow();
+                } else if (activeTab === 'files' && isMobileDrillDetail && selectedFile) {
+                  void loadFile(selectedFile);
+                } else if (activeTab === 'files') {
                   void loadDirectory(subPath);
                 } else {
                   onRefreshDetail?.();
@@ -1257,7 +1253,7 @@ export function RightInspectorDock({
               }}
               aria-label="刷新"
             >
-              <RefreshIcon size={15} className={filesLoading ? 'v5-spin' : undefined} />
+              <RefreshIcon size={15} className={filesLoading || diffLoading || fileLoading ? 'v5-spin' : undefined} />
             </button>
           ) : (
             <>
@@ -1311,16 +1307,18 @@ export function RightInspectorDock({
                   return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : full;
                 })()}
               </span>
-              <button
-                type="button"
-                className="cc-mini-btn v5-icon-pill-btn"
-                disabled={filesLoading}
-                onClick={() => void loadDirectory(subPath)}
-                aria-label="刷新目录"
-                data-tip="刷新目录"
-              >
-                <RefreshIcon size={12} className={filesLoading ? 'v5-spin' : undefined} />
-              </button>
+              {!isMobileTouch && (
+                <button
+                  type="button"
+                  className="cc-mini-btn v5-icon-pill-btn"
+                  disabled={filesLoading}
+                  onClick={() => void loadDirectory(subPath)}
+                  aria-label="刷新目录"
+                  data-tip="刷新目录"
+                >
+                  <RefreshIcon size={12} className={filesLoading ? 'v5-spin' : undefined} />
+                </button>
+              )}
             </div>
           )}
 
@@ -1501,10 +1499,12 @@ export function RightInspectorDock({
                           className={`cc-mini-btn v5-icon-pill-btn ${copied ? 'is-ok' : ''}`}
                           aria-label="复制文件内容"
                           data-tip={copied ? '已复制' : '复制文件内容'}
-                          onClick={() => {
-                            void navigator.clipboard?.writeText(fileContent.content);
-                            setCopied(true);
-                            window.setTimeout(() => setCopied(false), 1400);
+                          onClick={async () => {
+                            const ok = await copyTextToClipboard(fileContent.content);
+                            if (ok) {
+                              setCopied(true);
+                              window.setTimeout(() => setCopied(false), 1400);
+                            }
                           }}
                         >
                           {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
@@ -1642,14 +1642,24 @@ export function RightInspectorDock({
                         <ChevronLeftIcon size={17} />
                       </button>
                       {codeSelectRange && codeSelectRange.filePath === selectedFile && onCiteFileRange ? (
-                        <button
-                          type="button"
-                          className="v5-mob-cite-pill mono"
-                          onClick={handleCiteSelectedCode}
-                        >
-                          <QuoteIcon size={13} />
-                          <span>{formatFileRangeChip(selectedFile, codeSelectRange.startLine, codeSelectRange.endLine).rangeText}</span>
-                        </button>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="v5-mob-cite-pill mono"
+                            onClick={handleCiteSelectedCode}
+                          >
+                            <QuoteIcon size={13} />
+                            <span>{formatFileRangeChip(selectedFile, codeSelectRange.startLine, codeSelectRange.endLine).rangeText}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="v5-mob-icon-btn"
+                            aria-label="清除行选区"
+                            onClick={() => setCodeSelectRange(null)}
+                          >
+                            <CloseIcon size={14} />
+                          </button>
+                        </div>
                       ) : (
                         <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
                           {currentSiblingIdx >= 0 ? `${currentSiblingIdx + 1} / ${siblingFiles.length}` : ''}
@@ -2309,6 +2319,8 @@ export function RightInspectorDock({
                                         onKeyDown={(e) => {
                                           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                           if (e.key === 'Escape') {
+                                            e.preventDefault();
+                                            e.stopPropagation();
                                             setDraftRange(null);
                                           } else if (
                                             e.key === 'Enter' &&
@@ -2644,13 +2656,17 @@ export function RightInspectorDock({
                 </div>
               )}
 
-              {activeDetail.artifacts.length === 0 ? (
-                <div style={{ fontSize: 12, color: 'var(--dim)' }}>暂无任务产物。</div>
-              ) : (
-                activeDetail.artifacts.map((art) => (
-                  <div key={art.id} className="cc-code-block" style={{ display: 'grid', gap: 4 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <strong>{art.title}</strong>
+              {(() => {
+                const otherArtifacts = activeDetail.artifacts.filter(
+                  (a) => a.kind !== 'image' && a.kind !== 'ledger',
+                );
+                if (otherArtifacts.length === 0) {
+                  return <div style={{ fontSize: 12, color: 'var(--dim)' }}>暂无其他文件产物。</div>;
+                }
+                return otherArtifacts.map((art) => (
+                  <div key={art.id} className="cc-card" style={{ padding: '8px 10px', display: 'grid', gap: 4 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                      <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>{art.title}</strong>
                       <Badge>{art.kind}</Badge>
                     </div>
                     {art.filePath && (
@@ -2667,8 +2683,8 @@ export function RightInspectorDock({
                       </button>
                     )}
                   </div>
-                ))
-              )}
+                ));
+              })()}
             </div>
           ) : (
             <div style={{ fontSize: 12.5, color: 'var(--dim)', padding: 12 }}>
@@ -2778,6 +2794,7 @@ export function RightInspectorDock({
                   <div style={{ marginTop: 6 }}>
                     <a
                       className="cc-btn cc-btn-sm"
+                      download={`task-${target.task.id}.md`}
                       href={`/api/tasks/${encodeURIComponent(target.task.id)}/export.md`}
                       style={{ textDecoration: 'none' }}
                     >

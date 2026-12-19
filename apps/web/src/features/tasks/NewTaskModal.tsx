@@ -11,9 +11,11 @@ import { HarnessBadge as V5HarnessBadge } from '../../components/ui/IconFirst';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
+  isFinePointerDevice,
   useBackDismiss,
 } from '../../lib/mobileTouch';
 import {
+  formatHostOsShort,
   githubApi,
   isScratchChatProject,
   tasksApi,
@@ -114,6 +116,7 @@ export function NewTaskModal({
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const formRef = useRef<HTMLFormElement | null>(null);
+  const promptRef = useRef<HTMLTextAreaElement | null>(null);
   const wasOpenRef = useRef(false);
   const lastInjectedSeqRef = useRef(0);
 
@@ -156,6 +159,9 @@ export function NewTaskModal({
     setSourceMode('manual');
     setAdvancedOpen(false);
     setWatchdogEnabled(false);
+    if (isFinePointerDevice()) {
+      window.setTimeout(() => promptRef.current?.focus(), 20);
+    }
     if (defaultProjectId) {
       const targetProj = projects.find((p) => p.id === defaultProjectId && !isScratchChatProject(p));
       if (targetProj) {
@@ -213,6 +219,44 @@ export function NewTaskModal({
       })
       .catch(() => {});
   }, [open, teamTemplateId]);
+
+  useEffect(() => {
+    if (!open || sourceMode === 'manual') return;
+    if (!projectId) {
+      setIssues([]);
+      setPrs([]);
+      setSelectedPr(null);
+      setPrComments([]);
+      setSelectedCommentIds([]);
+      return;
+    }
+    let cancelled = false;
+    setSourceLoading(true);
+    setError(null);
+    const req =
+      sourceMode === 'issue'
+        ? githubApi.listIssues(projectId).then((res) => {
+            if (!cancelled) setIssues(res.items);
+          })
+        : githubApi.listPrs(projectId).then((res) => {
+            if (!cancelled) {
+              setPrs(res.items);
+              setSelectedPr(null);
+              setPrComments([]);
+              setSelectedCommentIds([]);
+            }
+          });
+    req
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : '读取 GitHub 数据失败');
+      })
+      .finally(() => {
+        if (!cancelled) setSourceLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, sourceMode, projectId]);
 
   const enabledChannels = modelChannels.filter((c) => c.enabled);
   const selectedChannel = channelId ? modelChannels.find((c) => c.id === channelId) ?? null : null;
@@ -298,24 +342,6 @@ export function NewTaskModal({
     }
     if (!projectId && pid) {
       setProjectId(pid);
-    }
-    setSourceLoading(true);
-    setError(null);
-    try {
-      if (next === 'issue') {
-        const res = await githubApi.listIssues(pid);
-        setIssues(res.items);
-      } else if (next === 'pr') {
-        const res = await githubApi.listPrs(pid);
-        setPrs(res.items);
-        setSelectedPr(null);
-        setPrComments([]);
-        setSelectedCommentIds([]);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '读取 GitHub 数据失败');
-    } finally {
-      setSourceLoading(false);
     }
   }
 
@@ -465,13 +491,28 @@ export function NewTaskModal({
               <NewChatIcon size={17} />
               <span>新建会话</span>
             </h2>
-            <p className="cc-card-subtitle" style={{ margin: '3px 0 0' }}>
+            <p
+              className="cc-card-subtitle"
+              title={
+                selectedHost?.online
+                  ? isFreeChat
+                    ? `${selectedHost.name}${selectedHost.cloneRoot ? ` · ${selectedHost.cloneRoot}` : ''}`
+                    : `${selectedHost.name} · ${selectedProject.name} (${selectedProject.repoPath})`
+                  : selectedHost?.name
+              }
+              style={{
+                margin: '3px 0 0',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
               {selectedHost?.online
                 ? isFreeChat
-                  ? `将落盘至 ${selectedHost.name}（自由对话${selectedHost.cloneRoot ? ` · ${selectedHost.cloneRoot}` : ''}）`
-                  : `将落盘至 ${selectedHost.name} · ${selectedProject.name}（${selectedProject.repoPath}）`
+                  ? `落盘至 ${selectedHost.name} · 自由对话`
+                  : `落盘至 ${selectedHost.name} · ${selectedProject.name}`
                 : selectedHost
-                  ? `目标宿主机 ${selectedHost.name} 当前离线，创建后将进入离线排队并在重连后自动就绪`
+                  ? `宿主机 ${selectedHost.name} 离线，创建后将在重连时自动就绪`
                   : '请先在「设置 → 宿主机」中配对一台在线主机'}
             </p>
           </div>
@@ -513,11 +554,7 @@ export function NewTaskModal({
                         ? (h.clis ?? []).find((c) => c.kind === harness)
                         : undefined;
                       const missingCli = Boolean(hCli && !hCli.installed);
-                      const osShort = h.os.toLowerCase().includes('win')
-                        ? 'Win'
-                        : h.os.toLowerCase().includes('darwin')
-                          ? 'Mac'
-                          : h.os;
+                      const osShort = formatHostOsShort(h.os);
                       return (
                         <button
                           key={h.id}
@@ -596,6 +633,7 @@ export function NewTaskModal({
                   </button>
                 </span>
                 <textarea
+                  ref={promptRef}
                   className="cc-input cc-nt-prompt-input"
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
@@ -610,8 +648,8 @@ export function NewTaskModal({
               </label>
             )}
 
-            {/* Layer 1C: Primary Model & Harness Selection */}
-            {sourceMode === 'manual' && dispatchMode === 'single' && (
+            {/* Layer 1C: Primary Model & Harness Selection (also visible in Issue/PR import so user sees target model) */}
+            {dispatchMode === 'single' && (
               <div className="cc-new-harness-panel">
                 <div className="cc-new-harness-row">
                   <span className="cc-new-harness-label">模型来源</span>
@@ -946,6 +984,11 @@ export function NewTaskModal({
                   <>
                     {dispatchMode === 'team' && (
                       <div style={{ display: 'grid', gap: 8, padding: 10, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)' }}>
+                        {isFreeChat && (
+                          <Banner tone="amber">
+                            多角色团队模板需要绑定目标代码仓库，请在上方「会话上下文」中选择或新建一个项目。
+                          </Banner>
+                        )}
                         <div className="cc-field">
                           <span className="cc-label">选择团队模板</span>
                           <StudioSelect
@@ -1043,21 +1086,25 @@ export function NewTaskModal({
         </div>
 
         {/* Pinned Sticky Footer — Primary Action Always Visible on Mobile & Desktop */}
-        {sourceMode === 'manual' && (
-          <div className="cc-nt-sticky-footer">
-            <span className="mono cc-new-model-summary">
-              落盘：{selectedHost?.name ?? '未选宿主机'}
-              {selectedProject ? ` / ${selectedProject.name}` : '（自由对话）'}
-              {' · '}
-              {dispatchMode === 'team'
-                ? '团队编排'
-                : `${selectedChannel ? `${selectedChannel.name} → ` : ''}${harness.toUpperCase()} · ${model || '默认模型'}`}
-            </span>
-            <div className="cc-ap-confirm-actions">
-              <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onClose}>
-                取消
-              </Button>
-              <Button type="submit" variant="primary" disabled={busy || selectedHostMissingCli}>
+        <div className="cc-nt-sticky-footer">
+          <span className="mono cc-new-model-summary">
+            落盘：{selectedHost?.name ?? '未选宿主机'}
+            {selectedProject ? ` / ${selectedProject.name}` : '（自由对话）'}
+            {' · '}
+            {dispatchMode === 'team'
+              ? '团队编排'
+              : `${selectedChannel ? `${selectedChannel.name} → ` : ''}${harness.toUpperCase()} · ${model || '默认模型'}`}
+          </span>
+          <div className="cc-ap-confirm-actions">
+            <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onClose}>
+              取消
+            </Button>
+            {sourceMode === 'manual' && (
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={busy || selectedHostMissingCli || (dispatchMode === 'team' && isFreeChat)}
+              >
                 {busy
                   ? '正在创建…'
                   : !selectedHost?.online
@@ -1066,9 +1113,9 @@ export function NewTaskModal({
                       ? '创建并发送'
                       : '立即进入对话'}
               </Button>
-            </div>
+            )}
           </div>
-        )}
+        </div>
         </form>
       </div>
     </div>

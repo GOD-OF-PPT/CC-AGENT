@@ -9,6 +9,7 @@ import {
   type WorktreeFinishCommand,
   type WorktreeMode,
   type WorktreeReadFileCommand,
+  type WorktreeVerifyCommand,
 } from '@cc-agent/protocol';
 import { and, asc, eq, inArray, isNull } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
@@ -668,34 +669,76 @@ export class TaskService {
 
   async finishTask(
     task: TaskRow,
-    action: 'commit' | 'merge' | 'discard',
+    action:
+      | 'commit'
+      | 'commit_and_push'
+      | 'merge'
+      | 'merge_and_push'
+      | 'merge_push_deploy'
+      | 'discard',
     commitMessage: string | undefined,
     actor: string,
     ip?: string,
     userAgent?: string,
+    finishOpts?: { push?: boolean; deployCommand?: string | null },
   ) {
     const [project] = await this.db
       .select()
       .from(projects)
       .where(eq(projects.id, task.projectId))
       .limit(1);
-    if (!project || !task.worktreePath || !task.branchName) {
+    const effectiveWorktreePath = task.worktreePath || project?.repoPath;
+    const effectiveBaseBranch = task.baseBranch || project?.defaultBranch || 'main';
+    const effectiveBranchName = task.branchName || effectiveBaseBranch;
+    if (!project || !effectiveWorktreePath) {
       throw new Error('Task worktree is not initialized');
+    }
+
+    const hostSupportsPushDeploy = this.hub.hasHostCapability(task.hostId, 'git.worktree.push_deploy');
+    const wantsPush =
+      Boolean(finishOpts?.push) ||
+      action === 'commit_and_push' ||
+      action === 'merge_and_push' ||
+      action === 'merge_push_deploy';
+    const effectiveDeployCmd =
+      finishOpts?.deployCommand?.trim() ||
+      (action === 'merge_push_deploy' ? project.deployCommand?.trim() : '') ||
+      undefined;
+
+    let wireAction: string = action;
+    let downgradedPushDeploy = false;
+    if (!hostSupportsPushDeploy && (wantsPush || effectiveDeployCmd)) {
+      downgradedPushDeploy = true;
+      wireAction = action.startsWith('commit') ? 'commit' : 'merge';
     }
 
     const res = await this.hub.requestHost<Record<string, unknown>>(
       task.hostId,
       createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
         repoPath: project.repoPath,
-        worktreePath: task.worktreePath,
-        branchName: task.branchName,
-        baseBranch: task.baseBranch,
-        action,
+        worktreePath: effectiveWorktreePath,
+        branchName: effectiveBranchName,
+        baseBranch: effectiveBaseBranch,
+        action: wireAction,
         commitMessage,
+        ...(hostSupportsPushDeploy && wantsPush ? { push: true } : {}),
+        ...(hostSupportsPushDeploy && effectiveDeployCmd ? { deployCommand: effectiveDeployCmd } : {}),
       }),
+      effectiveDeployCmd || action === 'merge_push_deploy' ? 320_000 : 60_000,
     );
 
-    const nextStatus = action === 'discard' ? 'cancelled' : action === 'merge' ? 'completed' : task.status;
+    if (downgradedPushDeploy) {
+      res.pushed = false;
+      res.pushSkippedReason = 'host_upgrade_required_v0.4.19';
+      if (action === 'merge_push_deploy' || effectiveDeployCmd) {
+        res.deployed = false;
+        res.deploySkippedReason = 'host_upgrade_required_v0.4.19';
+      }
+    }
+
+    const isMergeKind =
+      action === 'merge' || action === 'merge_and_push' || action === 'merge_push_deploy';
+    const nextStatus = action === 'discard' ? 'cancelled' : isMergeKind ? 'completed' : task.status;
     await this.db
       .update(tasks)
       .set({ status: nextStatus, updatedAt: new Date() })
@@ -716,5 +759,46 @@ export class TaskService {
       void this.drainConcurrencyQueue(task.hostId).catch(() => {});
     }
     return { ok: true, status: nextStatus, result: res };
+  }
+
+  async verifyWorktreeCommand(
+    task: TaskRow,
+    command: string,
+    timeoutSeconds = 120,
+  ): Promise<{
+    ok: boolean;
+    exitCode: number;
+    timedOut?: boolean;
+    durationMs?: number;
+    output: string;
+  }> {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, task.projectId))
+      .limit(1);
+    const effectiveWorktreePath = task.worktreePath || project?.repoPath;
+    if (!effectiveWorktreePath) {
+      throw new Error('Task worktree is not initialized');
+    }
+    if (!this.hub.isHostOnline(task.hostId)) {
+      throw new Error('Target host is currently offline');
+    }
+    if (!this.hub.hasHostCapability(task.hostId, 'git.worktree.verify')) {
+      throw new Error(
+        'Target host cc-host version is older than v0.4.19 (missing git.worktree.verify capability); please upgrade cc-host',
+      );
+    }
+    const clampedTimeout = Math.max(5, Math.min(300, Math.floor(timeoutSeconds || 120)));
+    return this.hub.requestHost(
+      task.hostId,
+      createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
+        worktreePath: effectiveWorktreePath,
+        command: command.trim(),
+        safeCommands: Array.isArray(project?.safeCommandsJson) ? project.safeCommandsJson : [],
+        timeoutSeconds: clampedTimeout,
+      }),
+      (clampedTimeout + 15) * 1000,
+    );
   }
 }

@@ -26,7 +26,7 @@ export function LoginPage({
   // Bootstrap wizard state
   const [bootstrapToken, setBootstrapToken] = useState('');
   const [username, setUsername] = useState('owner');
-  const [displayName, setDisplayName] = useState('Gordon');
+  const [displayName, setDisplayName] = useState('');
   const [bootstrapData, setBootstrapData] = useState<{
     userId: string;
     totpSecret: string;
@@ -138,6 +138,16 @@ export function LoginPage({
   if (recoveryCodes && pendingUser) {
     return (
       <div className="cc-login-wrap">
+        <div
+          style={{
+            position: 'fixed',
+            top: 'max(14px, env(safe-area-inset-top, 0px))',
+            right: 'max(16px, env(safe-area-inset-right, 0px))',
+            zIndex: 10,
+          }}
+        >
+          <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+        </div>
         <div className="cc-login-box" style={{ maxWidth: 440 }}>
           <div className="cc-login-brand">
             <div className="cc-brand-mark" data-brand-emblem="ru-kiln-lotus-seal">
@@ -270,6 +280,7 @@ export function LoginPage({
                   <input
                     className="cc-input"
                     value={displayName}
+                    placeholder="Owner"
                     onChange={(e) => setDisplayName(e.target.value)}
                   />
                 </label>
@@ -283,19 +294,30 @@ export function LoginPage({
               <div className="cc-field">
                 <div className="cc-label" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <span>1. 在验证器（1Password / Apple 密码 / Google Auth）添加 TOTP 密钥</span>
-                  <button
-                    type="button"
-                    className="cc-mini-btn"
-                    onClick={async () => {
-                      const ok = await copyTextToClipboard(bootstrapData.totpSecret);
-                      if (ok) {
-                        setSecretCopied(true);
-                        window.setTimeout(() => setSecretCopied(false), 1800);
-                      }
-                    }}
-                  >
-                    <CopyIcon size={12} /> {secretCopied ? '已复制' : '复制密钥'}
-                  </button>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    {bootstrapData.otpauthUri && (
+                      <a
+                        href={bootstrapData.otpauthUri}
+                        className="cc-mini-btn"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        在验证器中打开
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={async () => {
+                        const ok = await copyTextToClipboard(bootstrapData.totpSecret);
+                        if (ok) {
+                          setSecretCopied(true);
+                          window.setTimeout(() => setSecretCopied(false), 1800);
+                        }
+                      }}
+                    >
+                      <CopyIcon size={12} /> {secretCopied ? '已复制' : '复制密钥'}
+                    </button>
+                  </div>
                 </div>
                 <div className="cc-code-block">{bootstrapData.totpSecret}</div>
               </div>
@@ -329,9 +351,22 @@ export function LoginPage({
                 />
               </label>
 
-              <Button type="submit" variant="primary" block disabled={busy}>
-                {busy ? '正在激活…' : '完成初始化并锁定注册'}
-              </Button>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => {
+                    setBootstrapData(null);
+                    setError(null);
+                  }}
+                >
+                  上一步
+                </Button>
+                <Button type="submit" variant="primary" style={{ flex: 1 }} disabled={busy}>
+                  {busy ? '正在激活…' : '完成初始化并锁定注册'}
+                </Button>
+              </div>
             </form>
           )
         ) : mode === 'passkey' ? (
@@ -363,6 +398,7 @@ export function LoginPage({
               <span className="cc-label">6 位 TOTP 动态码或 8 位一次性恢复码</span>
               <input
                 className="cc-input mono"
+                autoFocus
                 autoComplete="one-time-code"
                 autoCapitalize="none"
                 autoCorrect="off"

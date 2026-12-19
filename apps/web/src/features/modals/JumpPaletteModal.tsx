@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   CloseIcon,
   CommandIcon,
@@ -137,6 +137,7 @@ export function JumpPaletteModal({
   const [fileHits, setFileHits] = useState<FileSearchMatch[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
 
@@ -285,7 +286,7 @@ export function JumpPaletteModal({
             },
           ]
         : []),
-      ...(onSelectThemePreset
+      ...(onSelectThemePreset && q && /主题|敦煌|宋韵|单色|佛|禅|theme|classic|zen|mono|preset|风格/i.test(q)
         ? [
             {
               kind: 'action' as const,
@@ -371,6 +372,12 @@ export function JumpPaletteModal({
   useEffect(() => {
     setSelectedIdx(0);
   }, [query, mode]);
+
+  useEffect(() => {
+    if (!open || !listRef.current) return;
+    const activeEl = listRef.current.querySelector('.v3-jump-row.selected') as HTMLElement | null;
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  }, [open, selectedIdx, entries.length]);
 
   function executeEntry(entry: JumpEntry | undefined) {
     if (!entry) return;
@@ -482,6 +489,20 @@ export function JumpPaletteModal({
                   : '搜索会话、工作区文件（@ 前缀）或命令（> 前缀）…'
             }
           />
+          {query && (
+            <button
+              type="button"
+              className="v4-search-clear-btn"
+              title="清空输入"
+              aria-label="清空搜索"
+              onClick={() => {
+                setQuery('');
+                inputRef.current?.focus();
+              }}
+            >
+              <CloseIcon size={11} />
+            </button>
+          )}
           <button
             type="button"
             className="v3-modal-close-btn"
@@ -524,7 +545,7 @@ export function JumpPaletteModal({
           <span className="v3-jump-mode-hint">输入 &gt; 搜命令 · @ 搜文件 · Tab 切换</span>
         </div>
 
-        <div className="v3-jump-list">
+        <div ref={listRef} className="v3-jump-list">
           {effectiveMode === 'files' && filesLoading && entries.length === 0 ? (
             <div style={{ padding: 14, color: 'var(--quiet)', fontSize: 12 }}>
               正在模糊检索工作区文件…
@@ -538,11 +559,23 @@ export function JumpPaletteModal({
           ) : (
             entries.map((entry, idx) => {
               const isActive = idx === selectedIdx;
+              const prevKind = idx > 0 ? entries[idx - 1]?.kind : null;
+              const showSectionHead =
+                effectiveMode === 'all' &&
+                entry.kind !== 'create' &&
+                entry.kind !== prevKind;
+              const sectionLabel =
+                entry.kind === 'thread'
+                  ? '最近会话'
+                  : entry.kind === 'file'
+                    ? '工作区文件'
+                    : '常用命令';
+              const quickBadge = idx < 6 ? <span className="v3-kbd">⌘{idx + 1}</span> : null;
+              let rowNode: ReactNode;
               if (entry.kind === 'thread') {
                 const t = entry.item;
-                return (
+                rowNode = (
                   <button
-                    key={entry.key}
                     type="button"
                     className={`v3-jump-row ${isActive ? 'selected' : ''}`}
                     onPointerEnter={(e) => {
@@ -593,14 +626,12 @@ export function JumpPaletteModal({
                     <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)', flexShrink: 0 }}>
                       {formatShortTime(t.updatedAt)}
                     </span>
-                    {idx < 6 && <span className="v3-kbd">⌘{idx + 1}</span>}
+                    {quickBadge}
                   </button>
                 );
-              }
-              if (entry.kind === 'file') {
-                return (
+              } else if (entry.kind === 'file') {
+                rowNode = (
                   <button
-                    key={entry.key}
                     type="button"
                     className={`v3-jump-row ${isActive ? 'selected' : ''}`}
                     onPointerEnter={(e) => {
@@ -630,13 +661,12 @@ export function JumpPaletteModal({
                       </span>
                     )}
                     <span className="v3-meta-tag">文件</span>
+                    {quickBadge}
                   </button>
                 );
-              }
-              if (entry.kind === 'create') {
-                return (
+              } else if (entry.kind === 'create') {
+                rowNode = (
                   <button
-                    key={entry.key}
                     type="button"
                     className={`v3-jump-row ${isActive ? 'selected' : ''}`}
                     onPointerEnter={(e) => {
@@ -654,25 +684,32 @@ export function JumpPaletteModal({
                     <span className="v3-kbd">⏎</span>
                   </button>
                 );
+              } else {
+                rowNode = (
+                  <button
+                    type="button"
+                    className={`v3-jump-row ${isActive ? 'selected' : ''}`}
+                    onPointerEnter={(e) => {
+                      if (e.pointerType === 'mouse') setSelectedIdx(idx);
+                    }}
+                    onClick={() => executeEntry(entry)}
+                  >
+                    <span style={{ color: 'var(--quiet)', display: 'inline-flex' }}>
+                      <CommandIcon size={12} />
+                    </span>
+                    <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{entry.label}</span>
+                    <span className={/^[⌘⌥⇧⌃]|^Esc$|^⏎$/.test(entry.hint) ? 'v3-kbd' : 'v3-meta-tag'}>
+                      {entry.hint}
+                    </span>
+                    {quickBadge}
+                  </button>
+                );
               }
               return (
-                <button
-                  key={entry.key}
-                  type="button"
-                  className={`v3-jump-row ${isActive ? 'selected' : ''}`}
-                  onPointerEnter={(e) => {
-                    if (e.pointerType === 'mouse') setSelectedIdx(idx);
-                  }}
-                  onClick={() => executeEntry(entry)}
-                >
-                  <span style={{ color: 'var(--quiet)', display: 'inline-flex' }}>
-                    <CommandIcon size={12} />
-                  </span>
-                  <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{entry.label}</span>
-                  <span className={/^[⌘⌥⇧⌃]|^Esc$|^⏎$/.test(entry.hint) ? 'v3-kbd' : 'v3-meta-tag'}>
-                    {entry.hint}
-                  </span>
-                </button>
+                <div key={entry.key}>
+                  {showSectionHead && <div className="v3-jump-section-head">{sectionLabel}</div>}
+                  {rowNode}
+                </div>
               );
             })
           )}
