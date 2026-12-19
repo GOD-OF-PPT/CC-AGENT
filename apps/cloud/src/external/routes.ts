@@ -1040,8 +1040,13 @@ export class ExternalSessionService {
         const nextActiveWriting =
           validUpdated.getTime() >= curUpdatedMs ? Boolean(item.activeWriting) : cur.activeWriting;
         const prevSummary = (cur.summaryJson ?? {}) as Record<string, unknown>;
+        const reactivateSettledExt =
+          prevSummary.lifecycleState === 'settled' &&
+          validUpdated.getTime() > curUpdatedMs &&
+          Boolean(item.activeWriting);
         const nextSummary: Record<string, unknown> = {
           ...prevSummary,
+          ...(reactivateSettledExt ? { lifecycleState: 'active' } : {}),
           ...(item.snippet ? { snippet: item.snippet } : {}),
           ...(item.filePath ? { filePath: item.filePath } : {}),
         };
@@ -3895,6 +3900,15 @@ export class ExternalSessionService {
       }
     }
 
+    const fallbackHistoryMessages = !isCrossHarness
+      ? handoffSourceMessages
+          .filter((m): m is ExternalPreviewMessage & { role: 'user' | 'assistant' } =>
+            Boolean(m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string' && m.text.trim()),
+          )
+          .slice(-40)
+          .map((m) => ({ role: m.role, text: m.text }))
+      : undefined;
+
     let sessionRow: Awaited<ReturnType<SessionService['startSessionForTask']>>;
     try {
       sessionRow = await this.sessionService.startSessionForTask(taskRow, project, {
@@ -3912,6 +3926,7 @@ export class ExternalSessionService {
         collaborationMode: opts.collaborationMode,
         bridgeMcpNames,
         bridgeSkillSlugs,
+        fallbackHistoryMessages,
       });
     } catch (err) {
       // Atomic rollback: never leave an orphaned running/failed task behind when initial takeover fails
@@ -4145,6 +4160,7 @@ export function createExternalSessionRoutes(
           cwd: r.cwd,
           updatedAt: r.updatedAtExt instanceof Date ? r.updatedAtExt.toISOString() : String(r.updatedAtExt),
           activeWriting: !suppressOrphanActiveWriting && extService.isHostOnline(r.hostId) && Boolean(r.activeWriting),
+          lifecycleState: summary.lifecycleState === 'settled' ? ('settled' as const) : ('active' as const),
           takenOverTaskId,
           snippet: typeof summary.snippet === 'string' ? String(summary.snippet) : null,
           detectedModel:
@@ -4271,6 +4287,39 @@ export function createExternalSessionRoutes(
       const msg = (err as Error).message || 'Preflight failed';
       return c.json({ error: msg }, msg.includes('not found') ? 404 : 502);
     }
+  });
+
+  router.patch('/:id/lifecycle', async (c) => {
+    const id = c.req.param('id');
+    const body = (await c.req.json().catch(() => null)) as { lifecycleState?: unknown } | null;
+    const lifecycleState =
+      body && (body.lifecycleState === 'active' || body.lifecycleState === 'settled')
+        ? body.lifecycleState
+        : null;
+    if (!lifecycleState) {
+      return c.json({ error: 'Invalid lifecycle payload' }, 400);
+    }
+
+    const [row] = await db
+      .select()
+      .from(externalSessions)
+      .where(eq(externalSessions.id, id))
+      .limit(1);
+    if (!row) {
+      return c.json({ error: 'External session not found' }, 404);
+    }
+
+    const prevSummary = (row.summaryJson ?? {}) as Record<string, unknown>;
+    const nextSummary: Record<string, unknown> = {
+      ...prevSummary,
+      lifecycleState,
+    };
+    await db
+      .update(externalSessions)
+      .set({ summaryJson: nextSummary })
+      .where(eq(externalSessions.id, id));
+
+    return c.json({ ok: true, id, lifecycleState });
   });
 
   router.post('/:id/takeover', async (c) => {

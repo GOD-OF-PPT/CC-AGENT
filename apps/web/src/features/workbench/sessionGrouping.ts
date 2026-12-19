@@ -302,7 +302,8 @@ export function buildUnifiedSessions(
       subtitle: isWorktree ? 'worktree · 本地续聊' : '本地续聊',
       updatedAt: ext.updatedAt,
       status: 'external',
-      lifecycleState: settledLocalSet.has(key) ? 'settled' : 'active',
+      lifecycleState:
+        ext.lifecycleState === 'settled' || settledLocalSet.has(key) ? 'settled' : 'active',
       pinned: pinnedLocalSet.has(key),
       pinOrder: null,
       unread,

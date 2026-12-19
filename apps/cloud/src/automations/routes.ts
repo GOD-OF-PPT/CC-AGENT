@@ -1,16 +1,48 @@
 import crypto from 'node:crypto';
-import { HARNESS_KINDS, type HarnessKind } from '@cc-agent/protocol';
-import { desc, eq } from 'drizzle-orm';
+import { createWSFrame, HARNESS_KINDS, type HarnessKind } from '@cc-agent/protocol';
+import { and, desc, eq, inArray, notInArray } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
-import { automationRuns, automations, projects } from '../db/schema.js';
+import {
+  approvals,
+  automationRuns,
+  automations,
+  hostEvents,
+  projects,
+  sessions,
+  tasks,
+} from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from '../tasks/service.js';
 import type { WorkflowEngine } from '../workflows/engine.js';
+
+export const AUTOMATION_MODES = ['task', 'workflow', 'watchdog_task', 'wake_task'] as const;
+export type AutomationMode = (typeof AUTOMATION_MODES)[number];
+
+const DEFAULT_WATCHDOG_PROMPT =
+  '【云端防停守护续跑】检测到当前任务已停在待复核/空闲状态且未输出 `[WATCHDOG_DONE]`。请立即从中断处继续调用工具推进执行，每完成一批验证即提交并推送。任务全量完成前严禁仅输出过渡文字结束回合；仅在全部闭环后在回复末尾输出 `[WATCHDOG_DONE]`。';
+
+function isSideChannelRole(role: string | null | undefined): boolean {
+  return role === 'supervisor' || role === 'cross_reviewer';
+}
+
+function summarizeEventPayload(payload: unknown): string {
+  if (!payload || typeof payload !== 'object') return String(payload ?? '').slice(0, 160);
+  const p = payload as Record<string, unknown>;
+  const parts: string[] = [];
+  if (typeof p.status === 'string') parts.push(`status=${p.status}`);
+  if (typeof p.reason === 'string') parts.push(`reason=${p.reason}`);
+  if (typeof p.toolName === 'string') parts.push(`tool=${p.toolName}`);
+  if (typeof p.command === 'string') parts.push(p.command.slice(0, 120));
+  else if (typeof p.summary === 'string') parts.push(p.summary.slice(0, 120));
+  else if (typeof p.text === 'string') parts.push(p.text.replace(/\s+/g, ' ').slice(0, 140));
+  return parts.length > 0 ? parts.join(' ') : JSON.stringify(p).slice(0, 140);
+}
 
 function matchCronField(field: string, value: number): boolean {
   const trimmed = field.trim();
@@ -36,31 +68,129 @@ function matchCronField(field: string, value: number): boolean {
   return false;
 }
 
-export function matchesCron(cronExpr: string, date: Date): boolean {
-  const parts = cronExpr.trim().split(/\s+/);
+const COUNTED_EXECUTION_STATUSES = new Set([
+  'dispatched',
+  'queued_offline',
+  'revived',
+  'woken',
+  'completed_target',
+]);
+
+const WEEKDAY_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+function getZonedDateParts(
+  date: Date,
+  timezone?: string | null,
+): { minute: number; hour: number; day: number; month: number; dow: number } {
+  const tz = timezone?.trim();
+  if (!tz) {
+    return {
+      minute: date.getMinutes(),
+      hour: date.getHours(),
+      day: date.getDate(),
+      month: date.getMonth() + 1,
+      dow: date.getDay(),
+    };
+  }
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      weekday: 'short',
+      hourCycle: 'h23',
+    });
+    const parts = formatter.formatToParts(date);
+    let minute = date.getUTCMinutes();
+    let hour = date.getUTCHours();
+    let day = date.getUTCDate();
+    let month = date.getUTCMonth() + 1;
+    let dow = date.getUTCDay();
+    for (const part of parts) {
+      if (part.type === 'minute') minute = Number(part.value);
+      else if (part.type === 'hour') hour = Number(part.value) % 24;
+      else if (part.type === 'day') day = Number(part.value);
+      else if (part.type === 'month') month = Number(part.value);
+      else if (part.type === 'weekday' && part.value in WEEKDAY_MAP) dow = WEEKDAY_MAP[part.value]!;
+    }
+    return { minute, hour, day, month, dow };
+  } catch {
+    return {
+      minute: date.getUTCMinutes(),
+      hour: date.getUTCHours(),
+      day: date.getUTCDate(),
+      month: date.getUTCMonth() + 1,
+      dow: date.getUTCDay(),
+    };
+  }
+}
+
+export function matchesCron(cronExpr: string, date: Date, timezone?: string | null): boolean {
+  const trimmed = cronExpr.trim();
+  if (trimmed === '@once') return false;
+  const parts = trimmed.split(/\s+/);
   if (parts.length !== 5) return false;
   const [min, hour, dom, mon, dow] = parts;
+  const z = getZonedDateParts(date, timezone);
   return (
-    matchCronField(min, date.getMinutes()) &&
-    matchCronField(hour, date.getHours()) &&
-    matchCronField(dom, date.getDate()) &&
-    matchCronField(mon, date.getMonth() + 1) &&
-    matchCronField(dow, date.getDay())
+    matchCronField(min, z.minute) &&
+    matchCronField(hour, z.hour) &&
+    matchCronField(dom, z.day) &&
+    matchCronField(mon, z.month) &&
+    matchCronField(dow, z.dow)
   );
 }
 
+export interface CreateScheduleInput {
+  projectId?: string;
+  name?: string;
+  cronExpr?: string;
+  delaySeconds?: number;
+  runAt?: string | Date | null;
+  maxRuns?: number | null;
+  timezone?: string;
+  mode?: AutomationMode;
+  workflowId?: string;
+  targetTaskId?: string | null;
+  prompt?: string;
+  harness?: HarnessKind;
+  channelId?: string | null;
+  model?: string;
+  effort?: string;
+  offlinePolicy?: 'queue' | 'skip';
+  enabled?: boolean;
+  actor: string;
+  ip?: string;
+  userAgent?: string;
+}
+
 const createAutomationSchema = z.object({
-  projectId: z.string().min(1),
+  projectId: z.string().min(1).optional(),
   name: z.string().min(1).max(160),
-  cronExpr: z.string().min(5).max(80),
+  cronExpr: z.string().max(80).optional(),
+  delaySeconds: z.number().int().min(1).max(365 * 24 * 3600).optional(),
+  runAt: z.string().datetime().nullable().optional(),
+  maxRuns: z.number().int().min(1).nullable().optional(),
   timezone: z.string().max(60).default('Asia/Shanghai'),
-  mode: z.enum(['task', 'workflow']).default('task'),
+  mode: z.enum(AUTOMATION_MODES).default('task'),
   workflowId: z.string().max(120).optional(),
+  targetTaskId: z.string().max(120).nullable().optional(),
   prompt: z.string().max(20_000).default(''),
-  harness: z.enum(HARNESS_KINDS).default('codex'),
+  harness: z.enum(HARNESS_KINDS).optional(),
   channelId: z.string().max(80).nullable().optional(),
-  model: z.string().max(120).default('gpt-6.2-sol'),
-  effort: z.string().max(40).default('high'),
+  model: z.string().max(120).optional(),
+  effort: z.string().max(40).optional(),
   offlinePolicy: z.enum(['queue', 'skip']).default('queue'),
   enabled: z.boolean().default(true),
 });
@@ -68,6 +198,11 @@ const createAutomationSchema = z.object({
 const patchAutomationSchema = z.object({
   name: z.string().min(1).max(160).optional(),
   cronExpr: z.string().min(5).max(80).optional(),
+  timezone: z.string().max(60).optional(),
+  mode: z.enum(AUTOMATION_MODES).optional(),
+  targetTaskId: z.string().max(120).nullable().optional(),
+  runAt: z.string().datetime().nullable().optional(),
+  maxRuns: z.number().int().min(1).nullable().optional(),
   offlinePolicy: z.enum(['queue', 'skip']).optional(),
   enabled: z.boolean().optional(),
   prompt: z.string().max(20_000).optional(),
@@ -78,21 +213,30 @@ export class AutomationScheduler {
   private readonly hub: HostHub;
   private readonly taskService: TaskService;
   private readonly workflowEngine: WorkflowEngine;
+  private readonly sessionService?: SessionService;
   private timer: NodeJS.Timeout | null = null;
   private lastTickMinute = '';
+  private readonly activeTriggers = new Set<string>();
 
-  constructor(db: AppDb, hub: HostHub, taskService: TaskService, workflowEngine: WorkflowEngine) {
+  constructor(
+    db: AppDb,
+    hub: HostHub,
+    taskService: TaskService,
+    workflowEngine: WorkflowEngine,
+    sessionService?: SessionService,
+  ) {
     this.db = db;
     this.hub = hub;
     this.taskService = taskService;
     this.workflowEngine = workflowEngine;
+    this.sessionService = sessionService;
   }
 
   start(): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
       void this.tick(new Date()).catch(() => {});
-    }, 30_000);
+    }, 10_000);
     this.timer.unref?.();
   }
 
@@ -104,108 +248,939 @@ export class AutomationScheduler {
   }
 
   async tick(now: Date): Promise<number> {
-    const key = `${now.getUTCFullYear()}-${now.getUTCMonth()}-${now.getUTCDate()}-${now.getUTCHours()}-${now.getUTCMinutes()}`;
-    if (key === this.lastTickMinute) return 0;
-    this.lastTickMinute = key;
+    const minuteKey = `${now.getUTCFullYear()}-${now.getUTCMonth()}-${now.getUTCDate()}-${now.getUTCHours()}-${now.getUTCMinutes()}`;
+    const checkCrons = minuteKey !== this.lastTickMinute;
+    if (checkCrons) {
+      this.lastTickMinute = minuteKey;
+    }
 
     const all = await this.db.select().from(automations).where(eq(automations.enabled, true));
     let triggered = 0;
     for (const auto of all) {
-      if (matchesCron(auto.cronExpr, now)) {
-        await this.trigger(auto.id, 'system:cron').catch(() => {});
-        triggered++;
+      if (this.activeTriggers.has(auto.id)) continue;
+      // Case 1: One-shot / delayed runAt timer (checked every tick, not gated by lastTickMinute)
+      if (auto.runAt != null) {
+        const runAtMs = auto.runAt instanceof Date ? auto.runAt.getTime() : new Date(auto.runAt).getTime();
+        if (Number.isFinite(runAtMs) && now.getTime() >= runAtMs) {
+          await this.trigger(auto.id, 'system:cron', undefined, undefined, now).catch(() => {});
+          triggered++;
+        }
+        continue;
+      }
+      // Case 2: Standard 5-field periodic cron (checked once per UTC minute, evaluated in auto.timezone)
+      if (checkCrons && auto.cronExpr.trim() !== '@once') {
+        if (matchesCron(auto.cronExpr, now, auto.timezone || 'Asia/Shanghai')) {
+          await this.trigger(auto.id, 'system:cron', undefined, undefined, now).catch(() => {});
+          triggered++;
+        }
       }
     }
     return triggered;
   }
 
-  async trigger(automationId: string, actor: string, ip?: string, userAgent?: string) {
-    const [auto] = await this.db
-      .select()
-      .from(automations)
-      .where(eq(automations.id, automationId))
-      .limit(1);
-    if (!auto) throw new Error('Automation not found');
+  private async finalizeExecutionAccounting(
+    auto: typeof automations.$inferSelect,
+    now: Date,
+    status: string,
+  ): Promise<void> {
+    if (!COUNTED_EXECUTION_STATUSES.has(status)) return;
+    const nextRunCount = (auto.runCount ?? 0) + 1;
+    const isOneShot =
+      auto.cronExpr.trim() === '@once' || (auto.runAt != null && (!auto.cronExpr.trim() || auto.cronExpr.trim() === '@once'));
+    const reachedMax = isOneShot || (auto.maxRuns != null && nextRunCount >= auto.maxRuns);
+    await this.db
+      .update(automations)
+      .set({
+        runCount: nextRunCount,
+        lastRunAt: now,
+        ...(reachedMax ? { enabled: false, runAt: null } : {}),
+      })
+      .where(eq(automations.id, auto.id));
+  }
 
-    const now = new Date();
-    const hostOnline = this.hub.isHostOnline(auto.hostId);
-
-    // Offline policy handling (FR-SCH-02)
-    if (!hostOnline && auto.offlinePolicy === 'skip') {
-      const runId = `arun_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      await this.db.insert(automationRuns).values({
-        id: runId,
-        automationId: auto.id,
-        taskId: null,
-        status: 'skipped_offline',
-        note: 'Target host offline and offlinePolicy=skip',
-        triggeredAt: now,
-      });
-      await this.db.update(automations).set({ lastRunAt: now }).where(eq(automations.id, auto.id));
-      return { ok: true, runId, status: 'skipped_offline', taskId: null };
+  async syncTaskWatchdog(
+    taskId: string,
+    opts: {
+      enabled: boolean;
+      prompt?: string;
+      cronExpr?: string;
+      reviveIfStopped?: boolean;
+      actor: string;
+      ip?: string;
+      userAgent?: string;
+    },
+  ): Promise<{ ok: true; taskId: string; watchdogEnabled: boolean; automationId: string | null }> {
+    const [targetTask] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!targetTask) {
+      throw new Error('Target task not found');
     }
 
-    let taskId: string | null = null;
-    let status = hostOnline ? 'dispatched' : 'queued_offline';
-    let note = hostOnline ? 'Dispatched immediately' : 'Queued offline pending host reconnect';
+    const existing = await this.db
+      .select()
+      .from(automations)
+      .where(and(eq(automations.mode, 'watchdog_task'), eq(automations.targetTaskId, taskId)))
+      .orderBy(desc(automations.createdAt));
 
-    try {
-      if (auto.mode === 'workflow' && auto.workflowId && hostOnline) {
-        const wfRun = await this.workflowEngine.startWorkflowRun({
-          workflowId: auto.workflowId,
-          projectId: auto.projectId,
-          title: `[定时] ${auto.name}`,
-          description: auto.prompt || auto.name,
-          actor,
-          ip,
-          userAgent,
-        });
-        taskId = wfRun.taskId;
-      } else {
-        const task = await this.taskService.createTask({
-          projectId: auto.projectId,
-          title: `[定时] ${auto.name}`,
-          description: auto.prompt || auto.name,
-          harness: auto.harness as HarnessKind,
-          channelId: auto.channelId ?? null,
-          model: auto.model,
-          effort: auto.effort,
-          source: 'cron',
-          sourceRefJson: { automationId: auto.id, cronExpr: auto.cronExpr },
-          actor,
-          ip,
-          userAgent,
-        });
-        taskId = task.id;
-        status = task.queuedOffline ? 'queued_offline' : 'dispatched';
+    await this.db
+      .update(tasks)
+      .set({ watchdogEnabled: opts.enabled, updatedAt: new Date() })
+      .where(eq(tasks.id, taskId));
+
+    let watchdogAutoId: string | null = existing[0]?.id ?? null;
+
+    if (existing.length > 0) {
+      const updates: Partial<typeof automations.$inferInsert> = {
+        enabled: opts.enabled,
+      };
+      if (opts.prompt !== undefined && opts.prompt.trim()) {
+        updates.prompt = opts.prompt.trim();
       }
+      if (opts.cronExpr !== undefined && opts.cronExpr.trim()) {
+        const trimmedCron = opts.cronExpr.trim();
+        if (trimmedCron.split(/\s+/).length !== 5) {
+          throw new Error('cronExpr must be a standard 5-field cron expression');
+        }
+        updates.cronExpr = trimmedCron;
+      }
+      await this.db.update(automations).set(updates).where(eq(automations.id, existing[0]!.id));
+      // Disable any duplicate watchdog automations targeting the same task
+      if (existing.length > 1) {
+        const dupIds = existing.slice(1).map((r) => r.id);
+        await this.db.update(automations).set({ enabled: false }).where(inArray(automations.id, dupIds));
+      }
+    } else if (opts.enabled) {
+      const cronExpr = opts.cronExpr?.trim() || '*/3 * * * *';
+      if (cronExpr.split(/\s+/).length !== 5) {
+        throw new Error('cronExpr must be a standard 5-field cron expression');
+      }
+      const id = `auto_wd_${taskId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+      await this.db.insert(automations).values({
+        id,
+        projectId: targetTask.projectId,
+        hostId: targetTask.hostId,
+        name: `${targetTask.title.slice(0, 48)} · 防停守护`,
+        cronExpr,
+        timezone: 'Asia/Shanghai',
+        mode: 'watchdog_task',
+        targetTaskId: taskId,
+        prompt: opts.prompt?.trim() || DEFAULT_WATCHDOG_PROMPT,
+        harness: targetTask.harness,
+        channelId: targetTask.channelId ?? null,
+        model: targetTask.model,
+        effort: targetTask.effort,
+        offlinePolicy: 'skip',
+        enabled: true,
+      });
+      watchdogAutoId = id;
+    }
+
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', { taskId, watchdogEnabled: opts.enabled }),
+    );
+
+    await recordAudit(this.db, {
+      actor: opts.actor,
+      action: opts.enabled ? 'task.watchdog_enabled' : 'task.watchdog_disabled',
+      targetType: 'task',
+      targetId: taskId,
+      detail: { automationId: watchdogAutoId, enabled: opts.enabled },
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+
+    if (
+      opts.enabled &&
+      opts.reviveIfStopped &&
+      watchdogAutoId &&
+      (targetTask.status === 'review' || targetTask.status === 'failed')
+    ) {
+      await this.trigger(watchdogAutoId, opts.actor, opts.ip, opts.userAgent).catch(() => null);
+    }
+
+    return { ok: true, taskId, watchdogEnabled: opts.enabled, automationId: watchdogAutoId };
+  }
+
+  async createSchedule(input: CreateScheduleInput): Promise<typeof automations.$inferSelect> {
+    const mode: AutomationMode = input.mode ?? 'task';
+    const targetTaskId = input.targetTaskId?.trim() || null;
+
+    if (mode === 'watchdog_task' && targetTaskId) {
+      const res = await this.syncTaskWatchdog(targetTaskId, {
+        enabled: input.enabled ?? true,
+        prompt: input.prompt,
+        cronExpr: input.cronExpr,
+        reviveIfStopped: false,
+        actor: input.actor,
+        ip: input.ip,
+        userAgent: input.userAgent,
+      });
+      if (!res.automationId) {
+        throw new Error('Failed to create watchdog automation');
+      }
+      const [row] = await this.db
+        .select()
+        .from(automations)
+        .where(eq(automations.id, res.automationId))
+        .limit(1);
+      if (!row) throw new Error('Watchdog automation not found');
+      return row;
+    }
+
+    let effectiveRunAt: Date | null = null;
+    if (typeof input.delaySeconds === 'number' && Number.isFinite(input.delaySeconds)) {
+      if (input.delaySeconds <= 0) {
+        throw new Error('delaySeconds must be greater than 0');
+      }
+      effectiveRunAt = new Date(Date.now() + input.delaySeconds * 1000);
+    } else if (input.runAt) {
+      const parsedDate = input.runAt instanceof Date ? input.runAt : new Date(input.runAt);
+      if (!Number.isFinite(parsedDate.getTime())) {
+        throw new Error('Invalid runAt timestamp');
+      }
+      effectiveRunAt = parsedDate;
+    }
+
+    const rawCron = input.cronExpr?.trim() ?? '';
+    const effectiveCronExpr = rawCron || (effectiveRunAt ? '@once' : '');
+    if (!effectiveCronExpr) {
+      throw new Error('Either cronExpr (5-field) or delaySeconds/runAt is required');
+    }
+    if (effectiveCronExpr !== '@once' && effectiveCronExpr.split(/\s+/).length !== 5) {
+      throw new Error('cronExpr must be a standard 5-field cron expression or @once');
+    }
+    if (effectiveCronExpr === '@once' && !effectiveRunAt) {
+      throw new Error('One-shot schedule (@once) requires delaySeconds or runAt');
+    }
+
+    const effectiveMaxRuns =
+      input.maxRuns !== undefined
+        ? input.maxRuns
+        : effectiveCronExpr === '@once'
+          ? 1
+          : null;
+
+    let projectId = input.projectId?.trim() || '';
+    let hostId = '';
+    let harness: HarnessKind = input.harness ?? 'codex';
+    let channelId: string | null = input.channelId !== undefined ? input.channelId : null;
+    let model = input.model ?? 'gpt-6.2-sol';
+    let effort = input.effort ?? 'high';
+    let resolvedTargetTaskId: string | null = null;
+
+    if (mode === 'wake_task' || mode === 'watchdog_task') {
+      if (!targetTaskId) {
+        throw new Error('targetTaskId is required for watchdog_task and wake_task modes');
+      }
+      const [targetTask] = await this.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, targetTaskId))
+        .limit(1);
+      if (!targetTask) {
+        throw new Error('Target task not found');
+      }
+      projectId = targetTask.projectId;
+      hostId = targetTask.hostId;
+      resolvedTargetTaskId = targetTask.id;
+      harness = input.harness ?? (targetTask.harness as HarnessKind);
+      channelId = input.channelId !== undefined ? input.channelId : (targetTask.channelId ?? null);
+      model = input.model ?? targetTask.model;
+      effort = input.effort ?? targetTask.effort;
+    } else {
+      if (!projectId) {
+        throw new Error('projectId is required');
+      }
+      const [proj] = await this.db
+        .select()
+        .from(projects)
+        .where(eq(projects.id, projectId))
+        .limit(1);
+      if (!proj) {
+        throw new Error('Project not found');
+      }
+      projectId = proj.id;
+      hostId = proj.hostId;
+    }
+
+    const id = `auto_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const defaultName =
+      mode === 'wake_task'
+        ? `定时唤醒 ${resolvedTargetTaskId}`
+        : effectiveCronExpr === '@once'
+          ? '单次延时任务'
+          : '定时任务';
+
+    await this.db.insert(automations).values({
+      id,
+      projectId,
+      hostId,
+      name: input.name?.trim() || defaultName,
+      cronExpr: effectiveCronExpr,
+      timezone: input.timezone?.trim() || 'Asia/Shanghai',
+      mode,
+      workflowId: input.workflowId ?? null,
+      targetTaskId: resolvedTargetTaskId,
+      prompt: input.prompt ?? '',
+      harness,
+      channelId,
+      model,
+      effort,
+      offlinePolicy: input.offlinePolicy ?? (mode === 'wake_task' ? 'skip' : 'queue'),
+      enabled: input.enabled ?? true,
+      runAt: effectiveRunAt,
+      maxRuns: effectiveMaxRuns,
+      runCount: 0,
+    });
+
+    await recordAudit(this.db, {
+      actor: input.actor,
+      action: 'automation.created',
+      targetType: 'automation',
+      targetId: id,
+      detail: {
+        name: input.name?.trim() || defaultName,
+        mode,
+        targetTaskId: resolvedTargetTaskId,
+        cronExpr: effectiveCronExpr,
+        runAt: effectiveRunAt ? effectiveRunAt.toISOString() : null,
+        maxRuns: effectiveMaxRuns,
+        timezone: input.timezone?.trim() || 'Asia/Shanghai',
+        offlinePolicy: input.offlinePolicy ?? (mode === 'wake_task' ? 'skip' : 'queue'),
+      },
+      ip: input.ip,
+      userAgent: input.userAgent,
+    });
+
+    const [created] = await this.db
+      .select()
+      .from(automations)
+      .where(eq(automations.id, id))
+      .limit(1);
+    return created!;
+  }
+
+  async listSchedules(filter?: { targetTaskId?: string; projectId?: string }) {
+    const all = await this.db.select().from(automations).orderBy(desc(automations.createdAt));
+    const items = all.filter((a) => {
+      if (filter?.targetTaskId && a.targetTaskId !== filter.targetTaskId) return false;
+      if (filter?.projectId && a.projectId !== filter.projectId) return false;
+      return true;
+    });
+    const runs = await this.db
+      .select()
+      .from(automationRuns)
+      .orderBy(desc(automationRuns.triggeredAt))
+      .limit(50);
+    const itemIds = new Set(items.map((i) => i.id));
+    const recentRuns =
+      filter?.targetTaskId || filter?.projectId
+        ? runs.filter((r) => itemIds.has(r.automationId))
+        : runs;
+    return { items, recentRuns };
+  }
+
+  async deleteSchedule(opts: {
+    scheduleId?: string;
+    targetTaskId?: string;
+    mode?: AutomationMode;
+    actor: string;
+  }): Promise<{ ok: true; deletedIds: string[] }> {
+    let targets: Array<typeof automations.$inferSelect> = [];
+    if (opts.scheduleId?.trim()) {
+      const [row] = await this.db
+        .select()
+        .from(automations)
+        .where(eq(automations.id, opts.scheduleId.trim()))
+        .limit(1);
+      if (row) targets = [row];
+    } else if (opts.targetTaskId?.trim()) {
+      const targetMode = opts.mode ?? 'watchdog_task';
+      targets = await this.db
+        .select()
+        .from(automations)
+        .where(
+          and(
+            eq(automations.targetTaskId, opts.targetTaskId.trim()),
+            eq(automations.mode, targetMode),
+          ),
+        );
+    }
+
+    const deletedIds: string[] = [];
+    for (const row of targets) {
+      await this.db.delete(automations).where(eq(automations.id, row.id));
+      deletedIds.push(row.id);
+      if (row.mode === 'watchdog_task' && row.targetTaskId) {
+        const remaining = await this.db
+          .select({ id: automations.id })
+          .from(automations)
+          .where(
+            and(
+              eq(automations.mode, 'watchdog_task'),
+              eq(automations.targetTaskId, row.targetTaskId),
+              eq(automations.enabled, true),
+            ),
+          )
+          .limit(1);
+        if (remaining.length === 0) {
+          await this.db
+            .update(tasks)
+            .set({ watchdogEnabled: false, updatedAt: new Date() })
+            .where(eq(tasks.id, row.targetTaskId));
+          this.hub.broadcastToClients(
+            createWSFrame('task.updated', {
+              taskId: row.targetTaskId,
+              watchdogEnabled: false,
+            }),
+          );
+        }
+      }
+    }
+
+    return { ok: true, deletedIds };
+  }
+
+  private async expandPromptMacros(rawPrompt: string): Promise<string> {
+    const pattern = /\{\{TASK_SNAPSHOT:([a-zA-Z0-9_-]+)\}\}/g;
+    const matches = Array.from(rawPrompt.matchAll(pattern));
+    if (matches.length === 0) return rawPrompt;
+
+    let rendered = rawPrompt;
+    const uniqueIds = Array.from(new Set(matches.map((m) => m[1])));
+    for (const targetId of uniqueIds) {
+      const [taskRow] = await this.db.select().from(tasks).where(eq(tasks.id, targetId)).limit(1);
+      if (!taskRow) {
+        rendered = rendered.replaceAll(
+          `{{TASK_SNAPSHOT:${targetId}}}`,
+          `[任务快照 ${targetId}]: 未找到该任务`,
+        );
+        continue;
+      }
+
+      const [taskSessions, childTasks, recentEvents] = await Promise.all([
+        this.db
+          .select()
+          .from(sessions)
+          .where(eq(sessions.taskId, targetId))
+          .orderBy(desc(sessions.startedAt))
+          .limit(10),
+        this.db
+          .select({ id: tasks.id, status: tasks.status })
+          .from(tasks)
+          .where(eq(tasks.parentTaskId, targetId)),
+        this.db
+          .select({
+            createdAt: hostEvents.createdAt,
+            eventType: hostEvents.eventType,
+            payloadJson: hostEvents.payloadJson,
+          })
+          .from(hostEvents)
+          .where(
+            and(
+              eq(hostEvents.taskId, targetId),
+              notInArray(hostEvents.eventType, ['token_delta', 'thinking_delta', 'reasoning']),
+            ),
+          )
+          .orderBy(desc(hostEvents.createdAt))
+          .limit(6),
+      ]);
+
+      const latestPrimary = taskSessions.find((s) => !isSideChannelRole(s.role)) ?? null;
+      const childCounts = new Map<string, number>();
+      for (const ch of childTasks) {
+        childCounts.set(ch.status, (childCounts.get(ch.status) ?? 0) + 1);
+      }
+      const childSummary =
+        childTasks.length > 0
+          ? Array.from(childCounts.entries())
+              .map(([st, cnt]) => `${st}:${cnt}`)
+              .join(', ')
+          : '无子任务';
+
+      const eventLines = recentEvents
+        .map(
+          (ev) =>
+            `  - [${ev.createdAt instanceof Date ? ev.createdAt.toISOString() : String(ev.createdAt)}] ${ev.eventType}: ${summarizeEventPayload(ev.payloadJson)}`,
+        )
+        .join('\n');
+
+      const snapshot = [
+        `[任务快照 ${taskRow.id}] ${taskRow.title}`,
+        `- 状态: ${taskRow.status} (lifecycle=${taskRow.lifecycleState})`,
+        `- 执行器: ${taskRow.harness}/${taskRow.model} (effort=${taskRow.effort})`,
+        `- 最近更新: ${taskRow.updatedAt instanceof Date ? taskRow.updatedAt.toISOString() : String(taskRow.updatedAt)}`,
+        `- 主会话: ${
+          latestPrimary
+            ? `${latestPrimary.id} (${latestPrimary.status}, started=${latestPrimary.startedAt.toISOString()}, ended=${latestPrimary.endedAt ? latestPrimary.endedAt.toISOString() : 'active'})`
+            : '无'
+        }`,
+        `- 子任务分布 (${childTasks.length}): ${childSummary}`,
+        `- 最近 6 条关键事件:\n${eventLines || '  - 无近期事件'}`,
+      ].join('\n');
+
+      rendered = rendered.replaceAll(`{{TASK_SNAPSHOT:${targetId}}}`, snapshot);
+    }
+
+    return rendered;
+  }
+
+  private async recordRunAndTouch(
+    autoId: string,
+    now: Date,
+    status: string,
+    taskId: string | null,
+    note: string,
+    persistRun: boolean,
+  ): Promise<string> {
+    const runId = `arun_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    if (persistRun) {
+      await this.db.insert(automationRuns).values({
+        id: runId,
+        automationId: autoId,
+        taskId,
+        status,
+        note,
+        triggeredAt: now,
+      });
+    }
+    await this.db.update(automations).set({ lastRunAt: now }).where(eq(automations.id, autoId));
+    return runId;
+  }
+
+  private async triggerExistingTask(
+    auto: typeof automations.$inferSelect,
+    now: Date,
+    actor: string,
+    ip?: string,
+    userAgent?: string,
+  ) {
+    const isCron = actor === 'system:cron';
+    if (!this.sessionService) {
+      const runId = await this.recordRunAndTouch(
+        auto.id,
+        now,
+        'failed',
+        auto.targetTaskId ?? null,
+        'SessionService unavailable for existing-task automation',
+        true,
+      );
+      return { ok: false, runId, status: 'failed', taskId: auto.targetTaskId ?? null };
+    }
+
+    const targetTaskId = auto.targetTaskId?.trim();
+    if (!targetTaskId) {
+      const runId = await this.recordRunAndTouch(
+        auto.id,
+        now,
+        'skipped_missing_target',
+        null,
+        'Missing targetTaskId',
+        true,
+      );
+      return { ok: true, runId, status: 'skipped_missing_target', taskId: null };
+    }
+
+    const [targetTask] = await this.db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.id, targetTaskId))
+      .limit(1);
+    if (!targetTask) {
+      const runId = await this.recordRunAndTouch(
+        auto.id,
+        now,
+        'skipped_missing_target',
+        targetTaskId,
+        `Target task ${targetTaskId} not found`,
+        true,
+      );
+      return { ok: true, runId, status: 'skipped_missing_target', taskId: targetTaskId };
+    }
+
+    if (
+      targetTask.status === 'completed' ||
+      targetTask.status === 'cancelled' ||
+      targetTask.archivedAt != null
+    ) {
+      const runId = await this.recordRunAndTouch(
+        auto.id,
+        now,
+        'skipped_terminal',
+        targetTask.id,
+        `Target task is terminal (${targetTask.status})`,
+        !isCron,
+      );
+      return { ok: true, runId, status: 'skipped_terminal', taskId: targetTask.id };
+    }
+
+    const [[pendingApproval], taskSessions] = await Promise.all([
+      this.db
+        .select({ id: approvals.id })
+        .from(approvals)
+        .where(and(eq(approvals.taskId, targetTask.id), eq(approvals.status, 'pending')))
+        .limit(1),
+      this.db
+        .select()
+        .from(sessions)
+        .where(eq(sessions.taskId, targetTask.id))
+        .orderBy(desc(sessions.startedAt))
+        .limit(15),
+    ]);
+    const latestPrimary = taskSessions.find((s) => !isSideChannelRole(s.role)) ?? null;
+
+    if (auto.mode === 'watchdog_task') {
+      // 1. Human gate safety
+      if (
+        pendingApproval ||
+        targetTask.status === 'waiting_approval' ||
+        targetTask.status === 'plan_review'
+      ) {
+        const runId = await this.recordRunAndTouch(
+          auto.id,
+          now,
+          'skipped_waiting_human',
+          targetTask.id,
+          `Waiting for human input (${targetTask.status})`,
+          !isCron,
+        );
+        return { ok: true, runId, status: 'skipped_waiting_human', taskId: targetTask.id };
+      }
+
+      // 2. Manual user interrupt safety
+      if (latestPrimary?.status === 'interrupted') {
+        const runId = await this.recordRunAndTouch(
+          auto.id,
+          now,
+          'skipped_user_interrupted',
+          targetTask.id,
+          'Latest primary session was manually interrupted by user',
+          !isCron,
+        );
+        return { ok: true, runId, status: 'skipped_user_interrupted', taskId: targetTask.id };
+      }
+
+      // 3. Completion marker auto-stop ([WATCHDOG_DONE])
+      const recentMsgs = await this.db
+        .select({ payloadJson: hostEvents.payloadJson })
+        .from(hostEvents)
+        .where(and(eq(hostEvents.taskId, targetTask.id), eq(hostEvents.eventType, 'message')))
+        .orderBy(desc(hostEvents.createdAt))
+        .limit(25);
+      const assistantText = recentMsgs
+        .reverse()
+        .map((m) => {
+          const p = (m.payloadJson ?? {}) as Record<string, unknown>;
+          return p.role === 'assistant' && typeof p.text === 'string' ? p.text : '';
+        })
+        .join('');
+      if (assistantText.includes('[WATCHDOG_DONE]')) {
+        const runId = `arun_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        await this.db.insert(automationRuns).values({
+          id: runId,
+          automationId: auto.id,
+          taskId: targetTask.id,
+          status: 'completed_target',
+          note: 'Target task emitted [WATCHDOG_DONE]; watchdog auto-disabled',
+          triggeredAt: now,
+        });
+        await this.db
+          .update(automations)
+          .set({ enabled: false, lastRunAt: now, runCount: (auto.runCount ?? 0) + 1 })
+          .where(eq(automations.id, auto.id));
+        await this.db
+          .update(tasks)
+          .set({ watchdogEnabled: false, updatedAt: now })
+          .where(eq(tasks.id, targetTask.id));
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', {
+            taskId: targetTask.id,
+            watchdogEnabled: false,
+          }),
+        );
+        return { ok: true, runId, status: 'completed_target', taskId: targetTask.id };
+      }
+
+      // 4. Healthy running check
+      const [latestEv] = await this.db
+        .select({ createdAt: hostEvents.createdAt })
+        .from(hostEvents)
+        .where(eq(hostEvents.taskId, targetTask.id))
+        .orderBy(desc(hostEvents.createdAt))
+        .limit(1);
+      const hasLiveSession =
+        latestPrimary != null &&
+        ['starting', 'running', 'waiting_approval'].includes(latestPrimary.status);
+      const latestEventMs =
+        latestEv?.createdAt instanceof Date
+          ? latestEv.createdAt.getTime()
+          : targetTask.updatedAt.getTime();
+      const idleMs = Date.now() - latestEventMs;
+      if (
+        (targetTask.status === 'running' || targetTask.status === 'queued') &&
+        hasLiveSession &&
+        idleMs < 15 * 60_000
+      ) {
+        const runId = await this.recordRunAndTouch(
+          auto.id,
+          now,
+          'healthy_running',
+          targetTask.id,
+          `Healthy running (last event ${Math.round(idleMs / 1000)}s ago)`,
+          !isCron,
+        );
+        return { ok: true, runId, status: 'healthy_running', taskId: targetTask.id };
+      }
+
+      // 5. Host online check
+      if (!this.hub.isHostOnline(targetTask.hostId)) {
+        const runId = await this.recordRunAndTouch(
+          auto.id,
+          now,
+          'skipped_offline',
+          targetTask.id,
+          'Target host offline during watchdog revival',
+          true,
+        );
+        return { ok: true, runId, status: 'skipped_offline', taskId: targetTask.id };
+      }
+
+      // 6. Failure backoff
+      if (targetTask.status === 'failed') {
+        const recentRuns = await this.db
+          .select({ status: automationRuns.status, triggeredAt: automationRuns.triggeredAt })
+          .from(automationRuns)
+          .where(eq(automationRuns.automationId, auto.id))
+          .orderBy(desc(automationRuns.triggeredAt))
+          .limit(3);
+        const cutoffMs = now.getTime() - 45 * 60_000;
+        const hitBackoff =
+          recentRuns.length === 3 &&
+          recentRuns.every(
+            (r) =>
+              r.status === 'revived' &&
+              r.triggeredAt instanceof Date &&
+              r.triggeredAt.getTime() >= cutoffMs,
+          );
+        if (hitBackoff) {
+          const runId = await this.recordRunAndTouch(
+            auto.id,
+            now,
+            'skipped_backoff',
+            targetTask.id,
+            'Backed off after 3 consecutive failed revivals',
+            true,
+          );
+          return { ok: true, runId, status: 'skipped_backoff', taskId: targetTask.id };
+        }
+      }
+
+      // 7. Revive target task
+      let status = 'revived';
+      let note = `Revived task from status=${targetTask.status}`;
+      try {
+        const renderedPrompt = await this.expandPromptMacros(auto.prompt || DEFAULT_WATCHDOG_PROMPT);
+        await this.sessionService.sendMessage(
+          targetTask,
+          renderedPrompt,
+          undefined,
+          actor,
+          ip,
+          userAgent,
+        );
+      } catch (err) {
+        status = 'failed';
+        note = (err as Error).message;
+      }
+
+      const runId = await this.recordRunAndTouch(auto.id, now, status, targetTask.id, note, true);
+      await this.finalizeExecutionAccounting(auto, now, status);
+      await recordAudit(this.db, {
+        actor,
+        action: 'automation.triggered',
+        targetType: 'automation',
+        targetId: auto.id,
+        detail: { runId, mode: auto.mode, taskId: targetTask.id, status },
+        ip,
+        userAgent,
+      });
+      return { ok: true, runId, status, taskId: targetTask.id };
+    }
+
+    // mode === 'wake_task'
+    if (
+      pendingApproval ||
+      targetTask.status === 'running' ||
+      targetTask.status === 'waiting_approval' ||
+      targetTask.status === 'plan_review' ||
+      (latestPrimary != null && ['starting', 'running'].includes(latestPrimary.status))
+    ) {
+      // Postpone due one-shot wake_task timer by 30s so it never gets lost mid-turn
+      if (auto.runAt != null && now.getTime() >= auto.runAt.getTime()) {
+        await this.db
+          .update(automations)
+          .set({ runAt: new Date(now.getTime() + 30_000), lastRunAt: now })
+          .where(eq(automations.id, auto.id));
+      }
+      const runId = await this.recordRunAndTouch(
+        auto.id,
+        now,
+        'skipped_busy',
+        targetTask.id,
+        `Target task is currently active (${targetTask.status})`,
+        !isCron,
+      );
+      return { ok: true, runId, status: 'skipped_busy', taskId: targetTask.id };
+    }
+
+    if (!this.hub.isHostOnline(targetTask.hostId)) {
+      const runId = await this.recordRunAndTouch(
+        auto.id,
+        now,
+        'skipped_offline',
+        targetTask.id,
+        'Target host offline',
+        true,
+      );
+      return { ok: true, runId, status: 'skipped_offline', taskId: targetTask.id };
+    }
+
+    let status = 'woken';
+    let note = `Woke existing task ${targetTask.id}`;
+    try {
+      const renderedPrompt = await this.expandPromptMacros(auto.prompt || auto.name);
+      await this.sessionService.sendMessage(
+        targetTask,
+        renderedPrompt,
+        undefined,
+        actor,
+        ip,
+        userAgent,
+      );
     } catch (err) {
       status = 'failed';
       note = (err as Error).message;
     }
 
-    const runId = `arun_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    await this.db.insert(automationRuns).values({
-      id: runId,
-      automationId: auto.id,
-      taskId,
-      status,
-      note,
-      triggeredAt: now,
-    });
-    await this.db.update(automations).set({ lastRunAt: now }).where(eq(automations.id, auto.id));
-
+    const runId = await this.recordRunAndTouch(auto.id, now, status, targetTask.id, note, true);
+    await this.finalizeExecutionAccounting(auto, now, status);
     await recordAudit(this.db, {
       actor,
       action: 'automation.triggered',
       targetType: 'automation',
       targetId: auto.id,
-      detail: { runId, taskId, status },
+      detail: { runId, mode: auto.mode, taskId: targetTask.id, status },
       ip,
       userAgent,
     });
+    return { ok: true, runId, status, taskId: targetTask.id };
+  }
 
-    return { ok: true, runId, status, taskId };
+  async trigger(
+    automationId: string,
+    actor: string,
+    ip?: string,
+    userAgent?: string,
+    overrideNow?: Date,
+  ) {
+    if (this.activeTriggers.has(automationId)) {
+      return { ok: true, runId: '', status: 'skipped_busy', taskId: null };
+    }
+    this.activeTriggers.add(automationId);
+    try {
+      const [auto] = await this.db
+        .select()
+        .from(automations)
+        .where(eq(automations.id, automationId))
+        .limit(1);
+      if (!auto) throw new Error('Automation not found');
+
+      const now = overrideNow ?? new Date();
+      if (auto.mode === 'watchdog_task' || auto.mode === 'wake_task') {
+        return await this.triggerExistingTask(auto, now, actor, ip, userAgent);
+      }
+
+      const hostOnline = this.hub.isHostOnline(auto.hostId);
+
+      // Offline policy handling (FR-SCH-02)
+      if (!hostOnline && auto.offlinePolicy === 'skip') {
+        const runId = `arun_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        await this.db.insert(automationRuns).values({
+          id: runId,
+          automationId: auto.id,
+          taskId: null,
+          status: 'skipped_offline',
+          note: 'Target host offline and offlinePolicy=skip',
+          triggeredAt: now,
+        });
+        await this.db.update(automations).set({ lastRunAt: now }).where(eq(automations.id, auto.id));
+        return { ok: true, runId, status: 'skipped_offline', taskId: null };
+      }
+
+      let taskId: string | null = null;
+      let status = hostOnline ? 'dispatched' : 'queued_offline';
+      let note = hostOnline ? 'Dispatched immediately' : 'Queued offline pending host reconnect';
+
+      try {
+        if (auto.mode === 'workflow' && auto.workflowId && hostOnline) {
+          const wfRun = await this.workflowEngine.startWorkflowRun({
+            workflowId: auto.workflowId,
+            projectId: auto.projectId,
+            title: `[定时] ${auto.name}`,
+            description: auto.prompt || auto.name,
+            actor,
+            ip,
+            userAgent,
+          });
+          taskId = wfRun.taskId;
+        } else {
+          const task = await this.taskService.createTask({
+            projectId: auto.projectId,
+            title: `[定时] ${auto.name}`,
+            description: auto.prompt || auto.name,
+            harness: auto.harness as HarnessKind,
+            channelId: auto.channelId ?? null,
+            model: auto.model,
+            effort: auto.effort,
+            source: 'cron',
+            sourceRefJson: { automationId: auto.id, cronExpr: auto.cronExpr },
+            actor,
+            ip,
+            userAgent,
+          });
+          taskId = task.id;
+          status = task.queuedOffline ? 'queued_offline' : 'dispatched';
+        }
+      } catch (err) {
+        status = 'failed';
+        note = (err as Error).message;
+      }
+
+      const runId = `arun_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      await this.db.insert(automationRuns).values({
+        id: runId,
+        automationId: auto.id,
+        taskId,
+        status,
+        note,
+        triggeredAt: now,
+      });
+      await this.db.update(automations).set({ lastRunAt: now }).where(eq(automations.id, auto.id));
+      await this.finalizeExecutionAccounting(auto, now, status);
+
+      await recordAudit(this.db, {
+        actor,
+        action: 'automation.triggered',
+        targetType: 'automation',
+        targetId: auto.id,
+        detail: { runId, taskId, status },
+        ip,
+        userAgent,
+      });
+
+      return { ok: true, runId, status, taskId };
+    } finally {
+      this.activeTriggers.delete(automationId);
+    }
   }
 }
 
@@ -224,56 +1199,68 @@ export function createAutomationRoutes(db: AppDb, scheduler: AutomationScheduler
     if (!parsed.success) {
       return c.json({ error: 'Invalid automation payload', details: parsed.error.flatten() }, 400);
     }
-    if (parsed.data.cronExpr.trim().split(/\s+/).length !== 5) {
-      return c.json({ error: 'cronExpr must be a standard 5-field cron expression' }, 400);
+    try {
+      const created = await scheduler.createSchedule({
+        ...parsed.data,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(created, 201);
+    } catch (err) {
+      const msg = (err as Error).message;
+      const status = msg.includes('not found') ? 404 : 400;
+      return c.json({ error: msg }, status);
     }
-    const [proj] = await db.select().from(projects).where(eq(projects.id, parsed.data.projectId)).limit(1);
-    if (!proj) return c.json({ error: 'Project not found' }, 404);
-
-    const id = `auto_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    await db.insert(automations).values({
-      id,
-      projectId: proj.id,
-      hostId: proj.hostId,
-      name: parsed.data.name,
-      cronExpr: parsed.data.cronExpr,
-      timezone: parsed.data.timezone,
-      mode: parsed.data.mode,
-      workflowId: parsed.data.workflowId ?? null,
-      prompt: parsed.data.prompt,
-      harness: parsed.data.harness,
-      channelId: parsed.data.channelId ?? null,
-      model: parsed.data.model,
-      effort: parsed.data.effort,
-      offlinePolicy: parsed.data.offlinePolicy,
-      enabled: parsed.data.enabled,
-    });
-
-    await recordAudit(db, {
-      actor: auth.user.username,
-      action: 'automation.created',
-      targetType: 'automation',
-      targetId: id,
-      detail: { name: parsed.data.name, cronExpr: parsed.data.cronExpr, offlinePolicy: parsed.data.offlinePolicy },
-      ip: getClientIp(c),
-      userAgent: c.req.header('user-agent'),
-    });
-
-    const [created] = await db.select().from(automations).where(eq(automations.id, id)).limit(1);
-    return c.json(created, 201);
   });
 
   router.patch('/:id', async (c) => {
+    const auth = c.get('auth');
     const id = c.req.param('id');
     const parsed = patchAutomationSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'Invalid update payload' }, 400);
-    await db.update(automations).set(parsed.data).where(eq(automations.id, id));
+
+    const [existing] = await db.select().from(automations).where(eq(automations.id, id)).limit(1);
+    if (!existing) return c.json({ error: 'Automation not found' }, 404);
+
+    if (
+      parsed.data.enabled !== undefined &&
+      (parsed.data.mode ?? existing.mode) === 'watchdog_task' &&
+      (parsed.data.targetTaskId ?? existing.targetTaskId)
+    ) {
+      const targetId = (parsed.data.targetTaskId ?? existing.targetTaskId)!;
+      await scheduler.syncTaskWatchdog(targetId, {
+        enabled: parsed.data.enabled,
+        prompt: parsed.data.prompt,
+        cronExpr: parsed.data.cronExpr,
+        reviveIfStopped: false,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json({ ok: true, id });
+    }
+
+    const updates: Partial<typeof automations.$inferInsert> = {
+      ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
+      ...(parsed.data.cronExpr !== undefined ? { cronExpr: parsed.data.cronExpr } : {}),
+      ...(parsed.data.timezone !== undefined ? { timezone: parsed.data.timezone } : {}),
+      ...(parsed.data.mode !== undefined ? { mode: parsed.data.mode } : {}),
+      ...(parsed.data.targetTaskId !== undefined ? { targetTaskId: parsed.data.targetTaskId } : {}),
+      ...(parsed.data.runAt !== undefined ? { runAt: parsed.data.runAt ? new Date(parsed.data.runAt) : null } : {}),
+      ...(parsed.data.maxRuns !== undefined ? { maxRuns: parsed.data.maxRuns } : {}),
+      ...(parsed.data.offlinePolicy !== undefined ? { offlinePolicy: parsed.data.offlinePolicy } : {}),
+      ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
+      ...(parsed.data.prompt !== undefined ? { prompt: parsed.data.prompt } : {}),
+    };
+    await db.update(automations).set(updates).where(eq(automations.id, id));
     return c.json({ ok: true, id });
   });
 
   router.delete('/:id', async (c) => {
+    const auth = c.get('auth');
     const id = c.req.param('id');
-    await db.delete(automations).where(eq(automations.id, id));
+    await scheduler.deleteSchedule({ scheduleId: id, actor: auth.user.username });
     return c.json({ ok: true });
   });
 

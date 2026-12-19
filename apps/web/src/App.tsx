@@ -20,12 +20,15 @@ import { LoginPage } from './features/auth/LoginPage';
 import { KanbanBoardPage } from './features/board/KanbanBoardPage';
 import { JumpPaletteModal, type JumpPaletteMode } from './features/modals/JumpPaletteModal';
 import { SettingsModal, type SettingsModalTab } from './features/modals/SettingsModal';
+import { ShortcutsHelpModal } from './features/modals/ShortcutsHelpModal';
 import { PlanApprovalPage } from './features/plans/PlanApprovalPage';
+import { AddProjectModal } from './features/projects/AddProjectModal';
 import { DiffReviewView } from './features/review/DiffReviewView';
 import { NewTaskModal } from './features/tasks/NewTaskModal';
 import { TaskTimelinePage } from './features/timeline/TaskTimelinePage';
 import {
   buildUnifiedSessions,
+  matchExternalToProject,
   type UnifiedSessionItem,
   type WorkbenchSelection,
 } from './features/workbench/sessionGrouping';
@@ -38,6 +41,7 @@ import {
   authApi,
   externalApi,
   hostsApi,
+  isScratchChatProject,
   modelChannelsApi,
   modelsApi,
   projectsApi,
@@ -77,6 +81,37 @@ interface UndoToastState {
   id: number;
   message: string;
   undo?: () => void;
+  actionLabel?: string;
+}
+
+/**
+ * Inherit the currently active non-scratch project when creating a new thread
+ * (matching Codex Desktop & T3 Code project-scoped new thread ergonomics).
+ */
+export function resolveInheritedNewThreadProjectId(params: {
+  selection: WorkbenchSelection;
+  tasks: ReadonlyArray<TaskItem>;
+  externalSessions: ReadonlyArray<ExternalSessionItem>;
+  projects: ProjectItem[];
+}): string | null {
+  const selectable = params.projects.filter((p) => !isScratchChatProject(p));
+  const sel = params.selection;
+  if (sel.kind === 'task') {
+    const taskId = sel.id;
+    const task = params.tasks.find((t) => t.id === taskId);
+    if (task && selectable.some((p) => p.id === task.projectId)) {
+      return task.projectId;
+    }
+    return null;
+  }
+  if (sel.kind === 'external') {
+    const extId = sel.id;
+    const ext = params.externalSessions.find((e) => e.id === extId);
+    if (!ext) return null;
+    return matchExternalToProject(ext, selectable).project?.id ?? null;
+  }
+  const pid = sel.projectId;
+  return pid && selectable.some((p) => p.id === pid) ? pid : null;
 }
 
 function loadJsonArray(key: string): string[] {
@@ -209,10 +244,19 @@ export function App() {
   }, []);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [newTaskDefaultProjectId, setNewTaskDefaultProjectId] = useState<string | null>(null);
+  const [injectedProjectSelection, setInjectedProjectSelection] = useState<{
+    projectId: string;
+    hostId: string;
+    seq: number;
+  } | null>(null);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [addProjectHostId, setAddProjectHostId] = useState<string | null>(null);
+  const [addProjectFromNewSession, setAddProjectFromNewSession] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsModalTab>('hosts');
   const [jumpOpen, setJumpOpen] = useState(false);
   const [jumpMode, setJumpMode] = useState<JumpPaletteMode>('all');
+  const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
   const [workspaceCommandReq, setWorkspaceCommandReq] = useState<WorkspaceCommandRequest | null>(
     null,
   );
@@ -261,6 +305,8 @@ export function App() {
   const taskDetailRef = useRef<TaskDetailResponse | null>(null);
   taskDetailRef.current = taskDetail;
   const taskDetailCacheRef = useRef<Map<string, TaskDetailResponse>>(new Map());
+  const pendingTaskLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
+  const pendingExtLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
   const inFlightDetailRef = useRef<{ id: string; promise: Promise<void>; pending: boolean } | null>(null);
   const trailingDetailTimerRef = useRef<number | null>(null);
   const workspaceRefreshTimerRef = useRef<number | null>(null);
@@ -430,12 +476,12 @@ export function App() {
     }
   }, [user, approvals, unifiedSessions, selection]);
 
-  const showToast = useCallback((message: string, undo?: () => void) => {
+  const showToast = useCallback((message: string, undo?: () => void, actionLabel?: string) => {
     if (undoTimerRef.current !== null) {
       window.clearTimeout(undoTimerRef.current);
     }
     const id = Date.now();
-    setUndoToast({ id, message, undo });
+    setUndoToast({ id, message, undo, actionLabel });
     undoTimerRef.current = window.setTimeout(() => {
       setUndoToast((cur) => (cur?.id === id ? null : cur));
       undoTimerRef.current = null;
@@ -478,19 +524,66 @@ export function App() {
   // F6 / Shift+F6 four-region workspace focus ring (sidebar -> timeline -> composer -> inspector)
   useWorkspaceFocusCycle(Boolean(user));
 
-  // Global shortcuts: Cmd+J/K (Jump Palette), Cmd+P (Workspace Files), Cmd+, (Settings), Cmd+Z (5s Undo), Esc
+  const inheritedProjectId = useMemo(
+    () =>
+      resolveInheritedNewThreadProjectId({
+        selection,
+        tasks,
+        externalSessions,
+        projects,
+      }),
+    [selection, tasks, externalSessions, projects],
+  );
+
+  // Global shortcuts: ⌘J/K (Jump), ⌘P (Files), ⌘⇧P (Commands), ⌘⇧O / ⌥N (New Thread in Context),
+  // ⌘/ or ? (Shortcuts Help), ⌥⌘↑/↓ (Cycle Active Threads), ⌘, (Settings), ⌘Z (5s Undo), Esc
+  const stepActiveThreadRef = useRef<(dir: -1 | 1) => void>(() => {});
+  const startNewInContextRef = useRef<() => void>(() => {});
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
-      if (mod && (key === 'j' || key === 'k')) {
+      const activeEl = document.activeElement instanceof Element ? document.activeElement : null;
+      const inEditable = Boolean(
+        activeEl?.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""], .xterm'),
+      );
+      const hasDialog = Boolean(document.querySelector('[role="dialog"]'));
+
+      if (mod && !e.shiftKey && !e.altKey && (key === 'j' || key === 'k')) {
+        // Note: Ctrl+J (without Cmd on macOS) is reserved for T3 Code terminal toggle when not Mac Cmd+J
+        if (key === 'j' && e.ctrlKey && !e.metaKey) return;
         e.preventDefault();
         setJumpMode('all');
         setJumpOpen((v) => !v);
+      } else if (mod && e.shiftKey && !e.altKey && key === 'p') {
+        e.preventDefault();
+        setJumpMode('commands');
+        setJumpOpen(true);
       } else if (mod && !e.shiftKey && !e.altKey && key === 'p') {
         e.preventDefault();
         setJumpMode('files');
         setJumpOpen(true);
+      } else if (
+        (mod && e.shiftKey && !e.altKey && key === 'o') ||
+        (e.altKey && !mod && !e.shiftKey && key === 'n' && !inEditable && !hasDialog)
+      ) {
+        if (!hasDialog) {
+          e.preventDefault();
+          startNewInContextRef.current();
+        }
+      } else if (mod && e.altKey && !e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        if (!hasDialog && !activeEl?.closest('.xterm')) {
+          e.preventDefault();
+          stepActiveThreadRef.current(e.key === 'ArrowUp' ? -1 : 1);
+        }
+      } else if (
+        (mod && !e.shiftKey && !e.altKey && e.key === '/') ||
+        (!mod && !e.altKey && e.key === '?' && !inEditable && !hasDialog)
+      ) {
+        e.preventDefault();
+        setShortcutsHelpOpen((v) => !v);
       } else if (mod && e.key === ',') {
         e.preventDefault();
         setSettingsOpen((v) => !v);
@@ -498,6 +591,7 @@ export function App() {
         mod &&
         key === 'z' &&
         undoToast?.undo &&
+        !undoToast.actionLabel &&
         document.activeElement?.tagName !== 'TEXTAREA' &&
         document.activeElement?.tagName !== 'INPUT'
       ) {
@@ -508,6 +602,7 @@ export function App() {
       } else if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
         setJumpOpen(false);
         setSettingsOpen(false);
+        setShortcutsHelpOpen(false);
         setSecondaryView(null);
       }
     };
@@ -527,11 +622,25 @@ export function App() {
         quotasApi.get().catch(() => ({ items: [] as QuotaStateItem[], groups: [] })),
         modelChannelsApi.list().catch(() => ({ items: [] as ModelChannelItem[] })),
       ]);
+      const mergedTasks =
+        pendingTaskLifecycleRef.current.size > 0
+          ? tRes.items.map((t) => {
+              const override = pendingTaskLifecycleRef.current.get(t.id);
+              return override ? { ...t, lifecycleState: override } : t;
+            })
+          : tRes.items;
+      const mergedExts =
+        pendingExtLifecycleRef.current.size > 0
+          ? extRes.items.map((ext) => {
+              const override = pendingExtLifecycleRef.current.get(ext.id);
+              return override ? { ...ext, lifecycleState: override } : ext;
+            })
+          : extRes.items;
       setHosts(hRes.items);
       setProjects(pRes.items);
-      setTasks(tRes.items);
+      setTasks(mergedTasks);
       setApprovals(aRes.items);
-      setExternalSessions(extRes.items);
+      setExternalSessions(mergedExts);
       setModelCatalogs(mRes.items);
       setQuotas(qRes.items);
       setModelChannels(chRes.items);
@@ -541,13 +650,15 @@ export function App() {
       });
 
       if (!hasAutoSelectedRef.current) {
-        if (tRes.items.length > 0) {
+        if (mergedTasks.length > 0) {
           hasAutoSelectedRef.current = true;
-          const active = tRes.items.find((t) => t.lifecycleState !== 'settled') ?? tRes.items[0];
+          const active = mergedTasks.find((t) => t.lifecycleState !== 'settled') ?? mergedTasks[0];
           updateSelection({ kind: 'task', id: active.id });
-        } else if (extRes.items.length > 0) {
+        } else if (mergedExts.length > 0) {
           hasAutoSelectedRef.current = true;
-          updateSelection({ kind: 'external', id: extRes.items[0].id });
+          const activeExt =
+            mergedExts.find((e) => e.lifecycleState !== 'settled') ?? mergedExts[0];
+          updateSelection({ kind: 'external', id: activeExt.id });
         } else if (pRes.items.length > 0) {
           setSelection((prev) =>
             prev.kind === 'new' && !prev.projectId
@@ -575,7 +686,16 @@ export function App() {
       externalRefreshTimerRef.current = null;
       void externalApi
         .list()
-        .then((res) => setExternalSessions(res.items))
+        .then((res) =>
+          setExternalSessions(
+            pendingExtLifecycleRef.current.size > 0
+              ? res.items.map((ext) => {
+                  const override = pendingExtLifecycleRef.current.get(ext.id);
+                  return override ? { ...ext, lifecycleState: override } : ext;
+                })
+              : res.items,
+          ),
+        )
         .catch(() => {});
     }, delayMs);
   }, []);
@@ -607,7 +727,11 @@ export function App() {
     };
     entry.promise = (async () => {
       try {
-        const d = await tasksApi.detail(id);
+        const rawDetail = await tasksApi.detail(id);
+        const pendingLc = pendingTaskLifecycleRef.current.get(id);
+        const d = pendingLc
+          ? { ...rawDetail, task: { ...rawDetail.task, lifecycleState: pendingLc } }
+          : rawDetail;
         const existing =
           taskDetailRef.current?.task.id === id
             ? taskDetailRef.current
@@ -1038,8 +1162,10 @@ export function App() {
   const hasGlobalOverlay =
     jumpOpen ||
     settingsOpen ||
+    shortcutsHelpOpen ||
     Boolean(secondaryView) ||
     newTaskOpen ||
+    addProjectOpen ||
     Boolean(activeApproval) ||
     Boolean(takeoverConflict);
 
@@ -1194,21 +1320,96 @@ export function App() {
     }
   }
 
+  const pickNextActiveSelection = useCallback(
+    (
+      excludedKeys: ReadonlySet<string>,
+      preferredProjectId: string | null,
+      preferredHostId: string | null,
+    ): WorkbenchSelection => {
+      const remainingActive = unifiedSessions.filter(
+        (s) => !excludedKeys.has(s.key) && s.lifecycleState !== 'settled',
+      );
+      const nextItem =
+        (preferredProjectId
+          ? remainingActive.find((s) => s.projectId === preferredProjectId)
+          : undefined) ??
+        (preferredHostId
+          ? remainingActive.find((s) => s.hostId === preferredHostId)
+          : undefined) ??
+        remainingActive[0];
+      if (nextItem) {
+        return nextItem.kind === 'task'
+          ? { kind: 'task', id: nextItem.id }
+          : { kind: 'external', id: nextItem.id };
+      }
+      return { kind: 'new', projectId: preferredProjectId ?? inheritedProjectId };
+    },
+    [unifiedSessions, inheritedProjectId],
+  );
+
   function handleToggleSettle(item: UnifiedSessionItem) {
     const prevState = item.lifecycleState;
     const nextState: 'active' | 'settled' = prevState === 'settled' ? 'active' : 'settled';
+    const wasSelected =
+      (selection.kind === 'task' && item.kind === 'task' && selection.id === item.id) ||
+      (selection.kind === 'external' && item.kind === 'external' && selection.id === item.id);
+    const prevSelection = selection;
+
     if (item.kind === 'task') {
-      const apply = (val: 'active' | 'settled') => {
+      const applyTaskState = (val: 'active' | 'settled') => {
         setTasks((prev) => prev.map((t) => (t.id === item.id ? { ...t, lifecycleState: val } : t)));
-        void tasksApi.updateLifecycle(item.id, { lifecycleState: val }).catch(() => {});
+        setTaskDetail((prev) =>
+          prev && prev.task.id === item.id
+            ? { ...prev, task: { ...prev.task, lifecycleState: val } }
+            : prev,
+        );
+        const cached = taskDetailCacheRef.current.get(item.id);
+        if (cached) {
+          taskDetailCacheRef.current.set(item.id, {
+            ...cached,
+            task: { ...cached.task, lifecycleState: val },
+          });
+        }
+      };
+      const apply = (val: 'active' | 'settled') => {
+        pendingTaskLifecycleRef.current.set(item.id, val);
+        applyTaskState(val);
+        void tasksApi
+          .updateLifecycle(item.id, { lifecycleState: val })
+          .then(() => {
+            if (pendingTaskLifecycleRef.current.get(item.id) === val) {
+              pendingTaskLifecycleRef.current.delete(item.id);
+            }
+          })
+          .catch(() => {
+            if (pendingTaskLifecycleRef.current.get(item.id) === val) {
+              pendingTaskLifecycleRef.current.delete(item.id);
+              applyTaskState(val === 'settled' ? 'active' : 'settled');
+              showToast('归档状态同步失败，请检查网络连接');
+            }
+          });
       };
       apply(nextState);
+      if (nextState === 'settled' && wasSelected) {
+        handleSelectSession(
+          pickNextActiveSelection(new Set([item.key]), item.projectId, item.hostId),
+        );
+      }
       showToast(
-        nextState === 'settled' ? `已结案「${item.title}」` : `已恢复「${item.title}」到 Active`,
-        () => apply(prevState),
+        nextState === 'settled' ? `已归档「${item.title}」` : `已恢复「${item.title}」到活跃列表`,
+        () => {
+          apply(prevState);
+          if (nextState === 'settled' && wasSelected) {
+            handleSelectSession(prevSelection);
+          }
+        },
       );
     } else {
       const applyLocal = (val: 'active' | 'settled') => {
+        pendingExtLifecycleRef.current.set(item.id, val);
+        setExternalSessions((prev) =>
+          prev.map((ext) => (ext.id === item.id ? { ...ext, lifecycleState: val } : ext)),
+        );
         setLocalSettledKeys((prev) => {
           const next =
             val === 'settled'
@@ -1221,11 +1422,33 @@ export function App() {
           }
           return next;
         });
+        void externalApi
+          .updateLifecycle(item.id, { lifecycleState: val })
+          .then(() => {
+            if (pendingExtLifecycleRef.current.get(item.id) === val) {
+              pendingExtLifecycleRef.current.delete(item.id);
+            }
+          })
+          .catch(() => {
+            if (pendingExtLifecycleRef.current.get(item.id) === val) {
+              pendingExtLifecycleRef.current.delete(item.id);
+            }
+          });
       };
       applyLocal(nextState);
+      if (nextState === 'settled' && wasSelected) {
+        handleSelectSession(
+          pickNextActiveSelection(new Set([item.key]), item.projectId, item.hostId),
+        );
+      }
       showToast(
-        nextState === 'settled' ? `已结案「${item.title}」` : `已恢复「${item.title}」到 Active`,
-        () => applyLocal(prevState),
+        nextState === 'settled' ? `已归档「${item.title}」` : `已恢复「${item.title}」到活跃列表`,
+        () => {
+          applyLocal(prevState);
+          if (nextState === 'settled' && wasSelected) {
+            handleSelectSession(prevSelection);
+          }
+        },
       );
     }
   }
@@ -1304,19 +1527,48 @@ export function App() {
     (items: UnifiedSessionItem[]) => {
       if (items.length === 0) return;
       const taskIds = items.filter((i) => i.kind === 'task').map((i) => i.id);
-      const extKeys = items.filter((i) => i.kind === 'external').map((i) => i.key);
+      const extItems = items.filter((i) => i.kind === 'external');
+      const extKeys = extItems.map((i) => i.key);
+      const extIds = extItems.map((i) => i.id);
+      const settledKeySet = new Set(items.map((i) => i.key));
+      const wasCurrentIncluded =
+        (selection.kind === 'task' && settledKeySet.has(`task:${selection.id}`)) ||
+        (selection.kind === 'external' && settledKeySet.has(`ext:${selection.id}`));
+      const prevSelection = selection;
+
       const apply = (state: 'active' | 'settled') => {
         if (taskIds.length > 0) {
           const idSet = new Set(taskIds);
+          for (const id of taskIds) {
+            pendingTaskLifecycleRef.current.set(id, state);
+          }
           setTasks((prev) =>
             prev.map((t) => (idSet.has(t.id) ? { ...t, lifecycleState: state } : t)),
           );
+          setTaskDetail((prev) =>
+            prev && idSet.has(prev.task.id)
+              ? { ...prev, task: { ...prev.task, lifecycleState: state } }
+              : prev,
+          );
           void Promise.allSettled(
-            taskIds.map((id) => tasksApi.updateLifecycle(id, { lifecycleState: state })),
+            taskIds.map((id) =>
+              tasksApi.updateLifecycle(id, { lifecycleState: state }).finally(() => {
+                if (pendingTaskLifecycleRef.current.get(id) === state) {
+                  pendingTaskLifecycleRef.current.delete(id);
+                }
+              }),
+            ),
           );
         }
         if (extKeys.length > 0) {
           const keySet = new Set(extKeys);
+          const extIdSet = new Set(extIds);
+          for (const id of extIds) {
+            pendingExtLifecycleRef.current.set(id, state);
+          }
+          setExternalSessions((prev) =>
+            prev.map((ext) => (extIdSet.has(ext.id) ? { ...ext, lifecycleState: state } : ext)),
+          );
           setLocalSettledKeys((prev) => {
             const next =
               state === 'settled'
@@ -1329,12 +1581,38 @@ export function App() {
             }
             return next;
           });
+          void Promise.allSettled(
+            extIds.map((id) =>
+              externalApi.updateLifecycle(id, { lifecycleState: state }).finally(() => {
+                if (pendingExtLifecycleRef.current.get(id) === state) {
+                  pendingExtLifecycleRef.current.delete(id);
+                }
+              }),
+            ),
+          );
         }
       };
       apply('settled');
-      showToast(`已清理 ${items.length} 个已完成会话到已结案`, () => apply('active'));
+      if (wasCurrentIncluded) {
+        handleSelectSession(
+          pickNextActiveSelection(settledKeySet, inheritedProjectId, selectedHostId),
+        );
+      }
+      showToast(`已清理 ${items.length} 个已完成会话到已结案`, () => {
+        apply('active');
+        if (wasCurrentIncluded) {
+          handleSelectSession(prevSelection);
+        }
+      });
     },
-    [showToast],
+    [
+      selection,
+      handleSelectSession,
+      pickNextActiveSelection,
+      inheritedProjectId,
+      selectedHostId,
+      showToast,
+    ],
   );
 
   const handleDropFilesOnSession = useCallback(
@@ -1352,6 +1630,72 @@ export function App() {
   const handleConsumeDroppedFiles = useCallback(() => {
     setPendingDroppedFiles(null);
   }, []);
+
+  const openNewTaskModal = useCallback((projectId?: string | null) => {
+    setNewTaskDefaultProjectId(projectId ?? null);
+    setNewTaskOpen(true);
+  }, []);
+
+  const openAddProjectModal = useCallback(
+    (hostId?: string | null, fromNewSession = false) => {
+      setAddProjectHostId(hostId ?? selectedHostId);
+      setAddProjectFromNewSession(fromNewSession);
+      setAddProjectOpen(true);
+    },
+    [selectedHostId],
+  );
+
+  const startNewThreadInContext = useCallback(() => {
+    openNewTaskModal(inheritedProjectId);
+  }, [openNewTaskModal, inheritedProjectId]);
+  startNewInContextRef.current = startNewThreadInContext;
+
+  const stepActiveThread = useCallback(
+    (dir: -1 | 1) => {
+      const activeList = unifiedSessions.filter((s) => s.lifecycleState !== 'settled');
+      if (activeList.length === 0) return;
+      const curIdx = activeList.findIndex(
+        (s) =>
+          (selection.kind === 'task' && s.kind === 'task' && s.id === selection.id) ||
+          (selection.kind === 'external' && s.kind === 'external' && s.id === selection.id),
+      );
+      const nextIdx =
+        curIdx === -1
+          ? dir > 0
+            ? 0
+            : activeList.length - 1
+          : (curIdx + dir + activeList.length) % activeList.length;
+      const target = activeList[nextIdx];
+      if (!target) return;
+      handleSelectSession(
+        target.kind === 'task' ? { kind: 'task', id: target.id } : { kind: 'external', id: target.id },
+      );
+    },
+    [unifiedSessions, selection, handleSelectSession],
+  );
+  stepActiveThreadRef.current = stepActiveThread;
+
+  const handleTasksCreatedInBackground = useCallback(
+    (createdList: TaskItem[]) => {
+      if (createdList.length === 0) return;
+      setTasks((prev) => {
+        const createdIds = new Set(createdList.map((t) => t.id));
+        return [...createdList, ...prev.filter((x) => !createdIds.has(x.id))];
+      });
+      void refreshWorkspace();
+      const first = createdList[0]!;
+      const msg =
+        createdList.length > 1
+          ? `已在后台并行启动 ${createdList.length} 个 Worktree 会话`
+          : `已在后台启动「${first.title}」`;
+      showToast(
+        msg,
+        () => handleSelectSession({ kind: 'task', id: first.id }),
+        createdList.length > 1 ? '查看首个 →' : '查看会话 →',
+      );
+    },
+    [handleSelectSession, refreshWorkspace, showToast],
+  );
 
   const handleConsumeWorkspaceCommand = useCallback(() => {
     setWorkspaceCommandReq(null);
@@ -1434,7 +1778,8 @@ export function App() {
   function selectThemePreset(next: ThemePreset) {
     setThemePreset(next);
     const def = getThemePresetDefinition(next);
-    showToast(`已切换视觉风格：${def.name}（${theme === 'dark' ? def.darkLabel : def.lightLabel}）`);
+    const subLabel = theme === 'dark' ? def.darkLabel : def.lightLabel;
+    showToast(subLabel === def.name ? `已切换视觉风格：${def.name}` : `已切换视觉风格：${def.name}（${subLabel}）`);
     if (user) {
       setUser((prev) =>
         prev ? { ...prev, preferences: { ...prev.preferences, themePreset: next } } : prev,
@@ -1453,11 +1798,6 @@ export function App() {
     setHosts([]);
     setTasks([]);
     hasAutoSelectedRef.current = false;
-  }
-
-  function openNewTaskModal(projectId?: string | null) {
-    setNewTaskDefaultProjectId(projectId ?? null);
-    setNewTaskOpen(true);
   }
 
   function openSettingsModal(tab: SettingsModalTab = 'hosts') {
@@ -1530,13 +1870,15 @@ export function App() {
         onDropFilesOnSession={handleDropFilesOnSession}
         onRestartThread={(item) => handleRestartThread(item)}
         onDiscoverProjects={() => void handleDiscoverWorkspace()}
-        onProjectCreated={(p) => setProjects((prev) => [p, ...prev])}
-        onOpenNewTask={() => handleSelectSession({ kind: 'new', projectId: null })}
+        onProjectCreated={(p) => setProjects((prev) => [p, ...prev.filter((x) => x.id !== p.id)])}
+        onOpenAddProject={(hid) => openAddProjectModal(hid ?? selectedHostId, false)}
+        onOpenNewTask={(pid) => openNewTaskModal(pid !== undefined ? pid : inheritedProjectId)}
         onOpenSettings={openSettingsModal}
         onOpenJumpPalette={() => {
           setJumpMode('all');
           setJumpOpen(true);
         }}
+        onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
         onOpenSecondaryView={(v) => setSecondaryView(v)}
         onProbeWs={() => {
           const ok = wsRef.current?.probeNow();
@@ -1608,10 +1950,12 @@ export function App() {
             setTasks((prev) => [t, ...prev.filter((x) => x.id !== t.id)]);
             handleSelectSession({ kind: 'task', id: t.id });
           }}
+          onTaskCreatedInBackground={handleTasksCreatedInBackground}
           onOpenDiffReview={() => setSecondaryView('diff')}
           onOpenPlanApproval={() => setSecondaryView('plan')}
           onOpenTimeline={() => setSecondaryView('timeline')}
           onOpenNewTask={(pid) => openNewTaskModal(pid)}
+          onOpenAddProject={(hid) => openAddProjectModal(hid ?? selectedHostId, false)}
         />
       </AppShell>
 
@@ -1635,14 +1979,20 @@ export function App() {
             seq: Date.now(),
           });
         }}
-        onOpenNewTask={() => openNewTaskModal(null)}
+        onOpenNewTask={() => openNewTaskModal(inheritedProjectId)}
+        onOpenAddProject={() => openAddProjectModal(selectedHostId, false)}
+        onNewThreadInContext={startNewThreadInContext}
         onOpenSettings={() => openSettingsModal('hosts')}
         onOpenSecondaryView={(v) => setSecondaryView(v)}
         onToggleSidebar={handleToggleSidebar}
         onToggleInspector={() =>
           setWorkspaceCommandReq({ kind: 'toggle_inspector', seq: Date.now() })
         }
+        onOpenDiffInspector={() =>
+          setWorkspaceCommandReq({ kind: 'open_diff_inspector', seq: Date.now() })
+        }
         onOpenTerminal={() => setWorkspaceCommandReq({ kind: 'open_terminal', seq: Date.now() })}
+        onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
         onSetTimelineMode={(mode) =>
           setWorkspaceCommandReq({ kind: 'timeline_mode', mode, seq: Date.now() })
         }
@@ -1707,7 +2057,7 @@ export function App() {
                 {secondaryView === 'board' ||
                 secondaryView === 'automations' ||
                 secondaryView === 'workflows' ? (
-                  <div className="v3-segmented" role="tablist" aria-label="工作台视图">
+                  <div className="v3-segmented cc-secondary-tabs" role="tablist" aria-label="工作台视图">
                     <button
                       type="button"
                       className={secondaryView === 'board' ? 'active' : ''}
@@ -1720,14 +2070,14 @@ export function App() {
                       className={secondaryView === 'automations' ? 'active' : ''}
                       onClick={() => setSecondaryView('automations')}
                     >
-                      定时自动化与用量
+                      自动化与用量
                     </button>
                     <button
                       type="button"
                       className={secondaryView === 'workflows' ? 'active' : ''}
                       onClick={() => setSecondaryView('workflows')}
                     >
-                      多步骤工作流
+                      工作流
                     </button>
                   </div>
                 ) : (
@@ -1796,6 +2146,10 @@ export function App() {
                   comments={taskDetail.comments}
                   onRefresh={() => refreshTaskDetail(selectedTaskId)}
                   onBack={() => setSecondaryView(null)}
+                  onAttachToComposer={() => {
+                    setSecondaryView(null);
+                    setWorkspaceCommandReq({ kind: 'attach_review_comments', seq: Date.now() });
+                  }}
                 />
               ) : secondaryView === 'plan' && taskDetail ? (
                 <PlanApprovalPage
@@ -1825,6 +2179,39 @@ export function App() {
         </div>
       )}
 
+      <AddProjectModal
+        open={addProjectOpen}
+        hosts={hosts}
+        projects={projects}
+        defaultHostId={addProjectHostId ?? selectedHostId}
+        openedFromNewSession={addProjectFromNewSession}
+        onClose={() => {
+          setAddProjectOpen(false);
+          setAddProjectFromNewSession(false);
+        }}
+        onSelectHost={setSelectedHostId}
+        onWorkspaceDiscovered={refreshWorkspace}
+        onProjectAdded={(created, { openNewChat }) => {
+          setProjects((prev) => [created, ...prev.filter((x) => x.id !== created.id)]);
+          setSelectedHostId(created.hostId);
+          if (addProjectFromNewSession) {
+            setInjectedProjectSelection({
+              projectId: created.id,
+              hostId: created.hostId,
+              seq: Date.now(),
+            });
+          } else if (openNewChat) {
+            openNewTaskModal(created.id);
+          }
+          setAddProjectFromNewSession(false);
+          showToast(
+            created.alreadyExisted
+              ? `项目「${created.name}」已在工作区，已为你选中`
+              : `已新建项目「${created.name}」`,
+          );
+        }}
+      />
+
       <NewTaskModal
         open={newTaskOpen}
         hosts={hosts}
@@ -1835,10 +2222,13 @@ export function App() {
         onRefreshModels={handleRefreshModels}
         defaultHostId={selectedHostId}
         defaultProjectId={newTaskDefaultProjectId}
+        injectedProjectSelection={injectedProjectSelection}
         onClose={() => {
           setNewTaskOpen(false);
           setNewTaskDefaultProjectId(null);
         }}
+        onSelectHost={setSelectedHostId}
+        onOpenAddProject={(hid) => openAddProjectModal(hid ?? selectedHostId, true)}
         onProjectCreated={(p) => setProjects((prev) => [p, ...prev.filter((x) => x.id !== p.id)])}
         onTaskCreated={(t) => {
           setTasks((prev) => [t, ...prev.filter((x) => x.id !== t.id)]);
@@ -1903,7 +2293,12 @@ export function App() {
         }}
       />
 
-      {/* 5-second Undo Toast Host */}
+      <ShortcutsHelpModal
+        open={shortcutsHelpOpen}
+        onClose={() => setShortcutsHelpOpen(false)}
+      />
+
+      {/* 5-second Undo / Action Toast Host */}
       {undoToast && (
         <div className="v3-toast-host" role="status" aria-live="polite">
           <div className="v3-toast">
@@ -1918,7 +2313,13 @@ export function App() {
                   fn();
                 }}
               >
-                撤销 <span className="v3-kbd">⌘Z</span>
+                {undoToast.actionLabel ? (
+                  undoToast.actionLabel
+                ) : (
+                  <>
+                    撤销 <span className="v3-kbd">⌘Z</span>
+                  </>
+                )}
               </Button>
             )}
           </div>

@@ -1,8 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { eq } from 'drizzle-orm';
+import { describe, expect, it, vi } from 'vitest';
+import { createDb } from '../src/db/index.js';
+import { hostEvents, hosts, projects, tasks } from '../src/db/schema.js';
 import {
   inspectTranscriptLiveState,
   parseExternalTranscript,
 } from '../src/external/transcript.js';
+import { HostHub } from '../src/hosts/hub.js';
+import { SessionService } from '../src/sessions/service.js';
 
 describe('Antigravity Desktop/IDE brain transcript.jsonl parsing & liveness', () => {
   it('parses USER_INPUT, PLANNER_RESPONSE (thinking + tool_calls + assistant reply), GENERIC tool results, cwd, and model/effort', () => {
@@ -90,5 +95,93 @@ describe('Antigravity Desktop/IDE brain transcript.jsonl parsing & liveness', ()
     );
     expect(live.hasDialogueMessages).toBe(true);
     expect(live.turnInProgress).toBe(true);
+  });
+
+  it('hydrates prior imported conversation context when Antigravity Desktop session/load fails with Session not found', async () => {
+    const dbHandle = await createDb('memory://');
+    await dbHandle.ensureSchema();
+    const { db } = dbHandle;
+    const hub = new HostHub(db);
+    const sessionService = new SessionService(db, hub);
+
+    try {
+      await db.insert(hosts).values({
+        id: 'hst_mac_agy',
+        name: 'MAC-DEV',
+        os: 'darwin',
+        arch: 'arm64',
+        version: '0.4.18',
+        tokenHash: 'hash',
+        online: true,
+      });
+      await db.insert(projects).values({
+        id: 'prj_mac_agy',
+        hostId: 'hst_mac_agy',
+        name: 'CC-AGENT',
+        repoPath: '/Users/gordon/githome/CC-AGENT',
+      });
+      await db.insert(tasks).values({
+        id: 't_agy_desktop',
+        projectId: 'prj_mac_agy',
+        hostId: 'hst_mac_agy',
+        title: 'Chat History Scrolling Bug',
+        description: '怎么又停了？',
+        status: 'running',
+        mode: 'main_dir',
+        worktreePath: '/Users/gordon/githome/CC-AGENT',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        permissionLevel: 'auto_in_worktree',
+        originKind: 'external_resumed',
+        originExternalId: '151aac0f-f034-40f9-beff-69ede11f7a9e',
+        sourceRefJson: {
+          externalId: '151aac0f-f034-40f9-beff-69ede11f7a9e',
+          sourceHarness: 'antigravity',
+          importedMessages: [
+            { role: 'user', text: '帮忙持续巡检 t-d1694dd2 并排查顶栏状态卡住' },
+            { role: 'assistant', text: '[22:21 巡检正常] 总控 t-d1694dd2 仍在健康运行中。' },
+          ],
+        },
+      });
+
+      const [taskRow] = await db.select().from(tasks).where(eq(tasks.id, 't_agy_desktop')).limit(1);
+      const [projRow] = await db.select().from(projects).where(eq(projects.id, 'prj_mac_agy')).limit(1);
+
+      const startPayloads: Array<{ resumeThreadId?: string; initialPrompt?: string }> = [];
+      vi.spyOn(hub, 'requestHost').mockImplementation(async (_hostId, frame) => {
+        const p = frame.payload as { sessionId: string; resumeThreadId?: string; initialPrompt?: string };
+        startPayloads.push({ resumeThreadId: p.resumeThreadId, initialPrompt: p.initialPrompt });
+        if (p.resumeThreadId) {
+          throw new Error('antigravity acp session/load: rpc error: {"code":-32004,"message":"Session not found"}');
+        }
+        return { sessionId: p.sessionId, externalThreadId: 'fresh-agy-cli-uuid' };
+      });
+
+      const ses = await sessionService.startSessionForTask(taskRow!, projRow!, {
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        resumeThreadId: '151aac0f-f034-40f9-beff-69ede11f7a9e',
+        initialPrompt: '怎么又停了？',
+      });
+
+      expect(ses.externalThreadId).toBe('fresh-agy-cli-uuid');
+      expect(startPayloads).toHaveLength(2);
+      expect(startPayloads[0]?.resumeThreadId).toBe('151aac0f-f034-40f9-beff-69ede11f7a9e');
+      expect(startPayloads[1]?.resumeThreadId).toBeUndefined();
+      expect(startPayloads[1]?.initialPrompt).toContain('<prior_conversation>');
+      expect(startPayloads[1]?.initialPrompt).toContain('原会话标题：Chat History Scrolling Bug');
+      expect(startPayloads[1]?.initialPrompt).toContain('总控 t-d1694dd2 仍在健康运行中');
+      expect(startPayloads[1]?.initialPrompt).toContain('<current_user_request>\n怎么又停了？\n</current_user_request>');
+
+      // Timeline user bubble must stay clean (raw prompt only, no system hydration wrapper)
+      const evs = await db.select().from(hostEvents).where(eq(hostEvents.taskId, 't_agy_desktop'));
+      const userBubble = evs.find((e) => e.eventType === 'message');
+      expect((userBubble?.payloadJson as { text?: string })?.text).toBe('怎么又停了？');
+    } finally {
+      sessionService.stop();
+      await dbHandle.close();
+    }
   });
 });

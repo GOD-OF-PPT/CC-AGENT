@@ -333,6 +333,11 @@ export const hostsApi = {
     );
   },
 
+  listDirs(id: string, dirPath?: string) {
+    const qs = dirPath && dirPath.trim() ? `?path=${encodeURIComponent(dirPath.trim())}` : '';
+    return apiFetch<HostBrowseDirsResponse>(`/api/hosts/${encodeURIComponent(id)}/dirs${qs}`);
+  },
+
   releaseIdleSessions(id: string, harness?: HarnessKind) {
     return apiFetch<{
       ok: true;
@@ -478,6 +483,9 @@ export interface TaskItem {
   pinnedAt?: string | null;
   pinOrder?: number | null;
   lastVisitedAt?: string | null;
+  autoSwitchEnabled?: boolean;
+  safeReturnEnabled?: boolean;
+  watchdogEnabled?: boolean;
   originKind?: 'managed' | 'external_resumed';
   originExternalId?: string | null;
   stagedSwitch?: StagedSwitchItem | null;
@@ -604,6 +612,28 @@ export interface TaskDetailResponse {
   checkpoints?: ThreadCheckpointItem[];
 }
 
+export interface HostBrowseDirEntry {
+  name: string;
+  path: string;
+  hidden: boolean;
+  alreadyRegistered: boolean;
+  projectId?: string;
+  registeredName?: string;
+  markers: string[];
+}
+
+export interface HostBrowseDirsResponse {
+  hostId: string;
+  hostName: string;
+  os: string;
+  currentPath: string;
+  parentPath: string | null;
+  currentRegisteredProjectId: string | null;
+  currentMarkers: string[];
+  quickRoots: Array<{ label: string; path: string }>;
+  entries: HostBrowseDirEntry[];
+}
+
 export interface ProjectFileEntry {
   path: string;
   isDir: boolean;
@@ -659,7 +689,7 @@ export const projectsApi = {
     return `/api/projects/${encodeURIComponent(id)}/file-raw?path=${encodeURIComponent(filePath)}`;
   },
   create(payload: { hostId: string; name: string; repoPath: string; defaultBranch?: string; safeCommands?: string[] }) {
-    return apiFetch<ProjectItem>('/api/projects', {
+    return apiFetch<ProjectItem & { alreadyExisted?: boolean }>('/api/projects', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -746,8 +776,24 @@ export const tasksApi = {
     skipSetupScript?: boolean;
     asyncStart?: boolean;
     collaborationMode?: 'plan' | 'default';
+    watchdogEnabled?: boolean;
   }) {
     return apiFetch<TaskItem>('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
+  },
+  setWatchdog(
+    id: string,
+    payload: { enabled: boolean; prompt?: string; cronExpr?: string; reviveNow?: boolean },
+  ) {
+    return apiFetch<{
+      ok: true;
+      taskId: string;
+      watchdogEnabled: boolean;
+      automationId: string | null;
+      task: TaskItem | null;
+    }>(`/api/tasks/${encodeURIComponent(id)}/watchdog`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
   },
   detail(id: string, opts?: { eventsLimit?: number }) {
     const sp = new URLSearchParams();
@@ -1590,6 +1636,7 @@ export interface ExternalSessionItem {
   cwd: string | null;
   updatedAt: string;
   activeWriting: boolean;
+  lifecycleState?: 'active' | 'settled';
   takenOverTaskId?: string | null;
   snippet?: string | null;
   detectedModel?: string | null;
@@ -1613,6 +1660,15 @@ export const externalApi = {
   list(q?: string) {
     const qs = q ? `?q=${encodeURIComponent(q)}` : '';
     return apiFetch<{ items: ExternalSessionItem[] }>(`/api/external-sessions${qs}`);
+  },
+  updateLifecycle(id: string, patch: { lifecycleState: 'active' | 'settled' }) {
+    return apiFetch<{ ok: true; id: string; lifecycleState: 'active' | 'settled' }>(
+      `/api/external-sessions/${encodeURIComponent(id)}/lifecycle`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    );
   },
   sync(hostId?: string) {
     return apiFetch<{
@@ -1889,8 +1945,9 @@ export interface AutomationItem {
   name: string;
   cronExpr: string;
   timezone: string;
-  mode: 'task' | 'workflow';
+  mode: 'task' | 'workflow' | 'watchdog_task' | 'wake_task';
   workflowId: string | null;
+  targetTaskId?: string | null;
   prompt: string;
   harness: HarnessKind;
   channelId?: string | null;
@@ -1899,6 +1956,9 @@ export interface AutomationItem {
   offlinePolicy: 'queue' | 'skip';
   enabled: boolean;
   lastRunAt: string | null;
+  runAt?: string | null;
+  maxRuns?: number | null;
+  runCount?: number;
 }
 
 export interface UsageSummaryResponse {
@@ -1942,9 +2002,15 @@ export const automationsApi = {
     }>('/api/automations');
   },
   create(payload: {
-    projectId: string;
+    projectId?: string;
     name: string;
     cronExpr: string;
+    delaySeconds?: number;
+    runAt?: string | null;
+    maxRuns?: number | null;
+    timezone?: string;
+    mode?: 'task' | 'workflow' | 'watchdog_task' | 'wake_task';
+    targetTaskId?: string | null;
     prompt: string;
     harness?: HarnessKind;
     channelId?: string | null;
@@ -1954,6 +2020,23 @@ export const automationsApi = {
   }) {
     return apiFetch<AutomationItem>('/api/automations', {
       method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  update(
+    id: string,
+    payload: {
+      name?: string;
+      cronExpr?: string;
+      mode?: 'task' | 'workflow' | 'watchdog_task' | 'wake_task';
+      targetTaskId?: string | null;
+      offlinePolicy?: 'queue' | 'skip';
+      enabled?: boolean;
+      prompt?: string;
+    },
+  ) {
+    return apiFetch<{ ok: true; id: string }>(`/api/automations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
       body: JSON.stringify(payload),
     });
   },

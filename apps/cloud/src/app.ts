@@ -183,6 +183,7 @@ export function createApp(options: CloudAppOptions): Hono {
     options.mcpService,
     options.supervisorEngine,
     options.externalService,
+    options.automationScheduler,
   );
   protectedApi.route('/tasks', taskRoutes);
   protectedApi.route('/threads', taskRoutes);

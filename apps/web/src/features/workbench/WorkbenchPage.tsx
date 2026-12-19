@@ -43,7 +43,9 @@ import {
   ReplyIcon,
   RewindIcon,
   SearchIcon,
+  ServerIcon,
   ShieldAlertIcon,
+  ShieldIcon,
   TerminalIcon,
   UnlockIcon,
 } from '../../components/ui/icons';
@@ -341,6 +343,7 @@ interface WorkbenchPageProps {
   onOpenPlanApproval?: () => void;
   onOpenTimeline?: () => void;
   onOpenNewTask: (projectId?: string | null) => void;
+  onOpenAddProject?: (hostId?: string | null) => void;
 }
 
 export function WorkbenchPage({
@@ -389,6 +392,7 @@ export function WorkbenchPage({
   onOpenPlanApproval,
   onOpenTimeline,
   onOpenNewTask,
+  onOpenAddProject,
 }: WorkbenchPageProps) {
   const [prompt, setPrompt] = useState('');
   const [chips, setChips] = useState<ComposerChipItem[]>([]);
@@ -436,6 +440,7 @@ export function WorkbenchPage({
     timestamp: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [submitBusyLabel, setSubmitBusyLabel] = useState<string | null>(null);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{
@@ -740,9 +745,46 @@ export function WorkbenchPage({
     [selection, externalSessions],
   );
 
-  const selectableProjects = useMemo(
-    () => projects.filter((p) => !isScratchChatProject(p)),
-    [projects],
+  const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
+  const hostNameById = useMemo(
+    () => new Map(activeHosts.map((h) => [h.id, h.name])),
+    [activeHosts],
+  );
+  const hasMultiHost = activeHosts.length > 1;
+  const preferredNewHostId =
+    selectedHostId ?? activeHosts.find((h) => h.online)?.id ?? activeHosts[0]?.id ?? null;
+
+  const selectableProjects = useMemo(() => {
+    const list = projects.filter((p) => !isScratchChatProject(p));
+    if (!preferredNewHostId || activeHosts.length <= 1) return list;
+    return [...list].sort((a, b) => {
+      const aMatch = a.hostId === preferredNewHostId ? 0 : 1;
+      const bMatch = b.hostId === preferredNewHostId ? 0 : 1;
+      return aMatch - bMatch;
+    });
+  }, [projects, preferredNewHostId, activeHosts.length]);
+
+  const formatProjectOptionLabel = useCallback(
+    (p: ProjectItem) => {
+      if (!hasMultiHost) return p.name;
+      const hName = hostNameById.get(p.hostId);
+      return hName ? `${p.name} · ${hName}` : p.name;
+    },
+    [hasMultiHost, hostNameById],
+  );
+
+  const handleSelectDraftProject = useCallback(
+    (val: string) => {
+      setDraftProjectId(val);
+      onSelectSession({ kind: 'new', projectId: val || null });
+      if (val) {
+        const hit = selectableProjects.find((p) => p.id === val);
+        if (hit && hit.hostId && hit.hostId !== selectedHostId) {
+          onSelectHost(hit.hostId);
+        }
+      }
+    },
+    [selectableProjects, selectedHostId, onSelectHost, onSelectSession],
   );
 
   // Sync draftProjectId when selection is 'new': keep free-chat ('') when projectId is null
@@ -1143,6 +1185,7 @@ export function WorkbenchPage({
   }, [detail?.sessions]);
 
   const [releasingLock, setReleasingLock] = useState(false);
+  const [togglingWatchdog, setTogglingWatchdog] = useState(false);
 
   const codexLockState = useMemo<'none' | 'held_idle' | 'held_running' | 'released'>(() => {
     if (!activeTask || activeTask.harness !== 'codex') return 'none';
@@ -1187,6 +1230,30 @@ export function WorkbenchPage({
       setReleasingLock(false);
     }
   }, [activeTask, releasingLock, onRefreshDetail, showTransientNotice]);
+
+  const handleToggleTaskWatchdog = useCallback(async () => {
+    if (!activeTask || togglingWatchdog) return;
+    const nextEnabled = !activeTask.watchdogEnabled;
+    setTogglingWatchdog(true);
+    setError(null);
+    try {
+      await tasksApi.setWatchdog(activeTask.id, {
+        enabled: nextEnabled,
+        reviveNow: nextEnabled,
+      });
+      await onRefreshDetail();
+      onRefreshWorkspace?.();
+      showTransientNotice(
+        nextEnabled
+          ? '已开启云端 24h 防停守护（每 3 分钟巡检，停在 review 将自动续跑直至输出 [WATCHDOG_DONE]）'
+          : '已关闭该会话的云端防停守护',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '切换防停守护失败');
+    } finally {
+      setTogglingWatchdog(false);
+    }
+  }, [activeTask, togglingWatchdog, onRefreshDetail, onRefreshWorkspace, showTransientNotice]);
 
   const activeExternalProject = useMemo(() => {
     if (!selectedExternal) return null;
@@ -1406,11 +1473,13 @@ export function WorkbenchPage({
   async function handleComposerSubmit(opts: {
     dispatchMode: 'auto' | 'queue' | 'steer';
     backgroundLaunch?: boolean;
+    promptOverride?: string;
     targetHarness?: HarnessKind;
     targetChannelId?: string | null;
     targetModel?: string;
     targetEffort?: string;
   }) {
+    const currentPrompt = opts.promptOverride ?? prompt;
     const applyPlanForHarness = (
       text: string,
       targetHarness: HarnessKind,
@@ -1422,15 +1491,27 @@ export function WorkbenchPage({
       return { text: text ? `${PLAN_MODE_PROMPT_PREFIX}${text}` : text };
     };
 
+    if (selection.kind === 'task' && !activeTask) {
+      setError('当前会话详情正在加载中，请稍候再试。');
+      return;
+    }
+    if (selection.kind === 'external' && !selectedExternal) {
+      setError('正在同步宿主机历史会话，请稍候再试。');
+      return;
+    }
+
     if (composerMode === 'task' && activeTask) {
-      if (!prompt.trim() && attachments.length === 0 && chips.length === 0) return;
+      if (!currentPrompt.trim() && attachments.length === 0 && chips.length === 0) {
+        showTransientNotice('请先输入消息、添加 @ 引用或粘贴附件后再发送');
+        return;
+      }
       setBusy(true);
       setError(null);
-      const savedPrompt = prompt;
+      const savedPrompt = currentPrompt;
       const savedChips = [...chips];
       const savedAttachments = [...attachments];
       const basePrompt =
-        prompt.trim() || (chips.length > 0 ? '请结合以上引用上下文处理' : '请查看附件图片/文件');
+        currentPrompt.trim() || (chips.length > 0 ? '请结合以上引用上下文处理' : '请查看附件图片/文件');
       const effectiveTargetHarness = (opts.targetHarness ?? activeTask.harness) as HarnessKind;
       const { text: finalSendText, collaborationMode } = applyPlanForHarness(
         basePrompt,
@@ -1443,6 +1524,13 @@ export function WorkbenchPage({
       const isCrossExecutorSubmit = Boolean(
         (opts.targetHarness && opts.targetHarness !== activeTask.harness) || !sameTargetChannel,
       );
+      if (isCrossExecutorSubmit) {
+        setSubmitBusyLabel('正在预检并切换执行引擎…');
+      } else if (opts.dispatchMode === 'queue') {
+        setSubmitBusyLabel('正在加入排队队列…');
+      } else if (opts.dispatchMode === 'steer') {
+        setSubmitBusyLabel('正在下发 Steer 纠偏指令…');
+      }
       if (isCrossExecutorSubmit && opts.targetHarness) {
         const pf = await tasksApi
           .switchPreflight(activeTask.id, {
@@ -1453,6 +1541,7 @@ export function WorkbenchPage({
           .catch(() => null);
         if (pf?.status === 'blocked') {
           setError(pf.blockReason || '当前无法切换至该目标引擎');
+          setSubmitBusyLabel(null);
           setBusy(false);
           return;
         }
@@ -1543,13 +1632,19 @@ export function WorkbenchPage({
         }
         setError(err instanceof Error ? err.message : '发送指令失败');
       } finally {
+        setSubmitBusyLabel(null);
         setBusy(false);
       }
       return;
     }
 
     if (composerMode === 'external' && selectedExternal) {
+      if (!currentPrompt.trim() && attachments.length === 0 && chips.length === 0) {
+        showTransientNotice('请先输入消息、添加 @ 引用或粘贴附件后再发送');
+        return;
+      }
       setBusy(true);
+      setSubmitBusyLabel('正在唤醒本地会话并下发指令…');
       setError(null);
       try {
         const effTargetHarnessInput = opts.targetHarness ?? stagedExternalSwitch?.targetHarness;
@@ -1567,7 +1662,7 @@ export function WorkbenchPage({
           ? ((effTargetHarnessInput ?? selectedExternal.harness) as HarnessKind)
           : selectedExternal.harness;
         const { text: finalPrompt, collaborationMode } = applyPlanForHarness(
-          formatPromptWithChips(prompt.trim(), chips, effectiveTargetHarness),
+          formatPromptWithChips(currentPrompt.trim(), chips, effectiveTargetHarness),
           effectiveTargetHarness,
         );
         const resolvedResumeCatalog = effTargetChannelInput
@@ -1628,6 +1723,7 @@ export function WorkbenchPage({
       } catch (err) {
         setError(err instanceof Error ? err.message : '原生续聊启动失败');
       } finally {
+        setSubmitBusyLabel(null);
         setBusy(false);
       }
       return;
@@ -1640,17 +1736,24 @@ export function WorkbenchPage({
       return;
     }
     const baseTitle = (
-      prompt.trim().split(/\r?\n/)[0]?.trim() ||
+      currentPrompt.trim().split(/\r?\n/)[0]?.trim() ||
       attachments[0]?.name ||
       (isFreeChat ? '自由对话' : '新会话')
     ).slice(0, 56);
     const hasParallel = parallelChoices.length > 1;
-    const sampleText = formatPromptWithChips(prompt.trim(), chips, draftHarness);
+    const sampleText = formatPromptWithChips(currentPrompt.trim(), chips, draftHarness);
     if (!sampleText && attachments.length === 0) {
       setError('请先输入指令或粘贴截图。');
       return;
     }
     setBusy(true);
+    setSubmitBusyLabel(
+      hasParallel
+        ? `正在并行创建 ${parallelChoices.length} 个独立会话…`
+        : !isFreeChat && draftMode === 'worktree'
+          ? '正在准备 Worktree 并启动会话…'
+          : '正在启动新会话…',
+    );
     setError(null);
     try {
       const apiAtts = stripAttachmentsForApi();
@@ -1658,7 +1761,7 @@ export function WorkbenchPage({
         const createdList: TaskItem[] = [];
         for (const choice of parallelChoices) {
           const { text: perHarnessText, collaborationMode } = applyPlanForHarness(
-            formatPromptWithChips(prompt.trim(), chips, choice.harness) || '请查看附件图片/文件',
+            formatPromptWithChips(currentPrompt.trim(), chips, choice.harness) || '请查看附件图片/文件',
             choice.harness,
           );
           const created = await tasksApi.create({
@@ -1738,6 +1841,7 @@ export function WorkbenchPage({
     } catch (err) {
       setError(err instanceof Error ? err.message : '创建任务失败');
     } finally {
+      setSubmitBusyLabel(null);
       setBusy(false);
     }
   }
@@ -3266,7 +3370,7 @@ export function WorkbenchPage({
                 activeTask && activeTaskProject && !isScratchChatProject(activeTaskProject)
                   ? activeTaskProject.id
                   : activeExternalProject?.id ?? null;
-              onSelectSession({ kind: 'new', projectId: inheritPid });
+              onOpenNewTask(inheritPid);
             }}
           >
             <NewChatIcon size={16} />
@@ -3581,6 +3685,24 @@ export function WorkbenchPage({
                   >
                     <RewindIcon size={13} />
                     <span>{checkpoints.length}</span>
+                  </button>
+                )}
+                {!(activeTask.status === 'cancelled' && !activeTask.watchdogEnabled) && (
+                  <button
+                    type="button"
+                    className={`v4-header-ghost-btn cc-watchdog-toggle-btn ${activeTask.watchdogEnabled ? 'is-active' : ''}`}
+                    disabled={togglingWatchdog}
+                    aria-pressed={Boolean(activeTask.watchdogEnabled)}
+                    data-tip={
+                      activeTask.watchdogEnabled
+                        ? '云端 24h 防停守护已开启（每 3 分钟巡检，点击关闭）'
+                        : '开启云端 24h 防停守护（落盘 Postgres，停下自动续跑）'
+                    }
+                    aria-label={activeTask.watchdogEnabled ? '关闭云端防停守护' : '开启云端防停守护'}
+                    onClick={() => void handleToggleTaskWatchdog()}
+                  >
+                    <ShieldIcon size={12} />
+                    <span>{activeTask.watchdogEnabled ? '守护中' : '防停守护'}</span>
                   </button>
                 )}
                 {renderTimelineFilterBar()}
@@ -4299,14 +4421,19 @@ export function WorkbenchPage({
                       variant="inline"
                       className="v5-mob-project-select"
                       value={draftProject?.id ?? ''}
-                      onChange={(val) => {
-                        setDraftProjectId(val);
-                        onSelectSession({ kind: 'new', projectId: val || null });
-                      }}
+                      onChange={handleSelectDraftProject}
                       ariaLabel="选择对话上下文或项目"
                       options={[
-                        { value: '', label: '自由对话（不绑定项目）' },
-                        ...selectableProjects.map((p) => ({ value: p.id, label: p.name })),
+                        {
+                          value: '',
+                          label: activeHost && hasMultiHost
+                            ? `自由对话 · ${activeHost.name}`
+                            : '自由对话（不绑定项目）',
+                        },
+                        ...selectableProjects.map((p) => ({
+                          value: p.id,
+                          label: formatProjectOptionLabel(p),
+                        })),
                       ]}
                     />
                   </div>
@@ -4319,13 +4446,23 @@ export function WorkbenchPage({
                     >
                       <PanelRightIcon size={17} />
                     </button>
+                    {onOpenAddProject && (
+                      <button
+                        type="button"
+                        className="v5-mob-icon-btn"
+                        aria-label="新建项目"
+                        onClick={() => onOpenAddProject(activeHost?.id ?? null)}
+                      >
+                        <FolderIcon size={16} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="v5-mob-icon-btn"
-                      aria-label="团队编排或 GitHub 导入"
+                      aria-label="打开新建会话弹窗"
                       onClick={() => onOpenNewTask(draftProject?.id ?? null)}
                     >
-                      <LayersIcon size={16} />
+                      <NewChatIcon size={16} />
                     </button>
                   </div>
                 </header>
@@ -4339,42 +4476,86 @@ export function WorkbenchPage({
                 </strong>
                 <StudioSelect
                   variant="inline"
-                  style={{ maxWidth: 224 }}
+                  style={{ maxWidth: 248 }}
                   value={draftProject?.id ?? ''}
-                  onChange={(val) => {
-                    setDraftProjectId(val);
-                    onSelectSession({ kind: 'new', projectId: val || null });
-                  }}
+                  onChange={handleSelectDraftProject}
                   ariaLabel="选择对话上下文或项目"
                   options={[
-                    { value: '', label: '自由对话（暂不绑定项目）' },
-                    ...selectableProjects.map((p) => ({ value: p.id, label: p.name })),
+                    {
+                      value: '',
+                      label: activeHost && hasMultiHost
+                        ? `自由对话 · ${activeHost.name}`
+                        : '自由对话（暂不绑定项目）',
+                    },
+                    ...selectableProjects.map((p) => ({
+                      value: p.id,
+                      label: formatProjectOptionLabel(p),
+                    })),
                   ]}
                 />
-                {draftProject && (
-                  <span
-                    className="mono"
-                    style={{
-                      fontSize: 11.5,
-                      color: 'var(--dim)',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
+                {hasMultiHost && !draftProject && activeHost && (
+                  <StudioSelect
+                    variant="inline"
+                    style={{ maxWidth: 176 }}
+                    value={activeHost.id}
+                    onChange={(nextHostId) => {
+                      onSelectHost(nextHostId);
+                      if (!draftChannelId) {
+                        const cat = resolveHarnessModels(modelCatalogs, nextHostId, draftHarness);
+                        setDraftModel(cat.defaultModel);
+                        setDraftEffort(cat.defaultEffort);
+                      }
                     }}
-                  >
-                    {draftProject.repoPath}
-                  </span>
+                    ariaLabel="选择落盘宿主机"
+                    options={activeHosts.map((h) => ({
+                      value: h.id,
+                      label: `${h.name}${h.online ? '' : ' (离线)'}`,
+                    }))}
+                  />
+                )}
+                {draftProject && (
+                  <>
+                    {hasMultiHost && activeHost && (
+                      <span className="cc-new-header-host-tag mono">
+                        <ServerIcon size={11} />
+                        <span>{activeHost.name}</span>
+                      </span>
+                    )}
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 11.5,
+                        color: 'var(--dim)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {draftProject.repoPath}
+                    </span>
+                  </>
                 )}
               </div>
               <div className="cc-session-bar-right">
+                {onOpenAddProject && (
+                  <button
+                    type="button"
+                    className="v4-header-ghost-btn"
+                    data-tip="新建项目（浏览目录 / 扫描 / 克隆）"
+                    aria-label="新建项目"
+                    onClick={() => onOpenAddProject(activeHost?.id ?? null)}
+                  >
+                    <FolderIcon size={13} />
+                  </button>
+                )}
                 <button
                   type="button"
                   className="v4-header-ghost-btn"
-                  data-tip="团队编排 / GitHub 仓库导入"
-                  aria-label="团队编排或 GitHub 导入"
+                  data-tip="新建会话弹窗"
+                  aria-label="打开新建会话弹窗"
                   onClick={() => onOpenNewTask(draftProject?.id ?? null)}
                 >
-                  <LayersIcon size={13} />
+                  <NewChatIcon size={13} />
                 </button>
                 {renderDockSegTrigger()}
               </div>
@@ -4388,21 +4569,29 @@ export function WorkbenchPage({
             )}
 
             <div className="cc-feed cc-ide-feed cc-new-hero" data-workspace-area="timeline">
-              <div className="cc-new-hero-card">
+              <div className={`cc-new-hero-card ${isMobileTouch ? 'is-mobile-compact' : ''}`}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <StatusDot status={activeHost?.online ? 'online' : 'offline'} />
-                  <strong style={{ fontSize: 15, color: 'var(--ink)' }}>
+                  <strong style={{ fontSize: isMobileTouch ? 14.5 : 15, color: 'var(--ink)' }}>
                     {draftProject
-                      ? `在 ${draftProject.name} 启动 AI 会话`
-                      : '自由对话 · 随时开始讨论'}
+                      ? `${hasMultiHost && activeHost ? `${activeHost.name} · ` : ''}${draftProject.name}`
+                      : activeHost
+                        ? `自由对话 · 落盘至 ${activeHost.name}`
+                        : '自由对话 · 随时开始讨论'}
                   </strong>
                 </div>
-                  <p style={{ margin: 0, fontSize: 12.5, color: 'var(--dim)' }}>
-                    {draftProject
-                      ? `右侧已同步挂载 ${draftProject.repoPath} 的实时目录树；下方支持 ⌘⏎ 后台并发派发、! 终端命令、@ 引用文件与 $ Skill（非 Git 目录自动直连）。`
-                      : activeHost
-                        ? `无需提前绑定 Git 仓库，直接选择模型即可在 ${activeHost.name} 开始对话；下方快捷标签可一键切换本地项目或高级编排。`
-                        : '请先在左侧「设置」中配对一台宿主机，配对后即可直接开始自由对话或绑定本地仓库。'}
+                  <p className="cc-new-hero-desc" style={{ margin: 0, fontSize: 12.5, color: 'var(--dim)' }}>
+                    {isMobileTouch
+                      ? draftProject
+                        ? `${activeHost?.name ?? '宿主机'} · ${draftMode === 'worktree' ? '隔离 Worktree' : '主目录直写'}`
+                        : activeHost
+                          ? `无需绑定 Git 仓库，直接开聊（顶部可切换项目）`
+                          : '请先在设置中配对宿主机后开始对话'
+                      : draftProject
+                        ? `将落盘在 ${activeHost?.name ?? '目标主机'} 的 ${draftProject.repoPath}；支持 ⌘⏎ 后台并发派发、! 终端命令、@ 引用文件与 $ Skill。`
+                        : activeHost
+                          ? `无需提前绑定 Git 仓库，当前将落盘到 ${activeHost.name}${activeHost.cloneRoot ? `（${activeHost.cloneRoot}）` : ''}。`
+                          : '请先在左侧「设置」中配对一台宿主机，配对后即可直接开始自由对话或绑定本地仓库。'}
                   </p>
 
                   {/* Codex Desktop-style 1-Click Project / Free-Chat Context Switcher */}
@@ -4419,38 +4608,60 @@ export function WorkbenchPage({
                     >
                       <span>自由对话</span>
                     </button>
-                    {selectableProjects.slice(0, 6).map((p) => {
+                    {selectableProjects.slice(0, isMobileTouch ? 4 : 6).map((p) => {
                       const isSel = draftProject?.id === p.id;
+                      const pHostName = hasMultiHost ? hostNameById.get(p.hostId) : undefined;
+                      const isOtherHost = Boolean(hasMultiHost && activeHost && p.hostId !== activeHost.id);
                       return (
                         <button
                           key={p.id}
                           type="button"
                           className={`cc-new-project-pill ${isSel ? 'active' : ''}`}
                           aria-pressed={isSel}
-                          title={p.repoPath}
+                          title={pHostName ? `[${pHostName}] ${p.repoPath}` : p.repoPath}
                           onClick={() => {
-                            setDraftProjectId(p.id);
-                            onSelectSession({ kind: 'new', projectId: p.id });
+                            handleSelectDraftProject(p.id);
                             composerApiRef.current?.focus();
                           }}
                         >
                           <FolderIcon size={11} />
-                          <span>{p.name}</span>
+                          <span className="cc-new-proj-pill-name">{p.name}</span>
+                          {pHostName && (
+                            <span className={`cc-new-proj-host-tag ${isOtherHost ? 'is-other' : ''}`}>
+                              {pHostName}
+                            </span>
+                          )}
                         </button>
                       );
                     })}
-                    <button
-                      type="button"
-                      className="cc-new-project-pill is-add"
-                      onClick={() => onOpenNewTask(draftProject?.id ?? null)}
-                    >
-                      <PlusIcon size={11} />
-                      <span>高级 / 克隆仓库</span>
-                    </button>
+                    {!isMobileTouch && (
+                      <>
+                        <button
+                          type="button"
+                          className="cc-new-project-pill is-add"
+                          onClick={() =>
+                            onOpenAddProject
+                              ? onOpenAddProject(activeHost?.id ?? null)
+                              : onOpenNewTask(draftProject?.id ?? null)
+                          }
+                        >
+                          <PlusIcon size={11} />
+                          <span>新建项目</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="cc-new-project-pill is-add"
+                          onClick={() => onOpenNewTask(draftProject?.id ?? null)}
+                        >
+                          <NewChatIcon size={11} />
+                          <span>新建会话弹窗</span>
+                        </button>
+                      </>
+                    )}
                   </div>
 
-                {/* Quick Model-Source & Landing-Harness Picker for instant chat */}
-                {(() => {
+                {/* Quick Target-Host & Model-Source Picker (Mobile hides redundant model source since Composer picker sits right below) */}
+                {(!isMobileTouch || hasMultiHost) && (() => {
                   const enabledCustomChannels = modelChannels.filter((c) => c.enabled);
                   const activeDraftCh = draftChannelId
                     ? enabledCustomChannels.find((c) => c.id === draftChannelId) ?? null
@@ -4467,8 +4678,58 @@ export function WorkbenchPage({
                     { kind: 'claude', label: 'Claude' },
                     { kind: 'droid', label: 'Droid' },
                   ];
+                  const selectedHostCli = !activeDraftCh
+                    ? (activeHost?.clis ?? []).find((c) => c.kind === draftHarness)
+                    : undefined;
+                  const selectedHostMissingCli = Boolean(selectedHostCli && !selectedHostCli.installed);
                   return (
                     <div className="cc-new-harness-panel">
+                      {hasMultiHost && (
+                        <div className="cc-new-harness-row">
+                          <span className="cc-new-harness-label">落盘宿主机</span>
+                          <div className="cc-new-harness-pills" role="group" aria-label="选择会话落盘宿主机">
+                            {activeHosts.map((h) => {
+                              const isTarget = activeHost?.id === h.id;
+                              const hCli = !activeDraftCh
+                                ? (h.clis ?? []).find((c) => c.kind === draftHarness)
+                                : undefined;
+                              const missingCli = Boolean(hCli && !hCli.installed);
+                              const osShort = h.os.toLowerCase().includes('win')
+                                ? 'Win'
+                                : h.os.toLowerCase().includes('darwin')
+                                  ? 'Mac'
+                                  : h.os;
+                              return (
+                                <button
+                                  key={h.id}
+                                  type="button"
+                                  className={`cc-new-harness-pill ${isTarget ? 'active' : ''}`}
+                                  aria-pressed={isTarget}
+                                  title={`${h.name} (${h.os}/${h.arch}) · ${h.online ? '在线' : '离线'}${h.cloneRoot ? ` · ${h.cloneRoot}` : ''}`}
+                                  onClick={() => {
+                                    onSelectHost(h.id);
+                                    if (draftProject && draftProject.hostId !== h.id) {
+                                      setDraftProjectId('');
+                                      onSelectSession({ kind: 'new', projectId: null });
+                                    }
+                                    if (!draftChannelId) {
+                                      const cat = resolveHarnessModels(modelCatalogs, h.id, draftHarness);
+                                      setDraftModel(cat.defaultModel);
+                                      setDraftEffort(cat.defaultEffort);
+                                    }
+                                  }}
+                                >
+                                  <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
+                                  <span>{h.name}</span>
+                                  <span className="cc-new-host-os mono">{osShort}</span>
+                                  {missingCli && <span className="cc-new-host-warn">未装CLI</span>}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                      {!isMobileTouch && (
                       <div className="cc-new-harness-row">
                         <span className="cc-new-harness-label">模型来源</span>
                         <div className="cc-new-harness-pills" role="group" aria-label="选择聊天模型来源">
@@ -4521,8 +4782,9 @@ export function WorkbenchPage({
                           })}
                         </div>
                       </div>
+                      )}
 
-                      {activeDraftCh && (
+                      {!isMobileTouch && activeDraftCh && (
                         <div className="cc-new-harness-row">
                           <span className="cc-new-harness-label">落于 Harness</span>
                           <div className="cc-new-harness-pills" role="group" aria-label="选择自定义渠道落地的 Harness">
@@ -4546,7 +4808,12 @@ export function WorkbenchPage({
 
                       <div className="cc-new-harness-footer">
                         <span className="mono cc-new-model-summary">
-                          当前：{activeDraftCh ? `${activeDraftCh.name} → ${draftHarness.toUpperCase()}` : draftHarness.toUpperCase()} · {draftModel || '待选模型'}
+                          落盘：{activeHost?.name ?? '未选宿主机'}
+                          {draftProject ? ` / ${draftProject.name}` : '（自由对话）'}
+                          {' · '}
+                          {activeDraftCh ? `${activeDraftCh.name} → ${draftHarness.toUpperCase()}` : draftHarness.toUpperCase()}
+                          {' · '}
+                          {draftModel || '待选模型'}
                         </span>
                         <button
                           type="button"
@@ -4556,6 +4823,11 @@ export function WorkbenchPage({
                           选择模型 ▾
                         </button>
                       </div>
+                      {selectedHostMissingCli && activeHost && (
+                        <div className="cc-new-host-cli-alert">
+                          目标宿主机 {activeHost.name} 未检测到 {draftHarness.toUpperCase()} CLI，发送前请切换宿主机或模型来源。
+                        </div>
+                      )}
                     </div>
                   );
                 })()}
@@ -4870,6 +5142,7 @@ export function WorkbenchPage({
           onImmediateResumeHarness={handleImmediateResumeHarness}
           onInterrupt={handleInterrupt}
           onOpenDiff={() => {
+            setMobileSessionSheetOpen(false);
             if (activeTask) {
               onOpenDiffReview();
             } else {
@@ -4883,6 +5156,10 @@ export function WorkbenchPage({
           onZoomImage={handleZoomImage}
           onError={setError}
           onNotice={showTransientNotice}
+          feedbackError={error}
+          feedbackNotice={settingsNotice}
+          busyLabel={submitBusyLabel}
+          onDismissFeedbackError={() => setError(null)}
         />
         </div>
         {isDharmaLight && (
@@ -4936,7 +5213,10 @@ export function WorkbenchPage({
         themePreset={themePreset}
         onSelectHost={onSelectHost}
         onRefreshDetail={onRefreshDetail}
-        onOpenFullDiff={onOpenDiffReview}
+        onOpenFullDiff={() => {
+          setMobileSessionSheetOpen(false);
+          onOpenDiffReview();
+        }}
         onOpenPlanApproval={onOpenPlanApproval}
         onOpenTimeline={onOpenTimeline}
         onSelectTask={(tid) => onSelectSession({ kind: 'task', id: tid })}
@@ -5023,6 +5303,26 @@ export function WorkbenchPage({
                   </button>
                 ))}
               </div>
+
+              {activeTask && !(activeTask.status === 'cancelled' && !activeTask.watchdogEnabled) && (
+                <button
+                  type="button"
+                  className={`cc-mobile-watchdog-bar ${activeTask.watchdogEnabled ? 'is-active' : ''}`}
+                  disabled={togglingWatchdog}
+                  aria-pressed={Boolean(activeTask.watchdogEnabled)}
+                  onClick={() => {
+                    void handleToggleTaskWatchdog();
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <ShieldIcon size={15} />
+                    <span>云端 24h 防停守护</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 11.5 }}>
+                    {activeTask.watchdogEnabled ? '守护中 · 点击关闭' : '点击开启'}
+                  </span>
+                </button>
+              )}
 
               {/* 2x4 Control-Center Icon Grid */}
               <div className="v5-sheet-tile-grid-4">

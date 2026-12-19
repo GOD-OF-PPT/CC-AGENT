@@ -12,9 +12,16 @@ import {
   type WorkflowItem,
   type WorkflowRunItem,
 } from '../../lib/api';
-import { Badge, Banner, Button, Card, HarnessBadge } from '../../components/ui/primitives';
+import { Badge, Banner, Button, Card, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
 import { resolveChannelModels, resolveHarnessModels } from '../../lib/modelCatalog';
 import { ROLE_META } from '../board/KanbanBoardPage';
+
+const WORKFLOW_PERMISSION_LABELS: Record<string, string> = {
+  read_only: '只读独立会话',
+  approve_writes: '写操作需审批',
+  auto_in_worktree: 'Worktree 自动',
+  full_auto: '全自动',
+};
 
 interface WorkflowPageProps {
   projects: ProjectItem[];
@@ -154,10 +161,10 @@ export function WorkflowPage({
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14, minWidth: 0 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-        <div>
-          <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>多 Agent 确定性工作流</h1>
-          <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
-            有序步骤共享同一 worktree · 默认不限审查-修复循环次数（D34）· 支持额度自动切换与安全点切回
+        <div style={{ minWidth: 0, flex: '1 1 200px' }}>
+          <h1 style={{ margin: 0, fontSize: 17, color: 'var(--ink)' }}>多 Agent 确定性工作流</h1>
+          <p style={{ margin: '3px 0 0', fontSize: 12, color: 'var(--dim)' }}>
+            有序步骤共享同一 worktree · 支持审查修复循环与额度自动切换
           </p>
         </div>
         <Button type="button" size="sm" onClick={() => void refresh()}>
@@ -177,8 +184,8 @@ export function WorkflowPage({
 
       {activeTeam && (
         <Card
-          title="5 角色团队模板 (FR-ROLE-01~05)"
-          subtitle="统一映射编排者 / 设计者 / 实施者 / 审查者 / 监督者到订阅 CLI 执行器，限流时按备选链自动切换；审查者与监督者默认独立只读会话"
+          title="5 角色团队模板"
+          subtitle="映射编排 / 设计 / 实施 / 审查 / 监督角色至各 CLI 执行器，限流时按备选链自动切换"
           action={
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
               {teamTemplates.map((tpl) => (
@@ -198,7 +205,7 @@ export function WorkflowPage({
             </div>
           }
         >
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(228px, 1fr))', gap: 10 }}>
             {rolesDraft.map((rb, idx) => {
               const meta = ROLE_META[rb.role];
               return (
@@ -221,17 +228,16 @@ export function WorkflowPage({
                       <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{rb.label || meta.label}</strong>
                     </div>
                     <Badge tone={rb.permissionLevel === 'read_only' ? 'green' : 'blue'}>
-                      {rb.permissionLevel === 'read_only' ? '只读独立会话' : rb.permissionLevel}
+                      {WORKFLOW_PERMISSION_LABELS[rb.permissionLevel] ?? rb.permissionLevel}
                     </Badge>
                   </div>
 
                   <div className="cc-wf-role-grid">
-                    <select
-                      className="cc-input"
-                      style={{ minHeight: 32, fontSize: 12 }}
+                    <StudioSelect
+                      ariaLabel={`选择 ${rb.label || meta.label} 的执行器或渠道`}
+                      style={{ minHeight: 32, height: 32, fontSize: 12 }}
                       value={rb.channelId ? `channel:${rb.channelId}` : `builtin:${rb.harness}`}
-                      onChange={(e) => {
-                        const raw = e.target.value;
+                      onChange={(raw) => {
                         if (raw.startsWith('channel:')) {
                           const cid = raw.slice('channel:'.length);
                           const ch = channelById.get(cid);
@@ -252,27 +258,22 @@ export function WorkflowPage({
                           });
                         }
                       }}
-                    >
-                      <optgroup label="内置订阅 CLI">
-                        <option value="builtin:claude">Claude Code</option>
-                        <option value="builtin:codex">Codex</option>
-                        <option value="builtin:droid">Factory Droid</option>
-                        <option value="builtin:antigravity">Antigravity</option>
-                        <option value="builtin:dsh">DeepSeek (dsh)</option>
-                      </optgroup>
-                      {enabledChannels.length > 0 && (
-                        <optgroup label="自定义模型渠道">
-                          {enabledChannels.map((ch) => (
-                            <option key={ch.id} value={`channel:${ch.id}`}>
-                              {ch.name} ({ch.carrierHarness})
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
-                    </select>
+                      options={[
+                        { value: 'builtin:claude', label: 'Claude Code', group: '内置订阅 CLI' },
+                        { value: 'builtin:codex', label: 'Codex', group: '内置订阅 CLI' },
+                        { value: 'builtin:droid', label: 'Factory Droid', group: '内置订阅 CLI' },
+                        { value: 'builtin:antigravity', label: 'Antigravity', group: '内置订阅 CLI' },
+                        { value: 'builtin:dsh', label: 'DeepSeek (dsh)', group: '内置订阅 CLI' },
+                        ...enabledChannels.map((ch) => ({
+                          value: `channel:${ch.id}`,
+                          label: `${ch.name} (${ch.carrierHarness})`,
+                          group: '自定义模型渠道',
+                        })),
+                      ]}
+                    />
                     <input
                       className="cc-input mono"
-                      style={{ minHeight: 32, fontSize: 11.5 }}
+                      style={{ minHeight: 32, height: 32, fontSize: 11.5 }}
                       list={`cc-role-models-${rb.role}`}
                       value={rb.model}
                       onChange={(e) => updateRoleField(idx, { model: e.target.value })}
@@ -366,7 +367,7 @@ export function WorkflowPage({
                         ? `产物：.agents/task/${step.outputArtifact}`
                         : typeof step.loopBackToStep === 'number'
                           ? `循环回到步骤 ${String(step.loopBackToStep + 1).padStart(2, '0')}`
-                          : `权限：${step.permissionLevel}`}
+                          : `权限：${WORKFLOW_PERMISSION_LABELS[step.permissionLevel] ?? step.permissionLevel}`}
                     </div>
                   </div>
                 </div>
@@ -399,16 +400,16 @@ export function WorkflowPage({
             }}
           >
             <div className="cc-wf-launch-grid">
-              <label className="cc-field">
+              <div className="cc-field">
                 <span className="cc-label">目标项目</span>
-                <select className="cc-input" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
-                  {projects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                <StudioSelect
+                  ariaLabel="选择目标项目"
+                  value={projectId}
+                  onChange={setProjectId}
+                  placeholder="暂无已登记项目（请先新建项目）"
+                  options={projects.map((p) => ({ value: p.id, label: p.name }))}
+                />
+              </div>
               <label className="cc-field">
                 <span className="cc-label">任务标题</span>
                 <input

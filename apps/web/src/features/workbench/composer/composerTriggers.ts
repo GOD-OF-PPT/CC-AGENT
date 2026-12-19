@@ -32,7 +32,8 @@ export function detectTriggerAtCaret(text: string, caret: number): ActiveCompose
     return null;
   }
 
-  const ch = prefix[tokenStart];
+  const rawCh = prefix[tokenStart];
+  const ch = rawCh === '＠' ? '@' : rawCh === '￥' ? '$' : rawCh === '／' ? '/' : rawCh;
   const query = prefix.slice(tokenStart + 1, clampedCaret);
 
   if (ch === '@' || ch === '$') {
@@ -48,7 +49,7 @@ export function detectTriggerAtCaret(text: string, caret: number): ActiveCompose
   }
 
   if (ch === '/') {
-    // `/` is only valid at start of text or immediately after a newline
+    // `/` is only valid at start of text or immediately after a newline (and not part of Unix path like /etc/hosts mid-line)
     if (tokenStart === 0 || prefix[tokenStart - 1] === '\n') {
       return {
         trigger: '/',
@@ -164,4 +165,23 @@ export function extractFolderCandidates(
   });
 
   return matched.slice(0, limit);
+}
+
+/**
+ * Detect Codex Desktop-style leading `!` single-line host shell command mode
+ * (e.g. `!git status`, `!pnpm test`), ignoring Markdown image syntax `![alt](...)`
+ * and multi-line prose blocks that happen to begin with `!`.
+ */
+export function parseLeadingShellCommand(text: string): { isShellMode: boolean; command: string } {
+  if (!text.startsWith('!') || text.startsWith('![')) {
+    return { isShellMode: false, command: '' };
+  }
+  const trimmedEnd = text.trimEnd();
+  if (trimmedEnd.includes('\n')) {
+    return { isShellMode: false, command: '' };
+  }
+  return {
+    isShellMode: true,
+    command: trimmedEnd.slice(1).trim(),
+  };
 }

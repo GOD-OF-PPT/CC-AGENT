@@ -24,11 +24,13 @@ export function QuotaPage({
   liveQuotas,
   modelChannels = [],
   modelCatalogs = [],
+  embedded = false,
 }: {
   hosts: HostItem[];
   liveQuotas?: QuotaStateItem[];
   modelChannels?: ModelChannelItem[];
   modelCatalogs?: StoredHarnessCatalogItem[];
+  embedded?: boolean;
 }) {
   const [items, setItems] = useState<QuotaStateItem[]>(() => liveQuotas ?? []);
   const [groups, setGroups] = useState<ModelGroupItem[]>([]);
@@ -285,17 +287,28 @@ export function QuotaPage({
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16, maxWidth: 1120 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
-        <div style={{ minWidth: 0, flex: '1 1 220px' }}>
-          <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>执行器额度与切换策略</h1>
-          <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
-            主动窗口额度采集 + 多平台被动限流感知，支持跨引擎等价模型组无损互通与拖拽重排备选链
-          </p>
+      {embedded ? (
+        <div className="cc-embedded-action-bar">
+          <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+            主动窗口额度采集 + 被动限流感知 · 支持跨引擎等价切换组与拖拽排序
+          </span>
+          <Button type="button" variant="primary" size="sm" disabled={busy} onClick={handleRefresh}>
+            <RefreshIcon size={14} /> 立即刷新额度
+          </Button>
         </div>
-        <Button type="button" variant="primary" size="sm" disabled={busy} onClick={handleRefresh}>
-          <RefreshIcon size={14} /> 立即刷新额度
-        </Button>
-      </div>
+      ) : (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+          <div style={{ minWidth: 0, flex: '1 1 220px' }}>
+            <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>执行器额度与切换策略</h1>
+            <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
+              主动窗口额度采集 + 多平台被动限流感知，支持跨引擎等价模型组无损互通与拖拽重排备选链
+            </p>
+          </div>
+          <Button type="button" variant="primary" size="sm" disabled={busy} onClick={handleRefresh}>
+            <RefreshIcon size={14} /> 立即刷新额度
+          </Button>
+        </div>
+      )}
 
       {error && <Banner tone="error">{error}</Banner>}
       {notice && <Banner tone="green">{notice}</Banner>}
@@ -427,11 +440,30 @@ export function QuotaPage({
                                 {disp.weeklyResetText && <span>重置 {disp.weeklyResetText}</span>}
                               </div>
                             )}
-                            <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                              来源：{disp.sourceLabel}
-                              {disp.resetText ? ` · 重置倒计时 ${disp.resetText}` : ''}
-                              {disp.resetIso ? ` (${new Date(disp.resetIso).toLocaleString()})` : ''}
-                              {disp.sampledAtIso ? ` · 更新于 ${new Date(disp.sampledAtIso).toLocaleTimeString()}` : ''}
+                            <div className="cc-quota-meta-line">
+                              <span>
+                                {disp.sourceLabel === 'passive_stats'
+                                  ? '本地统计'
+                                  : disp.sourceLabel === 'active_rpc'
+                                    ? '实时采集'
+                                    : disp.sourceLabel === 'passive_event'
+                                      ? '限流感知'
+                                      : disp.sourceLabel === 'soft_budget'
+                                        ? '软预算'
+                                        : disp.sourceLabel}
+                              </span>
+                              {disp.resetText && <span>· {disp.resetText} 后重置</span>}
+                              {disp.sampledAtIso && (
+                                <span className="mono">
+                                  ·{' '}
+                                  {new Date(disp.sampledAtIso).toLocaleTimeString('zh-CN', {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                    hour12: false,
+                                  })}{' '}
+                                  更新
+                                </span>
+                              )}
                             </div>
                           </div>
                         );

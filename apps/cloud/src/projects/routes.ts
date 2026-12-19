@@ -100,6 +100,43 @@ export function createProjectRoutes(
       return c.json({ error: 'Target host not found or revoked' }, 404);
     }
 
+    const isWin = host.os.toLowerCase().includes('win');
+    const normRepoKey = (raw: string): string => {
+      const trimmed = raw.trim();
+      if (isWin) {
+        const slashed = trimmed.replace(/\\+/g, '/').replace(/\/{2,}/g, '/');
+        const cleaned = /^[a-zA-Z]:\/?$/.test(slashed) ? `${slashed[0]}:/` : slashed.replace(/\/+$/, '');
+        return cleaned.toLowerCase();
+      }
+      const collapsed = trimmed.replace(/\/{2,}/g, '/');
+      return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
+    };
+    const targetPathKey = normRepoKey(parsed.data.repoPath);
+    const existingOnHost = await db
+      .select()
+      .from(projects)
+      .where(eq(projects.hostId, parsed.data.hostId));
+    const dup = existingOnHost.find(
+      (p) => !p.id.startsWith('proj_chat_') && normRepoKey(p.repoPath) === targetPathKey,
+    );
+    if (dup) {
+      return c.json(
+        {
+          id: dup.id,
+          hostId: dup.hostId,
+          name: dup.name,
+          repoPath: dup.repoPath,
+          githubRepo: dup.githubRepo,
+          defaultBranch: dup.defaultBranch,
+          safeCommands: dup.safeCommandsJson,
+          maxConcurrentTasks: dup.maxConcurrentTasks ?? null,
+          createdAt: dup.createdAt instanceof Date ? dup.createdAt.toISOString() : String(dup.createdAt),
+          alreadyExisted: true,
+        },
+        200,
+      );
+    }
+
     const id = `prj_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     await db.insert(projects).values({
       id,

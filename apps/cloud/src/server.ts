@@ -116,7 +116,13 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     workflowEngine.selectFallbackTarget(hostId, harness, model, channelId),
   );
   await workflowEngine.seedBuiltins();
-  const automationScheduler = new AutomationScheduler(dbHandle.db, hub, taskService, workflowEngine);
+  const automationScheduler = new AutomationScheduler(
+    dbHandle.db,
+    hub,
+    taskService,
+    workflowEngine,
+    sessionService,
+  );
   automationScheduler.start();
   const mcpService = new McpOrchestrationService({
     db: dbHandle.db,
@@ -128,6 +134,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     teamService,
     pushService,
     externalService,
+    automationScheduler,
   });
   const supervisorEngine = new SupervisorEngine({
     db: dbHandle.db,
@@ -165,6 +172,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
           '- `submit_plan`：提交多步骤拆解计划（含 role 与 dependsOn）供用户确认后自动派发',
           '- `dispatch` / `wait_result`：按角色派发独立 worktree 子任务并追踪进度',
           '- `get_diff` / `get_artifact` / `ask_human`：检查子任务代码 Diff、读写 `.agents/task/` 产物或向用户发起确认',
+          '- `create_schedule` / `list_schedules` / `delete_schedule`：注册云端全局持久化定时器（周期 Cron、单次延时 `delaySeconds`、或 24h+ 防停守护 `watchdog_task`；跨回合与进程回收持续生效，切勿使用随子进程销毁的内存 timer）',
           rosterLines ? `当前团队角色映射：\n${rosterLines}` : '',
           '',
           '请先分析需求，复杂多角色任务优先调用 `submit_plan` 提交拆解计划并等待确认；简单任务可直接推进。',

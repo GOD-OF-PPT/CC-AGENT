@@ -44,6 +44,7 @@ interface SettingsPageProps {
   user: AuthUser;
   hosts: HostItem[];
   section?: 'all' | 'hosts' | 'security';
+  embedded?: boolean;
   onRefreshHosts: () => Promise<void>;
   onUserUpdated: (user: AuthUser) => void;
 }
@@ -52,6 +53,7 @@ export function SettingsPage({
   user,
   hosts,
   section = 'all',
+  embedded = false,
   onRefreshHosts,
   onUserUpdated,
 }: SettingsPageProps) {
@@ -70,6 +72,7 @@ export function SettingsPage({
   const [busy, setBusy] = useState(false);
   const [stopTarget, setStopTarget] = useState<HostItem | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<HostItem | null>(null);
+  const [auditQuery, setAuditQuery] = useState('');
   const passkeyDeleteConfirm = useKeyedConfirmArm(3500);
 
   async function loadSecurityData() {
@@ -228,10 +231,22 @@ export function SettingsPage({
   const loginFactorCount = credentials.filter((c) => c.kind === 'passkey' || c.kind === 'totp').length;
   const showHostsSection = section === 'all' || section === 'hosts';
   const showSecuritySection = section === 'all' || section === 'security';
+  const filteredAuditLogs = auditQuery.trim()
+    ? auditLogs.filter((log) => {
+        const q = auditQuery.trim().toLowerCase();
+        return (
+          log.action.toLowerCase().includes(q) ||
+          log.actor.toLowerCase().includes(q) ||
+          log.targetType.toLowerCase().includes(q) ||
+          (log.targetId ?? '').toLowerCase().includes(q) ||
+          (log.ip ?? '').toLowerCase().includes(q)
+        );
+      })
+    : auditLogs;
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16, maxWidth: 1120 }}>
-      {section !== 'hosts' && (
+      {section !== 'hosts' && !embedded && (
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
           <div style={{ minWidth: 0, flex: '1 1 200px' }}>
             <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>
@@ -318,83 +333,90 @@ export function SettingsPage({
                       <StatusDot status={h.revokedAt ? 'red' : h.online ? 'online' : 'offline'} />
                       <strong className="cc-host-card-name">{h.name}</strong>
                       <Badge>{h.os}/{h.arch}</Badge>
+                      <Badge>v{h.version}</Badge>
                       {!h.revokedAt && !h.online && h.stoppedAt && <Badge tone="amber">已手动停止</Badge>}
                       {h.revokedAt && <Badge tone="red">已吊销</Badge>}
                     </div>
-                    {!h.revokedAt && (
-                      <div className="cc-host-card-actions">
-                        {!needsUpgrade && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            title={`复制最新 v${LATEST_HOST_VERSION} 宿主机一键升级/重装命令`}
-                            onClick={() => void handleCopyUpgrade()}
-                          >
-                            <CopyIcon size={12} /> 复制升级命令
-                          </Button>
-                        )}
-                        {h.online && (h.metrics?.activeSessions ?? 0) > 0 && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            disabled={busy}
-                            title="释放该宿主机上全部空闲会话的写入锁（运行中的会话不受影响）"
-                            onClick={() => void handleReleaseIdleSessions(h)}
-                          >
-                            <UnlockIcon size={12} /> 释放空闲锁 ({h.metrics?.activeSessions})
-                          </Button>
-                        )}
-                        {h.online && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            disabled={busy}
-                            title="显式停止宿主机 cc-host 守护进程以释放资源（保留配对凭证，不触发掉线告警）"
-                            onClick={() => setStopTarget(h)}
-                          >
-                            <StopSquareIcon size={11} /> 停止连接
-                          </Button>
-                        )}
-                        {!h.online && h.stoppedAt && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            title="复制宿主机恢复启动命令（保留原配对凭证）"
-                            onClick={async () => {
-                              const ok = await copyTextToClipboard(buildHostResumeCommand(h));
-                              setNotice(
-                                ok
-                                  ? '已复制宿主机恢复启动命令（在宿主机终端执行即可重新连接）'
-                                  : '复制失败，请在宿主机终端执行 cc-host service start',
-                              );
-                            }}
-                          >
-                            <CopyIcon size={12} /> 复制恢复命令
-                          </Button>
-                        )}
+                  </div>
+                  {h.clis && h.clis.length > 0 && (
+                    <div className="cc-host-card-clis">
+                      {h.clis
+                        .filter((c) => c.installed)
+                        .map((c) => (
+                          <HarnessBadge key={c.kind} kind={c.kind} />
+                        ))}
+                    </div>
+                  )}
+                  {!h.revokedAt && (
+                    <div className="cc-host-card-actions">
+                      {!needsUpgrade && (
                         <Button
                           type="button"
-                          variant="danger"
                           size="sm"
-                          disabled={busy}
-                          onClick={() => setRevokeTarget(h)}
+                          variant="ghost"
+                          title={`复制最新 v${LATEST_HOST_VERSION} 宿主机一键升级/重装命令`}
+                          onClick={() => void handleCopyUpgrade()}
                         >
-                          吊销令牌
+                          <CopyIcon size={12} /> 复制升级命令
                         </Button>
-                      </div>
-                    )}
-                  </div>
-                  <div className="cc-host-card-meta mono">
-                    ID: {h.id} · v{h.version} · ack_seq={h.lastAckSeq} · sessions={h.metrics?.activeSessions ?? 0} · clone={h.cloneRoot || '—'}
-                  </div>
+                      )}
+                      {h.online && (h.metrics?.activeSessions ?? 0) > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy}
+                          title="释放该宿主机上全部空闲会话的写入锁（运行中的会话不受影响）"
+                          onClick={() => void handleReleaseIdleSessions(h)}
+                        >
+                          <UnlockIcon size={12} /> 释放空闲锁 ({h.metrics?.activeSessions})
+                        </Button>
+                      )}
+                      {h.online && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy}
+                          title="显式停止宿主机 cc-host 守护进程以释放资源（保留配对凭证，不触发掉线告警）"
+                          onClick={() => setStopTarget(h)}
+                        >
+                          <StopSquareIcon size={11} /> 停止连接
+                        </Button>
+                      )}
+                      {!h.online && h.stoppedAt && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          title="复制宿主机恢复启动命令（保留原配对凭证）"
+                          onClick={async () => {
+                            const ok = await copyTextToClipboard(buildHostResumeCommand(h));
+                            setNotice(
+                              ok
+                                ? '已复制宿主机恢复启动命令（在宿主机终端执行即可重新连接）'
+                                : '复制失败，请在宿主机终端执行 cc-host service start',
+                            );
+                          }}
+                        >
+                          <CopyIcon size={12} /> 复制恢复命令
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        variant="danger"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => setRevokeTarget(h)}
+                      >
+                        吊销令牌
+                      </Button>
+                    </div>
+                  )}
                   {needsUpgrade && (
                     <div className="cc-host-upgrade-banner">
                       <span className="cc-host-upgrade-text">
-                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}（支持跨 Harness 切换环境预检、MCP/Skill 会话态零污染自动桥接、往返原生线程无损恢复与离线磁盘变更对账）
+                        宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}
                       </span>
                       <Button
                         type="button"
@@ -407,15 +429,12 @@ export function SettingsPage({
                       </Button>
                     </div>
                   )}
-                  {h.clis && h.clis.length > 0 && (
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      {h.clis
-                        .filter((c) => c.installed)
-                        .map((c) => (
-                          <HarnessBadge key={c.kind} kind={c.kind} />
-                        ))}
+                  <details className="cc-host-tech-details">
+                    <summary>连接详情 · {h.metrics?.activeSessions ?? 0} 活跃会话 · {h.cloneRoot || '未设目录'}</summary>
+                    <div className="cc-host-card-meta mono">
+                      ID: {h.id} · v{h.version} · ack_seq={h.lastAckSeq} · clone={h.cloneRoot || '—'}
                     </div>
-                  )}
+                  </details>
                 </div>
                 );
               })
@@ -425,7 +444,7 @@ export function SettingsPage({
 
         <Card
           title="默认 Clone 目录与通知免打扰"
-          subtitle="GitHub 托管 Clone 默认目标根目录（D32）与推送静默时段"
+          subtitle="GitHub 托管克隆默认根目录与推送静默时段"
         >
           <form onSubmit={handleSavePreferences} style={{ display: 'grid', gap: 12 }}>
             <label className="cc-field">
@@ -549,13 +568,35 @@ export function SettingsPage({
 
         <Card
           title="不可篡改安全审计日志（只读）"
-          subtitle="记录认证、主机配对、令牌吊销与远程会话操作（FR-SEC-06）"
+          subtitle="记录认证、主机配对、令牌吊销与远程会话操作"
+          action={
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => void loadSecurityData()}
+            >
+              <RefreshIcon size={12} /> 刷新
+            </Button>
+          }
         >
+          {auditLogs.length > 0 && (
+            <div style={{ marginBottom: 10 }}>
+              <input
+                className="cc-input"
+                aria-label="筛选审计日志"
+                placeholder="筛选操作、目标或 IP…"
+                value={auditQuery}
+                onChange={(e) => setAuditQuery(e.target.value)}
+              />
+            </div>
+          )}
           <div style={{ maxHeight: 320, overflowY: 'auto', display: 'grid', gap: 6 }}>
-            {auditLogs.length === 0 ? (
-              <div style={{ color: 'var(--dim)', fontSize: 12 }}>暂无审计记录。</div>
+            {filteredAuditLogs.length === 0 ? (
+              <div style={{ color: 'var(--dim)', fontSize: 12 }}>
+                {auditLogs.length === 0 ? '暂无审计记录。' : '未找到匹配的审计记录。'}
+              </div>
             ) : (
-              auditLogs.map((log) => (
+              filteredAuditLogs.map((log) => (
                 <div
                   key={log.id}
                   style={{

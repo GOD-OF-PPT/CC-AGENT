@@ -25,11 +25,11 @@ export const THEME_PRESETS: readonly ThemePresetDefinition[] = [
     name: '敦煌金泥',
     englishName: 'Dunhuang Gilded Sutra · 方案 A',
     tagline: '盛唐敦煌白描佛陀莲台、乌丝泥金双界栏与四角回纹、宋代工笔小沙弥叩紫檀木鱼竖排诵完整三十二分《金刚经》。',
-    darkLabel: '玄漆夜读',
-    lightLabel: '敦煌金泥',
+    darkLabel: '泥金夜读',
+    lightLabel: '金泥写经',
     swatches: {
       light: ['#dfd1b5', '#fcf9f2', '#9a6b21', '#a8372a'],
-      dark: ['#0e1014', '#15181f', '#5865f2', '#f6f5f2'],
+      dark: ['#0e1014', '#171512', '#c8923b', '#f6f2ea'],
     },
   },
   {

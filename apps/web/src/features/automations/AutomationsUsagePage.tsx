@@ -8,7 +8,7 @@ import {
   type ProjectItem,
   type UsageSummaryResponse,
 } from '../../lib/api';
-import { Badge, Banner, Button, Card, HarnessBadge } from '../../components/ui/primitives';
+import { Badge, Banner, Button, Card, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
 import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { resolveChannelModels } from '../../lib/modelCatalog';
 
@@ -27,7 +27,11 @@ export function AutomationsUsagePage({
   const [runs, setRuns] = useState<Array<{ id: string; automationId: string; taskId: string | null; status: string; note: string | null; triggeredAt: string }>>([]);
   const [usage, setUsage] = useState<UsageSummaryResponse | null>(null);
   const [projectId, setProjectId] = useState(projects[0]?.id || '');
+  const [mode, setMode] = useState<'task' | 'watchdog_task' | 'wake_task'>('task');
+  const [targetTaskId, setTargetTaskId] = useState('');
   const [name, setName] = useState('');
+  const [triggerKind, setTriggerKind] = useState<'cron' | 'delay'>('cron');
+  const [delayMinutes, setDelayMinutes] = useState('15');
   const [cronExpr, setCronExpr] = useState('0 9 * * *');
   const [prompt, setPrompt] = useState('');
   const [harness, setHarness] = useState<HarnessKind>('codex');
@@ -60,8 +64,21 @@ export function AutomationsUsagePage({
   }, [projects, projectId]);
 
   async function handleCreate() {
+    const isExistingTaskMode = mode === 'watchdog_task' || mode === 'wake_task';
     const pid = projectId || projects[0]?.id;
-    if (!pid || !name.trim() || !cronExpr.trim()) return;
+    const trimmedTarget = targetTaskId.trim();
+    const parsedDelayMins = Number(delayMinutes);
+    if (!name.trim()) return;
+    if (triggerKind === 'cron' && !cronExpr.trim()) return;
+    if (triggerKind === 'delay' && (!Number.isFinite(parsedDelayMins) || parsedDelayMins <= 0)) {
+      setError('请填写大于 0 的倒计时分钟数');
+      return;
+    }
+    if (isExistingTaskMode && !trimmedTarget) {
+      setError('请填写目标会话 ID（例如 t-d1694dd2）');
+      return;
+    }
+    if (!isExistingTaskMode && !pid) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -69,9 +86,19 @@ export function AutomationsUsagePage({
       const selectedCh = channelId ? channelById.get(channelId) : undefined;
       const chCat = selectedCh ? resolveChannelModels(selectedCh) : null;
       await automationsApi.create({
-        projectId: pid,
+        ...(isExistingTaskMode ? { targetTaskId: trimmedTarget } : { projectId: pid }),
+        mode,
         name: name.trim(),
-        cronExpr: cronExpr.trim(),
+        ...(triggerKind === 'delay'
+          ? {
+              cronExpr: '@once',
+              delaySeconds: Math.max(1, Math.round(parsedDelayMins * 60)),
+              maxRuns: 1,
+            }
+          : {
+              cronExpr: cronExpr.trim(),
+            }),
+        timezone: 'Asia/Shanghai',
         prompt: prompt.trim() || name.trim(),
         harness,
         ...(channelId ? { channelId } : {}),
@@ -80,13 +107,29 @@ export function AutomationsUsagePage({
       });
       setName('');
       setPrompt('');
-      setNotice('已创建 Cron 定时自动化任务');
+      setTargetTaskId('');
+      setNotice(
+        mode === 'watchdog_task'
+          ? '已创建云端防停守护规则'
+          : triggerKind === 'delay'
+            ? `已创建单次倒计时唤醒（${parsedDelayMins} 分钟后触发一次）`
+            : mode === 'wake_task'
+              ? '已创建定时唤醒规则'
+              : '已创建 Cron 定时自动化任务',
+      );
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : '创建定时任务失败');
     } finally {
       setBusy(false);
     }
+  }
+
+  function renderModeBadge(autoMode: AutomationItem['mode']) {
+    if (autoMode === 'watchdog_task') return <Badge tone="amber">防停守护</Badge>;
+    if (autoMode === 'wake_task') return <Badge tone="purple">定时唤醒</Badge>;
+    if (autoMode === 'workflow') return <Badge tone="blue">工作流</Badge>;
+    return <Badge tone="default">新建任务</Badge>;
   }
 
   return (
@@ -206,25 +249,86 @@ export function AutomationsUsagePage({
         </Card>
       )}
 
-      <Card title="新建 Cron 定时自动化" subtitle="例如每日 09:00 检查新 Issue 并创建任务（0 9 * * *）">
-        <div style={{ display: 'grid', gap: 10 }}>
+      <details
+        className="cc-card cc-auto-create-details"
+        open={typeof window === 'undefined' ? true : window.innerWidth > 640}
+      >
+        <summary className="cc-auto-create-summary">
+          <div>
+            <strong>新建定时自动化</strong>
+            <span>支持 Cron 周期任务、云端防停守护与定时巡检</span>
+          </div>
+          <span className="cc-auto-create-toggle-pill">+ 配置</span>
+        </summary>
+        <div style={{ display: 'grid', gap: 10, marginTop: 12 }}>
           <div className="cc-auto-form-grid">
-            <select className="cc-input" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+            <StudioSelect
+              ariaLabel="选择自动化模式"
+              value={mode}
+              onChange={(raw) => {
+                const next = raw as 'task' | 'watchdog_task' | 'wake_task';
+                setMode(next);
+                if (next === 'watchdog_task') {
+                  setTriggerKind('cron');
+                  setCronExpr('*/3 * * * *');
+                  setOfflinePolicy('skip');
+                } else if (next === 'wake_task') {
+                  setCronExpr('*/30 * * * *');
+                  setOfflinePolicy('skip');
+                } else {
+                  setCronExpr('0 9 * * *');
+                }
+              }}
+              options={[
+                { value: 'task', label: '新建独立会话' },
+                { value: 'watchdog_task', label: '防停守护已有会话' },
+                { value: 'wake_task', label: '定时唤醒已有会话 / 巡检汇报' },
+              ]}
+            />
+            {mode === 'task' ? (
+              <StudioSelect
+                ariaLabel="选择目标项目"
+                value={projectId}
+                onChange={setProjectId}
+                placeholder="暂无已登记项目（请先新建项目）"
+                options={projects.map((p) => ({ value: p.id, label: p.name }))}
+              />
+            ) : (
+              <input
+                className="cc-input mono"
+                value={targetTaskId}
+                onChange={(e) => setTargetTaskId(e.target.value)}
+                placeholder="目标会话 ID，如 t-d1694dd2"
+              />
+            )}
             <input className="cc-input" value={name} onChange={(e) => setName(e.target.value)} placeholder="任务名称（如每日巡检依赖）" />
-            <input className="cc-input mono" value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} placeholder="0 9 * * *" />
+            <StudioSelect
+              ariaLabel="选择触发方式"
+              value={triggerKind}
+              onChange={(raw) => setTriggerKind(raw as 'cron' | 'delay')}
+              options={[
+                { value: 'cron', label: '周期 Cron' },
+                { value: 'delay', label: '单次倒计时 (分钟)' },
+              ]}
+            />
+            {triggerKind === 'cron' ? (
+              <input className="cc-input mono" value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} placeholder="0 9 * * *" />
+            ) : (
+              <input
+                type="number"
+                min={1}
+                className="cc-input mono"
+                value={delayMinutes}
+                onChange={(e) => setDelayMinutes(e.target.value)}
+                placeholder="分钟数，如 15"
+              />
+            )}
           </div>
           <div className="cc-auto-form-grid">
-            <select
-              className="cc-input"
+            <StudioSelect
+              ariaLabel="选择执行器或自定义渠道"
               value={channelId ? `channel:${channelId}` : `builtin:${harness}`}
-              onChange={(e) => {
-                const raw = e.target.value;
+              onChange={(raw) => {
                 if (raw.startsWith('channel:')) {
                   const cid = raw.slice('channel:'.length);
                   const ch = channelById.get(cid);
@@ -237,28 +341,28 @@ export function AutomationsUsagePage({
                   setHarness((raw.replace(/^builtin:/, '') || 'codex') as HarnessKind);
                 }
               }}
-            >
-              <optgroup label="内置订阅 CLI">
-                <option value="builtin:codex">Codex</option>
-                <option value="builtin:claude">Claude Code</option>
-                <option value="builtin:droid">Factory Droid</option>
-                <option value="builtin:antigravity">Antigravity</option>
-                <option value="builtin:dsh">DeepSeek (dsh)</option>
-              </optgroup>
-              {enabledChannels.length > 0 && (
-                <optgroup label="自定义模型渠道">
-                  {enabledChannels.map((ch) => (
-                    <option key={ch.id} value={`channel:${ch.id}`}>
-                      {ch.name} ({ch.carrierHarness})
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-            </select>
-            <select className="cc-input" value={offlinePolicy} onChange={(e) => setOfflinePolicy(e.target.value as 'queue' | 'skip')}>
-              <option value="queue">主机离线时：入离线队列等待上线补跑</option>
-              <option value="skip">主机离线时：跳过本次触发</option>
-            </select>
+              options={[
+                { value: 'builtin:codex', label: 'Codex', group: '内置订阅 CLI' },
+                { value: 'builtin:claude', label: 'Claude Code', group: '内置订阅 CLI' },
+                { value: 'builtin:droid', label: 'Factory Droid', group: '内置订阅 CLI' },
+                { value: 'builtin:antigravity', label: 'Antigravity', group: '内置订阅 CLI' },
+                { value: 'builtin:dsh', label: 'DeepSeek (dsh)', group: '内置订阅 CLI' },
+                ...enabledChannels.map((ch) => ({
+                  value: `channel:${ch.id}`,
+                  label: `${ch.name} (${ch.carrierHarness})`,
+                  group: '自定义模型渠道',
+                })),
+              ]}
+            />
+            <StudioSelect
+              ariaLabel="选择主机离线策略"
+              value={offlinePolicy}
+              onChange={(val) => setOfflinePolicy(val as 'queue' | 'skip')}
+              options={[
+                { value: 'queue', label: '主机离线时：入离线队列等待上线补跑' },
+                { value: 'skip', label: '主机离线时：跳过本次触发' },
+              ]}
+            />
             <Button type="button" variant="primary" size="sm" disabled={busy || !name.trim()} onClick={() => void handleCreate()}>
               创建定时任务
             </Button>
@@ -271,7 +375,7 @@ export function AutomationsUsagePage({
             placeholder="定时触发后下发给 Agent 的指令…"
           />
         </div>
-      </Card>
+      </details>
 
       <Card title={`已配置的定时任务 (${autos.length})`}>
         {autos.length === 0 ? (
@@ -295,12 +399,58 @@ export function AutomationsUsagePage({
                 }}
               >
                 <div style={{ minWidth: 0, flex: '1 1 180px', overflowWrap: 'anywhere' }}>
-                  <strong style={{ color: 'var(--ink)', fontSize: 13 }}>{a.name}</strong>
-                  <div className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
-                    {a.cronExpr} · {a.channelId ? `${channelById.get(a.channelId)?.name ?? a.channelId} (${a.harness})` : a.harness} · 离线策略：{a.offlinePolicy}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <strong style={{ color: 'var(--ink)', fontSize: 13 }}>{a.name}</strong>
+                    {renderModeBadge(a.mode)}
+                    <Badge tone={a.enabled ? 'green' : 'default'}>{a.enabled ? '运行中' : '已暂停'}</Badge>
+                    {(a.maxRuns != null || (a.runCount ?? 0) > 0) && (
+                      <Badge tone="blue">
+                        {a.maxRuns != null ? `${a.runCount ?? 0}/${a.maxRuns} 次` : `已执行 ${a.runCount ?? 0} 次`}
+                      </Badge>
+                    )}
                   </div>
+                  <div className="mono" style={{ fontSize: 11, color: 'var(--dim)', marginTop: 2 }}>
+                    {a.cronExpr === '@once' && a.runAt
+                      ? `单次 ${new Date(a.runAt).toLocaleString()}`
+                      : `${a.cronExpr} (${a.timezone || 'Asia/Shanghai'})`}
+                    {' · '}
+                    {a.channelId ? `${channelById.get(a.channelId)?.name ?? a.channelId} (${a.harness})` : a.harness}
+                    {' · '}离线策略：{a.offlinePolicy}
+                    {a.lastRunAt ? ` · 最近检查：${new Date(a.lastRunAt).toLocaleString()}` : ''}
+                  </div>
+                  {a.targetTaskId && (
+                    <div style={{ marginTop: 4 }}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => onOpenTask(a.targetTaskId!)}
+                      >
+                        目标会话：{a.targetTaskId} →
+                      </Button>
+                    </div>
+                  )}
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        await automationsApi.update(a.id, { enabled: !a.enabled });
+                        setNotice(a.enabled ? `已暂停「${a.name}」` : `已启用「${a.name}」`);
+                        await refresh();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : '更新状态失败');
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    {a.enabled ? '暂停' : '启用'}
+                  </Button>
                   <Button
                     type="button"
                     size="sm"
@@ -361,7 +511,18 @@ export function AutomationsUsagePage({
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: '1 1 160px', overflowWrap: 'anywhere' }}>
-                  <Badge tone={r.status === 'dispatched' ? 'green' : r.status === 'queued_offline' ? 'amber' : 'default'}>
+                  <Badge
+                    tone={
+                      r.status === 'dispatched' ||
+                      r.status === 'revived' ||
+                      r.status === 'woken' ||
+                      r.status === 'healthy_running'
+                        ? 'green'
+                        : r.status === 'queued_offline'
+                          ? 'amber'
+                          : 'default'
+                    }
+                  >
                     {r.status}
                   </Badge>
                   <span style={{ color: 'var(--dim)' }}>{r.note || r.automationId}</span>

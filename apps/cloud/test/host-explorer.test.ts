@@ -510,6 +510,37 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
       expect(discoverAgain.status).toBe(200);
       expect(discoverAgain.data.syncedHosts).toBe(1);
       expect(discoverAgain.data.projectsDiscovered).toBe(0);
+
+      // Live remote host directory browser lists immediate subdirectories & marks registered projects
+      const dirsRes = await apiJson<{
+        hostId: string;
+        currentPath: string;
+        parentPath: string | null;
+        quickRoots: Array<{ label: string; path: string }>;
+        entries: Array<{ name: string; path: string; hidden: boolean; alreadyRegistered: boolean; projectId?: string }>;
+      }>(`/api/hosts/${hostId}/dirs`);
+      expect(dirsRes.status).toBe(200);
+      expect(dirsRes.data.currentPath).toBe('E:/githome');
+      expect(dirsRes.data.parentPath).toBe('E:/');
+      expect(dirsRes.data.quickRoots.some((r) => r.path === 'E:/githome')).toBe(true);
+      const alphaEntry = dirsRes.data.entries.find((e) => e.name === 'alpha-repo');
+      const hiddenEntry = dirsRes.data.entries.find((e) => e.name === '.hidden-dir');
+      expect(alphaEntry?.alreadyRegistered).toBe(true);
+      expect(alphaEntry?.projectId).toBe(alphaProject.id);
+      expect(hiddenEntry?.hidden).toBe(true);
+
+      // Registering an already-registered path on the same host (different slash style / case on Windows) is idempotent
+      const dupCreate = await apiJson<{ id: string; alreadyExisted?: boolean }>('/api/projects', {
+        method: 'POST',
+        body: {
+          hostId,
+          name: 'alpha-repo-duplicate',
+          repoPath: 'e:/githome/alpha-repo/',
+        },
+      });
+      expect(dupCreate.status).toBe(200);
+      expect(dupCreate.data.id).toBe(alphaProject.id);
+      expect(dupCreate.data.alreadyExisted).toBe(true);
     });
   });
 });

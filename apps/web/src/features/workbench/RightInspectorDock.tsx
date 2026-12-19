@@ -20,10 +20,12 @@ import {
   QuoteIcon,
   RefreshIcon,
   RewindIcon,
+  SearchIcon,
   TerminalIcon,
 } from '../../components/ui/icons';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
-import { Badge, Banner, Button, HarnessBadge, StatusDot } from '../../components/ui/primitives';
+import { Badge, Banner, Button, HarnessBadge, StatusDot, StudioSelect } from '../../components/ui/primitives';
+import { EFFORT_LABELS } from '../../lib/modelCatalog';
 import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { isFinePointerDevice, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
 import {
@@ -212,6 +214,7 @@ export interface RightInspectorDockProps {
   onQuoteTerminalOutput?: (text: string) => void;
   onAttachReviewComments?: (comments: TaskDetailResponse['comments']) => void;
   onFilesLoaded?: (paths: string[]) => void;
+  onDiffStatsChange?: (stats: { files: number; add: number; del: number } | null) => void;
   onZoomImage?: (src: string, alt?: string) => void;
   hosts: HostItem[];
   selectedHostId: string | null;
@@ -225,6 +228,45 @@ export interface RightInspectorDockProps {
   onOpenPlanApproval?: () => void;
   onOpenTimeline?: () => void;
   onSelectTask: (taskId: string) => void;
+}
+
+const INSPECTOR_PERMISSION_LABELS: Record<string, string> = {
+  read_only: '只读模式',
+  approve_writes: '写操作需审批',
+  auto_in_worktree: 'Worktree 自动',
+  full_auto: '全自动',
+};
+
+const INSPECTOR_MODE_LABELS: Record<string, string> = {
+  worktree: '隔离 Worktree',
+  main_dir: '主目录直连',
+};
+
+export function formatCliVersionShort(raw?: string | null): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  let candidate = trimmed;
+  if (candidate.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(candidate) as Record<string, unknown>;
+      const v = parsed.version ?? parsed.cliVersion ?? parsed.tag ?? parsed.name;
+      if (typeof v === 'string' && v.trim()) {
+        candidate = v.trim();
+      } else {
+        return '';
+      }
+    } catch {
+      const m = candidate.match(/"(?:version|cliVersion)"\s*:\s*"([^"]+)"/i);
+      if (m?.[1]) candidate = m[1].trim();
+      else return '';
+    }
+  }
+  const firstLine = candidate.split(/\r?\n/)[0]?.trim() ?? '';
+  const semverMatch = firstLine.match(/\bv?\d+\.\d+(?:\.\d+)?(?:[-+][0-9a-z.-]+)?\b/i);
+  if (semverMatch && firstLine.length > 22) {
+    return semverMatch[0].slice(0, 22);
+  }
+  return firstLine.length > 22 ? `${firstLine.slice(0, 21)}…` : firstLine;
 }
 
 function formatBytes(bytes: number): string {
@@ -262,6 +304,7 @@ export function RightInspectorDock({
   onQuoteTerminalOutput,
   onAttachReviewComments,
   onFilesLoaded,
+  onDiffStatsChange,
   onZoomImage,
   hosts,
   selectedHostId,
@@ -299,6 +342,7 @@ export function RightInspectorDock({
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
   const [renderMd, setRenderMd] = useState(true);
+  const [codeWrap, setCodeWrap] = useState(true);
   const [copied, setCopied] = useState(false);
   const [pendingScrollLine, setPendingScrollLine] = useState<number | null>(null);
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
@@ -311,6 +355,8 @@ export function RightInspectorDock({
   const dirReqSeqRef = useRef(0);
   const fileReqSeqRef = useRef(0);
   const diffReqSeqRef = useRef(0);
+  const onDiffStatsChangeRef = useRef(onDiffStatsChange);
+  onDiffStatsChangeRef.current = onDiffStatsChange;
 
   // Persistent terminal mount flag (keeps live PTY across tab switches)
   const [terminalMounted, setTerminalMounted] = useState(() => activeTab === 'terminal');
@@ -323,6 +369,7 @@ export function RightInspectorDock({
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [hideNoiseFiles, setHideNoiseFiles] = useState(false);
+  const [diffFileQuery, setDiffFileQuery] = useState('');
   const [viewedFiles, setViewedFiles] = useState<Record<string, boolean>>({});
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [expandedDiffLines, setExpandedDiffLines] = useState<Record<string, boolean>>({});
@@ -530,6 +577,13 @@ export function RightInspectorDock({
       if (diffReqSeqRef.current !== reqSeq) return;
       setDiffFiles(res.files ?? []);
       setDiffStats({ add: res.totalAdditions ?? 0, del: res.totalDeletions ?? 0 });
+      if (diffScope === 'working') {
+        onDiffStatsChangeRef.current?.({
+          files: Array.isArray(res.files) ? res.files.length : 0,
+          add: res.totalAdditions ?? 0,
+          del: res.totalDeletions ?? 0,
+        });
+      }
     } catch (err) {
       if (diffReqSeqRef.current !== reqSeq) return;
       setDiffFiles([]);
@@ -556,9 +610,15 @@ export function RightInspectorDock({
     setRemoteSearchEntries(null);
     setCodeSelectRange(null);
     setDraftRange(null);
+    setDiffFileQuery('');
     setViewedFiles({});
     setCollapsedFiles({});
     setExpandedDiffLines({});
+    setDiffFiles([]);
+    setDiffStats({ add: 0, del: 0 });
+    setDiffError(null);
+    setDiffNotice(null);
+    setDiffLoading(false);
     setConfirmMergeArm(false);
     setCommitDrawerOpen(false);
     setPrDrawerOpen(false);
@@ -944,9 +1004,18 @@ export function RightInspectorDock({
     [diffFiles],
   );
 
-  const visibleDiffFiles = useMemo(
-    () => (hideNoiseFiles ? diffFiles.filter((f) => !isNoiseDiffFile(f.path)) : diffFiles),
-    [diffFiles, hideNoiseFiles],
+  const visibleDiffFiles = useMemo(() => {
+    const q = diffFileQuery.trim().toLowerCase();
+    return diffFiles.filter((f) => {
+      if (hideNoiseFiles && isNoiseDiffFile(f.path)) return false;
+      if (q && !f.path.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [diffFiles, hideNoiseFiles, diffFileQuery]);
+
+  const viewedDiffCount = useMemo(
+    () => diffFiles.filter((f) => Boolean(viewedFiles[f.path])).length,
+    [diffFiles, viewedFiles],
   );
 
   const deleteNoteConfirm = useKeyedConfirmArm(3500);
@@ -1234,7 +1303,13 @@ export function RightInspectorDock({
                 </button>
               )}
               <span className="mono cc-dock-path" data-tip={rootPathLabel || defaultRootLabel}>
-                {rootPathLabel || defaultRootLabel || '未绑定项目目录'}
+                {(() => {
+                  const full = rootPathLabel || defaultRootLabel || '未绑定项目目录';
+                  if (!isMobileTouch) return full;
+                  const clean = full.replace(/[\\/]+$/, '');
+                  const parts = clean.split(/[\\/]/).filter(Boolean);
+                  return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : full;
+                })()}
               </span>
               <button
                 type="button"
@@ -1408,6 +1483,18 @@ export function RightInspectorDock({
                           </button>
                         </>
                       )}
+                      {fileContent && !isBinaryImageFile && !(isMarkdownFile && renderMd) && !(isSvgFile && renderMd) && (
+                        <button
+                          type="button"
+                          className={`cc-mini-btn ${codeWrap ? 'active' : ''}`}
+                          aria-pressed={codeWrap}
+                          aria-label={codeWrap ? '切换为横向滚动（不折行）' : '切换为自动换行'}
+                          data-tip={codeWrap ? '当前：自动换行 · 点击切换横向滚动' : '当前：横向滚动 · 点击切换自动换行'}
+                          onClick={() => setCodeWrap((v) => !v)}
+                        >
+                          {codeWrap ? '折行' : '横向'}
+                        </button>
+                      )}
                       {fileContent && !isBinaryImageFile && (
                         <button
                           type="button"
@@ -1500,7 +1587,7 @@ export function RightInspectorDock({
                                 )}
                               </div>
                             )}
-                            <pre ref={fileCodePreRef} className="cc-file-code mono hljs">
+                            <pre ref={fileCodePreRef} className={`cc-file-code mono hljs ${codeWrap ? 'is-wrap' : 'is-nowrap'}`}>
                               {rawFileLines.map((line, i) => {
                                 const ln = i + 1;
                                 const isRangeSelected = Boolean(
@@ -1619,18 +1706,16 @@ export function RightInspectorDock({
                   </div>
 
                   {diffScope === 'turn' && checkpoints.length > 0 && (
-                    <select
-                      className="cc-inline-select mono"
-                      value={selectedTurnSeq ?? ''}
-                      onChange={(e) => setSelectedTurnSeq(Number(e.target.value))}
-                      aria-label="选择回合检查点"
-                    >
-                      {checkpoints.map((ck) => (
-                        <option key={ck.id} value={ck.turnSeq}>
-                          #{ck.turnSeq} {ck.label || '快照'} (+{ck.additions}/-{ck.deletions})
-                        </option>
-                      ))}
-                    </select>
+                    <StudioSelect
+                      variant="inline"
+                      value={String(selectedTurnSeq ?? '')}
+                      onChange={(val) => setSelectedTurnSeq(Number(val))}
+                      ariaLabel="选择回合检查点"
+                      options={checkpoints.map((ck) => ({
+                        value: String(ck.turnSeq),
+                        label: `#${ck.turnSeq} ${ck.label || '快照'} (+${ck.additions}/-${ck.deletions})`,
+                      }))}
+                    />
                   )}
 
                   <Badge tone="green">+{diffStats.add}</Badge>
@@ -1740,7 +1825,7 @@ export function RightInspectorDock({
                   <Button
                     type="button"
                     size="sm"
-                    variant={confirmMergeArm ? 'danger' : 'ghost'}
+                    variant={confirmMergeArm ? 'danger' : 'default'}
                     disabled={diffActionBusy}
                     onClick={() => {
                       if (!confirmMergeArm) {
@@ -1976,17 +2061,65 @@ export function RightInspectorDock({
               </div>
 
               {diffNotice && <Banner tone="green">{diffNotice}</Banner>}
+              {!diffLoading && !diffError && diffFiles.length > 0 && (
+                <div className="v3-diff-filter-row" role="search" aria-label="筛选变更文件">
+                  <div className="v3-diff-filter-input-wrap">
+                    <SearchIcon size={12} style={{ color: 'var(--quiet)', flexShrink: 0 }} />
+                    <input
+                      value={diffFileQuery}
+                      onChange={(e) => setDiffFileQuery(e.target.value)}
+                      placeholder="筛选变更文件…"
+                      aria-label="筛选变更文件"
+                    />
+                    {diffFileQuery && (
+                      <button
+                        type="button"
+                        className="v4-search-clear-btn"
+                        aria-label="清空文件筛选"
+                        onClick={() => setDiffFileQuery('')}
+                      >
+                        <CloseIcon size={10} />
+                      </button>
+                    )}
+                  </div>
+                  <span className="v3-diff-viewed-progress mono">
+                    已阅 {viewedDiffCount}/{diffFiles.length}
+                  </span>
+                  {viewedDiffCount < visibleDiffFiles.length && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      title="跳转到下一份未阅文件"
+                      onClick={() => {
+                        const targetFile = visibleDiffFiles.find((f) => !viewedFiles[f.path]);
+                        if (!targetFile) return;
+                        setCollapsedFiles((prev) => ({ ...prev, [targetFile.path]: false }));
+                        window.requestAnimationFrame(() => {
+                          diffCardRefs.current[targetFile.path]?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'nearest',
+                          });
+                        });
+                      }}
+                    >
+                      下一未阅
+                    </button>
+                  )}
+                </div>
+              )}
               {diffLoading ? (
                 <div style={{ fontSize: 12, color: 'var(--dim)' }}>正在计算实时 Git Diff…</div>
               ) : diffError ? (
                 <Banner tone="error">{diffError}</Banner>
               ) : visibleDiffFiles.length === 0 ? (
                 <div style={{ fontSize: 12.5, color: 'var(--dim)', padding: '12px 4px' }}>
-                  {diffFiles.length > 0 && hideNoiseFiles
-                    ? `当前 ${diffFiles.length} 个改动均为测试/锁文件，点击上方按钮可取消隐藏。`
-                    : diffScope === 'turn'
-                      ? '该检查点本轮无新增文件改动。'
-                      : '当前 worktree 暂无未提交改动。'}
+                  {diffFiles.length > 0 && diffFileQuery.trim()
+                    ? `未找到匹配「${diffFileQuery.trim()}」的变更文件。`
+                    : diffFiles.length > 0 && hideNoiseFiles
+                      ? `当前 ${diffFiles.length} 个改动均为测试/锁文件，点击上方按钮可取消隐藏。`
+                      : diffScope === 'turn'
+                        ? '该检查点本轮无新增文件改动。'
+                        : '当前 worktree 暂无未提交改动。'}
                 </div>
               ) : (
                 <>
@@ -2386,18 +2519,19 @@ export function RightInspectorDock({
               <div style={{ padding: 10, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)', display: 'grid', gap: 8 }}>
                 <strong style={{ fontSize: 12, color: 'var(--ink)' }}>交叉审查与规范同步</strong>
                 <div style={{ display: 'flex', gap: 6 }}>
-                  <select
-                    className="cc-input"
+                  <StudioSelect
+                    ariaLabel="选择交叉审查执行器"
                     style={{ height: 30, flex: 1, fontSize: 12 }}
                     value={crossReviewHarness}
-                    onChange={(e) => setCrossReviewHarness(e.target.value as HarnessKind)}
-                  >
-                    <option value="droid">Droid 审查</option>
-                    <option value="claude">Claude 审查</option>
-                    <option value="codex">Codex 审查</option>
-                    <option value="antigravity">Antigravity 审查</option>
-                    <option value="dsh">DSH 审查</option>
-                  </select>
+                    onChange={(val) => setCrossReviewHarness(val as HarnessKind)}
+                    options={[
+                      { value: 'droid', label: 'Droid 审查' },
+                      { value: 'claude', label: 'Claude 审查' },
+                      { value: 'codex', label: 'Codex 审查' },
+                      { value: 'antigravity', label: 'Antigravity 审查' },
+                      { value: 'dsh', label: 'DSH 审查' },
+                    ]}
+                  />
                   <Button
                     type="button"
                     size="sm"
@@ -2447,7 +2581,7 @@ export function RightInspectorDock({
                   <Button
                     type="button"
                     size="sm"
-                    variant="ghost"
+                    variant="default"
                     disabled={artBusy}
                     onClick={async () => {
                       setArtBusy(true);
@@ -2628,10 +2762,18 @@ export function RightInspectorDock({
               {target.kind === 'task' ? (
                 <div style={{ display: 'grid', gap: 4, fontSize: 12 }}>
                   <div><span style={{ color: 'var(--dim)' }}>任务 ID：</span><span className="mono">{target.task.id}</span></div>
-                  <div><span style={{ color: 'var(--dim)' }}>执行器：</span><span className="mono">{target.task.harness} / {target.task.model} ({target.task.effort})</span></div>
+                  <div>
+                    <span style={{ color: 'var(--dim)' }}>执行器：</span>
+                    <span className="mono">{target.task.harness} / {target.task.model}</span>
+                    {target.task.effort ? (
+                      <span style={{ color: 'var(--dim)' }}>
+                        {' · '}{EFFORT_LABELS[target.task.effort] ?? target.task.effort}
+                      </span>
+                    ) : null}
+                  </div>
                   <div><span style={{ color: 'var(--dim)' }}>分支：</span><span className="mono">{target.task.branchName || '(排队中)'} → {target.task.baseBranch}</span></div>
-                  <div><span style={{ color: 'var(--dim)' }}>模式：</span><span className="mono">{target.task.mode}</span></div>
-                  <div><span style={{ color: 'var(--dim)' }}>权限档位：</span><span className="mono">{target.task.permissionLevel}</span></div>
+                  <div><span style={{ color: 'var(--dim)' }}>模式：</span><span>{INSPECTOR_MODE_LABELS[target.task.mode] ?? target.task.mode}</span></div>
+                  <div><span style={{ color: 'var(--dim)' }}>权限档位：</span><span>{INSPECTOR_PERMISSION_LABELS[target.task.permissionLevel] ?? target.task.permissionLevel}</span></div>
                   <div><span style={{ color: 'var(--dim)' }}>工作目录：</span><span className="mono" style={{ wordBreak: 'break-all' }}>{target.task.worktreePath || target.project?.repoPath || '-'}</span></div>
                   <div style={{ marginTop: 6 }}>
                     <a
@@ -2676,9 +2818,12 @@ export function RightInspectorDock({
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
                   {(targetHost.clis ?? [])
                     .filter((c) => c.installed)
-                    .map((cli) => (
+                    .map((cli) => {
+                      const shortVer = formatCliVersionShort(cli.version);
+                      return (
                       <span
                         key={cli.kind}
+                        title={cli.version || undefined}
                         style={{
                           display: 'inline-flex',
                           alignItems: 'center',
@@ -2688,12 +2833,18 @@ export function RightInspectorDock({
                           background: 'var(--well)',
                           border: '1px solid var(--hair)',
                           fontSize: 11,
+                          maxWidth: '100%',
                         }}
                       >
                         <HarnessBadge kind={cli.kind} />
-                        <span className="mono" style={{ color: 'var(--dim)' }}>{cli.version || ''}</span>
+                        {shortVer && (
+                          <span className="mono" style={{ color: 'var(--dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {shortVer}
+                          </span>
+                        )}
                       </span>
-                    ))}
+                      );
+                    })}
                 </div>
               </div>
             )}

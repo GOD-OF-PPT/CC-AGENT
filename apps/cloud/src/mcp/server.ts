@@ -12,6 +12,7 @@ import {
 } from '@cc-agent/protocol';
 import { and, asc, desc, eq, gt, inArray } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
+import type { AutomationMode, AutomationScheduler } from '../automations/routes.js';
 import type { ImageCapabilityService } from '../capabilities/image.js';
 import { evaluateSwitchPreflight } from '../context/preflight.js';
 import type { ContextService } from '../context/service.js';
@@ -349,6 +350,69 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       properties: { taskId: { type: 'string' }, summary: { type: 'string' } },
     },
   },
+  {
+    name: 'create_schedule',
+    description:
+      '在 CC-AGENT 云端注册全局持久化定时器、单次延时唤醒或 24h+ 长任务防停守护（落盘 Postgres，跨对话回合、跨 CLI 空闲进程回收、跨服务重启持续生效；凡涉及跨回合定时巡检、N 分钟后自唤醒复查或长任务防停，必须使用此工具，切勿使用随子进程销毁的本地内存 schedule 或 shell sleep）。支持 wake_task（到点唤醒目标/当前会话，prompt 支持 {{TASK_SNAPSHOT:<taskId>}} 实时快照宏）、watchdog_task（防停守护目标会话，停在 review 时自动续跑直至输出 [WATCHDOG_DONE]）、task（定时新建独立任务）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string',
+          enum: ['wake_task', 'watchdog_task', 'task'],
+          description: 'wake_task（默认）：到点唤醒已有会话；watchdog_task：防停守护已有会话；task：到点新建独立任务。',
+        },
+        targetTaskId: {
+          type: 'string',
+          description: '目标会话 ID（wake_task/watchdog_task 默认取当前会话 taskId）。',
+        },
+        projectId: { type: 'string', description: 'mode=task 时的目标项目 ID。' },
+        name: { type: 'string', description: '定时器名称。' },
+        cronExpr: {
+          type: 'string',
+          description: '标准 5 段 Cron 表达式（如 */30 * * * *、0 9 * * *）或 @once。',
+        },
+        delaySeconds: {
+          type: 'integer',
+          description: '一次性延时秒数（如 600 表示 10 分钟后触发一次并自动销毁）。',
+        },
+        runAt: {
+          type: 'string',
+          description: '一次性触发 ISO 时间戳（如 2026-12-19T10:00:00+08:00）。',
+        },
+        maxRuns: { type: 'integer', description: '最大触发次数（达到后自动停用）。' },
+        timezone: { type: 'string', description: 'IANA 时区，默认 Asia/Shanghai。' },
+        prompt: {
+          type: 'string',
+          description: '触发时下发给目标会话的指令（可嵌入 {{TASK_SNAPSHOT:<taskId>}} 获取实时数据库快照）。',
+        },
+        offlinePolicy: { type: 'string', enum: ['queue', 'skip'] },
+      },
+    },
+  },
+  {
+    name: 'list_schedules',
+    description: '查询 CC-AGENT 云端全局持久化定时器、防停守护及近期触发记录。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetTaskId: { type: 'string', description: '按目标会话 ID 筛选。' },
+        projectId: { type: 'string', description: '按项目 ID 筛选。' },
+      },
+    },
+  },
+  {
+    name: 'delete_schedule',
+    description: '删除 CC-AGENT 云端全局持久化定时器或关闭指定任务的防停守护。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scheduleId: { type: 'string', description: '定时器 ID（auto_...）。' },
+        targetTaskId: { type: 'string', description: '按目标会话 ID 删除对应模式的定时器。' },
+        mode: { type: 'string', enum: ['wake_task', 'watchdog_task', 'task'] },
+      },
+    },
+  },
 ];
 
 export interface McpOrchestrationDeps {
@@ -361,6 +425,7 @@ export interface McpOrchestrationDeps {
   teamService: TeamService;
   pushService: PushService;
   externalService?: ExternalSessionService;
+  automationScheduler?: AutomationScheduler;
 }
 
 export class McpOrchestrationService {
@@ -826,21 +891,19 @@ export class McpOrchestrationService {
           ? await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1)
           : [];
         const callerHostId = ctx.hostId || parentTask?.hostId;
-        if (callerHostId && targetTask.hostId !== callerHostId) {
-          throw new Error('Target task belongs to a different host');
-        }
+        const sameHost = !callerHostId || targetTask.hostId === callerHostId;
 
         let desiredHarness = (
           typeof args.harness === 'string' && args.harness.trim() ? args.harness.trim() : ''
         ) as HarnessKind | '';
-        if (!desiredHarness && args.autoAlignHarness !== false && parentTask) {
+        if (!desiredHarness && sameHost && args.autoAlignHarness !== false && parentTask) {
           const sw = await this.isParentCrossHarnessSwitched(parentTask);
           if (sw.switched && targetTask.harness !== parentTask.harness) {
             desiredHarness = parentTask.harness as HarnessKind;
           }
         }
         const effectiveHarness = (desiredHarness || targetTask.harness) as HarnessKind;
-        const alignWithParent = Boolean(parentTask && parentTask.harness === effectiveHarness);
+        const alignWithParent = Boolean(sameHost && parentTask && parentTask.harness === effectiveHarness);
         const desiredModel =
           typeof args.model === 'string' && args.model.trim()
             ? args.model.trim()
@@ -1040,6 +1103,125 @@ export class McpOrchestrationService {
           return this.supervisorHandler.handleTool(toolName, args, ctx);
         }
         return this.handleSupervisorActionFallback(toolName, args, ctx);
+      }
+
+      case 'create_schedule': {
+        if (!this.deps.automationScheduler) {
+          throw new Error('AutomationScheduler is not configured on this server');
+        }
+        const rawMode = typeof args.mode === 'string' ? args.mode.trim() : 'wake_task';
+        const mode: AutomationMode =
+          rawMode === 'watchdog_task' || rawMode === 'task' || rawMode === 'workflow'
+            ? rawMode
+            : 'wake_task';
+        const targetTaskId =
+          (typeof args.targetTaskId === 'string' && args.targetTaskId.trim()) ||
+          effectiveTaskId ||
+          null;
+        const created = await this.deps.automationScheduler.createSchedule({
+          mode,
+          targetTaskId: mode === 'task' ? null : targetTaskId,
+          projectId: typeof args.projectId === 'string' ? args.projectId.trim() : undefined,
+          name: typeof args.name === 'string' ? args.name.trim() : undefined,
+          cronExpr: typeof args.cronExpr === 'string' ? args.cronExpr.trim() : undefined,
+          delaySeconds: typeof args.delaySeconds === 'number' ? args.delaySeconds : undefined,
+          runAt: typeof args.runAt === 'string' ? args.runAt.trim() : undefined,
+          maxRuns: typeof args.maxRuns === 'number' ? args.maxRuns : undefined,
+          timezone: typeof args.timezone === 'string' ? args.timezone.trim() : 'Asia/Shanghai',
+          prompt: typeof args.prompt === 'string' ? args.prompt : '',
+          offlinePolicy:
+            args.offlinePolicy === 'queue' || args.offlinePolicy === 'skip'
+              ? args.offlinePolicy
+              : undefined,
+          actor,
+        });
+        return {
+          ok: true,
+          schedule: {
+            id: created.id,
+            name: created.name,
+            mode: created.mode,
+            targetTaskId: created.targetTaskId,
+            projectId: created.projectId,
+            cronExpr: created.cronExpr,
+            timezone: created.timezone,
+            runAt: created.runAt instanceof Date ? created.runAt.toISOString() : created.runAt,
+            maxRuns: created.maxRuns,
+            runCount: created.runCount,
+            enabled: created.enabled,
+          },
+        };
+      }
+
+      case 'list_schedules': {
+        if (!this.deps.automationScheduler) {
+          throw new Error('AutomationScheduler is not configured on this server');
+        }
+        const argTarget = typeof args.targetTaskId === 'string' ? args.targetTaskId.trim() : '';
+        const argProject = typeof args.projectId === 'string' ? args.projectId.trim() : '';
+        let filterTarget: string | undefined = argTarget || undefined;
+        let filterProject: string | undefined = argProject || undefined;
+        if (!filterTarget && !filterProject && effectiveTaskId) {
+          const [cur] = await db
+            .select({ id: tasks.id, projectId: tasks.projectId })
+            .from(tasks)
+            .where(eq(tasks.id, effectiveTaskId))
+            .limit(1);
+          if (cur) {
+            filterProject = cur.projectId;
+          } else {
+            filterTarget = effectiveTaskId;
+          }
+        }
+        const listed = await this.deps.automationScheduler.listSchedules({
+          targetTaskId: filterTarget,
+          projectId: filterProject,
+        });
+        return {
+          items: listed.items.map((a) => ({
+            id: a.id,
+            name: a.name,
+            mode: a.mode,
+            targetTaskId: a.targetTaskId,
+            projectId: a.projectId,
+            cronExpr: a.cronExpr,
+            timezone: a.timezone,
+            runAt: a.runAt instanceof Date ? a.runAt.toISOString() : a.runAt,
+            maxRuns: a.maxRuns,
+            runCount: a.runCount,
+            enabled: a.enabled,
+            lastRunAt: a.lastRunAt instanceof Date ? a.lastRunAt.toISOString() : a.lastRunAt,
+          })),
+          recentRuns: listed.recentRuns.slice(0, 20).map((r) => ({
+            id: r.id,
+            automationId: r.automationId,
+            taskId: r.taskId,
+            status: r.status,
+            note: r.note,
+            triggeredAt: r.triggeredAt instanceof Date ? r.triggeredAt.toISOString() : r.triggeredAt,
+          })),
+        };
+      }
+
+      case 'delete_schedule': {
+        if (!this.deps.automationScheduler) {
+          throw new Error('AutomationScheduler is not configured on this server');
+        }
+        const scheduleId = typeof args.scheduleId === 'string' ? args.scheduleId.trim() : undefined;
+        const targetTaskId =
+          (typeof args.targetTaskId === 'string' && args.targetTaskId.trim()) ||
+          (!scheduleId ? effectiveTaskId ?? undefined : undefined);
+        const rawMode = typeof args.mode === 'string' ? args.mode.trim() : undefined;
+        const mode: AutomationMode | undefined =
+          rawMode === 'wake_task' || rawMode === 'watchdog_task' || rawMode === 'task' || rawMode === 'workflow'
+            ? rawMode
+            : undefined;
+        return this.deps.automationScheduler.deleteSchedule({
+          scheduleId,
+          targetTaskId,
+          mode,
+          actor,
+        });
       }
 
       default:

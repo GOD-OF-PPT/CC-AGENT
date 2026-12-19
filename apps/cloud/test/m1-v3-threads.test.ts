@@ -230,13 +230,15 @@ describe('M1 v3 Unified Thread Lifecycle, Seamless Resume & WS Probe', () => {
     expect(pinned.data.pinnedAt).toBeTruthy();
     expect(pinned.data.pinOrder).toBe(1);
 
-    // Settle thread
+    // Settle thread (must NOT artificially bump updatedAt)
+    await new Promise((r) => setTimeout(r, 20));
     const settled = await apiJson<{ lifecycleState: string; updatedAt: string }>(
       `/api/tasks/${created.data.id}/lifecycle`,
       { method: 'PATCH', body: { lifecycleState: 'settled' } },
     );
     expect(settled.status).toBe(200);
     expect(settled.data.lifecycleState).toBe('settled');
+    expect(settled.data.updatedAt).toBe(created.data.updatedAt);
     const updatedBeforeVisit = settled.data.updatedAt;
 
     // markVisited must NOT bump updatedAt
@@ -254,11 +256,34 @@ describe('M1 v3 Unified Thread Lifecycle, Seamless Resume & WS Probe', () => {
     const syncRes = await apiJson('/api/external-sessions/sync', { method: 'POST', body: { hostId } });
     expect(syncRes.status).toBe(200);
 
-    const extList = await apiJson<{ items: Array<{ id: string; externalId: string; title: string }> }>(
-      `/api/external-sessions?hostId=${hostId}`,
-    );
+    const extList = await apiJson<{
+      items: Array<{ id: string; externalId: string; title: string; lifecycleState?: string }>;
+    }>(`/api/external-sessions?hostId=${hostId}`);
     const ext = extList.data.items.find((x) => x.externalId === 'ext-v3-clean-1')!;
     expect(ext).toBeDefined();
+    expect(ext.lifecycleState).toBe('active');
+
+    // Archive external session on server and verify persistence across re-sync
+    const extSettled = await apiJson<{ ok: boolean; lifecycleState: string }>(
+      `/api/external-sessions/${ext.id}/lifecycle`,
+      { method: 'PATCH', body: { lifecycleState: 'settled' } },
+    );
+    expect(extSettled.status).toBe(200);
+    expect(extSettled.data.lifecycleState).toBe('settled');
+
+    const extListAfterSettle = await apiJson<{
+      items: Array<{ id: string; externalId: string; lifecycleState?: string }>;
+    }>(`/api/external-sessions?hostId=${hostId}`);
+    expect(
+      extListAfterSettle.data.items.find((x) => x.externalId === 'ext-v3-clean-1')?.lifecycleState,
+    ).toBe('settled');
+
+    const extRestored = await apiJson<{ ok: boolean; lifecycleState: string }>(
+      `/api/external-sessions/${ext.id}/lifecycle`,
+      { method: 'PATCH', body: { lifecycleState: 'active' } },
+    );
+    expect(extRestored.status).toBe(200);
+    expect(extRestored.data.lifecycleState).toBe('active');
 
     const first = await apiJson<{ taskId: string; externalThreadId: string }>(
       `/api/external-sessions/${ext.id}/takeover`,

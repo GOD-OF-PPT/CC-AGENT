@@ -37,6 +37,8 @@ export function LoginPage({
   const [passkeyResponse, setPasskeyResponse] = useState<unknown>(null);
   const [passkeyLabel, setPasskeyLabel] = useState('Primary Passkey');
   const [totpCode, setTotpCode] = useState('');
+  const [secretCopied, setSecretCopied] = useState(false);
+  const [recoveryCopied, setRecoveryCopied] = useState(false);
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [pendingUser, setPendingUser] = useState<AuthUser | null>(null);
 
@@ -164,17 +166,24 @@ export function LoginPage({
             ))}
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 14 }}>
             <Button
               type="button"
-              onClick={() => void copyTextToClipboard(recoveryCodes.join('\n'))}
+              style={{ flexShrink: 0 }}
+              onClick={async () => {
+                const ok = await copyTextToClipboard(recoveryCodes.join('\n'));
+                if (ok) {
+                  setRecoveryCopied(true);
+                  window.setTimeout(() => setRecoveryCopied(false), 1800);
+                }
+              }}
             >
-              <CopyIcon size={14} /> 复制全部
+              <CopyIcon size={14} /> {recoveryCopied ? '已复制' : '复制全部'}
             </Button>
             <Button
               type="button"
               variant="primary"
-              block
+              style={{ flex: 1 }}
               onClick={() => onAuthenticated(pendingUser)}
             >
               已保存，进入工作台
@@ -272,7 +281,22 @@ export function LoginPage({
           ) : (
             <form onSubmit={handleBootstrapComplete} style={{ display: 'grid', gap: 12 }}>
               <div className="cc-field">
-                <span className="cc-label">1. 在验证器（1Password / Apple 密码 / Google Auth）添加 TOTP 密钥</span>
+                <div className="cc-label" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <span>1. 在验证器（1Password / Apple 密码 / Google Auth）添加 TOTP 密钥</span>
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={async () => {
+                      const ok = await copyTextToClipboard(bootstrapData.totpSecret);
+                      if (ok) {
+                        setSecretCopied(true);
+                        window.setTimeout(() => setSecretCopied(false), 1800);
+                      }
+                    }}
+                  >
+                    <CopyIcon size={12} /> {secretCopied ? '已复制' : '复制密钥'}
+                  </button>
+                </div>
                 <div className="cc-code-block">{bootstrapData.totpSecret}</div>
               </div>
 

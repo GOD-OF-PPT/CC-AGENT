@@ -424,7 +424,9 @@ function isMissingResumeSessionError(errMsg: string): boolean {
     low.includes('session not found') ||
     low.includes('unknown session') ||
     low.includes('no such session') ||
-    low.includes('thread not found')
+    low.includes('thread not found') ||
+    low.includes('conversation not found') ||
+    /session\/(?:load|resume)[^\n]*(?:not found|does not exist)/i.test(errMsg)
   );
 }
 
@@ -1412,6 +1414,8 @@ export class SessionService {
       collaborationMode?: 'plan' | 'default';
       bridgeMcpNames?: string[];
       bridgeSkillSlugs?: string[];
+      /** Optional richer dialogue history (e.g. from external takeover transcript) for missing-session hydration fallback. */
+      fallbackHistoryMessages?: Array<{ role: 'user' | 'assistant'; text: string }>;
     } = {},
   ): Promise<SessionRow> {
     if (!task.worktreePath) {
@@ -1621,19 +1625,37 @@ export class SessionService {
           if (isForkTimeout) {
             await this.markOrphanCodexForkRolloutsTakenOver(task).catch(() => {});
           }
-          const fallbackWirePrompt = await this.buildCodexLockedThreadFallbackPrompt(
+          const fallbackWirePrompt = await this.buildFallbackHydrationPrompt(
             task,
             effectiveResumeThreadId,
             sessionId,
             prompt || '',
+            {
+              reason: 'codex_locked',
+              harness,
+              extraHistoryMessages: opts.fallbackHistoryMessages,
+            },
           );
           effectiveResumeThreadId = undefined;
           resp = await requestSessionStart(effectiveModel, undefined, fallbackWirePrompt);
         } else if (effectiveResumeThreadId && isMissingResumeSessionError(errMsg)) {
-          // Turn-1 upstream failure (e.g. 503) may leave an ACP/CLI session ID unpersisted on disk;
-          // start a fresh session cleanly so "Retry last message" succeeds seamlessly.
+          // Session ID may live in an isolated local store (e.g. Antigravity Desktop/IDE
+          // `~/.gemini/antigravity/` vs headless `agy` CLI `~/.gemini/antigravity-cli/`) or
+          // have never been persisted after a Turn-1 upstream 503. Start a fresh session and
+          // seamlessly hydrate prior imported/live dialogue context so memory is never lost.
+          const fallbackWirePrompt = await this.buildFallbackHydrationPrompt(
+            task,
+            effectiveResumeThreadId,
+            sessionId,
+            prompt || '',
+            {
+              reason: 'missing_session',
+              harness,
+              extraHistoryMessages: opts.fallbackHistoryMessages,
+            },
+          );
           effectiveResumeThreadId = undefined;
-          resp = await requestSessionStart(effectiveModel, undefined, prompt || undefined);
+          resp = await requestSessionStart(effectiveModel, undefined, fallbackWirePrompt || undefined);
         } else {
           const fallback =
             harness === 'droid' ? pickFallbackDroidModelFromError(effectiveModel, errMsg) : null;
@@ -1676,6 +1698,7 @@ export class SessionService {
 
       if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role)) {
         const nextTaskStatus = prompt ? 'running' : 'review';
+        const reactivateSettled = nextTaskStatus === 'running' && task.lifecycleState === 'settled';
         await this.db
           .update(tasks)
           .set({
@@ -1685,6 +1708,7 @@ export class SessionService {
             effort,
             permissionLevel,
             ...(opts.collaborationMode ? { collaborationMode: opts.collaborationMode } : {}),
+            ...(reactivateSettled ? { lifecycleState: 'active' } : {}),
             stagedSwitchJson: null,
             status: nextTaskStatus,
             updatedAt: new Date(),
@@ -1695,6 +1719,7 @@ export class SessionService {
             taskId: task.id,
             sessionId,
             status: nextTaskStatus,
+            ...(reactivateSettled ? { lifecycleState: 'active' } : {}),
             harness,
             channelId,
             model: effectiveModel,
@@ -1855,12 +1880,21 @@ export class SessionService {
       .update(sessions)
       .set({ status: 'running' })
       .where(eq(sessions.id, latest.id));
+    const reactivateSettled = task.lifecycleState === 'settled';
     await this.db
       .update(tasks)
-      .set({ status: 'running', updatedAt: new Date() })
+      .set({
+        status: 'running',
+        ...(reactivateSettled ? { lifecycleState: 'active' } : {}),
+        updatedAt: new Date(),
+      })
       .where(eq(tasks.id, task.id));
     this.hub.broadcastToClients(
-      createWSFrame('task.updated', { taskId: task.id, status: 'running' }),
+      createWSFrame('task.updated', {
+        taskId: task.id,
+        status: 'running',
+        ...(reactivateSettled ? { lifecycleState: 'active' } : {}),
+      }),
     );
 
     await recordAudit(this.db, {
@@ -4724,11 +4758,16 @@ export class SessionService {
     return forked;
   }
 
-  private async buildCodexLockedThreadFallbackPrompt(
+  private async buildFallbackHydrationPrompt(
     task: TaskRow,
-    lockedThreadId: string,
+    originalThreadId: string,
     currentSessionId: string,
     userPrompt: string,
+    opts: {
+      reason: 'codex_locked' | 'missing_session';
+      harness: HarnessKind;
+      extraHistoryMessages?: Array<{ role: 'user' | 'assistant'; text: string }>;
+    },
   ): Promise<string> {
     const turns: Array<{ role: 'User' | 'Assistant'; text: string }> = [];
     const stripInlineImages = (raw: string) =>
@@ -4739,16 +4778,21 @@ export class SessionService {
     const ref = (task.sourceRefJson ?? {}) as {
       importedMessages?: Array<{ role?: string; text?: string }>;
     };
-    if (Array.isArray(ref.importedMessages)) {
-      for (const m of ref.importedMessages) {
-        if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
-        const clean = stripInlineImages(typeof m.text === 'string' ? m.text : '');
-        if (!clean) continue;
-        turns.push({
-          role: m.role === 'user' ? 'User' : 'Assistant',
-          text: clean.length > 3000 ? `${clean.slice(0, 3000)}…` : clean,
-        });
-      }
+    const seedMessages =
+      Array.isArray(opts.extraHistoryMessages) && opts.extraHistoryMessages.length > 0
+        ? opts.extraHistoryMessages
+        : Array.isArray(ref.importedMessages)
+          ? ref.importedMessages
+          : [];
+
+    for (const m of seedMessages) {
+      if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+      const clean = stripInlineImages(typeof m.text === 'string' ? m.text : '');
+      if (!clean) continue;
+      turns.push({
+        role: m.role === 'user' ? 'User' : 'Assistant',
+        text: clean.length > 3000 ? `${clean.slice(0, 3000)}…` : clean,
+      });
     }
 
     const priorEvents = await this.db
@@ -4799,16 +4843,28 @@ export class SessionService {
     selected.reverse();
 
     const cleanRequest = userPrompt.trim();
-    if (selected.length === 0) {
-      return cleanRequest || '请继续执行当前工作区任务。';
+    const isOnlyDuplicateTurn1UserPrompt =
+      opts.reason === 'missing_session' &&
+      selected.length === 1 &&
+      selected[0]?.role === 'User' &&
+      selected[0]?.text === cleanRequest;
+    if (selected.length === 0 || isOnlyDuplicateTurn1UserPrompt) {
+      return opts.reason === 'codex_locked'
+        ? cleanRequest || '请继续执行当前工作区任务。'
+        : cleanRequest;
     }
 
+    const titleLine = task.title?.trim() ? `原会话标题：${task.title.trim()}\n\n` : '';
     const historyText = selected.map((t) => `[${t.role}]:\n${t.text}`).join('\n\n');
+    const header =
+      opts.reason === 'codex_locked'
+        ? `[系统上下文承接：原 Codex 线程 ${originalThreadId} 当前正被本机另一客户端占用写入锁，已在同一工作目录自动派生新线程继续对话。以下是原会话的上下文记录，请直接无缝承接并响应用户的最新请求，无需提及线程派生。]`
+        : `[系统上下文承接：原 ${opts.harness} 本地会话 ${originalThreadId} 无法由当前 CLI 进程直接原生恢复（如桌面端/IDE 与 headless CLI 本地存储隔离，或原线程尚未落盘），已在同一工作目录自动开启新线程并注入历史上下文。请直接无缝承接以下上下文并响应用户的最新请求，无需提及线程切换。]`;
     return [
-      `[系统上下文承接：原 Codex 线程 ${lockedThreadId} 当前正被本机另一客户端占用写入锁，已在同一工作目录自动派生新线程继续对话。以下是原会话的上下文记录，请直接无缝承接并响应用户的最新请求，无需提及线程派生。]`,
+      header,
       '',
       '<prior_conversation>',
-      historyText,
+      `${titleLine}${historyText}`,
       '</prior_conversation>',
       '',
       '<current_user_request>',

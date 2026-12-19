@@ -224,6 +224,7 @@ export function useTimelineFollow(params: {
     let touchStartX: number | null = null;
     let touchStartY: number | null = null;
     const onWheel = (e: WheelEvent) => {
+      if (el.scrollHeight - el.clientHeight <= 12) return;
       if (e.deltaY < -2 && !isInnerScrollableHandlingGesture(e.target, el, e.deltaX, -e.deltaY)) {
         detachFollow();
       }
@@ -234,6 +235,7 @@ export function useTimelineFollow(params: {
       touchStartY = t?.clientY ?? null;
     };
     const onTouchMove = (e: TouchEvent) => {
+      if (el.scrollHeight - el.clientHeight <= 12) return;
       if (touchStartY === null || touchStartX === null) return;
       const t = e.touches[0];
       if (!t) return;
@@ -290,6 +292,12 @@ export function useTimelineFollow(params: {
     const inner = innerRef.current;
     const scrollEl = scrollRef.current;
     const onViewportResize = () => {
+      if (scrollEl && !followingRef.current && scrollEl.scrollHeight - scrollEl.clientHeight <= 12) {
+        followingRef.current = true;
+        setIsFollowing(true);
+        setUnreadCount(0);
+        setFirstUnreadBlockId(null);
+      }
       if (followingRef.current && !suspendFollowRef?.current) {
         scrollToBottomNow();
       }

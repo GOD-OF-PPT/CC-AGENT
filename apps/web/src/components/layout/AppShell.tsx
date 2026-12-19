@@ -29,7 +29,9 @@ import {
   ChevronDownIcon,
   ClockIcon,
   CloseIcon,
+  CommandIcon,
   ContrastIcon,
+  FolderIcon,
   KanbanIcon,
   MenuIcon,
   MoonIcon,
@@ -98,9 +100,11 @@ interface AppShellProps {
   onRestartThread?: (item: UnifiedSessionItem) => void | Promise<void>;
   onDiscoverProjects?: () => void;
   onProjectCreated?: (project: ProjectItem) => void;
-  onOpenNewTask: () => void;
+  onOpenAddProject?: (hostId?: string | null) => void;
+  onOpenNewTask: (projectId?: string | null) => void;
   onOpenSettings: (tab?: 'hosts' | 'models' | 'quotas' | 'security' | 'appearance') => void;
   onOpenJumpPalette: () => void;
+  onOpenShortcutsHelp?: () => void;
   onOpenSecondaryView: (view: 'board' | 'automations' | 'workflows') => void;
   onProbeWs?: () => void;
   onProbeOrReconnect: () => void;
@@ -140,9 +144,11 @@ export function AppShell({
   onRestartThread,
   onDiscoverProjects,
   onProjectCreated,
+  onOpenAddProject,
   onOpenNewTask,
   onOpenSettings,
   onOpenJumpPalette,
+  onOpenShortcutsHelp,
   onOpenSecondaryView,
   onProbeWs,
   onProbeOrReconnect,
@@ -206,12 +212,13 @@ export function AppShell({
     return () => window.clearInterval(timer);
   }, []);
 
-  // Global Cmd/Ctrl+B toggles left thread sidebar
+  // Global Cmd/Ctrl+B toggles left thread sidebar (works even while focused in Composer textarea, matching T3 Code / Codex Desktop)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
-        const tag = document.activeElement?.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+        if (document.querySelector('[role="dialog"]')) return;
+        const active = document.activeElement instanceof Element ? document.activeElement : null;
+        if (active?.closest('.xterm, [contenteditable="true"], [contenteditable=""]')) return;
         e.preventDefault();
         toggleSidebar();
       }
@@ -457,7 +464,7 @@ export function AppShell({
             <span className="v4-brand-title">CC-AGENT</span>
             {isDharmaLightTheme(theme, themePreset) && (
               <span className="dharma-brand-subtitle">
-                {themePreset === 'song_zen' ? '宋韵禅院 · 水墨素笺' : '敦煌金泥 · 梵境写经'}
+                {themePreset === 'song_zen' ? '宋韵禅院 · 素笺' : '敦煌金泥 · 写经'}
               </span>
             )}
           </span>
@@ -550,6 +557,7 @@ export function AppShell({
                           className={`v3-header-popover-row ${isCur ? 'active' : ''}`}
                           onClick={() => {
                             onSelectHost(h.id);
+                            setHostFilterId((prev) => (prev ? h.id : prev));
                             setHostMenuOpen(false);
                           }}
                         >
@@ -637,6 +645,19 @@ export function AppShell({
               </div>
             )}
           </div>
+          {isMobileViewport && (
+            <button
+              type="button"
+              className="v5-user-avatar-btn"
+              onClick={() => {
+                closeMobileSidebarIfOpen();
+                setLogoutConfirmOpen(true);
+              }}
+              aria-label="退出登录"
+            >
+              {userInitial}
+            </button>
+          )}
           <button
             type="button"
             className="v4-rail-icon-btn"
@@ -652,7 +673,7 @@ export function AppShell({
     </div>
   );
 
-  const renderThemePickerTrigger = (iconSize = 15, extraCls = '') =>
+  const renderThemePickerTrigger = (iconSize = 15, extraCls = '', microLabel?: string) =>
     (onSelectThemePreset || onToggleThemePreset) && (
       <div className="v4-rail-theme-picker" ref={themeMenuRef}>
         <button
@@ -671,6 +692,7 @@ export function AppShell({
           aria-label="切换视觉主题风格"
         >
           <ContrastIcon size={iconSize} />
+          {microLabel && <span className="cc-dock-micro-label">{microLabel}</span>}
         </button>
         {themeMenuOpen && onSelectThemePreset && (
           <div
@@ -729,7 +751,7 @@ export function AppShell({
 
   const sidebarFooterSlot = (
     <div className="v4-rail-footer v5-icon-footer">
-      {pendingApprovalCount > 0 && (
+      {pendingApprovalCount > 0 && !isMobileViewport && (
         <button
           type="button"
           className="v4-approval-banner"
@@ -767,7 +789,7 @@ export function AppShell({
       )}
 
       {isMobileViewport ? (
-        /* Mobile 48px 5-Icon Dock: Kanban · Workflow · Automations · Theme · Settings */
+        /* Mobile 5-Item Labeled Dock: Kanban · Workflow · Automations · Theme · Settings (exact 5 children) */
         <div className="v5-mobile-icon-dock" role="toolbar" aria-label="快捷导航">
           <button
             type="button"
@@ -778,7 +800,8 @@ export function AppShell({
             }}
             aria-label="任务看板"
           >
-            <KanbanIcon size={18} />
+            <KanbanIcon size={17} />
+            <span className="cc-dock-micro-label">看板</span>
           </button>
           <button
             type="button"
@@ -789,7 +812,8 @@ export function AppShell({
             }}
             aria-label="多步骤工作流"
           >
-            <WorkflowIcon size={18} />
+            <WorkflowIcon size={17} />
+            <span className="cc-dock-micro-label">工作流</span>
           </button>
           <button
             type="button"
@@ -800,9 +824,10 @@ export function AppShell({
             }}
             aria-label="定时自动化与用量"
           >
-            <ClockIcon size={18} />
+            <ClockIcon size={17} />
+            <span className="cc-dock-micro-label">自动化</span>
           </button>
-          {renderThemePickerTrigger(18, 'v5-dock-icon-btn')}
+          {renderThemePickerTrigger(17, 'v5-dock-icon-btn', '风格')}
           <button
             type="button"
             className="v5-dock-icon-btn"
@@ -812,79 +837,99 @@ export function AppShell({
             }}
             aria-label="设置"
           >
-            <SettingsIcon size={18} />
+            <SettingsIcon size={17} />
+            <span className="cc-dock-micro-label">设置</span>
           </button>
         </div>
       ) : (
-        /* Desktop 1-Row Pure-Icon Footer Bar */
-        <div className="v5-desktop-rail-footer" role="toolbar" aria-label="工作台工具栏">
-          <div className="v5-rail-foot-group">
+        /* Desktop 2-Tier Rail Footer: Secondary Workspaces Row + System Controls Row */
+        <div className="v5-desktop-rail-footer cc-layered-rail-footer" role="toolbar" aria-label="工作台工具栏">
+          <div className="cc-rail-views-grid">
             <button
               type="button"
-              className="v4-rail-icon-btn"
+              className="cc-rail-view-btn"
               onClick={() => onOpenSecondaryView('board')}
               data-tip="任务看板"
               aria-label="任务看板"
             >
-              <KanbanIcon size={14} />
+              <KanbanIcon size={13} />
+              <span>看板</span>
             </button>
             <button
               type="button"
-              className="v4-rail-icon-btn"
+              className="cc-rail-view-btn"
               onClick={() => onOpenSecondaryView('workflows')}
               data-tip="工作流"
               aria-label="工作流"
             >
-              <WorkflowIcon size={14} />
+              <WorkflowIcon size={13} />
+              <span>工作流</span>
             </button>
             <button
               type="button"
-              className="v4-rail-icon-btn"
+              className="cc-rail-view-btn"
               onClick={() => onOpenSecondaryView('automations')}
               data-tip="自动化与用量"
               aria-label="自动化与用量"
             >
-              <ClockIcon size={14} />
+              <ClockIcon size={13} />
+              <span>自动化</span>
             </button>
           </div>
-          <div className="v5-rail-foot-group">
-            {renderThemePickerTrigger(14)}
+          <div className="cc-rail-sys-bar">
             <button
               type="button"
-              className="v4-rail-icon-btn"
-              onClick={onToggleTheme}
-              data-tip={
-                theme === 'dark'
-                  ? `切换${themePresetDef.lightLabel}`
-                  : `切换${themePresetDef.darkLabel}`
-              }
-              aria-label={
-                theme === 'dark'
-                  ? `切换${themePresetDef.lightLabel}`
-                  : `切换${themePresetDef.darkLabel}`
-              }
-            >
-              {theme === 'dark' ? <SunIcon size={14} /> : <MoonIcon size={14} />}
-            </button>
-            <button
-              type="button"
-              className="v4-rail-icon-btn"
+              className="cc-rail-settings-btn"
               onClick={() => onOpenSettings('hosts')}
-              data-tip="设置"
+              data-tip="打开设置"
               data-kbd="⌘,"
               aria-label="设置"
             >
-              <SettingsIcon size={14} />
+              <SettingsIcon size={13} />
+              <span>设置</span>
+              <span className="v3-kbd">⌘,</span>
             </button>
-            <button
-              type="button"
-              className="v5-user-avatar-btn"
-              onClick={() => setLogoutConfirmOpen(true)}
-              data-tip={`${user.displayName || user.username} · 点击退出登录`}
-              aria-label="退出登录"
-            >
-              {userInitial}
-            </button>
+            <div className="v5-rail-foot-group">
+              {onOpenShortcutsHelp && (
+                <button
+                  type="button"
+                  className="v4-rail-icon-btn"
+                  onClick={onOpenShortcutsHelp}
+                  data-tip="快捷键与触发器"
+                  data-kbd="⌘/"
+                  aria-label="快捷键速查表"
+                >
+                  <CommandIcon size={14} />
+                </button>
+              )}
+              {renderThemePickerTrigger(14)}
+              <button
+                type="button"
+                className="v4-rail-icon-btn"
+                onClick={onToggleTheme}
+                data-tip={
+                  theme === 'dark'
+                    ? `切换${themePresetDef.lightLabel}`
+                    : `切换${themePresetDef.darkLabel}`
+                }
+                aria-label={
+                  theme === 'dark'
+                    ? `切换${themePresetDef.lightLabel}`
+                    : `切换${themePresetDef.darkLabel}`
+                }
+              >
+                {theme === 'dark' ? <SunIcon size={14} /> : <MoonIcon size={14} />}
+              </button>
+              <button
+                type="button"
+                className="v5-user-avatar-btn"
+                onClick={() => setLogoutConfirmOpen(true)}
+                data-tip={`${user.displayName || user.username} · 点击退出登录`}
+                aria-label="退出登录"
+              >
+                {userInitial}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -962,10 +1007,21 @@ export function AppShell({
                 className="v4-rail-icon-btn is-accent"
                 data-tip="新建会话"
                 aria-label="新建会话"
-                onClick={onOpenNewTask}
+                onClick={() => onOpenNewTask()}
               >
                 <NewChatIcon size={15} />
               </button>
+              {onOpenAddProject && (
+                <button
+                  type="button"
+                  className="v4-rail-icon-btn"
+                  data-tip="新建项目"
+                  aria-label="新建项目"
+                  onClick={() => onOpenAddProject(selectedHostId)}
+                >
+                  <FolderIcon size={15} />
+                </button>
+              )}
               <button
                 type="button"
                 className="v4-rail-icon-btn v4-rail-jump-quick"
@@ -1008,6 +1064,28 @@ export function AppShell({
               >
                 <WorkflowIcon size={15} />
               </button>
+              <button
+                type="button"
+                className="v4-rail-icon-btn"
+                data-tip="自动化与用量"
+                aria-label="自动化与用量"
+                onClick={() => onOpenSecondaryView('automations')}
+              >
+                <ClockIcon size={15} />
+              </button>
+              {onOpenShortcutsHelp && (
+                <button
+                  type="button"
+                  className="v4-rail-icon-btn"
+                  data-tip="快捷键与触发器"
+                  data-kbd="⌘/"
+                  aria-label="快捷键速查表"
+                  onClick={onOpenShortcutsHelp}
+                >
+                  <CommandIcon size={15} />
+                </button>
+              )}
+              {renderThemePickerTrigger(15)}
               <button
                 type="button"
                 className="v4-rail-icon-btn"
@@ -1060,7 +1138,10 @@ export function AppShell({
           hosts={hosts}
           currentHost={currentHost}
           hostFilterId={hostFilterId}
-          onChangeHostFilter={setHostFilterId}
+          onChangeHostFilter={(nextHostId) => {
+            setHostFilterId(nextHostId);
+            if (nextHostId) onSelectHost(nextHostId);
+          }}
           projects={projects}
           unifiedSessions={unifiedSessions}
           worktreeProgressByTask={worktreeProgressByTask}
@@ -1077,9 +1158,17 @@ export function AppShell({
           onRestartThread={onRestartThread}
           onDiscoverProjects={onDiscoverProjects}
           onProjectCreated={onProjectCreated}
-          onOpenNewTask={() => {
+          onOpenAddProject={
+            onOpenAddProject
+              ? (hid) => {
+                  closeMobileSidebarIfOpen();
+                  onOpenAddProject(hid);
+                }
+              : undefined
+          }
+          onOpenNewTask={(pid) => {
             closeMobileSidebarIfOpen();
-            onOpenNewTask();
+            onOpenNewTask(pid);
           }}
           onOpenJumpPalette={() => {
             closeMobileSidebarIfOpen();

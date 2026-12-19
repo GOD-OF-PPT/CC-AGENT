@@ -4,7 +4,7 @@ import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FolderIcon, PlayIcon, RefreshIcon, TerminalIcon } from '../../components/ui/icons';
-import { Badge, Banner, Button, StatusDot } from '../../components/ui/primitives';
+import { Badge, Banner, Button, StatusDot, StudioSelect } from '../../components/ui/primitives';
 import { useConfirmArm } from '../../components/ui/ConfirmArm';
 import type { HostItem } from '../../lib/api';
 import {
@@ -70,6 +70,16 @@ const QUICK_COMMANDS: ReadonlyArray<{ label: string; cmd: string }> = [
   { label: 'git diff --stat', cmd: 'git diff --stat' },
   { label: 'pnpm test', cmd: 'pnpm test' },
 ];
+
+function safeFit(addon: FitAddon | null, el: HTMLElement | null): boolean {
+  if (!addon || !el || el.clientWidth <= 0 || el.clientHeight <= 0) return false;
+  try {
+    addon.fit();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function TerminalView({
   ws,
@@ -161,9 +171,7 @@ export function TerminalView({
       setOpenedCwd(desiredCwd ?? null);
       setStatusNote(null);
 
-      if (containerRef.current && containerRef.current.clientWidth > 0 && containerRef.current.clientHeight > 0) {
-        fitRef.current?.fit();
-      }
+      safeFit(fitRef.current, containerRef.current);
       const cols = Math.max(40, termRef.current?.cols ?? 100);
       const rows = Math.max(12, termRef.current?.rows ?? 28);
       termRef.current?.reset();
@@ -203,104 +211,130 @@ export function TerminalView({
   }, [pendingCommand, ptyState, openNewPty, onConsumePendingCommand]);
 
   // Initialize xterm cleanly ONLY when theme or selected host ID changes (never on host metrics!)
+  // Defer open() by 1 animation frame so React StrictMode double-mount cancels before xterm's
+  // internal Viewport setTimeout(() => syncScrollArea()) can fire against a disposed RenderService.
   useEffect(() => {
-    if (!containerRef.current) return;
-    const term = new Terminal({
-      cursorBlink: true,
-      fontSize: 12,
-      fontFamily:
-        "'Geist Mono', ui-monospace, 'SFMono-Regular', 'SF Mono', 'Cascadia Code', Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei UI', monospace",
-      theme:
-        themePreset === 'monochrome'
-          ? theme === 'light'
-            ? {
-                background: '#f7f7f8',
-                foreground: '#0a0a0a',
-                cursor: '#0a0a0a',
-                selectionBackground: 'rgba(10, 10, 10, 0.14)',
-              }
-            : {
-                background: '#0a0a0a',
-                foreground: '#e4e4e7',
-                cursor: '#fafafa',
-                selectionBackground: 'rgba(250, 250, 250, 0.18)',
-              }
-          : theme === 'light'
-            ? {
-                background: '#eae2cc',
-                foreground: '#1e1915',
-                cursor: '#b83b2b',
-                selectionBackground: 'rgba(184, 59, 43, 0.20)',
-              }
-            : {
-                background: '#0b0d12',
-                foreground: '#dcdad5',
-                cursor: '#6e7bf2',
-                selectionBackground: 'rgba(110, 123, 242, 0.28)',
-              },
-    });
-    const fitAddon = new FitAddon();
-    term.loadAddon(fitAddon);
-    term.open(containerRef.current);
-    if (containerRef.current.clientWidth > 0 && containerRef.current.clientHeight > 0) {
-      fitAddon.fit();
-    }
+    let disposed = false;
+    let term: Terminal | null = null;
+    let fitAddon: FitAddon | null = null;
+    let dataDisposable: { dispose(): void } | null = null;
+    let resizeObs: ResizeObserver | null = null;
+    let fitRafId: number | null = null;
+    let onVisualViewportChange: (() => void) | null = null;
 
-    termRef.current = term;
-    fitRef.current = fitAddon;
-
-    const dataDisposable = term.onData((data) => {
-      const curWs = wsRef.current;
-      const curHost = targetHostRef.current;
-      if (!curWs || !activePtyIdRef.current || !curHost) return;
-      const bytes = new TextEncoder().encode(data);
-      curWs.send(
-        createWSFrame('pty.input', {
-          ptyId: activePtyIdRef.current,
-          hostId: curHost.id,
-          dataBase64: bytesToBase64(bytes),
-        }),
-      );
-    });
-
-    const syncFit = () => {
+    const mountRafId = window.requestAnimationFrame(() => {
+      if (disposed || !containerRef.current) return;
       const el = containerRef.current;
-      if (!el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
-      try {
-        fitAddon.fit();
-      } catch {
-        return;
-      }
-      const curWs = wsRef.current;
-      const curHost = targetHostRef.current;
-      if (curWs && activePtyIdRef.current && curHost) {
+      el.innerHTML = '';
+
+      const nextTerm = new Terminal({
+        cursorBlink: true,
+        fontSize: 12,
+        fontFamily:
+          "'Geist Mono', ui-monospace, 'SFMono-Regular', 'SF Mono', 'Cascadia Code', Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei UI', monospace",
+        theme:
+          themePreset === 'monochrome'
+            ? theme === 'light'
+              ? {
+                  background: '#f7f7f8',
+                  foreground: '#0a0a0a',
+                  cursor: '#0a0a0a',
+                  selectionBackground: 'rgba(10, 10, 10, 0.14)',
+                }
+              : {
+                  background: '#0a0a0a',
+                  foreground: '#e4e4e7',
+                  cursor: '#fafafa',
+                  selectionBackground: 'rgba(250, 250, 250, 0.18)',
+                }
+            : theme === 'light'
+              ? {
+                  background: '#eae2cc',
+                  foreground: '#1e1915',
+                  cursor: '#b83b2b',
+                  selectionBackground: 'rgba(184, 59, 43, 0.20)',
+                }
+              : {
+                  background: '#0b0d12',
+                  foreground: '#dcdad5',
+                  cursor: '#6e7bf2',
+                  selectionBackground: 'rgba(110, 123, 242, 0.28)',
+                },
+      });
+      const nextFit = new FitAddon();
+      nextTerm.loadAddon(nextFit);
+      nextTerm.open(el);
+      safeFit(nextFit, el);
+
+      term = nextTerm;
+      fitAddon = nextFit;
+      termRef.current = nextTerm;
+      fitRef.current = nextFit;
+
+      dataDisposable = nextTerm.onData((data) => {
+        const curWs = wsRef.current;
+        const curHost = targetHostRef.current;
+        if (!curWs || !activePtyIdRef.current || !curHost) return;
+        const bytes = new TextEncoder().encode(data);
         curWs.send(
-          createWSFrame('pty.resize', {
+          createWSFrame('pty.input', {
             ptyId: activePtyIdRef.current,
             hostId: curHost.id,
-            cols: term.cols,
-            rows: term.rows,
+            dataBase64: bytesToBase64(bytes),
           }),
         );
-      }
-    };
+      });
 
-    const resizeObs = new ResizeObserver(syncFit);
-    resizeObs.observe(containerRef.current);
+      const syncFit = () => {
+        if (disposed || !safeFit(fitAddon, containerRef.current) || !term) return;
+        const curWs = wsRef.current;
+        const curHost = targetHostRef.current;
+        if (curWs && activePtyIdRef.current && curHost) {
+          curWs.send(
+            createWSFrame('pty.resize', {
+              ptyId: activePtyIdRef.current,
+              hostId: curHost.id,
+              cols: term.cols,
+              rows: term.rows,
+            }),
+          );
+        }
+      };
 
-    const onVisualViewportChange = () => {
-      syncFit();
-      term.scrollToBottom();
-    };
-    window.addEventListener(VISUAL_VIEWPORT_EVENT, onVisualViewportChange);
+      fitRafId = window.requestAnimationFrame(() => syncFit());
+      resizeObs = new ResizeObserver(syncFit);
+      resizeObs.observe(el);
+
+      onVisualViewportChange = () => {
+        syncFit();
+        term?.scrollToBottom();
+      };
+      window.addEventListener(VISUAL_VIEWPORT_EVENT, onVisualViewportChange);
+    });
 
     return () => {
-      window.removeEventListener(VISUAL_VIEWPORT_EVENT, onVisualViewportChange);
-      dataDisposable.dispose();
-      resizeObs.disconnect();
-      term.dispose();
-      termRef.current = null;
-      fitRef.current = null;
+      disposed = true;
+      window.cancelAnimationFrame(mountRafId);
+      if (fitRafId !== null) window.cancelAnimationFrame(fitRafId);
+      if (onVisualViewportChange) {
+        window.removeEventListener(VISUAL_VIEWPORT_EVENT, onVisualViewportChange);
+      }
+      dataDisposable?.dispose();
+      resizeObs?.disconnect();
+      const dyingTerm = term;
+      if (termRef.current === dyingTerm) termRef.current = null;
+      if (fitRef.current === fitAddon) fitRef.current = null;
+      if (dyingTerm) {
+        // Defer dispose() by one macrotask so xterm's internal Viewport setTimeout(syncScrollArea)
+        // completes before _renderer is torn down.
+        window.setTimeout(() => {
+          try {
+            dyingTerm.dispose();
+          } catch {
+            // ignore teardown races
+          }
+        }, 0);
+      }
     };
   }, [theme, themePreset, targetHostId]);
 
@@ -402,23 +436,18 @@ export function TerminalView({
       <div className="v3-terminal-header">
         <div className="v3-terminal-header-left">
           <TerminalIcon size={14} />
-          <select
-            className="cc-inline-select"
+          <StudioSelect
+            variant="inline"
             style={{ maxWidth: 165 }}
             value={targetHost?.id ?? ''}
-            onChange={(e) => onSelectHost(e.target.value)}
-            aria-label="选择目标宿主机"
-          >
-            {activeHosts.length === 0 ? (
-              <option value="">暂无已配对主机</option>
-            ) : (
-              activeHosts.map((h) => (
-                <option key={h.id} value={h.id}>
-                  {h.name} ({h.os})
-                </option>
-              ))
-            )}
-          </select>
+            onChange={onSelectHost}
+            ariaLabel="选择目标宿主机"
+            placeholder="暂无已配对主机"
+            options={activeHosts.map((h) => ({
+              value: h.id,
+              label: `${h.name} (${h.os})`,
+            }))}
+          />
           <Badge tone={ptyState === 'open' ? 'green' : 'default'}>
             <StatusDot status={ptyState === 'open' ? 'online' : 'offline'} />
             {ptyState === 'open' ? '已连接' : '未连接'}

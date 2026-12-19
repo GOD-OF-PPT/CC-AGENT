@@ -610,10 +610,15 @@
 }
 
 .dharma-muyu-root.is-lifted {
-  right: calc(14px - var(--dharma-drag-x, 0px));
+  right: calc(8px - var(--dharma-drag-x, 0px));
   bottom: calc(var(--dharma-composer-h, 124px) - 5px - var(--dharma-drag-y, 0px));
-  transform: scale(0.84);
+  transform: scale(0.74);
   transform-origin: bottom right;
+}
+
+.cc-center-pane:has([data-security-surface='true']) .dharma-muyu-root.is-lifted:not(.is-reader-open) {
+  opacity: 0;
+  pointer-events: none !important;
 }
 
 .dharma-muyu-root.is-lifted.is-collapsed {
@@ -1631,8 +1636,8 @@
 
   .dharma-chapter-seal {
     position: relative;
-    min-height: 24px;
-    padding: 2px 9px !important;
+    min-height: 32px;
+    padding: 4px 10px !important;
     font-size: 10.5px;
     display: inline-flex;
     align-items: center;

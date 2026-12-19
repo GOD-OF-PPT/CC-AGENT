@@ -42,6 +42,7 @@ export interface CreateTaskInput {
   asyncStart?: boolean;
   autoSwitchEnabled?: boolean;
   safeReturnEnabled?: boolean;
+  watchdogEnabled?: boolean;
   imageBudgetLimit?: number | null;
   parentTaskId?: string | null;
   role?: string | null;
@@ -297,6 +298,7 @@ export class TaskService {
         queuedOffline: !hostOnline,
         autoSwitchEnabled: Boolean(input.autoSwitchEnabled),
         safeReturnEnabled: Boolean(input.safeReturnEnabled),
+        watchdogEnabled: Boolean(input.watchdogEnabled),
         imageBudgetLimit: input.imageBudgetLimit ?? null,
         parentTaskId: input.parentTaskId ?? null,
         role: effectiveRole,

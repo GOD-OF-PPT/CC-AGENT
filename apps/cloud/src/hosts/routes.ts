@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { createWSFrame, type HarnessKind, type WorktreeFilesCommand } from '@cc-agent/protocol';
 import { asc, desc, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -6,8 +7,7 @@ import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp, sha256Hex } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
-import { hostEvents, hosts, pairingCodes } from '../db/schema.js';
-import type { HarnessKind } from '@cc-agent/protocol';
+import { hostEvents, hosts, pairingCodes, projects } from '../db/schema.js';
 import type { SessionService } from '../sessions/service.js';
 import type { HostHub } from './hub.js';
 
@@ -354,6 +354,217 @@ export function createHostRoutes(
       const code = (err as { status?: number }).status;
       const status = code === 409 ? 409 : code === 503 ? 503 : 502;
       return c.json({ error: (err as Error).message }, status);
+    }
+  });
+
+  router.get('/:id/dirs', async (c) => {
+    const hostId = c.req.param('id');
+    const [host] = await db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    if (!host || host.revokedAt) {
+      return c.json({ error: 'Host not found' }, 404);
+    }
+
+    const isWin = host.os.toLowerCase().includes('win');
+    const normalizePath = (raw: string): string => {
+      const trimmed = raw.trim();
+      if (!trimmed) return '';
+      if (isWin) {
+        const slashed = trimmed.replace(/\\+/g, '/').replace(/\/{2,}/g, '/');
+        if (/^[a-zA-Z]:\/?$/.test(slashed)) return `${slashed[0]!.toUpperCase()}:/`;
+        return slashed.replace(/\/+$/, '');
+      }
+      const collapsed = trimmed.replace(/\/{2,}/g, '/');
+      return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
+    };
+    const compareKey = (raw: string): string => {
+      const n = normalizePath(raw);
+      return isWin ? n.toLowerCase() : n;
+    };
+    const parentOf = (normalized: string): string | null => {
+      if (!normalized) return null;
+      if (isWin) {
+        if (/^[a-zA-Z]:\/?$/.test(normalized)) return null;
+        const idx = normalized.lastIndexOf('/');
+        if (idx <= 0) return null;
+        const p = normalized.slice(0, idx);
+        return /^[a-zA-Z]:$/.test(p) ? `${p}/` : p;
+      }
+      if (normalized === '/') return null;
+      const idx = normalized.lastIndexOf('/');
+      if (idx < 0) return null;
+      return idx === 0 ? '/' : normalized.slice(0, idx);
+    };
+    const basenameOf = (normalized: string): string => {
+      const stripped = normalized.replace(/\/+$/, '');
+      const idx = stripped.lastIndexOf('/');
+      return idx >= 0 ? stripped.slice(idx + 1) : stripped;
+    };
+    const joinChild = (base: string, child: string): string =>
+      base.endsWith('/') ? `${base}${child}` : `${base}/${child}`;
+
+    const hostProjects = await db
+      .select()
+      .from(projects)
+      .where(eq(projects.hostId, hostId))
+      .orderBy(desc(projects.createdAt));
+    const realProjects = hostProjects.filter((p) => !p.id.startsWith('proj_chat_'));
+    const registeredByPath = new Map<string, { id: string; name: string }>();
+    for (const p of realProjects) {
+      registeredByPath.set(compareKey(p.repoPath), { id: p.id, name: p.name });
+    }
+
+    const quickRoots: Array<{ label: string; path: string }> = [];
+    const seenRoots = new Set<string>();
+    const pushRoot = (label: string, rawPath?: string | null) => {
+      if (!rawPath) return;
+      const norm = normalizePath(rawPath);
+      if (!norm) return;
+      const key = compareKey(norm);
+      if (seenRoots.has(key)) return;
+      seenRoots.add(key);
+      quickRoots.push({ label, path: norm });
+    };
+
+    if (host.cloneRoot?.trim()) {
+      pushRoot('托管根目录', host.cloneRoot);
+    }
+    for (const p of realProjects) {
+      const parent = parentOf(normalizePath(p.repoPath));
+      if (parent) {
+        pushRoot(basenameOf(parent) || parent, parent);
+      }
+      if (quickRoots.length >= 5) break;
+    }
+    if (isWin) {
+      for (const p of realProjects) {
+        const m = normalizePath(p.repoPath).match(/^([a-zA-Z]:)/);
+        if (m?.[1]) pushRoot(`${m[1].toUpperCase()}/`, `${m[1].toUpperCase()}/`);
+      }
+      pushRoot('C:/', 'C:/');
+    } else if (host.os.toLowerCase().includes('darwin')) {
+      pushRoot('/Users', '/Users');
+    } else {
+      pushRoot('/home', '/home');
+    }
+
+    const requestedRaw = c.req.query('path')?.trim() || '';
+    const currentPath = requestedRaw
+      ? normalizePath(requestedRaw)
+      : quickRoots[0]?.path || (isWin ? 'C:/' : '/Users');
+    const parentPath = parentOf(currentPath);
+
+    if (!hub.isHostOnline(hostId)) {
+      return c.json(
+        {
+          error: '宿主机当前离线，无法浏览本机目录（仍可手动输入路径登记）',
+          hostId: host.id,
+          hostName: host.name,
+          os: host.os,
+          currentPath,
+          parentPath,
+          quickRoots,
+          entries: [],
+        },
+        409,
+      );
+    }
+
+    const MARKER_LABELS: Record<string, string> = {
+      'package.json': 'Node',
+      'pnpm-workspace.yaml': 'Monorepo',
+      'go.mod': 'Go',
+      'cargo.toml': 'Rust',
+      'pyproject.toml': 'Python',
+      'requirements.txt': 'Python',
+      'pom.xml': 'Java',
+      'build.gradle': 'Gradle',
+      'composer.json': 'PHP',
+      'gemfile': 'Ruby',
+      'dockerfile': 'Docker',
+    };
+
+    try {
+      const files = await hub.requestHost<Array<{ path: string; isDir: boolean; size: number }>>(
+        hostId,
+        createWSFrame<WorktreeFilesCommand>('git.worktree.files', {
+          worktreePath: currentPath,
+        }),
+        15_000,
+      );
+      const list = Array.isArray(files) ? files : [];
+      const childDirs = new Map<string, { name: string; markers: Set<string> }>();
+      const currentMarkers = new Set<string>();
+
+      for (const item of list) {
+        const cleanRel = String(item.path ?? '').replace(/\\+/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!cleanRel) continue;
+        const slashIdx = cleanRel.indexOf('/');
+        if (slashIdx < 0) {
+          if (item.isDir) {
+            if (!childDirs.has(cleanRel)) {
+              childDirs.set(cleanRel, { name: cleanRel, markers: new Set() });
+            }
+          } else {
+            const label = MARKER_LABELS[cleanRel.toLowerCase()];
+            if (label) currentMarkers.add(label);
+          }
+        } else {
+          const topDir = cleanRel.slice(0, slashIdx);
+          const rest = cleanRel.slice(slashIdx + 1);
+          if (!rest.includes('/') && !item.isDir) {
+            const label = MARKER_LABELS[rest.toLowerCase()];
+            if (label && childDirs.has(topDir)) {
+              childDirs.get(topDir)!.markers.add(label);
+            }
+          }
+        }
+      }
+
+      const entries = Array.from(childDirs.values())
+        .map((d) => {
+          const fullPath = joinChild(currentPath, d.name);
+          const reg = registeredByPath.get(compareKey(fullPath));
+          return {
+            name: d.name,
+            path: fullPath,
+            hidden: d.name.startsWith('.'),
+            alreadyRegistered: Boolean(reg),
+            ...(reg ? { projectId: reg.id, registeredName: reg.name } : {}),
+            markers: Array.from(d.markers).slice(0, 3),
+          };
+        })
+        .sort((a, b) => {
+          if (a.hidden !== b.hidden) return a.hidden ? 1 : -1;
+          if (a.alreadyRegistered !== b.alreadyRegistered) return a.alreadyRegistered ? -1 : 1;
+          return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+        });
+
+      const curReg = registeredByPath.get(compareKey(currentPath));
+      return c.json({
+        hostId: host.id,
+        hostName: host.name,
+        os: host.os,
+        currentPath,
+        parentPath,
+        currentRegisteredProjectId: curReg?.id ?? null,
+        currentMarkers: Array.from(currentMarkers).slice(0, 4),
+        quickRoots,
+        entries,
+      });
+    } catch (err) {
+      return c.json(
+        {
+          error: (err as Error).message || '无法读取该目录',
+          hostId: host.id,
+          hostName: host.name,
+          os: host.os,
+          currentPath,
+          parentPath,
+          quickRoots,
+          entries: [],
+        },
+        400,
+      );
     }
   });
 

@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
+import type { AutomationScheduler } from '../automations/routes.js';
 import type { AppDb } from '../db/index.js';
 import {
   approvals,
@@ -81,6 +82,7 @@ const patchTaskSettingsSchema = z.object({
   permissionLevel: z.enum(PERMISSION_LEVELS).optional(),
   autoSwitchEnabled: z.boolean().optional(),
   safeReturnEnabled: z.boolean().optional(),
+  watchdogEnabled: z.boolean().optional(),
   imageBudgetLimit: z.number().int().min(1).nullable().optional(),
   parentTaskId: z.string().max(80).nullable().optional(),
   role: z.enum(['orchestrator', 'designer', 'implementer', 'reviewer', 'supervisor']).nullable().optional(),
@@ -165,6 +167,7 @@ const createTaskSchema = z.object({
   asyncStart: z.boolean().optional(),
   autoSwitchEnabled: z.boolean().optional(),
   safeReturnEnabled: z.boolean().optional(),
+  watchdogEnabled: z.boolean().optional(),
   imageBudgetLimit: z.number().int().min(1).nullable().optional(),
   parentTaskId: z.string().max(80).nullable().optional(),
   role: z.enum(['orchestrator', 'designer', 'implementer', 'reviewer', 'supervisor']).nullable().optional(),
@@ -172,6 +175,13 @@ const createTaskSchema = z.object({
   approveSetupHash: z.string().max(128).optional(),
   skipSetupScript: z.boolean().optional(),
   collaborationMode: z.enum(['plan', 'default']).optional(),
+});
+
+const patchWatchdogSchema = z.object({
+  enabled: z.boolean(),
+  prompt: z.string().max(20_000).optional(),
+  cronExpr: z.string().max(80).optional(),
+  reviveNow: z.boolean().optional(),
 });
 
 const reorderSchema = z.object({
@@ -257,6 +267,7 @@ function formatTask(t: TaskRow) {
     prNumber: t.prNumber,
     autoSwitchEnabled: t.autoSwitchEnabled,
     safeReturnEnabled: t.safeReturnEnabled,
+    watchdogEnabled: Boolean(t.watchdogEnabled),
     originalHarness: t.originalHarness,
     originalChannelId: t.originalChannelId ?? null,
     originalModel: t.originalModel,
@@ -325,6 +336,7 @@ export function createTaskRoutes(
   mcpService?: McpOrchestrationService,
   supervisorEngine?: SupervisorEngine,
   externalService?: ExternalSessionService,
+  automationScheduler?: AutomationScheduler,
 ): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
   if (mcpService) {
@@ -376,6 +388,19 @@ export function createTaskRoutes(
         ip: getClientIp(c),
         userAgent: c.req.header('user-agent'),
       });
+      if (parsed.data.watchdogEnabled && automationScheduler) {
+        await automationScheduler
+          .syncTaskWatchdog(task.id, {
+            enabled: true,
+            reviveIfStopped: false,
+            actor: auth.user.username,
+            ip: getClientIp(c),
+            userAgent: c.req.header('user-agent'),
+          })
+          .catch(() => {});
+        const [refreshed] = await db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+        return c.json(formatTask(refreshed ?? { ...task, watchdogEnabled: true }), 201);
+      }
       return c.json(formatTask(task), 201);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
@@ -595,7 +620,9 @@ export function createTaskRoutes(
 
     if (parsed.data.lifecycleState !== undefined) {
       updates.lifecycleState = parsed.data.lifecycleState;
-      updates.updatedAt = new Date();
+      if (parsed.data.lifecycleState === 'active') {
+        updates.updatedAt = new Date();
+      }
       shouldNotify = true;
     }
     if (parsed.data.pinned !== undefined) {
@@ -619,8 +646,21 @@ export function createTaskRoutes(
     }
 
     if (parsed.data.lifecycleState === 'settled' && sessionService) {
+      if (task.status === 'running') {
+        await sessionService.interruptTask(task, c.get('auth').user.username).catch(() => {});
+      }
       void sessionService
         .releaseTaskSession(task, c.get('auth').user.username, 'task_settled', getClientIp(c), c.req.header('user-agent'))
+        .catch(() => {});
+    }
+    if (parsed.data.lifecycleState === 'settled' && automationScheduler && task.watchdogEnabled) {
+      await automationScheduler
+        .syncTaskWatchdog(id, {
+          enabled: false,
+          actor: c.get('auth').user.username,
+          ip: getClientIp(c),
+          userAgent: c.req.header('user-agent'),
+        })
         .catch(() => {});
     }
 
@@ -634,6 +674,34 @@ export function createTaskRoutes(
     return c.json(formatTask(updated));
   });
 
+  router.patch('/:id/watchdog', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    if (!automationScheduler) {
+      return c.json({ error: 'AutomationScheduler is not configured' }, 503);
+    }
+    const parsed = patchWatchdogSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid watchdog payload', details: parsed.error.flatten() }, 400);
+    }
+    try {
+      const res = await automationScheduler.syncTaskWatchdog(id, {
+        enabled: parsed.data.enabled,
+        prompt: parsed.data.prompt,
+        cronExpr: parsed.data.cronExpr,
+        reviveIfStopped: parsed.data.reviveNow ?? parsed.data.enabled,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      const [updated] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+      return c.json({ ...res, task: updated ? formatTask(updated) : null });
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
   router.post('/:id/cancel', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
@@ -644,6 +712,17 @@ export function createTaskRoutes(
       .update(tasks)
       .set({ status: 'cancelled', queuedOffline: false, updatedAt: new Date() })
       .where(eq(tasks.id, id));
+
+    if (automationScheduler && task.watchdogEnabled) {
+      await automationScheduler
+        .syncTaskWatchdog(id, {
+          enabled: false,
+          actor: auth.user.username,
+          ip: getClientIp(c),
+          userAgent: c.req.header('user-agent'),
+        })
+        .catch(() => {});
+    }
 
     if (sessionService) {
       void sessionService

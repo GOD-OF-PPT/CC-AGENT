@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
-import { PlusIcon } from '../../components/ui/icons';
-import { Badge, Button, HarnessBadge } from '../../components/ui/primitives';
+import { FilterFunnelIcon, PlusIcon } from '../../components/ui/icons';
+import { Badge, Button, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
+import { useIsMobileTouch } from '../../lib/mobileTouch';
 import type { HostItem, ProjectItem, StandardRole, TaskItem } from '../../lib/api';
 import type { UnifiedSessionItem } from '../workbench/sessionGrouping';
 
@@ -48,14 +49,24 @@ export function KanbanBoardPage({
   onOpenExternal,
   onOpenNewTask,
 }: KanbanBoardPageProps) {
+  const isMobileTouch = useIsMobileTouch(640);
   const [projectFilter, setProjectFilter] = useState('');
   const [hostFilter, setHostFilter] = useState('');
   const [roleFilter, setRoleFilter] = useState('');
-  const [hideEmptyCols, setHideEmptyCols] = useState(true);
+  const [hideEmptyCols, setHideEmptyCols] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth <= 640 : false,
+  );
   const [includeLocalExternal, setIncludeLocalExternal] = useState(false);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const activeFilterCount =
+    (projectFilter ? 1 : 0) +
+    (hostFilter ? 1 : 0) +
+    (roleFilter ? 1 : 0) +
+    (includeLocalExternal ? 1 : 0);
 
   const filteredTasks = useMemo(() => {
     return tasks.filter((t) => {
+      if (t.lifecycleState === 'settled') return false;
       if (projectFilter && t.projectId !== projectFilter) return false;
       if (hostFilter && t.hostId !== hostFilter) return false;
       if (roleFilter && t.role !== roleFilter) return false;
@@ -66,6 +77,7 @@ export function KanbanBoardPage({
   const externalOnlyItems = useMemo(() => {
     return unifiedSessions.filter((u) => {
       if (u.kind !== 'external') return false;
+      if (u.lifecycleState === 'settled') return false;
       if (projectFilter && u.projectId !== projectFilter) return false;
       if (hostFilter && u.hostId !== hostFilter) return false;
       return true;
@@ -113,78 +125,104 @@ export function KanbanBoardPage({
   return (
     <div className="v4-kanban-shell">
       <div className="v4-kanban-topbar">
-        <div className="v4-kanban-heading">
-          <h1 className="v4-kanban-title">并行任务看板</h1>
-          <p className="v4-kanban-sub">
-            7 列全生命周期状态流转 · 每个托管任务独立 Git Worktree 并发运行
-          </p>
+        <div className="v4-kanban-head-row">
+          <div className="v4-kanban-heading">
+            <h1 className="v4-kanban-title">并行任务看板</h1>
+            {!isMobileTouch && (
+              <p className="v4-kanban-sub">
+                7 列全生命周期状态流转 · 每个托管任务独立 Git Worktree 并发运行
+              </p>
+            )}
+          </div>
+          {isMobileTouch && (
+            <div className="v4-kanban-mob-actions">
+              <button
+                type="button"
+                className={`v5-mob-icon-btn cc-kanban-filter-toggle ${mobileFiltersOpen || activeFilterCount > 0 ? 'active' : ''}`}
+                aria-expanded={mobileFiltersOpen}
+                aria-label="筛选看板任务"
+                onClick={() => setMobileFiltersOpen((v) => !v)}
+              >
+                <FilterFunnelIcon size={16} />
+                {activeFilterCount > 0 && (
+                  <span className="cc-icon-badge-dot mono">{activeFilterCount}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                className="v5-mob-icon-btn cc-kanban-add-icon"
+                aria-label="新建任务"
+                onClick={onOpenNewTask}
+              >
+                <PlusIcon size={17} />
+              </button>
+            </div>
+          )}
         </div>
-        <div className="v4-kanban-filters">
-          <select
-            aria-label="按项目筛选"
-            className="cc-input v4-kanban-select"
-            value={projectFilter}
-            onChange={(e) => setProjectFilter(e.target.value)}
-          >
-            <option value="">全部项目</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="按主机筛选"
-            className="cc-input v4-kanban-select"
-            value={hostFilter}
-            onChange={(e) => setHostFilter(e.target.value)}
-          >
-            <option value="">全部主机</option>
-            {hosts
-              .filter((h) => !h.revokedAt)
-              .map((h) => (
-                <option key={h.id} value={h.id}>
-                  {h.name}
-                </option>
-              ))}
-          </select>
-          <select
-            aria-label="按角色筛选"
-            className="cc-input v4-kanban-select"
-            value={roleFilter}
-            onChange={(e) => setRoleFilter(e.target.value)}
-          >
-            <option value="">全部角色</option>
-            {(Object.keys(ROLE_META) as StandardRole[]).map((rk) => (
-              <option key={rk} value={rk}>
-                {ROLE_META[rk].label}
-              </option>
-            ))}
-          </select>
-          {externalOnlyItems.length > 0 && onOpenExternal && (
+        {(!isMobileTouch || mobileFiltersOpen) && (
+          <div className="v4-kanban-filters">
+            <StudioSelect
+              ariaLabel="按项目筛选"
+              className="v4-kanban-select"
+              value={projectFilter}
+              onChange={setProjectFilter}
+              options={[
+                { value: '', label: '全部项目' },
+                ...projects.map((p) => ({ value: p.id, label: p.name })),
+              ]}
+            />
+            <StudioSelect
+              ariaLabel="按主机筛选"
+              className="v4-kanban-select"
+              value={hostFilter}
+              onChange={setHostFilter}
+              options={[
+                { value: '', label: '全部主机' },
+                ...hosts
+                  .filter((h) => !h.revokedAt)
+                  .map((h) => ({ value: h.id, label: h.name })),
+              ]}
+            />
+            <StudioSelect
+              ariaLabel="按角色筛选"
+              className="v4-kanban-select"
+              value={roleFilter}
+              onChange={setRoleFilter}
+              options={[
+                { value: '', label: '全部角色' },
+                ...(Object.keys(ROLE_META) as StandardRole[]).map((rk) => ({
+                  value: rk,
+                  label: ROLE_META[rk].label,
+                })),
+              ]}
+            />
+            {externalOnlyItems.length > 0 && onOpenExternal && (
+              <button
+                type="button"
+                className={`v4-kanban-filter-chip ${includeLocalExternal ? 'active' : ''}`}
+                aria-pressed={includeLocalExternal}
+                title="在看板中一并显示宿主机未接管的本地 CLI 历史会话"
+                onClick={() => setIncludeLocalExternal((v) => !v)}
+              >
+                含本地会话 ({externalOnlyItems.length})
+              </button>
+            )}
             <button
               type="button"
-              className={`v4-kanban-filter-chip ${includeLocalExternal ? 'active' : ''}`}
-              aria-pressed={includeLocalExternal}
-              title="在看板中一并显示宿主机未接管的本地 CLI 历史会话"
-              onClick={() => setIncludeLocalExternal((v) => !v)}
+              className={`v4-kanban-filter-chip ${hideEmptyCols ? 'active' : ''}`}
+              aria-pressed={hideEmptyCols}
+              title="隐藏当前没有任务的空列"
+              onClick={() => setHideEmptyCols((v) => !v)}
             >
-              含本地会话 ({externalOnlyItems.length})
+              隐藏空列{hideEmptyCols && hiddenColCount > 0 ? ` (${hiddenColCount})` : ''}
             </button>
-          )}
-          <button
-            type="button"
-            className={`v4-kanban-filter-chip ${hideEmptyCols ? 'active' : ''}`}
-            aria-pressed={hideEmptyCols}
-            title="隐藏当前没有任务的空列"
-            onClick={() => setHideEmptyCols((v) => !v)}
-          >
-            隐藏空列{hideEmptyCols && hiddenColCount > 0 ? ` (${hiddenColCount})` : ''}
-          </button>
-          <Button type="button" variant="primary" size="sm" onClick={onOpenNewTask}>
-            <PlusIcon size={12} /> 新建任务
-          </Button>
-        </div>
+            {!isMobileTouch && (
+              <Button type="button" variant="primary" size="sm" onClick={onOpenNewTask}>
+                <PlusIcon size={12} /> 新建任务
+              </Button>
+            )}
+          </div>
+        )}
       </div>
 
       <div

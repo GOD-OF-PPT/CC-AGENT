@@ -172,8 +172,15 @@ export function resolveChannelModels(
 
 export function formatModelOptionLabel(entry: ModelCatalogEntry): string {
   const name = entry.displayName?.trim();
-  if (!name || name.toLowerCase() === entry.id.toLowerCase()) {
-    return `◎ ${entry.id}`;
+  const idLow = entry.id.toLowerCase();
+  const nameLow = name?.toLowerCase() ?? '';
+  if (
+    !name ||
+    nameLow === idLow ||
+    nameLow.startsWith(`${idLow} `) ||
+    nameLow.includes(`(${idLow})`)
+  ) {
+    return `◎ ${name || entry.id}`;
   }
   return `◎ ${name} (${entry.id})`;
 }
