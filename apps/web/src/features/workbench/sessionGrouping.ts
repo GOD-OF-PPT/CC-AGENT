@@ -273,12 +273,15 @@ export function buildUnifiedSessions(
     ) {
       continue;
     }
-    // Deduplicate against tasks via either explicit takenOverTaskId OR (hostId, harness, originExternalId)
-    if (ext.takenOverTaskId && taskIdSet.has(ext.takenOverTaskId)) {
-      continue;
-    }
-    if (resumedExtKeys.has(`${ext.hostId}::${ext.harness}::${ext.externalId}`)) {
-      continue;
+    // Deduplicate against tasks via either explicit takenOverTaskId OR (hostId, harness, originExternalId),
+    // UNLESS the original Desktop session diverged and continued receiving new messages after a CLI fork.
+    if (!ext.divergedAfterTakeover) {
+      if (ext.takenOverTaskId && taskIdSet.has(ext.takenOverTaskId)) {
+        continue;
+      }
+      if (resumedExtKeys.has(`${ext.hostId}::${ext.harness}::${ext.externalId}`)) {
+        continue;
+      }
     }
     const { project, isWorktree } = matchExternalToProject(ext, projects);
     const fallbackLabel = project?.name || pathBasename(ext.cwd) || '默认工作区';
@@ -299,7 +302,11 @@ export function buildUnifiedSessions(
       projectLabel: fallbackLabel,
       harness: ext.harness,
       title: customTitle || ext.title,
-      subtitle: isWorktree ? 'worktree · 本地续聊' : '本地续聊',
+      subtitle: ext.divergedAfterTakeover
+        ? '桌面会话 · 新进展'
+        : isWorktree
+          ? 'worktree · 本地续聊'
+          : '本地续聊',
       updatedAt: ext.updatedAt,
       status: 'external',
       lifecycleState:

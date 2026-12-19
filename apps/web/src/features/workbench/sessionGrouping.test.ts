@@ -537,4 +537,64 @@ describe('sessionGrouping unified Thread model & Jump Palette ranking', () => {
     const unified = buildUnifiedSessions([switchedTask], exts, PROJECTS);
     expect(unified.map((u) => u.id)).toEqual(['t-d1694dd2']);
   });
+
+  it('surfaces diverged Antigravity Desktop external sessions with dedicated subtitle even when previously taken over', () => {
+    const forkedTask: TaskItem = {
+      id: 't-c5b710ef',
+      projectId: 'prj_1',
+      hostId: 'h_1',
+      title: '移动端交互缺陷检查',
+      description: '',
+      status: 'completed',
+      mode: 'main_dir',
+      branchName: 'main',
+      worktreePath: 'E:\\githome\\CC-AGENT',
+      baseBranch: 'main',
+      harness: 'antigravity',
+      originalHarness: 'antigravity',
+      originKind: 'external_resumed',
+      originExternalId: 'c7cac69b-51b0-40c6-b9a4-0bb9431de0b8',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      permissionLevel: 'full_auto',
+      queueOrder: 0,
+      queuedOffline: false,
+      lifecycleState: 'active',
+      createdAt: '2026-12-19T00:17:36Z',
+      updatedAt: '2026-12-19T08:11:04Z',
+    };
+    const exts: ExternalSessionItem[] = [
+      {
+        id: 'ext_fde3bcd5414a',
+        hostId: 'h_1',
+        harness: 'antigravity',
+        externalId: 'c7cac69b-51b0-40c6-b9a4-0bb9431de0b8',
+        title: '移动端交互缺陷检查',
+        cwd: 'E:\\githome\\CC-AGENT',
+        updatedAt: '2026-12-19T15:16:35Z',
+        activeWriting: true,
+        takenOverTaskId: 't-c5b710ef',
+        divergedAfterTakeover: true,
+        syncedAt: '2026-12-19T15:16:35Z',
+      },
+      {
+        id: 'ext_cli_shadow',
+        hostId: 'h_1',
+        harness: 'antigravity',
+        externalId: '2ea5e04c-6010-442d-9927-01f1ddee4595',
+        title: '移动端交互缺陷检查',
+        cwd: 'E:\\githome\\CC-AGENT',
+        updatedAt: '2026-12-19T08:11:04Z',
+        activeWriting: false,
+        takenOverTaskId: 't-c5b710ef',
+        syncedAt: '2026-12-19T15:16:35Z',
+      },
+    ];
+    const unified = buildUnifiedSessions([forkedTask], exts, PROJECTS);
+    expect(unified.map((u) => u.id)).toEqual(['ext_fde3bcd5414a', 't-c5b710ef']);
+    const desktopRow = unified.find((u) => u.id === 'ext_fde3bcd5414a')!;
+    expect(desktopRow.kind).toBe('external');
+    expect(desktopRow.subtitle).toBe('桌面会话 · 新进展');
+    expect(desktopRow.activeWriting).toBe(true);
+  });
 });

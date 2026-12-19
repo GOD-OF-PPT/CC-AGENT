@@ -1818,6 +1818,7 @@ export interface ExternalSessionItem {
   activeWriting: boolean;
   lifecycleState?: 'active' | 'settled';
   takenOverTaskId?: string | null;
+  divergedAfterTakeover?: boolean;
   snippet?: string | null;
   detectedModel?: string | null;
   detectedEffort?: string | null;

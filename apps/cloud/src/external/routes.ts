@@ -282,6 +282,216 @@ function isConfirmedSubagentSummary(summary: Record<string, unknown>): boolean {
   return (ctx as Record<string, unknown>).isSubagent === true;
 }
 
+const DIVERGED_EXTERNAL_BYTE_MARGIN = 128;
+const DIVERGED_EXTERNAL_TIME_MARGIN_MS = 60_000;
+
+export function isAntigravityBrainTranscriptPath(filePath: string | null | undefined): boolean {
+  if (!filePath || typeof filePath !== 'string') return false;
+  const norm = filePath.replace(/\\/g, '/').toLowerCase();
+  return (
+    norm.includes('/.gemini/antigravity/brain/') &&
+    (norm.endsWith('/transcript.jsonl') || norm.endsWith('/transcript_full.jsonl'))
+  );
+}
+
+export interface DivergedExternalDesktopInput {
+  harness: string;
+  externalId: string;
+  filePath?: string | null;
+  activeWriting: boolean;
+  updatedAtExt: Date | string | null | undefined;
+  lastFileSize?: number | null;
+  taskSourceRefJson?: Record<string, unknown> | null;
+  taskCreatedAt?: Date | string | null;
+  taskSessionExternalThreadIds?: Iterable<string> | null;
+}
+
+/**
+ * Antigravity Desktop conversations live in `~/.gemini/antigravity/brain/<id>/.../transcript.jsonl`,
+ * whereas CC-AGENT's `antigravity-cli` takeover spawns a separate CLI SQLite thread (`.db`).
+ * If the user later continues chatting in the original Desktop conversation while the managed task
+ * only ever ran on a different CLI thread, the Desktop session has diverged and should resurface
+ * in the sidebar instead of being permanently hidden behind the stale forked task.
+ */
+export function isDivergedExternalDesktopSession(input: DivergedExternalDesktopInput): boolean {
+  if (input.harness.trim().toLowerCase() !== 'antigravity') return false;
+  if (!isAntigravityBrainTranscriptPath(input.filePath)) return false;
+
+  const normExtId = input.externalId.trim().toLowerCase();
+  if (!normExtId) return false;
+
+  if (input.taskSessionExternalThreadIds) {
+    for (const tid of input.taskSessionExternalThreadIds) {
+      if (typeof tid === 'string' && tid.trim().toLowerCase() === normExtId) {
+        return false;
+      }
+    }
+  }
+
+  if (input.activeWriting) return true;
+
+  const ref =
+    input.taskSourceRefJson && typeof input.taskSourceRefJson === 'object'
+      ? input.taskSourceRefJson
+      : null;
+
+  const importedEndOffset =
+    typeof ref?.importedEndOffset === 'number' &&
+    Number.isFinite(ref.importedEndOffset) &&
+    ref.importedEndOffset > 0
+      ? Math.floor(ref.importedEndOffset)
+      : 0;
+  const lastFileSize =
+    typeof input.lastFileSize === 'number' &&
+    Number.isFinite(input.lastFileSize) &&
+    input.lastFileSize > 0
+      ? Math.floor(input.lastFileSize)
+      : 0;
+
+  if (importedEndOffset > 0 && lastFileSize > importedEndOffset + DIVERGED_EXTERNAL_BYTE_MARGIN) {
+    return true;
+  }
+
+  const extUpdatedMs =
+    input.updatedAtExt instanceof Date
+      ? input.updatedAtExt.getTime()
+      : input.updatedAtExt
+        ? Date.parse(String(input.updatedAtExt))
+        : NaN;
+  const cutoffIso =
+    typeof ref?.importedCutoffTimestamp === 'string' && ref.importedCutoffTimestamp.trim()
+      ? ref.importedCutoffTimestamp.trim()
+      : null;
+  const taskCreatedMs =
+    input.taskCreatedAt instanceof Date
+      ? input.taskCreatedAt.getTime()
+      : input.taskCreatedAt
+        ? Date.parse(String(input.taskCreatedAt))
+        : NaN;
+  const cutoffMs = (cutoffIso ? Date.parse(cutoffIso) : NaN) || taskCreatedMs;
+
+  if (
+    Number.isFinite(extUpdatedMs) &&
+    Number.isFinite(cutoffMs) &&
+    extUpdatedMs > cutoffMs + DIVERGED_EXTERNAL_TIME_MARGIN_MS
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+type CachedExternalMessageRecord = {
+  id?: string;
+  role: string;
+  text: string;
+  timestamp?: string;
+  images?: ExternalPreviewImage[];
+  toolMeta?: Record<string, unknown>;
+};
+
+function toCachedExternalMessage(m: ExternalPreviewMessage): CachedExternalMessageRecord {
+  return {
+    ...(m.id ? { id: m.id } : {}),
+    role: m.role,
+    text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
+    ...(m.timestamp ? { timestamp: m.timestamp } : {}),
+    ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
+    ...(m.toolMeta ? { toolMeta: m.toolMeta as unknown as Record<string, unknown> } : {}),
+  };
+}
+
+function cachedMessageSemanticKey(m: CachedExternalMessageRecord): string {
+  const callId =
+    m.toolMeta && typeof m.toolMeta === 'object' && typeof m.toolMeta.callId === 'string'
+      ? m.toolMeta.callId.trim()
+      : '';
+  if (callId) return `call:${m.role}:${callId}`;
+  const toolName =
+    m.toolMeta && typeof m.toolMeta === 'object' && typeof m.toolMeta.toolName === 'string'
+      ? m.toolMeta.toolName
+      : '';
+  const summary =
+    m.toolMeta && typeof m.toolMeta === 'object' && typeof m.toolMeta.summary === 'string'
+      ? m.toolMeta.summary
+      : '';
+  return `msg:${m.role}:${m.timestamp ?? ''}:${toolName}:${summary}:${m.text.slice(0, 200)}`;
+}
+
+function latestCachedMessageTimestampMs(raw: unknown): number | null {
+  if (!Array.isArray(raw)) return null;
+  let best = -1;
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const ts = (item as Record<string, unknown>).timestamp;
+    if (typeof ts !== 'string' || !ts.trim()) continue;
+    const ms = Date.parse(ts);
+    if (Number.isFinite(ms) && ms > best) best = ms;
+  }
+  return best >= 0 ? best : null;
+}
+
+export function mergeCachedExternalTailMessages(
+  existingRaw: unknown,
+  incoming: ExternalPreviewMessage[],
+  cap = CACHED_OFFLINE_MESSAGE_CAP,
+): CachedExternalMessageRecord[] {
+  const existing: CachedExternalMessageRecord[] = Array.isArray(existingRaw)
+    ? existingRaw
+        .filter(
+          (item): item is Record<string, unknown> =>
+            Boolean(item) &&
+            typeof item === 'object' &&
+            typeof (item as Record<string, unknown>).role === 'string' &&
+            typeof (item as Record<string, unknown>).text === 'string',
+        )
+        .map((item) => ({
+          ...(typeof item.id === 'string' && item.id ? { id: item.id } : {}),
+          role: String(item.role),
+          text: String(item.text),
+          ...(typeof item.timestamp === 'string' && item.timestamp ? { timestamp: item.timestamp } : {}),
+          ...(Array.isArray(item.images) && item.images.length > 0
+            ? { images: item.images as ExternalPreviewImage[] }
+            : {}),
+          ...(item.toolMeta && typeof item.toolMeta === 'object' && !Array.isArray(item.toolMeta)
+            ? { toolMeta: item.toolMeta as Record<string, unknown> }
+            : {}),
+        }))
+    : [];
+
+  if (incoming.length === 0) {
+    return existing.slice(-cap);
+  }
+
+  const incomingNorm = incoming.map((m) => toCachedExternalMessage(m));
+  const combined =
+    incomingNorm.length >= cap
+      ? incomingNorm.slice(-cap)
+      : (() => {
+          const incomingKeys = new Set(incomingNorm.map(cachedMessageSemanticKey));
+          const keptExisting = existing.filter((m) => !incomingKeys.has(cachedMessageSemanticKey(m)));
+          return [...keptExisting, ...incomingNorm].slice(-cap);
+        })();
+
+  // Ensure unique IDs across merged slices (tail parser emits slice-local `ext:0`, `ext:1`, ...)
+  const usedIds = new Set<string>();
+  return combined.map((m, idx) => {
+    const id = m.id?.trim();
+    if (id && !usedIds.has(id)) {
+      usedIds.add(id);
+      return m;
+    }
+    let fallbackId = `cached:${idx}`;
+    let seq = idx;
+    while (usedIds.has(fallbackId)) {
+      seq += 1;
+      fallbackId = `cached:${seq}`;
+    }
+    usedIds.add(fallbackId);
+    return { ...m, id: fallbackId };
+  });
+}
+
 interface CodexIndexMeta {
   id: string;
   title: string;
@@ -1981,23 +2191,6 @@ export class ExternalSessionService {
             : directCodex.sizeByLowerId.get(lowerId) ??
               (typeof summary.lastFileSize === 'number' ? summary.lastFileSize : undefined);
 
-        const cachedMessages = wantFull
-          ? parsed.messages.slice(-CACHED_OFFLINE_MESSAGE_CAP).map((m) => ({
-              ...(m.id ? { id: m.id } : {}),
-              role: m.role,
-              text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}…` : m.text,
-              timestamp: m.timestamp,
-              ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
-              ...(m.toolMeta ? { toolMeta: m.toolMeta } : {}),
-            }))
-          : (summary.lastMessages as unknown[] | undefined);
-        const firstUser = parsed.messages.find((m) => m.role === 'user');
-        const nextSnippet = firstUser
-          ? firstUser.text.replace(/\s+/g, ' ').slice(0, 140)
-          : typeof summary.snippet === 'string' && summary.snippet
-            ? summary.snippet
-            : undefined;
-
         const metaChanged =
           nextTitle !== ext.title ||
           nextCwd !== ext.cwd ||
@@ -2005,13 +2198,34 @@ export class ExternalSessionService {
           bestUpdatedMs > curUpdatedMs;
         const sizeChanged =
           typeof nextFileSize === 'number' && nextFileSize !== summary.lastFileSize;
+        const cachedLatestMs = latestCachedMessageTimestampMs(summary.lastMessages);
+        const tailCacheBehind =
+          parsed.messages.length > 0 &&
+          lastMsgDate !== null &&
+          (cachedLatestMs === null || lastMsgDate.getTime() > cachedLatestMs + 1000);
 
-        if (!wantFull && !metaChanged && !sizeChanged) {
+        if (!wantFull && !metaChanged && !sizeChanged && !tailCacheBehind) {
           return;
         }
         if (metaChanged) {
           stateChanged = true;
         }
+
+        const shouldRefreshTailCache =
+          wantFull ||
+          ((sizeChanged || bestUpdatedMs > curUpdatedMs || tailCacheBehind || nextActiveWriting) &&
+            parsed.messages.length > 0);
+        const cachedMessages = wantFull
+          ? parsed.messages.slice(-CACHED_OFFLINE_MESSAGE_CAP).map((m) => toCachedExternalMessage(m))
+          : shouldRefreshTailCache
+            ? mergeCachedExternalTailMessages(summary.lastMessages, parsed.messages)
+            : (summary.lastMessages as unknown[] | undefined);
+        const firstUser = parsed.messages.find((m) => m.role === 'user');
+        const nextSnippet = firstUser
+          ? firstUser.text.replace(/\s+/g, ' ').slice(0, 140)
+          : typeof summary.snippet === 'string' && summary.snippet
+            ? summary.snippet
+            : undefined;
 
         await this.db
           .update(externalSessions)
@@ -2031,7 +2245,15 @@ export class ExternalSessionService {
                     ),
                     lastMessages: cachedMessages ?? [],
                   }
-                : {}),
+                : shouldRefreshTailCache
+                  ? {
+                      contextMeta: mergeExternalContextMeta(
+                        summary.contextMeta as ExternalContextMeta | undefined,
+                        parsed.contextMeta,
+                      ),
+                      lastMessages: cachedMessages ?? [],
+                    }
+                  : {}),
               ...(nextSnippet ? { snippet: nextSnippet } : {}),
               ...(relPath ? { transcriptRelPath: relPath } : {}),
               ...(filePath ? { filePath } : {}),
@@ -3215,12 +3437,38 @@ export class ExternalSessionService {
       .from(tasks)
       .where(eq(tasks.hostId, ext.hostId))
       .orderBy(desc(tasks.updatedAt));
-    const foundExistingTask = candidateTasks.find((t) => {
+    let foundExistingTask = candidateTasks.find((t) => {
       if (t.archivedAt) return false;
       if (t.originExternalId === ext.externalId) return true;
       const ref = (t.sourceRefJson ?? {}) as Record<string, unknown>;
       return typeof ref.externalId === 'string' && ref.externalId.trim() === ext.externalId;
     });
+    if (foundExistingTask) {
+      const extSummary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+      const existingSessions = await this.db
+        .select({ externalThreadId: sessions.externalThreadId })
+        .from(sessions)
+        .where(eq(sessions.taskId, foundExistingTask.id));
+      const diverged = isDivergedExternalDesktopSession({
+        harness: ext.harness,
+        externalId: ext.externalId,
+        filePath: typeof extSummary.filePath === 'string' ? extSummary.filePath : null,
+        activeWriting: this.hub.isHostOnline(ext.hostId) && Boolean(ext.activeWriting),
+        updatedAtExt: ext.updatedAtExt,
+        lastFileSize: typeof extSummary.lastFileSize === 'number' ? extSummary.lastFileSize : null,
+        taskSourceRefJson:
+          foundExistingTask.sourceRefJson && typeof foundExistingTask.sourceRefJson === 'object'
+            ? (foundExistingTask.sourceRefJson as Record<string, unknown>)
+            : null,
+        taskCreatedAt: foundExistingTask.createdAt,
+        taskSessionExternalThreadIds: existingSessions
+          .map((s) => s.externalThreadId)
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
+      });
+      if (diverged) {
+        foundExistingTask = undefined;
+      }
+    }
     if (foundExistingTask) {
       let existingTask = foundExistingTask;
       const updates: Record<string, unknown> = {};
@@ -4043,12 +4291,16 @@ export function createExternalSessionRoutes(
           harnessAnchorsJson: tasks.harnessAnchorsJson,
           title: tasks.title,
           worktreePath: tasks.worktreePath,
+          createdAt: tasks.createdAt,
         })
         .from(tasks)
-        .where(isNull(tasks.archivedAt)),
+        .where(isNull(tasks.archivedAt))
+        .orderBy(desc(tasks.updatedAt)),
     ]);
 
     const managedTaskByExtKey = new Map<string, string>();
+    const managedTaskById = new Map<string, (typeof managedTaskRows)[number]>();
+    const sessionThreadIdsByTaskId = new Map<string, Set<string>>();
     const codexManagedTaskIds = new Set<string>();
     const codexActiveTaskIds = new Set<string>();
 
@@ -4060,6 +4312,12 @@ export function createExternalSessionRoutes(
         }
       }
       if (!link.externalThreadId) continue;
+      let threadSet = sessionThreadIdsByTaskId.get(link.taskId);
+      if (!threadSet) {
+        threadSet = new Set<string>();
+        sessionThreadIdsByTaskId.set(link.taskId, threadSet);
+      }
+      threadSet.add(link.externalThreadId.trim().toLowerCase());
       managedTaskByExtKey.set(
         `${link.hostId}::${link.harness.trim().toLowerCase()}::${link.externalThreadId.trim().toLowerCase()}`,
         link.taskId,
@@ -4068,6 +4326,7 @@ export function createExternalSessionRoutes(
 
     const codexManagedTaskByTitleCwd = new Map<string, string>();
     for (const link of managedTaskRows) {
+      managedTaskById.set(link.taskId, link);
       const ref =
         link.sourceRefJson && typeof link.sourceRefJson === 'object'
           ? (link.sourceRefJson as Record<string, unknown>)
@@ -4081,7 +4340,10 @@ export function createExternalSessionRoutes(
       if (link.originExternalId) {
         const normExt = link.originExternalId.trim().toLowerCase();
         for (const h of new Set([curHarness, origHarness, srcHarness].filter(Boolean))) {
-          managedTaskByExtKey.set(`${link.hostId}::${h}::${normExt}`, link.taskId);
+          const extKey = `${link.hostId}::${h}::${normExt}`;
+          if (!managedTaskByExtKey.has(extKey)) {
+            managedTaskByExtKey.set(extKey, link.taskId);
+          }
         }
       }
       const anchors = (link.harnessAnchorsJson as Record<string, HarnessThreadAnchor> | null) ?? {};
@@ -4128,10 +4390,11 @@ export function createExternalSessionRoutes(
             ? String(summary.takenOverTaskId)
             : null;
         let takenOverTaskId =
-          summaryTakenOver ??
+          (summaryTakenOver && managedTaskById.has(summaryTakenOver) ? summaryTakenOver : null) ??
           managedTaskByExtKey.get(
             `${r.hostId}::${r.harness.trim().toLowerCase()}::${r.externalId.trim().toLowerCase()}`,
           ) ??
+          summaryTakenOver ??
           null;
         let suppressOrphanActiveWriting = false;
         if (!takenOverTaskId && r.harness.trim().toLowerCase() === 'codex') {
@@ -4147,6 +4410,25 @@ export function createExternalSessionRoutes(
             }
           }
         }
+        const effectiveActiveWriting =
+          !suppressOrphanActiveWriting && extService.isHostOnline(r.hostId) && Boolean(r.activeWriting);
+        const linkedTask = takenOverTaskId ? managedTaskById.get(takenOverTaskId) : undefined;
+        const divergedAfterTakeover = linkedTask
+          ? isDivergedExternalDesktopSession({
+              harness: r.harness,
+              externalId: r.externalId,
+              filePath: typeof summary.filePath === 'string' ? summary.filePath : null,
+              activeWriting: effectiveActiveWriting,
+              updatedAtExt: r.updatedAtExt,
+              lastFileSize: typeof summary.lastFileSize === 'number' ? summary.lastFileSize : null,
+              taskSourceRefJson:
+                linkedTask.sourceRefJson && typeof linkedTask.sourceRefJson === 'object'
+                  ? (linkedTask.sourceRefJson as Record<string, unknown>)
+                  : null,
+              taskCreatedAt: linkedTask.createdAt,
+              taskSessionExternalThreadIds: sessionThreadIdsByTaskId.get(linkedTask.taskId) ?? null,
+            })
+          : false;
         const ctxMeta =
           summary.contextMeta && typeof summary.contextMeta === 'object'
             ? (summary.contextMeta as ExternalContextMeta)
@@ -4159,9 +4441,10 @@ export function createExternalSessionRoutes(
           title: r.title,
           cwd: r.cwd,
           updatedAt: r.updatedAtExt instanceof Date ? r.updatedAtExt.toISOString() : String(r.updatedAtExt),
-          activeWriting: !suppressOrphanActiveWriting && extService.isHostOnline(r.hostId) && Boolean(r.activeWriting),
+          activeWriting: effectiveActiveWriting,
           lifecycleState: summary.lifecycleState === 'settled' ? ('settled' as const) : ('active' as const),
           takenOverTaskId,
+          ...(divergedAfterTakeover ? { divergedAfterTakeover: true } : {}),
           snippet: typeof summary.snippet === 'string' ? String(summary.snippet) : null,
           detectedModel:
             typeof ctxMeta?.detectedModel === 'string' && ctxMeta.detectedModel.trim()
