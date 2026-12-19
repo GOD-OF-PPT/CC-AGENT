@@ -299,6 +299,14 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     expect(container.querySelector('.cc-sidebar-mode-seg')?.textContent).toContain('按项目');
     expect(container.querySelector('.cc-sidebar-view-count')?.textContent).toContain('2 会话');
 
+    // Desktop filter rows stay collapsed by default to maximize task list height; funnel button opens them
+    expect(container.querySelector('.v5-h-icon-chip')).toBeNull();
+    const filterToggleBtn = container.querySelector('.cc-desktop-filter-toggle') as HTMLButtonElement;
+    expect(filterToggleBtn).toBeTruthy();
+    act(() => {
+      filterToggleBtn.click();
+    });
+
     // Applying a harness filter surfaces one-click 重置筛选 button
     const claudeChip = container.querySelector('.v5-h-icon-chip.h-claude, .v5-h-icon-chip.h-cl') as HTMLButtonElement;
     expect(claudeChip).toBeTruthy();

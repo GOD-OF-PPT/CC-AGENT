@@ -26,6 +26,7 @@ import {
 import {
   extractFactoryDualPools,
   formatQuotaCountdown,
+  formatQuotaRemainingWithUsed,
   selectAntigravityPoolQuotas,
   selectChannelQuotaDisplay,
   selectHostQuotasByHarness,
@@ -1082,7 +1083,7 @@ export function ModelPicker({
                       {poolShort} {pool.windowLabel}：
                       {pool.exhausted
                         ? '已耗尽'
-                        : `剩余 ${pool.effectiveRemainingPct ?? pool.remainingPct}%${pool.usedPct !== null ? `（已用 ${pool.usedPct}%）` : ''}`}
+                        : formatQuotaRemainingWithUsed(pool)}
                     </span>
                     {pool.resetText && <span>{pool.resetText} 后重置</span>}
                   </div>
@@ -1099,7 +1100,7 @@ export function ModelPicker({
                   {HARNESS_SHORT[browsedHarness]} {browsedQuota.windowLabel}：
                   {browsedQuota.exhausted
                     ? '已耗尽（建议切换其他引擎或自定义渠道）'
-                    : `剩余 ${browsedQuota.effectiveRemainingPct ?? browsedQuota.remainingPct}%${browsedQuota.usedPct !== null ? `（已用 ${browsedQuota.usedPct}%）` : ''}`}
+                    : formatQuotaRemainingWithUsed(browsedQuota)}
                 </span>
                 {browsedQuota.resetText && <span>{browsedQuota.resetText} 后重置</span>}
               </div>

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { useConfirmArm, useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
-import { AlertCircleIcon, CloseIcon, PlayIcon, ZapIcon } from '../../../components/ui/icons';
+import { AlertCircleIcon, ChevronDownIcon, ChevronUpIcon, CloseIcon, PlayIcon, ZapIcon } from '../../../components/ui/icons';
 import type { ThreadQueueItem } from '../../../lib/api';
 import {
   attachTouchScrollGuard,
@@ -39,6 +39,8 @@ export function QueueTray({
   onResume,
 }: QueueTrayProps) {
   const [expanded, setExpanded] = useState(false);
+  const isTouch = useIsMobileTouch(860);
+  const [trayCollapsed, setTrayCollapsed] = useState(() => isTouch);
   const [editDraft, setEditDraft] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
@@ -48,8 +50,11 @@ export function QueueTray({
   const seededEditIdRef = useRef<string | null>(null);
   const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
-  const isTouch = useIsMobileTouch(860);
   const effectiveThreshold = isTouch ? 1 : COLLAPSE_THRESHOLD;
+
+  useEffect(() => {
+    setTrayCollapsed(isTouch);
+  }, [isTouch]);
 
   useEffect(() => {
     if (!listRef.current) return;
@@ -57,6 +62,13 @@ export function QueueTray({
   }, [items.length]);
 
   const hasPausedQueue = items.some((item) => item.status === 'paused');
+
+  // Auto-open collapsed tray when user starts editing or queue pauses
+  useEffect(() => {
+    if (editingItemId || hasPausedQueue) {
+      setTrayCollapsed(false);
+    }
+  }, [editingItemId, hasPausedQueue]);
 
   // Seed editDraft ONLY when switching into a new editingItemId (never overwrite unsaved edits when
   // another queue item finishes/enqueues while editing).
@@ -106,6 +118,7 @@ export function QueueTray({
 
   if (items.length === 0) return null;
 
+  const isCollapsedBar = trayCollapsed && !editingItemId && !hasPausedQueue;
   const hiddenCount = !expanded && items.length > effectiveThreshold ? items.length - effectiveThreshold : 0;
   const visibleItems = hiddenCount > 0 ? items.slice(0, effectiveThreshold) : items;
 
@@ -125,6 +138,32 @@ export function QueueTray({
     }
   }
 
+  if (isCollapsedBar) {
+    const firstPreview = items[0]?.prompt.trim() ?? '';
+    return (
+      <div className="v3-queue-tray is-collapsed-bar" aria-label="后续指令排队队列">
+        <button
+          type="button"
+          className="v3-queue-collapse-summary"
+          aria-expanded={false}
+          onClick={() => {
+            setTrayCollapsed(false);
+            if (isTouch) setExpanded(true);
+          }}
+        >
+          <span className="v3-queue-collapse-badge mono">队列 {items.length}</span>
+          <span className="v3-queue-collapse-preview">
+            {firstPreview || `共 ${items.length} 条待发送指令`}
+          </span>
+          <span className="v3-queue-collapse-cue">
+            <span>管理</span>
+            <ChevronUpIcon size={12} />
+          </span>
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className={`v3-queue-tray ${hasPausedQueue ? 'is-paused' : ''}`} aria-label="后续指令排队队列">
       <div className="v3-queue-head">
@@ -135,8 +174,8 @@ export function QueueTray({
             </>
           ) : (
             isTouch
-              ? `待发送队列 · ${items.length} 条（当前回合结束后按序下发）`
-              : `待发送队列 · ${items.length} 条（当前回合结束后自动按序下发 · ⌥↑ 行内编辑末条）`
+              ? `待发送队列 · ${items.length} 条`
+              : `待发送队列 · ${items.length} 条（当前回合结束后按序下发 · ⌥↑ 编辑末条）`
           )}
         </span>
         <div className="v3-queue-head-actions">
@@ -170,6 +209,18 @@ export function QueueTray({
           >
             {clearConfirm.armed ? `确认清空 (${items.length})？` : '清空队列'}
           </button>
+          {!hasPausedQueue && !editingItemId && (
+            <button
+              type="button"
+              className="cc-mini-btn v3-queue-fold-btn"
+              aria-expanded={true}
+              aria-label="收起排队队列"
+              title="收起为单行队列条"
+              onClick={() => setTrayCollapsed(true)}
+            >
+              <ChevronDownIcon size={12} />
+            </button>
+          )}
         </div>
       </div>
 

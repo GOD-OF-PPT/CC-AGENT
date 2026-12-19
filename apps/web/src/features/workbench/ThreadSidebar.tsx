@@ -173,6 +173,7 @@ export function ThreadSidebar({
   const [dropZoneHover, setDropZoneHover] = useState<'pinned' | 'active' | 'settled' | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [desktopFiltersOpen, setDesktopFiltersOpen] = useState(false);
   const drawerSwipeRef = useRef<{ x: number; y: number; active: boolean } | null>(null);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({
     settled: true,
@@ -790,7 +791,21 @@ export function ThreadSidebar({
           </div>
           <div className="v3-thread-sub">
             <HarnessBadge harness={item.harness} size="xs" />
-            {item.role && <span className="v3-origin-tag">{item.role}</span>}
+            {item.role && (
+              <span className="v3-origin-tag" title={item.role}>
+                {item.role === 'orchestrator'
+                  ? '编排'
+                  : item.role === 'implementer'
+                    ? '实现'
+                    : item.role === 'reviewer'
+                      ? '审查'
+                      : item.role === 'planner'
+                        ? '规划'
+                        : item.role === 'debugger'
+                          ? '排障'
+                          : item.role}
+              </span>
+            )}
             <span className="v3-thread-project">
               {mode === 'project'
                 ? item.task?.branchName || item.subtitle || item.projectLabel
@@ -1022,14 +1037,17 @@ export function ThreadSidebar({
     );
   }
 
-  const hasActiveFilter = harnessFilter !== null || mode === 'project' || Boolean(hostFilterId) || inboxOnly;
+  const hasHostOrHarnessFilter = harnessFilter !== null || Boolean(hostFilterId);
+  const hasActiveFilter = hasHostOrHarnessFilter || mode === 'project' || inboxOnly;
   const hasClearableFilter =
-    harnessFilter !== null || Boolean(hostFilterId) || inboxOnly || query.trim().length > 0;
+    hasHostOrHarnessFilter || inboxOnly || query.trim().length > 0;
   const realProjectCount = useMemo(
     () => projects.filter((p) => !isScratchChatProject(p)).length,
     [projects],
   );
-  const showFilterRows = !isMobileTouch || mobileFiltersOpen;
+  const showFilterRows = isMobileTouch
+    ? mobileFiltersOpen
+    : desktopFiltersOpen || hasHostOrHarnessFilter;
 
   return (
     <aside
@@ -1185,24 +1203,38 @@ export function ThreadSidebar({
                 <span>按项目</span>
               </button>
             </div>
-            {hasClearableFilter ? (
+            <div className="cc-sidebar-view-right">
+              {hasClearableFilter ? (
+                <button
+                  type="button"
+                  className="cc-sidebar-filter-reset"
+                  onClick={() => {
+                    setHarnessFilter(null);
+                    setInboxOnly(false);
+                    setQuery('');
+                    onChangeHostFilter?.(null);
+                  }}
+                >
+                  重置筛选
+                </button>
+              ) : (
+                <span className="cc-sidebar-view-count mono">
+                  {mode === 'project' ? `${realProjectCount} 项目` : `${harnessCounts.total} 会话`}
+                </span>
+              )}
               <button
                 type="button"
-                className="cc-sidebar-filter-reset"
-                onClick={() => {
-                  setHarnessFilter(null);
-                  setInboxOnly(false);
-                  setQuery('');
-                  onChangeHostFilter?.(null);
-                }}
+                className={`v4-rail-icon-btn cc-desktop-filter-toggle ${desktopFiltersOpen || hasHostOrHarnessFilter ? 'active' : ''}`}
+                aria-expanded={showFilterRows}
+                aria-label="按主机或引擎筛选"
+                title={showFilterRows ? '收起主机与引擎筛选' : '按主机或引擎筛选'}
+                data-tip="按主机 / 引擎筛选"
+                onClick={() => setDesktopFiltersOpen((v) => !v)}
               >
-                重置筛选
+                <FilterFunnelIcon size={12} />
+                {hasHostOrHarnessFilter && <span className="v5-filter-dot" aria-hidden="true" />}
               </button>
-            ) : (
-              <span className="cc-sidebar-view-count mono">
-                {mode === 'project' ? `${realProjectCount} 项目` : `${harnessCounts.total} 会话`}
-              </span>
-            )}
+            </div>
           </div>
         )}
 

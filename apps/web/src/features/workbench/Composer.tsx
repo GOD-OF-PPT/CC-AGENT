@@ -2922,6 +2922,34 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               </pre>
             )}
             <div className="v3-pending-approval-actions">
+              {onJumpToBlock && (!isMobileTouch || approvalExpanded) && (
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  onClick={() => onJumpToBlock(`ap-${firstAp.id}`)}
+                >
+                  定位
+                </button>
+              )}
+              {onDecideApproval && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="danger"
+                  disabled={approvalBusyId === firstAp.id}
+                  onClick={async () => {
+                    setApprovalBusyId(firstAp.id);
+                    try {
+                      await onDecideApproval(firstAp.id, 'deny');
+                      setApprovalExpanded(false);
+                    } finally {
+                      setApprovalBusyId(null);
+                    }
+                  }}
+                >
+                  拒绝
+                </Button>
+              )}
               {onJumpToBlock && isMobileTouch && !approvalExpanded ? (
                 <Button
                   type="button"
@@ -2951,34 +2979,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     允许本次
                   </Button>
                 )
-              )}
-              {onDecideApproval && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="danger"
-                  disabled={approvalBusyId === firstAp.id}
-                  onClick={async () => {
-                    setApprovalBusyId(firstAp.id);
-                    try {
-                      await onDecideApproval(firstAp.id, 'deny');
-                      setApprovalExpanded(false);
-                    } finally {
-                      setApprovalBusyId(null);
-                    }
-                  }}
-                >
-                  拒绝
-                </Button>
-              )}
-              {onJumpToBlock && (!isMobileTouch || approvalExpanded) && (
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  onClick={() => onJumpToBlock(`ap-${firstAp.id}`)}
-                >
-                  定位
-                </button>
               )}
             </div>
           </div>
@@ -3789,8 +3789,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
           {(() => {
             const hasDraftContent = Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0);
-            const showMobileStopOnly =
-              isMobileTouch && isRunning && !pendingCrossHarness && !hasDraftContent && !isComposing;
+            const showStopOnly =
+              isRunning && !pendingCrossHarness && !hasDraftContent && !isComposing;
 
             if (composerMode === 'task' && (isRunning || isWaitingApproval) && !pendingCrossHarness && !shellMode) {
               const showLabeledPills = !isNarrowBar || (isMobileTouch && hasDraftContent);
@@ -3801,7 +3801,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 <>
                   <button
                     type="button"
-                    className={`v5-composer-icon-cta danger ${showMobileStopOnly || isWaitingApproval ? 'round' : ''} ${interruptConfirm.armed ? 'is-armed' : ''}`}
+                    className={`v5-composer-icon-cta danger ${showStopOnly || isWaitingApproval ? 'round' : ''} ${interruptConfirm.armed ? 'is-armed' : ''}`}
                     disabled={effectiveBusy}
                     aria-label={interruptConfirm.armed ? '确认中断当前运行' : '中断当前运行'}
                     data-tip={interruptConfirm.armed ? '再次点击确认中断' : isWaitingApproval ? '中断等待审批的会话' : '中断运行'}
@@ -3816,7 +3816,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     <StopSquareIcon size={12} />
                     {interruptConfirm.armed && <span className="v5-arm-micro">确认?</span>}
                   </button>
-                  {isRunning && !showMobileStopOnly && (
+                  {isRunning && !showStopOnly && (
                     <>
                       <button
                         type="button"

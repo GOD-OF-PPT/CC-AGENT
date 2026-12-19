@@ -345,6 +345,8 @@ interface WorkbenchPageProps {
   onOpenTimeline?: () => void;
   onOpenNewTask: (projectId?: string | null) => void;
   onOpenAddProject?: (hostId?: string | null) => void;
+  onOpenJumpPalette?: () => void;
+  onCollapseSidebarForInspector?: () => void;
 }
 
 export function WorkbenchPage({
@@ -394,6 +396,8 @@ export function WorkbenchPage({
   onOpenTimeline,
   onOpenNewTask,
   onOpenAddProject,
+  onOpenJumpPalette,
+  onCollapseSidebarForInspector,
 }: WorkbenchPageProps) {
   const [prompt, setPrompt] = useState('');
   const [chips, setChips] = useState<ComposerChipItem[]>([]);
@@ -403,6 +407,11 @@ export function WorkbenchPage({
   const [rewindRequestSeq, setRewindRequestSeq] = useState(0);
   const [requestedTurnSeq, setRequestedTurnSeq] = useState<{ turnSeq: number; seq: number } | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inlinePlanPreview, setInlinePlanPreview] = useState<{
+    taskId: string;
+    feedbackNote?: string | null;
+    steps: Array<{ role: string; goal: string }>;
+  } | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
   const [dockWidth, setDockWidth] = useState<number>(loadSavedDockWidth);
   const [dockWide, setDockWide] = useState(false);
@@ -3310,7 +3319,46 @@ export function WorkbenchPage({
   const activeDiffSummary =
     activeTask && liveDiffSummary?.taskId === activeTask.id ? liveDiffSummary : null;
 
+  useEffect(() => {
+    if (inspectorOpen && !isMobileDockViewport && typeof window !== 'undefined' && window.innerWidth < 1260) {
+      onCollapseSidebarForInspector?.();
+    }
+  }, [inspectorOpen, isMobileDockViewport, onCollapseSidebarForInspector]);
+
+  useEffect(() => {
+    if (!activeTask || activeTask.status !== 'plan_review') {
+      setInlinePlanPreview(null);
+      return;
+    }
+    let cancelled = false;
+    tasksApi
+      .getPlan(activeTask.id)
+      .then((res) => {
+        if (cancelled) return;
+        setInlinePlanPreview({
+          taskId: activeTask.id,
+          feedbackNote: res.plan?.feedbackNote ?? null,
+          steps: (res.plan?.steps ?? []).map((s) => ({
+            role: s.role,
+            goal: s.goal,
+          })),
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setInlinePlanPreview({ taskId: activeTask.id, feedbackNote: null, steps: [] });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTask?.id, activeTask?.status]);
+
   function renderDockSegTrigger() {
+    // Avoid duplicating the 3-button Inspector switcher right beside the open Dock's own tab bar
+    if (inspectorOpen && !isMobileTouch) {
+      return null;
+    }
     const toggleTab = (tab: InspectorTab) => {
       if (inspectorOpen && inspectorTab === tab) {
         setInspectorOpen(false);
@@ -3458,6 +3506,17 @@ export function WorkbenchPage({
           </span>
         </button>
         <div className="v5-mob-bar-right">
+          {onOpenJumpPalette && (
+            <button
+              type="button"
+              className="v5-mob-icon-btn"
+              aria-label="快速跳转会话、文件或命令"
+              title="快速跳转"
+              onClick={onOpenJumpPalette}
+            >
+              <SearchIcon size={16} />
+            </button>
+          )}
           <button
             type="button"
             className={`v5-mob-icon-btn ${inspectorOpen ? 'active' : ''}`}
@@ -3777,10 +3836,11 @@ export function WorkbenchPage({
                     <span>{releasingLock ? '释放中…' : '交还本地'}</span>
                   </button>
                 )}
-                {checkpoints.length > 0 && (
+                {checkpoints.length > 0 && centerWidthBand === 'normal' && (
                   <button
                     type="button"
                     className="v4-header-ghost-btn v5-cp-icon-btn mono"
+                    title={`检查点与原子回退 (${checkpoints.length})`}
                     data-tip={`检查点与原子回退 (${checkpoints.length})`}
                     aria-label="打开检查点与原子回退 (Rewind)"
                     onClick={() => {
@@ -3799,6 +3859,7 @@ export function WorkbenchPage({
                     className="v4-header-ghost-btn cc-watchdog-toggle-btn is-active"
                     disabled={togglingWatchdog}
                     aria-pressed={true}
+                    title="云端 24h 防停守护已开启（每 3 分钟巡检，点击关闭）"
                     data-tip="云端 24h 防停守护已开启（每 3 分钟巡检，点击关闭）"
                     aria-label="关闭云端防停守护"
                     onClick={() => void handleToggleTaskWatchdog()}
@@ -3989,21 +4050,6 @@ export function WorkbenchPage({
                         <span>在对话中搜索</span>
                         <span className="v3-kbd">⌘F</span>
                       </button>
-                      {!(activeTask.status === 'cancelled' && !activeTask.watchdogEnabled) && (
-                        <button
-                          type="button"
-                          className="v3-session-more-item"
-                          role="menuitem"
-                          disabled={togglingWatchdog}
-                          onClick={() => {
-                            setHeaderMoreOpen(false);
-                            void handleToggleTaskWatchdog();
-                          }}
-                        >
-                          <ShieldIcon size={13} />
-                          <span>{activeTask.watchdogEnabled ? '关闭 24h 防停守护' : '开启 24h 防停守护'}</span>
-                        </button>
-                      )}
                       <button
                         type="button"
                         className="v3-session-more-item"
@@ -4221,6 +4267,43 @@ export function WorkbenchPage({
                 </div>
               );
             })()}
+
+            {activeTask.status === 'plan_review' && (
+              <div className="cc-inline-plan-review-card" role="region" aria-label="经理执行计划待确认">
+                <div className="cc-inline-plan-review-head">
+                  <div style={{ minWidth: 0 }}>
+                    <div className="cc-inline-plan-review-title">
+                      <Badge tone="amber">计划待确认</Badge>
+                      <strong>
+                        经理执行计划
+                        {inlinePlanPreview?.taskId === activeTask.id && inlinePlanPreview.steps.length > 0
+                          ? ` · ${inlinePlanPreview.steps.length} 个步骤`
+                          : ''}
+                      </strong>
+                    </div>
+                    {inlinePlanPreview?.taskId === activeTask.id && inlinePlanPreview.feedbackNote && (
+                      <p className="cc-inline-plan-review-sub">{inlinePlanPreview.feedbackNote}</p>
+                    )}
+                  </div>
+                  {onOpenPlanApproval && (
+                    <Button type="button" size="sm" variant="primary" onClick={onOpenPlanApproval}>
+                      审阅并确认派发
+                    </Button>
+                  )}
+                </div>
+                {inlinePlanPreview?.taskId === activeTask.id && inlinePlanPreview.steps.length > 0 && (
+                  <ol className="cc-inline-plan-steps">
+                    {inlinePlanPreview.steps.slice(0, 4).map((st, idx) => (
+                      <li key={idx} className="cc-inline-plan-step">
+                        <span className="cc-inline-plan-step-idx mono">0{idx + 1}</span>
+                        <span className="cc-inline-plan-step-role">{st.role}</span>
+                        <span className="cc-inline-plan-step-goal">{st.goal}</span>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+            )}
 
             {/* Task Conversation Timeline (Semantic Tool Groups + Lazy Detail + 4-Tier Zen) */}
             <div className="v3-timeline-area" data-workspace-area="timeline">
@@ -4570,6 +4653,13 @@ export function WorkbenchPage({
               </div>
             )}
 
+            <div className="cc-external-session-notice" role="status">
+              <span className="cc-dot online" aria-hidden="true" />
+              <span>
+                本地 {selectedExternal.harness.toUpperCase()} 原生会话只读预览 · 在下方输入新指令将通过原生 Resume 原地接管续聊
+              </span>
+            </div>
+
             <div className="v3-timeline-area" data-workspace-area="timeline">
               <ConversationTimeline
                 blocks={externalTimelineBlocks}
@@ -4830,168 +4920,68 @@ export function WorkbenchPage({
                     )}
                   </div>
 
-                {/* Quick Target-Host & Model-Source Picker (Mobile hides redundant model source since Composer picker sits right below) */}
-                {(!isMobileTouch || hasMultiHost) && (() => {
+                {/* Multi-Host Context Picker only (Model/Channel selection lives cleanly in bottom Composer to avoid duplication) */}
+                {hasMultiHost && (() => {
                   const enabledCustomChannels = modelChannels.filter((c) => c.enabled);
                   const activeDraftCh = draftChannelId
                     ? enabledCustomChannels.find((c) => c.id === draftChannelId) ?? null
                     : null;
-                  const builtinTargets: Array<{ kind: HarnessKind; label: string }> = [
-                    { kind: 'codex', label: 'Codex' },
-                    { kind: 'claude', label: 'Claude' },
-                    { kind: 'droid', label: 'Droid' },
-                    { kind: 'antigravity', label: 'Antigravity' },
-                    { kind: 'dsh', label: 'DSH' },
-                  ];
-                  const carrierTargets: Array<{ kind: 'codex' | 'claude' | 'droid'; label: string }> = [
-                    { kind: 'codex', label: 'Codex' },
-                    { kind: 'claude', label: 'Claude' },
-                    { kind: 'droid', label: 'Droid' },
-                  ];
                   const selectedHostCli = !activeDraftCh
                     ? (activeHost?.clis ?? []).find((c) => c.kind === draftHarness)
                     : undefined;
                   const selectedHostMissingCli = Boolean(selectedHostCli && !selectedHostCli.installed);
                   return (
-                    <div className="cc-new-harness-panel">
-                      {hasMultiHost && (
-                        <div className="cc-new-harness-row">
-                          <span className="cc-new-harness-label">落盘宿主机</span>
-                          <div className="cc-new-harness-pills" role="group" aria-label="选择会话落盘宿主机">
-                            {activeHosts.map((h) => {
-                              const isTarget = activeHost?.id === h.id;
-                              const hCli = !activeDraftCh
-                                ? (h.clis ?? []).find((c) => c.kind === draftHarness)
-                                : undefined;
-                              const missingCli = Boolean(hCli && !hCli.installed);
-                              const osShort = formatHostOsShort(h.os);
-                              return (
-                                <button
-                                  key={h.id}
-                                  type="button"
-                                  className={`cc-new-harness-pill ${isTarget ? 'active' : ''}`}
-                                  aria-pressed={isTarget}
-                                  title={`${h.name} (${h.os}/${h.arch}) · ${h.online ? '在线' : '离线'}${h.cloneRoot ? ` · ${h.cloneRoot}` : ''}`}
-                                  onClick={() => {
-                                    onSelectHost(h.id);
-                                    if (draftProject && draftProject.hostId !== h.id) {
-                                      setDraftProjectId('');
-                                      onSelectSession({ kind: 'new', projectId: null });
-                                    }
-                                    if (!draftChannelId) {
-                                      const cat = resolveHarnessModels(modelCatalogs, h.id, draftHarness);
-                                      setDraftModel(cat.defaultModel);
-                                      setDraftEffort(cat.defaultEffort);
-                                    }
-                                  }}
-                                >
-                                  <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
-                                  <span>{h.name}</span>
-                                  <span className="cc-new-host-os mono">{osShort}</span>
-                                  {missingCli && <span className="cc-new-host-warn">未装CLI</span>}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-                      {!isMobileTouch && (
+                    <div className="cc-new-harness-panel is-host-only">
                       <div className="cc-new-harness-row">
-                        <span className="cc-new-harness-label">模型来源</span>
-                        <div className="cc-new-harness-pills" role="group" aria-label="选择聊天模型来源">
-                          {builtinTargets.map((t) => {
-                            const active = !draftChannelId && draftHarness === t.kind;
+                        <span className="cc-new-harness-label">落盘宿主机</span>
+                        <div className="cc-new-harness-pills" role="group" aria-label="选择会话落盘宿主机">
+                          {activeHosts.map((h) => {
+                            const isTarget = activeHost?.id === h.id;
+                            const hCli = !activeDraftCh
+                              ? (h.clis ?? []).find((c) => c.kind === draftHarness)
+                              : undefined;
+                            const missingCli = Boolean(hCli && !hCli.installed);
+                            const osShort = formatHostOsShort(h.os);
                             return (
                               <button
-                                key={t.kind}
+                                key={h.id}
                                 type="button"
-                                className={`cc-new-harness-pill ${active ? 'active' : ''}`}
-                                aria-pressed={active}
+                                className={`cc-new-harness-pill ${isTarget ? 'active' : ''}`}
+                                aria-pressed={isTarget}
+                                title={`${h.name} (${h.os}/${h.arch}) · ${h.online ? '在线' : '离线'}${h.cloneRoot ? ` · ${h.cloneRoot}` : ''}`}
                                 onClick={() => {
-                                  const cat = resolveHarnessModels(modelCatalogs, activeHost?.id, t.kind);
-                                  setDraftChannelId(null);
-                                  setDraftHarness(t.kind);
-                                  setDraftModel(cat.defaultModel);
-                                  setDraftEffort(cat.defaultEffort);
+                                  onSelectHost(h.id);
+                                  if (draftProject && draftProject.hostId !== h.id) {
+                                    setDraftProjectId('');
+                                    onSelectSession({ kind: 'new', projectId: null });
+                                  }
+                                  if (!draftChannelId) {
+                                    const cat = resolveHarnessModels(modelCatalogs, h.id, draftHarness);
+                                    setDraftModel(cat.defaultModel);
+                                    setDraftEffort(cat.defaultEffort);
+                                  }
                                 }}
                               >
-                                <V5HarnessBadge harness={t.kind} size="xs" />
-                                <span>{t.label}</span>
-                              </button>
-                            );
-                          })}
-                          {enabledCustomChannels.map((ch) => {
-                            const active = draftChannelId === ch.id;
-                            return (
-                              <button
-                                key={`ch:${ch.id}`}
-                                type="button"
-                                className={`cc-new-harness-pill is-channel ${active ? 'active' : ''}`}
-                                aria-pressed={active}
-                                onClick={() => {
-                                  const cat = resolveChannelModels(ch);
-                                  const keepCarrier =
-                                    active &&
-                                    (draftHarness === 'codex' || draftHarness === 'claude' || draftHarness === 'droid')
-                                      ? draftHarness
-                                      : ch.carrierHarness;
-                                  setDraftChannelId(ch.id);
-                                  setDraftHarness(keepCarrier);
-                                  setDraftModel(cat.defaultModel);
-                                  setDraftEffort(cat.defaultEffort);
-                                }}
-                              >
-                                <V5HarnessBadge harness={active ? draftHarness : ch.carrierHarness} size="xs" />
-                                <span>{ch.name}</span>
+                                <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
+                                <span>{h.name}</span>
+                                <span className="cc-new-host-os mono">{osShort}</span>
+                                {missingCli && <span className="cc-new-host-warn">未装CLI</span>}
                               </button>
                             );
                           })}
                         </div>
                       </div>
-                      )}
-
-                      {!isMobileTouch && activeDraftCh && (
-                        <div className="cc-new-harness-row">
-                          <span className="cc-new-harness-label">落于 Harness</span>
-                          <div className="cc-new-harness-pills" role="group" aria-label="选择自定义渠道落地的 Harness">
-                            {carrierTargets.map((c) => {
-                              const active = draftHarness === c.kind;
-                              return (
-                                <button
-                                  key={c.kind}
-                                  type="button"
-                                  className={`cc-new-harness-pill compact ${active ? 'active' : ''}`}
-                                  aria-pressed={active}
-                                  onClick={() => setDraftHarness(c.kind)}
-                                >
-                                  <span>{c.label}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-
                       <div className="cc-new-harness-footer">
                         <span className="mono cc-new-model-summary">
                           落盘：{activeHost?.name ?? '未选宿主机'}
                           {draftProject ? ` / ${draftProject.name}` : '（自由对话）'}
                           {' · '}
                           {activeDraftCh ? `${activeDraftCh.name} → ${draftHarness.toUpperCase()}` : draftHarness.toUpperCase()}
-                          {' · '}
-                          {draftModel || '待选模型'}
                         </span>
-                        <button
-                          type="button"
-                          className="cc-mini-btn"
-                          onClick={() => composerApiRef.current?.openModelPicker()}
-                        >
-                          选择模型 ▾
-                        </button>
                       </div>
                       {selectedHostMissingCli && activeHost && (
                         <div className="cc-new-host-cli-alert">
-                          目标宿主机 {activeHost.name} 未检测到 {draftHarness.toUpperCase()} CLI，发送前请切换宿主机或模型来源。
+                          目标宿主机 {activeHost.name} 未检测到 {draftHarness.toUpperCase()} CLI，发送前请切换宿主机或在下方切换模型来源。
                         </div>
                       )}
                     </div>

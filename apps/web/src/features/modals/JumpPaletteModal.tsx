@@ -376,7 +376,7 @@ export function JumpPaletteModal({
   useEffect(() => {
     if (!open || !listRef.current) return;
     const activeEl = listRef.current.querySelector('.v3-jump-row.selected') as HTMLElement | null;
-    activeEl?.scrollIntoView({ block: 'nearest' });
+    activeEl?.scrollIntoView?.({ block: 'nearest' });
   }, [open, selectedIdx, entries.length]);
 
   function executeEntry(entry: JumpEntry | undefined) {
@@ -483,10 +483,10 @@ export function JumpPaletteModal({
             onChange={(e) => setQuery(e.target.value)}
             placeholder={
               effectiveMode === 'files'
-                ? '模糊搜索工作区文件，支持 path:行号 直跳（如 App.tsx:120）…'
+                ? '搜索工作区文件（支持 path:行号）…'
                 : effectiveMode === 'commands'
-                  ? '搜索工作台命令与视图操作（支持 > 前缀）…'
-                  : '搜索会话、工作区文件（@ 前缀）或命令（> 前缀）…'
+                  ? '搜索工作台命令与视图操作…'
+                  : '搜索会话、@ 文件或 > 命令…'
             }
           />
           {query && (
@@ -698,10 +698,13 @@ export function JumpPaletteModal({
                       <CommandIcon size={12} />
                     </span>
                     <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{entry.label}</span>
-                    <span className={/^[⌘⌥⇧⌃]|^Esc$|^⏎$/.test(entry.hint) ? 'v3-kbd' : 'v3-meta-tag'}>
-                      {entry.hint}
-                    </span>
-                    {quickBadge}
+                    {entry.hint ? (
+                      <span className={/^[⌘⌥⇧⌃]|^Esc$|^⏎$/.test(entry.hint) ? 'v3-kbd' : 'v3-meta-tag'}>
+                        {entry.hint}
+                      </span>
+                    ) : (
+                      quickBadge
+                    )}
                   </button>
                 );
               }

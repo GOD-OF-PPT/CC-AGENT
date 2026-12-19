@@ -149,6 +149,12 @@ describe('Unified Desktop Web x Mobile Icon-First Architecture', () => {
     });
 
     expect(container.querySelector('.v5-host-chip')).toBeTruthy();
+    // Desktop harness/host filter rows are collapsed by default to maximize list height; funnel reveals them
+    const filterToggle = container.querySelector<HTMLButtonElement>('.cc-desktop-filter-toggle');
+    expect(filterToggle).toBeTruthy();
+    act(() => {
+      filterToggle!.click();
+    });
     expect(container.querySelector('.v5-harness-icon-grid')).toBeTruthy();
     expect(container.querySelector('.v5-desktop-rail-footer')).toBeTruthy();
     expect(container.querySelector('.v5-mobile-icon-dock')).toBeNull();

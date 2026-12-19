@@ -194,7 +194,30 @@ export function WorkflowPage({
       {activeWf && (
         <Card
           title={activeWf.name}
-          subtitle={activeWf.description}
+          subtitle={(() => {
+            if (!useTeamBindings || activeWf.steps.length === 0) return activeWf.description;
+            const HARNESS_DISPLAY: Record<string, string> = {
+              claude: 'Claude',
+              codex: 'Codex',
+              droid: 'Droid',
+              antigravity: 'Antigravity',
+              dsh: 'DSH',
+            };
+            const flow = activeWf.steps
+              .map((step) => {
+                const roleBind =
+                  step.role && !step.channelId
+                    ? roleBindingByRole.get(step.role as RoleBindingItem['role'])
+                    : undefined;
+                const effChId = roleBind ? (roleBind.channelId ?? null) : (step.channelId ?? null);
+                const effCh = effChId ? modelChannels.find((c) => c.id === effChId) : null;
+                const effH = roleBind?.harness ?? step.harness;
+                const label = effCh ? effCh.name : (HARNESS_DISPLAY[effH] ?? effH);
+                return `${label} ${step.name}`;
+              })
+              .join(' → ');
+            return `${flow}（已应用当前团队角色绑定）`;
+          })()}
           action={
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               {items.length > 1 && (
@@ -426,7 +449,7 @@ export function WorkflowPage({
               ) : (
                 <span style={{ fontSize: 12, color: 'var(--dim)' }}>当前模板：{activeTeam.name}</span>
               )}
-              <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => void handleSaveTeamTemplate()}>
+              <Button type="button" size="sm" variant="default" disabled={busy} onClick={() => void handleSaveTeamTemplate()}>
                 保存角色绑定
               </Button>
             </div>

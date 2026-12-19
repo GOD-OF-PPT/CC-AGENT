@@ -1745,9 +1745,31 @@ function ResolvedApprovalReceipt({
   );
 }
 
+export function isSupervisorWakeText(text: string): boolean {
+  return /^\s*\[SUPERVISOR_WAKE\]/i.test(text);
+}
+
+function summarizeSupervisorWake(text: string): string {
+  const noteMatch = text.match(/\bnote="([^"]+)"/);
+  if (noteMatch?.[1]) return noteMatch[1];
+  const reasonMatch = text.match(/\breason=([a-z0-9_-]+)/i);
+  if (reasonMatch?.[1]) {
+    const map: Record<string, string> = {
+      periodic: '定时巡检：检测到新事件进展',
+      stall: '卡住巡检：长时间无新进展',
+      manual: '手动触发督导巡检',
+      milestone: '阶段检查点巡检',
+    };
+    return map[reasonMatch[1].toLowerCase()] ?? `触发原因：${reasonMatch[1]}`;
+  }
+  return '查看督导巡检详情';
+}
+
 function DelegatedUserBlock({
   blockId,
   text,
+  tagLabel = '主控委托任务',
+  customSummary,
   forceExpand,
   onOpenFilePath,
   onZoomImage,
@@ -1757,6 +1779,8 @@ function DelegatedUserBlock({
 }: {
   blockId: string;
   text: string;
+  tagLabel?: string;
+  customSummary?: string;
   forceExpand: boolean;
   onOpenFilePath: (filePath: string, line?: number) => void;
   onZoomImage: (src: string, alt?: string, filePath?: string) => void;
@@ -1768,6 +1792,7 @@ function DelegatedUserBlock({
   const isOpen = forceExpand || open;
 
   const summaryLine = useMemo(() => {
+    if (customSummary) return customSummary;
     const cleaned = text
       .replace(/^\s*>\s*\*\*主控委托任务\*\*[^\n]*\n?/m, '')
       .split(/\r?\n/)
@@ -1775,7 +1800,7 @@ function DelegatedUserBlock({
       .find(Boolean);
     if (!cleaned) return '查看主控委托详情';
     return cleaned.length > 72 ? `${cleaned.slice(0, 72)}…` : cleaned;
-  }, [text]);
+  }, [customSummary, text]);
 
   return (
     <div className="v3-delegated-fold" data-block-id={blockId}>
@@ -1789,7 +1814,7 @@ function DelegatedUserBlock({
         }}
       >
         <LayersIcon size={13} className="v3-tool-icon" />
-        <span className="v3-delegated-fold-tag">主控委托任务</span>
+        <span className="v3-delegated-fold-tag">{tagLabel}</span>
         <span className="v3-delegated-fold-summary">{summaryLine}</span>
         <ChevronRightIcon size={12} className={`v3-chev-svg ${isOpen ? 'open' : ''}`} />
       </button>
@@ -2392,8 +2417,15 @@ export function ConversationTimeline({
     let lastReasoning: string | null = null;
     let lastUserTs: string | null = null;
     for (const b of blocks) {
-      if (b.type === 'message' && b.role === 'user' && b.timestamp) {
-        lastUserTs = b.timestamp;
+      if (b.type === 'message' && b.role === 'user') {
+        if (b.timestamp && !isSupervisorWakeText(b.text)) {
+          lastUserTs = b.timestamp;
+        } else if (!lastUserTs && b.timestamp) {
+          lastUserTs = b.timestamp;
+        }
+        lastReasoning = null;
+      } else if (b.type === 'message' && b.role === 'assistant' && b.phase !== 'commentary') {
+        lastReasoning = null;
       } else if (b.type === 'tool_single' && b.item.kind === 'reasoning' && b.item.text) {
         lastReasoning = b.item.text;
       } else if (b.type === 'tool_group') {
@@ -2740,8 +2772,9 @@ export function ConversationTimeline({
               const dayTime = formatDayAwareTime(block.timestamp);
 
               if (block.role === 'user') {
+                const isWake = isSupervisorWakeText(block.text);
                 if (
-                  block.isDelegated &&
+                  (block.isDelegated || isWake) &&
                   !block.crossSession &&
                   !block.chips?.length &&
                   !block.images?.length &&
@@ -2751,6 +2784,8 @@ export function ConversationTimeline({
                     <DelegatedUserBlock
                       blockId={block.id}
                       text={block.text}
+                      tagLabel={isWake ? '督导巡检唤醒' : '主控委托任务'}
+                      customSummary={isWake ? summarizeSupervisorWake(block.text) : undefined}
                       forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
@@ -3026,7 +3061,7 @@ export function ConversationTimeline({
 
               const slotRole =
                 block.type === 'message' && block.role === 'user'
-                  ? block.isDelegated &&
+                  ? (block.isDelegated || isSupervisorWakeText(block.text)) &&
                     !block.chips?.length &&
                     !block.images?.length &&
                     !block.attachments?.length

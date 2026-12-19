@@ -18,20 +18,21 @@ type SplitDiffPair = {
   right: GitDiffFile['lines'][number] | null;
 };
 
-function buildSplitDiffRows(lines: GitDiffFile['lines']): SplitDiffPair[] {
+function buildSplitDiffRows(lines: GitDiffFile['lines'] | undefined): SplitDiffPair[] {
+  const safeLines = Array.isArray(lines) ? lines : [];
   const out: SplitDiffPair[] = [];
   let i = 0;
-  while (i < lines.length) {
-    const cur = lines[i]!;
+  while (i < safeLines.length) {
+    const cur = safeLines[i]!;
     if (cur.kind === 'del') {
       const dels: GitDiffFile['lines'] = [];
       const adds: GitDiffFile['lines'] = [];
-      while (i < lines.length && lines[i]!.kind === 'del') {
-        dels.push(lines[i]!);
+      while (i < safeLines.length && safeLines[i]!.kind === 'del') {
+        dels.push(safeLines[i]!);
         i++;
       }
-      while (i < lines.length && lines[i]!.kind === 'add') {
-        adds.push(lines[i]!);
+      while (i < safeLines.length && safeLines[i]!.kind === 'add') {
+        adds.push(safeLines[i]!);
         i++;
       }
       const maxLen = Math.max(dels.length, adds.length);
@@ -383,21 +384,21 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
     return (
       <div ref={draftCardRef} className="cc-comment-card v3-inline-draft-card" style={{ margin: '6px 8px' }}>
         <div style={{ fontSize: 12, color: 'var(--blue)', marginBottom: 6 }} className="mono">
-          添加行内评论：{draftLine.filePath}:{rangeStr} ({draftLine.side === 'old' ? '旧' : '新'} · Shift+点击其他行可扩展多行范围)
+          添加行内批注：{draftLine.filePath}:{rangeStr} ({draftLine.side === 'old' ? '旧' : '新'} · Shift+点击其他行可扩展多行范围)
         </div>
         <textarea
           className="cc-input"
           style={{ height: 68, padding: 8, resize: 'vertical' }}
           value={draftText}
           onChange={(e) => setDraftText(e.target.value)}
-          placeholder="输入审查意见，稍后可一键打包发回当前 Agent 修改…"
+          placeholder="输入审查批注，稍后可一键打包发回当前 Agent 修改…"
         />
-        <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-          <Button type="button" variant="primary" size="sm" disabled={busy || !draftText.trim()} onClick={handleSaveComment}>
-            保存评论
-          </Button>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 8 }}>
           <Button type="button" size="sm" onClick={() => setDraftLine(null)}>
             取消
+          </Button>
+          <Button type="button" variant="primary" size="sm" disabled={busy || !draftText.trim()} onClick={handleSaveComment}>
+            保存批注
           </Button>
         </div>
       </div>
@@ -421,11 +422,21 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
             <span>· {files.length} 文件</span>
             <span style={{ color: 'var(--green)' }}>+{totals.add}</span>
             <span style={{ color: 'var(--red)' }}>-{totals.del}</span>
-            {unsentCount > 0 && <span>· {unsentCount} 评论</span>}
+            {unsentCount > 0 && <span>· {unsentCount} 批注</span>}
           </div>
         </div>
 
         <div className="cc-diff-review-controls">
+          {noiseCount > 0 && isCompactTree && (
+            <button
+              type="button"
+              className={`cc-mini-btn ${hideNoise ? 'active' : ''}`}
+              aria-pressed={hideNoise}
+              onClick={() => setHideNoise((v) => !v)}
+            >
+              {hideNoise ? `已滤噪 (${noiseCount})` : `滤噪 (${noiseCount})`}
+            </button>
+          )}
           {!isNarrowSplit && (
             <div className="cc-segment cc-diff-mode-seg">
               <button
@@ -468,7 +479,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
             <details className="cc-card cc-review-tree cc-review-tree-disclosure">
               <summary className="cc-review-tree-summary">
                 <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 }}>
-                  {activeFile ? activeFile.path : `变更文件 (${filteredFiles.length})`}
+                  {activeFile ? activeFile.path.split('/').pop() || activeFile.path : `变更文件 (${filteredFiles.length})`}
                 </span>
                 <span className="mono" style={{ fontSize: 11, color: 'var(--dim)', flexShrink: 0 }}>
                   {filteredFiles.length > 0 ? `${selectedIdx + 1}/${filteredFiles.length}` : '0'} · 切换文件
@@ -590,30 +601,38 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
               ) : (
                 filteredFiles.map((f, idx) => {
                   const isViewed = Boolean(viewedFiles[f.path]);
+                  const baseName = f.path.split('/').pop() || f.path;
+                  const dirPrefix = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
                   return (
                     <button
                       key={f.path}
                       type="button"
+                      title={f.path}
                       className={`cc-nav-item ${idx === selectedIdx ? 'active' : ''} ${isViewed ? 'is-viewed-file' : ''}`}
                       onClick={() => setSelectedIdx(idx)}
-                      style={{ justifyContent: 'space-between', minWidth: 0 }}
+                      style={{ justifyContent: 'space-between', alignItems: 'flex-start', minWidth: 0 }}
                     >
                       <span
                         className="mono"
                         style={{
                           minWidth: 0,
                           flex: 1,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          fontSize: 12,
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 5,
+                          display: 'grid',
+                          gap: 1,
+                          textAlign: 'left',
                         }}
                       >
-                        {isViewed && <CheckIcon size={11} style={{ color: 'var(--green)', flexShrink: 0 }} />}
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{f.path}</span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                          {isViewed && <CheckIcon size={11} style={{ color: 'var(--green)', flexShrink: 0 }} />}
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12, fontWeight: 550 }}>
+                            {baseName}
+                          </span>
+                        </span>
+                        {dirPrefix && (
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 10.5, color: 'var(--quiet)' }}>
+                            {dirPrefix}
+                          </span>
+                        )}
                       </span>
                       <span className="mono" style={{ fontSize: 11, flexShrink: 0 }}>
                         <span style={{ color: 'var(--green)' }}>+{f.additions}</span>{' '}
@@ -628,8 +647,8 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
           )}
 
           <Card
-            title={activeFile ? activeFile.path : ''}
-            subtitle={isFinePointerDevice() ? '点击代码行或 + 添加评论（Shift+点击框选多行）' : '长按代码行 340ms 或点 + 添加评论'}
+            title={activeFile ? (isNarrowSplit ? activeFile.path.split('/').pop() || activeFile.path : activeFile.path) : ''}
+            subtitle={isFinePointerDevice() ? '点击代码行或 + 添加批注（Shift+点击框选多行）' : '长按代码行 340ms 或点 + 添加批注'}
             action={
               activeFile ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -792,7 +811,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
                     );
                   })
                 ) : (
-                  activeFile.lines.map((line, i) => {
+                  (Array.isArray(activeFile.lines) ? activeFile.lines : []).map((line, i) => {
                     const lineNum = line.newLine || line.oldLine;
                     const side: 'old' | 'new' = line.newLine > 0 ? 'new' : 'old';
                     const lineComments = comments.filter(
@@ -825,8 +844,14 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
                             if (!isFinePointerDevice()) e.preventDefault();
                           }}
                         >
-                          <span className="cc-diff-ln">{line.oldLine || ''}</span>
-                          <span className="cc-diff-ln">{line.newLine || ''}</span>
+                          {isNarrowSplit ? (
+                            <span className="cc-diff-ln">{line.newLine || line.oldLine || ''}</span>
+                          ) : (
+                            <>
+                              <span className="cc-diff-ln">{line.oldLine || ''}</span>
+                              <span className="cc-diff-ln">{line.newLine || ''}</span>
+                            </>
+                          )}
                           <span className="cc-diff-sig">
                             {line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' '}
                           </span>
@@ -835,8 +860,8 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
                             <button
                               type="button"
                               className="cc-diff-cmt-btn"
-                              title="添加行内评论"
-                              aria-label={`在第 ${lineNum} 行添加评论`}
+                              title="添加行内批注"
+                              aria-label={`在第 ${lineNum} 行添加批注`}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 selectCommentLine(activeFile.path, lineNum, side, e.shiftKey);
@@ -884,7 +909,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
             丢弃 worktree
           </Button>
           <span className="cc-diff-footer-count">
-            待发评论：{unsentCount} 条
+            待发批注：{unsentCount} 条
           </span>
         </div>
         <div className="cc-diff-footer-primary">
@@ -895,7 +920,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
               disabled={busy}
               onClick={handleSendComments}
             >
-              发回评论 ({unsentCount})
+              发回批注 ({unsentCount})
             </Button>
           )}
           {onAttachToComposer && unsentCount > 0 && (
@@ -904,7 +929,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
               size="sm"
               variant="ghost"
               disabled={busy}
-              title="关闭全屏 Diff 并将待发评论作为 Chip 挂入底部输入框，方便补充指示后再发"
+              title="关闭全屏 Diff 并将待发批注作为 Chip 挂入底部输入框，方便补充指示后再发"
               onClick={onAttachToComposer}
             >
               挂入输入框 ({unsentCount})

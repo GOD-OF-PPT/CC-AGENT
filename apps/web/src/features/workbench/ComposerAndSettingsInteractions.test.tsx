@@ -220,13 +220,13 @@ describe('Composer & Settings Fine-Grained Interaction Regressions', () => {
     };
 
     renderTray(baseItems);
-    // On mobile (threshold = 1), 2nd item is collapsed behind "还有 1 条（展开全部）"
-    const moreBtn = container.querySelector<HTMLButtonElement>('.v3-queue-more-bar button');
-    expect(moreBtn?.textContent).toContain('还有 1 条');
-    expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(1);
+    // On mobile, QueueTray starts collapsed as a single-line summary bar to protect reading space
+    const collapseTrigger = container.querySelector<HTMLButtonElement>('.v3-queue-collapse-summary');
+    expect(collapseTrigger?.textContent).toContain('队列 2');
+    expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(0);
 
     act(() => {
-      moreBtn!.click();
+      collapseTrigger!.click();
     });
     expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(2);
 

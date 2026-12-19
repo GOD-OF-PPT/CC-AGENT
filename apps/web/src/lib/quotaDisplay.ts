@@ -652,6 +652,30 @@ export function resolveQuotaDisplay(
 }
 
 /**
+ * Formats a mathematically consistent quota remaining/used summary.
+ * Prevents contradictory copy such as "剩余 22%（已用 62%）" when the weekly
+ * secondary cap is tighter than the primary 5h window.
+ */
+export function formatQuotaRemainingWithUsed(disp: ResolvedQuotaDisplay): string {
+  if (disp.exhausted) return '已耗尽';
+  const weeklyIsTighter =
+    disp.weeklyRemainingPct !== null &&
+    (disp.remainingPct === null || disp.weeklyRemainingPct < disp.remainingPct);
+  if (weeklyIsTighter) {
+    const weeklyPart = `周配额剩余 ${disp.weeklyRemainingPct}%${
+      disp.weeklyUsedPct !== null ? `（已用 ${disp.weeklyUsedPct}%）` : ''
+    }`;
+    if (disp.remainingPct !== null) {
+      return `${weeklyPart} · ${disp.windowLabel}剩余 ${disp.remainingPct}%`;
+    }
+    return weeklyPart;
+  }
+  const primaryRem = disp.remainingPct ?? disp.effectiveRemainingPct;
+  if (primaryRem === null) return '正常';
+  return `剩余 ${primaryRem}%${disp.usedPct !== null ? `（已用 ${disp.usedPct}%）` : ''}`;
+}
+
+/**
  * Selects one canonical quota record per harness for the active host, choosing the
  * most constrained row (exhausted / lowest remaining %) when a host reports multiple models.
  */

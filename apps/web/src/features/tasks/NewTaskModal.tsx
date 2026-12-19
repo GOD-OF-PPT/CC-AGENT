@@ -157,6 +157,7 @@ export function NewTaskModal({
     if (!justOpened) return;
     setError(null);
     setSourceMode('manual');
+    setDispatchMode('single');
     setAdvancedOpen(false);
     setWatchdogEnabled(false);
     if (isFinePointerDevice()) {

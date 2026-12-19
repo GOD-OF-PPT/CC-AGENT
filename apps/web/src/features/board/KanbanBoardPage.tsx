@@ -86,9 +86,7 @@ export function KanbanBoardPage({
   const [projectFilter, setProjectFilter] = useState('');
   const [hostFilter, setHostFilter] = useState('');
   const [roleFilter, setRoleFilter] = useState('');
-  const [hideEmptyCols, setHideEmptyCols] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth <= 640 : false,
-  );
+  const [hideEmptyCols, setHideEmptyCols] = useState(true);
   const [includeLocalExternal, setIncludeLocalExternal] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const activeFilterCount =
@@ -289,7 +287,7 @@ export function KanbanBoardPage({
             )}
           </div>
         )}
-        {urgentSummaryPills.length > 0 && (
+        {isMobileTouch && urgentSummaryPills.length > 0 && (
           <div className="v4-kanban-summary-strip" aria-label="关键状态快跳">
             {urgentSummaryPills.map(({ col, totalCount }) => (
               <button

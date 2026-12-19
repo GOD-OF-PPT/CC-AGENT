@@ -336,13 +336,23 @@ describe('AddProjectModal & Multi-Host Target Selection', () => {
     expect(container.textContent).toContain('落盘宿主机');
     expect(container.textContent).toContain('落盘：MAC-DEV（自由对话）');
 
-    // Select Antigravity harness -> shows missing CLI badge on WIN_HOST
-    const agyBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Antigravity',
-    );
-    expect(agyBtn).toBeTruthy();
+    // Select Antigravity harness via the unified Composer ModelPicker -> shows missing CLI badge on WIN_HOST
+    const modelTrigger = container.querySelector<HTMLButtonElement>('.v3-model-picker-trigger');
+    expect(modelTrigger).toBeTruthy();
     await act(async () => {
-      agyBtn!.click();
+      modelTrigger!.click();
+    });
+    const agyTab = Array.from(document.querySelectorAll<HTMLButtonElement>('.v3-model-rail-btn')).find(
+      (b) => b.textContent?.includes('Antigravity'),
+    );
+    expect(agyTab).toBeTruthy();
+    await act(async () => {
+      agyTab!.click();
+    });
+    const firstAgyModel = document.querySelector<HTMLButtonElement>('.v3-model-list [role="option"]');
+    expect(firstAgyModel).toBeTruthy();
+    await act(async () => {
+      firstAgyModel!.click();
     });
     expect(container.textContent).toContain('未装CLI');
     expect(container.textContent).toContain('落盘：MAC-DEV（自由对话） · ANTIGRAVITY');

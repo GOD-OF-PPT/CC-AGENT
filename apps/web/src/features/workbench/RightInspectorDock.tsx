@@ -4,6 +4,7 @@ import { highlightCodeHtml } from '../../components/ui/CodeHighlight';
 import {
   ArrowLeftIcon,
   CheckIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   CloseIcon,
@@ -391,6 +392,8 @@ export function RightInspectorDock({
   const [prTitle, setPrTitle] = useState('');
   const [prBody, setPrBody] = useState('');
   const [rewindOpen, setRewindOpen] = useState(false);
+  const [gitMenuOpen, setGitMenuOpen] = useState(false);
+  const gitMenuRef = useRef<HTMLDivElement | null>(null);
   const [confirmRewindTarget, setConfirmRewindTarget] = useState<ThreadCheckpointItem | null>(null);
   const [rewindRestoreFiles, setRewindRestoreFiles] = useState(false);
 
@@ -440,6 +443,23 @@ export function RightInspectorDock({
       setRewindOpen(true);
     }
   }, [rewindDrawerRequestSeq]);
+
+  useEffect(() => {
+    if (!gitMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (gitMenuRef.current && gitMenuRef.current.contains(e.target as Node)) return;
+      setGitMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setGitMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [gitMenuOpen]);
 
   // Switch to specific turn checkpoint diff when requested from TurnRollupCard
   useEffect(() => {
@@ -1160,12 +1180,13 @@ export function RightInspectorDock({
             role="tab"
             aria-selected={activeTab === 'diff'}
             aria-label={`代码 Diff${diffFiles.length > 0 ? ` (${diffFiles.length})` : ''}`}
+            title={`代码 Diff${unsentComments > 0 ? ` · ${unsentComments} 条批注` : ''}`}
             data-tip={`代码 Diff${unsentComments > 0 ? ` · ${unsentComments} 条批注` : ''}`}
             className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'diff' ? 'active' : ''}`}
             onClick={() => onTabChange('diff')}
           >
             <DiffIcon size={14} />
-            {isMobileTouch && <span className="v5-dock-tab-micro">Diff</span>}
+            {(isMobileTouch || activeTab === 'diff') && <span className="v5-dock-tab-micro">Diff</span>}
             {(diffFiles.length > 0 || unsentComments > 0) && (
               <span className="v5-dock-tab-badge mono">{unsentComments > 0 ? unsentComments : diffFiles.length}</span>
             )}
@@ -1175,36 +1196,39 @@ export function RightInspectorDock({
             role="tab"
             aria-selected={activeTab === 'files'}
             aria-label="文件目录"
+            title="文件目录"
             data-tip="文件目录"
             className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'files' ? 'active' : ''}`}
             onClick={() => onTabChange('files')}
           >
             <FolderIcon size={14} />
-            {isMobileTouch && <span className="v5-dock-tab-micro">文件</span>}
+            {(isMobileTouch || activeTab === 'files') && <span className="v5-dock-tab-micro">文件</span>}
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'terminal'}
             aria-label="宿主机终端"
+            title="宿主机终端"
             data-tip="宿主机终端"
             className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'terminal' ? 'active' : ''}`}
             onClick={() => onTabChange('terminal')}
           >
             <TerminalIcon size={14} />
-            {isMobileTouch && <span className="v5-dock-tab-micro">终端</span>}
+            {(isMobileTouch || activeTab === 'terminal') && <span className="v5-dock-tab-micro">终端</span>}
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'artifacts'}
             aria-label={`产物画廊${artifactCount > 0 ? ` (${artifactCount})` : ''}`}
+            title="产物与工具"
             data-tip="产物与工具"
             className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'artifacts' ? 'active' : ''}`}
             onClick={() => onTabChange('artifacts')}
           >
             <ImageIcon size={14} />
-            {isMobileTouch && <span className="v5-dock-tab-micro">产物</span>}
+            {(isMobileTouch || activeTab === 'artifacts') && <span className="v5-dock-tab-micro">产物</span>}
             {artifactCount > 0 && <span className="v5-dock-tab-badge mono">{artifactCount}</span>}
           </button>
           {childTasks.length > 0 && (
@@ -1213,12 +1237,13 @@ export function RightInspectorDock({
               role="tab"
               aria-selected={activeTab === 'subtasks'}
               aria-label={`协同子任务 (${childTasks.length})`}
+              title={`协同子任务 (${childTasks.length})`}
               data-tip={`协同子任务 (${childTasks.length})`}
               className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'subtasks' ? 'active' : ''}`}
               onClick={() => onTabChange('subtasks')}
             >
               <LayersIcon size={14} />
-              {isMobileTouch && <span className="v5-dock-tab-micro">子任务</span>}
+              {(isMobileTouch || activeTab === 'subtasks') && <span className="v5-dock-tab-micro">子任务</span>}
               <span className="v5-dock-tab-badge mono">{childTasks.length}</span>
             </button>
           )}
@@ -1227,12 +1252,13 @@ export function RightInspectorDock({
             role="tab"
             aria-selected={activeTab === 'details'}
             aria-label="会话详情"
+            title="会话详情"
             data-tip="会话详情"
             className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'details' ? 'active' : ''}`}
             onClick={() => onTabChange('details')}
           >
             <InfoIcon size={14} />
-            {isMobileTouch && <span className="v5-dock-tab-micro">详情</span>}
+            {(isMobileTouch || activeTab === 'details') && <span className="v5-dock-tab-micro">详情</span>}
           </button>
         </div>
         <div className="cc-dock-header-actions">
@@ -1397,7 +1423,12 @@ export function RightInspectorDock({
                             if (entry.isDir) {
                               navigateFolder(entry.path);
                             } else {
-                              if (isMobileTouch) setMobileFileView('detail');
+                              if (isMobileTouch) {
+                                setMobileFileView('detail');
+                              } else if (!dockWide) {
+                                // Narrow desktop dock: drill into full-width code viewer instead of 170px/205px crush
+                                setTreeOpen(false);
+                              }
                               void loadFile(entry.path);
                             }
                           }}
@@ -1422,7 +1453,7 @@ export function RightInspectorDock({
               </div>
             )}
 
-            {(!isMobileTouch || isMobileDrillDetail) && (
+            {(!isMobileTouch || isMobileDrillDetail) && (isMobileTouch || dockWide || !treeOpen || !selectedFile) && (
             <div className="cc-dock-viewer">
               {selectedFile ? (
                 <>
@@ -1437,12 +1468,25 @@ export function RightInspectorDock({
                         <span>{selectedFile.split('/').pop() || selectedFile}</span>
                       </button>
                     ) : (
-                      <span className="mono cc-dock-viewer-path" data-tip={selectedFile}>
-                        {selectedFile}
-                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+                        {!treeOpen && (
+                          <button
+                            type="button"
+                            className="cc-mini-btn v3-file-back-btn"
+                            title="返回文件目录树"
+                            onClick={() => setTreeOpen(true)}
+                          >
+                            <ChevronLeftIcon size={12} />
+                            <span>目录</span>
+                          </button>
+                        )}
+                        <span className="mono cc-dock-viewer-path" title={selectedFile} data-tip={selectedFile}>
+                          {selectedFile.split('/').pop() || selectedFile}
+                        </span>
+                      </div>
                     )}
                     <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
-                      {fileContent && (
+                      {fileContent && !(codeSelectRange && codeSelectRange.filePath === selectedFile) && (
                         <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
                           {formatBytes(fileContent.size)}
                         </span>
@@ -1737,130 +1781,171 @@ export function RightInspectorDock({
                     <button
                       type="button"
                       className={`cc-mini-btn ${hideNoiseFiles ? 'active' : ''}`}
+                      aria-pressed={hideNoiseFiles}
                       title="隐藏测试文件、锁文件与生成产物以专注核心逻辑"
                       onClick={() => setHideNoiseFiles((v) => !v)}
                     >
-                      {hideNoiseFiles ? `已隐藏测试/锁 (${noiseDiffCount})` : `隐藏测试/锁 (${noiseDiffCount})`}
+                      {hideNoiseFiles ? `已滤噪 (${noiseDiffCount})` : `滤噪 (${noiseDiffCount})`}
                     </button>
                   )}
                   <button
                     type="button"
                     className="cc-mini-btn"
-                    disabled={diffLoading}
-                    onClick={() => void loadDiffNow()}
-                    title="刷新实时 Diff"
+                    title="打开全屏分栏 Diff 审查与 PR 工作台"
+                    onClick={onOpenFullDiff}
                   >
-                    <RefreshIcon size={11} className={diffLoading ? 'v3-spin-icon' : ''} /> 刷新
+                    全屏
                   </button>
-                  <button
-                    type="button"
-                    className={`cc-mini-btn ${rewindOpen ? 'active' : ''}`}
-                    onClick={() => setRewindOpen((v) => !v)}
-                  >
-                    <RewindIcon size={11} /> 检查点 ({checkpoints.length})
-                  </button>
-                  <button type="button" className="cc-mini-btn" onClick={onOpenFullDiff}>
-                    全屏分栏
-                  </button>
+                  <div className="v3-diff-git-menu-wrap" ref={gitMenuRef}>
+                    <button
+                      type="button"
+                      className={`cc-mini-btn ${gitMenuOpen || commitDrawerOpen || prDrawerOpen || rewindOpen ? 'active' : ''}`}
+                      aria-expanded={gitMenuOpen}
+                      aria-haspopup="menu"
+                      title="Git 提交、PR、合并、检查点与刷新"
+                      onClick={() => setGitMenuOpen((v) => !v)}
+                    >
+                      <span>Git</span>
+                      <ChevronDownIcon size={11} />
+                    </button>
+                    {gitMenuOpen && (
+                      <div className="v3-diff-git-popover" role="menu">
+                        <button
+                          type="button"
+                          className="v3-session-more-item"
+                          role="menuitem"
+                          disabled={diffActionBusy}
+                          onClick={() => {
+                            setGitMenuOpen(false);
+                            setCommitDrawerOpen((v) => !v);
+                            setPrDrawerOpen(false);
+                            setRewindOpen(false);
+                          }}
+                        >
+                          <span>提交 Commit</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="v3-session-more-item"
+                          role="menuitem"
+                          disabled={diffActionBusy}
+                          onClick={() => {
+                            setGitMenuOpen(false);
+                            void handleOpenPrInline();
+                          }}
+                        >
+                          <span>生成 PR</span>
+                        </button>
+                        {activeTask.mode === 'worktree' && (
+                          <button
+                            type="button"
+                            className={`v3-session-more-item ${confirmMergeArm ? 'danger' : ''}`}
+                            role="menuitem"
+                            disabled={diffActionBusy}
+                            onClick={() => {
+                              if (!confirmMergeArm) {
+                                setConfirmMergeArm(true);
+                                if (mergeConfirmTimerRef.current !== null) {
+                                  window.clearTimeout(mergeConfirmTimerRef.current);
+                                }
+                                mergeConfirmTimerRef.current = window.setTimeout(() => {
+                                  setConfirmMergeArm(false);
+                                  mergeConfirmTimerRef.current = null;
+                                }, 3500);
+                                return;
+                              }
+                              if (mergeConfirmTimerRef.current !== null) {
+                                window.clearTimeout(mergeConfirmTimerRef.current);
+                                mergeConfirmTimerRef.current = null;
+                              }
+                              setConfirmMergeArm(false);
+                              setGitMenuOpen(false);
+                              void handleMergeInline();
+                            }}
+                          >
+                            <span>
+                              {confirmMergeArm ? `再次点击确认合并回 ${activeTask.baseBranch}` : `合并回 ${activeTask.baseBranch}`}
+                            </span>
+                          </button>
+                        )}
+                        <div className="v3-session-more-sep" />
+                        <button
+                          type="button"
+                          className="v3-session-more-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setGitMenuOpen(false);
+                            setRewindOpen((v) => !v);
+                          }}
+                        >
+                          <RewindIcon size={12} />
+                          <span>检查点与回退 ({checkpoints.length})</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="v3-session-more-item"
+                          role="menuitem"
+                          disabled={diffLoading}
+                          onClick={() => {
+                            setGitMenuOpen(false);
+                            void loadDiffNow();
+                          }}
+                        >
+                          <RefreshIcon size={12} className={diffLoading ? 'v3-spin-icon' : ''} />
+                          <span>刷新实时 Diff</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 
-              {/* Delivery & Review Action Strip */}
-              <div className="v3-diff-delivery-bar">
-                {unsentComments > 0 && (
-                  <>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="primary"
-                      disabled={diffActionBusy}
-                      onClick={async () => {
-                        setDiffActionBusy(true);
-                        setDiffError(null);
-                        setDiffNotice(null);
-                        try {
-                          const res = await tasksApi.sendComments(activeTask.id);
-                          setDiffNotice(`已打包 ${res.sentCount} 条行级/多行批注发回 ${activeTask.harness} 修订`);
-                          await onRefreshDetail();
-                        } catch (err) {
-                          setDiffError(err instanceof Error ? err.message : '发送批注失败');
-                        } finally {
-                          setDiffActionBusy(false);
-                        }
-                      }}
-                    >
-                      {diffActionBusy ? '发送中…' : `打包 ${unsentComments} 条批注发回 Agent`}
-                    </Button>
-                    {onAttachReviewComments && activeDetail && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="default"
-                        disabled={diffActionBusy}
-                        title="将未发送的批注作为 Chip 挂入底部输入框，可补充说明后一并发送"
-                        onClick={() => {
-                          const pending = activeDetail.comments.filter(
-                            (c) => !c.sentToAgent && !c.resolvedAt,
-                          );
-                          if (pending.length > 0) {
-                            onAttachReviewComments(pending);
-                          }
-                        }}
-                      >
-                        挂入输入框
-                      </Button>
-                    )}
-                  </>
-                )}
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={diffActionBusy}
-                  onClick={() => {
-                    setCommitDrawerOpen((v) => !v);
-                    setPrDrawerOpen(false);
-                  }}
-                >
-                  提交 Commit
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={diffActionBusy}
-                  onClick={() => void handleOpenPrInline()}
-                >
-                  生成 PR
-                </Button>
-                {activeTask.mode === 'worktree' && (
+              {/* Delivery Action Strip (only rendered when unsent inline review annotations exist) */}
+              {unsentComments > 0 && (
+                <div className="v3-diff-delivery-bar">
                   <Button
                     type="button"
                     size="sm"
-                    variant={confirmMergeArm ? 'danger' : 'default'}
+                    variant="primary"
                     disabled={diffActionBusy}
-                    onClick={() => {
-                      if (!confirmMergeArm) {
-                        setConfirmMergeArm(true);
-                        if (mergeConfirmTimerRef.current !== null) {
-                          window.clearTimeout(mergeConfirmTimerRef.current);
-                        }
-                        mergeConfirmTimerRef.current = window.setTimeout(() => {
-                          setConfirmMergeArm(false);
-                          mergeConfirmTimerRef.current = null;
-                        }, 3500);
-                        return;
+                    onClick={async () => {
+                      setDiffActionBusy(true);
+                      setDiffError(null);
+                      setDiffNotice(null);
+                      try {
+                        const res = await tasksApi.sendComments(activeTask.id);
+                        setDiffNotice(`已打包 ${res.sentCount} 条行级/多行批注发回 ${activeTask.harness} 修订`);
+                        await onRefreshDetail();
+                      } catch (err) {
+                        setDiffError(err instanceof Error ? err.message : '发送批注失败');
+                      } finally {
+                        setDiffActionBusy(false);
                       }
-                      if (mergeConfirmTimerRef.current !== null) {
-                        window.clearTimeout(mergeConfirmTimerRef.current);
-                        mergeConfirmTimerRef.current = null;
-                      }
-                      setConfirmMergeArm(false);
-                      void handleMergeInline();
                     }}
                   >
-                    {confirmMergeArm ? `确认合并回 ${activeTask.baseBranch}？` : `合并回 ${activeTask.baseBranch}`}
+                    {diffActionBusy ? '发送中…' : `发回 ${unsentComments} 条批注`}
                   </Button>
-                )}
-              </div>
+                  {onAttachReviewComments && activeDetail && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="default"
+                      disabled={diffActionBusy}
+                      title="将未发送的批注作为 Chip 挂入底部输入框，可补充说明后一并发送"
+                      onClick={() => {
+                        const pending = activeDetail.comments.filter(
+                          (c) => !c.sentToAgent && !c.resolvedAt,
+                        );
+                        if (pending.length > 0) {
+                          onAttachReviewComments(pending);
+                        }
+                      }}
+                    >
+                      挂入输入框
+                    </Button>
+                  )}
+                </div>
+              )}
 
               {/* Inline Commit Drawer */}
               {commitDrawerOpen && (
@@ -2062,14 +2147,6 @@ export function RightInspectorDock({
                 </div>
               )}
 
-              <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                {isMobileTouch ? (
-                  <>点击代码行添加单行批注，再点另一行自动扩展多行范围（如 L12–L20），随后一键打包发回 Agent 修订。</>
-                ) : (
-                  <>点击代码行添加单行批注，<strong>Shift + 点击</strong>另一行框选多行范围批注（如 L12–L20），随后一键打包发回 Agent 修订。</>
-                )}
-              </div>
-
               {diffNotice && <Banner tone="green">{diffNotice}</Banner>}
               {!diffLoading && !diffError && diffFiles.length > 0 && (
                 <div className="v3-diff-filter-row" role="search" aria-label="筛选变更文件">
@@ -2172,10 +2249,11 @@ export function RightInspectorDock({
                     const isViewed = Boolean(viewedFiles[f.path]);
                     const isCollapsed = Boolean(collapsedFiles[f.path]);
                     const isExpandedAll = Boolean(expandedDiffLines[f.path]);
+                    const safeLines = Array.isArray(f.lines) ? f.lines : [];
                     const shownLines = isExpandedAll
-                      ? f.lines
-                      : f.lines.slice(0, DEFAULT_DIFF_VISIBLE_LINES);
-                    const hiddenLineCount = f.lines.length - shownLines.length;
+                      ? safeLines
+                      : safeLines.slice(0, DEFAULT_DIFF_VISIBLE_LINES);
+                    const hiddenLineCount = safeLines.length - shownLines.length;
                     return (
                       <div
                         key={f.path}
@@ -2194,7 +2272,16 @@ export function RightInspectorDock({
                             title={f.path}
                           >
                             <ChevronRightIcon size={12} className={`v3-chev-svg ${!isCollapsed ? 'open' : ''}`} />
-                            <span className="v3-diff-file-path">{f.path}</span>
+                            <span className="v3-diff-file-path">
+                              <strong className="v3-diff-file-base">
+                                {f.path.split('/').pop() || f.path}
+                              </strong>
+                              {f.path.includes('/') && (
+                                <span className="v3-diff-file-dir">
+                                  {f.path.slice(0, f.path.lastIndexOf('/'))}
+                                </span>
+                              )}
+                            </span>
                           </button>
                           <div className="v3-diff-file-meta">
                             <span className="mono" style={{ fontSize: 11 }}>
@@ -2364,7 +2451,7 @@ export function RightInspectorDock({
                                   setExpandedDiffLines((prev) => ({ ...prev, [f.path]: true }))
                                 }
                               >
-                                展开剩余 {hiddenLineCount} 行 Diff（共 {f.lines.length} 行）
+                                展开剩余 {hiddenLineCount} 行 Diff（共 {safeLines.length} 行）
                               </button>
                             )}
                           </div>
@@ -2416,7 +2503,7 @@ export function RightInspectorDock({
                       <Button
                         type="button"
                         size="sm"
-                        variant="primary"
+                        variant="default"
                         disabled={artBusy}
                         onClick={async () => {
                           setArtBusy(true);
@@ -2547,7 +2634,7 @@ export function RightInspectorDock({
                   <Button
                     type="button"
                     size="sm"
-                    variant="primary"
+                    variant="default"
                     disabled={artBusy}
                     onClick={async () => {
                       setArtBusy(true);
@@ -2675,7 +2762,11 @@ export function RightInspectorDock({
                         className="cc-md-file-chip mono"
                         onClick={() => {
                           onTabChange('files');
-                          setMobileFileView('detail');
+                          if (isMobileTouch) {
+                            setMobileFileView('detail');
+                          } else if (!dockWide) {
+                            setTreeOpen(false);
+                          }
                           void loadFile(art.filePath!);
                         }}
                       >
@@ -2863,6 +2954,60 @@ export function RightInspectorDock({
                       );
                     })}
                 </div>
+              </div>
+            )}
+
+            {target.kind === 'task' && (
+              <div className="cc-card" style={{ padding: 12, display: 'grid', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>
+                    检查点与回退 ({checkpoints.length})
+                  </strong>
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => {
+                      onTabChange('diff');
+                      setRewindOpen(true);
+                    }}
+                  >
+                    <RewindIcon size={11} /> 管理回退
+                  </button>
+                </div>
+                {checkpoints.length === 0 ? (
+                  <div style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                    暂无回合快照，可在 Diff 面板「Git → 检查点」中手动打点。
+                  </div>
+                ) : (
+                  <div style={{ display: 'grid', gap: 5 }}>
+                    {[...checkpoints]
+                      .reverse()
+                      .slice(0, 3)
+                      .map((ck) => (
+                        <div
+                          key={ck.id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
+                            <span className="mono" style={{ fontWeight: 600, marginRight: 6 }}>
+                              #{ck.turnSeq}
+                            </span>
+                            {ck.label || '回合快照'}
+                          </span>
+                          <span className="mono" style={{ flexShrink: 0, fontSize: 11 }}>
+                            <span style={{ color: 'var(--green)' }}>+{ck.additions}</span>{' '}
+                            <span style={{ color: 'var(--red)' }}>-{ck.deletions}</span>
+                          </span>
+                        </div>
+                      ))}
+                  </div>
+                )}
               </div>
             )}
 

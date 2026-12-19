@@ -65,8 +65,8 @@
 
   --ink: #f6f5f2;
   --text: #dcdad5;
-  --dim: #918e88;
-  --quiet: #63605b;
+  --dim: #a8a49c;
+  --quiet: #8d8981;
 
   --scroll-thumb-rest: rgba(246, 245, 242, 0.10);
   --scroll-thumb-hover: rgba(246, 245, 242, 0.24);
@@ -3764,31 +3764,30 @@ pre,
   gap: 2px;
   background: var(--raised);
   border: 1px solid var(--line);
-  border-radius: 5px;
-  padding: 1px;
-  box-shadow: var(--shadow-xs);
+  border-radius: 6px;
+  padding: 2px 3px;
+  box-shadow: -12px 0 12px -4px var(--raised), var(--shadow-xs);
+  z-index: 2;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .v3-thread-row:hover .v3-thread-actions {
     display: inline-flex;
   }
-  .v3-thread-row:hover .v3-thread-top {
-    padding-right: 98px;
+  .v3-thread-row:focus-within .v3-thread-actions {
+    display: inline-flex;
   }
-  .v3-thread-row:hover .v3-thread-time {
-    display: none;
+  .v3-thread-row:hover .v3-thread-time,
+  .v3-thread-row:focus-within .v3-thread-time {
+    opacity: 0;
   }
 }
 
 .v3-thread-row.has-open-actions .v3-thread-actions {
   display: inline-flex;
 }
-.v3-thread-row.has-open-actions .v3-thread-top {
-  padding-right: 98px;
-}
 .v3-thread-row.has-open-actions .v3-thread-time {
-  display: none;
+  opacity: 0;
 }
 
 .v3-thread-action-btn {
@@ -6839,7 +6838,8 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   min-width: 0;
 }
 .v3-todo-row.status-completed {
-  color: var(--quiet);
+  color: var(--dim);
+  opacity: 0.84;
   text-decoration: line-through;
 }
 .v3-todo-row.status-completed .v3-todo-glyph {
@@ -10045,7 +10045,7 @@ body,
 }
 
 .v4-harness-chip.is-zero {
-  opacity: 0.56;
+  opacity: 0.72;
 }
 
 .v4-harness-chip:hover {
@@ -12840,8 +12840,8 @@ select.cc-input.v4-kanban-select {
   /* High-Legibility Monochrome Ink Ladder */
   --ink: #fafafa;
   --text: #d4d4d8;
-  --dim: #a1a1aa;
-  --quiet: #71717a;
+  --dim: #b4b4bd;
+  --quiet: #94949f;
 
   --scroll-thumb-rest: rgba(255, 255, 255, 0.11);
   --scroll-thumb-hover: rgba(255, 255, 255, 0.24);
@@ -16347,20 +16347,28 @@ html[data-kb-open='1'] .cc-ide-composer {
   }
 
   .cc-settings-subtabs {
-    display: grid !important;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    display: flex !important;
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
     width: 100%;
-    gap: 3px;
+    gap: 4px;
     margin-bottom: 12px;
   }
 
+  .cc-settings-subtabs::-webkit-scrollbar {
+    display: none;
+  }
+
   .cc-settings-subtab {
-    height: 36px;
-    min-height: 36px;
-    padding: 0 4px;
-    font-size: 11.5px;
+    flex: 0 0 auto;
+    height: 40px;
+    min-height: 40px;
+    padding: 0 12px;
+    font-size: 12.5px;
     justify-content: center;
-    gap: 4px;
+    gap: 5px;
     white-space: nowrap;
   }
 
@@ -18003,7 +18011,7 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
   gap: 12px;
   min-width: 0;
   max-width: 100%;
-  overflow: clip;
+  overflow: visible;
 }
 
 .v3-channel-form-card .cc-field {
@@ -20106,16 +20114,25 @@ textarea.cc-input {
 }
 .v3-channel-form-footer {
   position: sticky;
-  bottom: 0;
-  z-index: 4;
+  bottom: -18px;
+  z-index: 8;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  padding: 10px 14px 10px;
+  padding: 12px 14px calc(12px + env(safe-area-inset-bottom, 0px));
   margin: 6px -14px -14px;
-  border-top: 1px solid var(--hair);
+  border-top: 1px solid var(--line);
   background: var(--surface);
   border-radius: 0 0 10px 10px;
+  box-shadow: 0 -8px 18px -6px rgba(0, 0, 0, 0.14), 0 22px 0 0 var(--surface);
+}
+
+@media (max-width: 768px) {
+  .v3-channel-form-footer {
+    bottom: -14px;
+    padding: 12px 14px calc(14px + env(safe-area-inset-bottom, 0px));
+    box-shadow: 0 -8px 18px -6px rgba(0, 0, 0, 0.16), 0 18px 0 0 var(--surface);
+  }
 }
 
 html[data-kb-open='1'] .v3-channel-form-footer {
@@ -20507,5 +20524,486 @@ html[data-kb-open='1'] .v3-channel-form-footer {
     min-height: 40px !important;
     width: 40px !important;
     height: 40px !important;
+  }
+}
+
+/* ============================================================================
+   v6 Information Hierarchy & Interactive Reachability Polish (PC + Mobile)
+   ============================================================================ */
+
+/* UX-01 & UX-02: Sidebar progressive filter toggle & compact metadata */
+.cc-sidebar-view-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.cc-desktop-filter-toggle {
+  position: relative;
+  width: 24px !important;
+  height: 24px !important;
+  min-width: 24px !important;
+  min-height: 24px !important;
+  border-radius: 6px;
+}
+
+.cc-desktop-filter-toggle.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.v3-thread-sub .v3-origin-tag {
+  padding: 0 5px;
+  font-size: 10px;
+  line-height: 15px;
+  flex-shrink: 0;
+}
+
+/* UX-06: Calm Watchdog header badge so it doesn't overpower Diff / primary CTA */
+.cc-watchdog-toggle-btn.is-active {
+  color: var(--dim);
+  background: transparent;
+  border-color: color-mix(in srgb, var(--green) 34%, var(--hair));
+}
+.cc-watchdog-toggle-btn.is-active svg {
+  color: var(--green);
+}
+.cc-watchdog-toggle-btn.is-active:hover {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--green) 10%, transparent);
+}
+
+/* UX-10: Anchor desktop offline host toasts at bottom-right so timeline Turn #1 Diff cards are never occluded */
+@media (min-width: 861px) {
+  .v3-host-notify-stack:not(.is-compact-banner) {
+    top: auto;
+    bottom: 16px;
+    right: 16px;
+    width: min(268px, calc(100vw - 32px));
+  }
+}
+
+/* UX-13: QueueTray collapsed 1-line summary bar, clean seam above Composer, and quiet desktop row actions */
+.v3-queue-tray {
+  margin-bottom: 10px;
+}
+
+.v3-queue-tray.is-collapsed-bar {
+  margin-bottom: 8px;
+}
+
+.v3-queue-collapse-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.v3-queue-collapse-summary:hover {
+  background: var(--hover);
+}
+
+.v3-queue-collapse-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+}
+
+.v3-queue-collapse-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dim);
+}
+
+.v3-queue-collapse-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.v3-queue-fold-btn {
+  padding: 0 5px !important;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .v3-queue-row .v3-queue-actions .cc-mini-btn:not(.v3-steer-mini-btn) {
+    border-color: transparent;
+    background: transparent;
+    opacity: 0.48;
+    transition: opacity 120ms ease, background 120ms ease, border-color 120ms ease;
+  }
+  .v3-queue-row:hover .v3-queue-actions .cc-mini-btn,
+  .v3-queue-row:focus-within .v3-queue-actions .cc-mini-btn {
+    opacity: 1;
+    border-color: var(--line);
+    background: var(--surface);
+  }
+}
+
+/* UX-17, UX-18, UX-19: Right Inspector Dock slimming, horizontal Diff code, basename headers, active tab label */
+.cc-dock-tab.v5-dock-icon-tab.active .v5-dock-tab-micro {
+  display: inline;
+  font-size: 11px;
+  font-weight: 550;
+  margin-left: 3px;
+  white-space: nowrap;
+}
+
+.v3-file-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding: 2px 7px 2px 4px;
+}
+
+.v3-diff-git-menu-wrap {
+  position: relative;
+}
+
+.v3-diff-git-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 40;
+  min-width: 176px;
+  padding: 4px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-md, 0 12px 28px rgba(0, 0, 0, 0.22));
+  display: grid;
+  gap: 2px;
+}
+
+.v3-diff-file-path {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  flex: 1 1 auto;
+}
+
+.v3-diff-file-base {
+  font-weight: 600;
+  color: var(--ink);
+  flex-shrink: 0;
+  max-width: 78%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v3-diff-file-dir {
+  font-size: 10.5px;
+  color: var(--quiet);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.cc-dock-diff-table {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.cc-dock-diff-table .cc-diff-row {
+  min-width: max-content;
+}
+
+.cc-dock-diff-table .cc-diff-code {
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+/* UX-23 & UX-21: Inline plan review summary card & external session notice */
+.cc-inline-plan-review-card {
+  width: min(750px, calc(100% - 24px));
+  margin: 12px auto 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--amberline);
+  background: color-mix(in srgb, var(--amberwash) 55%, var(--surface));
+  display: grid;
+  gap: 10px;
+}
+
+.cc-inline-plan-review-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cc-inline-plan-review-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.cc-inline-plan-review-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--dim);
+  line-height: 1.45;
+}
+
+.cc-inline-plan-steps {
+  list-style: none;
+  margin: 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--hair);
+  display: grid;
+  gap: 5px;
+}
+
+.cc-inline-plan-step {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text);
+  min-width: 0;
+}
+
+.cc-inline-plan-step-idx {
+  font-size: 11px;
+  color: var(--quiet);
+  flex-shrink: 0;
+}
+
+.cc-inline-plan-step-role {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  background: var(--well);
+  border: 1px solid var(--hair);
+  color: var(--dim);
+}
+
+.cc-inline-plan-step-goal {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cc-external-session-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--hair);
+  background: var(--well);
+  font-size: 11.5px;
+  color: var(--dim);
+}
+
+/* UX-24 & UX-25: Full-height secondary modal (DiffReviewView / Kanban) & desktop Kanban auto-fit */
+@media (min-width: 960px) {
+  .v3-modal-card.xl {
+    height: calc(100dvh - 48px);
+    max-height: 940px;
+  }
+  .cc-kanban-grid:not(.is-compact-lanes) {
+    grid-template-columns: repeat(auto-fit, minmax(204px, 1fr));
+  }
+}
+
+/* UX-04, UX-12, UX-14, UX-20, UX-23, UX-24: Mobile Ergonomics, Zero-Collision Composer & >=40-44px Touch Targets */
+@media (max-width: 768px) {
+  /* Make thread row more-actions button available on ALL mobile viewports */
+  .v3-thread-touch-more-btn {
+    display: inline-flex !important;
+    align-items: center;
+    justify-content: center;
+    width: 42px;
+    height: 42px;
+    flex-shrink: 0;
+    margin: -6px -6px -6px 2px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--dim);
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  /* Lift mobile header right buttons to comfortable 42x42px touch targets */
+  .v5-mob-icon-btn {
+    width: 42px !important;
+    height: 42px !important;
+    min-width: 42px !important;
+    min-height: 42px !important;
+  }
+
+  .v3-sidebar .v4-rail-icon-btn {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  .v3-restart-chip {
+    min-height: 30px;
+    padding: 4px 10px;
+    font-size: 11px;
+  }
+
+  /* UX-12: Prevent long model/channel labels from colliding with '+' or Send button */
+  .cc-composer-bar {
+    flex-wrap: nowrap !important;
+    gap: 6px !important;
+  }
+  .cc-composer-left {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    gap: 4px;
+  }
+  .cc-composer-exec-group {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .cc-composer-exec-group .v3-model-picker-trigger {
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    min-height: 38px;
+  }
+  .cc-composer-tools-group,
+  .cc-composer-right {
+    flex-shrink: 0;
+  }
+  .cc-composer-bar .v5-composer-icon-btn,
+  .cc-composer-bar .v5-composer-icon-cta {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  /* UX-13: Comfortable QueueTray controls when expanded on mobile */
+  .v3-queue-head-actions .cc-mini-btn,
+  .v3-queue-actions .cc-mini-btn {
+    min-height: 36px;
+    min-width: 36px;
+    padding: 4px 8px;
+  }
+
+  /* UX-14: Mobile ModelPicker bottom sheet shows built-in + custom channels cleanly without offscreen scroll */
+  .v3-model-popover.is-mobile-sheet .v3-model-rail {
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: wrap !important;
+    overflow-x: visible !important;
+    max-height: 164px !important;
+    overflow-y: auto !important;
+    gap: 6px !important;
+    padding: 8px 10px !important;
+    border-right: 0 !important;
+    border-bottom: 1px solid var(--hair) !important;
+    width: 100% !important;
+  }
+  .v3-model-popover.is-mobile-sheet .v3-model-rail-divider {
+    flex-basis: 100% !important;
+    border-left: 0 !important;
+    border-top: 1px solid var(--hair) !important;
+    padding: 6px 2px 0 !important;
+    margin-top: 2px !important;
+  }
+  .v3-model-popover.is-mobile-sheet .v3-model-rail-btn {
+    width: auto !important;
+    min-height: 38px !important;
+    height: auto !important;
+    padding: 6px 10px !important;
+    border: 1px solid var(--hair) !important;
+    background: var(--surface) !important;
+  }
+  .v3-model-popover.is-mobile-sheet .v3-effort-btn {
+    min-height: 38px !important;
+    padding: 0 12px !important;
+  }
+
+  /* UX-20: NewTaskModal wrapping pill grid & comfortable touch height on mobile */
+  .v3-new-task-card .cc-new-harness-pills {
+    flex-wrap: wrap !important;
+    overflow-x: visible !important;
+  }
+  .v3-new-task-card .cc-new-harness-pill {
+    min-height: 38px !important;
+  }
+
+  /* UX-22 & UX-10: Approval buttons touch ergonomics & mobile Markdown table legibility */
+  .v3-pending-approval-actions .cc-btn,
+  .v3-approval-card .cc-btn {
+    min-height: 40px;
+  }
+  .cc-md table th:first-child,
+  .cc-md table td:first-child {
+    min-width: 78px;
+    white-space: nowrap;
+  }
+
+  /* UX-24: Full DiffReviewView mobile single-gutter horizontal scroll & compact footer */
+  .cc-diff-review-root .cc-diff-table {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .cc-diff-review-root .cc-diff-row {
+    min-width: max-content;
+  }
+  .cc-diff-review-root .cc-diff-code {
+    white-space: pre;
+    word-break: normal;
+    overflow-wrap: normal;
+  }
+  .cc-diff-footer-bar {
+    padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+    gap: 6px;
+  }
+  .cc-diff-footer-bar .cc-btn {
+    min-height: 40px;
+  }
+}
+
+/* UX-23: PlanApprovalPage mobile sticky footer flush to scrollport bottom */
+@media (max-width: 860px) {
+  .cc-plan-mobile-sticky-bar {
+    bottom: -12px;
+    box-shadow: 0 -8px 18px -6px rgba(0, 0, 0, 0.14), 0 16px 0 0 var(--bg);
+  }
+  .cc-plan-mobile-sticky-bar .cc-btn {
+    min-height: 42px;
+    flex: 1 1 0;
   }
 }

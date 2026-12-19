@@ -6,7 +6,7 @@ import {
   type QuotaStateItem,
   type WorktreeSetupProgressItem,
 } from '../../lib/api';
-import { selectHostQuotaOverviewRows } from '../../lib/quotaDisplay';
+import { formatQuotaRemainingWithUsed, selectHostQuotaOverviewRows } from '../../lib/quotaDisplay';
 import {
   THEME_PRESETS,
   getThemePresetDefinition,
@@ -614,7 +614,7 @@ export function AppShell({
                           title={
                             disp.exhausted
                               ? `${disp.displayTargetLabel} ${disp.windowLabel}：已耗尽${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}${extraHint}`
-                              : `${disp.displayTargetLabel} ${disp.windowLabel}：剩余 ${disp.effectiveRemainingPct ?? disp.remainingPct}%（已用 ${disp.usedPct}%）${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}${extraHint}`
+                              : `${disp.displayTargetLabel} ${disp.windowLabel}：${formatQuotaRemainingWithUsed(disp)}${disp.resetText ? ` · ${disp.resetText} 后重置` : ''}${extraHint}`
                           }
                         >
                           <span className="v4-quota-name">{disp.overviewLabel}</span>
@@ -666,6 +666,7 @@ export function AppShell({
           }}
           aria-haspopup={onSelectThemePreset ? 'menu' : undefined}
           aria-expanded={onSelectThemePreset ? themeMenuOpen : undefined}
+          title={`视觉风格：${themePresetDef.name}`}
           data-tip={`视觉风格：${themePresetDef.name}`}
           aria-label="切换视觉主题风格"
         >
@@ -963,6 +964,7 @@ export function AppShell({
                 type="button"
                 className="v5-mini-rail-brand"
                 onClick={() => onSelectSession({ kind: 'new', projectId: null })}
+                title="CC-AGENT 主工作台"
                 data-tip="CC-AGENT 主工作台"
                 aria-label="CC-AGENT 主工作台"
               >
@@ -979,6 +981,7 @@ export function AppShell({
                 ref={expandBtnRef}
                 type="button"
                 className="v4-rail-icon-btn"
+                title="展开左侧会话轨 (⌘B)"
                 data-tip="展开左侧会话轨"
                 data-kbd="⌘B"
                 aria-label="展开左侧会话轨"
@@ -989,6 +992,7 @@ export function AppShell({
               <button
                 type="button"
                 className="v4-rail-icon-btn is-accent"
+                title="新建会话"
                 data-tip="新建会话"
                 aria-label="新建会话"
                 onClick={() => onOpenNewTask()}
@@ -998,6 +1002,7 @@ export function AppShell({
               <button
                 type="button"
                 className="v4-rail-icon-btn v4-rail-jump-quick"
+                title="快速跳转会话、文件或命令 (⌘J)"
                 data-tip="快速跳转会话、文件或命令"
                 data-kbd="⌘J"
                 aria-label="快速跳转"
@@ -1009,6 +1014,7 @@ export function AppShell({
                 <button
                   type="button"
                   className="v4-rail-icon-btn warning"
+                  title={`待审批 ${pendingApprovalCount} 项`}
                   data-tip={`待审批 ${pendingApprovalCount} 项`}
                   aria-label={`待审批 ${pendingApprovalCount} 项`}
                   onClick={() => onJumpToPendingApproval?.()}
@@ -1020,6 +1026,11 @@ export function AppShell({
               <button
                 type="button"
                 className={`v4-rail-icon-btn v5-mini-rail-host-btn ${isDegraded || !currentHost?.online ? 'offline' : ''}`}
+                title={
+                  warningQuotas.length > 0
+                    ? `${currentHost?.name ?? '宿主机'} · ${hostStatusLabel} · 配额预警`
+                    : `${currentHost?.name ?? '未配对主机'} · ${hostStatusLabel}`
+                }
                 data-tip={
                   warningQuotas.length > 0
                     ? `${currentHost?.name ?? '宿主机'} · ${hostStatusLabel} · 配额预警`
@@ -1047,6 +1058,7 @@ export function AppShell({
                 <button
                   type="button"
                   className="v4-rail-icon-btn"
+                  title="新建项目"
                   data-tip="新建项目"
                   aria-label="新建项目"
                   onClick={() => onOpenAddProject(selectedHostId)}
@@ -1059,6 +1071,7 @@ export function AppShell({
               <button
                 type="button"
                 className="v4-rail-icon-btn"
+                title="任务看板"
                 data-tip="任务看板"
                 aria-label="任务看板"
                 onClick={() => onOpenSecondaryView('board')}
@@ -1068,6 +1081,7 @@ export function AppShell({
               <button
                 type="button"
                 className="v4-rail-icon-btn"
+                title="工作流"
                 data-tip="工作流"
                 aria-label="工作流"
                 onClick={() => onOpenSecondaryView('workflows')}
@@ -1077,6 +1091,7 @@ export function AppShell({
               <button
                 type="button"
                 className="v4-rail-icon-btn"
+                title="自动化与用量"
                 data-tip="自动化与用量"
                 aria-label="自动化与用量"
                 onClick={() => onOpenSecondaryView('automations')}
@@ -1086,6 +1101,7 @@ export function AppShell({
               <button
                 type="button"
                 className="v4-rail-icon-btn"
+                title="设置 (⌘,)"
                 data-tip="设置"
                 data-kbd="⌘,"
                 aria-label="设置"
@@ -1094,10 +1110,33 @@ export function AppShell({
                 <SettingsIcon size={15} />
               </button>
               {renderThemePickerTrigger(15)}
+              <button
+                type="button"
+                className="v4-rail-icon-btn"
+                title={
+                  theme === 'dark'
+                    ? `切换${themePresetDef.lightLabel}`
+                    : `切换${themePresetDef.darkLabel}`
+                }
+                data-tip={
+                  theme === 'dark'
+                    ? `切换${themePresetDef.lightLabel}`
+                    : `切换${themePresetDef.darkLabel}`
+                }
+                aria-label={
+                  theme === 'dark'
+                    ? `切换${themePresetDef.lightLabel}`
+                    : `切换${themePresetDef.darkLabel}`
+                }
+                onClick={onToggleTheme}
+              >
+                {theme === 'dark' ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+              </button>
               {onOpenShortcutsHelp && (
                 <button
                   type="button"
                   className="v4-rail-icon-btn"
+                  title="快捷键与触发器 (⌘/)"
                   data-tip="快捷键与触发器"
                   data-kbd="⌘/"
                   aria-label="快捷键速查表"
@@ -1109,6 +1148,7 @@ export function AppShell({
               <button
                 type="button"
                 className="v5-user-avatar-btn"
+                title={`${user.displayName || user.username} · 退出登录`}
                 data-tip={`${user.displayName || user.username} · 退出登录`}
                 aria-label="退出登录"
                 onClick={() => setLogoutConfirmOpen(true)}

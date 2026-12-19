@@ -2018,6 +2018,15 @@ export function App() {
           onOpenTimeline={() => setSecondaryView('timeline')}
           onOpenNewTask={(pid) => openNewTaskModal(pid)}
           onOpenAddProject={(hid) => openAddProjectModal(hid ?? selectedHostId, false)}
+          onOpenJumpPalette={() => {
+            setJumpMode('all');
+            setJumpOpen(true);
+          }}
+          onCollapseSidebarForInspector={() => {
+            if (!sidebarCollapsed && window.innerWidth > 768 && window.innerWidth < 1260) {
+              setSidebarCollapsed(true);
+            }
+          }}
         />
       </AppShell>
 
