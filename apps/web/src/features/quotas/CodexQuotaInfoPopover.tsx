@@ -25,6 +25,21 @@ function formatDateTime(iso?: string | null): string {
   return d.toLocaleString();
 }
 
+function formatSampledTime(iso?: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}`;
+}
+
 export interface CodexQuotaInfoButtonProps {
   disp: ResolvedQuotaDisplay;
   hostName?: string;
@@ -44,29 +59,59 @@ export function CodexQuotaInfoButton({
 }: CodexQuotaInfoButtonProps) {
   const meta = disp.codexMeta;
   const [open, setOpen] = useState(false);
-  const [copiedEmail, setCopiedEmail] = useState(false);
+  const [emailCopyState, setEmailCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const [localRefreshing, setLocalRefreshing] = useState(false);
+  const [refreshStatus, setRefreshStatus] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [posStyle, setPosStyle] = useState<CSSProperties | null>(null);
   const isMobile = useIsMobileTouch();
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
-  useBackDismiss(open, () => setOpen(false), `codex-quota-info-${disp.quota.id}`);
+  const closePopover = (restoreFocus = false) => {
+    setOpen(false);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => triggerRef.current?.focus());
+    }
+  };
 
-  // Compute smart viewport-safe position on desktop
+  useBackDismiss(open, () => closePopover(false), `codex-quota-info-${disp.quota.id}`);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Compute smart viewport-safe position on desktop, honoring scrolling ancestor clipping rect
   useLayoutEffect(() => {
     if (!open || isMobile || !triggerRef.current) {
       setPosStyle(null);
       return;
     }
-    const updatePosition = () => {
+    const updatePosition = (e?: Event) => {
+      // Ignore inner scroll inside the popover body itself
+      if (e?.type === 'scroll' && popoverRef.current && e.target instanceof Node && popoverRef.current.contains(e.target)) {
+        return;
+      }
       const trigger = triggerRef.current;
       if (!trigger) return;
       const rect = trigger.getBoundingClientRect();
-      // Auto-close if trigger scrolled completely out of viewport
+      // Auto-close if trigger scrolled out of viewport or out of its scrolling ancestor (e.g. .v3-settings-content)
       if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
         setOpen(false);
         return;
+      }
+      if (e?.type === 'scroll' && e.target instanceof HTMLElement && e.target.contains(trigger)) {
+        const sr = e.target.getBoundingClientRect();
+        if (rect.bottom < sr.top + 4 || rect.top > sr.bottom - 4) {
+          setOpen(false);
+          return;
+        }
       }
       const popWidth = Math.min(368, window.innerWidth - 24);
       const measuredHeight = popoverRef.current?.getBoundingClientRect().height ?? 0;
@@ -87,49 +132,108 @@ export function CodexQuotaInfoButton({
         top = Math.max(12, window.innerHeight - estHeight - 12);
       }
 
-      setPosStyle({
-        position: 'fixed',
-        top,
-        left,
-        width: popWidth,
+      setPosStyle((prev) => {
+        if (
+          prev &&
+          prev.top === top &&
+          prev.left === left &&
+          prev.width === popWidth
+        ) {
+          return prev;
+        }
+        return {
+          position: 'fixed',
+          top,
+          left,
+          width: popWidth,
+        };
       });
     };
 
     updatePosition();
-    const rafId = window.requestAnimationFrame(updatePosition);
+    const rafId = window.requestAnimationFrame(() => updatePosition());
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && popoverRef.current) {
+      ro = new ResizeObserver(() => updatePosition());
+      ro.observe(popoverRef.current);
+    }
     window.addEventListener('resize', updatePosition);
     window.addEventListener('scroll', updatePosition, true);
     return () => {
       window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
     };
-  }, [open, isMobile]);
+  }, [open, isMobile, disp.quota.updatedAt]);
 
-  // Capture-phase Escape + outside pointer click dismissal
+  // Initial focus into dialog, Tab focus trap (mobile modal), capture Escape & desktop outside click
   useEffect(() => {
     if (!open) return;
+    setRefreshStatus(null);
+    setRefreshError(null);
+    const focusRaf = window.requestAnimationFrame(() => {
+      popoverRef.current?.focus();
+    });
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
+        closePopover(true);
+        return;
+      }
+      if (e.key === 'Tab' && isMobile && popoverRef.current) {
+        const focusables = Array.from(
+          popoverRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          popoverRef.current.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (!active || !popoverRef.current.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     const onPointerDown = (e: PointerEvent) => {
-      const t = e.target as Node | null;
+      // On mobile, backdrop onClick handles dismissal without causing click-through onto SettingsModal
+      if (isMobile) return;
+      const t = e.target as Element | null;
       if (!t) return;
       if (popoverRef.current?.contains(t) || triggerRef.current?.contains(t)) return;
       setOpen(false);
+      // If user clicked directly on parent modal backdrop scrim, swallow the trailing click so SettingsModal stays open
+      if (t.classList?.contains('v3-modal-backdrop')) {
+        const swallowOnce = (ev: MouseEvent) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+        };
+        document.addEventListener('click', swallowOnce, { capture: true, once: true });
+        window.setTimeout(() => document.removeEventListener('click', swallowOnce, true), 400);
+      }
     };
     window.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('pointerdown', onPointerDown, true);
     return () => {
+      window.cancelAnimationFrame(focusRaf);
       window.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('pointerdown', onPointerDown, true);
     };
-  }, [open]);
+  }, [open, isMobile]);
 
   // Mobile sheet touch lock & scroll guard
   useEffect(() => {
@@ -159,14 +263,25 @@ export function CodexQuotaInfoButton({
     Boolean(hostCapabilities?.includes('quota.codex_meta')) || Boolean(meta.accountMetaSampledAt);
   const isLegacyHost = !hostSupportsCodexMeta && Boolean(hostVersion);
 
+  const unmeasuredDesktopStyle: CSSProperties = {
+    position: 'fixed',
+    width: typeof window !== 'undefined' ? Math.min(368, window.innerWidth - 24) : 368,
+    top: -9999,
+    left: -9999,
+    visibility: 'hidden',
+  };
+
+  const isBusy = refreshing || localRefreshing;
+
   const content = (
     <div
       ref={popoverRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal={isMobile ? 'true' : undefined}
       aria-label="Codex 订阅与重置卡详情"
       className={`v4-quota-info-popover ${isMobile ? 'is-mobile-sheet' : ''}`}
-      style={isMobile ? undefined : (posStyle ?? { visibility: 'hidden' })}
+      style={isMobile ? undefined : (posStyle ?? unmeasuredDesktopStyle)}
     >
       <div className="v4-quota-info-head">
         <div className="v4-quota-info-title-group">
@@ -179,7 +294,7 @@ export function CodexQuotaInfoButton({
           className="v4-quota-info-close"
           aria-label="关闭详情"
           title="关闭 (Esc)"
-          onClick={() => setOpen(false)}
+          onClick={() => closePopover(true)}
         >
           <CloseIcon size={13} />
         </button>
@@ -238,17 +353,33 @@ export function CodexQuotaInfoButton({
                       <button
                         type="button"
                         className="v4-quota-info-copy-btn"
-                        title="复制邮箱"
+                        title={
+                          emailCopyState === 'ok'
+                            ? '已复制'
+                            : emailCopyState === 'fail'
+                              ? '复制失败，请手动选中'
+                              : '复制邮箱'
+                        }
                         aria-label="复制订阅账户邮箱"
                         onClick={async () => {
                           const ok = await copyTextToClipboard(meta.accountEmail!);
-                          if (ok) {
-                            setCopiedEmail(true);
-                            window.setTimeout(() => setCopiedEmail(false), 1500);
+                          setEmailCopyState(ok ? 'ok' : 'fail');
+                          if (copyTimerRef.current !== null) {
+                            window.clearTimeout(copyTimerRef.current);
                           }
+                          copyTimerRef.current = window.setTimeout(() => {
+                            setEmailCopyState('idle');
+                            copyTimerRef.current = null;
+                          }, 1600);
                         }}
                       >
-                        {copiedEmail ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
+                        {emailCopyState === 'ok' ? (
+                          <CheckIcon size={11} />
+                        ) : emailCopyState === 'fail' ? (
+                          <span style={{ fontSize: 10, color: 'var(--red)' }}>!</span>
+                        ) : (
+                          <CopyIcon size={11} />
+                        )}
                       </button>
                     </span>
                   ) : (
@@ -457,10 +588,26 @@ export function CodexQuotaInfoButton({
         )}
       </div>
 
+      {(refreshError || refreshStatus) && (
+        <div
+          className="v4-quota-info-inline-status"
+          role={refreshError ? 'alert' : 'status'}
+          style={{
+            padding: '6px 12px',
+            fontSize: 11.5,
+            color: refreshError ? 'var(--red)' : 'var(--dim)',
+            borderTop: '1px solid var(--hair)',
+            background: refreshError ? 'var(--redwash)' : 'var(--well)',
+          }}
+        >
+          {refreshError || refreshStatus}
+        </div>
+      )}
+
       <div className="v4-quota-info-foot">
         <span className="mono">
           {meta.accountMetaSampledAt
-            ? `账户同步于 ${new Date(meta.accountMetaSampledAt).toLocaleTimeString()}`
+            ? `账户同步于 ${formatSampledTime(meta.accountMetaSampledAt)}`
             : `额度来源：${disp.sourceLabel}`}
         </span>
         {onRefresh && (
@@ -468,11 +615,24 @@ export function CodexQuotaInfoButton({
             type="button"
             className="cc-mini-btn"
             style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-            disabled={refreshing}
-            onClick={() => void onRefresh()}
+            disabled={isBusy}
+            onClick={async () => {
+              setLocalRefreshing(true);
+              setRefreshError(null);
+              setRefreshStatus('正在发起采集，等待宿主机上报…');
+              try {
+                await onRefresh();
+                setRefreshStatus('已发起采集，数据将在数秒内自动更新');
+              } catch (err) {
+                setRefreshStatus(null);
+                setRefreshError(err instanceof Error ? err.message : '发起额度采集失败');
+              } finally {
+                setLocalRefreshing(false);
+              }
+            }}
           >
-            <RefreshIcon size={11} className={refreshing ? 'v3-spin-icon' : ''} />
-            <span>{refreshing ? '采集中…' : meta.resetCredits === null && !isCustomProvider ? '立即采集' : '刷新'}</span>
+            <RefreshIcon size={11} className={isBusy ? 'v3-spin-icon' : ''} />
+            <span>{isBusy ? '采集中…' : meta.resetCredits === null && !isCustomProvider ? '立即采集' : '刷新'}</span>
           </button>
         )}
       </div>
@@ -516,7 +676,7 @@ export function CodexQuotaInfoButton({
               ref={backdropRef}
               className="v4-quota-info-sheet-backdrop"
               onClick={(e) => {
-                if (e.target === e.currentTarget) setOpen(false);
+                if (e.target === e.currentTarget) closePopover(true);
               }}
             >
               {content}

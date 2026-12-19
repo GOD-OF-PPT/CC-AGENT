@@ -1,17 +1,28 @@
 import { startRegistration } from '@simplewebauthn/browser';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   authApi,
   buildHostResumeCommand,
   hostsApi,
   isWindowsOs,
+  pushApi,
   type AuditLogItem,
   type AuthUser,
   type CredentialItem,
   type HostItem,
   type PairingCodeResponse,
 } from '../../lib/api';
-import { CopyIcon, KeyIcon, LogoutIcon, PlusIcon, RefreshIcon, StopSquareIcon, UnlockIcon } from '../../components/ui/icons';
+import {
+  CheckIcon,
+  CloseIcon,
+  CopyIcon,
+  KeyIcon,
+  LogoutIcon,
+  PlusIcon,
+  RefreshIcon,
+  StopSquareIcon,
+  UnlockIcon,
+} from '../../components/ui/icons';
 import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
@@ -19,9 +30,49 @@ import { copyTextToClipboard } from '../../lib/mobileTouch';
 const LATEST_HOST_VERSION = '0.4.19';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
-  return isWindowsOs(h.os)
-    ? `$svc = Get-Service -Name 'CC-AGENT-Host' -ErrorAction SilentlyContinue; $hpids = @(Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id); $exe = (Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); if (-not $exe) { $exe = "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" }; $kids = if ($hpids.Count -gt 0) { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $hpids -contains $_.ParentProcessId } | Select-Object -ExpandProperty ProcessId) } else { @() }; if ($svc) { Stop-Service -Name 'CC-AGENT-Host' -Force -ErrorAction SilentlyContinue }; Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; foreach ($k in $kids) { taskkill /F /T /PID $k 2>$null | Out-Null }; Start-Sleep -Seconds 1; New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile $exe; if ($svc) { Start-Service -Name 'CC-AGENT-Host' } else { Start-Process $exe -ArgumentList "run" -WindowStyle Hidden }`
-    : `curl -fsSL "${origin}/downloads/cc-host-darwin-${h.arch === 'arm64' ? 'arm64' : 'amd64'}" -o /usr/local/bin/cc-host && chmod +x /usr/local/bin/cc-host`;
+  if (isWindowsOs(h.os)) {
+    return `$svc = Get-Service -Name 'CC-AGENT-Host' -ErrorAction SilentlyContinue; $hpids = @(Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id); $exe = (Get-Process cc-host -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); if (-not $exe) { $exe = "$env:LOCALAPPDATA\\cc-agent\\cc-host.exe" }; $kids = if ($hpids.Count -gt 0) { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $hpids -contains $_.ParentProcessId } | Select-Object -ExpandProperty ProcessId) } else { @() }; if ($svc) { Stop-Service -Name 'CC-AGENT-Host' -Force -ErrorAction SilentlyContinue }; Stop-Process -Name cc-host -Force -ErrorAction SilentlyContinue; foreach ($k in $kids) { taskkill /F /T /PID $k 2>$null | Out-Null }; Start-Sleep -Seconds 1; New-Item -ItemType Directory -Force -Path (Split-Path $exe) | Out-Null; Invoke-WebRequest "${origin}/downloads/cc-host-windows-amd64.exe" -OutFile $exe; if ($svc) { Start-Service -Name 'CC-AGENT-Host' } else { Start-Process $exe -ArgumentList "run" -WindowStyle Hidden }`;
+  }
+  const osLow = (h.os ?? '').trim().toLowerCase();
+  const arch = h.arch === 'arm64' ? 'arm64' : 'amd64';
+  if (osLow === 'linux') {
+    return `EXE="$(command -v cc-host 2>/dev/null || echo "$HOME/.local/bin/cc-host")"; mkdir -p "$(dirname "$EXE")"; "$EXE" service stop 2>/dev/null || true; curl -fsSL "${origin}/downloads/cc-host-linux-${arch}" -o "$EXE.tmp" && chmod +x "$EXE.tmp" && mv "$EXE.tmp" "$EXE" && ("$EXE" service start || nohup "$EXE" run >/tmp/cc-host.log 2>&1 &)`;
+  }
+  return `EXE="$(command -v cc-host 2>/dev/null || ([ -x "$HOME/.local/bin/cc-host" ] && echo "$HOME/.local/bin/cc-host") || echo "/usr/local/bin/cc-host")"; mkdir -p "$(dirname "$EXE")"; "$EXE" service stop 2>/dev/null || true; curl -fsSL "${origin}/downloads/cc-host-darwin-${arch}" -o "$EXE.tmp" && chmod +x "$EXE.tmp" && mv "$EXE.tmp" "$EXE" && ("$EXE" service start || nohup "$EXE" run >/tmp/cc-host.log 2>&1 &)`;
+}
+
+function formatRelativeSeen(iso: string | null | undefined): string {
+  if (!iso) return '未知';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return `${Math.floor(diffSec / 86400)} 天前`;
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function formatWebAuthnError(err: unknown): string {
+  if (err && typeof err === 'object' && 'name' in err) {
+    const name = String((err as { name?: unknown }).name || '');
+    if (name === 'NotAllowedError') return '已取消 Passkey 生物识别授权，或操作超时';
+    if (name === 'InvalidStateError') return '当前设备已绑定过此 Passkey，无需重复绑定';
+    if (name === 'SecurityError') return 'Passkey 仅支持在受信任的 HTTPS 域名或 localhost 环境下绑定';
+    if (name === 'NotSupportedError') return '当前浏览器或设备不支持 Passkey 认证';
+  }
+  return err instanceof Error ? err.message : '添加 Passkey 失败';
 }
 
 function isHostVersionBelow(current: string, target: string): boolean {
@@ -48,7 +99,9 @@ interface SettingsPageProps {
   embedded?: boolean;
   onRefreshHosts: () => Promise<void>;
   onUserUpdated: (user: AuthUser) => void;
-  onLogout?: () => void;
+  onLogout?: () => Promise<void> | void;
+  onDirtyChange?: (dirty: boolean) => void;
+  onToast?: (msg: string) => void;
 }
 
 export function SettingsPage({
@@ -59,39 +112,201 @@ export function SettingsPage({
   onRefreshHosts,
   onUserUpdated,
   onLogout,
+  onDirtyChange,
+  onToast,
 }: SettingsPageProps) {
   const [labelHint, setLabelHint] = useState('');
   const [pairingCode, setPairingCode] = useState<PairingCodeResponse | null>(null);
   const [pairingOpen, setPairingOpen] = useState(() => hosts.length === 0);
+  const [pairingNowMs, setPairingNowMs] = useState(() => Date.now());
   const [credentials, setCredentials] = useState<CredentialItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [auditHasMore, setAuditHasMore] = useState(false);
+  const [auditLoadingMore, setAuditLoadingMore] = useState(false);
   const [auditVisibleCount, setAuditVisibleCount] = useState(8);
+  const [expandedAuditIds, setExpandedAuditIds] = useState<Record<string, boolean>>({});
+  const [securityLoading, setSecurityLoading] = useState(false);
   const [passkeyLabel, setPasskeyLabel] = useState('');
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [winClone, setWinClone] = useState(user.preferences.defaultCloneRootWindows);
   const [macClone, setMacClone] = useState(user.preferences.defaultCloneRootMac);
   const [dndEnabled, setDndEnabled] = useState(user.preferences.dndEnabled);
   const [dndStart, setDndStart] = useState(user.preferences.dndStart);
   const [dndEnd, setDndEnd] = useState(user.preferences.dndEnd);
+  const [prefsSaving, setPrefsSaving] = useState(false);
+  const [pushState, setPushState] = useState<'unsupported' | 'default' | 'granted' | 'denied'>(() => {
+    if (typeof window === 'undefined' || !('Notification' in window) || !('serviceWorker' in navigator)) {
+      return 'unsupported';
+    }
+    return Notification.permission as 'default' | 'granted' | 'denied';
+  });
+  const [pushBusy, setPushBusy] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [logoutBusy, setLogoutBusy] = useState(false);
   const [stopTarget, setStopTarget] = useState<HostItem | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<HostItem | null>(null);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [auditQuery, setAuditQuery] = useState('');
   const passkeyDeleteConfirm = useKeyedConfirmArm(3500);
+  const copyTimerRef = useRef<number | null>(null);
+  const errorBannerRef = useRef<HTMLDivElement | null>(null);
+  const prevHostIdsRef = useRef<Set<string>>(new Set(hosts.map((h) => h.id)));
+  const lastSyncedPrefsRef = useRef({
+    winClone: user.preferences.defaultCloneRootWindows,
+    macClone: user.preferences.defaultCloneRootMac,
+    dndEnabled: user.preferences.dndEnabled,
+    dndStart: user.preferences.dndStart,
+    dndEnd: user.preferences.dndEnd,
+  });
+
+  const isPrefsDirty =
+    winClone !== user.preferences.defaultCloneRootWindows ||
+    macClone !== user.preferences.defaultCloneRootMac ||
+    dndEnabled !== user.preferences.dndEnabled ||
+    dndStart !== user.preferences.dndStart ||
+    dndEnd !== user.preferences.dndEnd;
+
+  const pairingRemainingSec = pairingCode
+    ? Math.max(0, Math.floor((Date.parse(pairingCode.expiresAt) - pairingNowMs) / 1000))
+    : 0;
+  const pairingExpired = Boolean(pairingCode && pairingRemainingSec <= 0);
+
+  // Sync external preference updates when form hasn't been edited locally
+  useEffect(() => {
+    const prev = lastSyncedPrefsRef.current;
+    const wasClean =
+      winClone === prev.winClone &&
+      macClone === prev.macClone &&
+      dndEnabled === prev.dndEnabled &&
+      dndStart === prev.dndStart &&
+      dndEnd === prev.dndEnd;
+    if (wasClean) {
+      setWinClone(user.preferences.defaultCloneRootWindows);
+      setMacClone(user.preferences.defaultCloneRootMac);
+      setDndEnabled(user.preferences.dndEnabled);
+      setDndStart(user.preferences.dndStart);
+      setDndEnd(user.preferences.dndEnd);
+    }
+    lastSyncedPrefsRef.current = {
+      winClone: user.preferences.defaultCloneRootWindows,
+      macClone: user.preferences.defaultCloneRootMac,
+      dndEnabled: user.preferences.dndEnabled,
+      dndStart: user.preferences.dndStart,
+      dndEnd: user.preferences.dndEnd,
+    };
+  }, [
+    user.preferences.defaultCloneRootWindows,
+    user.preferences.defaultCloneRootMac,
+    user.preferences.dndEnabled,
+    user.preferences.dndStart,
+    user.preferences.dndEnd,
+  ]);
+
+  // Report unsaved preferences or active pairing code to SettingsModal
+  useEffect(() => {
+    const dirty =
+      (section === 'all' || section === 'hosts') &&
+      (isPrefsDirty || Boolean(pairingCode && !pairingExpired));
+    onDirtyChange?.(dirty);
+  }, [section, isPrefsDirty, pairingCode, pairingExpired, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, [onDirtyChange]);
+
+  // 1s live countdown while pairing code is active
+  useEffect(() => {
+    if (!pairingCode) return;
+    setPairingNowMs(Date.now());
+    const id = window.setInterval(() => setPairingNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [pairingCode]);
+
+  // Auto-detect newly paired host appearing while pairingCode is displayed
+  useEffect(() => {
+    const prevIds = prevHostIdsRef.current;
+    if (pairingCode) {
+      const newlyPaired = hosts.find((h) => !prevIds.has(h.id) && !h.revokedAt);
+      if (newlyPaired) {
+        setPairingCode(null);
+        setPairingOpen(false);
+        const msg = `新主机「${newlyPaired.name}」已配对上线！`;
+        setNotice(msg);
+        onToast?.(msg);
+      }
+    }
+    prevHostIdsRef.current = new Set(hosts.map((h) => h.id));
+  }, [hosts, pairingCode, onToast]);
+
+  useEffect(() => {
+    if (error && errorBannerRef.current) {
+      errorBannerRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [error]);
+
+  function markCopied(key: string, successMsg: string) {
+    setCopiedKey(key);
+    setError(null);
+    setNotice(successMsg);
+    onToast?.(successMsg);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedKey(null);
+      copyTimerRef.current = null;
+    }, 1800);
+  }
 
   async function loadSecurityData() {
     if (section === 'hosts') return;
+    setSecurityLoading(true);
+    setError(null);
     try {
       const [credsRes, auditRes] = await Promise.all([
         authApi.listCredentials(),
-        authApi.listAuditLogs(40),
+        authApi.listAuditLogs(40, 0),
       ]);
       setCredentials(credsRes.items);
       setAuditLogs(auditRes.items);
+      setAuditHasMore(auditRes.items.length >= 40);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载安全数据失败');
+    } finally {
+      setSecurityLoading(false);
+    }
+  }
+
+  async function loadMoreAuditLogs() {
+    if (auditLoadingMore || !auditHasMore) return;
+    setAuditLoadingMore(true);
+    setError(null);
+    try {
+      const res = await authApi.listAuditLogs(40, auditLogs.length);
+      if (res.items.length === 0) {
+        setAuditHasMore(false);
+      } else {
+        setAuditLogs((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          const merged = [...prev];
+          for (const item of res.items) {
+            if (!seen.has(item.id)) merged.push(item);
+          }
+          return merged;
+        });
+        setAuditVisibleCount((c) => c + res.items.length);
+        setAuditHasMore(res.items.length >= 40);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载更早审计日志失败');
+    } finally {
+      setAuditLoadingMore(false);
     }
   }
 
@@ -100,16 +315,19 @@ export function SettingsPage({
     void loadSecurityData();
   }, [section]);
 
-  async function handleGeneratePairingCode(e: FormEvent) {
-    e.preventDefault();
+  async function handleGeneratePairingCode(e?: FormEvent) {
+    e?.preventDefault();
     setError(null);
     setNotice(null);
     setBusy(true);
     try {
       const res = await hostsApi.createPairingCode(labelHint.trim() || undefined);
       setPairingCode(res);
+      setPairingOpen(true);
       setLabelHint('');
-      setNotice('已生成 10 分钟一次性配对码');
+      const msg = '已生成 10 分钟一次性配对码';
+      setNotice(msg);
+      onToast?.(msg);
       void loadSecurityData();
     } catch (err) {
       setError(err instanceof Error ? err.message : '生成配对码失败');
@@ -126,11 +344,11 @@ export function SettingsPage({
       const res = await hostsApi.stop(host.id);
       await onRefreshHosts();
       await loadSecurityData();
-      setNotice(
-        res.rpcAcked
-          ? `已显式停止主机「${host.name}」的 cc-host 守护进程（配对凭证保留，随时可执行 cc-host service start 恢复）`
-          : `已标记主机「${host.name}」为手动停止并断开连接（若本机进程仍在，可执行 cc-host service stop；配对凭证保留）`,
-      );
+      const msg = res.rpcAcked
+        ? `已显式停止主机「${host.name}」的 cc-host 守护进程（配对凭证保留，随时可执行 cc-host service start 恢复）`
+        : `已标记主机「${host.name}」为手动停止并断开连接（若本机进程仍在，可执行 cc-host service stop；配对凭证保留）`;
+      setNotice(msg);
+      onToast?.(`已停止主机「${host.name}」连接`);
     } catch (err) {
       setError(err instanceof Error ? err.message : '停止主机连接失败');
     } finally {
@@ -146,7 +364,9 @@ export function SettingsPage({
       await hostsApi.revoke(host.id);
       await onRefreshHosts();
       await loadSecurityData();
-      setNotice(`已立即吊销主机「${host.name}」的设备令牌并断开连接`);
+      const msg = `已立即吊销主机「${host.name}」的设备令牌并断开连接`;
+      setNotice(msg);
+      onToast?.(msg);
     } catch (err) {
       setError(err instanceof Error ? err.message : '吊销主机失败');
     } finally {
@@ -161,17 +381,16 @@ export function SettingsPage({
     try {
       const res = await hostsApi.releaseIdleSessions(host.id);
       await onRefreshHosts();
-      if (res.releasedCount > 0) {
-        setNotice(
-          `已释放主机「${host.name}」上 ${res.releasedCount} 个空闲会话锁${
-            res.skippedBusyCount > 0 ? `（保留 ${res.skippedBusyCount} 个运行中会话）` : ''
-          }，本地 Codex Desktop 可直接续聊`,
-        );
-      } else if (res.skippedBusyCount > 0) {
-        setNotice(`主机「${host.name}」上的 ${res.skippedBusyCount} 个会话均在运行中，暂无可释放的空闲会话`);
-      } else {
-        setNotice(`主机「${host.name}」当前无占锁的空闲会话`);
-      }
+      const msg =
+        res.releasedCount > 0
+          ? `已释放主机「${host.name}」上 ${res.releasedCount} 个空闲会话锁${
+              res.skippedBusyCount > 0 ? `（保留 ${res.skippedBusyCount} 个运行中会话）` : ''
+            }，本地 Codex Desktop 可直接续聊`
+          : res.skippedBusyCount > 0
+            ? `主机「${host.name}」上的 ${res.skippedBusyCount} 个会话均在运行中，暂无可释放的空闲会话`
+            : `主机「${host.name}」当前无占锁的空闲会话`;
+      setNotice(msg);
+      onToast?.(msg);
     } catch (err) {
       setError(err instanceof Error ? err.message : '释放空闲会话锁失败');
     } finally {
@@ -183,41 +402,105 @@ export function SettingsPage({
     e.preventDefault();
     setError(null);
     setNotice(null);
-    setBusy(true);
+    const trimmedWin = winClone.trim();
+    const trimmedMac = macClone.trim();
+    if (!trimmedWin || !trimmedMac) {
+      setError('Windows 与 macOS 默认 Clone 根目录均不能为空');
+      return;
+    }
+    const timeRe = /^\d{2}:\d{2}$/;
+    if (!timeRe.test(dndStart) || !timeRe.test(dndEnd)) {
+      setError('请填写有效的免打扰时间（格式 HH:MM，例如 23:00）');
+      return;
+    }
+    setPrefsSaving(true);
     try {
       const res = await authApi.updatePreferences({
-        defaultCloneRootWindows: winClone.trim(),
-        defaultCloneRootMac: macClone.trim(),
+        defaultCloneRootWindows: trimmedWin,
+        defaultCloneRootMac: trimmedMac,
         dndEnabled,
         dndStart,
         dndEnd,
       });
       onUserUpdated({ ...user, preferences: res.preferences });
-      setNotice('默认目录与免打扰设置已保存');
+      const msg = '默认目录与免打扰设置已保存';
+      setNotice(msg);
+      onToast?.(msg);
       void loadSecurityData();
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存设置失败');
     } finally {
-      setBusy(false);
+      setPrefsSaving(false);
     }
   }
 
-  async function handleAddPasskey() {
+  async function handleSubscribePush() {
+    if (typeof window === 'undefined' || !('Notification' in window) || !('serviceWorker' in navigator)) {
+      setError('当前浏览器不支持 Web Push 通知');
+      return;
+    }
+    setPushBusy(true);
+    setError(null);
+    try {
+      const perm = await Notification.requestPermission();
+      setPushState(perm as 'default' | 'granted' | 'denied');
+      if (perm !== 'granted') {
+        setError('浏览器通知权限未授予，请在站点权限设置中允许通知后重试');
+        return;
+      }
+      const reg = await navigator.serviceWorker.ready;
+      if (!reg.pushManager) {
+        setNotice('浏览器通知权限已开启（当前环境不支持 PushManager 后台推送）');
+        return;
+      }
+      const { publicKey } = await pushApi.vapidPublicKey();
+      const existing = await reg.pushManager.getSubscription();
+      const sub =
+        existing ??
+        (await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(publicKey),
+        }));
+      const subJson = sub.toJSON();
+      if (subJson.endpoint && subJson.keys?.p256dh && subJson.keys?.auth) {
+        await pushApi.subscribe({
+          endpoint: subJson.endpoint,
+          keys: { p256dh: subJson.keys.p256dh, auth: subJson.keys.auth },
+        });
+      }
+      const msg = '浏览器实时审批推送通知已开启并同步至服务器';
+      setNotice(msg);
+      onToast?.(msg);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '开启 Web Push 推送失败');
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleAddPasskey(e?: FormEvent) {
+    e?.preventDefault();
+    if (typeof window === 'undefined' || typeof window.PublicKeyCredential === 'undefined') {
+      setError('当前浏览器或环境不支持 Passkey（需在 HTTPS / localhost 下的现代浏览器中绑定）');
+      return;
+    }
     setError(null);
     setNotice(null);
-    setBusy(true);
+    setPasskeyBusy(true);
     try {
       const { challengeId, options } = await authApi.addPasskeyOptions();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const reg = await startRegistration({ optionsJSON: options as any });
       await authApi.addPasskeyVerify(challengeId, reg, passkeyLabel.trim() || undefined);
       setPasskeyLabel('');
-      setNotice('新设备 Passkey 绑定成功');
+      const msg = '新设备 Passkey 绑定成功';
+      setNotice(msg);
+      onToast?.(msg);
       await loadSecurityData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '添加 Passkey 失败');
+      setError(formatWebAuthnError(err));
     } finally {
-      setBusy(false);
+      setPasskeyBusy(false);
     }
   }
 
@@ -227,7 +510,9 @@ export function SettingsPage({
     setBusy(true);
     try {
       await authApi.deletePasskey(id);
-      setNotice('Passkey 已移除');
+      const msg = 'Passkey 已移除';
+      setNotice(msg);
+      onToast?.(msg);
       await loadSecurityData();
     } catch (err) {
       setError(err instanceof Error ? err.message : '移除 Passkey 失败');
@@ -239,15 +524,21 @@ export function SettingsPage({
   const loginFactorCount = credentials.filter((c) => c.kind === 'passkey' || c.kind === 'totp').length;
   const showHostsSection = section === 'all' || section === 'hosts';
   const showSecuritySection = section === 'all' || section === 'security';
+  const localTz =
+    typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC';
+  const isCrossMidnightDnd = Boolean(dndStart && dndEnd && dndStart > dndEnd);
+
   const filteredAuditLogs = auditQuery.trim()
     ? auditLogs.filter((log) => {
         const q = auditQuery.trim().toLowerCase();
+        const detailStr = log.detail ? JSON.stringify(log.detail).toLowerCase() : '';
         return (
           log.action.toLowerCase().includes(q) ||
           log.actor.toLowerCase().includes(q) ||
           log.targetType.toLowerCase().includes(q) ||
           (log.targetId ?? '').toLowerCase().includes(q) ||
-          (log.ip ?? '').toLowerCase().includes(q)
+          (log.ip ?? '').toLowerCase().includes(q) ||
+          detailStr.includes(q)
         );
       })
     : auditLogs;
@@ -279,7 +570,11 @@ export function SettingsPage({
         </div>
       )}
 
-      {error && <Banner tone="error">{error}</Banner>}
+      {error && (
+        <div ref={errorBannerRef}>
+          <Banner tone="error">{error}</Banner>
+        </div>
+      )}
       {notice && <Banner tone="green">{notice}</Banner>}
 
       <div className="cc-settings-grid">
@@ -299,14 +594,21 @@ export function SettingsPage({
               >
                 <RefreshIcon size={12} /> 刷新
               </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={pairingOpen ? 'default' : 'primary'}
-                onClick={() => setPairingOpen((v) => !v)}
-              >
-                <PlusIcon size={12} /> {pairingOpen ? '收起配对' : '配对新主机'}
-              </Button>
+              {hosts.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={pairingOpen ? 'default' : 'primary'}
+                  onClick={() => setPairingOpen((v) => !v)}
+                >
+                  <PlusIcon size={12} />{' '}
+                  {pairingOpen
+                    ? '收起配对'
+                    : pairingCode && !pairingExpired
+                      ? '配对新主机（有活跃码）'
+                      : '配对新主机'}
+                </Button>
+              )}
             </div>
           }
         >
@@ -316,10 +618,17 @@ export function SettingsPage({
             ) : (
               hosts.map((h) => {
                 const needsUpgrade = !h.revokedAt && isHostVersionBelow(h.version, LATEST_HOST_VERSION);
+                const installedClis = (h.clis ?? []).filter((c) => c.installed);
+                const upgradeCopyKey = `upgrade:${h.id}`;
+                const resumeCopyKey = `resume:${h.id}`;
                 const handleCopyUpgrade = async () => {
                   const cmd = buildHostUpgradeCommand(h, window.location.origin);
                   const ok = await copyTextToClipboard(cmd);
-                  setNotice(ok ? '已复制一键升级命令到剪贴板' : '复制失败，请手动复制升级命令');
+                  if (ok) {
+                    markCopied(upgradeCopyKey, '已复制一键升级命令到剪贴板');
+                  } else {
+                    setError('复制失败，请检查浏览器剪贴板权限或手动复制升级命令');
+                  }
                 };
                 return (
                 <div key={h.id} className="cc-host-card">
@@ -330,16 +639,19 @@ export function SettingsPage({
                       <Badge>{h.os}/{h.arch}</Badge>
                       <Badge>v{h.version}</Badge>
                       {!h.revokedAt && !h.online && h.stoppedAt && <Badge tone="amber">已手动停止</Badge>}
+                      {!h.revokedAt && !h.online && !h.stoppedAt && h.lastSeenAt && (
+                        <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+                          离线 · 上次活跃 {formatRelativeSeen(h.lastSeenAt)}
+                        </span>
+                      )}
                       {h.revokedAt && <Badge tone="red">已吊销</Badge>}
                     </div>
                   </div>
-                  {h.clis && h.clis.length > 0 && (
+                  {installedClis.length > 0 && (
                     <div className="cc-host-card-clis">
-                      {h.clis
-                        .filter((c) => c.installed)
-                        .map((c) => (
-                          <HarnessBadge key={c.kind} kind={c.kind} />
-                        ))}
+                      {installedClis.map((c) => (
+                        <HarnessBadge key={c.kind} kind={c.kind} />
+                      ))}
                     </div>
                   )}
                   {needsUpgrade && (
@@ -354,7 +666,8 @@ export function SettingsPage({
                         style={{ flexShrink: 0 }}
                         onClick={() => void handleCopyUpgrade()}
                       >
-                        <CopyIcon size={12} /> 复制一键升级命令
+                        {copiedKey === upgradeCopyKey ? <CheckIcon size={12} /> : <CopyIcon size={12} />}{' '}
+                        {copiedKey === upgradeCopyKey ? '已复制' : '复制一键升级命令'}
                       </Button>
                     </div>
                   )}
@@ -368,7 +681,8 @@ export function SettingsPage({
                           title={`复制最新 v${LATEST_HOST_VERSION} 宿主机一键升级/重装命令`}
                           onClick={() => void handleCopyUpgrade()}
                         >
-                          <CopyIcon size={12} /> 复制升级命令
+                          {copiedKey === upgradeCopyKey ? <CheckIcon size={12} /> : <CopyIcon size={12} />}{' '}
+                          {copiedKey === upgradeCopyKey ? '已复制' : '复制升级命令'}
                         </Button>
                       )}
                       {h.online && (h.metrics?.activeSessions ?? 0) > 0 && (
@@ -403,14 +717,18 @@ export function SettingsPage({
                           title="复制宿主机恢复启动命令（保留原配对凭证）"
                           onClick={async () => {
                             const ok = await copyTextToClipboard(buildHostResumeCommand(h));
-                            setNotice(
-                              ok
-                                ? '已复制宿主机恢复启动命令（在宿主机终端执行即可重新连接）'
-                                : '复制失败，请在宿主机终端执行 cc-host service start',
-                            );
+                            if (ok) {
+                              markCopied(
+                                resumeCopyKey,
+                                '已复制宿主机恢复启动命令（在宿主机终端执行即可重新连接）',
+                              );
+                            } else {
+                              setError('复制失败，请在宿主机终端执行 cc-host service start');
+                            }
                           }}
                         >
-                          <CopyIcon size={12} /> 复制恢复命令
+                          {copiedKey === resumeCopyKey ? <CheckIcon size={12} /> : <CopyIcon size={12} />}{' '}
+                          {copiedKey === resumeCopyKey ? '已复制' : '复制恢复命令'}
                         </Button>
                       )}
                       <Button
@@ -437,7 +755,7 @@ export function SettingsPage({
             )}
           </div>
 
-          {(pairingOpen || pairingCode || hosts.length === 0) && (
+          {(pairingOpen || hosts.length === 0) && (
             <div className="cc-host-pair-section" style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--hair)' }}>
               <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)', marginBottom: 8 }}>
                 配对新宿主机
@@ -450,29 +768,51 @@ export function SettingsPage({
                   placeholder="主机别名（如 Win11-PC / Mac-Dev）"
                 />
                 <Button type="submit" variant="primary" disabled={busy}>
-                  生成配对码
+                  {busy ? '生成中…' : '生成配对码'}
                 </Button>
               </form>
 
               {pairingCode && (
                 <div style={{ display: 'grid', gap: 8 }}>
-                  <Banner tone="amber">
-                    一次性配对码：<strong className="mono">{pairingCode.code}</strong>（有效期至{' '}
-                    {new Date(pairingCode.expiresAt).toLocaleTimeString()}）
-                  </Banner>
-                  <div className="cc-code-block">{pairingCode.cliCommand}</div>
-                  <div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      onClick={async () => {
-                        const ok = await copyTextToClipboard(pairingCode.cliCommand);
-                        setNotice(ok ? '已复制配对命令到剪贴板' : '复制失败，请长按上方命令手动选择');
-                      }}
-                    >
-                      <CopyIcon size={13} /> 复制配对命令
-                    </Button>
-                  </div>
+                  {pairingExpired ? (
+                    <Banner tone="error">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                        <span>配对码已过期，请重新生成新配对码。</span>
+                        <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => void handleGeneratePairingCode()}>
+                          重新生成
+                        </Button>
+                      </div>
+                    </Banner>
+                  ) : (
+                    <>
+                      <Banner tone="amber">
+                        一次性配对码：<strong className="mono">{pairingCode.code}</strong>（剩余{' '}
+                        <strong className="mono">
+                          {String(Math.floor(pairingRemainingSec / 60)).padStart(2, '0')}:
+                          {String(pairingRemainingSec % 60).padStart(2, '0')}
+                        </strong>{' '}
+                        · 配对成功后将自动刷新上线）
+                      </Banner>
+                      <div className="cc-code-block">{pairingCode.cliCommand}</div>
+                      <div>
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={async () => {
+                            const ok = await copyTextToClipboard(pairingCode.cliCommand);
+                            if (ok) {
+                              markCopied('pairing-cmd', '已复制配对命令到剪贴板');
+                            } else {
+                              setError('复制失败，请长按上方命令手动选择');
+                            }
+                          }}
+                        >
+                          {copiedKey === 'pairing-cmd' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}{' '}
+                          {copiedKey === 'pairing-cmd' ? '已复制' : '复制配对命令'}
+                        </Button>
+                      </div>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -481,7 +821,8 @@ export function SettingsPage({
 
         <Card
           title="默认 Clone 目录与通知免打扰"
-          subtitle="GitHub 托管克隆默认根目录与推送静默时段"
+          subtitle="GitHub 托管克隆默认根目录、Web Push 实时推送与静默时段"
+          action={isPrefsDirty ? <Badge tone="amber">有未保存更改</Badge> : undefined}
         >
           <form onSubmit={handleSavePreferences} style={{ display: 'grid', gap: 12 }}>
             <label className="cc-field">
@@ -500,17 +841,50 @@ export function SettingsPage({
                 onChange={(e) => setMacClone(e.target.value)}
               />
             </label>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, padding: '8px 10px', borderRadius: 8, border: '1px solid var(--hair)', background: 'var(--well)' }}>
+              <div style={{ minWidth: 0, flex: '1 1 180px' }}>
+                <div style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink)' }}>
+                  浏览器实时通知（Web Push）
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--dim)', marginTop: 2 }}>
+                  {pushState === 'granted'
+                    ? '已开启通知权限，可接收任务审批与完成提醒'
+                    : pushState === 'denied'
+                      ? '浏览器已拦截通知，请在地址栏站点权限中手动改为「允许」'
+                      : pushState === 'unsupported'
+                        ? '当前浏览器环境不支持 Web Push（iOS 请先添加到主屏幕）'
+                        : '开启后可在后台及时收到高危审批与完工推送'}
+                </div>
+              </div>
+              {pushState !== 'unsupported' && (
+                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={pushState === 'granted' ? 'ghost' : 'default'}
+                    disabled={pushBusy || pushState === 'denied'}
+                    onClick={() => void handleSubscribePush()}
+                  >
+                    {pushBusy ? '同步中…' : pushState === 'granted' ? '重新同步订阅' : '开启推送通知'}
+                  </Button>
+                </div>
+              )}
+            </div>
+            <label
+              htmlFor="dnd-toggle"
+              className="cc-settings-toggle-row"
+              style={{ display: 'flex', alignItems: 'center', gap: 10, minHeight: 38, cursor: 'pointer' }}
+            >
               <input
                 id="dnd-toggle"
                 type="checkbox"
                 checked={dndEnabled}
                 onChange={(e) => setDndEnabled(e.target.checked)}
               />
-              <label htmlFor="dnd-toggle" style={{ color: 'var(--ink)', fontSize: 13 }}>
+              <span style={{ color: 'var(--ink)', fontSize: 13 }}>
                 启用夜间免打扰（DND，仅普通通知静默，审批请求保持可见）
-              </label>
-            </div>
+              </span>
+            </label>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 10 }}>
               <label className="cc-field">
                 <span className="cc-label">开始时间</span>
@@ -533,10 +907,33 @@ export function SettingsPage({
                 />
               </label>
             </div>
-            <div>
-              <Button type="submit" variant="primary" disabled={busy}>
-                保存偏好设置
+            {dndEnabled && (
+              <div style={{ fontSize: 11.5, color: 'var(--dim)' }} className="mono">
+                静默区间：{dndStart} – {isCrossMidnightDnd ? `次日 ${dndEnd}` : dndEnd}（本机时区 {localTz} · 服务端按部署时区评估）
+              </div>
+            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <Button type="submit" variant="primary" disabled={prefsSaving || !isPrefsDirty}>
+                {prefsSaving ? '保存中…' : '保存偏好设置'}
               </Button>
+              {isPrefsDirty && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={prefsSaving}
+                  onClick={() => {
+                    setWinClone(user.preferences.defaultCloneRootWindows);
+                    setMacClone(user.preferences.defaultCloneRootMac);
+                    setDndEnabled(user.preferences.dndEnabled);
+                    setDndStart(user.preferences.dndStart);
+                    setDndEnd(user.preferences.dndEnd);
+                    setError(null);
+                  }}
+                >
+                  还原修改
+                </Button>
+              )}
             </div>
           </form>
         </Card>
@@ -549,19 +946,24 @@ export function SettingsPage({
           title="Passkey 与认证凭证"
           subtitle="支持在 iPhone / MacBook / Windows 等多设备分别绑定 Passkey"
         >
-          <div className="cc-inline-form-row" style={{ marginBottom: 12 }}>
+          <form onSubmit={handleAddPasskey} className="cc-inline-form-row" style={{ marginBottom: 12 }}>
             <input
               className="cc-input"
               value={passkeyLabel}
               onChange={(e) => setPasskeyLabel(e.target.value)}
               placeholder="新设备名称（如 iPhone Face ID）"
             />
-            <Button type="button" variant="primary" onClick={handleAddPasskey} disabled={busy}>
-              <KeyIcon size={14} /> 添加 Passkey
+            <Button type="submit" variant="primary" disabled={busy || passkeyBusy}>
+              <KeyIcon size={14} /> {passkeyBusy ? '绑定中…' : '添加 Passkey'}
             </Button>
-          </div>
+          </form>
 
           <div style={{ display: 'grid', gap: 8 }}>
+            {securityLoading && credentials.length === 0 ? (
+              <div style={{ color: 'var(--dim)', fontSize: 12 }}>正在加载认证凭证…</div>
+            ) : credentials.length === 0 ? (
+              <div style={{ color: 'var(--dim)', fontSize: 12 }}>暂无已绑定的认证凭证。</div>
+            ) : null}
             {credentials.map((cr) => (
               <div
                 key={cr.id}
@@ -595,6 +997,7 @@ export function SettingsPage({
                     variant="danger"
                     size="sm"
                     disabled={busy || loginFactorCount <= 1}
+                    title={loginFactorCount <= 1 ? '至少保留一种登录凭证（Passkey 或 TOTP）' : '移除此设备 Passkey'}
                     onClick={() => passkeyDeleteConfirm.trigger(cr.id, () => handleDeletePasskey(cr.id))}
                   >
                     {passkeyDeleteConfirm.armedKey === cr.id ? '确认移除？' : '移除'}
@@ -612,62 +1015,112 @@ export function SettingsPage({
             <Button
               type="button"
               size="sm"
+              disabled={securityLoading}
               onClick={() => void loadSecurityData()}
             >
-              <RefreshIcon size={12} /> 刷新
+              <RefreshIcon size={12} className={securityLoading ? 'v3-spin-icon' : ''} />{' '}
+              {securityLoading ? '刷新中…' : '刷新'}
             </Button>
           }
         >
           {auditLogs.length > 0 && (
-            <div style={{ marginBottom: 10 }}>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 10 }}>
               <input
                 className="cc-input"
+                style={{ flex: 1, minWidth: 0 }}
                 aria-label="筛选审计日志"
-                placeholder="筛选操作、目标或 IP…"
+                placeholder="筛选操作、目标、详情或 IP…"
                 value={auditQuery}
                 onChange={(e) => {
                   setAuditQuery(e.target.value);
                   setAuditVisibleCount(8);
                 }}
               />
+              {auditQuery && (
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  aria-label="清空审计日志筛选"
+                  onClick={() => {
+                    setAuditQuery('');
+                    setAuditVisibleCount(8);
+                  }}
+                >
+                  <CloseIcon size={11} />
+                </button>
+              )}
+              {auditQuery.trim() && (
+                <span className="mono" style={{ fontSize: 11, color: 'var(--dim)', flexShrink: 0 }}>
+                  {filteredAuditLogs.length} 条
+                </span>
+              )}
             </div>
           )}
           <div style={{ display: 'grid', gap: 6 }}>
-            {filteredAuditLogs.length === 0 ? (
+            {securityLoading && auditLogs.length === 0 ? (
+              <div style={{ color: 'var(--dim)', fontSize: 12 }}>正在加载审计记录…</div>
+            ) : filteredAuditLogs.length === 0 ? (
               <div style={{ color: 'var(--dim)', fontSize: 12 }}>
                 {auditLogs.length === 0 ? '暂无审计记录。' : '未找到匹配的审计记录。'}
               </div>
             ) : (
               <>
-                {filteredAuditLogs.slice(0, auditVisibleCount).map((log) => (
-                  <div
-                    key={log.id}
-                    style={{
-                      padding: '7px 10px',
-                      borderRadius: 6,
-                      border: '1px solid var(--hair)',
-                      background: 'var(--well)',
-                      fontSize: 12,
-                      minWidth: 0,
-                      overflowWrap: 'anywhere',
-                    }}
-                  >
-                    <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '2px 8px' }}>
-                      <span className="mono" style={{ color: 'var(--blue)' }}>
-                        {log.action}
-                      </span>
-                      <span style={{ color: 'var(--quiet)', fontSize: 11 }}>
-                        {new Date(log.createdAt).toLocaleString()}
-                      </span>
+                {filteredAuditLogs.slice(0, auditVisibleCount).map((log) => {
+                  const hasDetail = Boolean(log.detail && Object.keys(log.detail).length > 0);
+                  const isDetailOpen = Boolean(expandedAuditIds[log.id]);
+                  return (
+                    <div
+                      key={log.id}
+                      style={{
+                        padding: '7px 10px',
+                        borderRadius: 6,
+                        border: '1px solid var(--hair)',
+                        background: 'var(--well)',
+                        fontSize: 12,
+                        minWidth: 0,
+                        overflowWrap: 'anywhere',
+                      }}
+                    >
+                      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '2px 8px' }}>
+                        <span className="mono" style={{ color: 'var(--blue)' }}>
+                          {log.action}
+                        </span>
+                        <span style={{ color: 'var(--dim)', fontSize: 11 }}>
+                          {new Date(log.createdAt).toLocaleString()}
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6, color: 'var(--dim)', fontSize: 11.5, marginTop: 2 }}>
+                        <span>
+                          actor={log.actor} · target={log.targetType}
+                          {log.targetId ? `/${log.targetId.slice(0, 12)}` : ''} · ip={log.ip || '—'}
+                        </span>
+                        {hasDetail && (
+                          <button
+                            type="button"
+                            className="cc-mini-btn"
+                            style={{ padding: '1px 6px', minHeight: 22, fontSize: 11 }}
+                            aria-expanded={isDetailOpen}
+                            onClick={() =>
+                              setExpandedAuditIds((prev) => ({ ...prev, [log.id]: !prev[log.id] }))
+                            }
+                          >
+                            {isDetailOpen ? '收起详情' : '详情'}
+                          </button>
+                        )}
+                      </div>
+                      {hasDetail && isDetailOpen && (
+                        <pre
+                          className="cc-code-block mono"
+                          style={{ margin: '6px 0 0', fontSize: 11, whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}
+                        >
+                          {JSON.stringify(log.detail, null, 2)}
+                        </pre>
+                      )}
                     </div>
-                    <div style={{ color: 'var(--dim)', fontSize: 11.5, marginTop: 2 }}>
-                      actor={log.actor} · target={log.targetType}
-                      {log.targetId ? `/${log.targetId.slice(0, 12)}` : ''} · ip={log.ip || '—'}
-                    </div>
-                  </div>
-                ))}
-                {filteredAuditLogs.length > auditVisibleCount && (
-                  <div style={{ display: 'flex', justifyContent: 'center', marginTop: 4 }}>
+                  );
+                })}
+                <div style={{ display: 'flex', justifyContent: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+                  {filteredAuditLogs.length > auditVisibleCount && (
                     <Button
                       type="button"
                       size="sm"
@@ -676,8 +1129,19 @@ export function SettingsPage({
                     >
                       显示更多（剩余 {filteredAuditLogs.length - auditVisibleCount} 条）
                     </Button>
-                  </div>
-                )}
+                  )}
+                  {auditHasMore && filteredAuditLogs.length <= auditVisibleCount && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={auditLoadingMore}
+                      onClick={() => void loadMoreAuditLogs()}
+                    >
+                      {auditLoadingMore ? '加载中…' : '加载更早记录'}
+                    </Button>
+                  )}
+                </div>
               </>
             )}
           </div>
@@ -685,6 +1149,7 @@ export function SettingsPage({
 
         {onLogout && (
           <Card
+            className="cc-settings-span-full"
             title="当前登录会话"
             subtitle={`已登录账户：${user.displayName || user.username}（@${user.username}）`}
           >
@@ -696,6 +1161,7 @@ export function SettingsPage({
                 type="button"
                 variant="danger"
                 size="sm"
+                disabled={logoutBusy}
                 onClick={() => setLogoutConfirmOpen(true)}
               >
                 <LogoutIcon size={13} /> 退出登录
@@ -713,10 +1179,22 @@ export function SettingsPage({
           description="确定要退出当前设备的 CC-AGENT 登录状态吗？运行中的宿主机任务不受影响。"
           confirmLabel="确认退出登录"
           danger
-          onCancel={() => setLogoutConfirmOpen(false)}
-          onConfirm={() => {
-            setLogoutConfirmOpen(false);
-            onLogout();
+          busy={logoutBusy}
+          onCancel={() => {
+            if (!logoutBusy) setLogoutConfirmOpen(false);
+          }}
+          onConfirm={async () => {
+            setLogoutBusy(true);
+            setError(null);
+            try {
+              await onLogout();
+              setLogoutConfirmOpen(false);
+            } catch (err) {
+              setLogoutConfirmOpen(false);
+              setError(err instanceof Error ? err.message : '退出登录失败，请稍后重试');
+            } finally {
+              setLogoutBusy(false);
+            }
           }}
         />
       )}
@@ -737,11 +1215,17 @@ export function SettingsPage({
         }
         confirmLabel="确认停止连接"
         busy={busy}
-        onCancel={() => setStopTarget(null)}
+        onCancel={() => {
+          if (!busy) setStopTarget(null);
+        }}
         onConfirm={async () => {
           const target = stopTarget;
-          setStopTarget(null);
-          if (target) await handleStopHost(target);
+          if (!target) return;
+          try {
+            await handleStopHost(target);
+          } finally {
+            setStopTarget(null);
+          }
         }}
       />
       <ConfirmModal
@@ -756,11 +1240,17 @@ export function SettingsPage({
         confirmLabel="确认吊销令牌"
         danger
         busy={busy}
-        onCancel={() => setRevokeTarget(null)}
+        onCancel={() => {
+          if (!busy) setRevokeTarget(null);
+        }}
         onConfirm={async () => {
           const target = revokeTarget;
-          setRevokeTarget(null);
-          if (target) await handleRevokeHost(target);
+          if (!target) return;
+          try {
+            await handleRevokeHost(target);
+          } finally {
+            setRevokeTarget(null);
+          }
         }}
       />
       </>

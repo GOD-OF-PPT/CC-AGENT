@@ -2,6 +2,7 @@ import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { TaskDetailResponse } from '../../../lib/api';
+import { VISUAL_VIEWPORT_EVENT, useBackDismiss } from '../../../lib/mobileTouch';
 
 export interface ContextUsageSummary {
   usedTokens: number;
@@ -139,7 +140,7 @@ export function extractLatestContextUsage(
   return null;
 }
 
-function formatTokensShort(n: number): string {
+export function formatTokensShort(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(n);
@@ -156,8 +157,11 @@ export function ContextUsageRing({
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const [popPos, setPopPos] = useState<{ left: number; top: number; openBelow: boolean } | null>(null);
+
+  useBackDismiss(open, () => setOpen(false), 'context-usage-popover');
 
   useLayoutEffect(() => {
     if (!open || !wrapRef.current || typeof window === 'undefined') {
@@ -167,23 +171,46 @@ export function ContextUsageRing({
     const update = () => {
       if (!wrapRef.current) return;
       const rect = wrapRef.current.getBoundingClientRect();
-      const popW = Math.min(220, window.innerWidth - 20);
-      const left = Math.max(10, Math.min(window.innerWidth - popW - 10, rect.right - popW));
-      const openBelow = rect.top < 150;
-      const top = openBelow ? Math.min(window.innerHeight - 130, rect.bottom + 6) : Math.max(10, rect.top - 6);
+      const vv = window.visualViewport;
+      const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
+      const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
+      const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
+      const margin = 10;
+      const popRect = popoverRef.current?.getBoundingClientRect();
+      const popW = Math.min(240, vw - margin * 2);
+      const popH = popRect && popRect.height > 20 ? Math.ceil(popRect.height) : 132;
+      const left = Math.max(margin, Math.min(vw - popW - margin, rect.right - popW));
+      const spaceAbove = rect.top - (offsetTop + margin) - 6;
+      const spaceBelow = offsetTop + vh - margin - rect.bottom - 6;
+      const openBelow = spaceAbove < popH && spaceBelow > spaceAbove;
+      const top = openBelow
+        ? Math.min(offsetTop + vh - margin - popH, rect.bottom + 6)
+        : Math.max(offsetTop + margin + popH, rect.top - 6);
       setPopPos({ left, top, openBelow });
     };
     update();
+    const raf = window.requestAnimationFrame(update);
     window.addEventListener('resize', update);
+    window.addEventListener(VISUAL_VIEWPORT_EVENT, update);
     window.addEventListener('scroll', update, true);
     return () => {
+      window.cancelAnimationFrame(raf);
       window.removeEventListener('resize', update);
+      window.removeEventListener(VISUAL_VIEWPORT_EVENT, update);
       window.removeEventListener('scroll', update, true);
     };
-  }, [open]);
+  }, [open, usage?.isWarning, Boolean(onCompact)]);
 
   useEffect(() => {
     if (!open) return;
+    const raf = window.requestAnimationFrame(() => {
+      const btn = popoverRef.current?.querySelector<HTMLButtonElement>('button:not([disabled])');
+      if (btn) {
+        btn.focus();
+      } else {
+        popoverRef.current?.focus();
+      }
+    });
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (
@@ -194,14 +221,21 @@ export function ContextUsageRing({
         setOpen(false);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
     };
-    document.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyCapture, true);
     return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKey);
+      window.cancelAnimationFrame(raf);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyCapture, true);
     };
   }, [open]);
 
@@ -216,9 +250,11 @@ export function ContextUsageRing({
   return (
     <div ref={wrapRef} className="v3-ctx-ring-wrap">
       <button
+        ref={triggerRef}
         type="button"
         className={`v3-ctx-ring-btn ${usage.isWarning ? 'is-warning' : ''}`}
         aria-label={`上下文占用 ${usage.percent}%`}
+        aria-haspopup="dialog"
         aria-expanded={open}
         title={`上下文已用 ${usedLabel} / ${windowLabel} (${usage.percent}%)`}
         onClick={() => setOpen((v) => !v)}
@@ -253,6 +289,7 @@ export function ContextUsageRing({
         createPortal(
           <div
             ref={popoverRef}
+            tabIndex={-1}
             className="v3-ctx-ring-popover is-fixed-portal"
             role="dialog"
             aria-label="上下文窗口占用详情"
@@ -278,12 +315,13 @@ export function ContextUsageRing({
                 type="button"
                 className="cc-mini-btn v3-ctx-compact-btn"
                 disabled={busy}
+                title={busy ? '当前回合运行中，请等待结束或先中断后再压缩' : '压缩当前对话上下文'}
                 onClick={() => {
                   setOpen(false);
                   onCompact();
                 }}
               >
-                执行 /compact
+                {busy ? '运行中不可压缩' : '执行 /compact'}
               </button>
             )}
           </div>,

@@ -77,6 +77,7 @@ import {
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
 import {
+  acquireModelSheetBodyLock,
   attachBackdropTouchLock,
   attachTouchScrollGuard,
   isFinePointerDevice,
@@ -86,8 +87,10 @@ import {
 import { BaseBranchPicker } from './composer/BaseBranchPicker';
 import {
   ContextUsageRing,
+  formatTokensShort,
   type ContextUsageSummary,
 } from './composer/ContextUsageRing';
+import { willExceedIdbDraftLimit } from './composer/composerDraftStore';
 import {
   detectTriggerAtCaret,
   extractFolderCandidates,
@@ -481,7 +484,7 @@ export interface ComposerProps {
     targetChannelId?: string | null;
     targetModel?: string;
     targetEffort?: string;
-  }) => Promise<void>;
+  }) => Promise<boolean | void>;
   onRunShellCommand?: (command: string) => void;
   onEditLastUserMessage?: () => void;
   onImmediateSwitchHarness: (
@@ -498,6 +501,7 @@ export interface ComposerProps {
   ) => Promise<void>;
   onInterrupt: () => Promise<void>;
   onOpenDiff: () => void;
+  onOpenPlanApproval?: () => void;
   onOpenSwitchStrip: () => void;
   onZoomImage: (src: string, alt?: string) => void;
   onError: (msg: string | null) => void;
@@ -578,6 +582,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onImmediateResumeHarness,
     onInterrupt,
     onOpenDiff,
+    onOpenPlanApproval,
     onOpenSwitchStrip,
     onZoomImage,
     onError,
@@ -593,22 +598,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [compactLongText, setCompactLongText] = useState(false);
   const [isComposing, setIsComposing] = useState(false);
   const isComposingRef = useRef(false);
+  const lastCompositionEndAtRef = useRef<number>(0);
   const [localSubmittingMode, setLocalSubmittingMode] = useState<'auto' | 'queue' | 'steer' | 'bg' | null>(null);
   const submitLockRef = useRef(false);
   const effectiveBusy = busy || localSubmittingMode !== null;
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
   const [popoverIdx, setPopoverIdx] = useState(0);
   const [caretPos, setCaretPos] = useState<number>(prompt.length);
   const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
   const [skills, setSkills] = useState<SkillCatalogItem[]>([]);
   const [skillsRefreshing, setSkillsRefreshing] = useState(false);
   const [remoteFileHits, setRemoteFileHits] = useState<FileSearchMatch[] | null>(null);
+  const [searchingFiles, setSearchingFiles] = useState(false);
   const [stashes, setStashes] = useState<ThreadStashEntry[]>(() => listThreadStashes(threadKey));
   const [stashMenuOpen, setStashMenuOpen] = useState(false);
   const [runningEnterMode, setRunningEnterMode] = useState<RunningEnterMode>(loadRunningEnterMode);
   const [pendingContextConfirm, setPendingContextConfirm] = useState<'compact' | 'clear' | null>(null);
   const [isDictating, setIsDictating] = useState(false);
+  const [interimVoiceText, setInterimVoiceText] = useState('');
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [planStripExpanded, setPlanStripExpanded] = useState(false);
   const [textPreview, setTextPreview] = useState<TextPreviewTarget | null>(null);
@@ -622,6 +631,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const pendingCaretRef = useRef<{ text: string; caret: number } | null>(null);
   const quickPickerSheetRef = useRef<HTMLDivElement | null>(null);
   const quickPickerBackdropRef = useRef<HTMLDivElement | null>(null);
+  const mobilePermTileRef = useRef<HTMLDivElement | null>(null);
+  const promptRef = useRef(prompt);
+  promptRef.current = prompt;
+  const caretPosRef = useRef(caretPos);
+  caretPosRef.current = caretPos;
   const [barWidth, setBarWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? Math.max(280, Math.min(960, window.innerWidth - 28)) : 960,
   );
@@ -662,6 +676,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const overflowWrapRef = useRef<HTMLDivElement | null>(null);
 
   const isRunning = composerMode === 'task' && activeTask?.status === 'running';
+  const isWaitingApproval = composerMode === 'task' && activeTask?.status === 'waiting_approval';
+  const isPlanReview = composerMode === 'task' && activeTask?.status === 'plan_review';
+  const isHostOffline = Boolean(activeHost && !activeHost.online);
   const pendingCrossHarness = Boolean(
     pendingHarness &&
       ((composerMode === 'task' &&
@@ -679,7 +696,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const effectiveModel = pendingCrossHarness ? pendingModel : currentModel;
   const effectiveEffort = pendingCrossHarness ? pendingEffort : currentEffort;
 
-  // Reset cross-harness staging, history recall, queue edit & reload stash stack on thread switch
+  // Reset cross-harness staging, history recall, queue edit, voice & confirm arms on thread switch
   useEffect(() => {
     setPendingHarness(null);
     setPendingChannelId(undefined);
@@ -688,6 +705,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setStashes(listThreadStashes(threadKey));
     setStashMenuOpen(false);
     setPendingContextConfirm(null);
+    if (contextConfirmTimerRef.current !== null) {
+      window.clearTimeout(contextConfirmTimerRef.current);
+      contextConfirmTimerRef.current = null;
+    }
     setCompactLongText(false);
     setHistoryIdx(null);
     setEditingQueueId(null);
@@ -700,6 +721,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     isComposingRef.current = false;
     setIsComposing(false);
     lastEmptyEscAtRef.current = 0;
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    interruptConfirm.disarm();
+    clearDraftConfirm.disarm();
+    clearStashConfirm.disarm();
+    if (speechRecRef.current) {
+      try {
+        speechRecRef.current.stop();
+      } catch {
+        // ignore
+      }
+      speechRecRef.current = null;
+      setIsDictating(false);
+      setInterimVoiceText('');
+    }
   }, [threadKey, activeTask?.id, activeTask?.harness, activeTask?.channelId, currentHarness]);
 
   useEffect(() => {
@@ -708,7 +744,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }, [prompt]);
 
-  // Single consolidated auto-grow textarea effect reading computed CSS minHeight/maxHeight
+  // Single consolidated auto-grow textarea effect reading computed CSS minHeight/maxHeight & reacting to width changes
   useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -719,11 +755,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     el.style.height = 'auto';
     const cs = typeof window !== 'undefined' ? window.getComputedStyle(el) : null;
     const cssMin = cs ? Number.parseFloat(cs.minHeight) : NaN;
+    const cssMax = cs ? Number.parseFloat(cs.maxHeight) : NaN;
     const minH = Number.isFinite(cssMin) && cssMin > 0 ? cssMin : 38;
-    const maxH = 200;
+    const maxH = Number.isFinite(cssMax) && cssMax > 0 ? cssMax : 200;
     const nextH = Math.min(maxH, Math.max(minH, el.scrollHeight));
     el.style.height = `${nextH}px`;
-  }, [prompt, compactLongText]);
+  }, [prompt, compactLongText, barWidth]);
 
   // Publish live composer height as --composer-h so Toast, offline banner & mobile Dharma pill never overlap it
   useEffect(() => {
@@ -758,7 +795,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const stashUseSheet = isMobileTouch || barWidth < 820;
   useBackDismiss(stashMenuOpen && stashUseSheet, () => setStashMenuOpen(false), 'stash-sheet');
 
-  // Close multi-slot stash popover/sheet on outside pointerdown or Escape (iOS Safari compatible)
+  // Close multi-slot stash popover/sheet on outside pointerdown or capture Escape (iOS Safari compatible)
   useEffect(() => {
     if (!stashMenuOpen) return;
     const onDown = (e: PointerEvent) => {
@@ -771,11 +808,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       }
       setStashMenuOpen(false);
     };
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') setStashMenuOpen(false);
+    const onKeyCapture = (e: globalThis.KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setStashMenuOpen(false);
+      }
     };
-    document.addEventListener('pointerdown', onDown);
-    window.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKeyCapture, true);
     const detachTouch = stashPopoverRef.current
       ? attachTouchScrollGuard(stashPopoverRef.current, {
           verticalScrollSelectors: ['.v3-stash-popover-list'],
@@ -784,17 +826,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const detachBackdrop = stashBackdropRef.current
       ? attachBackdropTouchLock(stashBackdropRef.current)
       : undefined;
-    if (stashUseSheet && typeof document !== 'undefined') {
-      document.body.classList.add('v3-model-sheet-open');
-    }
+    const releaseSheetLock = stashUseSheet ? acquireModelSheetBodyLock() : undefined;
     return () => {
-      document.removeEventListener('pointerdown', onDown);
-      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKeyCapture, true);
       detachTouch?.();
       detachBackdrop?.();
-      if (stashUseSheet && typeof document !== 'undefined') {
-        document.body.classList.remove('v3-model-sheet-open');
-      }
+      releaseSheetLock?.();
     };
   }, [stashMenuOpen, stashUseSheet]);
 
@@ -820,15 +858,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   useBackDismiss(overflowOpen && isMobileTouch, () => setOverflowOpen(false), 'composer-deck-sheet');
 
-  // Close narrow overflow popover/sheet on outside pointerdown or Escape (iOS Safari compatible)
+  // Close narrow overflow popover/sheet on outside pointerdown or capture Escape (iOS Safari compatible)
   useEffect(() => {
     if (!overflowOpen) return;
     if (isMobileTouch && typeof document !== 'undefined') {
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
       }
-      document.body.classList.add('v3-model-sheet-open');
     }
+    const releaseSheetLock = isMobileTouch ? acquireModelSheetBodyLock() : undefined;
     const onDown = (e: PointerEvent) => {
       const target = e.target as Element | null;
       if (overflowPopoverRef.current && target && overflowPopoverRef.current.contains(target)) {
@@ -837,21 +875,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (overflowWrapRef.current && target && overflowWrapRef.current.contains(target)) {
         return;
       }
-      // Keep overflow open if user is interacting with a portaled mobile child sheet or StudioSelect menu
+      // Keep overflow open if user is interacting with a portaled child popover/sheet or StudioSelect menu
       if (
         target?.closest(
-          '.v3-branch-popover.is-mobile-sheet, .v3-model-popover.is-mobile-sheet, .v3-stash-popover.is-mobile-sheet, .v3-model-sheet-backdrop.is-child-sheet, .v5-composer-deck-sheet, .cc-studio-select-menu',
+          '.v3-branch-popover, .v3-model-popover.is-mobile-sheet, .v3-stash-popover.is-mobile-sheet, .v3-model-sheet-backdrop.is-child-sheet, .v5-composer-deck-sheet, .cc-studio-select-menu, .v3-ctx-ring-popover',
         )
       ) {
         return;
       }
       setOverflowOpen(false);
     };
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') setOverflowOpen(false);
+    const onKeyCapture = (e: globalThis.KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOverflowOpen(false);
+      }
     };
-    document.addEventListener('pointerdown', onDown);
-    window.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKeyCapture, true);
     const detachBackdrop =
       isMobileTouch && overflowBackdropRef.current
         ? attachBackdropTouchLock(overflowBackdropRef.current)
@@ -863,13 +906,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         })
       : undefined;
     return () => {
-      document.removeEventListener('pointerdown', onDown);
-      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKeyCapture, true);
       detachBackdrop?.();
       detachTouch?.();
-      if (isMobileTouch && typeof document !== 'undefined') {
-        document.body.classList.remove('v3-model-sheet-open');
-      }
+      releaseSheetLock?.();
     };
   }, [overflowOpen, isMobileTouch]);
 
@@ -877,13 +918,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   useEffect(() => {
     if (!quickPickerMode) return;
-    if (typeof document !== 'undefined') {
-      document.body.classList.add('v3-model-sheet-open');
-    }
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') setQuickPickerMode(null);
+    const releaseSheetLock = acquireModelSheetBodyLock();
+    const onKeyCapture = (e: globalThis.KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setQuickPickerMode(null);
+      }
     };
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKeyCapture, true);
     const detachBackdrop = quickPickerBackdropRef.current
       ? attachBackdropTouchLock(quickPickerBackdropRef.current)
       : undefined;
@@ -894,12 +938,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         })
       : undefined;
     return () => {
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKeyCapture, true);
       detachBackdrop?.();
       detachTouch?.();
-      if (typeof document !== 'undefined') {
-        document.body.classList.remove('v3-model-sheet-open');
-      }
+      releaseSheetLock();
     };
   }, [quickPickerMode]);
 
@@ -981,32 +1023,78 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     return base.includes(currentPerm) ? base : [currentPerm, ...base];
   }, [activeHost, effectiveHarness, currentPerm]);
 
-  function syncPromptAndCaret(nextText: string, nextCaret: number) {
+  function syncPromptAndCaret(
+    nextText: string,
+    nextCaret: number,
+    options?: { skipFocus?: boolean; preserveUndo?: boolean },
+  ) {
     pendingCaretRef.current = { text: nextText, caret: nextCaret };
-    onChangePrompt(nextText);
     setCaretPos(nextCaret);
     setDismissedTriggerKey(null);
-    // Focus synchronously inside click/tap gesture so iOS Safari can open keyboard cleanly,
-    // while pendingCaretRef prevents synchronous onSelect(selectionStart=old) from clobbering nextCaret.
     const elNow = textareaRef.current;
-    if (elNow) {
+    let appliedViaNativeUndo = false;
+    if (
+      options?.preserveUndo !== false &&
+      elNow &&
+      !isComposingRef.current &&
+      typeof document !== 'undefined' &&
+      typeof document.execCommand === 'function'
+    ) {
+      const cur = elNow.value;
+      if (cur !== nextText) {
+        // Compute minimal diff span so browser native Undo (⌘Z) records the exact replacement cleanly
+        let start = 0;
+        const minLen = Math.min(cur.length, nextText.length);
+        while (start < minLen && cur[start] === nextText[start]) start += 1;
+        let curEnd = cur.length;
+        let nextEnd = nextText.length;
+        while (curEnd > start && nextEnd > start && cur[curEnd - 1] === nextText[nextEnd - 1]) {
+          curEnd -= 1;
+          nextEnd -= 1;
+        }
+        try {
+          if (!options?.skipFocus) elNow.focus();
+          elNow.setSelectionRange(start, curEnd);
+          const inserted = nextText.slice(start, nextEnd);
+          if (inserted.length > 0) {
+            appliedViaNativeUndo = document.execCommand('insertText', false, inserted);
+          } else {
+            appliedViaNativeUndo = document.execCommand('delete', false);
+          }
+        } catch {
+          appliedViaNativeUndo = false;
+        }
+      }
+    }
+    if (!appliedViaNativeUndo || elNow?.value !== nextText) {
+      onChangePrompt(nextText);
+    } else {
+      onChangePrompt(nextText);
+    }
+    if (elNow && !options?.skipFocus) {
       elNow.focus();
     }
     window.requestAnimationFrame(() => {
+      const pending = pendingCaretRef.current;
       const el = textareaRef.current;
-      if (el) {
-        const safe = Math.max(0, Math.min(nextCaret, el.value.length));
-        el.setSelectionRange(safe, safe);
+      if (el && pending && el.value === pending.text) {
+        const safe = Math.max(0, Math.min(pending.caret, el.value.length));
+        if (!options?.skipFocus || document.activeElement === el) {
+          el.setSelectionRange(safe, safe);
+        }
         setCaretPos(safe);
       }
       pendingCaretRef.current = null;
     });
   }
 
-  // Caret-aware trigger detection (`@`, `/`, `$`)
-  const rawTrigger = useMemo(() => detectTriggerAtCaret(prompt, caretPos), [prompt, caretPos]);
+  // Caret-aware trigger detection (`@`, `/`, `$`) — suppressed during active IME composition
+  const rawTrigger = useMemo(
+    () => (isComposing ? null : detectTriggerAtCaret(prompt, caretPos)),
+    [prompt, caretPos, isComposing],
+  );
   const triggerKey = rawTrigger
-    ? `${rawTrigger.trigger}:${rawTrigger.start}:${rawTrigger.query}`
+    ? `${rawTrigger.trigger}:${rawTrigger.start}:${prompt.slice(rawTrigger.start, rawTrigger.end)}`
     : null;
   const activeTrigger =
     rawTrigger && triggerKey !== dismissedTriggerKey ? rawTrigger : null;
@@ -1104,25 +1192,33 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   useEffect(() => {
     if (!atToken) {
       setRemoteFileHits(null);
+      setSearchingFiles(false);
       return;
     }
     let cancelled = false;
+    const req =
+      composerMode === 'task' && activeTask
+        ? () => tasksApi.searchFiles(activeTask.id, atToken.query, 16)
+        : activeProjectId
+          ? () => projectsApi.searchFiles(activeProjectId, atToken.query, 16)
+          : null;
+    if (!req) {
+      setSearchingFiles(false);
+      return;
+    }
+    setSearchingFiles(true);
     const timer = window.setTimeout(() => {
-      const req =
-        composerMode === 'task' && activeTask
-          ? tasksApi.searchFiles(activeTask.id, atToken.query, 16)
-          : activeProjectId
-            ? projectsApi.searchFiles(activeProjectId, atToken.query, 16)
-            : null;
-      if (!req) return;
-      req
+      req()
         .then((res) => {
           if (!cancelled && Array.isArray(res.items)) {
             setRemoteFileHits(res.items);
           }
         })
         .catch(() => {
-          // keep local fallback
+          if (!cancelled) setRemoteFileHits(null);
+        })
+        .finally(() => {
+          if (!cancelled) setSearchingFiles(false);
         });
     }, 150);
     return () => {
@@ -1138,8 +1234,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const items: AtMentionItem[] = [];
     const seen = new Set<string>();
 
+    // Filter remote hits client-side by current qLow so stale debounce results never slip in
+    const matchingRemoteHits =
+      remoteFileHits && remoteFileHits.length > 0
+        ? remoteFileHits.filter((m) => !qLow || m.path.toLowerCase().includes(qLow))
+        : null;
+
     // 1. Folders (explicit `isDir` hits + unique parent directories)
-    const folderHits = extractFolderCandidates(workspaceFiles, remoteFileHits, atToken.query, 4);
+    const folderHits = extractFolderCandidates(workspaceFiles, matchingRemoteHits, atToken.query, 4);
     for (const dir of folderHits) {
       const key = `folder:${dir}`;
       if (seen.has(key)) continue;
@@ -1156,8 +1258,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
     // 2. Files
     const filePaths =
-      remoteFileHits && remoteFileHits.length > 0
-        ? remoteFileHits.filter((m) => !m.isDir).map((m) => m.path)
+      matchingRemoteHits && matchingRemoteHits.length > 0
+        ? matchingRemoteHits.filter((m) => !m.isDir).map((m) => m.path)
         : workspaceFiles.filter((p) => !qLow || p.toLowerCase().includes(qLow));
 
     for (const p of filePaths.slice(0, 8)) {
@@ -1213,20 +1315,42 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     return items;
   }, [atToken, remoteFileHits, workspaceFiles, recentTasks, activeTask]);
 
-  const hasCompletionPopover =
-    showSlashPopover || showDollarPopover || Boolean(atToken && atItems.length > 0);
+  const showAtPopover = Boolean(
+    atToken && (atItems.length > 0 || searchingFiles || atToken.query.length > 0),
+  );
+  const hasCompletionPopover = showSlashPopover || showDollarPopover || showAtPopover;
 
-  // Isolate touch scrolling inside `/`, `$`, `@` completion popovers so overscroll never moves the history timeline
+  // Isolate touch scrolling inside `/`, `$`, `@` completion popovers & dismiss on outside click/tap
   useEffect(() => {
     if (!hasCompletionPopover) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (completionPopoverRef.current?.contains(target) || textareaRef.current?.contains(target)) {
+        return;
+      }
+      if (triggerKey) setDismissedTriggerKey(triggerKey);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
     const el = completionPopoverRef.current;
-    if (!el) return;
-    return attachTouchScrollGuard(el, { allowSelfVerticalScroll: true });
-  }, [hasCompletionPopover, slashMatches.length, dollarSkillMatches.length, atItems.length]);
+    const detachTouch = el ? attachTouchScrollGuard(el, { allowSelfVerticalScroll: true }) : undefined;
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      detachTouch?.();
+    };
+  }, [hasCompletionPopover, triggerKey, slashMatches.length, dollarSkillMatches.length, atItems.length]);
 
   useEffect(() => {
     setPopoverIdx(0);
-  }, [slashMatches.length, dollarSkillMatches.length, atToken?.query, atItems.length]);
+  }, [activeTrigger?.trigger, activeTrigger?.query, slashMatches.length, dollarSkillMatches.length, atItems.length]);
+
+  // Keep keyboard-highlighted completion row scrolled into view
+  useEffect(() => {
+    if (!hasCompletionPopover || !completionPopoverRef.current) return;
+    completionPopoverRef.current
+      .querySelector<HTMLElement>('.cc-popover-row.active')
+      ?.scrollIntoView?.({ block: 'nearest' });
+  }, [popoverIdx, hasCompletionPopover]);
 
   function addChipUnique(chip: ComposerChipItem) {
     onChangeChips((prev) => {
@@ -1258,14 +1382,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }
 
-  function applySlashEntry(entry: CombinedSlashEntry) {
+  function applySlashEntry(entry: CombinedSlashEntry, fromQuickPicker = false) {
     if (entry.source === 'workbench') {
-      const stripTrigger = () => {
+      const stripTrigger = (keepKeyboardClosed = false) => {
         if (activeTrigger) {
           const next = replaceRange(prompt, activeTrigger.start, activeTrigger.end, '');
-          syncPromptAndCaret(next.text, next.caret);
-        } else {
-          syncPromptAndCaret('', 0);
+          syncPromptAndCaret(next.text, next.caret, { skipFocus: keepKeyboardClosed });
+        } else if (!fromQuickPicker && prompt.trimStart().startsWith('/')) {
+          syncPromptAndCaret('', 0, { skipFocus: keepKeyboardClosed });
         }
       };
 
@@ -1275,22 +1399,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         onChangeAttachments([]);
         setCompactLongText(false);
       } else if (entry.action === 'diff') {
-        stripTrigger();
+        stripTrigger(fromQuickPicker);
         onOpenDiff();
       } else if (entry.action === 'handoff') {
-        stripTrigger();
+        stripTrigger(fromQuickPicker);
         onOpenSwitchStrip();
       } else if (entry.action === 'model') {
-        stripTrigger();
+        stripTrigger(fromQuickPicker);
         openModelPickerInternal();
       } else if (entry.action === 'fork') {
-        stripTrigger();
+        stripTrigger(fromQuickPicker);
         void onForkSession?.();
       } else if (entry.action === 'compact') {
-        stripTrigger();
+        stripTrigger(fromQuickPicker);
         armContextConfirm('compact');
       } else if (entry.action === 'clear') {
-        stripTrigger();
+        stripTrigger(fromQuickPicker);
         armContextConfirm('clear');
       }
       return;
@@ -1316,16 +1440,36 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   async function addFilesToComposer(files: File[]) {
     if (files.length === 0) return;
     onError(null);
+    const remainingSlots = Math.max(0, 8 - attachments.length);
+    if (remainingSlots === 0) {
+      onError('最多可添加 8 个附件，请先移除部分附件后再添加');
+      return;
+    }
+    const errors: string[] = [];
+    if (files.length > remainingSlots) {
+      errors.push(`单次最多保留 8 个附件，已忽略超出上限的 ${files.length - remainingSlots} 个文件`);
+    }
     const added: ComposerAttachment[] = [];
-    for (const f of files.slice(0, 8)) {
+    for (const f of files.slice(0, remainingSlots)) {
       if (f.size > 10 * 1024 * 1024) {
-        onError(`文件 ${f.name} 超过 10MB 限制`);
+        errors.push(`文件 ${f.name} 超过 10MB 限制`);
         continue;
       }
-      added.push(await fileToAttachment(f));
+      try {
+        added.push(await fileToAttachment(f));
+      } catch {
+        errors.push(`无法读取文件 ${f.name || '（未知文件）'}，可能为文件夹或权限受限`);
+      }
     }
     if (added.length > 0) {
-      onChangeAttachments((prev) => [...prev, ...added].slice(0, 8));
+      const nextList = [...attachments, ...added].slice(0, 8);
+      onChangeAttachments(nextList);
+      if (willExceedIdbDraftLimit(nextList)) {
+        onNotice('当前附件总大小超过 25MB，刷新页面后草稿附件可能无法保留，请及时发送');
+      }
+    }
+    if (errors.length > 0) {
+      onError(errors.join('；'));
     }
   }
 
@@ -1345,7 +1489,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     for (const item of items) {
       if (item.kind === 'file') {
         const f = item.getAsFile();
-        if (f && (item.type.startsWith('image/') || isGlobalPaste)) {
+        if (f) {
           pastedFiles.push(f);
         }
       }
@@ -1364,8 +1508,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
     if (shouldConvertPasteToAttachment(plainText)) {
       if (!forceInline) {
+        if (attachments.length >= 8) {
+          onError('已达 8 个附件上限，无法将超长文本转为附件（请先移除附件，或按 ⌘⇧V 以纯文本粘贴）');
+          return true;
+        }
         const att = textToAttachment(plainText);
-        onChangeAttachments((prev) => [...prev, att].slice(0, 8));
+        const nextList = [...attachments, att].slice(0, 8);
+        onChangeAttachments(nextList);
         onNotice(`超长文本（${formatShortBytes(att.size)} ≥ 32 KiB）已自动转为附件 ${att.name}（按 ⌘⇧V 可按纯文本粘贴）`);
         if (isGlobalPaste) {
           textareaRef.current?.focus();
@@ -1455,12 +1604,49 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     ],
   );
 
-  function handleDrop(e: DragEvent<HTMLDivElement>) {
+  function hasDraggedFiles(dt: DataTransfer | null): boolean {
+    if (!dt) return false;
+    return Array.from(dt.types ?? []).includes('Files');
+  }
+
+  function handleDragEnter(e: DragEvent<HTMLDivElement>) {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  }
+
+  function handleDragOver(e: DragEvent<HTMLDivElement>) {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    if (!dragOver) setDragOver(true);
+  }
+
+  function handleDragLeave(e: DragEvent<HTMLDivElement>) {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragOver(false);
+    }
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
     setDragOver(false);
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length > 0) {
       void addFilesToComposer(files);
+    }
+  }
+
+  function clearContextConfirm() {
+    setPendingContextConfirm(null);
+    if (contextConfirmTimerRef.current !== null) {
+      window.clearTimeout(contextConfirmTimerRef.current);
+      contextConfirmTimerRef.current = null;
     }
   }
 
@@ -1525,26 +1711,35 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function handleStashActionFromToolbar() {
+    setOverflowOpen(false);
     if (prompt.trim() || chips.length > 0) {
       toggleDraftStash();
-      setOverflowOpen(false);
     } else if (stashes.length > 0) {
-      if (stashUseSheet) setOverflowOpen(false);
       setStashMenuOpen((v) => !v);
     } else {
       onNotice('输入框为空，暂无可暂存内容');
     }
   }
 
+  function stopVoiceDictation() {
+    if (!speechRecRef.current) return;
+    try {
+      speechRecRef.current.stop();
+    } catch {
+      // ignore
+    }
+    speechRecRef.current = null;
+    setIsDictating(false);
+    setInterimVoiceText('');
+  }
+
   function toggleVoiceDictation() {
     if (isDictating) {
-      try {
-        speechRecRef.current?.stop();
-      } catch {
-        // ignore
-      }
-      speechRecRef.current = null;
-      setIsDictating(false);
+      stopVoiceDictation();
+      return;
+    }
+    if (typeof window !== 'undefined' && window.isSecureContext === false) {
+      onError('语音听写需要在 HTTPS 或 localhost 安全上下文中使用，当前为非安全 HTTP 连接');
       return;
     }
     const win = window as unknown as {
@@ -1553,55 +1748,95 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     };
     const SpeechCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SpeechCtor) {
-      onNotice('当前浏览器不支持 Web Speech API 语音听写（推荐使用 Chrome / Edge）');
+      onError('当前浏览器不支持 Web Speech API 语音听写（推荐使用 Chrome / Edge / Safari）');
       return;
     }
     try {
       const rec = new SpeechCtor();
       rec.lang = 'zh-CN';
       rec.continuous = true;
-      rec.interimResults = false;
+      rec.interimResults = true;
       rec.onresult = (ev) => {
-        let added = '';
+        let finalAdded = '';
+        let interimBuf = '';
         for (let i = ev.resultIndex; i < ev.results.length; i++) {
           const item = ev.results[i];
           const text = item?.[0]?.transcript?.trim();
-          if (text) added += (added ? ' ' : '') + text;
+          if (!text) continue;
+          if (item?.isFinal === false) {
+            interimBuf += (interimBuf ? ' ' : '') + text;
+          } else {
+            finalAdded += (finalAdded ? ' ' : '') + text;
+          }
         }
-        if (added) {
-          onChangePrompt((prev) => (prev.trim() ? `${prev.trimEnd()} ${added}` : added));
+        setInterimVoiceText(interimBuf);
+        if (finalAdded) {
+          const curPrompt = promptRef.current;
+          const el = textareaRef.current;
+          const rawStart = el ? (el.selectionStart ?? caretPosRef.current) : caretPosRef.current;
+          const rawEnd = el ? (el.selectionEnd ?? rawStart) : rawStart;
+          const start = Math.max(0, Math.min(rawStart, curPrompt.length));
+          const end = Math.max(start, Math.min(rawEnd, curPrompt.length));
+          const charBefore = start > 0 ? curPrompt[start - 1] : '';
+          const needsLeadingSpace = Boolean(charBefore && !/[\s\n]/.test(charBefore) && /[A-Za-z0-9]/.test(charBefore) && /^[A-Za-z0-9]/.test(finalAdded));
+          const ins = needsLeadingSpace ? ` ${finalAdded}` : finalAdded;
+          const next = replaceRange(curPrompt, start, end, ins);
+          syncPromptAndCaret(next.text, next.caret, { skipFocus: isMobileTouch });
         }
       };
       rec.onerror = (ev) => {
         setIsDictating(false);
+        setInterimVoiceText('');
         speechRecRef.current = null;
-        if (ev?.error && ev.error !== 'no-speech' && ev.error !== 'aborted') {
-          onNotice(`语音听写中断：${ev.error}`);
+        const code = ev?.error;
+        if (code === 'aborted') return;
+        if (code === 'no-speech') {
+          onNotice('未检测到语音输入，已自动停止录音');
+          return;
         }
+        const errMap: Record<string, string> = {
+          'not-allowed': '麦克风权限被拒绝，请在浏览器地址栏权限设置中允许麦克风访问',
+          'service-not-allowed': '当前系统或浏览器不允许启用语音识别服务',
+          'audio-capture': '未检测到可用麦克风设备，请检查音频输入设备',
+          network: '语音识别网络连接失败，请检查网络或浏览器语音服务连通性',
+        };
+        onError(errMap[code ?? ''] ?? `语音听写中断：${code || '未知错误'}`);
       };
       rec.onend = () => {
         setIsDictating(false);
+        setInterimVoiceText('');
         speechRecRef.current = null;
       };
       speechRecRef.current = rec;
       rec.start();
       setIsDictating(true);
-      onNotice('语音听写已开启（再次点击或按 ⌘⇧D 停止）');
+      setInterimVoiceText('');
+      onNotice(isMobileTouch ? '语音听写已开启，点击「录音中」按钮即可停止' : '语音听写已开启（再次点击或按 ⌘⇧D 停止）');
     } catch {
       setIsDictating(false);
+      setInterimVoiceText('');
       speechRecRef.current = null;
-      onNotice('无法启动语音听写，请检查麦克风权限');
+      onError('无法启动语音听写，请检查麦克风权限或浏览器兼容性');
     }
   }
 
-  function restoreStashEntry(entry: ThreadStashEntry) {
-    onChangePrompt(entry.prompt);
+  function restoreStashEntry(entry: ThreadStashEntry, swappedPrev = false) {
     onChangeChips(entry.chips);
     setStashes(listThreadStashes(threadKey));
     setStashMenuOpen(false);
     setHistoryIdx(null);
-    onNotice('已恢复暂存草稿');
-    textareaRef.current?.focus();
+    onNotice(swappedPrev ? '当前草稿已自动暂存，并恢复所选草稿' : '已恢复暂存草稿');
+    syncPromptAndCaret(entry.prompt, entry.prompt.length);
+  }
+
+  function pickStashEntryById(entryId: string) {
+    const hasUnsentCurrent = Boolean(prompt.trim() || chips.length > 0);
+    const taken = takeThreadStashById(threadKey, entryId);
+    if (!taken) return;
+    if (hasUnsentCurrent) {
+      pushThreadStash(threadKey, { prompt, chips });
+    }
+    restoreStashEntry(taken, hasUnsentCurrent);
   }
 
   function toggleDraftStash() {
@@ -1609,11 +1844,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (hasCurrent) {
       const next = pushThreadStash(threadKey, { prompt, chips });
       setStashes(next);
-      onChangePrompt('');
+      syncPromptAndCaret('', 0);
       onChangeChips([]);
       setCompactLongText(false);
       setHistoryIdx(null);
-      onNotice(`当前草稿已压入暂存栈（共 ${next.length} 条 · 按 ⌘S 恢复最近一条）`);
+      const attNote = attachments.length > 0 ? `（当前 ${attachments.length} 个附件已保留）` : '';
+      onNotice(`当前草稿已压入暂存栈（共 ${next.length} 条${attNote} · 按 ⌘S 恢复）`);
     } else if (stashes.length > 0) {
       const popped = popLatestThreadStash(threadKey);
       if (popped) {
@@ -1636,6 +1872,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   async function dispatchSubmit(explicitMode?: 'auto' | 'queue' | 'steer', backgroundLaunch = false) {
     if (submitLockRef.current || busy) {
       return;
+    }
+    if (isDictating) {
+      stopVoiceDictation();
     }
 
     const domVal = textareaRef.current?.value;
@@ -1694,7 +1933,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     submitLockRef.current = true;
     setLocalSubmittingMode(backgroundLaunch ? 'bg' : dispatchMode);
     try {
-      await onSubmit({
+      const result = await onSubmit({
         dispatchMode,
         ...(backgroundLaunch ? { backgroundLaunch: true } : {}),
         promptOverride: rawLivePrompt,
@@ -1708,20 +1947,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           : {}),
       });
 
-      if (submittedPrompt || submittedChips.length > 0) {
-        recordPromptHistory({
-          threadKey,
-          prompt: submittedPrompt,
-          chips: submittedChips,
-        });
-      }
-      setHistoryIdx(null);
+      if (result !== false) {
+        if (submittedPrompt || submittedChips.length > 0) {
+          recordPromptHistory({
+            threadKey,
+            prompt: submittedPrompt,
+            chips: submittedChips,
+          });
+        }
+        setHistoryIdx(null);
 
-      if (pendingCrossHarness) {
-        setPendingHarness(null);
-        setPendingChannelId(undefined);
-        setPendingModel('');
-        setPendingEffort('');
+        if (pendingCrossHarness) {
+          setPendingHarness(null);
+          setPendingChannelId(undefined);
+          setPendingModel('');
+          setPendingEffort('');
+        }
       }
     } finally {
       submitLockRef.current = false;
@@ -1730,7 +1971,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function handleComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+    // Guard against both standard IME composition AND Safari's post-compositionend Enter/Esc/Tab burst
+    const recentlyEndedIme =
+      (e.key === 'Enter' || e.key === 'Escape' || e.key === 'Tab') &&
+      lastCompositionEndAtRef.current > 0 &&
+      performance.now() - lastCompositionEndAtRef.current < 50;
+    if (e.nativeEvent.isComposing || e.keyCode === 229 || isComposingRef.current || recentlyEndedIme) {
       return;
     }
     const mod = e.metaKey || e.ctrlKey;
@@ -1744,6 +1990,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     // 1b. Mod+Shift+M: open / toggle ModelPicker
     if (mod && e.shiftKey && e.key.toLowerCase() === 'm') {
       e.preventDefault();
+      e.stopPropagation();
       setModelPickerOpen((v) => !v);
       return;
     }
@@ -1751,6 +1998,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     // 1c. Mod+Shift+D: toggle voice dictation
     if (mod && e.shiftKey && e.key.toLowerCase() === 'd') {
       e.preventDefault();
+      e.stopPropagation();
       toggleVoiceDictation();
       return;
     }
@@ -1758,6 +2006,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     // 1d. Mod+Shift+E: cycle reasoning effort (T3 Code shortcut)
     if (mod && e.shiftKey && e.key.toLowerCase() === 'e') {
       e.preventDefault();
+      e.stopPropagation();
       cycleEffortInternal();
       return;
     }
@@ -1765,6 +2014,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     // 1e. Mod+Shift+A: cycle permission level (T3 Code shortcut)
     if (mod && e.shiftKey && e.key.toLowerCase() === 'a') {
       e.preventDefault();
+      e.stopPropagation();
       cyclePermissionInternal();
       return;
     }
@@ -1772,11 +2022,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     // 2. Cmd+S / Ctrl+S draft stash / restore
     if (mod && e.key.toLowerCase() === 's') {
       e.preventDefault();
+      e.stopPropagation();
       toggleDraftStash();
       return;
     }
 
-    // 3. Popover navigation: `/` Slash & Skills
+    // 3. Dismiss ANY open completion popover on Escape (even when match list is empty)
+    if (e.key === 'Escape' && hasCompletionPopover && triggerKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      setDismissedTriggerKey(triggerKey);
+      if (atToken) setRemoteFileHits(null);
+      return;
+    }
+
+    // 3a. Popover navigation: `/` Slash & Skills
     if (slashMatches.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -1788,14 +2048,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         setPopoverIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length);
         return;
       }
-      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+      if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
         e.preventDefault();
         applySlashEntry(slashMatches[popoverIdx] ?? slashMatches[0]!);
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setDismissedTriggerKey(triggerKey);
         return;
       }
     }
@@ -1812,14 +2067,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         setPopoverIdx((i) => (i - 1 + dollarSkillMatches.length) % dollarSkillMatches.length);
         return;
       }
-      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+      if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
         e.preventDefault();
         applySkillChip(dollarSkillMatches[popoverIdx] ?? dollarSkillMatches[0]!);
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setDismissedTriggerKey(triggerKey);
         return;
       }
     }
@@ -1836,15 +2086,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         setPopoverIdx((i) => (i - 1 + atItems.length) % atItems.length);
         return;
       }
-      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+      if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
         e.preventDefault();
         applyAtMention(atItems[popoverIdx] ?? atItems[0]!);
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setDismissedTriggerKey(triggerKey);
-        setRemoteFileHits(null);
         return;
       }
     }
@@ -1866,8 +2110,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return;
     }
 
-    // 3e. Escape on bare `!` exits shell mode cleanly; Double-Escape (`Esc Esc`) in empty composer recalls/rewinds last message
+    // 3e. Escape cancels pendingContextConfirm first, exits bare `!` shell mode, or triggers Esc×2 rewind
     if (e.key === 'Escape' && !mod && !e.altKey && !e.shiftKey) {
+      if (pendingContextConfirm) {
+        e.preventDefault();
+        e.stopPropagation();
+        clearContextConfirm();
+        return;
+      }
       if (shellMode && prompt.trim() === '!') {
         e.preventDefault();
         syncPromptAndCaret('', 0);
@@ -1904,12 +2154,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return;
     }
 
-    // 5. Prompt history recall (`ArrowUp` / `ArrowDown` / `Escape`)
+    // 5. Prompt history recall (`ArrowUp` on logical line 1 / `ArrowDown` on logical last line / `Escape`)
     const selStart = e.currentTarget.selectionStart ?? 0;
     const selEnd = e.currentTarget.selectionEnd ?? 0;
     const noSelection = selStart === selEnd;
     if (!e.altKey && !e.shiftKey && !mod && noSelection) {
-      if (e.key === 'ArrowUp' && (!prompt.trim() || (historyIdx !== null && selStart === 0))) {
+      const onFirstLine = !prompt.slice(0, selStart).includes('\n');
+      const onLastLine = !prompt.slice(selStart).includes('\n');
+
+      if (e.key === 'ArrowUp' && onFirstLine && (prompt.length === 0 || historyIdx !== null)) {
         const entries = getHistoryForThread(threadKey);
         if (entries.length > 0) {
           e.preventDefault();
@@ -1920,54 +2173,38 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           if (nextIdx !== null && entries[nextIdx]) {
             const target = entries[nextIdx]!;
             setHistoryIdx(nextIdx);
-            onChangePrompt(target.prompt);
             onChangeChips(target.chips);
-            setCaretPos(0);
-            window.requestAnimationFrame(() => {
-              textareaRef.current?.setSelectionRange(0, 0);
-            });
+            syncPromptAndCaret(target.prompt, 0, { preserveUndo: false });
           }
           return;
         }
       }
 
-      if (
-        e.key === 'ArrowDown' &&
-        historyIdx !== null &&
-        (selStart === 0 || selStart === prompt.length)
-      ) {
+      if (e.key === 'ArrowDown' && historyIdx !== null && onLastLine) {
         const entries = getHistoryForThread(threadKey);
         e.preventDefault();
         const nextIdx = stepHistoryIndex(historyIdx, 'down', entries.length);
         if (nextIdx === null) {
           const restored = preRecallDraftRef.current;
           setHistoryIdx(null);
-          onChangePrompt(restored.prompt);
           onChangeChips(restored.chips);
-          setCaretPos(restored.prompt.length);
-          window.requestAnimationFrame(() => {
-            textareaRef.current?.setSelectionRange(restored.prompt.length, restored.prompt.length);
-          });
+          syncPromptAndCaret(restored.prompt, restored.prompt.length, { preserveUndo: false });
         } else if (entries[nextIdx]) {
           const target = entries[nextIdx]!;
           setHistoryIdx(nextIdx);
-          onChangePrompt(target.prompt);
           onChangeChips(target.chips);
-          setCaretPos(0);
-          window.requestAnimationFrame(() => {
-            textareaRef.current?.setSelectionRange(0, 0);
-          });
+          syncPromptAndCaret(target.prompt, target.prompt.length, { preserveUndo: false });
         }
         return;
       }
 
       if (e.key === 'Escape' && historyIdx !== null) {
         e.preventDefault();
+        e.stopPropagation();
         const restored = preRecallDraftRef.current;
         setHistoryIdx(null);
-        onChangePrompt(restored.prompt);
         onChangeChips(restored.chips);
-        setCaretPos(restored.prompt.length);
+        syncPromptAndCaret(restored.prompt, restored.prompt.length, { preserveUndo: false });
         return;
       }
     }
@@ -1976,7 +2213,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     // On touch/coarse-pointer devices, plain Enter inserts a newline (soft keyboards have no Shift key).
     const finePointer = isFinePointerDevice();
     const isModEnter = mod && e.key === 'Enter';
-    const isPlainEnter = finePointer && e.key === 'Enter' && !e.shiftKey && !mod;
+    const isPlainEnter = finePointer && e.key === 'Enter' && !e.shiftKey && !e.altKey && !mod;
     if (isPlainEnter || isModEnter) {
       e.preventDefault();
       const dispatchMode = resolveSubmitDispatchMode({
@@ -2130,10 +2367,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               <button
                 type="button"
                 className="v3-stash-slot-main"
-                onClick={() => {
-                  const taken = takeThreadStashById(threadKey, entry.id);
-                  if (taken) restoreStashEntry(taken);
-                }}
+                onClick={() => pickStashEntryById(entry.id)}
               >
                 <span className="v3-stash-slot-preview">
                   {entry.prompt.trim().replace(/\s+/g, ' ').slice(0, 56) || '（仅引用 Chips）'}
@@ -2179,6 +2413,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     () => (pendingChannelId ? modelChannels.find((c) => c.id === pendingChannelId) ?? null : null),
     [pendingChannelId, modelChannels],
   );
+
+  const activePopoverOptionId =
+    showSlashPopover && slashMatches.length > 0
+      ? `cc-pop-opt-slash-${popoverIdx}`
+      : showDollarPopover && dollarSkillMatches.length > 0
+        ? `cc-pop-opt-dollar-${popoverIdx}`
+        : showAtPopover && atItems.length > 0
+          ? `cc-pop-opt-at-${popoverIdx}`
+          : undefined;
 
   const completionPopoversNode = (
     <>
@@ -2234,12 +2477,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         ? '内置提示词指令'
                         : '全局 Skills'
                   : null;
+              const isAct = !isMobileTouch && idx === popoverIdx;
               return (
                 <div key={`${item.source}:${item.trigger}`} className="cc-popover-entry-wrap">
                   {groupLabel && <div className="cc-popover-group-label">{groupLabel}</div>}
                   <button
+                    id={`cc-pop-opt-slash-${idx}`}
                     type="button"
-                    className={`cc-popover-row ${!isMobileTouch && idx === popoverIdx ? 'active' : ''}`}
+                    role="option"
+                    aria-selected={isAct}
+                    className={`cc-popover-row ${isAct ? 'active' : ''}`}
+                    onPointerEnter={(e) => {
+                      if (e.pointerType === 'mouse') setPopoverIdx(idx);
+                    }}
                     onPointerDown={(e) => e.preventDefault()}
                     onClick={() => {
                       applySlashEntry(item);
@@ -2316,12 +2566,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       ? '内置技能'
                       : '全局 Skills'
                   : null;
+              const isAct = !isMobileTouch && idx === popoverIdx;
               return (
                 <div key={`dollar:${item.source}:${item.name}`} className="cc-popover-entry-wrap">
                   {groupLabel && <div className="cc-popover-group-label">{groupLabel}</div>}
                   <button
+                    id={`cc-pop-opt-dollar-${idx}`}
                     type="button"
-                    className={`cc-popover-row ${!isMobileTouch && idx === popoverIdx ? 'active' : ''}`}
+                    role="option"
+                    aria-selected={isAct}
+                    className={`cc-popover-row ${isAct ? 'active' : ''}`}
+                    onPointerEnter={(e) => {
+                      if (e.pointerType === 'mouse') setPopoverIdx(idx);
+                    }}
                     onPointerDown={(e) => e.preventDefault()}
                     onClick={() => {
                       applySkillChip(item);
@@ -2345,44 +2602,70 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       )}
 
       {/* Floating Live `@` Workspace Folders, Files & Recent Threads Popover */}
-      {atToken && atItems.length > 0 && (
+      {showAtPopover && atToken && (
         <div
           ref={completionPopoverRef}
           className="cc-composer-popover"
           role="listbox"
           aria-label="检索工作区目录、文件与会话"
         >
-          <div className="cc-popover-head">
-            @ 引用目录、文件与会话 ({atItems.length})
-            {!isMobileTouch && ' · Enter / Tab 插入 Chip'}
-          </div>
-          {atItems.map((item, idx) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`cc-popover-row ${!isMobileTouch && idx === popoverIdx ? 'active' : ''}`}
-              onPointerDown={(e) => e.preventDefault()}
-              onClick={() => {
-                applyAtMention(item);
-              }}
-            >
-              <span className="v3-popover-left">
-                <span className="v3-skill-src-tag">
-                  {item.kind === 'folder' ? '目录' : item.kind === 'file' ? '文件' : '会话'}
-                </span>
-                <span className="mono" style={{ color: 'var(--ink)' }}>
-                  {item.kind === 'folder'
-                    ? `${item.value}/`
-                    : item.kind === 'file'
-                      ? item.value
-                      : item.label}
-                </span>
+          <div className="cc-popover-head v3-popover-head-bar">
+            <span>
+              @ 引用目录、文件与会话 ({atItems.length})
+              {!isMobileTouch && ' · Enter / Tab 插入 Chip'}
+            </span>
+            {searchingFiles && (
+              <span className="mono" style={{ fontSize: 10.5, color: 'var(--dim)' }}>
+                检索中…
               </span>
-              {item.kind === 'thread' && item.sublabel && (
-                <span className="v3-popover-desc mono">{item.sublabel}</span>
-              )}
-            </button>
-          ))}
+            )}
+          </div>
+          {atItems.length === 0 ? (
+            <div className="cc-popover-empty">
+              <span>
+                {searchingFiles
+                  ? `正在检索「${atToken.query}」…`
+                  : `未找到匹配「${atToken.query}」的文件、目录或会话`}
+              </span>
+            </div>
+          ) : (
+            atItems.map((item, idx) => {
+              const isAct = !isMobileTouch && idx === popoverIdx;
+              return (
+                <button
+                  id={`cc-pop-opt-at-${idx}`}
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isAct}
+                  className={`cc-popover-row ${isAct ? 'active' : ''}`}
+                  onPointerEnter={(e) => {
+                    if (e.pointerType === 'mouse') setPopoverIdx(idx);
+                  }}
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    applyAtMention(item);
+                  }}
+                >
+                  <span className="v3-popover-left">
+                    <span className="v3-skill-src-tag">
+                      {item.kind === 'folder' ? '目录' : item.kind === 'file' ? '文件' : '会话'}
+                    </span>
+                    <span className="mono" style={{ color: 'var(--ink)' }}>
+                      {item.kind === 'folder'
+                        ? `${item.value}/`
+                        : item.kind === 'file'
+                          ? item.value
+                          : item.label}
+                    </span>
+                  </span>
+                  {item.kind === 'thread' && item.sublabel && (
+                    <span className="v3-popover-desc mono">{item.sublabel}</span>
+                  )}
+                </button>
+              );
+            })
+          )}
         </div>
       )}
     </>
@@ -2396,44 +2679,160 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     <div
       ref={composerRootRef}
       className={`cc-ide-composer ${dragOver ? 'drag-over' : ''}`}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDragOver(true);
-      }}
-      onDragLeave={() => setDragOver(false)}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
       {/* Integrated Top Lips docked seamlessly above Composer Pod */}
       <div className="cc-composer-lips">
       {topBannerSlot}
-      {(feedbackError || (effectiveBusy && busyLabel) || feedbackNotice) && (
+      {isHostOffline && (
+        <div className="cc-composer-feedback-strip is-warn" role="status" aria-live="polite">
+          <span className="cc-composer-feedback-body">
+            <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
+            <span>
+              宿主机「{activeHost?.name}」当前离线
+              {composerMode === 'task'
+                ? '，发送的指令将暂存离线队列，待主机重连后自动执行'
+                : '，重连前无法实时启动新会话'}
+            </span>
+          </span>
+        </div>
+      )}
+      {isPlanReview && (
+        <div className="cc-composer-feedback-strip is-notice" role="status" aria-live="polite">
+          <span className="cc-composer-feedback-body">
+            <PlanChecksIcon size={13} style={{ flexShrink: 0 }} />
+            <span>当前会话等待确认执行计划，或直接在下方输入修改意见。</span>
+          </span>
+          {onOpenPlanApproval && (
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={onOpenPlanApproval}
+            >
+              查看并确认计划
+            </button>
+          )}
+        </div>
+      )}
+      {isDictating && interimVoiceText && (
+        <div className="cc-composer-feedback-strip is-busy" role="status" aria-live="polite">
+          <span className="cc-composer-feedback-body">
+            <MicIcon size={12} style={{ flexShrink: 0 }} />
+            <span>识别中：{interimVoiceText}</span>
+          </span>
+        </div>
+      )}
+      {isMobileTouch && historyIdx !== null && (
+        <div className="cc-composer-feedback-strip is-notice" role="region" aria-label="历史提示词导航">
+          <span className="cc-composer-feedback-body mono">
+            <ClockIcon size={12} style={{ flexShrink: 0 }} />
+            <span>历史 #{historyIdx + 1}</span>
+          </span>
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="cc-mini-btn"
+              disabled={historyIdx <= 0}
+              onClick={() => {
+                const entries = getHistoryForThread(threadKey);
+                const nextIdx = stepHistoryIndex(historyIdx, 'up', entries.length);
+                if (nextIdx !== null && entries[nextIdx]) {
+                  setHistoryIdx(nextIdx);
+                  onChangeChips(entries[nextIdx]!.chips);
+                  syncPromptAndCaret(entries[nextIdx]!.prompt, entries[nextIdx]!.prompt.length, {
+                    skipFocus: true,
+                    preserveUndo: false,
+                  });
+                }
+              }}
+            >
+              ‹ 更早
+            </button>
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={() => {
+                const entries = getHistoryForThread(threadKey);
+                const nextIdx = stepHistoryIndex(historyIdx, 'down', entries.length);
+                if (nextIdx === null) {
+                  const restored = preRecallDraftRef.current;
+                  setHistoryIdx(null);
+                  onChangeChips(restored.chips);
+                  syncPromptAndCaret(restored.prompt, restored.prompt.length, {
+                    skipFocus: true,
+                    preserveUndo: false,
+                  });
+                } else if (entries[nextIdx]) {
+                  setHistoryIdx(nextIdx);
+                  onChangeChips(entries[nextIdx]!.chips);
+                  syncPromptAndCaret(entries[nextIdx]!.prompt, entries[nextIdx]!.prompt.length, {
+                    skipFocus: true,
+                    preserveUndo: false,
+                  });
+                }
+              }}
+            >
+              较新 ›
+            </button>
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={() => {
+                const restored = preRecallDraftRef.current;
+                setHistoryIdx(null);
+                onChangeChips(restored.chips);
+                syncPromptAndCaret(restored.prompt, restored.prompt.length, {
+                  skipFocus: true,
+                  preserveUndo: false,
+                });
+              }}
+            >
+              恢复原草稿
+            </button>
+          </div>
+        </div>
+      )}
+      {feedbackError && (
         <div
-          className={`cc-composer-feedback-strip ${
-            feedbackError ? 'is-error' : effectiveBusy && busyLabel ? 'is-busy' : 'is-notice'
-          }`}
-          role={feedbackError ? 'alert' : 'status'}
+          className="cc-composer-feedback-strip is-error"
+          role="alert"
+          aria-live="assertive"
+        >
+          <span className="cc-composer-feedback-body">
+            <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
+            <span>{feedbackError}</span>
+          </span>
+          <button
+            type="button"
+            className="cc-composer-feedback-close"
+            aria-label="关闭错误提示"
+            onClick={() => {
+              if (onDismissFeedbackError) onDismissFeedbackError();
+              else onError(null);
+              textareaRef.current?.focus();
+            }}
+          >
+            <CloseIcon size={12} />
+          </button>
+        </div>
+      )}
+      {((effectiveBusy && busyLabel) || feedbackNotice) && (
+        <div
+          className={`cc-composer-feedback-strip ${effectiveBusy && busyLabel ? 'is-busy' : 'is-notice'}`}
+          role="status"
           aria-live="polite"
         >
           <span className="cc-composer-feedback-body">
-            {feedbackError ? (
-              <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
-            ) : effectiveBusy && busyLabel ? (
+            {effectiveBusy && busyLabel ? (
               <span className="v3-spinner" style={{ width: 12, height: 12, flexShrink: 0 }} aria-hidden="true" />
             ) : (
               <CheckIcon size={12} style={{ flexShrink: 0 }} />
             )}
-            <span>{feedbackError || (effectiveBusy && busyLabel ? busyLabel : feedbackNotice)}</span>
+            <span>{effectiveBusy && busyLabel ? busyLabel : feedbackNotice}</span>
           </span>
-          {feedbackError && (
-            <button
-              type="button"
-              className="cc-composer-feedback-close"
-              aria-label="关闭错误提示"
-              onClick={() => (onDismissFeedbackError ? onDismissFeedbackError() : onError(null))}
-            >
-              <CloseIcon size={12} />
-            </button>
-          )}
         </div>
       )}
       {/* Codex-style Docked Interactive Question Card (replaces generic Allow/Deny strip for user_question) */}
@@ -2694,21 +3093,31 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               type="button"
               size="sm"
               variant="primary"
+              disabled={effectiveBusy}
               onClick={() => {
                 const act = pendingContextConfirm;
-                setPendingContextConfirm(null);
+                clearContextConfirm();
                 void onResetContext?.(act);
+                textareaRef.current?.focus();
               }}
             >
-              {pendingContextConfirm === 'compact' ? '确认压缩' : '确认清空'}
+              {effectiveBusy
+                ? '处理中…'
+                : pendingContextConfirm === 'compact'
+                  ? '确认压缩'
+                  : '确认清空'}
             </Button>
             <Button
               type="button"
               size="sm"
               variant="ghost"
-              onClick={() => setPendingContextConfirm(null)}
+              disabled={effectiveBusy}
+              onClick={() => {
+                clearContextConfirm();
+                textareaRef.current?.focus();
+              }}
             >
-              取消
+              取消 (Esc)
             </Button>
           </div>
         </div>
@@ -2720,8 +3129,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           <span className="v3-stash-label" style={{ minWidth: 0, flex: '1 1 160px' }}>
             <ArchiveIcon size={12} style={{ flexShrink: 0 }} />
             <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              已暂存 {stashes.length} 条草稿（最新：{stashes[0]!.prompt.slice(0, 38)}
-              {stashes[0]!.prompt.length > 38 ? '…' : ''}
+              已暂存 {stashes.length} 条草稿（最新：
+              {stashes[0]!.prompt.trim()
+                ? `${stashes[0]!.prompt.trim().slice(0, 38)}${stashes[0]!.prompt.trim().length > 38 ? '…' : ''}`
+                : '（仅引用 Chips）'}
               {stashes[0]!.chips.length > 0 ? ` · ${stashes[0]!.chips.length} 引用` : ''}）
             </span>
           </span>
@@ -2772,7 +3183,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           <button
             type="button"
             className="cc-mini-btn"
-            onClick={() => setShellModeBypassed(true)}
+            onClick={() => {
+              setShellModeBypassed(true);
+              textareaRef.current?.focus();
+            }}
           >
             按普通对话发送
           </button>
@@ -2863,7 +3277,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   type="button"
                   className="v3-ctx-chip-remove"
                   aria-label={`移除引用 ${chip.label}`}
-                  onClick={() => onChangeChips((prev) => prev.filter((c) => c.id !== chip.id))}
+                  onClick={() => {
+                    onChangeChips((prev) => prev.filter((c) => c.id !== chip.id));
+                    textareaRef.current?.focus();
+                  }}
                 >
                   ×
                 </button>
@@ -2936,7 +3353,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   type="button"
                   className="cc-att-remove"
                   aria-label={`移除 ${att.name}`}
-                  onClick={() => onChangeAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                  onClick={() => {
+                    onChangeAttachments((prev) => prev.filter((x) => x.id !== att.id));
+                    textareaRef.current?.focus();
+                  }}
                 >
                   ×
                 </button>
@@ -2994,7 +3414,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       <textarea
         ref={textareaRef}
         className={`cc-composer-input ${compactLongText ? 'compact' : ''}`}
-        enterKeyHint={isMobileTouch ? 'enter' : 'send'}
+        enterKeyHint={isFinePointerDevice() ? 'send' : 'enter'}
+        aria-autocomplete={hasCompletionPopover ? 'list' : undefined}
+        aria-expanded={hasCompletionPopover ? true : undefined}
+        aria-activedescendant={activePopoverOptionId}
         value={prompt}
         onCompositionStart={() => {
           isComposingRef.current = true;
@@ -3002,6 +3425,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         }}
         onCompositionEnd={(e) => {
           isComposingRef.current = false;
+          lastCompositionEndAtRef.current = performance.now();
           setIsComposing(false);
           const nextVal = e.currentTarget.value;
           if (nextVal !== prompt) {
@@ -3091,7 +3515,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*,.txt,.md,.json,.ts,.tsx,.js,.py,.go,.log,.csv,.pdf"
+              accept="image/*,.txt,.md,.json,.ts,.tsx,.js,.jsx,.mjs,.cjs,.py,.go,.rs,.yaml,.yml,.css,.html,.xml,.sql,.sh,.zsh,.bash,.ps1,.toml,.ini,.log,.csv,.diff,.patch,.pdf"
               multiple
               style={{ display: 'none' }}
               onChange={handleAttachFile}
@@ -3147,8 +3571,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               </>
             )}
 
-            {/* Active State Inline Indicators (never buried when active) */}
-            {!isMobileTouch && isDictating && (
+            {/* Active State Inline Indicators (never buried when active — visible on BOTH PC and Mobile!) */}
+            {isDictating && (
               <button
                 type="button"
                 className="cc-mini-btn cc-composer-state-pill is-recording"
@@ -3181,7 +3605,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             <div ref={overflowWrapRef} className="v3-overflow-wrap">
               <button
                 type="button"
-                className={`cc-mini-btn cc-composer-tools-trigger v3-overflow-trigger ${overflowOpen ? 'active' : ''} ${shellMode || (isNarrowBar && planMode) ? 'has-badge' : ''}`}
+                className={`cc-mini-btn ${isMobileTouch ? 'v5-icon-pill-btn' : ''} cc-composer-tools-trigger v3-overflow-trigger ${overflowOpen ? 'active' : ''} ${shellMode || isDictating || (isNarrowBar && planMode) ? 'has-badge' : ''}`}
                 aria-haspopup="dialog"
                 aria-expanded={overflowOpen}
                 aria-label="更多发送选项"
@@ -3210,7 +3634,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                           <ContextUsageRing
                             usage={contextUsage}
                             busy={busy}
-                            onCompact={onResetContext ? () => void onResetContext('compact') : undefined}
+                            onCompact={
+                              onResetContext
+                                ? () => {
+                                    setOverflowOpen(false);
+                                    armContextConfirm('compact');
+                                  }
+                                : undefined
+                            }
                           />
                         </div>
                       )}
@@ -3219,7 +3650,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
                   <div className="cc-tools-menu-section">
                     <div className="cc-tools-menu-label">插入与辅助工具</div>
-                    {isNarrowBar && (
+                    {hideInlineTriggerIcons && (
                       <>
                         <button
                           type="button"
@@ -3361,8 +3792,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             const showMobileStopOnly =
               isMobileTouch && isRunning && !pendingCrossHarness && !hasDraftContent && !isComposing;
 
-            if (composerMode === 'task' && isRunning && !pendingCrossHarness && !shellMode) {
-              const showLabeledPills = !isNarrowBar;
+            if (composerMode === 'task' && (isRunning || isWaitingApproval) && !pendingCrossHarness && !shellMode) {
+              const showLabeledPills = !isNarrowBar || (isMobileTouch && hasDraftContent);
               const showRunKbds = !isMobileTouch && barWidth >= 760;
               const queueSubmitting = localSubmittingMode === 'queue';
               const steerSubmitting = localSubmittingMode === 'steer';
@@ -3370,10 +3801,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 <>
                   <button
                     type="button"
-                    className={`v5-composer-icon-cta danger ${showMobileStopOnly ? 'round' : ''} ${interruptConfirm.armed ? 'is-armed' : ''}`}
+                    className={`v5-composer-icon-cta danger ${showMobileStopOnly || isWaitingApproval ? 'round' : ''} ${interruptConfirm.armed ? 'is-armed' : ''}`}
                     disabled={effectiveBusy}
                     aria-label={interruptConfirm.armed ? '确认中断当前运行' : '中断当前运行'}
-                    data-tip={interruptConfirm.armed ? '再次点击确认中断' : '中断运行'}
+                    data-tip={interruptConfirm.armed ? '再次点击确认中断' : isWaitingApproval ? '中断等待审批的会话' : '中断运行'}
                     onClick={() => {
                       if (!isFinePointerDevice()) {
                         interruptConfirm.trigger(() => onInterrupt());
@@ -3385,7 +3816,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     <StopSquareIcon size={12} />
                     {interruptConfirm.armed && <span className="v5-arm-micro">确认?</span>}
                   </button>
-                  {!showMobileStopOnly && (
+                  {isRunning && !showMobileStopOnly && (
                     <>
                       <button
                         type="button"
@@ -3677,6 +4108,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 <button
                   type="button"
                   className="v5-deck-tile"
+                  disabled={supportedEfforts.length <= 1}
+                  title={supportedEfforts.length <= 1 ? '当前模型仅支持默认推理强度' : '点击切换推理强度'}
                   onClick={() => {
                     if (supportedEfforts.length <= 1) return;
                     const curIdx = supportedEfforts.indexOf(effectiveEffort);
@@ -3693,14 +4126,23 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       <strong className="v5-deck-val">
                         {(EFFORT_LABELS[effectiveEffort] ?? effectiveEffort ?? '中').replace(/^推理\s*·\s*/, '')}
                       </strong>
-                      <span className="v5-deck-sub">推理</span>
+                      <span className="v5-deck-sub">
+                        {supportedEfforts.length <= 1 ? '推理（固定）' : '推理'}
+                      </span>
                     </span>
                   </span>
                   <SignalBarsIcon level={getEffortSignalLevel(effectiveEffort)} size={13} />
                 </button>
 
-                {/* 2. Permission / Worktree Mode Tile */}
-                <div className="v5-deck-tile">
+                {/* 2. Permission / Worktree Mode Tile — entire tile triggers StudioSelect */}
+                <div
+                  ref={mobilePermTileRef}
+                  className="v5-deck-tile"
+                  onClick={(e) => {
+                    if ((e.target as HTMLElement | null)?.closest('.cc-studio-select')) return;
+                    mobilePermTileRef.current?.querySelector<HTMLButtonElement>('.cc-studio-select')?.click();
+                  }}
+                >
                   <span className="v5-deck-left">
                     <span className="v5-deck-ic-box">
                       <GitBranchIcon size={17} />
@@ -3745,7 +4187,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   </button>
                 )}
 
-                {/* 4. Context Ring & Compact OR Voice Dictation */}
+                {/* 4. Context Ring & Compact OR Prompt History (never duplicate Voice tile!) */}
                 {composerMode === 'task' && contextUsage ? (
                   <div className="v5-deck-tile">
                     <span className="v5-deck-left">
@@ -3777,9 +4219,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         </svg>
                       </span>
                       <span className="v5-deck-txt">
-                        <strong className="v5-deck-val">上下文</strong>
+                        <strong className="v5-deck-val">
+                          上下文 {Math.round(contextUsage.percent ?? 0)}%
+                        </strong>
                         <span className="v5-deck-sub mono">
-                          {Math.round(contextUsage.percent ?? 0)}%
+                          {formatTokensShort(contextUsage.usedTokens)} / {formatTokensShort(contextUsage.windowTokens)}
                           {contextUsage.isWarning ? ' · 建议压缩' : ''}
                         </span>
                       </span>
@@ -3801,27 +4245,39 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 ) : (
                   <button
                     type="button"
-                    className={`v5-deck-tile ${isDictating ? 'active' : ''}`}
+                    className="v5-deck-tile"
                     onClick={() => {
-                      toggleVoiceDictation();
-                      setOverflowOpen(false);
+                      const history = getHistoryForThread(threadKey);
+                      if (history.length === 0) {
+                        onNotice('当前会话暂无历史提示词');
+                        return;
+                      }
+                      if (historyIdx === null) preRecallDraftRef.current = { prompt, chips };
+                      const nextIdx = stepHistoryIndex(historyIdx, 'up', history.length);
+                      if (nextIdx !== null && history[nextIdx]) {
+                        const target = history[nextIdx]!;
+                        setHistoryIdx(nextIdx);
+                        onChangeChips(target.chips);
+                        syncPromptAndCaret(target.prompt, target.prompt.length);
+                        setOverflowOpen(false);
+                      }
                     }}
                   >
                     <span className="v5-deck-left">
                       <span className="v5-deck-ic-box">
-                        <MicIcon size={17} />
+                        <ClockIcon size={17} />
                       </span>
                       <span className="v5-deck-txt">
-                        <strong className="v5-deck-val">语音</strong>
-                        <span className="v5-deck-sub">{isDictating ? '录音中' : '听写'}</span>
+                        <strong className="v5-deck-val">历史提示</strong>
+                        <span className="v5-deck-sub">回填上条</span>
                       </span>
                     </span>
                   </button>
                 )}
               </div>
 
-              {/* Extra New-Mode Worktree / Base Branch / History Row */}
-              {(composerMode === 'new' || composerMode === 'task') && (
+              {/* Extra New-Mode Worktree / Base Branch / Stash / History Row */}
+              {(composerMode === 'new' || composerMode === 'task' || stashes.length > 0) && (
                 <div className="v5-deck-extra-row">
                   {composerMode === 'new' && Boolean(activeProjectId) && (
                     <StudioSelect
@@ -3843,28 +4299,42 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       onChange={onChangeDraftBaseBranch}
                     />
                   )}
-                  <button
-                    type="button"
-                    className="cc-mini-btn"
-                    onClick={() => {
-                      const history = getHistoryForThread(threadKey);
-                      if (history.length === 0) {
-                        onNotice('当前会话暂无历史提示词');
-                        return;
-                      }
-                      if (historyIdx === null) preRecallDraftRef.current = { prompt, chips };
-                      const nextIdx = stepHistoryIndex(historyIdx, 'up', history.length);
-                      if (nextIdx !== null && history[nextIdx]) {
-                        const target = history[nextIdx]!;
-                        setHistoryIdx(nextIdx);
-                        onChangeChips(target.chips);
-                        syncPromptAndCaret(target.prompt, target.prompt.length);
+                  {stashes.length > 0 && Boolean(prompt.trim() || chips.length > 0) && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={() => {
                         setOverflowOpen(false);
-                      }
-                    }}
-                  >
-                    <ClockIcon size={12} /> 历史
-                  </button>
+                        setStashMenuOpen(true);
+                      }}
+                    >
+                      <ArchiveIcon size={12} /> 查看暂存 ({stashes.length})
+                    </button>
+                  )}
+                  {composerMode === 'task' && contextUsage && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={() => {
+                        const history = getHistoryForThread(threadKey);
+                        if (history.length === 0) {
+                          onNotice('当前会话暂无历史提示词');
+                          return;
+                        }
+                        if (historyIdx === null) preRecallDraftRef.current = { prompt, chips };
+                        const nextIdx = stepHistoryIndex(historyIdx, 'up', history.length);
+                        if (nextIdx !== null && history[nextIdx]) {
+                          const target = history[nextIdx]!;
+                          setHistoryIdx(nextIdx);
+                          onChangeChips(target.chips);
+                          syncPromptAndCaret(target.prompt, target.prompt.length);
+                          setOverflowOpen(false);
+                        }
+                      }}
+                    >
+                      <ClockIcon size={12} /> 历史
+                    </button>
+                  )}
                   {composerMode === 'task' && (
                     <button
                       type="button"
@@ -3937,10 +4407,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     <button
                       type="button"
                       className="v3-stash-slot-main"
-                      onClick={() => {
-                        const taken = takeThreadStashById(threadKey, entry.id);
-                        if (taken) restoreStashEntry(taken);
-                      }}
+                      onClick={() => pickStashEntryById(entry.id)}
                     >
                       <span className="v3-stash-slot-preview">
                         {entry.prompt.trim().replace(/\s+/g, ' ').slice(0, 80) || '（仅引用 Chips）'}
@@ -4078,7 +4545,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                             className="cc-quick-picker-row"
                             onClick={() => {
                               setQuickPickerMode(null);
-                              applySlashEntry(item);
+                              applySlashEntry(item, true);
                             }}
                           >
                             <span className="cc-quick-picker-row-top">

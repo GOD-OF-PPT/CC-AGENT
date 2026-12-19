@@ -620,15 +620,13 @@ export function App() {
         ) {
           return;
         }
-        // LIFO: close only the topmost open top-level modal
+        // LIFO: close only the topmost open top-level modal (SettingsModal owns its own dirty-guarded Escape)
         if (shortcutsHelpOpen) {
           setShortcutsHelpOpen(false);
         } else if (jumpOpen) {
           setJumpOpen(false);
         } else if (secondaryView) {
           setSecondaryView(null);
-        } else if (settingsOpen) {
-          setSettingsOpen(false);
         }
       }
     };
@@ -923,8 +921,8 @@ export function App() {
               : prev,
           );
         }
-        if (prevOnline !== undefined && prevOnline !== ev.online) {
-          scheduleWorkspaceRefresh(400);
+        if (prevOnline === undefined || prevOnline !== ev.online) {
+          scheduleWorkspaceRefresh(prevOnline === undefined ? 250 : 400);
         }
       }
       if (frame.type === 'models.report' && frame.payload) {
@@ -1310,14 +1308,19 @@ export function App() {
             const others = prev.filter((x) => x.hostId !== hostId);
             return [...others, ...res.items];
           });
+          showToast(
+            harness
+              ? `已刷新 ${harness.toUpperCase()} 模型目录`
+              : `已刷新宿主机模型目录（${res.items.length} 条快照）`,
+          );
         }
-      } catch {
-        // ignore
+      } catch (err) {
+        showToast(err instanceof Error ? `刷新模型目录失败：${err.message}` : '刷新模型目录失败');
       } finally {
         setModelsRefreshing(false);
       }
     },
-    [],
+    [showToast],
   );
 
   async function handleDiscoverWorkspace() {
@@ -1821,11 +1824,14 @@ export function App() {
     setTheme(next);
     if (user) {
       setUser((prev) => (prev ? { ...prev, preferences: { ...prev.preferences, theme: next } } : prev));
-      authApi.updatePreferences({ theme: next }).catch(() => {});
+      authApi.updatePreferences({ theme: next }).catch(() => {
+        showToast('明暗模式已在本地切换，但同步到服务器失败');
+      });
     }
   }
 
   function selectThemePreset(next: ThemePreset) {
+    if (next === themePreset) return;
     setThemePreset(next);
     const def = getThemePresetDefinition(next);
     const subLabel = theme === 'dark' ? def.darkLabel : def.lightLabel;
@@ -1834,7 +1840,9 @@ export function App() {
       setUser((prev) =>
         prev ? { ...prev, preferences: { ...prev.preferences, themePreset: next } } : prev,
       );
-      authApi.updatePreferences({ themePreset: next }).catch(() => {});
+      authApi.updatePreferences({ themePreset: next }).catch(() => {
+        showToast('主题风格已在本地切换，但同步到服务器失败');
+      });
     }
   }
 
@@ -1844,6 +1852,10 @@ export function App() {
 
   async function handleLogout() {
     await authApi.logout();
+    setSettingsOpen(false);
+    setSecondaryView(null);
+    setJumpOpen(false);
+    setShortcutsHelpOpen(false);
     setUser(null);
     setHosts([]);
     setTasks([]);
@@ -2040,6 +2052,7 @@ export function App() {
         onUserUpdated={setUser}
         onToggleTheme={toggleTheme}
         onLogout={handleLogout}
+        onToast={showToast}
       />
 
       {/* Secondary Views Modal (Kanban Board / Automations / Workflows / Full Diff / Plan / Timeline) */}

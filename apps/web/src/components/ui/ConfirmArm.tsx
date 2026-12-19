@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Button } from './primitives';
 import { CloseIcon } from './icons';
@@ -35,10 +35,15 @@ export function useConfirmArm(timeoutMs = 3500) {
   useEffect(() => {
     if (!armed) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') disarm();
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        disarm();
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [armed, disarm]);
 
   useEffect(() => {
@@ -102,10 +107,15 @@ export function useKeyedConfirmArm(timeoutMs = 3500) {
   useEffect(() => {
     if (armedKey === null) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') disarm();
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        disarm();
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [armedKey, disarm]);
 
   useEffect(() => {
@@ -150,9 +160,14 @@ export function ConfirmModal({
 }: ConfirmModalProps) {
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const onCancelRef = useRef(onCancel);
+  const busyRef = useRef(busy);
+  onCancelRef.current = onCancel;
+  busyRef.current = busy;
+  const descId = useId();
 
   useBackDismiss(open, () => {
-    if (!busy) onCancel();
+    if (!busyRef.current) onCancelRef.current();
   }, 'confirm-modal');
 
   useEffect(() => {
@@ -160,15 +175,20 @@ export function ConfirmModal({
     const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     document.documentElement.setAttribute('data-overlay-open', '1');
     const raf = window.requestAnimationFrame(() => {
-      const cancelBtn = cardRef.current?.querySelector<HTMLButtonElement>('.v3-confirm-modal-foot button');
-      cancelBtn?.focus();
+      const cancelBtn = cardRef.current?.querySelector<HTMLButtonElement>('.v3-confirm-modal-foot button:not([disabled])');
+      if (cancelBtn) {
+        cancelBtn.focus();
+      } else {
+        cardRef.current?.focus();
+      }
     });
 
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        if (!busy) onCancel();
+        if (!busyRef.current) onCancelRef.current();
         return;
       }
       if (e.key === 'Tab' && cardRef.current) {
@@ -177,13 +197,21 @@ export function ConfirmModal({
             'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
           ),
         );
-        if (focusables.length === 0) return;
+        if (focusables.length === 0) {
+          e.preventDefault();
+          cardRef.current.focus();
+          return;
+        }
         const first = focusables[0]!;
         const last = focusables[focusables.length - 1]!;
-        if (e.shiftKey && document.activeElement === first) {
+        const active = document.activeElement;
+        if (!active || !cardRef.current.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && active === first) {
           e.preventDefault();
           last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
+        } else if (!e.shiftKey && active === last) {
           e.preventDefault();
           first.focus();
         }
@@ -196,9 +224,11 @@ export function ConfirmModal({
       if (!document.querySelector('.v3-modal-backdrop, .v3-approval-sheet-backdrop, .v5-mobile-control-sheet')) {
         document.documentElement.removeAttribute('data-overlay-open');
       }
-      prevFocused?.focus?.();
+      if (prevFocused && prevFocused.isConnected) {
+        prevFocused.focus();
+      }
     };
-  }, [open, busy, onCancel]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -220,6 +250,7 @@ export function ConfirmModal({
       role="dialog"
       aria-modal="true"
       aria-label={title}
+      aria-describedby={descId}
       className="v3-modal-backdrop v3-confirm-modal-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget && !busy) onCancel();
@@ -227,6 +258,7 @@ export function ConfirmModal({
     >
       <div
         ref={cardRef}
+        tabIndex={-1}
         className={`v3-modal-card v3-confirm-modal-card${danger ? ' v3-security-surface' : ''}`}
         data-security-surface={danger ? 'true' : undefined}
       >
@@ -244,7 +276,7 @@ export function ConfirmModal({
             <CloseIcon size={15} />
           </button>
         </div>
-        <div className="v3-confirm-modal-body">
+        <div className="v3-confirm-modal-body" id={descId}>
           <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink)' }}>
             {description}
           </p>

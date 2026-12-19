@@ -279,8 +279,9 @@ export const authApi = {
     });
   },
 
-  listAuditLogs(limit = 50) {
-    return apiFetch<{ items: AuditLogItem[] }>(`/api/audit-logs?limit=${limit}`);
+  listAuditLogs(limit = 50, offset = 0) {
+    const qs = offset > 0 ? `?limit=${limit}&offset=${offset}` : `?limit=${limit}`;
+    return apiFetch<{ items: AuditLogItem[] }>(`/api/audit-logs${qs}`);
   },
 };
 

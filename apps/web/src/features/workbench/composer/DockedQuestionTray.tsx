@@ -42,6 +42,20 @@ export interface DockedQuestionTrayProps {
   onCollapsedChange?: (collapsed: boolean) => void;
 }
 
+// Persist in-progress drafts & collapsed preference across thread switches / conditional unmounts
+const persistedQuestionDrafts = new Map<string, QuestionDraftState>();
+const persistedQuestionCollapsed = new Map<string, boolean>();
+const MAX_PERSISTED_QUESTION_ENTRIES = 40;
+
+function trimPersistedQuestionMaps() {
+  while (persistedQuestionDrafts.size > MAX_PERSISTED_QUESTION_ENTRIES) {
+    const oldest = persistedQuestionDrafts.keys().next().value;
+    if (oldest === undefined) break;
+    persistedQuestionDrafts.delete(oldest);
+    persistedQuestionCollapsed.delete(oldest);
+  }
+}
+
 export function DockedQuestionTray({
   question,
   focusSignal = 0,
@@ -51,11 +65,20 @@ export function DockedQuestionTray({
   onJumpToBlock,
   onCollapsedChange,
 }: DockedQuestionTrayProps) {
-  const [collapsed, setCollapsed] = useState(false);
-  const [draftsByKey, setDraftsByKey] = useState<Record<string, QuestionDraftState>>({});
+  const [collapsed, setCollapsedState] = useState<boolean>(
+    () => persistedQuestionCollapsed.get(question.key) ?? false,
+  );
+  const [draftVersion, setDraftVersion] = useState(0);
   const trayRef = useRef<HTMLDivElement | null>(null);
 
-  const currentDraft = draftsByKey[question.key] ?? createEmptyQuestionDraft();
+  const setCollapsed = (next: boolean) => {
+    persistedQuestionCollapsed.set(question.key, next);
+    setCollapsedState(next);
+  };
+
+  // Suppress unused warning — `draftVersion` forces re-render when module map updates
+  void draftVersion;
+  const currentDraft = persistedQuestionDrafts.get(question.key) ?? createEmptyQuestionDraft();
 
   useEffect(() => {
     onCollapsedChange?.(collapsed);
@@ -67,18 +90,19 @@ export function DockedQuestionTray({
     };
   }, [onCollapsedChange]);
 
-  // Auto-expand whenever a new question appears
+  // Restore stored collapsed state when switching between questions (defaults to expanded for new questions)
   useEffect(() => {
-    setCollapsed(false);
+    setCollapsedState(persistedQuestionCollapsed.get(question.key) ?? false);
   }, [question.key]);
 
   // Expand & focus when timeline anchor requests focus
   useEffect(() => {
     if (focusSignal <= 0) return;
     setCollapsed(false);
-    window.setTimeout(() => {
+    const id = window.setTimeout(() => {
       trayRef.current?.querySelector<HTMLElement>('.v3-question-card')?.focus();
     }, 20);
+    return () => window.clearTimeout(id);
   }, [focusSignal]);
 
   // Android / mobile back button collapses expanded tray before exiting app
@@ -104,7 +128,12 @@ export function DockedQuestionTray({
         <button
           type="button"
           className="v3-q-collapsed-btn"
-          onClick={() => setCollapsed(false)}
+          onClick={() => {
+            setCollapsed(false);
+            window.setTimeout(() => {
+              trayRef.current?.querySelector<HTMLElement>('.v3-question-card')?.focus();
+            }, 20);
+          }}
         >
           <span className="v3-q-badge-mark" aria-hidden="true">?</span>
           <span className="v3-q-collapsed-text">
@@ -149,10 +178,10 @@ export function DockedQuestionTray({
         bannerNotice={bannerNotice}
         draft={currentDraft}
         onChangeDraft={(updater) => {
-          setDraftsByKey((prev) => ({
-            ...prev,
-            [question.key]: updater(prev[question.key] ?? createEmptyQuestionDraft()),
-          }));
+          const prev = persistedQuestionDrafts.get(question.key) ?? createEmptyQuestionDraft();
+          persistedQuestionDrafts.set(question.key, updater(prev));
+          trimPersistedQuestionMaps();
+          setDraftVersion((v) => v + 1);
         }}
         onOpenFilePath={onOpenFilePath}
         onRequestCollapse={() => setCollapsed(true)}
@@ -181,21 +210,17 @@ export function DockedQuestionTray({
         }
         onSubmitStructured={async (payload) => {
           await onSubmit(question, payload);
-          setDraftsByKey((prev) => {
-            const next = { ...prev };
-            delete next[question.key];
-            return next;
-          });
+          persistedQuestionDrafts.delete(question.key);
+          persistedQuestionCollapsed.delete(question.key);
+          setDraftVersion((v) => v + 1);
         }}
         onSkip={
           onSkip
             ? async () => {
                 await onSkip(question);
-                setDraftsByKey((prev) => {
-                  const next = { ...prev };
-                  delete next[question.key];
-                  return next;
-                });
+                persistedQuestionDrafts.delete(question.key);
+                persistedQuestionCollapsed.delete(question.key);
+                setDraftVersion((v) => v + 1);
               }
             : undefined
         }

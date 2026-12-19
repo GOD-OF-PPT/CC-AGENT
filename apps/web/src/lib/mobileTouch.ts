@@ -324,21 +324,22 @@ export interface TouchScrollGuardOptions {
   allowSelfVerticalScroll?: boolean;
 }
 
-function findMatchingContainer(
+function findMatchingContainers(
   target: Node | null,
   root: HTMLElement,
   selectors: string[] | undefined,
-): HTMLElement | null {
-  if (!target || !selectors || selectors.length === 0) return null;
+): HTMLElement[] {
+  if (!target || !selectors || selectors.length === 0) return [];
   const el = target instanceof Element ? target : target.parentElement;
-  if (!el) return null;
+  if (!el) return [];
+  const hits: HTMLElement[] = [];
   for (const sel of selectors) {
     const hit = el.closest<HTMLElement>(sel);
-    if (hit && (hit === root || root.contains(hit))) {
-      return hit;
+    if (hit && (hit === root || root.contains(hit)) && !hits.includes(hit)) {
+      hits.push(hit);
     }
   }
-  return null;
+  return hits;
 }
 
 function isEditableTouchTarget(target: Node | null): boolean {
@@ -393,7 +394,8 @@ export function attachTouchScrollGuard(
       return;
     }
 
-    const horiz = findMatchingContainer(target, container, options.horizontalScrollSelectors);
+    const horizHits = findMatchingContainers(target, container, options.horizontalScrollSelectors);
+    const horiz = horizHits[0] ?? null;
     if (horiz) {
       const canScrollX = horiz.scrollWidth > horiz.clientWidth + 1;
       if (canScrollX && Math.abs(dx) >= Math.abs(dy)) {
@@ -403,22 +405,27 @@ export function attachTouchScrollGuard(
           return;
         }
       }
-      // If vertical swipe started on a horizontal bar inside a scrollable container, fall through
-      if (!(options.allowSelfVerticalScroll && Math.abs(dy) > Math.abs(dx))) {
+      // If vertical swipe started on a horizontal bar inside a scrollable container, fall through to vertical handling
+      const hasVerticalFallback =
+        options.allowSelfVerticalScroll ||
+        findMatchingContainers(target, container, options.verticalScrollSelectors).length > 0;
+      if (!(hasVerticalFallback && Math.abs(dy) > Math.abs(dx))) {
         e.preventDefault();
         return;
       }
     }
 
-    const innerVert = findMatchingContainer(target, container, options.verticalScrollSelectors);
-    if (innerVert) {
-      if (canScrollVerticallyInDirection(innerVert, dy)) {
-        return;
+    const innerVerts = findMatchingContainers(target, container, options.verticalScrollSelectors);
+    if (innerVerts.length > 0) {
+      for (const v of innerVerts) {
+        if (canScrollVerticallyInDirection(v, dy)) {
+          return;
+        }
       }
-      // Fallback to container scroll when inner region is short or already at boundary
+      // Fallback to container scroll when inner regions are short or already at boundary
       if (
         options.allowSelfVerticalScroll &&
-        innerVert !== container &&
+        !innerVerts.includes(container) &&
         canScrollVerticallyInDirection(container, dy)
       ) {
         return;
@@ -460,6 +467,28 @@ export function attachBackdropTouchLock(el: HTMLElement): () => void {
   el.addEventListener('touchmove', onTouchMove, { passive: false });
   return () => {
     el.removeEventListener('touchmove', onTouchMove);
+  };
+}
+
+/**
+ * Ref-counted lock for `body.v3-model-sheet-open` so nested mobile sheets
+ * (e.g. BaseBranchPicker opened from inside Mobile Control Deck) do not unlock
+ * background scroll or restore floating widgets while the parent sheet is still open.
+ */
+let modelSheetBodyLockCount = 0;
+
+export function acquireModelSheetBodyLock(): () => void {
+  if (typeof document === 'undefined') return () => {};
+  modelSheetBodyLockCount += 1;
+  document.body.classList.add('v3-model-sheet-open');
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    modelSheetBodyLockCount = Math.max(0, modelSheetBodyLockCount - 1);
+    if (modelSheetBodyLockCount === 0) {
+      document.body.classList.remove('v3-model-sheet-open');
+    }
   };
 }
 

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -11,7 +12,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import type { HarnessKind } from '@cc-agent/protocol';
-import { VISUAL_VIEWPORT_EVENT, useBackDismiss } from '../../lib/mobileTouch';
+import { attachTouchScrollGuard, VISUAL_VIEWPORT_EVENT, useBackDismiss } from '../../lib/mobileTouch';
 import { CheckIcon, ChevronDownIcon, MoonIcon, SunIcon } from './icons';
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -106,7 +107,15 @@ export function Banner({
   tone?: 'info' | 'error' | 'amber' | 'green';
   children: ReactNode;
 }) {
-  return <div className={`cc-banner cc-banner-${tone}`}>{children}</div>;
+  return (
+    <div
+      className={`cc-banner cc-banner-${tone}`}
+      role={tone === 'error' ? 'alert' : 'status'}
+      aria-live={tone === 'error' ? 'assertive' : 'polite'}
+    >
+      {children}
+    </div>
+  );
 }
 
 export function ThemeToggle({
@@ -171,13 +180,16 @@ export function StudioSelect({
   const [highlightIdx, setHighlightIdx] = useState(-1);
   const [menuPos, setMenuPos] = useState<{
     left: number;
-    width: number;
+    minWidth: number;
+    maxWidth: number;
     top?: number;
     bottom?: number;
     maxHeight: number;
   } | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const typeaheadRef = useRef<{ buf: string; timer: number | null }>({ buf: '', timer: null });
+  const listboxId = useId();
 
   const selectedOption = useMemo(
     () => options.find((o) => o.value === value) ?? null,
@@ -201,22 +213,32 @@ export function StudioSelect({
     const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
     const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
     const margin = 8;
-    const width = Math.min(vw - margin * 2, Math.max(rect.width, 168));
-    const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
+    const availW = Math.max(120, vw - margin * 2);
+    const minWidth = Math.min(availW, Math.max(rect.width, 168));
+    const maxWidth = Math.min(availW, Math.max(minWidth, 340));
+    const measuredW = menuRef.current ? Math.min(maxWidth, Math.max(minWidth, Math.ceil(menuRef.current.getBoundingClientRect().width))) : minWidth;
+    const left = Math.max(margin, Math.min(rect.left, vw - measuredW - margin));
     const visibleTop = offsetTop + margin;
     const visibleBottom = offsetTop + vh - margin;
     const spaceBelow = Math.max(0, visibleBottom - rect.bottom - 4);
     const spaceAbove = Math.max(0, rect.top - visibleTop - 4);
     const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(108, Math.min(280, openUp ? spaceAbove : spaceBelow));
+    const rawAvail = Math.floor(openUp ? spaceAbove : spaceBelow);
+    const maxHeight = Math.min(280, Math.max(48, rawAvail));
     if (openUp) {
-      setMenuPos({ left, width, bottom: (window.innerHeight || vh) - rect.top + 4, maxHeight });
+      setMenuPos({ left, minWidth, maxWidth, bottom: (window.innerHeight || vh) - rect.top + 4, maxHeight });
     } else {
-      setMenuPos({ left, width, top: rect.bottom + 4, maxHeight });
+      setMenuPos({ left, minWidth, maxWidth, top: rect.bottom + 4, maxHeight });
     }
   };
 
   useBackDismiss(open, () => setOpen(false), 'studio-select');
+
+  useEffect(() => {
+    if (disabled && open) {
+      setOpen(false);
+    }
+  }, [disabled, open]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -224,6 +246,41 @@ export function StudioSelect({
     const activeIdx = options.findIndex((o) => o.value === value && !o.disabled);
     setHighlightIdx(activeIdx >= 0 ? activeIdx : (enabledIndices[0] ?? -1));
   }, [open]);
+
+  // Re-clamp menu horizontal position once actual menu width is rendered
+  useLayoutEffect(() => {
+    if (!open || !menuRef.current || !triggerRef.current || typeof window === 'undefined') return;
+    const vv = window.visualViewport;
+    const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
+    const margin = 8;
+    const mRect = menuRef.current.getBoundingClientRect();
+    const tRect = triggerRef.current.getBoundingClientRect();
+    if (mRect.width > 0) {
+      const clampedLeft = Math.max(margin, Math.min(tRect.left, vw - Math.ceil(mRect.width) - margin));
+      setMenuPos((prev) => (prev && Math.abs(prev.left - clampedLeft) > 1 ? { ...prev, left: clampedLeft } : prev));
+    }
+  }, [open, options.length]);
+
+  // Re-clamp highlightIdx whenever dynamic options change while menu is open
+  useEffect(() => {
+    if (!open) return;
+    if (highlightIdx >= 0 && highlightIdx < options.length && !options[highlightIdx]?.disabled) return;
+    const activeIdx = options.findIndex((o) => o.value === value && !o.disabled);
+    setHighlightIdx(activeIdx >= 0 ? activeIdx : (enabledIndices[0] ?? -1));
+  }, [open, options, enabledIndices, value, highlightIdx]);
+
+  useEffect(() => {
+    if (!open || !menuRef.current) return;
+    return attachTouchScrollGuard(menuRef.current, { allowSelfVerticalScroll: true });
+  }, [open, Boolean(menuPos)]);
+
+  useEffect(() => {
+    return () => {
+      if (typeaheadRef.current.timer !== null) {
+        window.clearTimeout(typeaheadRef.current.timer);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open || highlightIdx < 0 || !menuRef.current) return;
@@ -240,6 +297,7 @@ export function StudioSelect({
       setOpen(false);
     };
     const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -306,6 +364,7 @@ export function StudioSelect({
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (disabled) return;
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (!open) {
@@ -320,11 +379,17 @@ export function StudioSelect({
       } else {
         moveHighlight(-1);
       }
+    } else if (e.key === 'Home' && open) {
+      e.preventDefault();
+      if (enabledIndices.length > 0) setHighlightIdx(enabledIndices[0]!);
+    } else if (e.key === 'End' && open) {
+      e.preventDefault();
+      if (enabledIndices.length > 0) setHighlightIdx(enabledIndices[enabledIndices.length - 1]!);
     } else if (e.key === 'Enter' || e.key === ' ') {
       if (open) {
         e.preventDefault();
         commitOption(options[highlightIdx]);
-      } else if (e.key === 'Enter' || e.key === ' ') {
+      } else {
         e.preventDefault();
         setOpen(true);
       }
@@ -334,6 +399,35 @@ export function StudioSelect({
       e.preventDefault();
       e.stopPropagation();
       setOpen(false);
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // Buffered character typeahead (matches native <select>)
+      const nextBuf = (typeaheadRef.current.buf + e.key).toLowerCase();
+      typeaheadRef.current.buf = nextBuf;
+      if (typeaheadRef.current.timer !== null) {
+        window.clearTimeout(typeaheadRef.current.timer);
+      }
+      typeaheadRef.current.timer = window.setTimeout(() => {
+        typeaheadRef.current.buf = '';
+        typeaheadRef.current.timer = null;
+      }, 500);
+      if (enabledIndices.length > 0) {
+        const startPos = Math.max(0, enabledIndices.indexOf(highlightIdx));
+        const ordered = [
+          ...enabledIndices.slice(open ? startPos : 0),
+          ...enabledIndices.slice(0, open ? startPos : 0),
+        ];
+        const prefixHit = ordered.find((i) => options[i]!.label.toLowerCase().startsWith(nextBuf));
+        const containsHit =
+          prefixHit ?? ordered.find((i) => options[i]!.label.toLowerCase().includes(nextBuf));
+        if (containsHit !== undefined) {
+          e.preventDefault();
+          if (open) {
+            setHighlightIdx(containsHit);
+          } else {
+            onChange(options[containsHit]!.value);
+          }
+        }
+      }
     }
   };
 
@@ -350,16 +444,21 @@ export function StudioSelect({
     .filter(Boolean)
     .join(' ');
 
+  const activeDescId = open && highlightIdx >= 0 ? `${listboxId}-opt-${highlightIdx}` : undefined;
+
   const menuEl =
     open && menuPos ? (
       <div
         ref={menuRef}
+        id={listboxId}
         role="listbox"
         aria-label={ariaLabel}
         className="cc-studio-select-menu"
         style={{
           left: menuPos.left,
-          width: menuPos.width,
+          minWidth: menuPos.minWidth,
+          maxWidth: menuPos.maxWidth,
+          width: 'max-content',
           ...(menuPos.top !== undefined ? { top: menuPos.top } : {}),
           ...(menuPos.bottom !== undefined ? { bottom: menuPos.bottom } : {}),
           maxHeight: menuPos.maxHeight,
@@ -381,11 +480,14 @@ export function StudioSelect({
                   </div>
                 )}
                 <button
+                  id={`${listboxId}-opt-${idx}`}
                   type="button"
                   role="option"
+                  tabIndex={-1}
                   aria-selected={isSelected}
                   disabled={opt.disabled}
                   className={`cc-studio-select-opt ${isSelected ? 'selected' : ''} ${isHighlighted ? 'highlighted' : ''} ${opt.mono || mono ? 'mono' : ''}`}
+                  onMouseDown={(e) => e.preventDefault()}
                   onMouseEnter={() => {
                     if (!opt.disabled) setHighlightIdx(idx);
                   }}
@@ -412,6 +514,8 @@ export function StudioSelect({
         disabled={disabled}
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-controls={open ? listboxId : undefined}
+        aria-activedescendant={activeDescId}
         aria-label={ariaLabel}
         title={title ?? displayLabel}
         onClick={() => {

@@ -547,12 +547,17 @@ export function WorkbenchPage({
   }>({ prompt: '', chips: [], attachments: [] });
   liveDraftRef.current = { prompt, chips, attachments };
 
+  const attachmentsOwnerKeyRef = useRef<string | null>(null);
+  attachmentsOwnerKeyRef.current = attachmentsOwnerKey;
+
   // Per-thread isolated draft load/save (prompt + chips in localStorage, attachments in IndexedDB)
   useEffect(() => {
     const prevKey = prevDraftKeyRef.current;
     if (prevKey && prevKey !== threadDraftKey) {
       saveThreadTextAndChips(prevKey, liveDraftRef.current.prompt, liveDraftRef.current.chips);
-      saveThreadAttachmentsImmediate(prevKey, liveDraftRef.current.attachments);
+      if (attachmentsOwnerKeyRef.current === prevKey) {
+        saveThreadAttachmentsImmediate(prevKey, liveDraftRef.current.attachments);
+      }
     }
     prevDraftKeyRef.current = threadDraftKey;
 
@@ -565,6 +570,7 @@ export function WorkbenchPage({
       setParallelChoices([]);
     }
     setAttachments([]);
+    attachmentsOwnerKeyRef.current = null;
     setAttachmentsOwnerKey(null);
     setHeaderMoreOpen(false);
     setViewFilterOpen(false);
@@ -577,6 +583,7 @@ export function WorkbenchPage({
     let cancelled = false;
     void loadThreadAttachments(threadDraftKey).then((atts) => {
       if (!cancelled) {
+        attachmentsOwnerKeyRef.current = threadDraftKey;
         setAttachments(atts);
         setAttachmentsOwnerKey(threadDraftKey);
       }
@@ -725,19 +732,32 @@ export function WorkbenchPage({
     };
   }, [inspectorOpen, isMobileDockViewport]);
 
-  // Lock lightbox backdrop & close on Escape
+  // Lock lightbox backdrop, manage focus, & close on capture Escape
   useEffect(() => {
     if (!lightbox) return;
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') setLightbox(null);
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const raf = window.requestAnimationFrame(() => {
+      lightboxBackdropRef.current?.querySelector<HTMLElement>('button')?.focus();
+    });
+    const onKeyCapture = (e: globalThis.KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setLightbox(null);
+      }
     };
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKeyCapture, true);
     const detach = lightboxBackdropRef.current
       ? attachBackdropTouchLock(lightboxBackdropRef.current)
       : undefined;
     return () => {
-      window.removeEventListener('keydown', onKey);
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('keydown', onKeyCapture, true);
       detach?.();
+      if (prevFocused && prevFocused.isConnected) {
+        prevFocused.focus();
+      }
     };
   }, [lightbox]);
 
@@ -881,23 +901,11 @@ export function WorkbenchPage({
     setStagedResumeError(null);
   }, [selectedExternal?.id, selection.kind, selection.kind === 'task' ? selection.id : null]);
 
-  // Close Lightbox on Esc
-  useEffect(() => {
-    if (!lightbox) return;
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setLightbox(null);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [lightbox]);
-
   // Global focus-on-type, Cmd/Ctrl+\ right dock toggle, Ctrl+J / ⌘⇧J terminal toggle,
   // ⌘⇧M model picker, ⌘⇧E effort cycle, ⌘⇧A permission cycle, Ctrl+O copy latest reply & paste-anywhere forwarding
   useEffect(() => {
     const onGlobalKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
       const hasDialog = Boolean(document.querySelector('[role="dialog"]'));
@@ -1482,7 +1490,31 @@ export function WorkbenchPage({
     targetChannelId?: string | null;
     targetModel?: string;
     targetEffort?: string;
-  }) {
+  }): Promise<boolean> {
+    const submitThreadKey = threadDraftKey;
+    const isStillOnSubmitThread = () => prevDraftKeyRef.current === submitThreadKey;
+    const clearSubmittedDraft = () => {
+      clearThreadFullDraft(submitThreadKey);
+      if (isStillOnSubmitThread()) {
+        setPrompt('');
+        setChips([]);
+        setAttachments([]);
+      }
+    };
+    const restoreSubmittedDraft = (
+      p: string,
+      c: ComposerChipItem[],
+      a: ComposerAttachment[],
+    ) => {
+      saveThreadTextAndChips(submitThreadKey, p, c);
+      saveThreadAttachmentsImmediate(submitThreadKey, a);
+      if (isStillOnSubmitThread()) {
+        setPrompt(p);
+        setChips(c);
+        setAttachments(a);
+      }
+    };
+
     const currentPrompt = opts.promptOverride ?? prompt;
     const applyPlanForHarness = (
       text: string,
@@ -1497,17 +1529,17 @@ export function WorkbenchPage({
 
     if (selection.kind === 'task' && !activeTask) {
       setError('当前会话详情正在加载中，请稍候再试。');
-      return;
+      return false;
     }
     if (selection.kind === 'external' && !selectedExternal) {
       setError('正在同步宿主机历史会话，请稍候再试。');
-      return;
+      return false;
     }
 
     if (composerMode === 'task' && activeTask) {
       if (!currentPrompt.trim() && attachments.length === 0 && chips.length === 0) {
         showTransientNotice('请先输入消息、添加 @ 引用或粘贴附件后再发送');
-        return;
+        return false;
       }
       setBusy(true);
       setError(null);
@@ -1547,7 +1579,7 @@ export function WorkbenchPage({
           setError(pf.blockReason || '当前无法切换至该目标引擎');
           setSubmitBusyLabel(null);
           setBusy(false);
-          return;
+          return false;
         }
       }
       const useOptimistic =
@@ -1563,10 +1595,7 @@ export function WorkbenchPage({
           chips: savedChips.length > 0 ? savedChips : undefined,
           timestamp: new Date().toISOString(),
         });
-        setPrompt('');
-        clearThreadFullDraft(threadDraftKey);
-        setChips([]);
-        setAttachments([]);
+        clearSubmittedDraft();
       }
       try {
         const acceptChip = savedChips.find(
@@ -1636,35 +1665,31 @@ export function WorkbenchPage({
           );
         }
         if (!useOptimistic) {
-          setPrompt('');
-          clearThreadFullDraft(threadDraftKey);
-          setChips([]);
-          setAttachments([]);
+          clearSubmittedDraft();
         }
         await onRefreshDetail();
         setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
         if (res.switched) {
           await onRefreshWorkspace();
         }
+        return true;
       } catch (err) {
         if (useOptimistic) {
           setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
-          setPrompt(savedPrompt);
-          setChips(savedChips);
-          setAttachments(savedAttachments);
+          restoreSubmittedDraft(savedPrompt, savedChips, savedAttachments);
         }
         setError(err instanceof Error ? err.message : '发送指令失败');
+        return false;
       } finally {
         setSubmitBusyLabel(null);
         setBusy(false);
       }
-      return;
     }
 
     if (composerMode === 'external' && selectedExternal) {
       if (!currentPrompt.trim() && attachments.length === 0 && chips.length === 0) {
         showTransientNotice('请先输入消息、添加 @ 引用或粘贴附件后再发送');
-        return;
+        return false;
       }
       setBusy(true);
       setSubmitBusyLabel('正在唤醒本地会话并下发指令…');
@@ -1739,24 +1764,22 @@ export function WorkbenchPage({
             `已通过便携账本与环境桥接将本地会话切换至 ${chName ? `${chName} (${effectiveTargetHarness})` : effectiveTargetHarness} 并下发指令`,
           );
         }
-        setPrompt('');
-        clearThreadFullDraft(threadDraftKey);
-        setChips([]);
-        setAttachments([]);
+        clearSubmittedDraft();
+        return true;
       } catch (err) {
         setError(err instanceof Error ? err.message : '原生续聊启动失败');
+        return false;
       } finally {
         setSubmitBusyLabel(null);
         setBusy(false);
       }
-      return;
     }
 
     const pid = draftProject?.id ?? null;
     const isFreeChat = !pid;
     if (isFreeChat && !activeHost) {
       setError('暂无已配对的宿主机，请先在设置中配对一台在线主机。');
-      return;
+      return false;
     }
     const baseTitle = (
       currentPrompt.trim().split(/\r?\n/)[0]?.trim() ||
@@ -1767,7 +1790,7 @@ export function WorkbenchPage({
     const sampleText = formatPromptWithChips(currentPrompt.trim(), chips, draftHarness);
     if (!sampleText && attachments.length === 0) {
       setError('请先输入指令或粘贴截图。');
-      return;
+      return false;
     }
     setBusy(true);
     setSubmitBusyLabel(
@@ -1782,6 +1805,7 @@ export function WorkbenchPage({
       const apiAtts = stripAttachmentsForApi();
       if (hasParallel) {
         const createdList: TaskItem[] = [];
+        let attachmentWarnCount = 0;
         for (const choice of parallelChoices) {
           const { text: perHarnessText, collaborationMode } = applyPlanForHarness(
             formatPromptWithChips(currentPrompt.trim(), chips, choice.harness) || '请查看附件图片/文件',
@@ -1801,17 +1825,19 @@ export function WorkbenchPage({
             collaborationMode,
           });
           if (apiAtts && apiAtts.length > 0) {
-            await tasksApi
-              .sendMessage(created.id, perHarnessText, apiAtts, { collaborationMode })
-              .catch(() => {});
+            try {
+              await tasksApi.sendMessage(created.id, perHarnessText, apiAtts, { collaborationMode });
+            } catch {
+              attachmentWarnCount += 1;
+            }
           }
           createdList.push(created);
         }
-        setPrompt('');
-        clearThreadFullDraft(threadDraftKey);
-        setChips([]);
-        setAttachments([]);
-        setParallelChoices([]);
+        clearSubmittedDraft();
+        if (isStillOnSubmitThread()) setParallelChoices([]);
+        if (attachmentWarnCount > 0) {
+          setError(`会话已创建，但有 ${attachmentWarnCount} 个会话的附件发送失败，请在对应会话中重新粘贴发送。`);
+        }
         if (opts.backgroundLaunch && onTaskCreatedInBackground) {
           onTaskCreatedInBackground(createdList);
           window.setTimeout(() => composerApiRef.current?.focus(), 0);
@@ -1826,7 +1852,7 @@ export function WorkbenchPage({
           );
           await onRefreshWorkspace();
         }
-        return;
+        return true;
       }
 
       const { text, collaborationMode } = applyPlanForHarness(sampleText, draftHarness);
@@ -1859,14 +1885,17 @@ export function WorkbenchPage({
         ...(!hasFollowupAtts ? { asyncStart: true } : {}),
       });
       if (hasFollowupAtts) {
-        await tasksApi
-          .sendMessage(created.id, text || '请查看附件图片/文件', apiAtts, { collaborationMode })
-          .catch(() => {});
+        try {
+          await tasksApi.sendMessage(created.id, text || '请查看附件图片/文件', apiAtts, {
+            collaborationMode,
+          });
+        } catch (attErr) {
+          setError(
+            `会话已创建，但附件发送失败：${attErr instanceof Error ? attErr.message : '未知错误'}`,
+          );
+        }
       }
-      setPrompt('');
-      clearThreadFullDraft(threadDraftKey);
-      setChips([]);
-      setAttachments([]);
+      clearSubmittedDraft();
       if (opts.backgroundLaunch && onTaskCreatedInBackground) {
         onTaskCreatedInBackground([created]);
         window.setTimeout(() => composerApiRef.current?.focus(), 0);
@@ -1874,8 +1903,10 @@ export function WorkbenchPage({
         onTaskCreated(created);
         void onRefreshWorkspace();
       }
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : '创建任务失败');
+      return false;
     } finally {
       setSubmitBusyLabel(null);
       setBusy(false);
@@ -5285,6 +5316,7 @@ export function WorkbenchPage({
               setInspectorTab('diff');
             }
           }}
+          onOpenPlanApproval={onOpenPlanApproval}
           onOpenSwitchStrip={() => {
             composerApiRef.current?.openModelPicker();
           }}

@@ -1,7 +1,7 @@
 import type { ChannelAuthMode, ChannelHeaderEntry, ChannelWireProtocol } from '@cc-agent/protocol';
-import { useMemo, useState, type FormEvent } from 'react';
-import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
-import { CheckIcon, RefreshIcon } from '../../components/ui/icons';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { CheckIcon, CopyIcon, RefreshIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
 import {
   modelChannelsApi,
@@ -15,6 +15,7 @@ import {
   type ModelChannelInput,
   type ModelChannelItem,
 } from '../../lib/api';
+import { copyTextToClipboard, useBackDismiss } from '../../lib/mobileTouch';
 import { formatQuotaCountdown } from '../../lib/quotaDisplay';
 
 export interface ChannelPresetTemplate {
@@ -259,9 +260,17 @@ export interface ModelChannelsPanelProps {
   hosts: HostItem[];
   channels: ModelChannelItem[];
   onChanged: () => Promise<void> | void;
+  onDirtyChange?: (dirty: boolean) => void;
+  onToast?: (msg: string) => void;
 }
 
-export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannelsPanelProps) {
+export function ModelChannelsPanel({
+  hosts,
+  channels,
+  onChanged,
+  onDirtyChange,
+  onToast,
+}: ModelChannelsPanelProps) {
   const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
   const onlineHosts = useMemo(() => activeHosts.filter((h) => h.online), [activeHosts]);
   const legacyOnlineHosts = useMemo(
@@ -287,6 +296,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [lastAppliedPresetId, setLastAppliedPresetId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [enabled, setEnabled] = useState(true);
   const [wireProtocol, setWireProtocol] = useState<ChannelWireProtocol>('auto');
@@ -294,13 +304,17 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
   const [authMode, setAuthMode] = useState<ChannelAuthMode>('bearer');
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
+  const [showApiKey, setShowApiKey] = useState(false);
   const [clearSavedApiKey, setClearSavedApiKey] = useState(false);
   const [editingMaskedKey, setEditingMaskedKey] = useState('');
   const [editingHeaderKeys, setEditingHeaderKeys] = useState<string[]>([]);
   const [replaceCustomHeaders, setReplaceCustomHeaders] = useState(false);
+  const [explicitClearHeaders, setExplicitClearHeaders] = useState(false);
   const [customHeaders, setCustomHeaders] = useState<ChannelHeaderEntry[]>([]);
+  const [shownHeaderIndices, setShownHeaderIndices] = useState<Record<number, boolean>>({});
   const [models, setModels] = useState<ChannelModelDef[]>([]);
   const [manualModelInput, setManualModelInput] = useState('');
+  const [manualModelHint, setManualModelHint] = useState<string | null>(null);
   const [slotMapping, setSlotMapping] = useState<ChannelSlotMappingDef>({});
   const [slotMappingOpen, setSlotMappingOpen] = useState(false);
   const [budgetOpen, setBudgetOpen] = useState(false);
@@ -312,18 +326,170 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
 
   const [probeHostId, setProbeHostId] = useState<string>('');
   const [verifyInference, setVerifyInference] = useState(true);
-  const [probingId, setProbingId] = useState<string | null>(null);
+  const [probingIds, setProbingIds] = useState<Set<string>>(() => new Set());
+  const [togglingIds, setTogglingIds] = useState<Set<string>>(() => new Set());
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [probeLatencyById, setProbeLatencyById] = useState<Record<string, number>>({});
+  const [copiedUrlId, setCopiedUrlId] = useState<string | null>(null);
+  const [listFilter, setListFilter] = useState('');
   const [formProbeBusy, setFormProbeBusy] = useState(false);
+  const [formProbeError, setFormProbeError] = useState<string | null>(null);
   const [probeResult, setProbeResult] = useState<ChannelProbeResult | null>(null);
   const [discoveredFilter, setDiscoveredFilter] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const deleteConfirm = useKeyedConfirmArm(3500);
+  const errorBannerRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const initialSnapshotRef = useRef<string>('');
+
+  const currentFormSnapshot = useMemo(
+    () =>
+      JSON.stringify({
+        name,
+        enabled,
+        wireProtocol,
+        carrierHarness,
+        authMode,
+        baseUrl,
+        apiKey,
+        clearSavedApiKey,
+        replaceCustomHeaders,
+        customHeaders,
+        models,
+        slotMapping,
+        budgetPeriod,
+        budgetMaxTokens,
+        budgetMaxCostUsd,
+        budgetWarnPercent,
+        budgetAutoSwitch,
+      }),
+    [
+      name,
+      enabled,
+      wireProtocol,
+      carrierHarness,
+      authMode,
+      baseUrl,
+      apiKey,
+      clearSavedApiKey,
+      replaceCustomHeaders,
+      customHeaders,
+      models,
+      slotMapping,
+      budgetPeriod,
+      budgetMaxTokens,
+      budgetMaxCostUsd,
+      budgetWarnPercent,
+      budgetAutoSwitch,
+    ],
+  );
+
+  const isFormDirty = formOpen && currentFormSnapshot !== initialSnapshotRef.current;
+
+  useEffect(() => {
+    onDirtyChange?.(isFormDirty);
+  }, [isFormDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, [onDirtyChange]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (error && errorBannerRef.current) {
+      errorBannerRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [error]);
+
+  function closeFormImmediately() {
+    setDiscardConfirmOpen(false);
+    setFormOpen(false);
+    resetForm();
+  }
+
+  function requestCloseForm() {
+    if (saving) return;
+    if (isFormDirty) {
+      setDiscardConfirmOpen(true);
+      return;
+    }
+    closeFormImmediately();
+  }
+
+  useBackDismiss(formOpen, requestCloseForm, 'channel-form');
+
+  useEffect(() => {
+    if (!formOpen) return;
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape') return;
+      // Yield to nested ConfirmModal or StudioSelect dropdown
+      if (document.querySelector('.v3-confirm-modal-backdrop, .cc-studio-select-menu')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      requestCloseForm();
+    };
+    window.addEventListener('keydown', onKeyCapture, true);
+    return () => window.removeEventListener('keydown', onKeyCapture, true);
+  }, [formOpen, isFormDirty, saving]);
+
+  function captureSnapshot(fields: {
+    name: string;
+    enabled: boolean;
+    wireProtocol: ChannelWireProtocol;
+    carrierHarness: CarrierHarnessKind;
+    authMode: ChannelAuthMode;
+    baseUrl: string;
+    apiKey?: string;
+    clearSavedApiKey?: boolean;
+    replaceCustomHeaders?: boolean;
+    customHeaders?: ChannelHeaderEntry[];
+    models: ChannelModelDef[];
+    slotMapping: ChannelSlotMappingDef;
+    budgetPeriod: NonNullable<ChannelBudgetDef['period']>;
+    budgetMaxTokens: string;
+    budgetMaxCostUsd: string;
+    budgetWarnPercent: string;
+    budgetAutoSwitch: boolean;
+  }) {
+    initialSnapshotRef.current = JSON.stringify({
+      name: fields.name,
+      enabled: fields.enabled,
+      wireProtocol: fields.wireProtocol,
+      carrierHarness: fields.carrierHarness,
+      authMode: fields.authMode,
+      baseUrl: fields.baseUrl,
+      apiKey: fields.apiKey ?? '',
+      clearSavedApiKey: fields.clearSavedApiKey ?? false,
+      replaceCustomHeaders: fields.replaceCustomHeaders ?? false,
+      customHeaders: fields.customHeaders ?? [],
+      models: fields.models,
+      slotMapping: fields.slotMapping,
+      budgetPeriod: fields.budgetPeriod,
+      budgetMaxTokens: fields.budgetMaxTokens,
+      budgetMaxCostUsd: fields.budgetMaxCostUsd,
+      budgetWarnPercent: fields.budgetWarnPercent,
+      budgetAutoSwitch: fields.budgetAutoSwitch,
+    });
+  }
 
   function resetForm() {
     setEditingId(null);
+    setLastAppliedPresetId(null);
     setName('');
     setEnabled(true);
     setWireProtocol('auto');
@@ -331,13 +497,17 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     setAuthMode('bearer');
     setBaseUrl('');
     setApiKey('');
+    setShowApiKey(false);
     setClearSavedApiKey(false);
     setEditingMaskedKey('');
     setEditingHeaderKeys([]);
     setReplaceCustomHeaders(false);
+    setExplicitClearHeaders(false);
     setCustomHeaders([]);
+    setShownHeaderIndices({});
     setModels([]);
     setManualModelInput('');
+    setManualModelHint(null);
     setSlotMapping({});
     setSlotMappingOpen(false);
     setBudgetOpen(false);
@@ -347,19 +517,42 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     setBudgetWarnPercent('80');
     setBudgetAutoSwitch(true);
     setProbeResult(null);
+    setFormProbeError(null);
     setDiscoveredFilter('');
   }
 
   function openCreateWithPreset(preset?: ChannelPresetTemplate) {
     resetForm();
+    const initName = preset ? preset.name : '';
+    const initProto: ChannelWireProtocol = preset ? preset.wireProtocol : 'auto';
+    const initCarrier: CarrierHarnessKind = preset ? preset.carrierHarness : 'claude';
+    const initAuth: ChannelAuthMode = preset ? preset.authMode : 'bearer';
+    const initUrl = preset ? preset.baseUrl : '';
+    const initModels = preset ? preset.models.map((m) => ({ ...m })) : [];
     if (preset) {
-      setName(preset.name);
-      setWireProtocol(preset.wireProtocol);
-      setCarrierHarness(preset.carrierHarness);
-      setAuthMode(preset.authMode);
-      setBaseUrl(preset.baseUrl);
-      setModels(preset.models.map((m) => ({ ...m })));
+      setLastAppliedPresetId(preset.id);
+      setName(initName);
+      setWireProtocol(initProto);
+      setCarrierHarness(initCarrier);
+      setAuthMode(initAuth);
+      setBaseUrl(initUrl);
+      setModels(initModels);
     }
+    captureSnapshot({
+      name: initName,
+      enabled: true,
+      wireProtocol: initProto,
+      carrierHarness: initCarrier,
+      authMode: initAuth,
+      baseUrl: initUrl,
+      models: initModels,
+      slotMapping: {},
+      budgetPeriod: 'monthly',
+      budgetMaxTokens: '',
+      budgetMaxCostUsd: '',
+      budgetWarnPercent: '80',
+      budgetAutoSwitch: true,
+    });
     setProbeHostId(onlineHosts[0]?.id ?? 'cloud');
     setError(null);
     setNotice(null);
@@ -368,6 +561,14 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
 
   function openEditChannel(ch: ModelChannelItem) {
     resetForm();
+    const initModels = (ch.models ?? []).map((m) => ({ ...m }));
+    const sm = { ...(ch.slotMapping ?? {}) };
+    const initPeriod = ch.budget?.period ?? 'monthly';
+    const initMaxTok = ch.budget?.maxTokens ? String(ch.budget.maxTokens) : '';
+    const initMaxUsd = ch.budget?.maxCostUsd ? String(ch.budget.maxCostUsd) : '';
+    const initWarn = String(ch.budget?.warnAtPercent ?? 80);
+    const initAuto = ch.budget?.autoSwitchOnExceed ?? true;
+
     setEditingId(ch.id);
     setName(ch.name);
     setEnabled(ch.enabled);
@@ -377,17 +578,30 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     setBaseUrl(ch.baseUrl);
     setEditingMaskedKey(ch.apiKeyMasked || '');
     setEditingHeaderKeys(ch.customHeaderKeys ?? []);
-    setModels((ch.models ?? []).map((m) => ({ ...m })));
-    const sm = ch.slotMapping ?? {};
-    setSlotMapping({ ...sm });
+    setModels(initModels);
+    setSlotMapping(sm);
     setSlotMappingOpen(Boolean(sm.opusModel || sm.sonnetModel || sm.haikuModel));
-    const hasBudget = Boolean(ch.budget?.maxTokens || ch.budget?.maxCostUsd);
-    setBudgetOpen(hasBudget);
-    setBudgetPeriod(ch.budget?.period ?? 'monthly');
-    setBudgetMaxTokens(ch.budget?.maxTokens ? String(ch.budget.maxTokens) : '');
-    setBudgetMaxCostUsd(ch.budget?.maxCostUsd ? String(ch.budget.maxCostUsd) : '');
-    setBudgetWarnPercent(String(ch.budget?.warnAtPercent ?? 80));
-    setBudgetAutoSwitch(ch.budget?.autoSwitchOnExceed ?? true);
+    setBudgetOpen(Boolean(ch.budget?.maxTokens || ch.budget?.maxCostUsd));
+    setBudgetPeriod(initPeriod);
+    setBudgetMaxTokens(initMaxTok);
+    setBudgetMaxCostUsd(initMaxUsd);
+    setBudgetWarnPercent(initWarn);
+    setBudgetAutoSwitch(initAuto);
+    captureSnapshot({
+      name: ch.name,
+      enabled: ch.enabled,
+      wireProtocol: ch.wireProtocol,
+      carrierHarness: ch.carrierHarness,
+      authMode: ch.authMode,
+      baseUrl: ch.baseUrl,
+      models: initModels,
+      slotMapping: sm,
+      budgetPeriod: initPeriod,
+      budgetMaxTokens: initMaxTok,
+      budgetMaxCostUsd: initMaxUsd,
+      budgetWarnPercent: initWarn,
+      budgetAutoSwitch: initAuto,
+    });
     setProbeHostId(onlineHosts[0]?.id ?? 'cloud');
     setError(null);
     setNotice(null);
@@ -402,7 +616,21 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
   }
 
   function applyPresetToCurrentForm(preset: ChannelPresetTemplate) {
-    if (!name.trim() || preset.wireProtocol === 'factory_subscription') {
+    const prevPreset = lastAppliedPresetId
+      ? CHANNEL_PRESETS.find((p) => p.id === lastAppliedPresetId) ?? null
+      : null;
+    const isNameFromPrevPreset =
+      !name.trim() ||
+      Boolean(prevPreset && (name === prevPreset.name || name.startsWith('Droid 订阅账号 ')));
+    const isModelsFromPrevPreset =
+      models.length === 0 ||
+      Boolean(
+        prevPreset &&
+          models.length === prevPreset.models.length &&
+          models.every((m, idx) => m.id === prevPreset.models[idx]?.id),
+      );
+
+    if (isNameFromPrevPreset || preset.wireProtocol === 'factory_subscription') {
       setName(
         preset.wireProtocol === 'factory_subscription'
           ? `Droid 订阅账号 ${existingFactorySubCount + 1}`
@@ -413,26 +641,38 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     setCarrierHarness(preset.carrierHarness);
     setAuthMode(preset.authMode);
     setBaseUrl(preset.baseUrl);
-    if (models.length === 0 || preset.wireProtocol === 'factory_subscription') {
+    if (isModelsFromPrevPreset || preset.wireProtocol === 'factory_subscription') {
       setModels(preset.models.map((m) => ({ ...m })));
     }
+    setLastAppliedPresetId(preset.id);
     setProbeResult(null);
+    setFormProbeError(null);
   }
 
   function addManualModel() {
     const cleanId = manualModelInput.trim();
     if (!cleanId) return;
+    if (models.some((m) => m.id === cleanId)) {
+      setManualModelHint(`模型「${cleanId}」已在列表中`);
+      return;
+    }
+    setManualModelHint(null);
     setModels((prev) => {
-      if (prev.some((m) => m.id === cleanId)) return prev;
       const isFirst = prev.length === 0;
       return [...prev, { id: cleanId, displayName: cleanId, isDefault: isFirst }];
     });
     setManualModelInput('');
   }
 
-  function importDiscoveredModel(id: string, displayName?: string) {
+  function toggleDiscoveredModel(id: string, displayName?: string) {
     setModels((prev) => {
-      if (prev.some((m) => m.id === id)) return prev;
+      if (prev.some((m) => m.id === id)) {
+        const filtered = prev.filter((m) => m.id !== id);
+        if (filtered.length > 0 && !filtered.some((m) => m.isDefault)) {
+          filtered[0] = { ...filtered[0]!, isDefault: true };
+        }
+        return filtered;
+      }
       const isFirst = prev.length === 0;
       return [...prev, { id, displayName: displayName || id, isDefault: isFirst }];
     });
@@ -440,6 +680,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
 
   function importAllFilteredDiscovered(entries: Array<{ id: string; displayName?: string }>) {
     if (entries.length === 0) return;
+    let truncated = false;
     setModels((prev) => {
       const existing = new Set(prev.map((m) => m.id));
       const next = [...prev];
@@ -452,8 +693,15 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
           isDefault: next.length === 0,
         });
       }
-      return next.slice(0, 200);
+      if (next.length > 200) {
+        truncated = true;
+        return next.slice(0, 200);
+      }
+      return next;
     });
+    if (truncated) {
+      setManualModelHint('单渠道最多导入 200 个模型，已保留前 200 个');
+    }
   }
 
   function markDefaultModel(modelId: string) {
@@ -485,13 +733,33 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     });
   }
 
+  function validateHttpUrl(raw: string): string | null {
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      return trimmed;
+    } catch {
+      return null;
+    }
+  }
+
   async function handleProbeForm() {
-    if (!baseUrl.trim()) {
-      setError('请先填写渠道 Base URL 再执行探测');
+    const isFactorySub = wireProtocol === 'factory_subscription';
+    const rawUrl = baseUrl.trim() || (isFactorySub ? 'https://api.factory.ai' : '');
+    const normalizedUrl = validateHttpUrl(rawUrl);
+    if (!normalizedUrl) {
+      setFormProbeError('请填写以 http:// 或 https:// 开头的有效 Base URL');
+      return;
+    }
+    if (isFactorySub && !editingId && !apiKey.trim()) {
+      setFormProbeError('请先粘贴 fk-... 订阅密钥再执行验证');
       return;
     }
     setFormProbeBusy(true);
     setError(null);
+    setFormProbeError(null);
     setProbeResult(null);
     try {
       const validHeaders = customHeaders.filter((h) => h.key.trim().length > 0);
@@ -503,7 +771,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
         wireProtocol,
         carrierHarness,
         authMode,
-        baseUrl: baseUrl.trim(),
+        baseUrl: normalizedUrl,
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         ...(validHeaders.length > 0 ? { customHeaders: validHeaders } : {}),
         testModel: primaryModel,
@@ -525,14 +793,15 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
         );
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '渠道探测失败');
+      setFormProbeError(err instanceof Error ? err.message : '渠道探测失败');
     } finally {
       setFormProbeBusy(false);
     }
   }
 
   async function handleQuickProbeCard(ch: ModelChannelItem) {
-    setProbingId(ch.id);
+    if (probingIds.has(ch.id)) return;
+    setProbingIds((prev) => new Set(prev).add(ch.id));
     setError(null);
     setNotice(null);
     try {
@@ -544,11 +813,13 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
       });
       const discovered = Array.isArray(res?.discoveredModels) ? res.discoveredModels : [];
       if (res.ok) {
-        setNotice(
+        setProbeLatencyById((prev) => ({ ...prev, [ch.id]: res.latencyMs }));
+        const msg =
           ch.wireProtocol === 'factory_subscription'
             ? `账号「${ch.name}」密钥有效 · 耗时 ${res.latencyMs}ms${res.inferencePreview ? ` · ${res.inferencePreview}` : ''}`
-            : `渠道「${ch.name}」连通正常 · 耗时 ${res.latencyMs}ms · 发现 ${discovered.length} 个模型${res.inferenceOk ? ' · 1-token 推理握手通过' : ''}`,
-        );
+            : `渠道「${ch.name}」连通正常 · 耗时 ${res.latencyMs}ms · 发现 ${discovered.length} 个模型${res.inferenceOk ? ' · 1-token 推理握手通过' : ''}`;
+        setNotice(msg);
+        onToast?.(msg);
       } else {
         setError(`渠道「${ch.name}」探测未通过：${res.error || '未知错误'}`);
       }
@@ -556,31 +827,54 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     } catch (err) {
       setError(err instanceof Error ? err.message : '渠道探测请求失败');
     } finally {
-      setProbingId(null);
+      setProbingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ch.id);
+        return next;
+      });
     }
   }
 
   async function handleToggleChannelEnabled(ch: ModelChannelItem) {
+    if (togglingIds.has(ch.id)) return;
+    setTogglingIds((prev) => new Set(prev).add(ch.id));
     setError(null);
     try {
       await modelChannelsApi.update(ch.id, { enabled: !ch.enabled });
-      setNotice(`已${!ch.enabled ? '启用' : '停用'}渠道「${ch.name}」`);
+      const msg = `已${!ch.enabled ? '启用' : '停用'}渠道「${ch.name}」`;
+      setNotice(msg);
+      onToast?.(msg);
       await onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : '更新渠道状态失败');
+    } finally {
+      setTogglingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ch.id);
+        return next;
+      });
     }
   }
 
   async function handleSaveForm(e: FormEvent) {
     e.preventDefault();
     const isFactorySub = wireProtocol === 'factory_subscription';
-    const effectiveBaseUrl = baseUrl.trim() || (isFactorySub ? 'https://api.factory.ai' : '');
-    if (!name.trim() || !effectiveBaseUrl) {
-      setError('请填写渠道名称与 Base URL');
+    const rawUrl = baseUrl.trim() || (isFactorySub ? 'https://api.factory.ai' : '');
+    if (!name.trim()) {
+      setError('请填写渠道显示名称');
+      return;
+    }
+    const effectiveBaseUrl = validateHttpUrl(rawUrl);
+    if (!effectiveBaseUrl) {
+      setError('Base URL 格式不正确，必须以 http:// 或 https:// 开头（例如 https://api.example.com/v1）');
       return;
     }
     if (isFactorySub && !editingId && !apiKey.trim()) {
       setError('请粘贴该 Droid 订阅账号的 Factory API Key (fk-...)');
+      return;
+    }
+    if (!isFactorySub && authMode !== 'none' && !editingId && !apiKey.trim()) {
+      setError('当前鉴权模式需要填写 API Key；如为本地免鉴权网关，请将鉴权模式切换为「免鉴权」');
       return;
     }
     let finalModels = [...models];
@@ -600,14 +894,26 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     }
 
     const maxTokNum = budgetMaxTokens.trim() ? Number(budgetMaxTokens.trim()) : null;
+    if (maxTokNum !== null && (!Number.isFinite(maxTokNum) || maxTokNum < 1)) {
+      setError('周期 Token 上限必须是大于等于 1 的有效数字');
+      return;
+    }
     const maxUsdNum = budgetMaxCostUsd.trim() ? Number(budgetMaxCostUsd.trim()) : null;
+    if (maxUsdNum !== null && (!Number.isFinite(maxUsdNum) || maxUsdNum < 0.01)) {
+      setError('周期预估金额上限 (USD) 必须是大于等于 0.01 的有效数字');
+      return;
+    }
     const warnNum = Number(budgetWarnPercent.trim() || '80');
+    if (!Number.isFinite(warnNum) || warnNum < 1 || warnNum > 100) {
+      setError('预警百分比必须在 1 到 100 之间');
+      return;
+    }
 
     const budget: ChannelBudgetDef = {
       period: budgetPeriod,
-      maxTokens: maxTokNum && Number.isFinite(maxTokNum) && maxTokNum > 0 ? Math.round(maxTokNum) : null,
-      maxCostUsd: maxUsdNum && Number.isFinite(maxUsdNum) && maxUsdNum > 0 ? maxUsdNum : null,
-      warnAtPercent: Number.isFinite(warnNum) ? Math.min(100, Math.max(1, Math.round(warnNum))) : 80,
+      maxTokens: maxTokNum ? Math.round(maxTokNum) : null,
+      maxCostUsd: maxUsdNum ?? null,
+      warnAtPercent: Math.min(100, Math.max(1, Math.round(warnNum))),
       autoSwitchOnExceed: budgetAutoSwitch,
     };
 
@@ -641,22 +947,20 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     };
 
     if (!editingId) {
-      if (authMode !== 'none' && apiKey.trim()) {
+      if ((isFactorySub || authMode !== 'none') && apiKey.trim()) {
         payload.apiKey = apiKey.trim();
       }
       if (validHeaders.length > 0) {
         payload.customHeaders = validHeaders;
       }
     } else {
-      if (authMode === 'none' || clearSavedApiKey) {
+      if (!isFactorySub && (authMode === 'none' || clearSavedApiKey)) {
         payload.apiKey = null;
       } else if (apiKey.trim()) {
         payload.apiKey = apiKey.trim();
       }
-      if (replaceCustomHeaders || validHeaders.length > 0 || editingHeaderKeys.length === 0) {
-        if (replaceCustomHeaders || validHeaders.length > 0) {
-          payload.customHeaders = validHeaders;
-        }
+      if (replaceCustomHeaders || validHeaders.length > 0) {
+        payload.customHeaders = validHeaders;
       }
     }
 
@@ -666,13 +970,16 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     try {
       if (editingId) {
         await modelChannelsApi.update(editingId, payload);
-        setNotice(`已更新自定义模型渠道「${name.trim()}」`);
+        const msg = `已更新自定义模型渠道「${name.trim()}」`;
+        setNotice(msg);
+        onToast?.(msg);
       } else {
         await modelChannelsApi.create(payload as ModelChannelInput);
-        setNotice(`已添加自定义模型渠道「${name.trim()}」，现在可在输入框模型选择器左侧直接切换使用`);
+        const msg = `已添加自定义模型渠道「${name.trim()}」，可在输入框模型选择器左侧切换使用`;
+        setNotice(msg);
+        onToast?.(msg);
       }
-      setFormOpen(false);
-      resetForm();
+      closeFormImmediately();
       await onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存模型渠道失败');
@@ -703,7 +1010,8 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
     if (pool.monthlyUsedPct !== null) {
       parts.push(`月余 ${Math.max(0, Math.round(100 - pool.monthlyUsedPct))}%`);
     }
-    const cd = formatQuotaCountdown(pool.primaryResetAt);
+    const cd = formatQuotaCountdown(pool.primaryResetAt, nowMs);
+    const remainFill = pool.exhausted ? 0 : Math.min(100, Math.max(2, pool.effectiveRemainingPct));
     return (
       <div key={label} style={{ display: 'grid', gap: 3 }}>
         <div className="v3-channel-budget-meta mono">
@@ -716,14 +1024,28 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
             {pool.exhausted ? '已耗尽' : `剩余 ${pool.effectiveRemainingPct}%`}
           </span>
         </div>
-        <div className="v3-channel-budget-bar">
-          <div
-            style={{
-              width: `${Math.min(100, Math.max(0, pool.exhausted ? 100 : pool.effectiveUsedPct))}%`,
-              height: '100%',
-              background: tone,
-            }}
-          />
+        <div
+          role="progressbar"
+          aria-label={`${label} 剩余配额`}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={pool.exhausted ? 0 : pool.effectiveRemainingPct}
+          className="v3-channel-budget-bar"
+          style={
+            pool.exhausted
+              ? { background: 'var(--redwash)', border: '1px solid var(--redline)' }
+              : undefined
+          }
+        >
+          {!pool.exhausted && (
+            <div
+              style={{
+                width: `${remainFill}%`,
+                height: '100%',
+                background: tone,
+              }}
+            />
+          )}
         </div>
       </div>
     );
@@ -742,6 +1064,22 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
       (m) => m.id.toLowerCase().includes(q) || (m.displayName && m.displayName.toLowerCase().includes(q)),
     );
   }, [probeDiscoveredModels, discoveredFilter]);
+
+  const filteredChannels = useMemo(() => {
+    const q = listFilter.trim().toLowerCase();
+    if (!q) return channels;
+    return channels.filter(
+      (ch) =>
+        ch.name.toLowerCase().includes(q) ||
+        ch.baseUrl.toLowerCase().includes(q) ||
+        ch.models.some((m) => m.id.toLowerCase().includes(q)),
+    );
+  }, [channels, listFilter]);
+
+  const preventFormSubmitOnEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') e.preventDefault();
+  };
 
   return (
     <div className="v3-channels-panel">
@@ -781,8 +1119,34 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
         </Banner>
       )}
 
-      {error && <Banner tone="error">{error}</Banner>}
+      {error && (
+        <div ref={errorBannerRef}>
+          <Banner tone="error">{error}</Banner>
+        </div>
+      )}
       {notice && <Banner tone="green">{notice}</Banner>}
+
+      {!formOpen && channels.length >= 5 && (
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <input
+            className="cc-input"
+            aria-label="筛选自定义模型渠道"
+            placeholder={`筛选 ${channels.length} 个渠道（按名称、URL 或模型）…`}
+            value={listFilter}
+            onChange={(e) => setListFilter(e.target.value)}
+            style={{ flex: '1 1 200px' }}
+          />
+          {listFilter && (
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={() => setListFilter('')}
+            >
+              清空
+            </button>
+          )}
+        </div>
+      )}
 
       {!formOpen && channels.length === 0 && (
         <div className="v3-settings-group" style={{ padding: 14 }}>
@@ -808,7 +1172,12 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
       {/* Existing Channels List (hidden while focused form sub-view is active so editor always opens in-viewport) */}
       {!formOpen && channels.length > 0 && (
         <div className="v3-channel-card-list">
-          {channels.map((ch) => {
+          {filteredChannels.length === 0 ? (
+            <div className="v3-settings-group" style={{ padding: 14, fontSize: 12.5, color: 'var(--dim)' }}>
+              未找到匹配「{listFilter.trim()}」的渠道。
+            </div>
+          ) : null}
+          {filteredChannels.map((ch) => {
             const routing = describeChannelRouting(
               ch.wireProtocol,
               ch.carrierHarness,
@@ -845,48 +1214,89 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                     <button
                       type="button"
                       className="cc-mini-btn"
+                      disabled={togglingIds.has(ch.id) || deletingId === ch.id}
                       onClick={() => void handleToggleChannelEnabled(ch)}
                     >
-                      {ch.enabled ? '停用' : '启用'}
+                      {togglingIds.has(ch.id) ? '处理中…' : ch.enabled ? '停用' : '启用'}
                     </button>
                     <button
                       type="button"
                       className="cc-mini-btn"
-                      disabled={probingId === ch.id}
+                      disabled={probingIds.has(ch.id) || deletingId === ch.id}
                       onClick={() => void handleQuickProbeCard(ch)}
                     >
-                      <RefreshIcon size={11} className={probingId === ch.id ? 'v3-spin-icon' : ''} />{' '}
-                      {probingId === ch.id ? '探测中…' : '测试连通'}
+                      <RefreshIcon size={11} className={probingIds.has(ch.id) ? 'v3-spin-icon' : ''} />{' '}
+                      {probingIds.has(ch.id) ? '探测中…' : '测试连通'}
                     </button>
                     <button
                       type="button"
                       className="cc-mini-btn"
+                      disabled={deletingId === ch.id}
                       onClick={() => openEditChannel(ch)}
                     >
                       编辑
                     </button>
                     <button
                       type="button"
+                      disabled={deletingId === ch.id}
                       className={`cc-mini-btn ${deleteConfirm.armedKey === ch.id ? 'v3-inline-confirm-danger' : 'cc-mini-btn-danger'}`}
                       onClick={() =>
                         deleteConfirm.trigger(ch.id, async () => {
-                          await modelChannelsApi.remove(ch.id);
-                          setNotice(`已删除渠道「${ch.name}」`);
-                          if (editingId === ch.id) {
-                            setFormOpen(false);
-                            resetForm();
+                          setDeletingId(ch.id);
+                          setError(null);
+                          try {
+                            await modelChannelsApi.remove(ch.id);
+                            const msg = `已删除渠道「${ch.name}」`;
+                            setNotice(msg);
+                            onToast?.(msg);
+                            if (editingId === ch.id) {
+                              closeFormImmediately();
+                            }
+                            await onChanged();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : '删除渠道失败');
+                          } finally {
+                            setDeletingId((cur) => (cur === ch.id ? null : cur));
                           }
-                          await onChanged();
                         })
                       }
                     >
-                      {deleteConfirm.armedKey === ch.id ? '确认删除？' : '删除'}
+                      {deletingId === ch.id
+                        ? '删除中…'
+                        : deleteConfirm.armedKey === ch.id
+                          ? '确认删除？'
+                          : '删除'}
                     </button>
                   </div>
                 </div>
 
                 <div className="v3-channel-card-meta mono">
-                  <span>{ch.baseUrl}</span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <span>{ch.baseUrl}</span>
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      style={{ padding: '1px 5px', minHeight: 20, fontSize: 10.5 }}
+                      aria-label={`复制 ${ch.name} Base URL`}
+                      title="复制 Base URL"
+                      onClick={async () => {
+                        const ok = await copyTextToClipboard(ch.baseUrl);
+                        if (ok) {
+                          setCopiedUrlId(ch.id);
+                          onToast?.('已复制 Base URL');
+                          if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                          copyTimerRef.current = window.setTimeout(() => {
+                            setCopiedUrlId(null);
+                            copyTimerRef.current = null;
+                          }, 1600);
+                        } else {
+                          setError('复制 Base URL 失败，请手动选中复制');
+                        }
+                      }}
+                    >
+                      {copiedUrlId === ch.id ? <CheckIcon size={10} /> : <CopyIcon size={10} />}
+                    </button>
+                  </span>
                   <span>·</span>
                   <span>
                     {ch.authMode === 'none'
@@ -905,16 +1315,41 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                   <span>
                     {ch.models.length} 个模型（默认 {defaultModel}）
                   </span>
+                  {ch.lastProbedAt && (
+                    <>
+                      <span>·</span>
+                      <span>
+                        探测于{' '}
+                        {new Date(ch.lastProbedAt).toLocaleTimeString('zh-CN', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          hour12: false,
+                        })}
+                        {probeLatencyById[ch.id] !== undefined ? ` (${probeLatencyById[ch.id]}ms)` : ''}
+                      </span>
+                    </>
+                  )}
                 </div>
 
                 {ch.wireProtocol === 'factory_subscription' && ch.usageSummary?.factoryPools && (
                   <div className="v3-channel-budget-strip" style={{ display: 'grid', gap: 6 }}>
-                    {ch.usageSummary.factoryPools.accountEmail && (
-                      <div style={{ fontSize: 11.5, color: 'var(--dim)' }} className="mono">
-                        绑定账号：{ch.usageSummary.factoryPools.accountEmail}
-                        {ch.usageSummary.factoryPools.orgName
-                          ? ` (${ch.usageSummary.factoryPools.orgName})`
-                          : ''}
+                    {(ch.usageSummary.factoryPools.accountEmail || ch.usageSummary.factoryPools.sampledAt) && (
+                      <div style={{ fontSize: 11.5, color: 'var(--dim)', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }} className="mono">
+                        <span>
+                          {ch.usageSummary.factoryPools.accountEmail
+                            ? `绑定账号：${ch.usageSummary.factoryPools.accountEmail}${ch.usageSummary.factoryPools.orgName ? ` (${ch.usageSummary.factoryPools.orgName})` : ''}`
+                            : 'Droid 官方订阅双池'}
+                        </span>
+                        {ch.usageSummary.factoryPools.sampledAt && (
+                          <span>
+                            同步于{' '}
+                            {new Date(ch.usageSummary.factoryPools.sampledAt).toLocaleTimeString('zh-CN', {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              hour12: false,
+                            })}
+                          </span>
+                        )}
                       </div>
                     )}
                     {renderFactoryPoolRow('Standard 池 (Claude/GPT)', ch.usageSummary.factoryPools.standard)}
@@ -963,41 +1398,44 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
 
       {/* Add / Edit Channel Form */}
       {formOpen && (
-        <form className="v3-channel-form-card" onSubmit={(e) => void handleSaveForm(e)}>
+        <form className="v3-channel-form-card" noValidate onSubmit={(e) => void handleSaveForm(e)}>
           <div className="v3-channel-form-head">
-            <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
-              {editingId ? '编辑自定义模型渠道' : '新建自定义模型渠道'}
-            </strong>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
+                {editingId ? '编辑自定义模型渠道' : '新建自定义模型渠道'}
+              </strong>
+              {isFormDirty && <Badge tone="amber">未保存修改</Badge>}
+            </div>
             <button
               type="button"
               className="cc-mini-btn"
-              onClick={() => {
-                setFormOpen(false);
-                resetForm();
-              }}
+              disabled={saving}
+              onClick={requestCloseForm}
             >
               ← 返回渠道列表
             </button>
           </div>
 
-          {/* Preset Quick-Fill Strip */}
-          <div>
-            <div className="cc-label" style={{ marginBottom: 6 }}>
-              一键套用预设模板
+          {/* Preset Quick-Fill Strip (create mode only — avoids overwriting edited channels accidentally) */}
+          {!editingId && (
+            <div>
+              <div className="cc-label" style={{ marginBottom: 6 }}>
+                一键套用预设模板
+              </div>
+              <div className="v3-channel-preset-chips">
+                {CHANNEL_PRESETS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`cc-mini-btn ${lastAppliedPresetId === p.id ? 'active' : ''}`}
+                    onClick={() => applyPresetToCurrentForm(p)}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
             </div>
-            <div className="v3-channel-preset-chips">
-              {CHANNEL_PRESETS.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  className="cc-mini-btn"
-                  onClick={() => applyPresetToCurrentForm(p)}
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-          </div>
+          )}
 
           <div className="v3-channel-form-grid-2">
             <label className="cc-field">
@@ -1103,13 +1541,22 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
 
           {isFactorySubForm && (
             <Banner tone="info">
-              前往 <code className="mono">https://app.factory.ai/settings/api-keys</code> 为每个 Droid 订阅账号生成一个{' '}
-              <code className="mono">fk-...</code> 密钥并粘贴到下方。添加 2 个账号后，不仅可在模型选择器随时免 Handoff 秒切，Standard 耗尽时还会自动按「账号 2 Standard → Droid Core 开源池」顺序容灾。
+              前往{' '}
+              <a
+                href="https://app.factory.ai/settings/api-keys"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mono"
+                style={{ color: 'var(--blue)', textDecoration: 'underline', wordBreak: 'break-all' }}
+              >
+                https://app.factory.ai/settings/api-keys
+              </a>{' '}
+              为每个 Droid 订阅账号生成一个 <code className="mono">fk-...</code> 密钥并粘贴到下方。添加 2 个账号后，不仅可在模型选择器随时免 Handoff 秒切，Standard 耗尽时还会自动按「账号 2 Standard → Droid Core 开源池」顺序容灾。
             </Banner>
           )}
 
-          {(isFactorySubForm || authMode !== 'none') && (
-            <div className="v3-channel-form-grid-2">
+          <div className="v3-channel-form-grid-2">
+            {(isFactorySubForm || authMode !== 'none') && (
               <label className="cc-field">
                 <span className="cc-label">
                   {isFactorySubForm ? 'Factory API Key (fk-...)' : 'API Key'}
@@ -1117,48 +1564,62 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                     ? `（已加密保存 ${editingMaskedKey}，留空保持不变）`
                     : ''}
                 </span>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  className="cc-input mono"
-                  value={apiKey}
-                  disabled={clearSavedApiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder={
-                    editingId && editingMaskedKey
-                      ? `已保存 ${editingMaskedKey} · 输入新密钥可覆盖`
-                      : isFactorySubForm
-                        ? '粘贴 fk-... 订阅密钥（仅 AES-256-GCM 加密落库，前端不回显明文）'
-                        : '输入上游订阅或 API Key（仅加密落库，前端不回显明文）'
-                  }
-                />
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input
+                    type={showApiKey ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    className="cc-input mono"
+                    style={{ flex: 1, minWidth: 0 }}
+                    value={apiKey}
+                    disabled={!isFactorySubForm && clearSavedApiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    onKeyDown={preventFormSubmitOnEnter}
+                    placeholder={
+                      editingId && editingMaskedKey
+                        ? `已保存 ${editingMaskedKey} · 输入新密钥可覆盖`
+                        : isFactorySubForm
+                          ? '粘贴 fk-... 订阅密钥（仅 AES-256-GCM 加密落库）'
+                          : '输入上游订阅或 API Key（仅加密落库）'
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    style={{ flexShrink: 0, minHeight: 34 }}
+                    aria-pressed={showApiKey}
+                    aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+                    onClick={() => setShowApiKey((v) => !v)}
+                  >
+                    {showApiKey ? '隐藏' : '显示'}
+                  </button>
+                </div>
               </label>
+            )}
 
-              <div className="cc-field" style={{ justifyContent: 'flex-end' }}>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5, minHeight: 36 }}>
+            <div className="cc-field" style={{ justifyContent: 'flex-end' }}>
+              <label className="v3-channel-checkbox-field" style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5, minHeight: 36 }}>
+                <input
+                  type="checkbox"
+                  checked={enabled}
+                  onChange={(e) => setEnabled(e.target.checked)}
+                />
+                <span>立即在模型选择器中启用此渠道</span>
+              </label>
+              {!isFactorySubForm && authMode !== 'none' && editingId && editingMaskedKey && (
+                <label className="v3-channel-checkbox-field" style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--dim)' }}>
                   <input
                     type="checkbox"
-                    checked={enabled}
-                    onChange={(e) => setEnabled(e.target.checked)}
+                    checked={clearSavedApiKey}
+                    onChange={(e) => {
+                      setClearSavedApiKey(e.target.checked);
+                      if (e.target.checked) setApiKey('');
+                    }}
                   />
-                  <span>立即在模型选择器中启用此渠道</span>
+                  <span>清空已保存的 API Key</span>
                 </label>
-                {editingId && editingMaskedKey && (
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--dim)' }}>
-                    <input
-                      type="checkbox"
-                      checked={clearSavedApiKey}
-                      onChange={(e) => {
-                        setClearSavedApiKey(e.target.checked);
-                        if (e.target.checked) setApiKey('');
-                      }}
-                    />
-                    <span>清空已保存的 API Key</span>
-                  </label>
-                )}
-              </div>
+              )}
             </div>
-          )}
+          </div>
 
           {/* Custom HTTP Headers (hidden for Factory official subscriptions) */}
           {!isFactorySubForm && (
@@ -1167,18 +1628,19 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
               <div>
                 <div className="cc-label">自定义请求头（可选 · 如 HTTP-Referer / X-Title / CF-Access-Client-Id）</div>
                 {editingId && editingHeaderKeys.length > 0 && !replaceCustomHeaders && customHeaders.length === 0 && (
-                  <div style={{ fontSize: 11.5, color: 'var(--quiet)', marginTop: 2 }}>
+                  <div style={{ fontSize: 11.5, color: 'var(--dim)', marginTop: 2 }}>
                     已加密保存请求头：<span className="mono">{editingHeaderKeys.join(', ')}</span>（不改动将继续保留）
                   </div>
                 )}
               </div>
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 {editingId && editingHeaderKeys.length > 0 && !replaceCustomHeaders && (
                   <button
                     type="button"
                     className="cc-mini-btn"
                     onClick={() => {
                       setReplaceCustomHeaders(true);
+                      setExplicitClearHeaders(true);
                       setCustomHeaders([]);
                     }}
                   >
@@ -1190,6 +1652,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                   className="cc-mini-btn"
                   onClick={() => {
                     setReplaceCustomHeaders(true);
+                    setExplicitClearHeaders(false);
                     setCustomHeaders((prev) => [...prev, { key: '', value: '' }]);
                   }}
                 >
@@ -1198,42 +1661,95 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
               </div>
             </div>
 
+            {editingId && editingHeaderKeys.length > 0 && replaceCustomHeaders && (
+              <div
+                className="cc-banner cc-banner-amber"
+                style={{ marginTop: 8, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
+              >
+                <span>
+                  {customHeaders.length === 0
+                    ? `保存后将清空已存请求头：${editingHeaderKeys.join(', ')}`
+                    : `保存后将用下方列表替换原有请求头：${editingHeaderKeys.join(', ')}`}
+                </span>
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  onClick={() => {
+                    setReplaceCustomHeaders(false);
+                    setExplicitClearHeaders(false);
+                    setCustomHeaders([]);
+                    setShownHeaderIndices({});
+                  }}
+                >
+                  撤销并保留原请求头
+                </button>
+              </div>
+            )}
+
             {customHeaders.length > 0 && (
               <div style={{ display: 'grid', gap: 6, marginTop: 8 }}>
-                {customHeaders.map((hdr, idx) => (
-                  <div key={idx} className="v3-channel-header-row">
-                    <input
-                      className="cc-input mono"
-                      placeholder="Header 名称 (如 X-Title)"
-                      value={hdr.key}
-                      onChange={(e) =>
-                        setCustomHeaders((prev) =>
-                          prev.map((item, i) => (i === idx ? { ...item, key: e.target.value } : item)),
-                        )
-                      }
-                    />
-                    <input
-                      type="password"
-                      autoComplete="new-password"
-                      className="cc-input mono"
-                      placeholder="Header 值（加密保存并自动日志脱敏）"
-                      value={hdr.value}
-                      onChange={(e) =>
-                        setCustomHeaders((prev) =>
-                          prev.map((item, i) => (i === idx ? { ...item, value: e.target.value } : item)),
-                        )
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="cc-mini-btn"
-                      aria-label="移除该请求头"
-                      onClick={() => setCustomHeaders((prev) => prev.filter((_, i) => i !== idx))}
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
+                {customHeaders.map((hdr, idx) => {
+                  const isShown = Boolean(shownHeaderIndices[idx]);
+                  return (
+                    <div key={idx} className="v3-channel-header-row">
+                      <input
+                        className="cc-input mono"
+                        placeholder="Header 名称 (如 X-Title)"
+                        value={hdr.key}
+                        onKeyDown={preventFormSubmitOnEnter}
+                        onChange={(e) =>
+                          setCustomHeaders((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, key: e.target.value } : item)),
+                          )
+                        }
+                      />
+                      <div style={{ display: 'flex', gap: 4, alignItems: 'center', minWidth: 0 }}>
+                        <input
+                          type={isShown ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          className="cc-input mono"
+                          style={{ flex: 1, minWidth: 0 }}
+                          placeholder="Header 值（加密保存并自动日志脱敏）"
+                          value={hdr.value}
+                          onKeyDown={preventFormSubmitOnEnter}
+                          onChange={(e) =>
+                            setCustomHeaders((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, value: e.target.value } : item)),
+                            )
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="cc-mini-btn"
+                          style={{ flexShrink: 0 }}
+                          aria-pressed={isShown}
+                          aria-label={isShown ? '隐藏请求头值' : '显示请求头值'}
+                          onClick={() =>
+                            setShownHeaderIndices((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                          }
+                        >
+                          {isShown ? '隐' : '显'}
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        className="cc-mini-btn"
+                        aria-label="移除该请求头"
+                        onClick={() => {
+                          setCustomHeaders((prev) => {
+                            const next = prev.filter((_, i) => i !== idx);
+                            if (next.length === 0 && editingHeaderKeys.length > 0 && !explicitClearHeaders) {
+                              setReplaceCustomHeaders(false);
+                            }
+                            return next;
+                          });
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1262,7 +1778,7 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                         { value: 'cloud', label: '云端直连探测（仅公网 HTTPS · SSRF 防护）' },
                       ]}
                     />
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
+                    <label className="v3-channel-checkbox-field" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
                       <input
                         type="checkbox"
                         checked={verifyInference}
@@ -1275,7 +1791,12 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                 <Button
                   type="button"
                   size="sm"
-                  disabled={formProbeBusy || (!isFactorySubForm && !baseUrl.trim())}
+                  disabled={
+                    formProbeBusy ||
+                    (isFactorySubForm
+                      ? !editingId && !apiKey.trim()
+                      : !baseUrl.trim())
+                  }
                   onClick={() => void handleProbeForm()}
                 >
                   <RefreshIcon size={12} className={formProbeBusy ? 'v3-spin-icon' : ''} />{' '}
@@ -1288,19 +1809,32 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
               </div>
             </div>
 
+            {formProbeError && (
+              <div style={{ marginTop: 8 }}>
+                <Banner tone="error">{formProbeError}</Banner>
+              </div>
+            )}
+
             {probeResult && (
               <div style={{ marginTop: 8, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8, minWidth: 0 }}>
                 <Banner tone={probeResult.ok ? 'green' : 'error'}>
                   {probeResult.ok ? (
-                    <>
-                      <CheckIcon size={12} /> 连通成功（执行节点：<code className="mono">{probeResult.executedVia}</code> ·{' '}
-                      {probeResult.latencyMs}ms）· 发现 {probeDiscoveredModels.length} 个模型
-                      {probeResult.inferenceOk
-                        ? ` · 1-token 推理握手通过${probeResult.inferencePreview ? ` (${probeResult.inferencePreview})` : ''}`
-                        : probeResult.error
-                          ? ` · 提示：${probeResult.error}`
-                          : ''}
-                    </>
+                    isFactorySubForm ? (
+                      <>
+                        <CheckIcon size={12} /> 密钥校验通过 · 双池配额已同步（耗时 {probeResult.latencyMs}ms · 发现 {probeDiscoveredModels.length} 个模型
+                        {probeResult.inferencePreview ? ` · ${probeResult.inferencePreview}` : ''}）
+                      </>
+                    ) : (
+                      <>
+                        <CheckIcon size={12} /> 连通成功（执行节点：<code className="mono">{probeResult.executedVia}</code> ·{' '}
+                        {probeResult.latencyMs}ms）· 发现 {probeDiscoveredModels.length} 个模型
+                        {probeResult.inferenceOk
+                          ? ` · 1-token 推理握手通过${probeResult.inferencePreview ? ` (${probeResult.inferencePreview})` : ''}`
+                          : probeResult.error
+                            ? ` · 提示：${probeResult.error}`
+                            : ''}
+                      </>
+                    )
                   ) : (
                     <div className="v3-channel-probe-error">
                       探测失败（{probeResult.executedVia}）：{probeResult.error || '连接被拒绝或鉴权失败'}
@@ -1313,8 +1847,10 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <input
                         className="cc-input mono"
+                        enterKeyHint="search"
                         style={{ flex: '1 1 180px', maxWidth: 260, minWidth: 0, minHeight: 32, fontSize: 12 }}
                         value={discoveredFilter}
+                        onKeyDown={preventFormSubmitOnEnter}
                         onChange={(e) => setDiscoveredFilter(e.target.value)}
                         placeholder={`筛选发现的 ${probeDiscoveredModels.length} 个模型…`}
                       />
@@ -1333,9 +1869,10 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                           <button
                             key={m.id}
                             type="button"
-                            disabled={added}
+                            aria-pressed={added}
+                            title={added ? `点击移出「${m.id}」` : `点击加入「${m.id}」`}
                             className={`cc-mini-btn mono ${added ? 'active' : ''}`}
-                            onClick={() => importDiscoveredModel(m.id, m.displayName)}
+                            onClick={() => toggleDiscoveredModel(m.id, m.displayName)}
                           >
                             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
                               {added ? '✓ ' : '+ '}
@@ -1345,6 +1882,11 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                         );
                       })}
                     </div>
+                    {filteredDiscovered.length > 60 && (
+                      <div style={{ fontSize: 11.5, color: 'var(--dim)', marginTop: 4 }}>
+                        当前仅展示前 60 / {filteredDiscovered.length} 个模型，请使用上方筛选框快速定位。
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1361,7 +1903,10 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                 className="cc-input mono"
                 style={{ flex: '1 1 180px', minWidth: 0 }}
                 value={manualModelInput}
-                onChange={(e) => setManualModelInput(e.target.value)}
+                onChange={(e) => {
+                  setManualModelInput(e.target.value);
+                  if (manualModelHint) setManualModelHint(null);
+                }}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Enter') {
@@ -1375,6 +1920,11 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                 添加模型
               </Button>
             </div>
+            {manualModelHint && (
+              <div style={{ fontSize: 11.5, color: 'var(--amber)', marginBottom: 6 }} role="status">
+                {manualModelHint}
+              </div>
+            )}
 
             {models.length === 0 ? (
               <div style={{ fontSize: 12, color: 'var(--quiet)' }}>
@@ -1403,22 +1953,24 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                       <div className="v3-channel-price-inputs">
                         <input
                           type="number"
-                          step="0.01"
+                          step="any"
                           min="0"
                           className="cc-input mono"
                           placeholder="In $/1M"
                           aria-label={`${m.id} 输入百万 Token 单价`}
                           value={m.inputPricePer1M ?? ''}
+                          onKeyDown={preventFormSubmitOnEnter}
                           onChange={(e) => updateModelPrice(m.id, 'inputPricePer1M', e.target.value)}
                         />
                         <input
                           type="number"
-                          step="0.01"
+                          step="any"
                           min="0"
                           className="cc-input mono"
                           placeholder="Out $/1M"
                           aria-label={`${m.id} 输出百万 Token 单价`}
                           value={m.outputPricePer1M ?? ''}
+                          onKeyDown={preventFormSubmitOnEnter}
                           onChange={(e) => updateModelPrice(m.id, 'outputPricePer1M', e.target.value)}
                         />
                       </div>
@@ -1537,10 +2089,11 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                     <span className="cc-label">周期 Token 上限</span>
                     <input
                       type="number"
-                      min="1000"
-                      step="1000"
+                      min="1"
+                      step="1"
                       className="cc-input mono"
                       value={budgetMaxTokens}
+                      onKeyDown={preventFormSubmitOnEnter}
                       onChange={(e) => setBudgetMaxTokens(e.target.value)}
                       placeholder="不限（如 10000000）"
                     />
@@ -1549,10 +2102,11 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                     <span className="cc-label">周期预估金额上限 (USD)</span>
                     <input
                       type="number"
-                      min="0.1"
-                      step="0.5"
+                      min="0.01"
+                      step="any"
                       className="cc-input mono"
                       value={budgetMaxCostUsd}
+                      onKeyDown={preventFormSubmitOnEnter}
                       onChange={(e) => setBudgetMaxCostUsd(e.target.value)}
                       placeholder="不限（如 50）"
                     />
@@ -1566,8 +2120,10 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
                       type="number"
                       min="1"
                       max="100"
+                      step="1"
                       className="cc-input mono"
                       value={budgetWarnPercent}
+                      onKeyDown={preventFormSubmitOnEnter}
                       onChange={(e) => setBudgetWarnPercent(e.target.value)}
                     />
                   </label>
@@ -1584,14 +2140,18 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
             )}
           </div>
 
+          {error && (
+            <div style={{ fontSize: 12, color: 'var(--red)' }} role="alert">
+              {error}
+            </div>
+          )}
+
           <div className="v3-channel-form-footer">
             <Button
               type="button"
               variant="ghost"
-              onClick={() => {
-                setFormOpen(false);
-                resetForm();
-              }}
+              disabled={saving}
+              onClick={requestCloseForm}
             >
               取消
             </Button>
@@ -1601,6 +2161,17 @@ export function ModelChannelsPanel({ hosts, channels, onChanged }: ModelChannels
           </div>
         </form>
       )}
+
+      <ConfirmModal
+        open={discardConfirmOpen}
+        title="放弃未保存的渠道修改？"
+        description="当前渠道配置包含尚未保存的改动，返回列表将丢失这些编辑内容。"
+        confirmLabel="放弃并返回"
+        cancelLabel="继续编辑"
+        danger={false}
+        onCancel={() => setDiscardConfirmOpen(false)}
+        onConfirm={closeFormImmediately}
+      />
     </div>
   );
 }

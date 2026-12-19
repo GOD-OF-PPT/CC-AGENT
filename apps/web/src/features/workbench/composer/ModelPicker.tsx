@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CheckIcon, ChevronDownIcon, CloseIcon, RefreshIcon, SignalBarsIcon } from '../../../components/ui/icons';
 import { getEffortSignalLevel, HarnessBadge as V5HarnessBadge } from '../../../components/ui/IconFirst';
@@ -10,9 +10,11 @@ import type {
   StoredHarnessCatalogItem,
 } from '../../../lib/api';
 import {
+  acquireModelSheetBodyLock,
   attachBackdropTouchLock,
   attachTouchScrollGuard,
   isFinePointerDevice,
+  VISUAL_VIEWPORT_EVENT,
   useBackDismiss,
   useIsMobileTouch,
 } from '../../../lib/mobileTouch';
@@ -126,20 +128,40 @@ export function ModelPicker({
   const [channelCarrierOverrides, setChannelCarrierOverrides] = useState<
     Record<string, 'codex' | 'claude' | 'droid' | 'dsh'>
   >({});
-  const [channelProbing, setChannelProbing] = useState(false);
+  const [probingChannelId, setProbingChannelId] = useState<string | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [highlightIdx, setHighlightIdx] = useState(0);
-  const [draftEffort, setDraftEffort] = useState(effectiveEffort);
+  const [draftEffortByTarget, setDraftEffortByTarget] = useState<Record<string, string>>({});
   const [touchMultiMode, setTouchMultiMode] = useState(false);
+  const [desktopPos, setDesktopPos] = useState<{
+    left: number;
+    top?: number;
+    bottom?: number;
+    width: number;
+    maxHeight: number;
+  } | null>(null);
   const isMobileSheet = useIsMobileTouch(860);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const railRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const wasOpenRef = useRef(false);
 
-  useBackDismiss(open && isMobileSheet, () => onOpenChange(false), 'model-picker-sheet');
+  const closePicker = useCallback(
+    (restoreFocus = false) => {
+      onOpenChange(false);
+      if (restoreFocus && !isMobileSheet) {
+        window.requestAnimationFrame(() => triggerRef.current?.focus());
+      }
+    },
+    [onOpenChange, isMobileSheet],
+  );
+
+  useBackDismiss(open && isMobileSheet, () => closePicker(false), 'model-picker-sheet');
 
   const enabledChannels = useMemo(
     () => modelChannels.filter((c) => c.enabled),
@@ -151,23 +173,31 @@ export function ModelPicker({
     [effectiveChannelId, modelChannels],
   );
 
-  // Keep browsed target synced whenever popover opens; avoid forcing virtual keyboard on touch devices
+  // Reset mobile multi-select mode whenever picker closes or leaves `new` mode
   useEffect(() => {
-    if (!open) return;
-    setBrowsedTarget((prev) => {
-      if (effectiveChannelId && hasEffectiveChannel) {
-        return prev.kind === 'channel' && prev.channelId === effectiveChannelId
-          ? prev
-          : { kind: 'channel', channelId: effectiveChannelId };
-      }
-      return prev.kind === 'builtin' && prev.harness === effectiveHarness
-        ? prev
+    if (!open || composerMode !== 'new') {
+      setTouchMultiMode(false);
+    }
+  }, [open, composerMode]);
+
+  // Initialize browsed target & search ONLY on closed -> open transition (so multi-select updates do not wipe query)
+  useEffect(() => {
+    const prevOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!open || prevOpen) return;
+
+    const initTarget: BrowsedTarget =
+      effectiveChannelId && hasEffectiveChannel
+        ? { kind: 'channel', channelId: effectiveChannelId }
         : { kind: 'builtin', harness: effectiveHarness };
-    });
+    setBrowsedTarget(initTarget);
     if (
       effectiveChannelId &&
       hasEffectiveChannel &&
-      (effectiveHarness === 'codex' || effectiveHarness === 'claude' || effectiveHarness === 'droid' || effectiveHarness === 'dsh')
+      (effectiveHarness === 'codex' ||
+        effectiveHarness === 'claude' ||
+        effectiveHarness === 'droid' ||
+        effectiveHarness === 'dsh')
     ) {
       setChannelCarrierOverrides((prev) =>
         prev[effectiveChannelId] === effectiveHarness
@@ -176,14 +206,27 @@ export function ModelPicker({
       );
     }
     setQuery('');
+    setProbeError(null);
     setHighlightIdx(0);
-    setDraftEffort(effectiveEffort);
+    setDraftEffortByTarget({});
+
+    const initRaf = window.requestAnimationFrame(() => {
+      railRef.current
+        ?.querySelector<HTMLElement>('.v3-model-rail-btn.active')
+        ?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+      listRef.current
+        ?.querySelector<HTMLElement>('.v3-model-row.selected')
+        ?.scrollIntoView?.({ block: 'nearest' });
+    });
 
     if (isFinePointerDevice() && !isMobileSheet) {
       const timer = window.setTimeout(() => {
         searchInputRef.current?.focus();
       }, 0);
-      return () => window.clearTimeout(timer);
+      return () => {
+        window.cancelAnimationFrame(initRaf);
+        window.clearTimeout(timer);
+      };
     }
 
     // Dismiss any active mobile keyboard (e.g. composer textarea) so the bottom sheet gets full viewport space
@@ -195,19 +238,55 @@ export function ModelPicker({
     ) {
       activeEl.blur();
     }
-    return undefined;
+    return () => window.cancelAnimationFrame(initRaf);
   }, [open, effectiveHarness, effectiveChannelId, hasEffectiveChannel, isMobileSheet]);
 
-  // Lock background timeline touch gestures while mobile model bottom sheet is open
-  useEffect(() => {
-    if (!open || !isMobileSheet || typeof document === 'undefined') return;
-    document.body.classList.add('v3-model-sheet-open');
+  // Compute viewport-clamped desktop fixed coordinates so `.cc-center-pane { overflow: hidden }` never clips popover
+  useLayoutEffect(() => {
+    if (!open || isMobileSheet || !triggerRef.current || typeof window === 'undefined') {
+      setDesktopPos(null);
+      return;
+    }
+    const update = () => {
+      const el = triggerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return;
+      const vv = window.visualViewport;
+      const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
+      const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
+      const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
+      const margin = 12;
+      const width = Math.min(496, Math.max(300, vw - margin * 2));
+      const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
+      const spaceAbove = Math.max(0, rect.top - (offsetTop + margin) - 8);
+      const spaceBelow = Math.max(0, offsetTop + vh - margin - rect.bottom - 8);
+      const openBelow = spaceAbove < 280 && spaceBelow > spaceAbove;
+      const maxHeight = Math.min(460, Math.max(220, Math.floor(openBelow ? spaceBelow : spaceAbove)));
+      if (openBelow) {
+        setDesktopPos({ left, top: rect.bottom + 8, width, maxHeight });
+      } else {
+        setDesktopPos({ left, bottom: (window.innerHeight || vh) - rect.top + 8, width, maxHeight });
+      }
+    };
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener(VISUAL_VIEWPORT_EVENT, update);
+    window.addEventListener('scroll', update, true);
     return () => {
-      document.body.classList.remove('v3-model-sheet-open');
+      window.removeEventListener('resize', update);
+      window.removeEventListener(VISUAL_VIEWPORT_EVENT, update);
+      window.removeEventListener('scroll', update, true);
     };
   }, [open, isMobileSheet]);
 
-  // Close on click/tap outside or Escape
+  // Ref-counted lock for background timeline touch gestures while mobile model bottom sheet is open
+  useEffect(() => {
+    if (!open || !isMobileSheet) return;
+    return acquireModelSheetBodyLock();
+  }, [open, isMobileSheet]);
+
+  // Close on click/tap outside, Escape (capture + IME guard), or Mod+Shift+M toggle
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: PointerEvent) => {
@@ -216,21 +295,29 @@ export function ModelPicker({
       if (wrapRef.current?.contains(target) || popoverRef.current?.contains(target)) {
         return;
       }
-      onOpenChange(false);
+      closePicker(false);
     };
-    const onKey = (e: KeyboardEvent) => {
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
-        onOpenChange(false);
+        e.stopPropagation();
+        closePicker(true);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        e.stopPropagation();
+        closePicker(true);
       }
     };
-    document.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyCapture, true);
     return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyCapture, true);
     };
-  }, [open, onOpenChange]);
+  }, [open, closePicker]);
 
   // Bulletproof iOS Safari touch-scroll isolation: keep scroll inside model list / harness rail,
   // and block overscroll or non-scrollable drags from bleeding into the background history timeline.
@@ -309,9 +396,40 @@ export function ModelPicker({
     );
   }, [browsedCatalog.models, query]);
 
-  useEffect(() => {
-    setDraftEffort(effectiveEffort);
-  }, [effectiveEffort]);
+  // When searching yields 0 matches in current tab, surface matches from other engines/channels for 1-click switch
+  const crossTargetMatches = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q || filteredModels.length > 0) return [];
+    const hits: Array<{ target: BrowsedTarget; label: string; count: number }> = [];
+    for (const h of availableHarnesses) {
+      if (browsedTarget.kind === 'builtin' && browsedTarget.harness === h) continue;
+      const cat = resolveHarnessModels(modelCatalogs, activeHost?.id, h);
+      const count = cat.models.filter(
+        (m) =>
+          m.id.toLowerCase().includes(q) ||
+          (m.displayName && m.displayName.toLowerCase().includes(q)),
+      ).length;
+      if (count > 0) {
+        hits.push({ target: { kind: 'builtin', harness: h }, label: HARNESS_SHORT[h], count });
+      }
+    }
+    for (const ch of enabledChannels) {
+      if (browsedTarget.kind === 'channel' && browsedTarget.channelId === ch.id) continue;
+      const cat = resolveChannelModels(ch);
+      const count = cat.models.filter(
+        (m) =>
+          m.id.toLowerCase().includes(q) ||
+          (m.displayName && m.displayName.toLowerCase().includes(q)),
+      ).length;
+      if (count > 0) {
+        hits.push({ target: { kind: 'channel', channelId: ch.id }, label: ch.name, count });
+      }
+    }
+    return hits;
+  }, [query, filteredModels.length, availableHarnesses, browsedTarget, modelCatalogs, activeHost?.id, enabledChannels]);
+
+  const browsedTargetKey = browsedChannelId ? `ch:${browsedChannelId}` : `h:${browsedHarness}`;
+  const currentTabDraftEffort = draftEffortByTarget[browsedTargetKey] ?? '';
 
   useEffect(() => {
     const isCurrentCtx =
@@ -346,8 +464,8 @@ export function ModelPicker({
 
   const activeDraftEffort = useMemo(() => {
     if (effortOptions.length === 0) return '';
-    if (draftEffort && effortOptions.includes(draftEffort)) {
-      return draftEffort;
+    if (currentTabDraftEffort && effortOptions.includes(currentTabDraftEffort)) {
+      return currentTabDraftEffort;
     }
     if (isBrowsingCurrentCtx && effectiveEffort && effortOptions.includes(effectiveEffort)) {
       return effectiveEffort;
@@ -358,14 +476,14 @@ export function ModelPicker({
     return effortOptions[effortOptions.length - 1] ?? '';
   }, [
     effortOptions,
-    draftEffort,
+    currentTabDraftEffort,
     isBrowsingCurrentCtx,
     effectiveEffort,
     effortTargetModel,
   ]);
 
   function handlePickEffort(nextEff: string) {
-    setDraftEffort(nextEff);
+    setDraftEffortByTarget((prev) => ({ ...prev, [browsedTargetKey]: nextEff }));
     if (isBrowsingCurrentCtx) {
       onChangeEffort?.(nextEff);
     }
@@ -374,8 +492,8 @@ export function ModelPicker({
   function resolveEffortFor(modelId: string): string {
     const efforts = browsedCatalog.effortsForModel(modelId);
     const meta = browsedCatalog.models.find((x) => x.id === modelId);
-    if (draftEffort && efforts.includes(draftEffort)) {
-      return draftEffort;
+    if (currentTabDraftEffort && efforts.includes(currentTabDraftEffort)) {
+      return currentTabDraftEffort;
     }
     if (
       (effectiveChannelId ?? null) === browsedChannelId &&
@@ -448,7 +566,7 @@ export function ModelPicker({
       onChangeParallelChoices([]);
     }
     emitSelect(browsedHarness, modelId, effort, browsedChannelId);
-    onOpenChange(false);
+    closePicker(true);
   }
 
   const quotaByHarness = useMemo(() => {
@@ -496,11 +614,72 @@ export function ModelPicker({
         ? effectiveModel || HARNESS_SHORT[effectiveHarness] || '未安装'
         : `${HARNESS_SHORT[effectiveHarness] ?? effectiveHarness} · ${effectiveModel || '未安装'}`;
 
+  // Scroll keyboard-highlighted row into view (and active rail tab when target changes)
   useEffect(() => {
     if (!open || !popoverRef.current) return;
-    const el = popoverRef.current.querySelector<HTMLElement>('.v3-model-row.highlighted');
+    const el = popoverRef.current.querySelector<HTMLElement>('.v3-model-row.focused');
     el?.scrollIntoView?.({ block: 'nearest' });
   }, [open, highlightIdx]);
+
+  useEffect(() => {
+    if (!open || !railRef.current) return;
+    railRef.current
+      .querySelector<HTMLElement>('.v3-model-rail-btn.active')
+      ?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+  }, [open, browsedTargetKey]);
+
+  const railTargets = useMemo<BrowsedTarget[]>(
+    () => [
+      ...availableHarnesses.map((h) => ({ kind: 'builtin' as const, harness: h })),
+      ...enabledChannels.map((c) => ({ kind: 'channel' as const, channelId: c.id })),
+    ],
+    [availableHarnesses, enabledChannels],
+  );
+
+  const handlePopoverKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const targetEl = e.target as HTMLElement | null;
+    const inRail = Boolean(targetEl && railRef.current?.contains(targetEl));
+
+    if (inRail) {
+      const prevKey = isMobileSheet ? 'ArrowLeft' : 'ArrowUp';
+      const nextKey = isMobileSheet ? 'ArrowRight' : 'ArrowDown';
+      if (e.key === prevKey || e.key === nextKey) {
+        e.preventDefault();
+        const curIdx = railTargets.findIndex((t) =>
+          t.kind === 'builtin'
+            ? browsedTarget.kind === 'builtin' && browsedTarget.harness === t.harness
+            : browsedTarget.kind === 'channel' && browsedTarget.channelId === t.channelId,
+        );
+        if (curIdx >= 0 && railTargets.length > 0) {
+          const delta = e.key === nextKey ? 1 : -1;
+          const nextIdx = (curIdx + delta + railTargets.length) % railTargets.length;
+          setBrowsedTarget(railTargets[nextIdx]!);
+          const btns = railRef.current?.querySelectorAll<HTMLButtonElement>('.v3-model-rail-btn');
+          btns?.[nextIdx]?.focus();
+        }
+        return;
+      }
+    }
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setHighlightIdx((i) => (filteredModels.length > 0 ? (i + 1) % filteredModels.length : 0));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setHighlightIdx((i) =>
+        filteredModels.length > 0 ? (i - 1 + filteredModels.length) % filteredModels.length : 0,
+      );
+    } else if (e.key === 'Enter' && targetEl === searchInputRef.current) {
+      e.preventDefault();
+      const picked = filteredModels[highlightIdx] ?? filteredModels[0];
+      if (picked) {
+        handlePickRow(picked.id, e.shiftKey);
+      }
+    }
+  };
+
+  const isCurrentChannelProbing = Boolean(browsedChannel && probingChannelId === browsedChannel.id);
 
   const popoverContent = open ? (
     <div
@@ -509,6 +688,20 @@ export function ModelPicker({
       role="dialog"
       aria-modal={isMobileSheet || undefined}
       aria-label="执行器与模型选择器"
+      onKeyDown={handlePopoverKeyDown}
+      style={
+        !isMobileSheet && desktopPos
+          ? {
+              position: 'fixed',
+              left: desktopPos.left,
+              right: 'auto',
+              width: desktopPos.width,
+              maxHeight: desktopPos.maxHeight,
+              ...(desktopPos.top !== undefined ? { top: desktopPos.top, bottom: 'auto' } : {}),
+              ...(desktopPos.bottom !== undefined ? { bottom: desktopPos.bottom, top: 'auto' } : {}),
+            }
+          : undefined
+      }
     >
       {isMobileSheet && (
         <div className="v3-model-sheet-head">
@@ -519,7 +712,7 @@ export function ModelPicker({
               type="button"
               className="v3-model-sheet-close"
               aria-label="关闭模型选择器"
-              onClick={() => onOpenChange(false)}
+              onClick={() => closePicker(false)}
             >
               <CloseIcon size={14} />
             </button>
@@ -619,7 +812,9 @@ export function ModelPicker({
                       {countInMulti > 0 && (
                         <span className="v3-model-rail-badge mono">{countInMulti}</span>
                       )}
-                      {isExhausted ? (
+                      {notInstalled ? (
+                        <span className="v3-model-quota-tag muted">未安装</span>
+                      ) : isExhausted ? (
                         <span className="v3-model-quota-tag mono danger">已耗尽</span>
                       ) : chFactoryPools ? (
                         chFactoryPools.standard.exhausted ? (
@@ -671,36 +866,29 @@ export function ModelPicker({
               className="v3-model-search-input"
               value={query}
               placeholder={`搜索 ${browsedLabel} 模型…`}
+              aria-label={`搜索 ${browsedLabel} 模型`}
               onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  setHighlightIdx((i) =>
-                    filteredModels.length > 0 ? (i + 1) % filteredModels.length : 0,
-                  );
-                } else if (e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  setHighlightIdx((i) =>
-                    filteredModels.length > 0
-                      ? (i - 1 + filteredModels.length) % filteredModels.length
-                      : 0,
-                  );
-                } else if (e.key === 'Enter') {
-                  e.preventDefault();
-                  const picked = filteredModels[highlightIdx] ?? filteredModels[0];
-                  if (picked) {
-                    handlePickRow(picked.id, e.shiftKey);
-                  }
-                }
-              }}
             />
+            {query && (
+              <button
+                type="button"
+                className="cc-mini-btn v3-search-clear-btn"
+                aria-label="清空模型搜索"
+                title="清空搜索"
+                onClick={() => {
+                  setQuery('');
+                  searchInputRef.current?.focus();
+                }}
+              >
+                <CloseIcon size={11} />
+              </button>
+            )}
             {browsedChannel ? (
               onProbeChannelModels && (
                 <button
                   type="button"
                   className="cc-mini-btn"
-                  disabled={channelProbing}
+                  disabled={isCurrentChannelProbing}
                   title={
                     browsedIsFactorySub
                       ? `刷新 ${browsedChannel.name} 的 Standard / Droid Core 双池配额与模型目录`
@@ -708,15 +896,19 @@ export function ModelPicker({
                   }
                   aria-label="探测自定义渠道模型列表"
                   onClick={async () => {
-                    setChannelProbing(true);
+                    const targetId = browsedChannel.id;
+                    setProbingChannelId(targetId);
+                    setProbeError(null);
                     try {
-                      await onProbeChannelModels(browsedChannel.id);
+                      await onProbeChannelModels(targetId);
+                    } catch (err) {
+                      setProbeError(err instanceof Error ? err.message : '探测渠道模型失败');
                     } finally {
-                      setChannelProbing(false);
+                      setProbingChannelId((cur) => (cur === targetId ? null : cur));
                     }
                   }}
                 >
-                  <RefreshIcon size={12} className={channelProbing ? 'v3-spin-icon' : ''} />
+                  <RefreshIcon size={12} className={isCurrentChannelProbing ? 'v3-spin-icon' : ''} />
                 </button>
               )
             ) : (
@@ -734,6 +926,11 @@ export function ModelPicker({
               )
             )}
           </div>
+          {probeError && (
+            <div className="v3-model-quota-strip danger" role="alert">
+              <span>{probeError}</span>
+            </div>
+          )}
 
           {browsedChannel && browsedIsFactorySub ? (
             <div
@@ -813,12 +1010,19 @@ export function ModelPicker({
                 <div className="v3-channel-carrier-pills" role="group" aria-label="选择自定义渠道落地的 Harness">
                   {CHANNEL_CARRIER_HARNESSES.map((carrier) => {
                     const active = browsedHarness === carrier;
+                    const carrierCli = activeHost?.clis?.find((c) => c.kind === carrier);
+                    const carrierMissing = Boolean(carrierCli && carrierCli.installed === false);
                     return (
                       <button
                         key={carrier}
                         type="button"
-                        className={`v3-channel-carrier-pill ${active ? 'active' : ''}`}
+                        className={`v3-channel-carrier-pill ${active ? 'active' : ''} ${carrierMissing ? 'is-missing' : ''}`}
                         aria-pressed={active}
+                        title={
+                          carrierMissing
+                            ? `${HARNESS_SHORT[carrier]} CLI 未在当前宿主机安装`
+                            : `由 ${HARNESS_SHORT[carrier]} CLI 承载此渠道`
+                        }
                         onClick={() => {
                           setChannelCarrierOverrides((prev) => ({
                             ...prev,
@@ -827,6 +1031,7 @@ export function ModelPicker({
                         }}
                       >
                         {HARNESS_SHORT[carrier]}
+                        {carrierMissing ? ' (未装)' : ''}
                       </button>
                     );
                   })}
@@ -904,11 +1109,54 @@ export function ModelPicker({
           <div ref={listRef} className="v3-model-list" role="listbox" aria-label="模型列表">
             {filteredModels.length === 0 ? (
               <div className="v3-model-empty">
-                {browsedCatalog.models.length === 0
-                  ? browsedChannel
-                    ? `渠道「${browsedChannel.name}」暂未配置模型`
-                    : `宿主机未安装 ${HARNESS_SHORT[browsedHarness]} CLI`
-                  : '无匹配模型'}
+                <div>
+                  {browsedCatalog.models.length === 0
+                    ? browsedChannel
+                      ? `渠道「${browsedChannel.name}」暂未配置模型`
+                      : `宿主机未安装 ${HARNESS_SHORT[browsedHarness]} CLI`
+                    : `在 ${browsedLabel} 中无匹配「${query.trim()}」的模型`}
+                </div>
+                {crossTargetMatches.length > 0 && (
+                  <div className="v3-model-cross-hits">
+                    <span className="v3-model-cross-hits-label">在其他引擎/渠道中找到：</span>
+                    {crossTargetMatches.map((hit) => (
+                      <button
+                        key={hit.target.kind === 'builtin' ? hit.target.harness : hit.target.channelId}
+                        type="button"
+                        className="cc-mini-btn"
+                        onClick={() => setBrowsedTarget(hit.target)}
+                      >
+                        {hit.label} ({hit.count})
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div style={{ display: 'flex', gap: 6, justifyContent: 'center', marginTop: 8 }}>
+                  {query.trim() && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={() => {
+                        setQuery('');
+                        searchInputRef.current?.focus();
+                      }}
+                    >
+                      清空搜索
+                    </button>
+                  )}
+                  {browsedChannel && browsedCatalog.models.length === 0 && onOpenChannelSettings && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={() => {
+                        closePicker(false);
+                        onOpenChannelSettings();
+                      }}
+                    >
+                      去配置渠道模型
+                    </button>
+                  )}
+                </div>
               </div>
             ) : (
               filteredModels.map((m, idx) => {
@@ -922,12 +1170,14 @@ export function ModelPicker({
                   : (effectiveChannelId ?? null) === browsedChannelId &&
                     browsedHarness === effectiveHarness &&
                     m.id === effectiveModel;
+                const rowLabel = formatModelOptionLabel(m);
                 return (
                   <button
                     key={m.id}
                     type="button"
                     role="option"
                     aria-selected={isChecked}
+                    title={rowLabel}
                     className={`v3-model-row ${!isMobileSheet && idx === highlightIdx ? 'focused' : ''} ${isChecked ? 'selected' : ''}`}
                     onPointerEnter={(e) => {
                       if (e.pointerType === 'mouse') setHighlightIdx(idx);
@@ -938,7 +1188,7 @@ export function ModelPicker({
                       {isChecked ? <CheckIcon size={12} /> : null}
                     </span>
                     <span className="v3-model-row-label mono">
-                      {formatModelOptionLabel(m)}
+                      {rowLabel}
                     </span>
                     {m.isDefault && <span className="v3-model-default-tag">默认</span>}
                   </button>
@@ -1021,9 +1271,10 @@ export function ModelPicker({
   return (
     <div ref={wrapRef} className="v3-model-picker-wrap">
       <button
+        ref={triggerRef}
         type="button"
         className={`cc-inline-select v3-model-picker-trigger v5-model-pill mono ${pendingCrossHarness ? 'v3-select-pending' : ''} ${isMulti ? 'is-multi' : ''}`}
-        aria-haspopup="listbox"
+        aria-haspopup="dialog"
         aria-expanded={open}
         aria-label="切换执行器与模型"
         data-tip={
@@ -1052,7 +1303,7 @@ export function ModelPicker({
                   ref={backdropRef}
                   className="v3-model-sheet-backdrop is-child-sheet"
                   aria-hidden="true"
-                  onClick={() => onOpenChange(false)}
+                  onClick={() => closePicker(false)}
                 />
                 {popoverContent}
               </>,

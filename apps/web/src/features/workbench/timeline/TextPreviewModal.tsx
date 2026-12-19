@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { CloseIcon, FileTextIcon } from '../../../components/ui/icons';
 import { Button } from '../../../components/ui/primitives';
 import {
@@ -26,19 +27,28 @@ export function TextPreviewModal({
   const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const modalRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  useBackDismiss(Boolean(target), onClose, 'text-preview-modal');
+  useBackDismiss(Boolean(target), () => onCloseRef.current(), 'text-preview-modal');
 
   useEffect(() => {
     if (!target) return;
     setCopyState('idle');
-    const onKey = (e: KeyboardEvent) => {
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const raf = window.requestAnimationFrame(() => {
+      modalRef.current?.focus();
+    });
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        e.stopPropagation();
+        onCloseRef.current();
       }
     };
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKeyCapture, true);
     const cleanups: Array<() => void> = [];
     if (backdropRef.current) cleanups.push(attachBackdropTouchLock(backdropRef.current));
     if (modalRef.current) {
@@ -49,14 +59,22 @@ export function TextPreviewModal({
       );
     }
     return () => {
-      window.removeEventListener('keydown', onKey);
+      window.cancelAnimationFrame(raf);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      window.removeEventListener('keydown', onKeyCapture, true);
       for (const fn of cleanups) fn();
+      if (prevFocused && prevFocused.isConnected) {
+        prevFocused.focus();
+      }
     };
-  }, [target, onClose]);
+  }, [target]);
 
   if (!target) return null;
 
-  return (
+  const modalNode = (
     <div
       ref={backdropRef}
       role="dialog"
@@ -65,7 +83,12 @@ export function TextPreviewModal({
       className="v3-text-modal-backdrop"
       onClick={onClose}
     >
-      <div ref={modalRef} className="v3-text-modal" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={modalRef}
+        tabIndex={-1}
+        className="v3-text-modal"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="v3-text-modal-head">
           <span
             className="mono v3-text-modal-title"
@@ -98,7 +121,13 @@ export function TextPreviewModal({
               onClick={async () => {
                 const ok = await copyTextToClipboard(target.content);
                 setCopyState(ok ? 'ok' : 'fail');
-                window.setTimeout(() => setCopyState('idle'), 1600);
+                if (copyTimerRef.current !== null) {
+                  window.clearTimeout(copyTimerRef.current);
+                }
+                copyTimerRef.current = window.setTimeout(() => {
+                  setCopyState('idle');
+                  copyTimerRef.current = null;
+                }, 1600);
               }}
             >
               {copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制全文'}
@@ -123,4 +152,9 @@ export function TextPreviewModal({
       </div>
     </div>
   );
+
+  if (typeof document !== 'undefined') {
+    return createPortal(modalNode, document.body);
+  }
+  return modalNode;
 }

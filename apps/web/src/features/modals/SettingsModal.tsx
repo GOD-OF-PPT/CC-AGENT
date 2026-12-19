@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   BrainIcon,
   CheckIcon,
@@ -7,10 +7,12 @@ import {
   CloseIcon,
   ContrastIcon,
   MoonIcon,
+  RefreshIcon,
   ServerIcon,
   ShieldIcon,
   SunIcon,
 } from '../../components/ui/icons';
+import { ConfirmModal } from '../../components/ui/ConfirmArm';
 import { ErrorBoundary } from '../../components/ui/ErrorBoundary';
 import { Button, StudioSelect } from '../../components/ui/primitives';
 import { attachBackdropTouchLock, attachTouchScrollGuard, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
@@ -64,7 +66,8 @@ export interface SettingsModalProps {
   onUserUpdated: (user: AuthUser) => void;
   onToggleTheme: () => void;
   onSelectThemePreset?: (preset: ThemePreset) => void;
-  onLogout?: () => void;
+  onLogout?: () => Promise<void> | void;
+  onToast?: (msg: string) => void;
 }
 
 const PHASE_LABEL: Record<WsPhaseSnapshot['phase'], string> = {
@@ -74,6 +77,24 @@ const PHASE_LABEL: Record<WsPhaseSnapshot['phase'], string> = {
   reconnecting: '断线重连中…',
   offline: '当前离线',
 };
+
+function isApplePlatform(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  const plat = `${navigator.platform || ''} ${navigator.userAgent || ''}`.toLowerCase();
+  return /mac|iphone|ipad|ipod/.test(plat);
+}
+
+function formatShortcutForOs(kbd: string, apple: boolean): string {
+  if (apple) return kbd;
+  return kbd.replace(/⌘/g, 'Ctrl+').replace(/⌥/g, 'Alt+').replace(/⇧/g, 'Shift+');
+}
+
+function formatCatalogUpdatedAt(iso?: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+}
 
 const SHORTCUT_ITEMS: ReadonlyArray<{ title: string; desc: string; kbd: string }> = [
   { title: '全局跳转与搜索', desc: '速切会话、打开文件或动作', kbd: '⌘J / ⌘K' },
@@ -108,24 +129,70 @@ export function SettingsModal({
   onToggleTheme,
   onSelectThemePreset,
   onLogout,
+  onToast,
 }: SettingsModalProps) {
   const isMobileTouch = useIsMobileTouch();
+  const appleOs = useMemo(() => isApplePlatform(), []);
   const [wtProjId, setWtProjId] = useState<string>('');
   const [wtConfig, setWtConfig] = useState<WorktreeConfigInspectionItem | null>(null);
   const [wtBusy, setWtBusy] = useState(false);
-  const [wtMsg, setWtMsg] = useState<string | null>(null);
+  const [wtError, setWtError] = useState<string | null>(null);
+  const [wtApproving, setWtApproving] = useState(false);
+  const [wtReloadSeq, setWtReloadSeq] = useState(0);
+  const [wtMsg, setWtMsg] = useState<{ tone: 'green' | 'error'; text: string } | null>(null);
   const [wtAdvancedOpen, setWtAdvancedOpen] = useState(false);
   const [pwaGuideOpen, setPwaGuideOpen] = useState(false);
   const [modelsSubTab, setModelsSubTab] = useState<ModelsSubTab>(() =>
     tab === 'quotas' ? 'quotas' : 'channels',
   );
   const [expandedCatalogKeys, setExpandedCatalogKeys] = useState<Record<string, boolean>>({});
+  const [pageDirty, setPageDirty] = useState(false);
+  const [channelDirty, setChannelDirty] = useState(false);
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<(() => void) | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const navRef = useRef<HTMLElement | null>(null);
+  const subtabsRef = useRef<HTMLDivElement | null>(null);
+  const themeGridRef = useRef<HTMLDivElement | null>(null);
+  const wasOpenRef = useRef(false);
 
   const activePrimaryMenu: PrimarySettingsMenu = tab === 'quotas' ? 'models' : tab;
+  const hasUnsavedChanges = pageDirty || channelDirty;
 
-  useBackDismiss(open, onClose, 'settings-modal');
+  const requestActionWithDirtyGuard = useCallback(
+    (action: () => void) => {
+      if (hasUnsavedChanges) {
+        setPendingLeaveAction(() => action);
+        return;
+      }
+      action();
+    },
+    [hasUnsavedChanges],
+  );
+
+  const requestClose = useCallback(() => {
+    requestActionWithDirtyGuard(onClose);
+  }, [requestActionWithDirtyGuard, onClose]);
+
+  useBackDismiss(open, requestClose, 'settings-modal');
+
+  // Reset subtab & ephemeral state when reopening modal or changing deep-link tab
+  useEffect(() => {
+    const prevOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!open) {
+      setWtMsg(null);
+      setPageDirty(false);
+      setChannelDirty(false);
+      setPendingLeaveAction(null);
+      return;
+    }
+    if (!prevOpen) {
+      if (tab === 'quotas') setModelsSubTab('quotas');
+      else if (tab === 'models') setModelsSubTab('channels');
+    }
+  }, [open, tab]);
 
   useEffect(() => {
     if (tab === 'quotas') {
@@ -135,6 +202,15 @@ export function SettingsModal({
     }
   }, [tab]);
 
+  // Reset content scroll position whenever switching primary menu, subtab, or reopening modal
+  useEffect(() => {
+    if (!open) return;
+    if (contentRef.current) {
+      contentRef.current.scrollTop = 0;
+    }
+  }, [open, activePrimaryMenu, modelsSubTab]);
+
+  // Touch scroll guard (order inner vertical scroll regions before `.v3-settings-content`)
   useEffect(() => {
     if (!open) return;
     const cleanups: Array<() => void> = [];
@@ -142,47 +218,122 @@ export function SettingsModal({
     if (cardRef.current) {
       cleanups.push(
         attachTouchScrollGuard(cardRef.current, {
-          verticalScrollSelectors: ['.v3-settings-content'],
-          horizontalScrollSelectors: ['.v3-settings-nav', '.cc-settings-subtabs'],
+          verticalScrollSelectors: [
+            '.v3-channel-discovered-chips',
+            '.v3-channel-probe-error',
+            '.v3-settings-content',
+          ],
+          horizontalScrollSelectors: isMobileTouch ? [] : ['.v3-settings-nav', '.cc-settings-subtabs'],
         }),
       );
     }
     return () => {
       for (const fn of cleanups) fn();
     };
-  }, [open]);
+  }, [open, isMobileTouch]);
+
+  // Focus management (capture opener, initial focus inside card, Tab trap yielding to nested modals, restore on close)
+  // + IME-guarded Escape ownership
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
 
   useEffect(() => {
     if (!open) return;
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusRaf = window.requestAnimationFrame(() => {
+      const activeNav = cardRef.current?.querySelector<HTMLElement>('.cc-settings-nav-item.active');
+      if (activeNav) activeNav.focus();
+      else cardRef.current?.focus();
+    });
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (document.querySelectorAll('.v3-modal-backdrop').length > 1) return;
-      e.preventDefault();
-      onClose();
+      if (e.isComposing || e.keyCode === 229) return;
+      // Yield to any higher-priority nested modal/popover (ConfirmModal, QuotaInfoPopover, StudioSelect, Channel form)
+      const hasHigherOverlay = Boolean(
+        document.querySelector(
+          '.v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v4-quota-info-popover, .cc-studio-select-menu',
+        ),
+      );
+      if (hasHigherOverlay) return;
+
+      if (e.key === 'Escape') {
+        if (document.querySelectorAll('.v3-modal-backdrop').length > 1) return;
+        e.preventDefault();
+        e.stopPropagation();
+        requestCloseRef.current();
+        return;
+      }
+
+      if (e.key === 'Tab' && cardRef.current) {
+        const focusables = Array.from(
+          cardRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null || el.getClientRects().length > 0);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          cardRef.current.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (!active || !cardRef.current.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+    return () => {
+      window.cancelAnimationFrame(focusRaf);
+      window.removeEventListener('keydown', onKey);
+      if (prevFocused && prevFocused.isConnected) {
+        prevFocused.focus();
+      }
+    };
+  }, [open]);
 
-  const realProjects = projects.filter((p) => !isScratchChatProject(p));
+  const realProjects = useMemo(
+    () => projects.filter((p) => !isScratchChatProject(p)),
+    [projects],
+  );
+  const realProjectIdsKey = useMemo(
+    () => realProjects.map((p) => p.id).join(','),
+    [realProjects],
+  );
 
   useEffect(() => {
     if (!open || activePrimaryMenu !== 'hosts') return;
     const pid = wtProjId && realProjects.some((p) => p.id === wtProjId) ? wtProjId : (realProjects[0]?.id ?? '');
-    if (pid !== wtProjId) setWtProjId(pid);
+    if (pid !== wtProjId) {
+      setWtProjId(pid);
+      return;
+    }
     if (!pid) {
       setWtConfig(null);
+      setWtError(null);
       return;
     }
     let cancelled = false;
     setWtBusy(true);
+    setWtError(null);
     projectsApi
       .inspectWorktreeConfig(pid)
       .then((res) => {
         if (!cancelled) setWtConfig(res);
       })
-      .catch(() => {
-        if (!cancelled) setWtConfig(null);
+      .catch((err) => {
+        if (!cancelled) {
+          setWtConfig(null);
+          setWtError(err instanceof Error ? err.message : '探测 Worktree 配置失败（请确认宿主机在线）');
+        }
       })
       .finally(() => {
         if (!cancelled) setWtBusy(false);
@@ -190,7 +341,7 @@ export function SettingsModal({
     return () => {
       cancelled = true;
     };
-  }, [open, activePrimaryMenu, wtProjId, projects]);
+  }, [open, activePrimaryMenu, wtProjId, realProjectIdsKey, wtReloadSeq]);
 
   const hasPendingWorktreeApproval = Boolean(
     wtConfig && (wtConfig.setupCommands?.length ?? 0) > 0 && !wtConfig.setupApproved,
@@ -234,15 +385,16 @@ export function SettingsModal({
             ? `${enabledChannelCount} 启用`
             : null,
       badgeTone: quotaWarnCount > 0 ? 'warn' : 'neutral',
-      onSelect: () => {
-        if (quotaWarnCount > 0) {
-          setModelsSubTab('quotas');
-          onTabChange('quotas');
-        } else {
-          setModelsSubTab('channels');
-          onTabChange('models');
-        }
-      },
+      onSelect: () =>
+        requestActionWithDirtyGuard(() => {
+          if (quotaWarnCount > 0) {
+            setModelsSubTab('quotas');
+            onTabChange('quotas');
+          } else {
+            setModelsSubTab('channels');
+            onTabChange('models');
+          }
+        }),
     },
     {
       key: 'hosts',
@@ -251,23 +403,48 @@ export function SettingsModal({
       icon: <ServerIcon size={15} />,
       badge: `${onlineHostCount}/${activeHosts.length}`,
       badgeTone: 'neutral',
-      onSelect: () => onTabChange('hosts'),
+      onSelect: () => requestActionWithDirtyGuard(() => onTabChange('hosts')),
     },
     {
       key: 'appearance',
       label: '外观与偏好',
       sub: '主题风格、明暗与快捷键',
       icon: <ContrastIcon size={15} />,
-      onSelect: () => onTabChange('appearance'),
+      onSelect: () => requestActionWithDirtyGuard(() => onTabChange('appearance')),
     },
     {
       key: 'security',
       label: '安全与审计',
       sub: 'Passkey 凭证、审计与登出',
       icon: <ShieldIcon size={15} />,
-      onSelect: () => onTabChange('security'),
+      onSelect: () => requestActionWithDirtyGuard(() => onTabChange('security')),
     },
   ];
+
+  const handleRovingNavKeyDown = (
+    e: React.KeyboardEvent<HTMLElement>,
+    container: HTMLElement | null,
+    selector: string,
+    orientation: 'vertical' | 'horizontal',
+  ) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const prevKey = orientation === 'vertical' ? 'ArrowUp' : 'ArrowLeft';
+    const nextKey = orientation === 'vertical' ? 'ArrowDown' : 'ArrowRight';
+    if (e.key !== prevKey && e.key !== nextKey && e.key !== 'Home' && e.key !== 'End') return;
+    const buttons = container ? Array.from(container.querySelectorAll<HTMLButtonElement>(selector)) : [];
+    if (buttons.length === 0) return;
+    const curIdx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (curIdx < 0) return;
+    e.preventDefault();
+    const nextIdx =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? buttons.length - 1
+          : (curIdx + (e.key === nextKey ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[nextIdx]?.focus();
+    buttons[nextIdx]?.click();
+  };
 
   return (
     <div
@@ -277,10 +454,10 @@ export function SettingsModal({
       aria-label="设置与宿主机控制"
       className="v3-modal-backdrop"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) requestClose();
       }}
     >
-      <div ref={cardRef} className="v3-modal-card wide">
+      <div ref={cardRef} tabIndex={-1} className="v3-modal-card wide">
         <div className="v3-modal-head">
           <strong style={{ fontSize: 14, color: 'var(--ink)' }}>设置中心</strong>
           <button
@@ -288,14 +465,26 @@ export function SettingsModal({
             className="v3-modal-close-btn"
             title="关闭 (Esc)"
             aria-label="关闭"
-            onClick={onClose}
+            onClick={requestClose}
           >
             <CloseIcon size={15} />
           </button>
         </div>
 
         <div className="v3-settings-layout">
-          <nav className="v3-settings-nav cc-settings-nav" aria-label="设置分组">
+          <nav
+            ref={navRef}
+            className="v3-settings-nav cc-settings-nav"
+            aria-label="设置分组"
+            onKeyDown={(e) =>
+              handleRovingNavKeyDown(
+                e,
+                navRef.current,
+                '.cc-settings-nav-item',
+                isMobileTouch ? 'horizontal' : 'vertical',
+              )
+            }
+          >
             {navItems.map((item) => {
               const isActive = activePrimaryMenu === item.key;
               return (
@@ -327,7 +516,7 @@ export function SettingsModal({
             })}
           </nav>
 
-          <div className="v3-settings-content">
+          <div ref={contentRef} className="v3-settings-content">
             <ErrorBoundary resetKey={activePrimaryMenu} scopeLabel="设置面板">
               {activePrimaryMenu === 'hosts' && (
                 <>
@@ -350,7 +539,7 @@ export function SettingsModal({
                       />
                       <span className="cc-ws-live-text mono">
                         WS {PHASE_LABEL[wsSnapshot.phase]}
-                        {wsSnapshot.rttMs !== null ? ` · ${wsSnapshot.rttMs}ms` : ''}
+                        {wsSnapshot.rttMs != null ? ` · ${wsSnapshot.rttMs}ms` : ''}
                       </span>
                       <div className="cc-ws-live-actions">
                         <Button type="button" size="sm" onClick={onProbeWs}>
@@ -369,6 +558,8 @@ export function SettingsModal({
                     section="hosts"
                     onRefreshHosts={onRefreshHosts}
                     onUserUpdated={onUserUpdated}
+                    onDirtyChange={setPageDirty}
+                    onToast={onToast}
                   />
 
                   <div className="cc-settings-disclosure">
@@ -501,30 +692,60 @@ export function SettingsModal({
                                           type="button"
                                           size="sm"
                                           variant="primary"
+                                          disabled={wtApproving}
                                           onClick={async () => {
+                                            setWtApproving(true);
+                                            setWtMsg(null);
                                             try {
                                               const updated = await projectsApi.approveWorktreeSetup(
                                                 wtProjId,
                                                 wtConfig.setupHash!,
                                               );
                                               setWtConfig(updated);
-                                              setWtMsg(
-                                                '已记录该 SHA-256 哈希审批，后续新建 Worktree 将自动执行',
-                                              );
+                                              const okText =
+                                                '已记录该 SHA-256 哈希审批，后续新建 Worktree 将自动执行';
+                                              setWtMsg({ tone: 'green', text: okText });
+                                              onToast?.('已批准该 Worktree Setup 脚本哈希');
                                             } catch (err) {
-                                              setWtMsg(err instanceof Error ? err.message : '审批失败');
+                                              setWtMsg({
+                                                tone: 'error',
+                                                text: err instanceof Error ? err.message : '审批失败',
+                                              });
+                                            } finally {
+                                              setWtApproving(false);
                                             }
                                           }}
                                         >
-                                          批准此脚本哈希
+                                          {wtApproving ? '审批中…' : '批准此脚本哈希'}
                                         </Button>
                                       )}
                                     </div>
                                   </div>
                                 )}
                                 {wtMsg && (
-                                  <div style={{ fontSize: 11.5, color: 'var(--green)' }}>{wtMsg}</div>
+                                  <div
+                                    role={wtMsg.tone === 'error' ? 'alert' : 'status'}
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: wtMsg.tone === 'error' ? 'var(--red)' : 'var(--green)',
+                                    }}
+                                  >
+                                    {wtMsg.text}
+                                  </div>
                                 )}
+                              </div>
+                            ) : wtError ? (
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, width: '100%', flexWrap: 'wrap' }}>
+                                <span style={{ fontSize: 12, color: 'var(--red)' }} role="alert">
+                                  {wtError}
+                                </span>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  onClick={() => setWtReloadSeq((n) => n + 1)}
+                                >
+                                  重试探测
+                                </Button>
                               </div>
                             ) : (
                               <span style={{ fontSize: 12, color: 'var(--quiet)' }}>暂无配置数据</span>
@@ -548,31 +769,45 @@ export function SettingsModal({
                     </div>
                   </div>
 
-                  <div className="cc-settings-subtabs" role="tablist" aria-label="模型与配额子页面">
+                  <div
+                    ref={subtabsRef}
+                    className="cc-settings-subtabs"
+                    role="tablist"
+                    aria-label="模型与配额子页面"
+                    onKeyDown={(e) =>
+                      handleRovingNavKeyDown(e, subtabsRef.current, '.cc-settings-subtab', 'horizontal')
+                    }
+                  >
                     <button
                       type="button"
                       role="tab"
+                      tabIndex={modelsSubTab === 'channels' ? 0 : -1}
                       aria-selected={modelsSubTab === 'channels'}
                       className={`cc-settings-subtab ${modelsSubTab === 'channels' ? 'active' : ''}`}
-                      onClick={() => {
-                        setModelsSubTab('channels');
-                        if (tab !== 'models') onTabChange('models');
-                      }}
+                      onClick={() =>
+                        requestActionWithDirtyGuard(() => {
+                          setModelsSubTab('channels');
+                          if (tab !== 'models') onTabChange('models');
+                        })
+                      }
                     >
-                      <span>自定义渠道</span>
+                      <span className="cc-settings-subtab-label">自定义渠道</span>
                       <span className="cc-settings-subtab-count mono">{modelChannels.length}</span>
                     </button>
                     <button
                       type="button"
                       role="tab"
+                      tabIndex={modelsSubTab === 'quotas' ? 0 : -1}
                       aria-selected={modelsSubTab === 'quotas'}
                       className={`cc-settings-subtab ${modelsSubTab === 'quotas' ? 'active' : ''}`}
-                      onClick={() => {
-                        setModelsSubTab('quotas');
-                        if (tab !== 'quotas') onTabChange('quotas');
-                      }}
+                      onClick={() =>
+                        requestActionWithDirtyGuard(() => {
+                          setModelsSubTab('quotas');
+                          if (tab !== 'quotas') onTabChange('quotas');
+                        })
+                      }
                     >
-                      <span>实时额度与切换</span>
+                      <span className="cc-settings-subtab-label">实时额度与切换</span>
                       {quotaWarnCount > 0 && (
                         <span className="cc-settings-nav-badge is-warn mono">{quotaWarnCount}</span>
                       )}
@@ -580,14 +815,17 @@ export function SettingsModal({
                     <button
                       type="button"
                       role="tab"
+                      tabIndex={modelsSubTab === 'catalogs' ? 0 : -1}
                       aria-selected={modelsSubTab === 'catalogs'}
                       className={`cc-settings-subtab ${modelsSubTab === 'catalogs' ? 'active' : ''}`}
-                      onClick={() => {
-                        setModelsSubTab('catalogs');
-                        if (tab !== 'models') onTabChange('models');
-                      }}
+                      onClick={() =>
+                        requestActionWithDirtyGuard(() => {
+                          setModelsSubTab('catalogs');
+                          if (tab !== 'models') onTabChange('models');
+                        })
+                      }
                     >
-                      <span>主机模型目录</span>
+                      <span className="cc-settings-subtab-label">主机模型目录</span>
                       <span className="cc-settings-subtab-count mono">{modelCatalogs.length}</span>
                     </button>
                   </div>
@@ -597,6 +835,8 @@ export function SettingsModal({
                       hosts={hosts}
                       channels={modelChannels}
                       onChanged={() => onRefreshChannels?.()}
+                      onDirtyChange={setChannelDirty}
+                      onToast={onToast}
                     />
                   )}
 
@@ -607,6 +847,8 @@ export function SettingsModal({
                       liveQuotas={quotas}
                       modelChannels={modelChannels}
                       modelCatalogs={modelCatalogs}
+                      onNavigateHosts={() => requestActionWithDirtyGuard(() => onTabChange('hosts'))}
+                      onToast={onToast}
                     />
                   )}
 
@@ -614,14 +856,17 @@ export function SettingsModal({
                     <div style={{ display: 'grid', gap: 10 }}>
                       <div className="cc-embedded-action-bar">
                         <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                          来自各在线宿主机的实时可用模型目录（共 {modelCatalogs.length} 条快照）
+                          {onlineHostCount === 0
+                            ? '当前无在线宿主机，重连后可刷新实时模型目录'
+                            : `来自各在线宿主机的实时可用模型目录（共 ${modelCatalogs.length} 条快照）`}
                         </span>
                         <Button
                           type="button"
                           size="sm"
-                          disabled={modelsRefreshing}
+                          disabled={modelsRefreshing || onlineHostCount === 0}
                           onClick={() => void onRefreshModels()}
                         >
+                          <RefreshIcon size={12} className={modelsRefreshing ? 'v3-spin-icon' : ''} />{' '}
                           {modelsRefreshing ? '刷新中…' : '刷新全部主机模型'}
                         </Button>
                       </div>
@@ -633,20 +878,38 @@ export function SettingsModal({
                         ) : (
                           modelCatalogs.map((cat) => {
                             const key = `${cat.hostId}:${cat.harness}`;
-                            const hostName = hosts.find((h) => h.id === cat.hostId)?.name ?? cat.hostId;
+                            const hostObj = hosts.find((h) => h.id === cat.hostId);
+                            const hostName = hostObj?.name ?? cat.hostId;
                             const isExpanded = Boolean(expandedCatalogKeys[key]);
                             const visibleModels = isExpanded ? cat.models : cat.models.slice(0, 14);
                             const remainingCount = cat.models.length - visibleModels.length;
+                            const updatedTime = formatCatalogUpdatedAt(cat.updatedAt);
                             return (
                               <div key={key} className="v3-settings-row cc-catalog-row">
                                 <div style={{ minWidth: 0, flex: 1 }}>
                                   <div className="cc-catalog-row-head">
-                                    <strong style={{ color: 'var(--ink)', fontSize: 13 }}>
-                                      {cat.harness.toUpperCase()} · <span className="mono">{hostName}</span>
-                                    </strong>
-                                    <span className="v3-origin-tag">
-                                      {cat.source || (cat.models.length > 0 ? 'live' : 'empty')}
-                                    </span>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                                      <strong style={{ color: 'var(--ink)', fontSize: 13 }}>
+                                        {cat.harness.toUpperCase()} · <span className="mono">{hostName}</span>
+                                      </strong>
+                                      <span className="v3-origin-tag">
+                                        {cat.source || (cat.models.length > 0 ? 'live' : 'empty')}
+                                      </span>
+                                      {updatedTime && (
+                                        <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                                          {updatedTime} 更新
+                                        </span>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="cc-mini-btn"
+                                      disabled={modelsRefreshing || (hostObj ? !hostObj.online : false)}
+                                      title={`单独刷新 ${hostName} 的 ${cat.harness} 模型目录`}
+                                      onClick={() => void onRefreshModels(cat.hostId, cat.harness)}
+                                    >
+                                      <RefreshIcon size={11} className={modelsRefreshing ? 'v3-spin-icon' : ''} /> 刷新
+                                    </button>
                                   </div>
                                   {cat.models.length > 0 ? (
                                     <div className="cc-catalog-model-pills">
@@ -659,6 +922,7 @@ export function SettingsModal({
                                         <button
                                           type="button"
                                           className="cc-catalog-more-btn"
+                                          aria-expanded={isExpanded}
                                           onClick={() =>
                                             setExpandedCatalogKeys((prev) => ({
                                               ...prev,
@@ -704,6 +968,7 @@ export function SettingsModal({
                     onRefreshHosts={onRefreshHosts}
                     onUserUpdated={onUserUpdated}
                     onLogout={onLogout}
+                    onToast={onToast}
                   />
                 </>
               )}
@@ -725,7 +990,15 @@ export function SettingsModal({
                       <div>
                         <div className="v3-settings-group-title">视觉主题与明暗模式</div>
                         <div className="v3-settings-group">
-                          <div className="v6-theme-grid" role="radiogroup" aria-label="选择视觉主题风格">
+                          <div
+                            ref={themeGridRef}
+                            className="v6-theme-grid"
+                            role="radiogroup"
+                            aria-label="选择视觉主题风格"
+                            onKeyDown={(e) =>
+                              handleRovingNavKeyDown(e, themeGridRef.current, '.v6-theme-card', 'horizontal')
+                            }
+                          >
                             {THEME_PRESETS.map((preset) => {
                               const isActive = preset.id === themePreset;
                               return (
@@ -733,6 +1006,7 @@ export function SettingsModal({
                                   key={preset.id}
                                   type="button"
                                   role="radio"
+                                  tabIndex={isActive ? 0 : -1}
                                   aria-checked={isActive}
                                   className={`v6-theme-card ${isActive ? 'active' : ''}`}
                                   onClick={() => onSelectThemePreset?.(preset.id)}
@@ -815,7 +1089,7 @@ export function SettingsModal({
                                 <strong>{sc.title}</strong>
                                 <span>{sc.desc}</span>
                               </div>
-                              <span className="v3-kbd">{sc.kbd}</span>
+                              <span className="v3-kbd">{formatShortcutForOs(sc.kbd, appleOs)}</span>
                             </div>
                           ))}
                         </div>
@@ -854,6 +1128,27 @@ export function SettingsModal({
           </div>
         </div>
       </div>
+
+      <ConfirmModal
+        open={Boolean(pendingLeaveAction)}
+        title="放弃当前未保存的设置？"
+        description={
+          channelDirty
+            ? '自定义模型渠道表单中有未保存的编辑内容，离开后将丢失这些修改。'
+            : '当前页面有尚未保存的偏好设置或活跃中的一次性配对码，确定离开吗？'
+        }
+        confirmLabel="放弃并离开"
+        cancelLabel="留在此页"
+        danger={false}
+        onCancel={() => setPendingLeaveAction(null)}
+        onConfirm={() => {
+          const act = pendingLeaveAction;
+          setPendingLeaveAction(null);
+          setPageDirty(false);
+          setChannelDirty(false);
+          act?.();
+        }}
+      />
     </div>
   );
 }

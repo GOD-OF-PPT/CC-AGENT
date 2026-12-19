@@ -12,50 +12,93 @@ export interface ActiveComposerTrigger {
 }
 
 /**
- * Inspect only `text.slice(0, caret)` to detect an active inline trigger token:
- * - `@` and `$` must appear at index 0 or immediately after whitespace (`\s`),
- *   followed by zero or more non-whitespace, non-backtick characters up to `caret`.
- * - `/` must appear at the start of a line (index 0 or immediately after `\n`),
- *   followed by zero or more non-whitespace characters up to `caret`.
+ * Inspect `text` around `caret` to detect an active inline trigger token:
+ * - `@` (or `＠`) and `$` (or `￥`) may appear at index 0, after whitespace, or after CJK /
+ *   punctuation boundaries (anything other than `[A-Za-z0-9._+-]`, so emails like
+ *   `dev@example.com` stay excluded while `请看@src` works).
+ * - `$` / `￥` followed purely by numbers (e.g. `$100`, `￥50.00`) is ignored as currency.
+ * - `/` (or `／`) must appear at the start of a line (index 0 or immediately after `\n`)
+ *   and must not contain another `/` (so Unix paths like `/Users/foo/bar` are ignored).
+ * - `end` extends through any trailing non-whitespace characters of the same token so
+ *   selecting an item with the cursor mid-token replaces the whole token cleanly.
  */
 export function detectTriggerAtCaret(text: string, caret: number): ActiveComposerTrigger | null {
   const clampedCaret = Math.max(0, Math.min(caret, text.length));
   const prefix = text.slice(0, clampedCaret);
 
-  // Find the last whitespace/newline boundary before caret
-  let tokenStart = clampedCaret;
-  while (tokenStart > 0 && !/\s/.test(prefix[tokenStart - 1]!)) {
-    tokenStart -= 1;
+  // Scan back to the nearest whitespace/newline boundary
+  let wsStart = clampedCaret;
+  while (wsStart > 0 && !/\s/.test(prefix[wsStart - 1]!)) {
+    wsStart -= 1;
   }
 
-  if (tokenStart >= clampedCaret) {
+  if (wsStart >= clampedCaret) {
     return null;
   }
 
-  const rawCh = prefix[tokenStart];
-  const ch = rawCh === '＠' ? '@' : rawCh === '￥' ? '$' : rawCh === '／' ? '/' : rawCh;
+  const normalizeTrigger = (raw: string | undefined): ComposerTriggerKind | null => {
+    if (raw === '@' || raw === '＠') return '@';
+    if (raw === '$' || raw === '￥') return '$';
+    if (raw === '/' || raw === '／') return '/';
+    return null;
+  };
+
+  // First check start of whitespace-delimited token (handles `/`, `@`, `$` at BOL or after space)
+  let tokenStart = wsStart;
+  let ch = normalizeTrigger(prefix[tokenStart]);
+
+  // If the token starts with CJK / punctuation before `@` or `$` (e.g. `请看@src`, `（@foo`, `用$tdd`),
+  // find the last `@`/`$` inside [wsStart, clampedCaret) preceded by a non-identifier char.
+  if (ch !== '@' && ch !== '$' && ch !== '/') {
+    let foundIdx = -1;
+    let foundTrigger: ComposerTriggerKind | null = null;
+    for (let i = clampedCaret - 1; i > wsStart; i--) {
+      const candidate = normalizeTrigger(prefix[i]);
+      if (candidate === '@' || candidate === '$') {
+        const prev = prefix[i - 1]!;
+        if (!/[A-Za-z0-9._+-]/.test(prev)) {
+          foundIdx = i;
+          foundTrigger = candidate;
+          break;
+        }
+      }
+    }
+    if (foundIdx < 0 || !foundTrigger) {
+      return null;
+    }
+    tokenStart = foundIdx;
+    ch = foundTrigger;
+  }
+
   const query = prefix.slice(tokenStart + 1, clampedCaret);
+
+  // Extend end across any remaining non-whitespace characters of the same token (mid-token edit)
+  let tokenEnd = clampedCaret;
+  while (tokenEnd < text.length && !/[\s`]/.test(text[tokenEnd]!)) {
+    tokenEnd += 1;
+  }
 
   if (ch === '@' || ch === '$') {
     // Disallow backticks inside trigger token (e.g. inline code)
     if (query.includes('`')) return null;
-    // Preceding character is guaranteed absent or whitespace by loop above
+    // Ignore currency amounts like `$100` or `￥50.5`
+    if (ch === '$' && /^\d+(?:\.\d+)?$/.test(query)) return null;
     return {
       trigger: ch,
       query,
       start: tokenStart,
-      end: clampedCaret,
+      end: tokenEnd,
     };
   }
 
   if (ch === '/') {
-    // `/` is only valid at start of text or immediately after a newline (and not part of Unix path like /etc/hosts mid-line)
-    if (tokenStart === 0 || prefix[tokenStart - 1] === '\n') {
+    // `/` is only valid at start of text or immediately after a newline, and not Unix paths (`/usr/bin`)
+    if ((tokenStart === 0 || prefix[tokenStart - 1] === '\n') && !query.includes('/')) {
       return {
         trigger: '/',
         query,
         start: tokenStart,
-        end: clampedCaret,
+        end: tokenEnd,
       };
     }
   }

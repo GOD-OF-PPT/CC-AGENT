@@ -332,10 +332,12 @@ export function QuestionCard({
 
   const [submitted, setSubmitted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [receiptOpen, setReceiptOpen] = useState(false);
   const [localResolvedByIdx, setLocalResolvedByIdx] = useState<Record<number, string>>({});
   const advanceTimerRef = useRef<number | null>(null);
   const freeInputRef = useRef<HTMLInputElement | null>(null);
+  const stepperRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     return () => {
@@ -344,6 +346,14 @@ export function QuestionCard({
       }
     };
   }, []);
+
+  // Keep active step pill scrolled into view on mobile horizontal stepper
+  useEffect(() => {
+    if (!isStepped || !stepperRef.current) return;
+    stepperRef.current
+      .querySelector<HTMLElement>('.v3-q-step-pill.is-current')
+      ?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+  }, [isStepped, activeQ]);
 
   // Auto-focus free-text-only input on fine-pointer desktops when docked
   useEffect(() => {
@@ -475,6 +485,10 @@ export function QuestionCard({
   }
 
   function setActiveQ(nextIdx: number) {
+    if (advanceTimerRef.current !== null) {
+      window.clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = null;
+    }
     const clamped = Math.max(0, Math.min(nextIdx, Math.max(0, questions.length - 1)));
     updateDraft((prev) => ({ ...prev, activeQ: clamped }));
   }
@@ -522,12 +536,18 @@ export function QuestionCard({
   }
 
   function applyRecommendedOptions() {
+    setSubmitError(null);
     updateDraft((prev) => {
-      const next = { ...prev.selectedByIdx };
+      const nextSel = { ...prev.selectedByIdx };
+      const nextCustom = { ...prev.customByIdx };
       for (const [qiStr, label] of Object.entries(recommendedByIdx)) {
-        next[Number(qiStr)] = [label];
+        const qi = Number(qiStr);
+        nextSel[qi] = [label];
+        if (!questions[qi]?.multiSelect) {
+          nextCustom[qi] = '';
+        }
       }
-      return { ...prev, selectedByIdx: next };
+      return { ...prev, selectedByIdx: nextSel, customByIdx: nextCustom };
     });
   }
 
@@ -578,6 +598,7 @@ export function QuestionCard({
     if (!canSubmit || !hasAnyAnswer || submitting) return;
     const payload = buildAnswerPayload();
     setSubmitting(true);
+    setSubmitError(null);
     try {
       if (onSubmitStructured) {
         await onSubmitStructured(payload, payload.summary);
@@ -592,6 +613,8 @@ export function QuestionCard({
       });
       setLocalResolvedByIdx(nextLocal);
       setSubmitted(true);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : '提交回答失败，请重试');
     } finally {
       setSubmitting(false);
     }
@@ -600,9 +623,12 @@ export function QuestionCard({
   async function handleSkip() {
     if (!onSkip || submitting) return;
     setSubmitting(true);
+    setSubmitError(null);
     try {
       await onSkip();
       setSubmitted(true);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : '跳过提问失败，请重试');
     } finally {
       setSubmitting(false);
     }
@@ -697,7 +723,7 @@ export function QuestionCard({
       {bannerNotice && <div className="v3-q-banner-notice">{bannerNotice}</div>}
 
       {isStepped && questions.length > 1 && (
-        <div className="v3-q-stepper" role="tablist" aria-label="问题步骤">
+        <div ref={stepperRef} className="v3-q-stepper" role="tablist" aria-label="问题步骤">
           {questions.map((q, qi) => {
             const done =
               (selectedByIdx[qi] ?? []).length > 0 || (customByIdx[qi] ?? '').trim().length > 0;
@@ -774,7 +800,17 @@ export function QuestionCard({
                           type={isMulti ? 'checkbox' : 'radio'}
                           name={`q-${variant}-${qi}`}
                           checked={checked}
-                          onChange={() => toggleOption(qi, opt.label, isMulti)}
+                          onClick={(e) => {
+                            if (!isMulti && checked) {
+                              e.preventDefault();
+                              setSubmitError(null);
+                              toggleOption(qi, opt.label, false);
+                            }
+                          }}
+                          onChange={() => {
+                            setSubmitError(null);
+                            toggleOption(qi, opt.label, isMulti);
+                          }}
                         />
                         <span className="v3-question-opt-num mono">{oi + 1}</span>
                         <span className="v3-question-opt-content">
@@ -806,11 +842,41 @@ export function QuestionCard({
                           : '其他（自定义补充回答）…'
                     }
                     onFocus={() => setActiveQ(qi)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (isStepped && qi < questions.length - 1) {
+                          let nextUnanswered = -1;
+                          for (let i = qi + 1; i < questions.length; i++) {
+                            const hasSel =
+                              (selectedByIdx[i] ?? []).length > 0 ||
+                              (customByIdx[i] ?? '').trim().length > 0;
+                            if (!hasSel) {
+                              nextUnanswered = i;
+                              break;
+                            }
+                          }
+                          if (nextUnanswered >= 0) {
+                            setActiveQ(nextUnanswered);
+                            return;
+                          }
+                        }
+                        if (hasAnyAnswer && canSubmit && !submitting) {
+                          void handleSubmit();
+                        }
+                      }
+                    }}
                     onChange={(e) => {
                       const val = e.target.value;
+                      setSubmitError(null);
                       updateDraft((prev) => ({
                         ...prev,
                         customByIdx: { ...prev.customByIdx, [qi]: val },
+                        ...(!isMulti && val.trim().length > 0
+                          ? { selectedByIdx: { ...prev.selectedByIdx, [qi]: [] } }
+                          : {}),
                       }));
                     }}
                   />
@@ -835,6 +901,12 @@ export function QuestionCard({
           );
         })}
       </div>
+
+      {submitError && (
+        <div className="v3-q-submit-error" role="alert">
+          {submitError}
+        </div>
+      )}
 
       <div className="v3-question-footer">
         <div className="v3-question-footer-left">
@@ -863,7 +935,10 @@ export function QuestionCard({
             </div>
           ) : null}
           <span className="v3-struct-card-meta mono v3-q-progress-meta">
-            {disabledReason || `已答 ${answeredCount}/${questions.length}`}
+            {disabledReason ||
+              (questions.length > 1 && answeredCount > 0 && answeredCount < questions.length
+                ? `已答 ${answeredCount}/${questions.length}（余 ${questions.length - answeredCount} 题未选）`
+                : `已答 ${answeredCount}/${questions.length}`)}
           </span>
         </div>
         <div className="v3-question-footer-right">
@@ -885,7 +960,11 @@ export function QuestionCard({
             disabled={submitting || !hasAnyAnswer || !canSubmit}
             onClick={() => void handleSubmit()}
           >
-            {submitting ? '发送中…' : '提交回答'}
+            {submitting
+              ? '发送中…'
+              : questions.length > 1 && answeredCount > 0 && answeredCount < questions.length
+                ? `提交已答 (${answeredCount}/${questions.length})`
+                : '提交回答'}
           </Button>
         </div>
       </div>

@@ -88,6 +88,10 @@ export function saveThreadTextAndChips(
   }
 }
 
+export function willExceedIdbDraftLimit(attachments: ReadonlyArray<ComposerAttachment>): boolean {
+  return totalBase64Length(attachments) > MAX_IDB_BASE64_CHARS;
+}
+
 async function writeAttachmentsToIdb(
   threadKey: string,
   attachments: ComposerAttachment[],
@@ -98,9 +102,10 @@ async function writeAttachmentsToIdb(
     try {
       const tx = db.transaction(IDB_STORE, 'readwrite');
       const store = tx.objectStore(IDB_STORE);
-      if (attachments.length === 0) {
+      if (attachments.length === 0 || totalBase64Length(attachments) > MAX_IDB_BASE64_CHARS) {
+        // Delete stale persisted record when empty OR exceeding IDB quota (avoids ghost attachments on reload)
         store.delete(threadKey);
-      } else if (totalBase64Length(attachments) <= MAX_IDB_BASE64_CHARS) {
+      } else {
         store.put(attachments, threadKey);
       }
       tx.oncomplete = () => {

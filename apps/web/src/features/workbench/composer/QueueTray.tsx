@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import { useConfirmArm, useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
 import { AlertCircleIcon, CloseIcon, PlayIcon, ZapIcon } from '../../../components/ui/icons';
 import type { ThreadQueueItem } from '../../../lib/api';
 import {
@@ -39,57 +40,72 @@ export function QueueTray({
 }: QueueTrayProps) {
   const [expanded, setExpanded] = useState(false);
   const [editDraft, setEditDraft] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
-  const [confirmClearArm, setConfirmClearArm] = useState(false);
-  const clearConfirmTimerRef = useRef<number | null>(null);
+  const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
+  const clearConfirm = useConfirmArm(3500);
+  const deleteConfirm = useKeyedConfirmArm(3500);
+  const seededEditIdRef = useRef<string | null>(null);
   const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const isTouch = useIsMobileTouch(860);
+  const effectiveThreshold = isTouch ? 1 : COLLAPSE_THRESHOLD;
 
   useEffect(() => {
     if (!listRef.current) return;
     return attachTouchScrollGuard(listRef.current, { allowSelfVerticalScroll: true });
   }, [items.length]);
 
-  useEffect(() => {
-    return () => {
-      if (clearConfirmTimerRef.current !== null) {
-        window.clearTimeout(clearConfirmTimerRef.current);
-      }
-    };
-  }, []);
-
   const hasPausedQueue = items.some((item) => item.status === 'paused');
 
-  // When editingItemId changes, seed draft from item and auto-expand if hidden
+  // Seed editDraft ONLY when switching into a new editingItemId (never overwrite unsaved edits when
+  // another queue item finishes/enqueues while editing).
   useEffect(() => {
     if (!editingItemId) {
+      seededEditIdRef.current = null;
       setEditDraft('');
+      setEditError(null);
       return;
     }
     const idx = items.findIndex((x) => x.id === editingItemId);
     if (idx === -1) {
+      seededEditIdRef.current = null;
+      setEditError(null);
       onStartEdit(null);
       return;
     }
-    if (idx >= COLLAPSE_THRESHOLD) {
+    if (idx >= effectiveThreshold) {
       setExpanded(true);
     }
-    setEditDraft(items[idx]!.prompt);
-    if (isFinePointerDevice()) {
-      window.setTimeout(() => {
-        const el = editTextareaRef.current;
-        if (el) {
-          el.focus();
-          el.setSelectionRange(el.value.length, el.value.length);
-        }
-      }, 0);
+    if (seededEditIdRef.current !== editingItemId) {
+      seededEditIdRef.current = editingItemId;
+      setEditDraft(items[idx]!.prompt);
+      setEditError(null);
+      if (isFinePointerDevice()) {
+        window.setTimeout(() => {
+          const el = editTextareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(el.value.length, el.value.length);
+            el.scrollIntoView?.({ block: 'nearest' });
+          }
+        }, 0);
+      }
     }
-  }, [editingItemId, items.length]);
+  }, [editingItemId, items, effectiveThreshold, onStartEdit]);
+
+  // Auto-resize inline editor textarea and keep Save/Cancel visible in list
+  useLayoutEffect(() => {
+    const el = editTextareaRef.current;
+    if (!editingItemId || !el) return;
+    el.style.height = 'auto';
+    const nextH = Math.min(160, Math.max(44, el.scrollHeight));
+    el.style.height = `${nextH}px`;
+    el.closest('.v3-queue-row')?.scrollIntoView?.({ block: 'nearest' });
+  }, [editingItemId, editDraft]);
 
   if (items.length === 0) return null;
 
-  const effectiveThreshold = isTouch ? 1 : COLLAPSE_THRESHOLD;
   const hiddenCount = !expanded && items.length > effectiveThreshold ? items.length - effectiveThreshold : 0;
   const visibleItems = hiddenCount > 0 ? items.slice(0, effectiveThreshold) : items;
 
@@ -97,9 +113,13 @@ export function QueueTray({
     const trimmed = editDraft.trim();
     if (!trimmed) return;
     setSavingId(itemId);
+    setEditError(null);
     try {
       await onSaveEdit(itemId, trimmed);
+      seededEditIdRef.current = null;
       onStartEdit(null);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : '保存失败，请重试');
     } finally {
       setSavingId(null);
     }
@@ -143,39 +163,23 @@ export function QueueTray({
           )}
           <button
             type="button"
-            className={`cc-mini-btn ${confirmClearArm ? 'v3-inline-confirm-danger' : ''}`}
+            className={`cc-mini-btn ${clearConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
             disabled={busy}
-            title="清空队列中全部待发指令（双击确认，无需弹窗）"
-            onClick={() => {
-              if (!confirmClearArm) {
-                setConfirmClearArm(true);
-                if (clearConfirmTimerRef.current !== null) {
-                  window.clearTimeout(clearConfirmTimerRef.current);
-                }
-                clearConfirmTimerRef.current = window.setTimeout(() => {
-                  setConfirmClearArm(false);
-                  clearConfirmTimerRef.current = null;
-                }, 3500);
-                return;
-              }
-              if (clearConfirmTimerRef.current !== null) {
-                window.clearTimeout(clearConfirmTimerRef.current);
-                clearConfirmTimerRef.current = null;
-              }
-              setConfirmClearArm(false);
-              void onClearAll();
-            }}
+            title="清空队列中全部待发指令（双击确认，Esc 取消）"
+            onClick={() => clearConfirm.trigger(() => onClearAll())}
           >
-            {confirmClearArm ? `确认清空 (${items.length})？` : '清空队列'}
+            {clearConfirm.armed ? `确认清空 (${items.length})？` : '清空队列'}
           </button>
         </div>
       </div>
 
-      <div ref={listRef} className="v3-queue-list">
+      <div ref={listRef} className={`v3-queue-list ${editingItemId ? 'has-editing' : ''}`}>
         {visibleItems.map((item, idx) => {
           const isEditing = editingItemId === item.id;
+          const isPreviewExpanded = expandedItemId === item.id;
+          const isDeleteArmed = deleteConfirm.armedKey === item.id;
           return (
-            <div key={item.id} className={`v3-queue-row ${isEditing ? 'is-editing' : ''}`}>
+            <div key={item.id} className={`v3-queue-row ${isEditing ? 'is-editing' : ''} ${isPreviewExpanded ? 'is-preview-expanded' : ''}`}>
               <span className="v3-queue-idx mono">#{idx + 1}</span>
               {isEditing ? (
                 <div className="v3-queue-inline-editor">
@@ -184,18 +188,30 @@ export function QueueTray({
                     className="v3-queue-inline-textarea"
                     rows={2}
                     value={editDraft}
-                    onChange={(e) => setEditDraft(e.target.value)}
+                    onChange={(e) => {
+                      setEditDraft(e.target.value);
+                      if (editError) setEditError(null);
+                    }}
                     onKeyDown={(e) => {
                       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                         e.preventDefault();
+                        e.stopPropagation();
                         void commitSave(item.id);
                       } else if (e.key === 'Escape') {
                         e.preventDefault();
+                        e.stopPropagation();
+                        seededEditIdRef.current = null;
+                        setEditError(null);
                         onStartEdit(null);
                       }
                     }}
                   />
+                  {editError && (
+                    <div className="v3-queue-inline-error" role="alert">
+                      {editError}
+                    </div>
+                  )}
                   <div className="v3-queue-inline-editor-actions">
                     <button
                       type="button"
@@ -209,7 +225,11 @@ export function QueueTray({
                       type="button"
                       className="cc-mini-btn"
                       disabled={savingId === item.id}
-                      onClick={() => onStartEdit(null)}
+                      onClick={() => {
+                        seededEditIdRef.current = null;
+                        setEditError(null);
+                        onStartEdit(null);
+                      }}
                     >
                       {isTouch ? '取消' : '取消 (Esc)'}
                     </button>
@@ -217,7 +237,23 @@ export function QueueTray({
                 </div>
               ) : (
                 <>
-                  <span className="v3-queue-text" title={item.prompt}>
+                  <span
+                    className={`v3-queue-text ${isPreviewExpanded ? 'is-expanded' : ''}`}
+                    title={item.prompt}
+                    role={isTouch ? 'button' : undefined}
+                    tabIndex={isTouch ? 0 : undefined}
+                    onClick={() => {
+                      if (isTouch) {
+                        setExpandedItemId((cur) => (cur === item.id ? null : item.id));
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (isTouch && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        setExpandedItemId((cur) => (cur === item.id ? null : item.id));
+                      }
+                    }}
+                  >
                     {item.prompt}
                   </span>
                   {Array.isArray(item.chips) && item.chips.length > 0 && (
@@ -250,11 +286,17 @@ export function QueueTray({
                       disabled={busy}
                       title="行内编辑（不覆盖主输入框草稿，快捷键 ⌥↑）"
                       onClick={() => {
-                        flushSync(() => onStartEdit(item.id));
+                        flushSync(() => {
+                          seededEditIdRef.current = item.id;
+                          setEditDraft(item.prompt);
+                          setEditError(null);
+                          onStartEdit(item.id);
+                        });
                         const el = editTextareaRef.current;
                         if (el) {
                           el.focus();
                           el.setSelectionRange(el.value.length, el.value.length);
+                          el.closest('.v3-queue-row')?.scrollIntoView?.({ block: 'nearest' });
                         }
                       }}
                     >
@@ -271,13 +313,13 @@ export function QueueTray({
                     </button>
                     <button
                       type="button"
-                      className="cc-mini-btn"
+                      className={`cc-mini-btn ${isDeleteArmed ? 'v3-inline-confirm-danger' : ''}`}
                       disabled={busy}
-                      title="移除该排队指令"
-                      aria-label={`移除第 ${idx + 1} 条`}
-                      onClick={() => void onDelete(item.id)}
+                      title={isDeleteArmed ? '再次点击确认移除（Esc 取消）' : '移除该排队指令'}
+                      aria-label={isDeleteArmed ? `确认移除第 ${idx + 1} 条` : `移除第 ${idx + 1} 条`}
+                      onClick={() => deleteConfirm.trigger(item.id, () => onDelete(item.id))}
                     >
-                      <CloseIcon size={11} />
+                      {isDeleteArmed ? '确认删？' : <CloseIcon size={11} />}
                     </button>
                   </div>
                 </>
@@ -287,7 +329,7 @@ export function QueueTray({
         })}
       </div>
 
-      {items.length > COLLAPSE_THRESHOLD && (
+      {items.length > effectiveThreshold && (
         <div className="v3-queue-more-bar">
           <button
             type="button"
