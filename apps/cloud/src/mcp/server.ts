@@ -254,6 +254,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
         targetTaskId: { type: 'string' },
         prompt: { type: 'string' },
         harness: { type: 'string', enum: [...HARNESS_KINDS] },
+        channelId: { type: 'string' },
         model: { type: 'string' },
         effort: { type: 'string' },
         autoAlignHarness: { type: 'boolean' },
@@ -1149,10 +1150,22 @@ export class McpOrchestrationService {
           effectiveTarget = { ...effectiveTarget, permissionLevel: 'full_auto' };
         }
 
+        const explicitChannelId =
+          args.channelId !== undefined
+            ? typeof args.channelId === 'string' && args.channelId.trim()
+              ? args.channelId.trim()
+              : null
+            : undefined;
+
         if (effectiveHarness !== effectiveTarget.harness) {
           const switched = await this.deps.sessionService.switchExecutor(effectiveTarget, this.deps.taskService, {
             targetHarness: effectiveHarness,
-            targetChannelId: alignWithParent ? (parentTask?.channelId ?? null) : null,
+            targetChannelId:
+              explicitChannelId !== undefined
+                ? explicitChannelId
+                : alignWithParent
+                  ? (parentTask?.channelId ?? null)
+                  : null,
             targetModel: desiredModel,
             targetEffort: desiredEffort,
             executionMode: 'execute',
@@ -1170,21 +1183,41 @@ export class McpOrchestrationService {
           };
         }
 
+        const channelChanged =
+          explicitChannelId !== undefined && explicitChannelId !== (effectiveTarget.channelId ?? null);
         if (
           (desiredModel && desiredModel !== effectiveTarget.model) ||
-          (desiredEffort && desiredEffort !== effectiveTarget.effort)
+          (desiredEffort && desiredEffort !== effectiveTarget.effort) ||
+          channelChanged
         ) {
           const nextModel = desiredModel || effectiveTarget.model;
           const nextEffort = desiredEffort || effectiveTarget.effort;
+          const nextChannelId =
+            explicitChannelId !== undefined ? explicitChannelId : effectiveTarget.channelId;
           await db
             .update(tasks)
-            .set({ model: nextModel, effort: nextEffort, updatedAt: new Date() })
+            .set({
+              channelId: nextChannelId,
+              model: nextModel,
+              effort: nextEffort,
+              updatedAt: new Date(),
+            })
             .where(eq(tasks.id, effectiveTarget.id));
-          await this.deps.sessionService.applyLiveSettings(effectiveTarget, {
-            model: desiredModel,
-            effort: desiredEffort,
-          });
-          effectiveTarget = { ...effectiveTarget, model: nextModel, effort: nextEffort };
+          if (
+            (desiredModel && desiredModel !== effectiveTarget.model) ||
+            (desiredEffort && desiredEffort !== effectiveTarget.effort)
+          ) {
+            await this.deps.sessionService.applyLiveSettings(effectiveTarget, {
+              model: desiredModel,
+              effort: desiredEffort,
+            });
+          }
+          effectiveTarget = {
+            ...effectiveTarget,
+            channelId: nextChannelId,
+            model: nextModel,
+            effort: nextEffort,
+          };
         }
 
         if (await this.deps.sessionService.isTaskActivelyBusy(effectiveTarget.id)) {

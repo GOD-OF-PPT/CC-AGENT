@@ -19,6 +19,7 @@ import {
   useBackDismiss,
 } from '../../lib/mobileTouch';
 import { ConfirmModal } from '../ui/ConfirmArm';
+import type { ModelTpsSnapshot } from '../../lib/modelTps';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
 import { ThreadSidebar } from '../../features/workbench/ThreadSidebar';
 import type {
@@ -71,6 +72,7 @@ interface AppShellProps {
   unifiedSessions: UnifiedSessionItem[];
   quotas?: QuotaStateItem[];
   worktreeProgressByTask?: Record<string, WorktreeSetupProgressItem>;
+  sessionTpsByTaskId?: Record<string, ModelTpsSnapshot>;
   pendingApprovalCount: number;
   selectedHostId: string | null;
   selection: WorkbenchSelection;
@@ -115,6 +117,7 @@ export function AppShell({
   unifiedSessions,
   quotas = [],
   worktreeProgressByTask = {},
+  sessionTpsByTaskId,
   pendingApprovalCount,
   selectedHostId,
   selection,
@@ -1163,6 +1166,7 @@ export function AppShell({
           projects={projects}
           unifiedSessions={unifiedSessions}
           worktreeProgressByTask={worktreeProgressByTask}
+          sessionTpsByTaskId={sessionTpsByTaskId}
           selection={selection}
           syncing={syncing}
           onSelectSession={onSelectSession}

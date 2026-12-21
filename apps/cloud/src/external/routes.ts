@@ -3664,11 +3664,12 @@ export class ExternalSessionService {
         if (existingTask.worktreePath) {
           const [writeRes, ledgerRes] = await Promise.all([
             this.hub
-              .requestHost<{ path: string }>(
+              .requestHost<{ path: string; tempPath?: string }>(
                 existingTask.hostId,
                 createWSFrame<WriteHandoffCommand>('git.write_handoff', {
                   worktreePath: existingTask.worktreePath,
                   content: handoff.markdown,
+                  taskId: existingTask.id,
                 }),
               )
               .catch(() => null),
@@ -3684,7 +3685,7 @@ export class ExternalSessionService {
               )
               .catch(() => null),
           ]);
-          wroteHandoffFile = Boolean(writeRes?.path);
+          wroteHandoffFile = Boolean(writeRes?.path || writeRes?.tempPath);
           wroteLedgerFile = Boolean(ledgerRes?.path);
         }
         const readGuide =
@@ -3706,7 +3707,7 @@ export class ExternalSessionService {
           existingBridgeHints.push(`项目规范锚点：${existingRuleFiles.map((r) => `\`${r}\``).join('、')}`);
         }
         const existingBridgeSuffix = existingBridgeHints.length > 0 ? ` ${existingBridgeHints.join('；')}。` : '';
-        const inlineFallback = `${ledger.markdown}\n\n---\n\n${handoff.markdown}`.slice(0, 12_000);
+        const inlineFallback = handoff.markdown.slice(0, 12_000);
         const handoffPrompt = readGuide
           ? followUp
             ? `你正在接手本地会话任务 ${existingTask.id}（由 ${existingTask.harness} 切换至 ${targetHarness}，沿用同一工作目录）。${readGuide}。${existingBridgeSuffix}请直接执行用户的最新指令：\n\n${followUp}`
@@ -4090,11 +4091,12 @@ export class ExternalSessionService {
       };
       const [writeRes, ledgerWriteRes] = await Promise.all([
         this.hub
-          .requestHost<{ path: string }>(
+          .requestHost<{ path: string; tempPath?: string }>(
             ext.hostId,
             createWSFrame<WriteHandoffCommand>('git.write_handoff', {
               worktreePath: targetCwd,
               content: handoff.markdown,
+              taskId,
             }),
           )
           .catch(() => null),
@@ -4110,8 +4112,8 @@ export class ExternalSessionService {
           )
           .catch(() => null),
       ]);
-      const modeHint = `结构化账本 + 动态交接（账本约 ${ledger.estimatedTokens} tokens）`;
-      const wroteHandoff = Boolean(writeRes?.path);
+      const modeHint = `结构化账本 + 权威便携交接（账本约 ${ledger.estimatedTokens} tokens）`;
+      const wroteHandoff = Boolean(writeRes?.path || writeRes?.tempPath);
       const wroteLedger = Boolean(ledgerWriteRes?.path);
       const readGuide =
         wroteLedger && wroteHandoff
@@ -4132,7 +4134,7 @@ export class ExternalSessionService {
         bridgeHints.push(`项目规范锚点：${ruleFilesToAnchor.map((r) => `\`${r}\``).join('、')}`);
       }
       const bridgeSuffix = bridgeHints.length > 0 ? ` ${bridgeHints.join('；')}。` : '';
-      const inlineFallback = `${ledger.markdown}\n\n---\n\n${handoff.markdown}`.slice(0, 12_000);
+      const inlineFallback = handoff.markdown.slice(0, 12_000);
       if (readGuide) {
         if (opts.resumeInterrupted && !followUpPrompt) {
           sessionPrompt = `你正在断点接管本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。${readGuide}。${bridgeSuffix}请先核查「中断现场」涉及的文件是否处于半成品状态，确认无残缺后直接从断点继续推进剩余待办，严禁从头重做已完成项。`;

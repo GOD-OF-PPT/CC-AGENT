@@ -10,7 +10,11 @@ import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { hostEvents } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
-import { DETAIL_RESPONSE_BYTE_LIMIT, WIRE_INLINE_BYTE_LIMIT } from '../src/sessions/wireProjection.js';
+import {
+  coalesceTaskEventsForWire,
+  DETAIL_RESPONSE_BYTE_LIMIT,
+  WIRE_INLINE_BYTE_LIMIT,
+} from '../src/sessions/wireProjection.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
   if (!setCookieHeader) return null;
@@ -425,5 +429,61 @@ describe('M2 v3 Slim Wire Projection, Lazy 256KiB Detail & 100ms CommandOutputHu
       .from(hostEvents)
       .where(eq(hostEvents.taskId, taskId));
     expect(afterRows.length).toBe(beforeCount);
+  });
+
+  it('preserves streamStartedAt, streamFirstTextLen, and streamChunkCount when coalescing streaming runs', () => {
+    const t0 = new Date('2026-12-21T10:00:00.000Z');
+    const t1 = new Date('2026-12-21T10:00:05.000Z');
+    const t2 = new Date('2026-12-21T10:00:06.000Z');
+    const t3 = new Date('2026-12-21T10:00:07.000Z');
+
+    const coalesced = coalesceTaskEventsForWire([
+      {
+        id: 'u1',
+        seq: -1,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payloadJson: { role: 'user', text: 'hello' },
+        createdAt: t0,
+      },
+      {
+        id: 'm1',
+        seq: 1,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payloadJson: { role: 'assistant', delta: true, text: 'First ' },
+        createdAt: t1,
+      },
+      {
+        id: 'm2',
+        seq: 2,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payloadJson: { role: 'assistant', delta: true, text: 'second ' },
+        createdAt: t2,
+      },
+      {
+        id: 'm3',
+        seq: 3,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payloadJson: { role: 'assistant', delta: true, text: 'third' },
+        createdAt: t3,
+      },
+    ]);
+
+    expect(coalesced).toHaveLength(2);
+    const mergedMsg = coalesced[1]!;
+    expect(mergedMsg.id).toBe('m1');
+    expect(mergedMsg.seq).toBe(3);
+    expect(mergedMsg.createdAt).toBe(t3.toISOString());
+    expect(mergedMsg.payload).toMatchObject({
+      role: 'assistant',
+      delta: true,
+      text: 'First second third',
+      streamStartedAt: t1.toISOString(),
+      streamFirstTextLen: 6,
+      streamChunkCount: 3,
+    });
   });
 });

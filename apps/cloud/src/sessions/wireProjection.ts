@@ -418,7 +418,32 @@ export function coalesceTaskEventsForWire<
     ) {
       const prevText = typeof prev!.payload.text === 'string' ? prev!.payload.text : '';
       const nextText = typeof payload.text === 'string' ? payload.text : '';
-      prev!.payload = { ...prev!.payload, text: prevText + nextText };
+      const isDelta = Boolean(payload.delta);
+      const needsParagraphBreak =
+        !isDelta &&
+        prevText.length > 0 &&
+        nextText.length > 0 &&
+        !/\n\s*$/.test(prevText) &&
+        !/^\s*\n/.test(nextText);
+      const streamStartedAt =
+        typeof prev!.payload.streamStartedAt === 'string'
+          ? prev!.payload.streamStartedAt
+          : prev!.createdAt;
+      const streamFirstTextLen =
+        typeof prev!.payload.streamFirstTextLen === 'number'
+          ? prev!.payload.streamFirstTextLen
+          : prevText.length;
+      const streamChunkCount =
+        (typeof prev!.payload.streamChunkCount === 'number'
+          ? prev!.payload.streamChunkCount
+          : 1) + 1;
+      prev!.payload = {
+        ...prev!.payload,
+        text: needsParagraphBreak ? `${prevText}\n\n${nextText}` : prevText + nextText,
+        streamStartedAt,
+        streamFirstTextLen,
+        streamChunkCount,
+      };
       prev!.seq = seq;
       prev!.createdAt = createdAt;
       continue;
@@ -438,7 +463,25 @@ export function coalesceTaskEventsForWire<
     ) {
       const prevText = typeof prev!.payload.text === 'string' ? prev!.payload.text : '';
       const nextText = typeof payload.text === 'string' ? payload.text : '';
-      prev!.payload = { ...prev!.payload, text: prevText + nextText };
+      const streamStartedAt =
+        typeof prev!.payload.streamStartedAt === 'string'
+          ? prev!.payload.streamStartedAt
+          : prev!.createdAt;
+      const streamFirstTextLen =
+        typeof prev!.payload.streamFirstTextLen === 'number'
+          ? prev!.payload.streamFirstTextLen
+          : prevText.length;
+      const streamChunkCount =
+        (typeof prev!.payload.streamChunkCount === 'number'
+          ? prev!.payload.streamChunkCount
+          : 1) + 1;
+      prev!.payload = {
+        ...prev!.payload,
+        text: prevText + nextText,
+        streamStartedAt,
+        streamFirstTextLen,
+        streamChunkCount,
+      };
       prev!.seq = seq;
       prev!.createdAt = createdAt;
       continue;

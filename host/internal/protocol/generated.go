@@ -543,10 +543,11 @@ type WorktreeVerifyCommand struct {
 	TimeoutSeconds int64 `json:"timeoutSeconds,omitempty"`
 }
 
-// WriteHandoffCommand: Write .agents/task/handoff.md into a worktree before cross-executor switch.
+// WriteHandoffCommand: Write portable handoff document to OS temp directory (and optional .agents/task/handoff.md workspace mirror) before cross-executor switch.
 type WriteHandoffCommand struct {
 	WorktreePath string `json:"worktreePath"`
 	Content string `json:"content"`
+	TaskID string `json:"taskId,omitempty"`
 }
 
 // ArtifactReadCommand: Read a shared artifact under .agents/task/ (text or base64 for binary images).
@@ -911,6 +912,8 @@ type SkillCatalogEntry struct {
 	Source string `json:"source"`
 	Harness string `json:"harness,omitempty"`
 	FilePath string `json:"filePath,omitempty"`
+	ArgumentHint string `json:"argumentHint,omitempty"`
+	DisableModelInvocation bool `json:"disableModelInvocation,omitempty"`
 }
 
 // SkillsPollCommand: Request Host to passively discover SKILL.md files and built-in slash commands.
@@ -1138,6 +1141,8 @@ type SkillCapabilityEntry struct {
 	Source string `json:"source"`
 	NativeHarnesses []string `json:"nativeHarnesses"`
 	FilePath string `json:"filePath,omitempty"`
+	ArgumentHint string `json:"argumentHint,omitempty"`
+	DisableModelInvocation bool `json:"disableModelInvocation,omitempty"`
 	Portable bool `json:"portable"`
 }
 

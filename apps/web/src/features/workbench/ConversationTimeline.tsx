@@ -42,6 +42,14 @@ import {
 } from '../../lib/modelCatalog';
 import type { CloudWSClient } from '../../lib/ws';
 import { useIsMobileTouch } from '../../lib/mobileTouch';
+import {
+  estimateTextTokens,
+  extractUsageOutputTokens,
+  formatTpsNumber,
+  mergeTimeIntervals,
+  TPS_MIN_BURST_SPAN_MS,
+  type ModelTpsSnapshot,
+} from '../../lib/modelTps';
 import { useCopyFeedback } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
@@ -78,7 +86,12 @@ import {
   isInnerScrollableHandlingGesture,
   useTimelineFollow,
 } from './timeline/useTimelineFollow';
-import { extractReasoningHeadline, WorkingStatusRow } from './timeline/WorkingStatusRow';
+import {
+  appendReasoningChunk,
+  extractReasoningSummary,
+  normalizeReasoningMarkdown,
+} from './timeline/reasoningFormat';
+import { WorkingStatusRow } from './timeline/WorkingStatusRow';
 
 export type TimelineViewMode = 'showAll' | 'hideSuccessful' | 'hideAll' | 'zen';
 
@@ -120,6 +133,7 @@ export type TimelineBlock =
       phase?: 'commentary' | 'final_answer';
       modelSwitchedFrom?: { harness?: HarnessKind; model?: string };
       turnDuration?: string;
+      turnTps?: string;
       isDelegated?: boolean;
       isSteer?: boolean;
       crossSession?: CrossSessionEventMeta;
@@ -427,6 +441,8 @@ export function buildTimelineBlocks(params: {
   showHistoryDivider?: boolean;
 }): TimelineBlock[] {
   const raw: RawTimelineEntry[] = [];
+  const exactUsageTokensByUserId = new Map<string, number>();
+  const streamDecodeByUserId = new Map<string, { decodeTokens: number; decodeMs: number }>();
 
   const appendExternal = (msgs: ExternalPreviewMessage[], prefix: string) => {
     const extToolIndexByCallId = new Map<string, number>();
@@ -704,11 +720,15 @@ export function buildTimelineBlocks(params: {
     const orderedEvents = sortEventsChronologically(params.liveEvents);
     const toolIndexByCallId = new Map<string, number>();
     const structuredIndexByCallId = new Map<string, number>();
+    let currentTurnUserId = '__pre_user__';
 
     for (const ev of orderedEvents) {
       const p = (ev.payload ?? {}) as Record<string, unknown>;
       if (ev.eventType === 'message') {
         const role = p.role === 'user' ? 'user' : 'assistant';
+        if (role === 'user') {
+          currentTurnUserId = ev.id;
+        }
         let text = String(p.text ?? '');
         if (role === 'user' && text) {
           const parsedReply = parseCodexQuestionReplyDisplay(text);
@@ -796,6 +816,28 @@ export function buildTimelineBlocks(params: {
             text = legacyHandoff.actualUserPrompt;
           }
         }
+        if (role === 'assistant' && text) {
+          const streamStartStr = typeof p.streamStartedAt === 'string' ? p.streamStartedAt : null;
+          const streamStartMs = streamStartStr ? Date.parse(streamStartStr) : Number.NaN;
+          const endMs = ev.createdAt ? Date.parse(ev.createdAt) : Number.NaN;
+          const chunkCount = typeof p.streamChunkCount === 'number' ? p.streamChunkCount : 1;
+          const firstLen = typeof p.streamFirstTextLen === 'number' ? p.streamFirstTextLen : 0;
+          if (chunkCount >= 2 && Number.isFinite(streamStartMs) && Number.isFinite(endMs) && endMs > streamStartMs) {
+            const fullEst = estimateTextTokens(text, params.harness, params.model);
+            const firstEst =
+              firstLen > 0 && firstLen < text.length
+                ? estimateTextTokens(text.slice(0, firstLen), params.harness, params.model)
+                : Math.min(1, fullEst * 0.1);
+            const decTokens = Math.max(0, fullEst - firstEst);
+            if (decTokens > 0) {
+              const prevAcc = streamDecodeByUserId.get(currentTurnUserId) ?? { decodeTokens: 0, decodeMs: 0 };
+              streamDecodeByUserId.set(currentTurnUserId, {
+                decodeTokens: prevAcc.decodeTokens + decTokens,
+                decodeMs: prevAcc.decodeMs + (endMs - streamStartMs),
+              });
+            }
+          }
+        }
         const evAtts = Array.isArray(p.attachments)
           ? (p.attachments as SavedEventAttachment[])
           : undefined;
@@ -831,9 +873,31 @@ export function buildTimelineBlocks(params: {
         }
       } else if (ev.eventType === 'reasoning') {
         const text = String(p.text ?? '');
+        if (text) {
+          const streamStartStr = typeof p.streamStartedAt === 'string' ? p.streamStartedAt : null;
+          const streamStartMs = streamStartStr ? Date.parse(streamStartStr) : Number.NaN;
+          const endMs = ev.createdAt ? Date.parse(ev.createdAt) : Number.NaN;
+          const chunkCount = typeof p.streamChunkCount === 'number' ? p.streamChunkCount : 1;
+          const firstLen = typeof p.streamFirstTextLen === 'number' ? p.streamFirstTextLen : 0;
+          if (chunkCount >= 2 && Number.isFinite(streamStartMs) && Number.isFinite(endMs) && endMs > streamStartMs) {
+            const fullEst = estimateTextTokens(text, params.harness, params.model);
+            const firstEst =
+              firstLen > 0 && firstLen < text.length
+                ? estimateTextTokens(text.slice(0, firstLen), params.harness, params.model)
+                : Math.min(1, fullEst * 0.1);
+            const decTokens = Math.max(0, fullEst - firstEst);
+            if (decTokens > 0) {
+              const prevAcc = streamDecodeByUserId.get(currentTurnUserId) ?? { decodeTokens: 0, decodeMs: 0 };
+              streamDecodeByUserId.set(currentTurnUserId, {
+                decodeTokens: prevAcc.decodeTokens + decTokens,
+                decodeMs: prevAcc.decodeMs + (endMs - streamStartMs),
+              });
+            }
+          }
+        }
         const last = raw[raw.length - 1];
         if (last && last.type === 'tool_raw' && last.item.kind === 'reasoning') {
-          last.item.text += text;
+          last.item.text = appendReasoningChunk(last.item.text, text, Boolean(p.delta));
           if (ev.createdAt) last.item.endTimestamp = ev.createdAt;
         } else {
           raw.push({
@@ -953,6 +1017,7 @@ export function buildTimelineBlocks(params: {
             existing.item.toolMeta = mergedMeta;
             existing.item.text = mergedMeta.summary;
             existing.item.isError = Boolean(mergedMeta.isError);
+            if (ev.createdAt) existing.item.endTimestamp = ev.createdAt;
             if (seqCandidate !== undefined) existing.item.eventSeq = seqCandidate;
             continue;
           }
@@ -1036,6 +1101,16 @@ export function buildTimelineBlocks(params: {
           label,
           timestamp: ev.createdAt,
         });
+      } else if (ev.eventType === 'usage') {
+        const usageInfo = extractUsageOutputTokens(p);
+        if (usageInfo?.turnOutputTokens && usageInfo.turnOutputTokens > 0) {
+          exactUsageTokensByUserId.set(currentTurnUserId, usageInfo.turnOutputTokens);
+        } else if (usageInfo?.lastCallOutputTokens && usageInfo.lastCallOutputTokens > 0) {
+          exactUsageTokensByUserId.set(
+            currentTurnUserId,
+            (exactUsageTokensByUserId.get(currentTurnUserId) ?? 0) + usageInfo.lastCallOutputTokens,
+          );
+        }
       } else if (ev.eventType === 'error') {
         if (p.willRetry === true || p.will_retry === true) {
           continue;
@@ -1162,11 +1237,71 @@ export function buildTimelineBlocks(params: {
       (e): e is Extract<TimelineBlock, { type: 'message' }> =>
         e.type === 'message' && e.role === 'assistant',
     );
+    const computeSliceTurnTps = (targetAsst: Extract<TimelineBlock, { type: 'message' }>): string | undefined => {
+      const turnKey = turnUserMsg?.id ?? '__pre_user__';
+      const exactOut = exactUsageTokensByUserId.get(turnKey);
+      let estOut = 0;
+      for (const m of assistantMsgs) {
+        if (m.text) estOut += estimateTextTokens(m.text, params.harness, params.model);
+      }
+      const toolIntervals: Array<[number, number]> = [];
+      let hadTools = false;
+      for (const item of slice) {
+        if (item.type !== 'tool_raw') continue;
+        if (item.item.kind === 'reasoning') {
+          if (item.item.text) estOut += estimateTextTokens(item.item.text, params.harness, params.model);
+        } else {
+          hadTools = true;
+          if (item.item.timestamp && item.item.endTimestamp) {
+            const ts0 = Date.parse(item.item.timestamp);
+            const ts1 = Date.parse(item.item.endTimestamp);
+            if (Number.isFinite(ts0) && Number.isFinite(ts1) && ts1 > ts0) {
+              toolIntervals.push([ts0, ts1]);
+            }
+          }
+        }
+      }
+
+      // 1. Prefer pure streamed decode spans (`streamStartedAt -> createdAt`, excluding TTFT)
+      const streamDecode = streamDecodeByUserId.get(turnKey);
+      if (streamDecode && streamDecode.decodeMs >= TPS_MIN_BURST_SPAN_MS && streamDecode.decodeTokens > 0) {
+        let rate = streamDecode.decodeTokens / (streamDecode.decodeMs / 1000);
+        if (!hadTools && exactOut && exactOut > 0 && estOut > 0) {
+          const ratio = exactOut / estOut;
+          if (ratio >= 0.45 && ratio <= 2.2) {
+            rate *= ratio;
+          }
+        }
+        if (Number.isFinite(rate) && rate > 0) {
+          return `${formatTpsNumber(rate)} tok/s`;
+        }
+      }
+
+      // 2. Fallback to net E2E throughput (wall minus merged tool intervals) for non-streaming turns
+      const startMs = turnUserMsg?.timestamp ? Date.parse(turnUserMsg.timestamp) : Number.NaN;
+      const endMs = targetAsst.timestamp ? Date.parse(targetAsst.timestamp) : Number.NaN;
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+        return undefined;
+      }
+      const tokens = exactOut && exactOut > 0 ? exactOut : estOut;
+      if (tokens <= 0) return undefined;
+      const wallMs = endMs - startMs;
+      const pausedMs = mergeTimeIntervals(toolIntervals);
+      const netMs = wallMs - pausedMs;
+      const effectiveMs = netMs >= 200 ? netMs : wallMs;
+      if (effectiveMs < 200) return undefined;
+      const rate = tokens / (effectiveMs / 1000);
+      if (!Number.isFinite(rate) || rate <= 0) return undefined;
+      return `${formatTpsNumber(rate)} tok/s`;
+    };
+
     if (assistantMsgs.length === 1) {
       const only = assistantMsgs[0]!;
       only.phase = 'final_answer';
       const dur = formatDurationBetween(turnUserMsg?.timestamp, only.timestamp);
       if (dur) only.turnDuration = dur;
+      const tpsStr = computeSliceTurnTps(only);
+      if (tpsStr) only.turnTps = tpsStr;
     } else if (assistantMsgs.length > 1) {
       for (let ai = 0; ai < assistantMsgs.length - 1; ai++) {
         assistantMsgs[ai]!.phase = 'commentary';
@@ -1175,6 +1310,8 @@ export function buildTimelineBlocks(params: {
       lastAsst.phase = 'final_answer';
       const dur = formatDurationBetween(turnUserMsg?.timestamp, lastAsst.timestamp);
       if (dur) lastAsst.turnDuration = dur;
+      const tpsStr = computeSliceTurnTps(lastAsst);
+      if (tpsStr) lastAsst.turnTps = tpsStr;
     }
 
     for (const asst of assistantMsgs) {
@@ -1344,6 +1481,8 @@ function ToolStepRow({
   const [showSpinner, setShowSpinner] = useState(false);
   const [liveStreamText, setLiveStreamText] = useState('');
   const [liveStreamTruncated, setLiveStreamTruncated] = useState(false);
+  const [reasoningUnbounded, setReasoningUnbounded] = useState(false);
+  const reasoningScrollRef = useRef<HTMLDivElement | null>(null);
   const outputCopy = useCopyFeedback(1500);
   const cmdCopy = useCopyFeedback(1500);
 
@@ -1352,8 +1491,16 @@ function ToolStepRow({
     item.kind === 'reasoning'
       ? formatDurationBetween(item.timestamp, item.endTimestamp)
       : null;
+  const reasoningSummary = useMemo(
+    () => (item.kind === 'reasoning' ? extractReasoningSummary(item.text) : null),
+    [item.kind, item.text],
+  );
   const reasoningHeadline =
-    item.kind === 'reasoning' ? extractReasoningHeadline(item.text) : null;
+    item.kind === 'reasoning' ? (reasoningSummary?.latestHeadline ?? null) : null;
+  const normalizedReasoningText = useMemo(
+    () => (item.kind === 'reasoning' && isExpanded ? normalizeReasoningMarkdown(item.text) : ''),
+    [item.kind, item.text, isExpanded],
+  );
   const summary =
     item.kind === 'reasoning'
       ? reasoningHeadline || '思考过程'
@@ -1416,7 +1563,7 @@ function ToolStepRow({
   const hasBody =
     !isQuietWait &&
     Boolean(
-      item.kind === 'reasoning' ||
+      (item.kind === 'reasoning' && reasoningSummary?.hasContent) ||
         meta?.command ||
         meta?.filePath ||
         meta?.outputPreview ||
@@ -1429,6 +1576,25 @@ function ToolStepRow({
     item.kind === 'reasoning'
       ? item.text
       : lazyDetail?.fullOutput || liveStreamText || meta?.outputPreview || '';
+
+  // Auto-follow bottom of scrollable reasoning body while streaming live (unless user scrolled up)
+  useEffect(() => {
+    if (
+      item.kind !== 'reasoning' ||
+      !isExpanded ||
+      !isLiveTrailing ||
+      !isRunning ||
+      reasoningUnbounded
+    ) {
+      return;
+    }
+    const el = reasoningScrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distFromBottom <= 72) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [item.kind, item.text, isExpanded, isLiveTrailing, isRunning, reasoningUnbounded]);
 
   const inlineDiff = useMemo(
     () =>
@@ -1450,6 +1616,9 @@ function ToolStepRow({
       : reasoningDuration
         ? `已思考 (${reasoningDuration})`
         : '已思考';
+    const steps = reasoningSummary?.steps ?? [];
+    const showScrollToggle =
+      displayedOutput.length > 600 || displayedOutput.split('\n').length > 12;
 
     return (
       <div className="v3-tool-item is-reasoning">
@@ -1462,6 +1631,11 @@ function ToolStepRow({
         >
           <BrainIcon size={13} className="v3-tool-icon" />
           <span className="v3-reasoning-label">{label}</span>
+          {steps.length >= 2 && (
+            <span className="v3-reasoning-step-badge mono" title={`包含 ${steps.length} 个思考阶段`}>
+              {steps.length} 步
+            </span>
+          )}
           {reasoningHeadline && (
             <>
               <span className="v3-reasoning-dot" aria-hidden="true">·</span>
@@ -1470,33 +1644,68 @@ function ToolStepRow({
               </span>
             </>
           )}
-          <ChevronRightIcon size={12} className={`v3-chev-svg ${isExpanded ? 'open' : ''}`} />
+          {hasBody && (
+            <ChevronRightIcon size={12} className={`v3-chev-svg ${isExpanded ? 'open' : ''}`} />
+          )}
         </button>
 
         {isExpanded && displayedOutput && (
           <div className="v3-tool-detail v3-reasoning-detail">
-            <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 4 }}>
-              <button
-                type="button"
-                className={`cc-mini-btn${outputCopy.state === 'ok' ? ' is-ok' : outputCopy.state === 'fail' ? ' is-fail' : ''}`}
-                onClick={() => void outputCopy.copy(displayedOutput)}
-              >
-                {outputCopy.state === 'ok' ? (
-                  <>
-                    <CheckIcon size={11} /> 已复制
-                  </>
-                ) : outputCopy.state === 'fail' ? (
-                  <>
-                    <AlertCircleIcon size={11} /> 复制失败
-                  </>
-                ) : (
-                  <>
-                    <CopyIcon size={11} /> 复制思考
-                  </>
+            <div className="v3-reasoning-toolbar">
+              {steps.length >= 2 ? (
+                <div className="v3-reasoning-steps-flow" aria-label="思考阶段概览">
+                  {steps.map((st, idx) => (
+                    <span key={`${idx}-${st}`} className="v3-reasoning-step-chip" title={st}>
+                      <span className="v3-reasoning-step-idx mono">{idx + 1}.</span>
+                      <span className="v3-reasoning-step-txt">{st}</span>
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <span className="v3-reasoning-meta-hint">思考过程</span>
+              )}
+              <div className="v3-reasoning-actions">
+                {showScrollToggle && (
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => setReasoningUnbounded((v) => !v)}
+                  >
+                    {reasoningUnbounded ? '限高滚动' : '展开全文'}
+                  </button>
                 )}
-              </button>
+                <button
+                  type="button"
+                  className={`cc-mini-btn${outputCopy.state === 'ok' ? ' is-ok' : outputCopy.state === 'fail' ? ' is-fail' : ''}`}
+                  onClick={() => void outputCopy.copy(displayedOutput)}
+                >
+                  {outputCopy.state === 'ok' ? (
+                    <>
+                      <CheckIcon size={11} /> 已复制
+                    </>
+                  ) : outputCopy.state === 'fail' ? (
+                    <>
+                      <AlertCircleIcon size={11} /> 复制失败
+                    </>
+                  ) : (
+                    <>
+                      <CopyIcon size={11} /> 复制思考
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
-            <pre className="v3-tool-pre v3-reasoning-pre">{displayedOutput}</pre>
+            <div
+              ref={reasoningScrollRef}
+              className={`v3-reasoning-body-scroll${reasoningUnbounded ? ' is-unbounded' : ''}`}
+            >
+              <div className="v3-reasoning-markdown">
+                <MarkdownContent
+                  text={normalizedReasoningText || displayedOutput}
+                  onOpenFilePath={onOpenFilePath}
+                />
+              </div>
+            </div>
           </div>
         )}
       </div>
@@ -2004,6 +2213,8 @@ export interface ConversationTimelineProps {
   checkpoints?: ThreadCheckpointItem[];
   harness: HarnessKind;
   isRunning?: boolean;
+  liveTps?: ModelTpsSnapshot | null;
+  sessionTps?: ModelTpsSnapshot | null;
   ws?: CloudWSClient | null;
   emptyText: string;
   loading?: boolean;
@@ -2140,6 +2351,8 @@ export function ConversationTimeline({
   checkpoints = [],
   harness,
   isRunning = false,
+  liveTps = null,
+  sessionTps = null,
   ws,
   emptyText,
   loading = false,
@@ -3279,6 +3492,15 @@ export function ConversationTimeline({
                       isMobileTouch={isMobileTouch}
                       dayTime={dayTime}
                       turnDuration={block.turnDuration}
+                      turnTps={
+                        block.id === latestAssistantBlockId &&
+                        !isRunning &&
+                        sessionTps &&
+                        !sessionTps.isHistorical &&
+                        (sessionTps.averageTps ?? sessionTps.currentTps)
+                          ? `${formatTpsNumber(sessionTps.averageTps ?? sessionTps.currentTps)} tok/s`
+                          : block.turnTps
+                      }
                       onReply={onReplyMessage}
                       onScrollToTop={() => scrollBlockToTop(block.id)}
                       onForkFromEvent={onForkFromEvent}
@@ -3322,6 +3544,7 @@ export function ConversationTimeline({
             isRunning={isRunning}
             latestReasoningText={latestReasoningText}
             turnStartedAt={lastUserMessageTs}
+            liveTps={liveTps}
           />
 
           {feedEndRef && <div ref={feedEndRef} />}

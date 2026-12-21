@@ -77,6 +77,7 @@ const patchQueueItemSchema = z.object({
 
 const patchTaskSettingsSchema = z.object({
   title: z.string().trim().min(1).max(160).optional(),
+  description: z.string().max(200_000).optional(),
   harness: z.enum(HARNESS_KINDS).optional(),
   channelId: z.string().max(80).nullable().optional(),
   model: z.string().max(120).optional(),
@@ -1134,6 +1135,7 @@ export function createTaskRoutes(
 
     const updates: Record<string, unknown> = { updatedAt: new Date() };
     if (parsed.data.title) updates.title = parsed.data.title;
+    if (parsed.data.description !== undefined) updates.description = parsed.data.description.trim();
     if (parsed.data.harness) updates.harness = parsed.data.harness;
     if (parsed.data.channelId !== undefined) updates.channelId = parsed.data.channelId;
     if (parsed.data.model) updates.model = parsed.data.model;
@@ -1157,6 +1159,35 @@ export function createTaskRoutes(
     }
 
     await db.update(tasks).set(updates).where(eq(tasks.id, id));
+    const broadcastPatch: Record<string, unknown> = {};
+    if (parsed.data.title) broadcastPatch.title = parsed.data.title;
+    if (parsed.data.description !== undefined) broadcastPatch.description = updates.description;
+    if (Object.keys(broadcastPatch).length > 0) {
+      taskService.notifyTaskUpdated(id, broadcastPatch);
+    }
+
+    if (parsed.data.description !== undefined) {
+      const [updatedTask] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+      if (updatedTask) {
+        if (contextService && updatedTask.worktreePath) {
+          await contextService
+            .refreshTaskLedger(updatedTask, { trigger: 'manual_refresh' })
+            .catch(() => {});
+        }
+        if (updatedTask.watchdogEnabled && automationScheduler) {
+          await automationScheduler
+            .syncTaskWatchdog(id, {
+              enabled: true,
+              reviveIfStopped: false,
+              actor: auth.user.username,
+              ip: getClientIp(c),
+              userAgent: c.req.header('user-agent'),
+            })
+            .catch(() => {});
+        }
+      }
+    }
+
     let forwarded = false;
     if (sessionService && (parsed.data.model || parsed.data.effort || parsed.data.permissionLevel)) {
       const liveRes = await sessionService.applyLiveSettings(task, {
@@ -1175,7 +1206,13 @@ export function createTaskRoutes(
       ip: getClientIp(c),
       userAgent: c.req.header('user-agent'),
     });
-    return c.json({ ok: true, id, forwarded, ...parsed.data });
+    return c.json({
+      ok: true,
+      id,
+      forwarded,
+      ...parsed.data,
+      ...(parsed.data.description !== undefined ? { description: updates.description } : {}),
+    });
   });
 
   // Inline diff comments & bundle-send to active agent (FR-REV-02)

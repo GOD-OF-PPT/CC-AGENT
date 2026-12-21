@@ -77,6 +77,7 @@ import {
   type ThemePreset,
 } from './lib/theme';
 import { WsSupervisor, type WsPhaseSnapshot } from './lib/wsSupervisor';
+import { useLiveModelTps } from './lib/useLiveModelTps';
 import { formatUiError } from './lib/uiError';
 import { useModalFocus } from './lib/useModalFocus';
 import {
@@ -307,6 +308,7 @@ export function App() {
     degraded: false,
   });
   const wsRef = useRef<WsSupervisor | null>(null);
+  const [wsClient, setWsClient] = useState<WsSupervisor | null>(null);
   const hasAutoSelectedRef = useRef(false);
 
   const selectedTaskId = selection.kind === 'task' ? selection.id : null;
@@ -430,6 +432,19 @@ export function App() {
     hostNotificationsRef.current = nextList;
     setHostNotifications(nextList);
   }, []);
+
+  const activeSelectedTask = useMemo<TaskItem | null>(() => {
+    if (selection.kind !== 'task') return null;
+    if (taskDetail?.task?.id === selection.id) return taskDetail.task;
+    return tasks.find((t) => t.id === selection.id) ?? null;
+  }, [selection, taskDetail?.task, tasks]);
+
+  const { sessionTpsByTaskId, activeSessionTps } = useLiveModelTps({
+    ws: wsClient,
+    tasks,
+    activeTask: activeSelectedTask,
+    detail: taskDetail,
+  });
 
   const unifiedSessions = useMemo(
     () =>
@@ -922,11 +937,13 @@ export function App() {
     if (!userId) {
       wsRef.current?.disconnect();
       wsRef.current = null;
+      setWsClient(null);
       return;
     }
     void refreshWorkspaceRef.current();
     const ws = new WsSupervisor();
     wsRef.current = ws;
+    setWsClient(ws);
     let wasDisconnectedAfterConnect = false;
     let hasConnectedOnce = false;
     const unsubPhase = ws.onPhaseChange((snap) => {
@@ -1039,7 +1056,37 @@ export function App() {
           taskId?: string;
           source?: string;
           projectsDiscovered?: number;
+          title?: string;
+          description?: string;
+          watchdogEnabled?: boolean;
         };
+        if (p.taskId && (typeof p.title === 'string' || typeof p.description === 'string' || typeof p.watchdogEnabled === 'boolean')) {
+          setTasks((prev) =>
+            prev.map((t) =>
+              t.id === p.taskId
+                ? {
+                    ...t,
+                    ...(typeof p.title === 'string' ? { title: p.title } : {}),
+                    ...(typeof p.description === 'string' ? { description: p.description } : {}),
+                    ...(typeof p.watchdogEnabled === 'boolean' ? { watchdogEnabled: p.watchdogEnabled } : {}),
+                  }
+                : t,
+            ),
+          );
+          setTaskDetail((prev) =>
+            prev && prev.task.id === p.taskId
+              ? {
+                  ...prev,
+                  task: {
+                    ...prev.task,
+                    ...(typeof p.title === 'string' ? { title: p.title } : {}),
+                    ...(typeof p.description === 'string' ? { description: p.description } : {}),
+                    ...(typeof p.watchdogEnabled === 'boolean' ? { watchdogEnabled: p.watchdogEnabled } : {}),
+                  },
+                }
+              : prev,
+          );
+        }
         if (
           p.source === 'external_sessions_synced' &&
           !(typeof p.projectsDiscovered === 'number' && p.projectsDiscovered > 0)
@@ -1135,7 +1182,10 @@ export function App() {
       unsubPhase();
       unsubFrame();
       ws.disconnect();
-      if (wsRef.current === ws) wsRef.current = null;
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+        setWsClient(null);
+      }
       if (trailingDetailTimerRef.current !== null) {
         window.clearTimeout(trailingDetailTimerRef.current);
         trailingDetailTimerRef.current = null;
@@ -2027,6 +2077,7 @@ export function App() {
         unifiedSessions={unifiedSessions}
         quotas={quotas}
         worktreeProgressByTask={worktreeProgressByTask}
+        sessionTpsByTaskId={sessionTpsByTaskId}
         pendingApprovalCount={pendingApprovals.length}
         selectedHostId={selectedHostId}
         selection={selection}
@@ -2123,8 +2174,9 @@ export function App() {
             })
           }
           selectedHostId={selectedHostId}
-          ws={wsRef.current}
+          ws={wsClient}
           wsSnapshot={wsSnapshot}
+          activeSessionTps={activeSessionTps}
           onForceReconnectWs={() => wsRef.current?.forceReconnect()}
           theme={theme}
           themePreset={themePreset}
@@ -2291,6 +2343,7 @@ export function App() {
               ) : secondaryView === 'automations' ? (
                 <AutomationsUsagePage
                   projects={projects}
+                  tasks={tasks}
                   modelChannels={modelChannels}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });

@@ -23,7 +23,7 @@ import {
 } from '../db/schema.js';
 import type { WorkspaceDeltaSummary } from './preflight.js';
 import { isExhaustedRateLimitEventPayload } from './ledger.js';
-import { redactSecrets } from '../external/transcript.js';
+import { redactHandoffSensitive } from '../external/transcript.js';
 import type { HostHub } from '../hosts/hub.js';
 import {
   isSideChannelSessionRole,
@@ -64,40 +64,102 @@ export interface StandardHandoffInput {
   keyFiles: string[];
   constraints: string[];
   extraNote?: string;
+  ledgerPath?: string;
+  suggestedSkills?: string[];
+  now?: Date;
+}
+
+function buildHandoffFreshnessBanner(now?: Date): string {
+  const ts = (now ?? new Date()).toISOString();
+  return `> **Written at**: \`${ts}\` — Every claim below was true at this timestamp, but repository/workspace state (branches, git status/diff, PRs, issues, files) may have moved on. Verify current state before acting.`;
+}
+
+function extractSkillSlugFromPath(pathStr: string): string | null {
+  const m = pathStr.replace(/\\/g, '/').match(/\/skills\/([^/]+)\/SKILL\.md$/i);
+  return m?.[1]?.trim() || null;
 }
 
 /**
- * Standardized 5-section handoff template (FR-CTX-02) reused across manual handoff & auto-switch.
+ * Standardized authoritative handoff template aligned with `mattpocock/skills@handoff`
+ * (timestamp + freshness disclaimer, next-session focus, suggested skills, artifact referencing,
+ * and sensitive-data redaction).
  */
 export function buildStandardHandoffMarkdown(input: StandardHandoffInput): string {
-  const { task, fromHarness, toHarness, completedWork, remainingTodos, keyFiles, constraints, extraNote } = input;
-  return [
-    `# CC-AGENT 标准交接摘要 (${task.id})`,
+  const {
+    task,
+    fromHarness,
+    toHarness,
+    completedWork,
+    remainingTodos,
+    keyFiles,
+    constraints,
+    extraNote,
+    ledgerPath,
+    suggestedSkills,
+    now,
+  } = input;
+  const cleanSkills = Array.from(
+    new Set(
+      (suggestedSkills ?? [])
+        .map((s) => s.trim().replace(/^[/\$]+/, ''))
+        .filter((s) => Boolean(s) && s.toLowerCase() !== 'handoff'),
+    ),
+  );
+  const artifactRefs: string[] = [];
+  if (ledgerPath) {
+    artifactRefs.push(`- Progress ledger: \`${ledgerPath}\` (canonical goal, checklist, and diff status — do not duplicate)`);
+  }
+  if (task.prUrl) {
+    artifactRefs.push(`- Pull Request: ${task.prUrl}`);
+  }
+
+  const rawMd = [
+    `# Handoff Document (${task.id})`,
+    '',
+    buildHandoffFreshnessBanner(now),
     '',
     `- **交接方向**: ${fromHarness} → ${toHarness}`,
     `- **分支 / Worktree**: \`${task.branchName ?? task.baseBranch}\` (\`${task.worktreePath ?? ''}\`)`,
-    extraNote ? `- **交接附言**: ${extraNote}` : '',
     '',
+    extraNote?.trim() ? '## Next Session Focus' : '',
+    extraNote?.trim() ? redactHandoffSensitive(extraNote.trim()) : '',
+    extraNote?.trim() ? '' : '',
     '## 任务目标',
-    task.description?.trim() || task.title,
+    ledgerPath
+      ? `${redactHandoffSensitive(task.title)}（完整任务目标与进度请参考 \`${ledgerPath}\`）`
+      : redactHandoffSensitive(task.description?.trim() || task.title),
     '',
+    '## Suggested Skills',
+    cleanSkills.length > 0
+      ? cleanSkills.map((s) => `- \`${s}\`（接手后优先调用该 Skill）`).join('\n')
+      : '- 视具体子任务按需调用仓库或全局相关 Skill（如 `review`、`tdd`、`diagnose`）',
+    '',
+    artifactRefs.length > 0 ? '## Referenced Artifacts' : '',
+    artifactRefs.length > 0 ? artifactRefs.join('\n') : '',
+    artifactRefs.length > 0 ? '' : '',
     '## 已完成工作',
-    completedWork.length > 0 ? completedWork.map((x) => `- ${x}`).join('\n') : '- 尚未完成代码提交，详见当前 worktree 状态',
+    completedWork.length > 0
+      ? completedWork.map((x) => `- ${redactHandoffSensitive(x)}`).join('\n')
+      : '- 尚未完成代码提交，请先运行 `git status` / `git diff` 核对当前工作区状态',
     '',
     '## 剩余待办',
-    remainingTodos.length > 0 ? remainingTodos.map((x) => `- ${x}`).join('\n') : `- 继续完成任务「${task.title}」并运行回归测试`,
+    remainingTodos.length > 0
+      ? remainingTodos.map((x) => `- ${redactHandoffSensitive(x)}`).join('\n')
+      : `- 继续完成任务「${redactHandoffSensitive(task.title)}」并运行回归测试`,
     '',
     '## 涉及的关键文件与路径',
     keyFiles.length > 0 ? keyFiles.map((x) => `- ${x}`).join('\n') : '- （当前尚无未提交文件变更）',
     '',
     '## 已发现的约束或坑点',
     constraints.length > 0
-      ? constraints.map((x) => `- ${x}`).join('\n')
+      ? constraints.map((x) => `- ${redactHandoffSensitive(x)}`).join('\n')
       : '- 严禁执行系统关机/重启命令；`.agents/task/` 已自动排除出 git 提交。',
     '',
   ]
     .filter((line, i, arr) => !(line === '' && arr[i - 1] === ''))
     .join('\n');
+
+  return redactHandoffSensitive(rawMd);
 }
 
 export interface DynamicHandoffEventInput {
@@ -359,8 +421,28 @@ export function buildDynamicPortableHandoff(
   // Coalesce contiguous assistant streaming deltas & skip reasoning / binary noise
   const dialogueTurns: Array<{ who: string; text: string }> = [];
   const errorLines: string[] = [];
+  const discoveredSkills = new Set<string>();
   let latestCmdSummary = '';
   let latestCmdTail = '';
+
+  for (const p of input.bridgedSkillPaths ?? []) {
+    const slug = extractSkillSlugFromPath(p);
+    if (slug && slug.toLowerCase() !== 'handoff') discoveredSkills.add(slug);
+  }
+  for (const ev of [...sortedImportedEvents, ...sortedLiveEvents]) {
+    if (ev.eventType !== 'message') continue;
+    const p = (ev.payloadJson && typeof ev.payloadJson === 'object' ? ev.payloadJson : {}) as Record<string, unknown>;
+    if (Array.isArray(p.chips)) {
+      for (const ch of p.chips) {
+        if (!ch || typeof ch !== 'object') continue;
+        const c = ch as Record<string, unknown>;
+        if (c.kind === 'skill') {
+          const rawSlug = String(c.value || c.label || '').trim().replace(/^[/\$]+/, '');
+          if (rawSlug && rawSlug.toLowerCase() !== 'handoff') discoveredSkills.add(rawSlug);
+        }
+      }
+    }
+  }
 
   for (const ev of relevantEvents) {
     if (ev.eventType === 'reasoning') continue; // Strictly strip chain-of-thought
@@ -370,7 +452,9 @@ export function buildDynamicPortableHandoff(
       const rawText = typeof p.text === 'string' ? p.text : '';
       if (!rawText.trim()) continue;
       // Strip any inline data:image base64 strings just in case
-      const cleanText = redactSecrets(rawText.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, '[image-attachment]'));
+      const cleanText = redactHandoffSensitive(
+        rawText.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, '[image-attachment]'),
+      );
       const who = p.role === 'user' ? 'User' : 'Assistant';
       const prev = dialogueTurns[dialogueTurns.length - 1];
       if (who === 'Assistant' && p.delta && prev && prev.who === 'Assistant') {
@@ -396,7 +480,7 @@ export function buildDynamicPortableHandoff(
                 : '');
       if (msg) {
         const prefix = ev.eventType === 'rate_limit' ? '[额度耗尽 / Rate Limit] ' : '';
-        errorLines.push(redactSecrets((prefix + msg).slice(0, 600)));
+        errorLines.push(redactHandoffSensitive((prefix + msg).slice(0, 600)));
       }
     } else if (ev.eventType === 'tool_result') {
       const cat = String(p.category ?? 'other');
@@ -409,11 +493,11 @@ export function buildDynamicPortableHandoff(
             ? p.output
             : '';
       if (p.isError && (summary || rawOut)) {
-        errorLines.push(redactSecrets(`[Tool Error] ${summary}: ${rawOut.slice(0, 400)}`));
+        errorLines.push(redactHandoffSensitive(`[Tool Error] ${summary}: ${rawOut.slice(0, 400)}`));
       }
       if (cat === 'command' && rawOut.trim()) {
-        latestCmdSummary = redactSecrets(summary || 'command');
-        const cleaned = redactSecrets(rawOut.trim());
+        latestCmdSummary = redactHandoffSensitive(summary || 'command');
+        const cleaned = redactHandoffSensitive(rawOut.trim());
         latestCmdTail =
           cleaned.length > HANDOFF_COMMAND_TAIL_CHARS
             ? `…(tail ${HANDOFF_COMMAND_TAIL_CHARS} chars)\n${cleaned.slice(-HANDOFF_COMMAND_TAIL_CHARS)}`
@@ -422,24 +506,51 @@ export function buildDynamicPortableHandoff(
     }
   }
 
-  // Priority 1: Header + Task Goal & Constraints
+  // Priority 1: Header + Timestamp/Freshness Disclaimer + Next Session Focus + Suggested Skills
+  const hasLedgerRef = Boolean(input.ledgerPath);
+  const goalAnchorText = hasLedgerRef
+    ? `${redactHandoffSensitive(input.task.title)}（完整任务目标、进度清单与改动汇总见 \`${input.ledgerPath}\`，此处不重复复制）`
+    : sliceUtf8Bytes(
+        redactHandoffSensitive(input.task.description?.trim() || input.task.title),
+        Math.floor(maxBudgetBytes * 0.22),
+      ).text;
+
+  const suggestedSkillList = Array.from(discoveredSkills);
+  const artifactRefLines: string[] = [];
+  if (input.ledgerPath) {
+    artifactRefLines.push(`- 结构化进度账本: \`${input.ledgerPath}\`（权威基准，涵盖目标、Checklist、验证与保留决策）`);
+  }
+  if (input.task.prUrl) {
+    artifactRefLines.push(`- Pull Request: ${input.task.prUrl}`);
+  }
+
   const headerLines = [
     mode === 'delta_since_target_last_seen'
-      ? `# CC-AGENT 增量回切交接摘要 (${input.task.id} · delta_since_target_last_seen)`
-      : `# CC-AGENT 动态预算便携交接摘要 (${input.task.id})`,
+      ? `# Handoff Document — 增量回切 (${input.task.id} · delta_since_target_last_seen)`
+      : `# Handoff Document — 便携交接 (${input.task.id})`,
+    '',
+    buildHandoffFreshnessBanner(),
     '',
     `- **交接方向**: ${input.fromHarness} → ${input.toHarness}${input.targetModel ? ` (${input.targetModel})` : ''}`,
     `- **模式**: \`${mode}\`${resumeExternalThreadId ? ` · 原生续聊 \`${resumeExternalThreadId}\`` : ''}`,
     `- **分支 / Worktree**: \`${input.task.branchName ?? input.task.baseBranch}\` (\`${input.task.worktreePath ?? ''}\`)`,
-    input.ledgerPath
-      ? `- **结构化任务账本**: \`${input.ledgerPath}\`（已持续同步任务目标、进度清单、改动文件、验证结果与保留决策，请优先以账本为全局基准）`
-      : '',
-    input.reason ? `- **原因**: ${input.reason}` : '',
+    input.reason ? `- **原因**: ${redactHandoffSensitive(input.reason)}` : '',
     '',
+    input.followUpPrompt?.trim() ? '## Next Session Focus' : '',
+    input.followUpPrompt?.trim() ? redactHandoffSensitive(input.followUpPrompt.trim()) : '',
+    input.followUpPrompt?.trim() ? '' : '',
     '## 任务目标与约束',
-    sliceUtf8Bytes(input.task.description?.trim() || input.task.title, Math.floor(maxBudgetBytes * 0.22)).text,
+    goalAnchorText,
     '- 严禁执行系统关机/重启命令；`.agents/task/` 已自动排除出 git 提交。',
     '',
+    '## Suggested Skills',
+    suggestedSkillList.length > 0
+      ? suggestedSkillList.map((s) => `- \`${s}\`（接手后优先调用该 Skill）`).join('\n')
+      : '- 按任务需要调用相关 Skill（如 `review`、`tdd`、`diagnose`）',
+    '',
+    artifactRefLines.length > 0 ? '## Referenced Artifacts' : '',
+    artifactRefLines.length > 0 ? artifactRefLines.join('\n') : '',
+    artifactRefLines.length > 0 ? '' : '',
   ].filter((l, i, arr) => !(l === '' && arr[i - 1] === ''));
 
   // Priority 1.5: Offline Workspace Delta Reconciliation (critical when resuming a native thread!)
@@ -534,12 +645,18 @@ export function buildDynamicPortableHandoff(
     visualAssetLines.push('');
   }
 
-  // Priority 3: Changed Files & Error Diagnostics
+  // Priority 3: Changed Files & Error Diagnostics (reference ledger.md without duplicating long diff lists when ledgerPath is set)
   const diffSectionLines: string[] = ['## 变更文件与错误诊断'];
   const changed = Array.isArray(input.diffFiles) ? input.diffFiles : [];
   if (changed.length > 0) {
-    for (const f of changed.slice(0, 40)) {
-      diffSectionLines.push(`- \`${f.path ?? 'unknown'}\` (+${f.additions ?? 0} / -${f.deletions ?? 0})`);
+    if (hasLedgerRef) {
+      diffSectionLines.push(
+        `- 当前工作区有 ${changed.length} 个未提交变更文件（完整清单见 \`${input.ledgerPath}\` 或执行 \`git status --short\` 核验）。`,
+      );
+    } else {
+      for (const f of changed.slice(0, 40)) {
+        diffSectionLines.push(`- \`${f.path ?? 'unknown'}\` (+${f.additions ?? 0} / -${f.deletions ?? 0})`);
+      }
     }
   } else {
     diffSectionLines.push('- （当前尚无未提交文件变更）');
@@ -562,7 +679,7 @@ export function buildDynamicPortableHandoff(
   const footerLines = [
     '## 接手指令',
     input.followUpPrompt?.trim()
-      ? input.followUpPrompt.trim()
+      ? redactHandoffSensitive(input.followUpPrompt.trim())
       : '请基于当前 worktree 状态与上述交接上下文继续推进任务，避免重复已完成改动。',
     '',
   ];
@@ -1392,6 +1509,7 @@ export class ContextService {
       keyFiles,
       constraints: [],
       extraNote: opts.note,
+      ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
     });
 
     const sw = await this.sessionService.switchExecutor(task, this.taskService, {

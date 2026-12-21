@@ -610,4 +610,105 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
       sendMessageSpy.mock.invocationCallOrder[0],
     );
   });
+
+  it('revives an interrupted session caused by host_process_restarted while respecting manual interrupts', async () => {
+    await dbHandle.db.insert(sessions).values({
+      id: 'ses_host_restart',
+      taskId: TASK_ID,
+      hostId: HOST_ID,
+      harness: 'droid',
+      model: 'deepseek-v4.1-flash-1017',
+      status: 'interrupted',
+      endedAt: new Date(),
+    });
+    await dbHandle.db.insert(hostEvents).values({
+      id: 'ev_host_restart',
+      hostId: HOST_ID,
+      seq: 30,
+      sessionId: 'ses_host_restart',
+      taskId: TASK_ID,
+      eventType: 'status',
+      payloadJson: { kind: 'host_interrupted', reason: 'host_process_restarted' },
+      createdAt: new Date(),
+    });
+    await dbHandle.db.insert(automations).values({
+      id: 'auto_wd_restart',
+      projectId: PROJECT_ID,
+      hostId: HOST_ID,
+      name: 'watchdog restart',
+      cronExpr: '*/2 * * * *',
+      mode: 'watchdog_task',
+      targetTaskId: TASK_ID,
+      prompt: 'resume after host restart',
+      enabled: true,
+    });
+
+    const restartRes = await scheduler.trigger('auto_wd_restart', 'system:cron');
+    expect(restartRes.status).toBe('revived');
+    expect(sendMessageSpy).toHaveBeenCalledTimes(1);
+
+    // Manual interrupt (no host_interrupted status event) must still stay skipped
+    sendMessageSpy.mockClear();
+    await dbHandle.db.insert(sessions).values({
+      id: 'ses_manual_int',
+      taskId: TASK_ID,
+      hostId: HOST_ID,
+      harness: 'droid',
+      model: 'deepseek-v4.1-flash-1017',
+      status: 'interrupted',
+      startedAt: new Date(Date.now() + 1000),
+      endedAt: new Date(Date.now() + 2000),
+    });
+    const manualRes = await scheduler.trigger('auto_wd_restart', 'system:cron');
+    expect(manualRes.status).toBe('skipped_user_interrupted');
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+  });
+
+  it('waits with healthy_waiting_subtasks when active subtasks exist and revives once settled past grace window', async () => {
+    await dbHandle.db.insert(tasks).values({
+      id: 't-child-active',
+      projectId: PROJECT_ID,
+      hostId: HOST_ID,
+      parentTaskId: TASK_ID,
+      title: 'Wave 1 child',
+      status: 'running',
+      harness: 'droid',
+      model: 'claude-sonnet-5-5',
+      effort: 'high',
+      updatedAt: new Date(),
+    });
+    await dbHandle.db.insert(automations).values({
+      id: 'auto_wd_subtasks',
+      projectId: PROJECT_ID,
+      hostId: HOST_ID,
+      name: 'watchdog subtasks',
+      cronExpr: '*/2 * * * *',
+      mode: 'watchdog_task',
+      targetTaskId: TASK_ID,
+      prompt: 'merge child branches',
+      enabled: true,
+    });
+
+    const activeRes = await scheduler.trigger('auto_wd_subtasks', 'system:cron');
+    expect(activeRes.status).toBe('healthy_waiting_subtasks');
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+
+    // Child settles inside 60s grace window -> still wait for [SUBTASK_EVENT]
+    await dbHandle.db
+      .update(tasks)
+      .set({ status: 'review', updatedAt: new Date() })
+      .where(eq(tasks.id, 't-child-active'));
+    const graceRes = await scheduler.trigger('auto_wd_subtasks', 'system:cron');
+    expect(graceRes.status).toBe('healthy_waiting_subtasks');
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+
+    // Child settled > 60s ago -> revive parent to collect & merge
+    await dbHandle.db
+      .update(tasks)
+      .set({ status: 'review', updatedAt: new Date(Date.now() - 90_000) })
+      .where(eq(tasks.id, 't-child-active'));
+    const settledRes = await scheduler.trigger('auto_wd_subtasks', 'system:cron');
+    expect(settledRes.status).toBe('revived');
+    expect(sendMessageSpy).toHaveBeenCalledTimes(1);
+  });
 });

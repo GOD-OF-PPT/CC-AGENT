@@ -40,7 +40,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.4.20"
+const HostVersion = "0.4.21"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -798,8 +798,12 @@ func handleGitCommand(client *transport.Client, hostID string, frame protocol.WS
 			sendResp(false, nil, err)
 			return
 		}
-		filePath, err := gitops.WriteHandoff(cmd.WorktreePath, cmd.Content)
-		sendResp(err == nil, map[string]string{"path": filePath}, err)
+		filePath, tempPath, err := gitops.WriteHandoffPortable(cmd.WorktreePath, cmd.TaskID, cmd.Content)
+		resp := map[string]string{"path": filePath}
+		if tempPath != "" {
+			resp["tempPath"] = tempPath
+		}
+		sendResp(err == nil, resp, err)
 
 	case protocol.WSFrameTypeGitArtifactRead:
 		var cmd protocol.ArtifactReadCommand

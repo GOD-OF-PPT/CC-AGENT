@@ -370,10 +370,11 @@
       ]
     },
     "WriteHandoffCommand": {
-      "description": "Write .agents/task/handoff.md into a worktree before cross-executor switch.",
+      "description": "Write portable handoff document to OS temp directory (and optional .agents/task/handoff.md workspace mirror) before cross-executor switch.",
       "fields": [
         { "name": "worktreePath", "type": "string", "required": true },
-        { "name": "content", "type": "string", "required": true }
+        { "name": "content", "type": "string", "required": true },
+        { "name": "taskId", "type": "string", "required": false }
       ]
     },
     "ArtifactReadCommand": {
@@ -778,7 +779,9 @@
         { "name": "description", "type": "string", "required": true },
         { "name": "source", "type": "string", "required": true },
         { "name": "harness", "type": "string", "required": false },
-        { "name": "filePath", "type": "string", "required": false }
+        { "name": "filePath", "type": "string", "required": false },
+        { "name": "argumentHint", "type": "string", "required": false },
+        { "name": "disableModelInvocation", "type": "boolean", "required": false }
       ]
     },
     "SkillsPollCommand": {
@@ -1031,6 +1034,8 @@
         { "name": "source", "type": "string", "required": true },
         { "name": "nativeHarnesses", "type": "string[]", "required": true },
         { "name": "filePath", "type": "string", "required": false },
+        { "name": "argumentHint", "type": "string", "required": false },
+        { "name": "disableModelInvocation", "type": "boolean", "required": false },
         { "name": "portable", "type": "boolean", "required": true }
       ]
     },

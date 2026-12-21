@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { createWSFrame, HARNESS_KINDS, type HarnessKind } from '@cc-agent/protocol';
-import { and, desc, eq, gt, inArray, notInArray } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, notInArray } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -26,6 +26,43 @@ export type AutomationMode = (typeof AUTOMATION_MODES)[number];
 
 const DEFAULT_WATCHDOG_PROMPT =
   '【云端防停守护续跑】检测到当前任务已停在待复核/空闲状态。请立即从中断处继续调用工具推进执行，每完成一批验证即提交并推送。任务全量完成前严禁仅输出过渡文字结束回合，也不要在正文中提及或拼出完成标记词；仅在全部闭环后另起单独一行输出 `[WATCHDOG_DONE]`。';
+
+const WATCHDOG_GOAL_SECTION_MARKER = '【锁定任务目标与完成标准】';
+
+function isAutoManagedWatchdogPrompt(prompt?: string | null): boolean {
+  const trimmed = prompt?.trim() ?? '';
+  if (!trimmed) return true;
+  return (
+    trimmed === DEFAULT_WATCHDOG_PROMPT ||
+    (trimmed.startsWith('【云端防停守护续跑】') && trimmed.includes(WATCHDOG_GOAL_SECTION_MARKER))
+  );
+}
+
+/**
+ * Builds the effective watchdog revival prompt for a task, automatically embedding
+ * the task's locked goal (`description`) unless the user supplied a custom override prompt.
+ */
+export function buildWatchdogPromptForTask(
+  task: { title: string; description?: string | null },
+  customPrompt?: string | null,
+): string {
+  const trimmedCustom = customPrompt?.trim() ?? '';
+  if (trimmedCustom && !isAutoManagedWatchdogPrompt(trimmedCustom)) {
+    return trimmedCustom;
+  }
+  const goal = task.description?.trim() ?? '';
+  if (!goal) {
+    return DEFAULT_WATCHDOG_PROMPT;
+  }
+  const clippedGoal = goal.length > 2_000 ? `${goal.slice(0, 2_000)}…` : goal;
+  return [
+    DEFAULT_WATCHDOG_PROMPT,
+    '',
+    WATCHDOG_GOAL_SECTION_MARKER,
+    clippedGoal,
+    '请严格对照上述目标逐项核验，仅当全部要求均已闭环并验证通过后，再另起单独一行输出 `[WATCHDOG_DONE]`。',
+  ].join('\n');
+}
 
 export function hasStandaloneWatchdogDoneMarker(text: string): boolean {
   return /^[ \t]*\[WATCHDOG_DONE\][ \t]*$/m.test(text);
@@ -338,6 +375,8 @@ export class AutomationScheduler {
       };
       if (opts.prompt !== undefined && opts.prompt.trim()) {
         updates.prompt = opts.prompt.trim();
+      } else if (isAutoManagedWatchdogPrompt(existing[0]?.prompt)) {
+        updates.prompt = buildWatchdogPromptForTask(targetTask);
       }
       if (opts.cronExpr !== undefined && opts.cronExpr.trim()) {
         const trimmedCron = opts.cronExpr.trim();
@@ -367,7 +406,7 @@ export class AutomationScheduler {
         timezone: 'Asia/Shanghai',
         mode: 'watchdog_task',
         targetTaskId: taskId,
-        prompt: opts.prompt?.trim() || DEFAULT_WATCHDOG_PROMPT,
+        prompt: buildWatchdogPromptForTask(targetTask, opts.prompt),
         harness: targetTask.harness,
         channelId: targetTask.channelId ?? null,
         model: targetTask.model,
@@ -852,15 +891,34 @@ export class AutomationScheduler {
 
       // 2. Manual user interrupt safety
       if (latestPrimary?.status === 'interrupted') {
-        const runId = await this.recordRunAndTouch(
-          auto.id,
-          now,
-          'skipped_user_interrupted',
-          targetTask.id,
-          'Latest primary session was manually interrupted by user',
-          !isCron,
-        );
-        return { ok: true, runId, status: 'skipped_user_interrupted', taskId: targetTask.id };
+        const [latestStatusEv] = await this.db
+          .select({ payloadJson: hostEvents.payloadJson })
+          .from(hostEvents)
+          .where(
+            and(
+              eq(hostEvents.taskId, targetTask.id),
+              eq(hostEvents.sessionId, latestPrimary.id),
+              eq(hostEvents.eventType, 'status'),
+            ),
+          )
+          .orderBy(desc(hostEvents.createdAt))
+          .limit(1);
+        const statusPayload = (latestStatusEv?.payloadJson ?? {}) as Record<string, unknown>;
+        const isInfraInterrupt =
+          statusPayload.kind === 'host_interrupted' ||
+          statusPayload.reason === 'host_process_restarted' ||
+          statusPayload.reason === 'host_disconnected';
+        if (!isInfraInterrupt) {
+          const runId = await this.recordRunAndTouch(
+            auto.id,
+            now,
+            'skipped_user_interrupted',
+            targetTask.id,
+            'Latest primary session was manually interrupted by user',
+            !isCron,
+          );
+          return { ok: true, runId, status: 'skipped_user_interrupted', taskId: targetTask.id };
+        }
       }
 
       // 3. Completion marker auto-stop (standalone `[WATCHDOG_DONE]` line only)
@@ -942,6 +1000,58 @@ export class AutomationScheduler {
         return { ok: true, runId, status: 'healthy_running', taskId: targetTask.id };
       }
 
+      // 4b. Subtask-aware orchestrator check (do not nag parent while dispatched subtasks are running)
+      const childTasks = await this.db
+        .select({ id: tasks.id, status: tasks.status, updatedAt: tasks.updatedAt })
+        .from(tasks)
+        .where(and(eq(tasks.parentTaskId, targetTask.id), isNull(tasks.archivedAt)));
+      const activeChildren = childTasks.filter((c) =>
+        ['queued', 'running', 'waiting_approval', 'plan_review'].includes(c.status),
+      );
+      if (activeChildren.length > 0) {
+        const activeChildIds = activeChildren.map((c) => c.id);
+        const [latestChildEv] = await this.db
+          .select({ createdAt: hostEvents.createdAt })
+          .from(hostEvents)
+          .where(inArray(hostEvents.taskId, activeChildIds))
+          .orderBy(desc(hostEvents.createdAt))
+          .limit(1);
+        const latestChildUpdateMs = Math.max(
+          ...activeChildren.map((c) => (c.updatedAt instanceof Date ? c.updatedAt.getTime() : 0)),
+        );
+        const childActiveMs = Math.max(
+          latestChildEv?.createdAt instanceof Date ? latestChildEv.createdAt.getTime() : 0,
+          latestChildUpdateMs,
+        );
+        const childIdleMs = childActiveMs > 0 ? Date.now() - childActiveMs : 0;
+        if (childIdleMs < 20 * 60_000) {
+          const runId = await this.recordRunAndTouch(
+            auto.id,
+            now,
+            'healthy_waiting_subtasks',
+            targetTask.id,
+            `Waiting for ${activeChildren.length} active subtask(s) (last child activity ${Math.round(childIdleMs / 1000)}s ago)`,
+            !isCron,
+          );
+          return { ok: true, runId, status: 'healthy_waiting_subtasks', taskId: targetTask.id };
+        }
+      } else if (childTasks.length > 0) {
+        const latestSettledMs = Math.max(
+          ...childTasks.map((c) => (c.updatedAt instanceof Date ? c.updatedAt.getTime() : 0)),
+        );
+        if (latestSettledMs > 0 && Date.now() - latestSettledMs < 60_000) {
+          const runId = await this.recordRunAndTouch(
+            auto.id,
+            now,
+            'healthy_waiting_subtasks',
+            targetTask.id,
+            'Grace window (<60s) for [SUBTASK_EVENT] parent resume callback',
+            !isCron,
+          );
+          return { ok: true, runId, status: 'healthy_waiting_subtasks', taskId: targetTask.id };
+        }
+      }
+
       // 5. Host online check
       if (!this.hub.isHostOnline(targetTask.hostId)) {
         const runId = await this.recordRunAndTouch(
@@ -1016,7 +1126,9 @@ export class AutomationScheduler {
             .limit(1);
           taskForRevive = freshTask ?? { ...targetTask, status: 'review' };
         }
-        const renderedPrompt = await this.expandPromptMacros(auto.prompt || DEFAULT_WATCHDOG_PROMPT);
+        const renderedPrompt = await this.expandPromptMacros(
+          buildWatchdogPromptForTask(targetTask, auto.prompt),
+        );
         await this.sessionService.sendMessage(
           taskForRevive,
           renderedPrompt,

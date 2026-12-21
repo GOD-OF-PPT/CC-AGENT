@@ -1,13 +1,12 @@
 import { useEffect, useRef } from 'react';
+import { formatTpsNumber, type ModelTpsSnapshot } from '../../../lib/modelTps';
+import { extractReasoningSummary } from './reasoningFormat';
 
-export function extractReasoningHeadline(text?: string | null): string {
-  if (!text) return '等待模型响应…';
-  const cleaned = text.trim();
-  if (!cleaned) return '等待模型响应…';
-  const boldMatch = cleaned.match(/\*\*([^*\n]{2,100})\*\*/);
-  const candidate = (boldMatch?.[1] ?? cleaned.split(/\r?\n/)[0] ?? '').replace(/^[#>*\-\s]+/, '').trim();
-  if (!candidate) return '等待模型响应…';
-  return candidate.length > 80 ? `${candidate.slice(0, 80)}…` : candidate;
+export function extractReasoningHeadline(
+  text?: string | null,
+  fallback = '等待模型响应…',
+): string {
+  return extractReasoningSummary(text).latestHeadline ?? fallback;
 }
 
 function formatMMSS(elapsedSec: number): string {
@@ -21,10 +20,12 @@ export function WorkingStatusRow({
   isRunning,
   latestReasoningText,
   turnStartedAt,
+  liveTps = null,
 }: {
   isRunning: boolean;
   latestReasoningText?: string | null;
   turnStartedAt?: string | null;
+  liveTps?: ModelTpsSnapshot | null;
 }) {
   const timerRef = useRef<HTMLSpanElement | null>(null);
   const mountStartRef = useRef<number>(Date.now());
@@ -57,6 +58,31 @@ export function WorkingStatusRow({
         title={fullText.length > headline.length ? fullText.slice(0, 400) : headline}
       >
         {headline}
+      </span>
+      <span
+        className={`v3-working-tps mono ${
+          liveTps?.currentTps && liveTps.currentTps > 0
+            ? liveTps.phase === 'streaming'
+              ? 'is-streaming'
+              : ''
+            : 'is-waiting'
+        }`}
+        aria-live="off"
+        title={
+          liveTps?.currentTps && liveTps.currentTps > 0
+            ? liveTps.phase === 'tool'
+              ? `工具执行中 · 保留本轮模型解码速率 ${formatTpsNumber(liveTps.currentTps)} tok/s`
+              : `当前会话实时吞吐 ${formatTpsNumber(liveTps.currentTps)} tok/s`
+            : '等待模型输出首字，生成开始后实时计算 TPS'
+        }
+      >
+        {liveTps?.currentTps && liveTps.currentTps > 0
+          ? `TPS ${formatTpsNumber(liveTps.currentTps)} tok/s${
+              liveTps.outputTokens > 0
+                ? ` · ${liveTps.exactTokens ? '' : '~'}${liveTps.outputTokens} tok`
+                : ''
+            }`
+          : 'TPS 等待首字…'}
       </span>
       <span ref={timerRef} className="v3-working-timer mono" aria-live="off" aria-label="已耗时">
         00:00

@@ -21,6 +21,7 @@ import {
   WorkspaceFileNotFoundError,
   type WorkspaceFileAttempt,
 } from '../lib/workspaceFilePath.js';
+import { AUTHORITATIVE_HANDOFF_ARGUMENT_HINT } from './handoffSkill.js';
 
 const BUILTIN_SKILLS: SkillCatalogEntry[] = [
   {
@@ -52,6 +53,14 @@ const BUILTIN_SKILLS: SkillCatalogEntry[] = [
     name: 'init',
     description: '检查项目目录结构与构建脚本并初始化协作规范',
     source: 'builtin',
+  },
+  {
+    trigger: '/handoff',
+    name: 'handoff',
+    description: '按开源权威 mattpocock/skills@handoff 将当前会话浓缩为便携交接文档（保存至系统临时目录）',
+    source: 'builtin',
+    argumentHint: AUTHORITATIVE_HANDOFF_ARGUMENT_HINT,
+    disableModelInvocation: true,
   },
 ];
 
@@ -366,9 +375,16 @@ export async function readWorkspaceFileWithFallback(params: {
 export function parseSkillFrontmatter(
   raw: string,
   fallbackName: string,
-): { name: string; description: string } {
+): {
+  name: string;
+  description: string;
+  argumentHint?: string;
+  disableModelInvocation?: boolean;
+} {
   let name = fallbackName.trim();
   let description = '';
+  let argumentHint = '';
+  let disableModelInvocation = false;
   const trimmed = raw.replace(/\r\n/g, '\n').trim();
 
   if (trimmed.startsWith('---\n')) {
@@ -384,6 +400,17 @@ export function parseSkillFrontmatter(
         const val = ln.slice(colon + 1).trim().replace(/^["']|["']$/g, '');
         if (key === 'name' && val) name = val;
         if (key === 'description' && val && !description) description = val;
+        if ((key === 'argument-hint' || key === 'argument_hint' || key === 'argumenthint') && val && !argumentHint) {
+          argumentHint = val;
+        }
+        if (
+          (key === 'disable-model-invocation' ||
+            key === 'disable_model_invocation' ||
+            key === 'disablemodelinvocation') &&
+          val.toLowerCase() === 'true'
+        ) {
+          disableModelInvocation = true;
+        }
       }
     }
   }
@@ -404,9 +431,14 @@ export function parseSkillFrontmatter(
   if (description.length > 180) {
     description = `${description.slice(0, 180)}…`;
   }
+  if (argumentHint.length > 160) {
+    argumentHint = `${argumentHint.slice(0, 160)}…`;
+  }
   return {
     name: name || fallbackName,
     description: description || '本地发现的自定义 Skill',
+    ...(argumentHint ? { argumentHint } : {}),
+    ...(disableModelInvocation ? { disableModelInvocation: true } : {}),
   };
 }
 
@@ -542,6 +574,8 @@ export class SkillsCatalogService {
           description: parsed.description,
           source,
           harness: harnessHint,
+          ...(parsed.argumentHint ? { argumentHint: parsed.argumentHint } : {}),
+          ...(parsed.disableModelInvocation ? { disableModelInvocation: true } : {}),
         });
       }),
     );
@@ -598,6 +632,7 @@ export class SkillsCatalogService {
     if (homeDir) {
       const globalRoots: Array<[string, string]> = [
         ['.agents/skills', 'all'],
+        ['.cc-switch/skills', 'all'],
         ['.claude/skills', 'claude'],
         ['.codex/skills', 'codex'],
         ['.gemini/antigravity/skills', 'antigravity'],

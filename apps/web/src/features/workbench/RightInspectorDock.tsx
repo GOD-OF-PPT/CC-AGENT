@@ -413,6 +413,8 @@ export function RightInspectorDock({
   const [ledgerNotesOpen, setLedgerNotesOpen] = useState(false);
   const [ledgerNotesDraft, setLedgerNotesDraft] = useState('');
   const [ledgerNotesLoadedForTask, setLedgerNotesLoadedForTask] = useState<string | null>(null);
+  const [ledgerGoalOpen, setLedgerGoalOpen] = useState(false);
+  const [ledgerGoalDraft, setLedgerGoalDraft] = useState('');
 
   const activeTask = target.kind === 'task' ? target.task : null;
   const activeDetail = target.kind === 'task' ? target.detail : null;
@@ -2689,6 +2691,20 @@ export function RightInspectorDock({
                     <div style={{ fontSize: 11.5, color: 'var(--dim)', lineHeight: 1.5 }}>
                       每回合完成或中断后自动刷新目标、进度清单、实时改动文件与验证结果；跨引擎切换时优先以账本接力，降低长对话截断损耗。
                     </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: activeTask.description?.trim() ? 'var(--text)' : 'var(--quiet)',
+                        background: 'var(--surface)',
+                        border: '1px solid var(--hair)',
+                        borderRadius: 6,
+                        padding: '6px 8px',
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <strong style={{ color: 'var(--ink)' }}>当前任务目标：</strong>
+                      {activeTask.description?.trim() || '尚未设置明确目标，点击下方「设置目标」补充。'}
+                    </div>
                     {ledgerArt && (
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11, color: 'var(--dim)' }} className="mono">
                         {completedCount !== null && pendingCount !== null && (
@@ -2742,6 +2758,21 @@ export function RightInspectorDock({
                         size="sm"
                         variant="ghost"
                         disabled={artBusy}
+                        onClick={() => {
+                          const nextOpen = !ledgerGoalOpen;
+                          setLedgerGoalOpen(nextOpen);
+                          if (nextOpen) {
+                            setLedgerGoalDraft(activeTask.description ?? '');
+                          }
+                        }}
+                      >
+                        {ledgerGoalOpen ? '收起目标' : activeTask.description?.trim() ? '编辑目标' : '设置目标'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={artBusy}
                         onClick={async () => {
                           const nextOpen = !ledgerNotesOpen;
                           setLedgerNotesOpen(nextOpen);
@@ -2763,6 +2794,54 @@ export function RightInspectorDock({
                         {ledgerNotesOpen ? '收起备忘' : '固定决策/备忘'}
                       </Button>
                     </div>
+                    {ledgerGoalOpen && (
+                      <div style={{ display: 'grid', gap: 6 }}>
+                        <textarea
+                          className="cc-input"
+                          rows={3}
+                          style={{ fontSize: 12, padding: 8, resize: 'vertical', minHeight: 64 }}
+                          value={ledgerGoalDraft}
+                          placeholder="输入任务目标与验收完成标准（保存后自动同步至 ledger.md 与防停守护）…"
+                          onChange={(e) => setLedgerGoalDraft(e.target.value)}
+                        />
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={artBusy}
+                            onClick={() => setLedgerGoalOpen(false)}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="primary"
+                            disabled={artBusy}
+                            onClick={async () => {
+                              setArtBusy(true);
+                              setArtError(null);
+                              setArtNotice(null);
+                              try {
+                                await tasksApi.updateSettings(activeTask.id, {
+                                  description: ledgerGoalDraft.trim(),
+                                });
+                                setLedgerGoalOpen(false);
+                                setArtNotice('已更新任务目标并同步刷新 .agents/task/ledger.md');
+                                await onRefreshDetail();
+                              } catch (err) {
+                                setArtError(err instanceof Error ? err.message : '更新任务目标失败');
+                              } finally {
+                                setArtBusy(false);
+                              }
+                            }}
+                          >
+                            保存目标
+                          </Button>
+                        </div>
+                      </div>
+                    )}
                     {ledgerNotesOpen && (
                       <div style={{ display: 'grid', gap: 6 }}>
                         <textarea

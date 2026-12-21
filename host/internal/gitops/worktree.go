@@ -285,21 +285,55 @@ func CreateWorktreeWithOptions(
 	return res, nil
 }
 
-// WriteHandoff writes `.agents/task/handoff.md` inside the task worktree (FR-QUO-04).
+var reSafeHandoffTaskID = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+// WriteHandoffPortable writes a portable handoff document to the OS temporary directory
+// (`$TMPDIR`/`/tmp`/`%TEMP%/cc-agent-handoffs/<taskId>-handoff.md`, matching mattpocock/skills@handoff)
+// and also mirrors `.agents/task/handoff.md` inside worktreePath (git-excluded) when provided
+// so workspace-sandboxed harnesses can always read it.
+func WriteHandoffPortable(worktreePath, taskID, content string) (workspacePath string, tempPath string, err error) {
+	safeID := strings.Trim(reSafeHandoffTaskID.ReplaceAllString(strings.TrimSpace(taskID), "_"), "._-")
+	if safeID == "" {
+		safeID = "session"
+	}
+	if len(safeID) > 80 {
+		safeID = safeID[:80]
+	}
+
+	tempDir := filepath.Join(os.TempDir(), "cc-agent-handoffs")
+	if mkErr := os.MkdirAll(tempDir, 0o700); mkErr == nil {
+		cand := filepath.Join(tempDir, safeID+"-handoff.md")
+		if wErr := os.WriteFile(cand, []byte(content), 0o600); wErr == nil {
+			tempPath = cand
+		}
+	}
+
+	if strings.TrimSpace(worktreePath) != "" {
+		_ = EnsureAgentsExclude(worktreePath)
+		targetDir := filepath.Join(worktreePath, ".agents", "task")
+		if mkErr := os.MkdirAll(targetDir, 0o755); mkErr != nil {
+			return "", tempPath, mkErr
+		}
+		targetFile := filepath.Join(targetDir, "handoff.md")
+		if wErr := os.WriteFile(targetFile, []byte(content), 0o644); wErr != nil {
+			return "", tempPath, wErr
+		}
+		workspacePath = targetFile
+	} else if tempPath == "" {
+		return "", "", errors.New("worktreePath is required when OS temp handoff write fails")
+	}
+
+	return workspacePath, tempPath, nil
+}
+
+// WriteHandoff writes `.agents/task/handoff.md` inside the task worktree (FR-QUO-04)
+// and also mirrors the document into the OS temporary directory.
 func WriteHandoff(worktreePath, content string) (string, error) {
 	if strings.TrimSpace(worktreePath) == "" {
 		return "", errors.New("worktreePath is required")
 	}
-	_ = EnsureAgentsExclude(worktreePath)
-	targetDir := filepath.Join(worktreePath, ".agents", "task")
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return "", err
-	}
-	targetFile := filepath.Join(targetDir, "handoff.md")
-	if err := os.WriteFile(targetFile, []byte(content), 0o644); err != nil {
-		return "", err
-	}
-	return targetFile, nil
+	wsPath, _, err := WriteHandoffPortable(worktreePath, filepath.Base(worktreePath), content)
+	return wsPath, err
 }
 
 type FinishWorktreeOptions struct {

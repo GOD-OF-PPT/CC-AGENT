@@ -54,6 +54,10 @@ import {
   convertImportedMessagesToHandoffEvents,
   upsertTaskLedgerArtifact,
 } from '../context/service.js';
+import {
+  buildAuthoritativeHandoffSkillPrompt,
+  extractHandoffSkillInvocation,
+} from '../skills/handoffSkill.js';
 import { resolveLiveHarnessModel } from '../teams/routes.js';
 import type { AppDb } from '../db/index.js';
 import { sliceUtf8Bytes } from './wireProjection.js';
@@ -1521,7 +1525,18 @@ export class SessionService {
     });
 
     // Persist initial user prompt (including image/file attachment previews) into host_events
-    const prompt = opts.initialPrompt ?? task.description;
+    const rawPrompt = opts.initialPrompt ?? task.description;
+    const handoffInv =
+      opts.userVisiblePrompt !== null
+        ? extractHandoffSkillInvocation(rawPrompt, opts.chips)
+        : { invoked: false, focusArgs: '', displayPrompt: rawPrompt };
+    const prompt = handoffInv.invoked
+      ? buildAuthoritativeHandoffSkillPrompt({
+          focusArgs: handoffInv.focusArgs,
+          taskId: task.id,
+          ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
+        })
+      : rawPrompt;
     if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role) && prompt) {
       await this.db
         .update(tasks)
@@ -1546,7 +1561,11 @@ export class SessionService {
       }).catch(() => {});
     }
     const visiblePrompt =
-      opts.userVisiblePrompt !== undefined ? opts.userVisiblePrompt : prompt;
+      opts.userVisiblePrompt !== undefined
+        ? opts.userVisiblePrompt
+        : handoffInv.invoked
+          ? handoffInv.displayPrompt
+          : prompt;
     if (
       !opts.skipInitialUserEvent &&
       opts.userVisiblePrompt !== null &&
@@ -1822,8 +1841,18 @@ export class SessionService {
       .limit(1);
     if (!project) throw new Error('Project not found');
 
+    const handoffInv = extractHandoffSkillInvocation(prompt, chips);
+    const wirePrompt = handoffInv.invoked
+      ? buildAuthoritativeHandoffSkillPrompt({
+          focusArgs: handoffInv.focusArgs,
+          taskId: task.id,
+          ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
+        })
+      : prompt;
+    const visiblePrompt = handoffInv.invoked ? handoffInv.displayPrompt : prompt;
+
     // Auto-title placeholder free-chat sessions from the user's first message
-    const trimmedPrompt = prompt.trim();
+    const trimmedPrompt = visiblePrompt.trim();
     if (
       trimmedPrompt &&
       (task.title === '自由对话' || task.title === '新对话' || task.title === '新会话')
@@ -1880,7 +1909,8 @@ export class SessionService {
         await this.beforeReattachReleasedTask(task).catch(() => {});
       }
       const created = await this.startSessionForTask(task, project, {
-        initialPrompt: prompt,
+        initialPrompt: wirePrompt,
+        userVisiblePrompt: visiblePrompt,
         attachments,
         resumeThreadId: latest?.externalThreadId ?? undefined,
         parentSessionId: latest?.id,
@@ -1898,7 +1928,7 @@ export class SessionService {
       prevAct.idleSinceAt = undefined;
       prevAct.postIdleLiveEvents = 0;
     }
-    await this.recordUserMessageEvent(task.hostId, task.id, latest.id, prompt, attachments, {
+    await this.recordUserMessageEvent(task.hostId, task.id, latest.id, visiblePrompt, attachments, {
       chips,
       worktreePath: task.worktreePath,
       crossSession,
@@ -1910,7 +1940,7 @@ export class SessionService {
         createWSFrame<SessionSendCommand>('session.send', {
           sessionId: latest.id,
           taskId: task.id,
-          prompt,
+          prompt: wirePrompt,
           attachments,
           ...(collaborationMode ? { collaborationMode } : {}),
         }),
@@ -1919,7 +1949,8 @@ export class SessionService {
     } catch {
       // Session process may have exited after Host restart -> stateless resume (FR-HOST-04 / D39)
       const resumed = await this.startSessionForTask(task, project, {
-        initialPrompt: prompt,
+        initialPrompt: wirePrompt,
+        userVisiblePrompt: visiblePrompt,
         attachments,
         resumeThreadId: latest.externalThreadId ?? undefined,
         parentSessionId: latest.id,
@@ -2881,6 +2912,17 @@ export class SessionService {
     }
 
     const composedPrompt = formatPromptWithChips(prompt, chips, task.harness as HarnessKind);
+    const steerHandoffInv = extractHandoffSkillInvocation(composedPrompt, chips);
+    const wireSteerPrompt = steerHandoffInv.invoked
+      ? buildAuthoritativeHandoffSkillPrompt({
+          focusArgs: steerHandoffInv.focusArgs,
+          taskId: task.id,
+          ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
+        })
+      : composedPrompt;
+    const visibleSteerPrompt = steerHandoffInv.invoked
+      ? steerHandoffInv.displayPrompt
+      : composedPrompt;
     const latest = await this.getLatestSession(task.id);
 
     if (
@@ -2901,13 +2943,13 @@ export class SessionService {
           createWSFrame<SessionSteerCommand>('session.steer', {
             sessionId: latest.id,
             taskId: task.id,
-            prompt: composedPrompt,
+            prompt: wireSteerPrompt,
             attachments,
             ...(collaborationMode ? { collaborationMode } : {}),
           }),
           20_000,
         );
-        await this.recordUserMessageEvent(task.hostId, task.id, latest.id, composedPrompt, attachments, {
+        await this.recordUserMessageEvent(task.hostId, task.id, latest.id, visibleSteerPrompt, attachments, {
           steer: true,
           chips,
           worktreePath: task.worktreePath,
@@ -2958,7 +3000,8 @@ export class SessionService {
     }
 
     const resumed = await this.startSessionForTask(task, project, {
-      initialPrompt: composedPrompt,
+      initialPrompt: wireSteerPrompt,
+      userVisiblePrompt: visibleSteerPrompt,
       attachments,
       resumeThreadId: latest?.externalThreadId ?? undefined,
       parentSessionId: latest?.id,
@@ -4387,11 +4430,12 @@ export class SessionService {
         ]
       : await Promise.all([
           this.hub
-            .requestHost<{ path: string }>(
+            .requestHost<{ path: string; tempPath?: string }>(
               task.hostId,
               createWSFrame<WriteHandoffCommand>('git.write_handoff', {
                 worktreePath,
                 content: handoffMarkdown,
+                taskId: task.id,
               }),
             )
             .catch(() => null),
@@ -4408,12 +4452,16 @@ export class SessionService {
             .catch(() => null),
         ]);
     const handoffPath = handoffWriteRes?.path ?? '';
+    const handoffTempPath = handoffWriteRes?.tempPath ?? '';
+    const handoffDisplayRef = handoffTempPath
+      ? `\`${handoffTempPath}\`（工作区镜像：\`.agents/task/handoff.md\`）`
+      : '`.agents/task/handoff.md`';
     const ledgerWritten = Boolean(ledgerWriteRes?.path);
 
     const modeHint =
       handoff.mode === 'delta_since_target_last_seen'
         ? `增量回切（原生线程热恢复，仅补发离开后的 ${handoff.includedEventCount} 条增量事件，约 ${handoff.estimatedTokens} tokens）`
-        : `结构化账本 + 动态交接（账本约 ${ledger.estimatedTokens} tokens）`;
+        : `结构化账本 + 权威便携交接（账本约 ${ledger.estimatedTokens} tokens）`;
 
     const bridgeHints: string[] = [];
     if (bridgeMcpNames.length > 0) {
@@ -4433,18 +4481,20 @@ export class SessionService {
     }
     const bridgeSuffix = bridgeHints.length > 0 ? ` ${bridgeHints.join('；')}。` : '';
 
+    const hasHandoffFile = Boolean(handoffPath || handoffTempPath);
     const fileReadInstruction =
-      handoff.mode === 'delta_since_target_last_seen' && handoffPath
-        ? '请先阅读 `.agents/task/handoff.md` 中的离线增量变更与磁盘对账清单（全局进度见 `.agents/task/ledger.md`）'
-        : ledgerWritten && handoffPath
-          ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度、中断现场与待办（细节见 \`.agents/task/handoff.md\`）`
+      handoff.mode === 'delta_since_target_last_seen' && hasHandoffFile
+        ? `请先阅读 ${handoffDisplayRef} 中的离线增量变更与磁盘对账清单（全局进度见 \`.agents/task/ledger.md\`）`
+        : ledgerWritten && hasHandoffFile
+          ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度、中断现场与待办（权威交接详情见 ${handoffDisplayRef}）`
           : ledgerWritten
             ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度、中断现场与待办`
-            : handoffPath
-              ? '请先阅读 `.agents/task/handoff.md` 了解上下文与当前改动'
+            : hasHandoffFile
+              ? `请先阅读 ${handoffDisplayRef} 了解上下文与当前改动`
               : '';
 
-    const inlineFallbackBody = `${ledger.markdown}\n\n---\n\n${handoffMarkdown}`.slice(0, 12_000);
+    // Avoid duplicating ledger.markdown inline when handoffMarkdown already references it cleanly
+    const inlineFallbackBody = handoffMarkdown.slice(0, 12_000);
 
     let handoffPrompt: string;
     if (isZeroHandoffDroidSwap) {

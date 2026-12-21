@@ -58,3 +58,67 @@ func TestScanSkillsDiscoversGlobalAndProjectOverrides(t *testing.T) {
 		t.Fatalf("missing expected skills (tdd=%v deploy=%v review=%v): %+v", foundTdd, foundDeploy, foundReview, items)
 	}
 }
+
+func TestScanSkillsParsesHandoffFrontmatterMetaAndCcSwitchRoot(t *testing.T) {
+	home := t.TempDir()
+	repo := t.TempDir()
+
+	// Without local handoff skill, builtin authoritative /handoff fallback must be present
+	fallbackItems := ScanSkillsWithHome(home, repo, "")
+	foundBuiltinHandoff := false
+	for _, it := range fallbackItems {
+		if it.Trigger == "/handoff" {
+			foundBuiltinHandoff = true
+			if it.Source != "builtin" || !it.DisableModelInvocation || it.ArgumentHint == "" {
+				t.Fatalf("unexpected builtin /handoff entry: %+v", it)
+			}
+		}
+	}
+	if !foundBuiltinHandoff {
+		t.Fatalf("expected builtin /handoff fallback when no local handoff skill exists")
+	}
+
+	// Install mattpocock/skills@handoff under ~/.cc-switch/skills/handoff/SKILL.md
+	ccSwitchSkill := filepath.Join(home, ".cc-switch", "skills", "handoff", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(ccSwitchSkill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw := "---\nname: handoff\ndescription: Compact the current conversation into a handoff document.\nargument-hint: \"What will the next session be used for?\"\ndisable-model-invocation: true\n---\n\nWrite a handoff document.\n"
+	if err := os.WriteFile(ccSwitchSkill, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	items := ScanSkillsWithHome(home, repo, "")
+	foundGlobalHandoff := false
+	for _, it := range items {
+		if it.Trigger == "/handoff" {
+			foundGlobalHandoff = true
+			if it.Source != "global_skill" {
+				t.Fatalf("expected global_skill override from .cc-switch/skills, got %+v", it)
+			}
+			if it.ArgumentHint != "What will the next session be used for?" {
+				t.Fatalf("expected argumentHint parsed, got %q", it.ArgumentHint)
+			}
+			if !it.DisableModelInvocation {
+				t.Fatalf("expected disableModelInvocation=true, got %+v", it)
+			}
+		}
+	}
+	if !foundGlobalHandoff {
+		t.Fatalf("expected /handoff discovered from .cc-switch/skills")
+	}
+
+	caps := ScanSkillCapabilitiesWithHome(home, repo)
+	foundCap := false
+	for _, c := range caps {
+		if c.Slug == "handoff" {
+			foundCap = true
+			if !c.DisableModelInvocation || c.ArgumentHint != "What will the next session be used for?" {
+				t.Fatalf("unexpected skill capability metadata: %+v", c)
+			}
+		}
+	}
+	if !foundCap {
+		t.Fatalf("expected handoff capability entry")
+	}
+}

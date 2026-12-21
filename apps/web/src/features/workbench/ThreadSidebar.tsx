@@ -52,6 +52,7 @@ import {
   type ProjectItem,
   type WorktreeSetupProgressItem,
 } from '../../lib/api';
+import { formatTpsNumber, type ModelTpsSnapshot } from '../../lib/modelTps';
 import {
   countSessionsByHarness,
   formatFullTimestamp,
@@ -78,6 +79,7 @@ export interface ThreadSidebarProps {
   projects: ProjectItem[];
   unifiedSessions: UnifiedSessionItem[];
   worktreeProgressByTask?: Record<string, WorktreeSetupProgressItem>;
+  sessionTpsByTaskId?: Record<string, ModelTpsSnapshot>;
   selection: WorkbenchSelection;
   syncing?: boolean;
   onSelectSession: (next: WorkbenchSelection) => void;
@@ -140,6 +142,7 @@ export function ThreadSidebar({
   projects,
   unifiedSessions,
   worktreeProgressByTask = {},
+  sessionTpsByTaskId,
   selection,
   syncing = false,
   onSelectSession,
@@ -725,6 +728,12 @@ export function ThreadSidebar({
       item.status === 'failed' ||
       Boolean(wtProg?.requiresApproval);
     const isIdleRow = !isRunningRow && !isAttentionRow && !item.unread && !selected;
+    const rowTps = item.kind === 'task' ? sessionTpsByTaskId?.[item.id] : undefined;
+    const showRowTps = Boolean(
+      item.kind === 'task' &&
+        sessionTpsByTaskId &&
+        (isRunningRow || (selected && rowTps?.currentTps && rowTps.currentTps > 0)),
+    );
 
     return (
       <div
@@ -847,6 +856,20 @@ export function ThreadSidebar({
           </div>
           <div className="v3-thread-sub">
             <HarnessBadge harness={item.harness} size="xs" />
+            {showRowTps && (
+              <span
+                className={`v3-thread-tps mono ${rowTps?.phase === 'streaming' ? 'is-streaming' : ''}`}
+                title={
+                  rowTps?.currentTps && rowTps.currentTps > 0
+                    ? `会话实时吞吐 ${formatTpsNumber(rowTps.currentTps)} tok/s`
+                    : '会话等待模型输出…'
+                }
+              >
+                {rowTps?.currentTps && rowTps.currentTps > 0
+                  ? `TPS ${formatTpsNumber(rowTps.currentTps)}`
+                  : 'TPS …'}
+              </span>
+            )}
             {item.role && (
               <span className="v3-origin-tag" title={item.role}>
                 {item.role === 'orchestrator'

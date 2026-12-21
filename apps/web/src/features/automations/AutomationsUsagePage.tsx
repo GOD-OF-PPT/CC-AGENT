@@ -6,6 +6,7 @@ import {
   type AutomationItem,
   type ModelChannelItem,
   type ProjectItem,
+  type TaskItem,
   type UsageSummaryResponse,
 } from '../../lib/api';
 import { formatUiError } from '../../lib/uiError';
@@ -15,6 +16,7 @@ import { resolveChannelModels } from '../../lib/modelCatalog';
 
 interface AutomationsUsagePageProps {
   projects: ProjectItem[];
+  tasks?: TaskItem[];
   modelChannels?: ModelChannelItem[];
   onOpenTask: (taskId: string) => void;
 }
@@ -48,6 +50,7 @@ function isValidFiveFieldCron(expr: string): boolean {
 
 export function AutomationsUsagePage({
   projects,
+  tasks = [],
   modelChannels = [],
   onOpenTask,
 }: AutomationsUsagePageProps) {
@@ -409,7 +412,7 @@ export function AutomationsUsagePage({
                   />
                 </div>
                 <div className="cc-field">
-                  <span className="cc-label">{mode === 'task' ? '目标项目' : '目标会话 ID'}</span>
+                  <span className="cc-label">{mode === 'task' ? '目标项目' : '目标会话'}</span>
                   {mode === 'task' ? (
                     <StudioSelect
                       ariaLabel="选择目标项目"
@@ -419,15 +422,57 @@ export function AutomationsUsagePage({
                       options={projects.map((p) => ({ value: p.id, label: p.name }))}
                     />
                   ) : (
-                    <input
-                      className="cc-input mono"
-                      value={targetTaskId}
-                      onChange={(e) => {
-                        setTargetTaskId(e.target.value);
-                        if (formError) setFormError(null);
-                      }}
-                      placeholder="目标会话 ID，如 t-d1694dd2"
-                    />
+                    <div style={{ display: 'grid', gap: 6 }}>
+                      {tasks.filter((t) => t.status !== 'cancelled' && t.status !== 'completed').length > 0 && (
+                        <StudioSelect
+                          ariaLabel="选择目标会话"
+                          value={
+                            tasks.some((t) => t.id === targetTaskId.trim())
+                              ? targetTaskId.trim()
+                              : ''
+                          }
+                          placeholder="从已有会话中选择目标…"
+                          onChange={(val) => {
+                            setTargetTaskId(val);
+                            if (formError) setFormError(null);
+                            if (!name.trim()) {
+                              const picked = tasks.find((t) => t.id === val);
+                              if (picked) {
+                                setName(
+                                  mode === 'watchdog_task'
+                                    ? `${picked.title.slice(0, 32)} · 防停守护`
+                                    : `${picked.title.slice(0, 32)} · 定时唤醒`,
+                                );
+                              }
+                            }
+                          }}
+                          options={[...tasks]
+                            .filter((t) => t.status !== 'cancelled' && t.status !== 'completed')
+                            .sort(
+                              (a, b) =>
+                                Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || ''),
+                            )
+                            .slice(0, 60)
+                            .map((t) => ({
+                              value: t.id,
+                              label: `${t.title.slice(0, 36)} · ${t.harness.toUpperCase()} · ${t.id}`,
+                            }))}
+                        />
+                      )}
+                      <input
+                        className="cc-input mono"
+                        value={targetTaskId}
+                        onChange={(e) => {
+                          setTargetTaskId(e.target.value);
+                          if (formError) setFormError(null);
+                        }}
+                        placeholder={
+                          tasks.length > 0
+                            ? '或直接输入目标会话 ID，如 t-d1694dd2'
+                            : '目标会话 ID，如 t-d1694dd2'
+                        }
+                      />
+                    </div>
                   )}
                 </div>
                 <label className="cc-field">

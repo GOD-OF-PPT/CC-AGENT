@@ -228,10 +228,11 @@ export interface WorktreeVerifyCommand {
   timeoutSeconds?: number;
 }
 
-/** Write .agents/task/handoff.md into a worktree before cross-executor switch. */
+/** Write portable handoff document to OS temp directory (and optional .agents/task/handoff.md workspace mirror) before cross-executor switch. */
 export interface WriteHandoffCommand {
   worktreePath: string;
   content: string;
+  taskId?: string;
 }
 
 /** Read a shared artifact under .agents/task/ (text or base64 for binary images). */
@@ -596,6 +597,8 @@ export interface SkillCatalogEntry {
   source: string;
   harness?: string;
   filePath?: string;
+  argumentHint?: string;
+  disableModelInvocation?: boolean;
 }
 
 /** Request Host to passively discover SKILL.md files and built-in slash commands. */
@@ -823,6 +826,8 @@ export interface SkillCapabilityEntry {
   source: string;
   nativeHarnesses: string[];
   filePath?: string;
+  argumentHint?: string;
+  disableModelInvocation?: boolean;
   portable: boolean;
 }
 

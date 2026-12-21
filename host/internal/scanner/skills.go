@@ -40,11 +40,30 @@ var builtinHarnessCommands = []protocol.SkillCatalogEntry{
 		Description: "检查项目结构、脚本入口并初始化 AGENTS.md 协作规范",
 		Source:      "builtin",
 	},
+	{
+		Trigger:                "/handoff",
+		Name:                   "handoff",
+		Description:            "按开源权威 mattpocock/skills@handoff 将当前会话浓缩为便携交接文档（保存至系统临时目录）",
+		Source:                 "builtin",
+		ArgumentHint:           "下一会话将聚焦什么目标？（选填）",
+		DisableModelInvocation: true,
+	},
 }
 
-// ParseSkillFrontmatter extracts `name` and `description` from a SKILL.md YAML frontmatter block.
-func ParseSkillFrontmatter(raw, fallbackName string) (name, description string) {
-	name = strings.TrimSpace(fallbackName)
+// SkillFrontmatterMeta holds parsed metadata from a SKILL.md YAML frontmatter block.
+type SkillFrontmatterMeta struct {
+	Name                   string
+	Description            string
+	ArgumentHint           string
+	DisableModelInvocation bool
+}
+
+// ParseSkillFrontmatterMeta extracts `name`, `description`, `argument-hint`, and
+// `disable-model-invocation` from a SKILL.md YAML frontmatter block.
+func ParseSkillFrontmatterMeta(raw, fallbackName string) SkillFrontmatterMeta {
+	meta := SkillFrontmatterMeta{
+		Name: strings.TrimSpace(fallbackName),
+	}
 	text := strings.ReplaceAll(raw, "\r\n", "\n")
 	trimmed := strings.TrimSpace(text)
 
@@ -63,16 +82,29 @@ func ParseSkillFrontmatter(raw, fallbackName string) (name, description string) 
 				}
 				key := strings.ToLower(strings.TrimSpace(ln[:colon]))
 				val := strings.Trim(strings.TrimSpace(ln[colon+1:]), `"'`)
-				if key == "name" && val != "" {
-					name = val
-				} else if key == "description" && val != "" && description == "" {
-					description = val
+				switch key {
+				case "name":
+					if val != "" {
+						meta.Name = val
+					}
+				case "description":
+					if val != "" && meta.Description == "" {
+						meta.Description = val
+					}
+				case "argument-hint", "argument_hint", "argumenthint":
+					if val != "" && meta.ArgumentHint == "" {
+						meta.ArgumentHint = val
+					}
+				case "disable-model-invocation", "disable_model_invocation", "disablemodelinvocation":
+					if strings.EqualFold(val, "true") {
+						meta.DisableModelInvocation = true
+					}
 				}
 			}
 		}
 	}
 
-	if description == "" {
+	if meta.Description == "" {
 		// Fallback to first non-heading non-frontmatter prose line
 		body := trimmed
 		if strings.HasPrefix(body, "---\n") {
@@ -85,17 +117,26 @@ func ParseSkillFrontmatter(raw, fallbackName string) (name, description string) 
 			if ln == "" || strings.HasPrefix(ln, "#") || strings.HasPrefix(ln, "---") {
 				continue
 			}
-			description = ln
+			meta.Description = ln
 			break
 		}
 	}
-	if len(description) > 180 {
-		description = description[:180] + "…"
+	if len(meta.Description) > 180 {
+		meta.Description = meta.Description[:180] + "…"
 	}
-	if description == "" {
-		description = "本地发现的自定义 Skill"
+	if meta.Description == "" {
+		meta.Description = "本地发现的自定义 Skill"
 	}
-	return name, description
+	if len(meta.ArgumentHint) > 160 {
+		meta.ArgumentHint = meta.ArgumentHint[:160] + "…"
+	}
+	return meta
+}
+
+// ParseSkillFrontmatter extracts `name` and `description` from a SKILL.md YAML frontmatter block.
+func ParseSkillFrontmatter(raw, fallbackName string) (name, description string) {
+	meta := ParseSkillFrontmatterMeta(raw, fallbackName)
+	return meta.Name, meta.Description
 }
 
 var allNativeSkillHarnesses = []string{"codex", "claude", "droid", "antigravity", "dsh"}
@@ -143,8 +184,8 @@ func scanSkillRootDetailed(rootDir, source, harnessHint string, out map[string]*
 		if len(data) > 8192 {
 			data = data[:8192]
 		}
-		name, desc := ParseSkillFrontmatter(string(data), dirName)
-		slug := strings.TrimLeft(strings.TrimSpace(name), "/")
+		meta := ParseSkillFrontmatterMeta(string(data), dirName)
+		slug := strings.TrimLeft(strings.TrimSpace(meta.Name), "/")
 		if slug == "" {
 			slug = dirName
 		}
@@ -156,12 +197,14 @@ func scanSkillRootDetailed(rootDir, source, harnessHint string, out map[string]*
 			addSkillHarnesses(existing.harnesses, harnessHint)
 			if overwrite {
 				existing.entry = protocol.SkillCatalogEntry{
-					Trigger:     trigger,
-					Name:        name,
-					Description: desc,
-					Source:      source,
-					Harness:     harnessHint,
-					FilePath:    skillFile,
+					Trigger:                trigger,
+					Name:                   meta.Name,
+					Description:            meta.Description,
+					Source:                 source,
+					Harness:                harnessHint,
+					FilePath:               skillFile,
+					ArgumentHint:           meta.ArgumentHint,
+					DisableModelInvocation: meta.DisableModelInvocation,
 				}
 				existing.slug = slug
 			}
@@ -172,12 +215,14 @@ func scanSkillRootDetailed(rootDir, source, harnessHint string, out map[string]*
 		out[key] = &discoveredSkillRecord{
 			slug: slug,
 			entry: protocol.SkillCatalogEntry{
-				Trigger:     trigger,
-				Name:        name,
-				Description: desc,
-				Source:      source,
-				Harness:     harnessHint,
-				FilePath:    skillFile,
+				Trigger:                trigger,
+				Name:                   meta.Name,
+				Description:            meta.Description,
+				Source:                 source,
+				Harness:                harnessHint,
+				FilePath:               skillFile,
+				ArgumentHint:           meta.ArgumentHint,
+				DisableModelInvocation: meta.DisableModelInvocation,
 			},
 			harnesses: hSet,
 		}
@@ -212,6 +257,7 @@ func collectSkillRecordsWithHome(homeDir, repoPath string) map[string]*discovere
 			harness string
 		}{
 			{".agents/skills", "all"},
+			{".cc-switch/skills", "all"},
 			{".claude/skills", "claude"},
 			{".codex/skills", "codex"},
 			{".codex/skills/.system", "codex"},
@@ -237,6 +283,7 @@ func collectSkillRecordsWithHome(homeDir, repoPath string) map[string]*discovere
 			harness string
 		}{
 			{".agents/skills", "all"},
+			{".cc-switch/skills", "all"},
 			{".claude/skills", "claude"},
 			{".codex/skills", "codex"},
 			{".factory/skills", "droid"},
@@ -279,14 +326,16 @@ func ScanSkillCapabilitiesWithHome(homeDir, repoPath string) []protocol.SkillCap
 	out := make([]protocol.SkillCapabilityEntry, 0, len(records))
 	for _, rec := range records {
 		out = append(out, protocol.SkillCapabilityEntry{
-			Slug:            rec.slug,
-			Trigger:         rec.entry.Trigger,
-			Name:            rec.entry.Name,
-			Description:     rec.entry.Description,
-			Source:          rec.entry.Source,
-			NativeHarnesses: sortedHarnessList(rec.harnesses),
-			FilePath:        rec.entry.FilePath,
-			Portable:        true,
+			Slug:                   rec.slug,
+			Trigger:                rec.entry.Trigger,
+			Name:                   rec.entry.Name,
+			Description:            rec.entry.Description,
+			Source:                 rec.entry.Source,
+			NativeHarnesses:        sortedHarnessList(rec.harnesses),
+			FilePath:               rec.entry.FilePath,
+			ArgumentHint:           rec.entry.ArgumentHint,
+			DisableModelInvocation: rec.entry.DisableModelInvocation,
+			Portable:               true,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {

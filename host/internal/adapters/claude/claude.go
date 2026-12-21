@@ -225,6 +225,8 @@ type claudeSession struct {
 	effort           string
 	permLevel        protocol.PermissionLevel
 	reloadOnNextTurn bool
+	streamedText     bool
+	streamedThinking bool
 }
 
 func prepareClaudeMCPConfig(mcp *adapters.SessionMCPConfig, extras []adapters.SessionMCPConfig) (string, func(), error) {
@@ -390,19 +392,22 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 
 func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 	var env struct {
-		Type      string          `json:"type"`
-		Subtype   string          `json:"subtype"`
-		SessionID string          `json:"session_id"`
-		RequestID string          `json:"request_id"`
-		Request   json.RawMessage `json:"request"`
-		Message   json.RawMessage `json:"message"`
-		Usage     json.RawMessage `json:"usage"`
-		Result    string          `json:"result"`
-		IsError   bool            `json:"is_error"`
+		Type            string          `json:"type"`
+		Subtype         string          `json:"subtype"`
+		SessionID       string          `json:"session_id"`
+		ParentToolUseID *string         `json:"parent_tool_use_id"`
+		RequestID       string          `json:"request_id"`
+		Request         json.RawMessage `json:"request"`
+		Message         json.RawMessage `json:"message"`
+		Event           json.RawMessage `json:"event"`
+		Usage           json.RawMessage `json:"usage"`
+		Result          string          `json:"result"`
+		IsError         bool            `json:"is_error"`
 	}
 	if json.Unmarshal(msg.Raw, &env) != nil {
 		return
 	}
+	isSubagent := env.ParentToolUseID != nil && strings.TrimSpace(*env.ParentToolUseID) != ""
 
 	if env.SessionID != "" {
 		s.mu.Lock()
@@ -453,6 +458,56 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 	case "control_request":
 		go s.handleControlRequest(env.RequestID, env.Request)
 
+	case "stream_event":
+		if isSubagent || len(env.Event) == 0 {
+			return
+		}
+		var ev struct {
+			Type  string `json:"type"`
+			Delta struct {
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				Thinking string `json:"thinking"`
+			} `json:"delta"`
+		}
+		if json.Unmarshal(env.Event, &ev) != nil {
+			return
+		}
+		switch ev.Type {
+		case "message_start":
+			s.mu.Lock()
+			s.streamedText = false
+			s.streamedThinking = false
+			s.mu.Unlock()
+		case "content_block_delta":
+			if s.cb.Emit == nil {
+				return
+			}
+			switch ev.Delta.Type {
+			case "text_delta":
+				if ev.Delta.Text != "" {
+					s.mu.Lock()
+					s.streamedText = true
+					s.mu.Unlock()
+					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeMessage, map[string]any{
+						"role":  "assistant",
+						"delta": true,
+						"text":  redact.String(ev.Delta.Text),
+					})
+				}
+			case "thinking_delta":
+				if ev.Delta.Thinking != "" {
+					s.mu.Lock()
+					s.streamedThinking = true
+					s.mu.Unlock()
+					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeReasoning, map[string]any{
+						"delta": true,
+						"text":  redact.String(ev.Delta.Thinking),
+					})
+				}
+			}
+		}
+
 	case "assistant":
 		var parsed struct {
 			Content []struct {
@@ -469,16 +524,34 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 				switch block.Type {
 				case "text":
 					if block.Text != "" {
-						s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeMessage, map[string]any{
-							"role": "assistant",
-							"text": redact.String(block.Text),
-						})
+						skip := false
+						if !isSubagent {
+							s.mu.Lock()
+							skip = s.streamedText
+							s.streamedText = false
+							s.mu.Unlock()
+						}
+						if !skip {
+							s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeMessage, map[string]any{
+								"role": "assistant",
+								"text": redact.String(block.Text),
+							})
+						}
 					}
 				case "thinking":
 					if block.Thinking != "" {
-						s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeReasoning, map[string]any{
-							"text": redact.String(block.Thinking),
-						})
+						skip := false
+						if !isSubagent {
+							s.mu.Lock()
+							skip = s.streamedThinking
+							s.streamedThinking = false
+							s.mu.Unlock()
+						}
+						if !skip {
+							s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeReasoning, map[string]any{
+								"text": redact.String(block.Thinking),
+							})
+						}
 					}
 				case "tool_use":
 					norm := adapters.NormalizeClaudeToolUse(block.ID, block.Name, block.Input)
@@ -488,6 +561,10 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 		}
 
 	case "result":
+		s.mu.Lock()
+		s.streamedText = false
+		s.streamedThinking = false
+		s.mu.Unlock()
 		if s.cb.OnTurnFinished != nil {
 			s.cb.OnTurnFinished()
 		}
@@ -755,6 +832,8 @@ func (s *claudeSession) respawnForModelLocked() error {
 	s.launch = nextLaunch
 	s.mcpCleanup = nextMCPCleanup
 	s.reloadOnNextTurn = false
+	s.streamedText = false
+	s.streamedThinking = false
 	if oldProc != nil {
 		go func() {
 			_ = oldProc.Close()

@@ -350,6 +350,7 @@ export function AssistantMessageActions({
   isMobileTouch = false,
   dayTime,
   turnDuration,
+  turnTps,
   onReply,
   onScrollToTop,
   onForkFromEvent,
@@ -362,6 +363,7 @@ export function AssistantMessageActions({
   isMobileTouch?: boolean;
   dayTime?: DayAwareTime | null;
   turnDuration?: string | null;
+  turnTps?: string | null;
   onReply?: (blockId: string, text: string) => void;
   onScrollToTop: () => void;
   onForkFromEvent?: (eventId: string) => Promise<void>;
@@ -497,11 +499,11 @@ export function AssistantMessageActions({
           {forkError}
         </span>
       )}
-      {(turnDuration || dayTime) && (
+      {(turnDuration || turnTps || dayTime) && (
         <span className="v3-msg-act-meta mono" data-tip={dayTime?.full}>
-          {turnDuration ? `${turnDuration}` : null}
-          {turnDuration && dayTime ? ' · ' : null}
-          {dayTime?.short}
+          {[turnDuration, turnTps ? `TPS ${turnTps}` : null, dayTime?.short]
+            .filter(Boolean)
+            .join(' · ')}
         </span>
       )}
     </div>

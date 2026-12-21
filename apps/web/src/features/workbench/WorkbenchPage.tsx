@@ -102,7 +102,15 @@ import {
   type CloudWSClient,
   type WsPhaseSnapshot,
 } from '../../lib/ws';
+import {
+  createIdleSessionTpsSnapshot,
+  extractExternalPreviewTurnTps,
+  formatTpsNumber,
+  type ModelTpsSnapshot,
+} from '../../lib/modelTps';
+import { useLiveModelTps } from '../../lib/useLiveModelTps';
 import { Composer, type ComposerAttachment, type ComposerHandle } from './Composer';
+import { ModelTpsBadge } from './composer/ModelTpsBadge';
 import { StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
 import { formatPromptWithChips } from './composer/composerFormat';
 import { getHistoryForThread } from './composer/promptHistory';
@@ -172,6 +180,8 @@ function loadSavedDockWidth(): number {
 
 const TIMELINE_VIS_STORAGE_KEY = 'cc_v3_timeline_vis';
 const PLAN_MODE_STORAGE_PREFIX = 'cc_plan_mode_v1:';
+const DRAFT_GOAL_STORAGE_PREFIX = 'cc_draft_goal_v1:';
+const DRAFT_WATCHDOG_STORAGE_PREFIX = 'cc_draft_wd_v1:';
 const PLAN_MODE_PROMPT_PREFIX =
   '【计划模式】请先只读调研并输出分步实施计划（含改动文件与验收方式），在我确认前不要修改任何文件或执行有副作用的命令。\n\n';
 
@@ -192,6 +202,47 @@ function saveThreadPlanMode(threadKey: string, enabled: boolean): void {
     }
   } catch {
     // ignore storage quota errors
+  }
+}
+
+function loadThreadDraftGoal(threadKey: string): string {
+  try {
+    return localStorage.getItem(`${DRAFT_GOAL_STORAGE_PREFIX}${threadKey}`) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function saveThreadDraftGoal(threadKey: string, goal: string): void {
+  try {
+    const trimmed = goal.trim();
+    if (trimmed) {
+      localStorage.setItem(`${DRAFT_GOAL_STORAGE_PREFIX}${threadKey}`, trimmed);
+    } else {
+      localStorage.removeItem(`${DRAFT_GOAL_STORAGE_PREFIX}${threadKey}`);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function loadThreadDraftWatchdog(threadKey: string): boolean {
+  try {
+    return localStorage.getItem(`${DRAFT_WATCHDOG_STORAGE_PREFIX}${threadKey}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveThreadDraftWatchdog(threadKey: string, enabled: boolean): void {
+  try {
+    if (enabled) {
+      localStorage.setItem(`${DRAFT_WATCHDOG_STORAGE_PREFIX}${threadKey}`, '1');
+    } else {
+      localStorage.removeItem(`${DRAFT_WATCHDOG_STORAGE_PREFIX}${threadKey}`);
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -332,6 +383,7 @@ interface WorkbenchPageProps {
   selectedHostId: string | null;
   ws: CloudWSClient | null;
   wsSnapshot?: WsPhaseSnapshot;
+  activeSessionTps?: ModelTpsSnapshot | null;
   onForceReconnectWs?: () => void;
   theme: 'dark' | 'light';
   themePreset?: ThemePreset;
@@ -387,6 +439,7 @@ export function WorkbenchPage({
   selectedHostId,
   ws,
   wsSnapshot,
+  activeSessionTps: externalActiveSessionTps,
   onForceReconnectWs,
   theme,
   themePreset = 'song_zen',
@@ -580,6 +633,10 @@ export function WorkbenchPage({
   const [draftOwnerKey, setDraftOwnerKey] = useState<string | null>(null);
   const [attachmentsOwnerKey, setAttachmentsOwnerKey] = useState<string | null>(null);
   const [planMode, setPlanMode] = useState<boolean>(() => loadThreadPlanMode(threadDraftKey));
+  const [draftGoal, setDraftGoal] = useState<string>(() => loadThreadDraftGoal(threadDraftKey));
+  const [draftWatchdog, setDraftWatchdog] = useState<boolean>(() =>
+    loadThreadDraftWatchdog(threadDraftKey),
+  );
 
   const prevDraftKeyRef = useRef<string | null>(null);
   const liveDraftRef = useRef<{
@@ -608,6 +665,8 @@ export function WorkbenchPage({
     setChips(loaded.chips);
     setDraftOwnerKey(threadDraftKey);
     setPlanMode(loadThreadPlanMode(threadDraftKey));
+    setDraftGoal(loadThreadDraftGoal(threadDraftKey));
+    setDraftWatchdog(loadThreadDraftWatchdog(threadDraftKey));
     if (!threadDraftKey.startsWith('new:')) {
       setParallelChoices([]);
     }
@@ -1320,6 +1379,59 @@ export function WorkbenchPage({
     }
   }, [activeTask, togglingWatchdog, onRefreshDetail, onRefreshWorkspace, showTransientNotice]);
 
+  const handleSaveSessionGoal = useCallback(
+    async (nextGoal: string, opts?: { enableWatchdog?: boolean }) => {
+      const cleaned = nextGoal.trim();
+      setError(null);
+      if (composerMode === 'task' && activeTask) {
+        await tasksApi.updateSettings(activeTask.id, { description: cleaned });
+        if (opts?.enableWatchdog && !activeTask.watchdogEnabled) {
+          await tasksApi.setWatchdog(activeTask.id, {
+            enabled: true,
+            reviveNow: true,
+          });
+        } else if (opts?.enableWatchdog === false && activeTask.watchdogEnabled && !cleaned) {
+          await tasksApi.setWatchdog(activeTask.id, {
+            enabled: false,
+            reviveNow: false,
+          });
+        }
+        await onRefreshDetail();
+        onRefreshWorkspace?.();
+        showTransientNotice(
+          cleaned
+            ? opts?.enableWatchdog
+              ? '已更新会话目标并同步刷新进度账本与 24h 防停守护'
+              : '已更新会话目标并同步刷新 .agents/task/ledger.md'
+            : '已清空当前会话目标',
+        );
+        return;
+      }
+
+      setDraftGoal(cleaned);
+      saveThreadDraftGoal(threadDraftKey, cleaned);
+      if (opts?.enableWatchdog !== undefined) {
+        setDraftWatchdog(opts.enableWatchdog);
+        saveThreadDraftWatchdog(threadDraftKey, opts.enableWatchdog);
+      }
+      showTransientNotice(
+        cleaned
+          ? opts?.enableWatchdog
+            ? '已锁定新会话目标与 24h 防停守护，发送首条指令后自动生效'
+            : '已锁定当前草稿目标，发送首条指令后自动写入任务目标与进度账本'
+          : '已清空草稿目标',
+      );
+    },
+    [
+      composerMode,
+      activeTask,
+      threadDraftKey,
+      onRefreshDetail,
+      onRefreshWorkspace,
+      showTransientNotice,
+    ],
+  );
+
   const activeExternalProject = useMemo(() => {
     if (!selectedExternal) return null;
     if (extPreview?.projectId) {
@@ -1952,10 +2064,16 @@ export function WorkbenchPage({
           }
         : undefined;
       const hasFollowupAtts = Boolean(apiAtts && apiAtts.length > 0);
+      const lockedDraftGoal = draftGoal.trim();
+      const firstMessageText = text || '请查看附件图片/文件';
+      const effectiveDescription =
+        lockedDraftGoal && lockedDraftGoal !== firstMessageText
+          ? `【会话目标】\n${lockedDraftGoal}\n\n【首条指令】\n${firstMessageText}`
+          : lockedDraftGoal || firstMessageText;
       const created = await tasksApi.create({
         ...(pid ? { projectId: pid } : { hostId: activeHost!.id, chatOnly: true }),
         title: baseTitle,
-        description: text || '请查看附件图片/文件',
+        description: effectiveDescription,
         mode: isFreeChat ? 'main_dir' : draftMode,
         ...(!isFreeChat && draftMode === 'worktree' && draftBaseBranch ? { baseBranch: draftBaseBranch } : {}),
         harness: draftHarness,
@@ -1963,10 +2081,19 @@ export function WorkbenchPage({
         model: draftModel,
         effort: draftEffort,
         permissionLevel: draftPerm,
+        ...(draftWatchdog ? { watchdogEnabled: true } : {}),
         collaborationMode,
         ...(handoffContract ? { handoffContract } : {}),
         ...(!hasFollowupAtts ? { asyncStart: true } : {}),
       });
+      if (lockedDraftGoal || draftWatchdog) {
+        saveThreadDraftGoal(submitThreadKey, '');
+        saveThreadDraftWatchdog(submitThreadKey, false);
+        if (isStillOnSubmitThread()) {
+          setDraftGoal('');
+          setDraftWatchdog(false);
+        }
+      }
       if (hasFollowupAtts) {
         try {
           await tasksApi.sendMessage(created.id, text || '请查看附件图片/文件', apiAtts, {
@@ -2694,6 +2821,50 @@ export function WorkbenchPage({
     () => (activeTask ? extractLatestContextUsage(matchedDetail?.events, activeTask.harness) : null),
     [matchedDetail?.events, activeTask?.harness],
   );
+
+  const { activeSessionTps: localActiveSessionTps } = useLiveModelTps({
+    ws,
+    tasks,
+    activeTask,
+    detail: matchedDetail,
+    enabled: externalActiveSessionTps === undefined,
+  });
+
+  const resolvedActiveSessionTps: ModelTpsSnapshot | null = useMemo(() => {
+    if (externalActiveSessionTps !== undefined) return externalActiveSessionTps;
+    return localActiveSessionTps;
+  }, [externalActiveSessionTps, localActiveSessionTps]);
+
+  const externalSessionTps: ModelTpsSnapshot | null = useMemo(() => {
+    if (!selectedExternal || selection.kind !== 'external') return null;
+    const extItem = extPreview?.item ?? selectedExternal;
+    const extModel = stagedExternalSwitch?.targetModel || resumeModel || '';
+    const hist = extractExternalPreviewTurnTps(
+      extPreview?.messages,
+      extItem.harness,
+      extModel,
+      `ext:${selectedExternal.id}`,
+    );
+    if (hist) {
+      return {
+        ...hist,
+        phase: extItem.activeWriting ? 'waiting' : 'idle',
+      };
+    }
+    return createIdleSessionTpsSnapshot({
+      taskId: `ext:${selectedExternal.id}`,
+      harness: extItem.harness,
+      model: extModel,
+      phase: extItem.activeWriting ? 'waiting' : 'idle',
+    });
+  }, [
+    selectedExternal,
+    selection.kind,
+    extPreview?.item,
+    extPreview?.messages,
+    stagedExternalSwitch?.targetModel,
+    resumeModel,
+  ]);
 
   const externalTimelineBlocks = useMemo(() => {
     if (!selectedExternal || selection.kind !== 'external') return [];
@@ -3556,6 +3727,7 @@ export function WorkbenchPage({
     repoLabel?: string;
     branchLabel?: string | null;
     statusTone?: 'accent' | 'amber' | 'green' | 'red' | 'muted';
+    sessionTps?: ModelTpsSnapshot | null;
   }) {
     return (
       <header className="cc-session-bar v5-mobile-single-bar">
@@ -3579,6 +3751,24 @@ export function WorkbenchPage({
               <span className={`v4-status-dot tone-${opts.statusTone}`} />
             )}
             <V5HarnessBadge harness={opts.harness} size="xs" />
+            {opts.sessionTps && (
+              <span
+                className={`v5-mob-tps mono ${
+                  opts.sessionTps.phase === 'streaming'
+                    ? 'is-streaming'
+                    : opts.sessionTps.phase === 'waiting' || opts.sessionTps.phase === 'tool'
+                      ? 'is-active'
+                      : ''
+                }`}
+              >
+                TPS{' '}
+                {opts.sessionTps.currentTps && opts.sessionTps.currentTps > 0
+                  ? `${formatTpsNumber(opts.sessionTps.currentTps)} t/s`
+                  : opts.sessionTps.phase !== 'idle'
+                    ? '…'
+                    : '—'}
+              </span>
+            )}
             {opts.repoLabel && (
               <span className="v5-mob-meta mono">
                 <span>{opts.repoLabel}</span>
@@ -3780,6 +3970,7 @@ export function WorkbenchPage({
                   harness: activeTask.harness,
                   repoLabel: activeTaskProject?.name || undefined,
                   branchLabel: activeTask.branchName,
+                  sessionTps: resolvedActiveSessionTps,
                   statusTone:
                     activeTask.status === 'waiting_approval' || activeTask.status === 'plan_review'
                       ? 'amber'
@@ -3933,6 +4124,12 @@ export function WorkbenchPage({
                     </span>
                   )}
                 </span>
+                <ModelTpsBadge
+                  tps={resolvedActiveSessionTps}
+                  alwaysVisible
+                  showLabel
+                  compact={centerWidthBand !== 'normal'}
+                />
                 {codexLockState === 'released' && (
                   <span
                     className="v4-lock-released-pill"
@@ -4057,6 +4254,18 @@ export function WorkbenchPage({
                           <span>{activeTask.watchdogEnabled ? '关闭 24h 防停守护' : '开启 24h 防停守护'}</span>
                         </button>
                       )}
+                      <button
+                        type="button"
+                        className="v3-session-more-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          composerApiRef.current?.openGoalEditor();
+                        }}
+                      >
+                        <EditPenIcon size={13} />
+                        <span>{activeTask.description?.trim() ? '编辑会话目标' : '设置会话目标'}</span>
+                      </button>
                       {onRenameSession && (
                         <button
                           type="button"
@@ -4466,6 +4675,8 @@ export function WorkbenchPage({
                 checkpoints={checkpoints}
                 harness={activeTask.harness}
                 isRunning={activeTask.status === 'running'}
+                liveTps={resolvedActiveSessionTps}
+                sessionTps={resolvedActiveSessionTps}
                 loading={!matchedDetail && (Boolean(detailLoading) || importedHistory.length === 0)}
                 loadingText="正在加载会话记录…"
                 hasMoreHistory={Boolean(matchedDetail?.eventsPagination?.hasMore)}
@@ -4518,6 +4729,7 @@ export function WorkbenchPage({
                     title: displayTitle,
                     harness: extItem.harness,
                     repoLabel: activeExternalProject?.name || undefined,
+                    sessionTps: externalSessionTps,
                     statusTone: extItem.activeWriting && extHostOnline ? 'amber' : 'muted',
                   })}
                   {renderMobileAttentionStrip()}
@@ -4629,6 +4841,12 @@ export function WorkbenchPage({
                         <span className="v4-status-dot" />
                       </span>
                     )}
+                    <ModelTpsBadge
+                      tps={externalSessionTps}
+                      alwaysVisible
+                      showLabel
+                      compact={centerWidthBand !== 'normal'}
+                    />
                   </div>
                   <div className="cc-session-bar-right">
                     {renderTimelineFilterBar()}
@@ -4857,6 +5075,7 @@ export function WorkbenchPage({
                 viewMode={timelineMode}
                 threadKey={threadDraftKey}
                 harness={selectedExternal.harness}
+                sessionTps={externalSessionTps}
                 loading={extLoading}
                 loadingText="正在从宿主机实时解析历史对话记录…"
                 hasMoreHistory={Boolean(extPreview?.hasMore)}
@@ -5436,6 +5655,11 @@ export function WorkbenchPage({
               return next;
             });
           }}
+          sessionGoal={composerMode === 'task' ? (activeTask?.description ?? '') : draftGoal}
+          watchdogEnabled={
+            composerMode === 'task' ? Boolean(activeTask?.watchdogEnabled) : draftWatchdog
+          }
+          onSaveGoal={handleSaveSessionGoal}
           onChangeDraftHarness={(next, defaultModel, defaultEffort, channelId) => {
             setDraftHarness(next);
             setDraftChannelId(channelId ?? null);
@@ -5755,6 +5979,25 @@ export function WorkbenchPage({
                   </span>
                   <span className="mono" style={{ fontSize: 11.5 }}>
                     {activeTask.watchdogEnabled ? '守护中 · 点击关闭' : '点击开启'}
+                  </span>
+                </button>
+              )}
+
+              {activeTask && (
+                <button
+                  type="button"
+                  className="cc-mobile-watchdog-bar"
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    composerApiRef.current?.openGoalEditor();
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <EditPenIcon size={15} />
+                    <span>{activeTask.description?.trim() ? '编辑会话目标' : '设置会话目标'}</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 11.5 }}>
+                    /goal →
                   </span>
                 </button>
               )}

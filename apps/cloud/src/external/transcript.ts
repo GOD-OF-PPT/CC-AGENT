@@ -167,6 +167,24 @@ export function redactSecrets(input: string): string {
     );
 }
 
+/**
+ * Stricter redaction applied to portable handoff documents per `mattpocock/skills@handoff`
+ * (redacts API keys, passwords, DB connection credentials, and email PII).
+ */
+export function redactHandoffSensitive(input: string): string {
+  if (!input) return input;
+  return redactSecrets(input)
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)([^@\s]+)(@)/gi, '$1[REDACTED]$3')
+    .replace(
+      /\b(password|passwd|pwd|api[_-]?key|apikey|secret|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key)\s*[:=]\s*["']?([^\s'",;]{4,})["']?/gi,
+      '$1=[REDACTED]',
+    )
+    .replace(
+      /\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g,
+      '$1***@$2',
+    );
+}
+
 const BOOTSTRAP_XML_TAGS = [
   'app-context',
   'multi_agent_role',

@@ -1146,6 +1146,7 @@ export const tasksApi = {
     id: string,
     patch: {
       title?: string;
+      description?: string;
       harness?: HarnessKind;
       channelId?: string | null;
       model?: string;

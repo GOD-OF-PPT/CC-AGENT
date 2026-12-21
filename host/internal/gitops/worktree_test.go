@@ -57,9 +57,21 @@ func TestConcurrentWorktreesDiffAndMerge(t *testing.T) {
 		t.Fatalf("expected branch agent/t-101, got %s", wt1.BranchName)
 	}
 
-	// Verify .agents/task/ is excluded from git status (FR-GIT-02)
-	if _, err := WriteHandoff(wt1.WorktreePath, "# handoff\ncontext"); err != nil {
-		t.Fatalf("WriteHandoff failed: %v", err)
+	// Verify .agents/task/ is excluded from git status (FR-GIT-02) and OS temp mirror is also written
+	wsHandoffPath, tempHandoffPath, err := WriteHandoffPortable(wt1.WorktreePath, "t-101", "# handoff\ncontext")
+	if err != nil {
+		t.Fatalf("WriteHandoffPortable failed: %v", err)
+	}
+	if wsHandoffPath == "" || tempHandoffPath == "" {
+		t.Fatalf("expected both workspace and OS temp handoff paths, got ws=%q temp=%q", wsHandoffPath, tempHandoffPath)
+	}
+	t.Cleanup(func() { _ = os.Remove(tempHandoffPath) })
+	if !strings.HasPrefix(tempHandoffPath, filepath.Join(os.TempDir(), "cc-agent-handoffs")) {
+		t.Fatalf("expected temp handoff inside OS temp dir, got %q", tempHandoffPath)
+	}
+	tempBytes, err := os.ReadFile(tempHandoffPath)
+	if err != nil || string(tempBytes) != "# handoff\ncontext" {
+		t.Fatalf("unexpected OS temp handoff content: err=%v body=%q", err, string(tempBytes))
 	}
 	statusOut, err := runGit(wt1.WorktreePath, "status", "--porcelain")
 	if err != nil {

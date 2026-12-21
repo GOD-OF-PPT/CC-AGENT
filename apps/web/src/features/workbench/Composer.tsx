@@ -168,6 +168,7 @@ export interface ComposerHandle {
   ingestPaste: (dataTransfer: DataTransfer | null) => void;
   ingestFiles: (files: File[]) => void;
   openModelPicker: () => void;
+  openGoalEditor: () => void;
   cycleEffort: () => void;
   cyclePermission: () => void;
 }
@@ -192,16 +193,25 @@ interface WorkbenchSlashAction {
   trigger: string;
   name: string;
   description: string;
+  argumentHint?: string;
   source: 'workbench';
-  action: 'compact' | 'clear' | 'fork' | 'model' | 'diff' | 'handoff' | 'draft-clear';
+  action: 'goal' | 'compact' | 'clear' | 'fork' | 'model' | 'diff' | 'switch' | 'draft-clear';
   taskOnly?: boolean;
 }
 
 const WORKBENCH_SLASH_ACTIONS: ReadonlyArray<WorkbenchSlashAction> = [
   {
+    trigger: '/goal',
+    name: 'goal',
+    description: '设置或更新当前会话目标与完成标准（可联动 24h 防停守护）',
+    argumentHint: '输入目标内容，或回车打开目标编辑框',
+    source: 'workbench',
+    action: 'goal',
+  },
+  {
     trigger: '/compact',
     name: 'compact',
-    description: '压缩上下文并开启携带 Portable Handoff 的新会话',
+    description: '压缩上下文并开启携带权威便携交接摘要的新会话',
     source: 'workbench',
     action: 'compact',
     taskOnly: true,
@@ -237,11 +247,11 @@ const WORKBENCH_SLASH_ACTIONS: ReadonlyArray<WorkbenchSlashAction> = [
     action: 'diff',
   },
   {
-    trigger: '/handoff',
-    name: 'handoff',
-    description: '打开同 worktree 执行器切换与交接面板',
+    trigger: '/switch',
+    name: 'switch',
+    description: '打开同 worktree 执行器切换与模型面板',
     source: 'workbench',
-    action: 'handoff',
+    action: 'switch',
     taskOnly: true,
   },
   {
@@ -444,6 +454,9 @@ export interface ComposerProps {
   contextUsage?: ContextUsageSummary | null;
   planMode?: boolean;
   onTogglePlanMode?: () => void;
+  sessionGoal?: string;
+  watchdogEnabled?: boolean;
+  onSaveGoal?: (goal: string, opts?: { enableWatchdog?: boolean }) => Promise<void> | void;
   onChangeDraftHarness: (
     next: HarnessKind,
     defaultModel: string,
@@ -553,6 +566,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     contextUsage = null,
     planMode = false,
     onTogglePlanMode,
+    sessionGoal = '',
+    watchdogEnabled = false,
+    onSaveGoal,
     onChangeDraftHarness,
     onChangeModel,
     onChangeEffort,
@@ -634,6 +650,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [planStripExpanded, setPlanStripExpanded] = useState(false);
   const [textPreview, setTextPreview] = useState<TextPreviewTarget | null>(null);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [goalEditorOpen, setGoalEditorOpen] = useState(false);
+  const [goalDraft, setGoalDraft] = useState('');
+  const [goalWatchdogDraft, setGoalWatchdogDraft] = useState(false);
+  const [goalSaving, setGoalSaving] = useState(false);
+  const goalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [quickPickerMode, setQuickPickerMode] = useState<'slash' | 'skill' | null>(null);
   const [quickPickerQuery, setQuickPickerQuery] = useState('');
@@ -1431,6 +1452,35 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setModelPickerOpen(true);
   }
 
+  function openGoalEditorInternal(initialText?: string) {
+    setOverflowOpen(false);
+    setQuickPickerMode(null);
+    setGoalDraft(initialText !== undefined ? initialText : sessionGoal);
+    setGoalWatchdogDraft(Boolean(watchdogEnabled));
+    setGoalEditorOpen(true);
+    window.setTimeout(() => {
+      goalTextareaRef.current?.focus();
+    }, 0);
+  }
+
+  async function commitGoalEditor(nextGoal: string, enableWatchdog: boolean) {
+    if (!onSaveGoal) {
+      setGoalEditorOpen(false);
+      onNotice('当前视图暂不支持设置会话目标');
+      return;
+    }
+    setGoalSaving(true);
+    try {
+      await onSaveGoal(nextGoal.trim(), { enableWatchdog });
+      setGoalEditorOpen(false);
+      window.setTimeout(() => textareaRef.current?.focus(), 0);
+    } catch (err) {
+      onError(formatUiError(err, '保存会话目标失败'));
+    } finally {
+      setGoalSaving(false);
+    }
+  }
+
   function applySkillChip(entry: SkillCatalogItem) {
     const rawName = (entry.name || entry.trigger.replace(/^[/\$]+/, '')).trim();
     if (!rawName) return;
@@ -1479,9 +1529,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       } else if (entry.action === 'diff') {
         stripTrigger(fromQuickPicker);
         onOpenDiff();
-      } else if (entry.action === 'handoff') {
+      } else if (entry.action === 'switch') {
         stripTrigger(fromQuickPicker);
         onOpenSwitchStrip();
+      } else if (entry.action === 'goal') {
+        stripTrigger(fromQuickPicker);
+        openGoalEditorInternal();
       } else if (entry.action === 'model') {
         stripTrigger(fromQuickPicker);
         openModelPickerInternal();
@@ -1690,6 +1743,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     processClipboardData,
     addFilesToComposer,
     openModelPickerInternal,
+    openGoalEditorInternal,
     cycleEffortInternal,
     cyclePermissionInternal,
   });
@@ -1697,6 +1751,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     processClipboardData,
     addFilesToComposer,
     openModelPickerInternal,
+    openGoalEditorInternal,
     cycleEffortInternal,
     cyclePermissionInternal,
   };
@@ -1718,6 +1773,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       },
       openModelPicker() {
         imperativeHandlersRef.current.openModelPickerInternal();
+      },
+      openGoalEditor() {
+        imperativeHandlersRef.current.openGoalEditorInternal();
       },
       cycleEffort() {
         imperativeHandlersRef.current.cycleEffortInternal();
@@ -2055,6 +2113,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
     const submittedPrompt = rawLivePrompt.trim();
     const submittedChips = [...chips];
+
+    // Direct `/goal [目标描述]` slash invocation: set goal immediately or open goal editor
+    const goalSlashMatch = submittedPrompt.match(/^[/／]goal(?:\s+([\s\S]*))?$/i);
+    if (goalSlashMatch && attachments.length === 0 && submittedChips.length === 0) {
+      const inlineGoal = (goalSlashMatch[1] ?? '').trim();
+      syncPromptAndCaret('', 0);
+      if (inlineGoal && onSaveGoal) {
+        await commitGoalEditor(inlineGoal, Boolean(watchdogEnabled));
+      } else {
+        openGoalEditorInternal(inlineGoal || undefined);
+      }
+      return;
+    }
 
     if (!submittedPrompt && attachments.length === 0 && submittedChips.length === 0) {
       onNotice('请先输入消息、添加 @ 引用或粘贴附件后再发送');
@@ -2664,6 +2735,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       <span className={`v3-skill-src-tag src-${item.source}`}>
                         {skillSourceLabel(item.source)}
                       </span>
+                      {'argumentHint' in item && item.argumentHint && (
+                        <span className="v3-popover-arghint" title={item.argumentHint}>
+                          [{item.argumentHint}]
+                        </span>
+                      )}
                     </span>
                     <span className="v3-popover-desc">{item.description}</span>
                   </button>
@@ -2753,6 +2829,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       <span className={`v3-skill-src-tag src-${item.source}`}>
                         {skillSourceLabel(item.source)}
                       </span>
+                      {item.argumentHint && (
+                        <span className="v3-popover-arghint" title={item.argumentHint}>
+                          [{item.argumentHint}]
+                        </span>
+                      )}
                     </span>
                     <span className="v3-popover-desc">{item.description}</span>
                   </button>
@@ -3631,6 +3712,102 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         </div>
       )}
 
+      {/* Session Goal Active Indicator Strip & Inline Goal Editor (`/goal`) */}
+      {!goalEditorOpen && sessionGoal.trim() && (
+        <div className="v3-goal-strip" role="status">
+          <span className="v3-goal-strip-badge">目标</span>
+          <span className="v3-goal-strip-text" title={sessionGoal.trim()}>
+            {sessionGoal.trim().replace(/\s+/g, ' ')}
+          </span>
+          {onSaveGoal && (
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={() => openGoalEditorInternal()}
+            >
+              编辑目标
+            </button>
+          )}
+        </div>
+      )}
+
+      {goalEditorOpen && (
+        <div className="v3-goal-editor-panel" role="region" aria-label="设置会话目标">
+          <div className="v3-goal-editor-head">
+            <strong className="v3-goal-editor-title">设置会话目标与完成标准 (/goal)</strong>
+            <span className="v3-goal-editor-sub">
+              同步写入任务进度账本 (.agents/task/ledger.md) 与防停守护判定基准
+            </span>
+          </div>
+          <textarea
+            ref={goalTextareaRef}
+            className="cc-input v3-goal-textarea"
+            rows={3}
+            value={goalDraft}
+            disabled={goalSaving}
+            placeholder="例如：完成三项优化并通过全部 Go / Cloud / Web 自动化测试与类型检查…"
+            onChange={(e) => setGoalDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setGoalEditorOpen(false);
+                textareaRef.current?.focus();
+              } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void commitGoalEditor(goalDraft, goalWatchdogDraft);
+              }
+            }}
+          />
+          <div className="v3-goal-editor-footer">
+            <label className="v3-goal-watchdog-check">
+              <input
+                type="checkbox"
+                checked={goalWatchdogDraft}
+                disabled={goalSaving}
+                onChange={(e) => setGoalWatchdogDraft(e.target.checked)}
+              />
+              <span>同步开启 24h 防停守护（未达目标自动续跑）</span>
+            </label>
+            <div className="v3-goal-editor-actions">
+              {sessionGoal.trim() && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={goalSaving}
+                  onClick={() => void commitGoalEditor('', false)}
+                >
+                  清空目标
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={goalSaving}
+                onClick={() => {
+                  setGoalEditorOpen(false);
+                  textareaRef.current?.focus();
+                }}
+              >
+                取消
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="primary"
+                loading={goalSaving}
+                loadingLabel="保存中…"
+                disabled={goalSaving}
+                onClick={() => void commitGoalEditor(goalDraft, goalWatchdogDraft)}
+              >
+                保存目标
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Long-Text Paste Indicator Bar (< 32 KiB inline drafts) */}
       {isLongPrompt && (
         <div className="cc-longtext-bar">
@@ -3710,15 +3887,34 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         }}
         onPaste={handlePaste}
         onKeyDown={handleComposerKeyDown}
-        placeholder={
-          isRunning && !pendingCrossHarness
-            ? `AI 运行中：输入后续指令（⏎ ${runningEnterMode === 'steer' ? '立即纠偏' : '加入排队'}）…`
-            : composerMode === 'new'
-              ? `描述任务目标，向 ${harnessLabel} 发起会话…`
-              : composerMode === 'external'
-                ? `继续 ${harnessLabel} 历史会话…（支持 @ 引用与 / 命令）`
-                : `向 ${harnessLabel} 发送指令…（支持 @ 引用与 / 命令）`
-        }
+        placeholder={(() => {
+          const activeSkillChip = chips.find((c) => c.kind === 'skill');
+          if (activeSkillChip) {
+            const matchedSkill = skills.find(
+              (s) =>
+                (s.name || s.trigger.replace(/^[/\$]+/, '')).toLowerCase() ===
+                (activeSkillChip.value || activeSkillChip.label).toLowerCase(),
+            );
+            const hint =
+              matchedSkill?.argumentHint ||
+              ((activeSkillChip.value || activeSkillChip.label).toLowerCase() === 'handoff'
+                ? '下一会话将聚焦什么目标？（选填）'
+                : '');
+            if (hint) {
+              return `${activeSkillChip.label} 参数：${hint}（直接按 ⏎ 执行）`;
+            }
+          }
+          if (isRunning && !pendingCrossHarness) {
+            return `AI 运行中：输入后续指令（⏎ ${runningEnterMode === 'steer' ? '立即纠偏' : '加入排队'}）…`;
+          }
+          if (composerMode === 'new') {
+            return `描述任务目标，向 ${harnessLabel} 发起会话…`;
+          }
+          if (composerMode === 'external') {
+            return `继续 ${harnessLabel} 历史会话…（支持 @ 引用与 / 命令）`;
+          }
+          return `向 ${harnessLabel} 发送指令…（支持 @ 引用与 / 命令）`;
+        })()}
       />
 
       {/* Stratified Bottom Control Bar: Cluster A (Execution Context) | Cluster B (Tools) + Primary CTA */}
@@ -3927,6 +4123,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                           <span className="v3-kbd">/</span>
                         </button>
                       </>
+                    )}
+                    {onSaveGoal && (
+                      <button
+                        type="button"
+                        className={`cc-tools-menu-item ${sessionGoal.trim() ? 'active' : ''}`}
+                        onClick={() => openGoalEditorInternal()}
+                      >
+                        <span className="cc-tools-menu-item-left">
+                          <PlanChecksIcon size={14} />
+                          <span>{sessionGoal.trim() ? '编辑会话目标' : '设置会话目标'}</span>
+                        </span>
+                        <span className="cc-tools-menu-item-right">
+                          {sessionGoal.trim() && <span className="cc-tools-status-badge">已设</span>}
+                          <span className="v3-kbd">/goal</span>
+                        </span>
+                      </button>
                     )}
                     <button
                       type="button"
@@ -4370,6 +4582,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   <MicIcon size={16} />
                   <span>{isDictating ? '录音中' : '语音'}</span>
                 </button>
+                {onSaveGoal && (
+                  <button
+                    type="button"
+                    className={`v5-cc-tile compact ${sessionGoal.trim() ? 'accent' : ''}`}
+                    onClick={() => openGoalEditorInternal()}
+                  >
+                    <PlanChecksIcon size={16} />
+                    <span>{sessionGoal.trim() ? '改目标' : '设目标'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className={`v5-cc-tile compact ${stashes.length > 0 ? 'accent' : ''}`}

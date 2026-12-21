@@ -299,9 +299,11 @@
   font-size: 12px;
 }
 
-.v3-reasoning-pre {
+.v3-reasoning-pre,
+.v3-reasoning-markdown,
+.v3-reasoning-markdown .cc-md {
   font-size: 12.5px !important;
-  line-height: 1.62 !important;
+  line-height: 1.65 !important;
 }
 
 .v3-turn-rollup-title,
