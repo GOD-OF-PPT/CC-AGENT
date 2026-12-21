@@ -19,6 +19,7 @@ import {
   HarnessBadge,
   StatePanel,
   StudioSelect,
+  type StudioSelectOption,
 } from '../../components/ui/primitives';
 import { CloseIcon, DownloadIcon, RefreshIcon, SlidersIcon } from '../../components/ui/icons';
 
@@ -87,6 +88,11 @@ function fmtUsd(v: number): string {
   return `$${v.toFixed(2)}`;
 }
 
+function fmtSharePct(part: number, total: number): number {
+  if (total <= 0 || part <= 0) return 0;
+  return Math.round((part / total) * 1000) / 10;
+}
+
 function triggerFileDownload(filename: string, content: string, mimeType: string) {
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
@@ -102,6 +108,24 @@ function triggerFileDownload(filename: string, content: string, mimeType: string
 function toCsvCell(val: unknown): string {
   const s = String(val ?? '');
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function resolveChannelTypeBadge(row: UsageAnalyticsResponse['byChannel'][number]): {
+  label: string;
+  tone: 'blue' | 'purple' | 'default';
+} {
+  const kind =
+    row.channelKind ??
+    (row.channelId.startsWith('__sub_')
+      ? 'native_cli'
+      : row.wireProtocol === 'factory_subscription'
+        ? 'subscription_channel'
+        : row.billingKind === 'byok_api'
+          ? 'byok_api'
+          : 'native_cli');
+  if (kind === 'byok_api') return { label: '自定义 API', tone: 'blue' };
+  if (kind === 'subscription_channel') return { label: '订阅账号', tone: 'purple' };
+  return { label: '官方 CLI', tone: 'default' };
 }
 
 export function UsageAnalyticsPage({
@@ -303,6 +327,39 @@ export function UsageAnalyticsPage({
     );
   }
 
+  // Merge configured `modelChannels` + discovered native CLI / deleted historical channels for the filter dropdown
+  const channelFilterOptions = useMemo<StudioSelectOption[]>(() => {
+    const opts: StudioSelectOption[] = [
+      { value: '', label: '全部渠道与订阅' },
+      { value: '__subscription__', label: '仅官方订阅 / 账号', group: '计费模式' },
+      { value: '__byok__', label: '仅自定义 API (BYOK)', group: '计费模式' },
+    ];
+    const seen = new Set<string>(['', '__subscription__', '__byok__']);
+    for (const ch of modelChannels) {
+      if (seen.has(ch.id)) continue;
+      seen.add(ch.id);
+      opts.push({
+        value: ch.id,
+        label: ch.enabled ? ch.name : `${ch.name}（已停用）`,
+        group: '已配置模型渠道',
+      });
+    }
+    for (const row of data?.byChannel ?? []) {
+      if (seen.has(row.channelId)) continue;
+      seen.add(row.channelId);
+      opts.push({
+        value: row.channelId,
+        label: row.channelName,
+        group: row.channelId.startsWith('__sub_')
+          ? '内置 CLI 默认通道'
+          : row.isDeleted
+            ? '历史已删除渠道'
+            : '已配置模型渠道',
+      });
+    }
+    return opts;
+  }, [modelChannels, data?.byChannel]);
+
   const maxBucketTotal = useMemo(() => {
     if (!data || data.series.length === 0) return 1;
     return Math.max(1, ...data.series.map((s) => s.totalTokens));
@@ -351,227 +408,211 @@ export function UsageAnalyticsPage({
   );
 
   const hasActiveFilters = Boolean(projectId || hostId || harness || billingFilter || orchestrationSource);
+  const activeChannelCount = data?.byChannel.length ?? 0;
 
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14 }}>
-      {!embedded && (
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: 10,
-          }}
-        >
-          <div style={{ minWidth: 0, flex: '1 1 240px' }}>
-            <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>Token 多维用量统计</h1>
-            <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
-              五维 Token 解构（未缓存 / 缓存命中 / 缓存写入 / 输出 / 推理）· 双轨成本（实付 API + 订阅等价价值）
-            </p>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => setPricingOpen((v) => !v)}
-              aria-expanded={pricingOpen}
-            >
-              <SlidersIcon size={13} />
-              <span>单价配置</span>
-            </Button>
-            <Button type="button" size="sm" disabled={!data} onClick={handleExportCsv}>
-              <DownloadIcon size={13} />
-              <span>导出 CSV</span>
-            </Button>
-            <Button type="button" size="sm" disabled={!data} onClick={handleExportJson}>
-              <span>JSON</span>
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              loading={refreshing}
-              loadingLabel="刷新中…"
-              disabled={refreshing || initialLoading}
-              onClick={() => void fetchAnalytics(true)}
-            >
-              <RefreshIcon size={12} />
-              <span>刷新</span>
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {/* Multi-Dimensional Filter Bar */}
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          gap: 8,
-          padding: '10px 12px',
-          borderRadius: 10,
-          border: '1px solid var(--hair)',
-          background: 'var(--surface)',
-        }}
-      >
-        <div className="v3-segmented" role="group" aria-label="时间区间">
-          {(
-            [
-              ['1', '今日'],
-              ['7', '7天'],
-              ['30', '30天'],
-              ['90', '90天'],
-              ['custom', '自定义'],
-            ] as Array<[PeriodPreset, string]>
-          ).map(([val, lbl]) => (
-            <button
-              key={val}
-              type="button"
-              aria-pressed={period === val}
-              className={period === val ? 'active' : ''}
-              onClick={() => setPeriod(val)}
-            >
-              {lbl}
-            </button>
-          ))}
-        </div>
-
-        {period === 'custom' && (
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
-            <input
-              type="date"
-              aria-label="开始日期"
-              className="cc-input"
-              style={{ height: 28, padding: '0 6px', fontSize: 12 }}
-              value={customFrom}
-              onChange={(e) => setCustomFrom(e.target.value)}
-            />
-            <span style={{ color: 'var(--dim)' }}>至</span>
-            <input
-              type="date"
-              aria-label="结束日期"
-              className="cc-input"
-              style={{ height: 28, padding: '0 6px', fontSize: 12 }}
-              value={customTo}
-              onChange={(e) => setCustomTo(e.target.value)}
-            />
+    <div className="cc-usage-shell">
+      {/* Header & Compact Filter Toolbar */}
+      <div className="cc-usage-topbar">
+        {!embedded && (
+          <div className="cc-usage-head-row">
+            <div className="cc-usage-heading">
+              <h1 className="cc-usage-title">Token 多维用量统计</h1>
+              <p className="cc-usage-sub">
+                五维 Token 解构（未缓存 / 缓存命中 / 缓存写入 / 输出 / 推理）· 实付 BYOK 与官方订阅双轨核价
+              </p>
+            </div>
+            <div className="cc-usage-actions">
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setPricingOpen((v) => !v)}
+                aria-expanded={pricingOpen}
+              >
+                <SlidersIcon size={13} />
+                <span>单价配置</span>
+              </Button>
+              <Button type="button" size="sm" disabled={!data} onClick={handleExportCsv}>
+                <DownloadIcon size={13} />
+                <span>导出 CSV</span>
+              </Button>
+              <Button type="button" size="sm" disabled={!data} onClick={handleExportJson}>
+                <span>JSON</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                loading={refreshing}
+                loadingLabel="刷新中…"
+                disabled={refreshing || initialLoading}
+                onClick={() => void fetchAnalytics(true)}
+              >
+                <RefreshIcon size={12} />
+                <span>刷新</span>
+              </Button>
+            </div>
           </div>
         )}
 
-        <StudioSelect
-          aria-label="聚合粒度"
-          value={granularity}
-          onChange={(v) => setGranularity(v as GranularityOption)}
-          options={[
-            { value: 'auto', label: '粒度：自动' },
-            { value: 'hour', label: '按小时' },
-            { value: 'day', label: '按天' },
-            { value: 'week', label: '按周' },
-            { value: 'month', label: '按月' },
-          ]}
-        />
+        <div className="cc-usage-filter-bar" role="region" aria-label="用量筛选条件">
+          <div className="v3-segmented" role="group" aria-label="时间区间">
+            {(
+              [
+                ['1', '今日'],
+                ['7', '7天'],
+                ['30', '30天'],
+                ['90', '90天'],
+                ['custom', '自定义'],
+              ] as Array<[PeriodPreset, string]>
+            ).map(([val, lbl]) => (
+              <button
+                key={val}
+                type="button"
+                aria-pressed={period === val}
+                className={period === val ? 'active' : ''}
+                onClick={() => setPeriod(val)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
 
-        <StudioSelect
-          aria-label="按项目筛选"
-          value={projectId}
-          onChange={setProjectId}
-          options={[
-            { value: '', label: '全部项目' },
-            ...projects.map((p) => ({ value: p.id, label: p.name })),
-          ]}
-        />
+          {period === 'custom' && (
+            <div className="cc-usage-date-range">
+              <input
+                type="date"
+                aria-label="开始日期"
+                className="cc-input cc-usage-date-input"
+                value={customFrom}
+                onChange={(e) => setCustomFrom(e.target.value)}
+              />
+              <span>至</span>
+              <input
+                type="date"
+                aria-label="结束日期"
+                className="cc-input cc-usage-date-input"
+                value={customTo}
+                onChange={(e) => setCustomTo(e.target.value)}
+              />
+            </div>
+          )}
 
-        {hosts.length > 0 && (
           <StudioSelect
-            aria-label="按宿主机筛选"
-            value={hostId}
-            onChange={setHostId}
+            ariaLabel="聚合粒度"
+            className="v4-kanban-select cc-usage-filter-select"
+            value={granularity}
+            onChange={(v) => setGranularity(v as GranularityOption)}
             options={[
-              { value: '', label: '全部主机' },
-              ...hosts.map((h) => ({ value: h.id, label: h.name })),
+              { value: 'auto', label: '粒度：自动' },
+              { value: 'hour', label: '按小时' },
+              { value: 'day', label: '按天' },
+              { value: 'week', label: '按周' },
+              { value: 'month', label: '按月' },
             ]}
           />
-        )}
 
-        <StudioSelect
-          aria-label="按引擎筛选"
-          value={harness}
-          onChange={setHarness}
-          options={[
-            { value: '', label: '全部引擎' },
-            { value: 'codex', label: 'Codex' },
-            { value: 'claude', label: 'Claude Code' },
-            { value: 'droid', label: 'Factory Droid' },
-            { value: 'antigravity', label: 'Antigravity' },
-            { value: 'dsh', label: 'DeepSeek (dsh)' },
-          ]}
-        />
+          <StudioSelect
+            ariaLabel="按项目筛选"
+            className="v4-kanban-select cc-usage-filter-select"
+            value={projectId}
+            onChange={setProjectId}
+            options={[
+              { value: '', label: '全部项目' },
+              ...projects.map((p) => ({ value: p.id, label: p.name })),
+            ]}
+          />
 
-        <StudioSelect
-          aria-label="按计费渠道筛选"
-          value={billingFilter}
-          onChange={setBillingFilter}
-          options={[
-            { value: '', label: '全部计费来源' },
-            { value: '__subscription__', label: '仅官方订阅制' },
-            { value: '__byok__', label: '仅自定义 API (BYOK)' },
-            ...modelChannels.map((c) => ({ value: c.id, label: `渠道：${c.name}` })),
-          ]}
-        />
+          {hosts.length > 0 && (
+            <StudioSelect
+              ariaLabel="按宿主机筛选"
+              className="v4-kanban-select cc-usage-filter-select"
+              value={hostId}
+              onChange={setHostId}
+              options={[
+                { value: '', label: '全部主机' },
+                ...hosts.filter((h) => !h.revokedAt).map((h) => ({ value: h.id, label: h.name })),
+              ]}
+            />
+          )}
 
-        <StudioSelect
-          aria-label="按编排来源筛选"
-          value={orchestrationSource}
-          onChange={setOrchestrationSource}
-          options={[
-            { value: '', label: '全部编排来源' },
-            { value: 'manual', label: '手动交互' },
-            { value: 'goal', label: '🎯 Goal Mode' },
-            { value: 'automation', label: '定时自动化' },
-            { value: 'watchdog', label: '防停守护' },
-            { value: 'workflow', label: '多步工作流' },
-            { value: 'team', label: '多智能体团队' },
-            { value: 'external_takeover', label: '外部会话接管' },
-          ]}
-        />
+          <StudioSelect
+            ariaLabel="按引擎筛选"
+            className="v4-kanban-select cc-usage-filter-select"
+            value={harness}
+            onChange={setHarness}
+            options={[
+              { value: '', label: '全部引擎' },
+              { value: 'codex', label: 'Codex' },
+              { value: 'claude', label: 'Claude Code' },
+              { value: 'droid', label: 'Factory Droid' },
+              { value: 'antigravity', label: 'Antigravity' },
+              { value: 'dsh', label: 'DeepSeek (dsh)' },
+            ]}
+          />
 
-        {hasActiveFilters && (
-          <Button
-            type="button"
-            size="sm"
-            onClick={() => {
-              setProjectId('');
-              setHostId('');
-              setHarness('');
-              setBillingFilter('');
-              setOrchestrationSource('');
-            }}
-          >
-            重置筛选
-          </Button>
-        )}
+          <StudioSelect
+            ariaLabel="按计费渠道筛选"
+            className="v4-kanban-select cc-usage-filter-select"
+            value={billingFilter}
+            onChange={setBillingFilter}
+            options={channelFilterOptions}
+          />
 
-        {embedded && (
-          <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 6 }}>
-            <Button type="button" size="sm" onClick={() => setPricingOpen((v) => !v)}>
-              <SlidersIcon size={12} />
-              <span>单价</span>
-            </Button>
-            <Button type="button" size="sm" disabled={!data} onClick={handleExportCsv}>
-              <span>CSV</span>
-            </Button>
+          <StudioSelect
+            ariaLabel="按编排来源筛选"
+            className="v4-kanban-select cc-usage-filter-select"
+            value={orchestrationSource}
+            onChange={setOrchestrationSource}
+            options={[
+              { value: '', label: '全部编排来源' },
+              { value: 'manual', label: '手动交互' },
+              { value: 'goal', label: '🎯 Goal Mode' },
+              { value: 'automation', label: '定时自动化' },
+              { value: 'watchdog', label: '防停守护' },
+              { value: 'workflow', label: '多步工作流' },
+              { value: 'team', label: '多智能体团队' },
+              { value: 'external_takeover', label: '外部会话接管' },
+            ]}
+          />
+
+          {hasActiveFilters && (
             <Button
               type="button"
               size="sm"
-              loading={refreshing}
-              disabled={refreshing || initialLoading}
-              onClick={() => void fetchAnalytics(true)}
+              variant="ghost"
+              onClick={() => {
+                setProjectId('');
+                setHostId('');
+                setHarness('');
+                setBillingFilter('');
+                setOrchestrationSource('');
+              }}
             >
-              <span>刷新</span>
+              重置筛选
             </Button>
-          </div>
-        )}
+          )}
+
+          {embedded && (
+            <div className="cc-usage-actions" style={{ marginLeft: 'auto' }}>
+              <Button type="button" size="sm" onClick={() => setPricingOpen((v) => !v)}>
+                <SlidersIcon size={12} />
+                <span>单价</span>
+              </Button>
+              <Button type="button" size="sm" disabled={!data} onClick={handleExportCsv}>
+                <span>CSV</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                loading={refreshing}
+                disabled={refreshing || initialLoading}
+                onClick={() => void fetchAnalytics(true)}
+              >
+                <span>刷新</span>
+              </Button>
+            </div>
+          )}
+        </div>
       </div>
 
       {error && (
@@ -609,15 +650,8 @@ export function UsageAnalyticsPage({
               {pricingNotice}
             </Banner>
           )}
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
-              gap: 8,
-              alignItems: 'end',
-            }}
-          >
-            <label style={{ display: 'grid', gap: 4, fontSize: 11.5, color: 'var(--dim)' }}>
+          <div className="cc-usage-pricing-grid">
+            <label className="cc-usage-pricing-field">
               模型 ID / 前缀 *
               <input
                 className="cc-input"
@@ -626,7 +660,7 @@ export function UsageAnalyticsPage({
                 onChange={(e) => setPricingPattern(e.target.value)}
               />
             </label>
-            <label style={{ display: 'grid', gap: 4, fontSize: 11.5, color: 'var(--dim)' }}>
+            <label className="cc-usage-pricing-field">
               显示名
               <input
                 className="cc-input"
@@ -635,7 +669,7 @@ export function UsageAnalyticsPage({
                 onChange={(e) => setPricingDisplayName(e.target.value)}
               />
             </label>
-            <label style={{ display: 'grid', gap: 4, fontSize: 11.5, color: 'var(--dim)' }}>
+            <label className="cc-usage-pricing-field">
               输入 ($/1M) *
               <input
                 className="cc-input mono"
@@ -646,7 +680,7 @@ export function UsageAnalyticsPage({
                 onChange={(e) => setPricingInput(e.target.value)}
               />
             </label>
-            <label style={{ display: 'grid', gap: 4, fontSize: 11.5, color: 'var(--dim)' }}>
+            <label className="cc-usage-pricing-field">
               缓存写 ($/1M)
               <input
                 className="cc-input mono"
@@ -657,7 +691,7 @@ export function UsageAnalyticsPage({
                 onChange={(e) => setPricingCacheWrite(e.target.value)}
               />
             </label>
-            <label style={{ display: 'grid', gap: 4, fontSize: 11.5, color: 'var(--dim)' }}>
+            <label className="cc-usage-pricing-field">
               缓存读 ($/1M)
               <input
                 className="cc-input mono"
@@ -668,7 +702,7 @@ export function UsageAnalyticsPage({
                 onChange={(e) => setPricingCacheRead(e.target.value)}
               />
             </label>
-            <label style={{ display: 'grid', gap: 4, fontSize: 11.5, color: 'var(--dim)' }}>
+            <label className="cc-usage-pricing-field">
               输出 ($/1M) *
               <input
                 className="cc-input mono"
@@ -694,20 +728,7 @@ export function UsageAnalyticsPage({
             <div style={{ display: 'grid', gap: 6, marginTop: 10 }}>
               <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--dim)' }}>已生效的自定义覆盖</div>
               {pricingCatalog.overrides.map((ov) => (
-                <div
-                  key={ov.id}
-                  style={{
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    padding: '6px 10px',
-                    borderRadius: 8,
-                    border: '1px solid var(--hair)',
-                    fontSize: 12,
-                  }}
-                >
+                <div key={ov.id} className="cc-usage-pricing-row">
                   <div>
                     <strong className="mono">{ov.modelPattern}</strong>
                     {ov.displayName && ov.displayName !== ov.modelPattern && (
@@ -737,19 +758,12 @@ export function UsageAnalyticsPage({
               </summary>
               <div style={{ display: 'grid', gap: 4, marginTop: 6, fontSize: 11.5 }}>
                 {pricingCatalog.publicPresets.map((p) => (
-                  <div
-                    key={p.pattern}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      padding: '4px 8px',
-                      borderRadius: 6,
-                      background: 'var(--bg)',
-                    }}
-                  >
+                  <div key={p.pattern} className="cc-usage-pricing-row">
                     <span>
-                      <strong>{p.displayName}</strong> <span className="mono" style={{ color: 'var(--dim)' }}>({p.pattern})</span>
+                      <strong>{p.displayName}</strong>{' '}
+                      <span className="mono" style={{ color: 'var(--dim)' }}>
+                        ({p.pattern})
+                      </span>
                     </span>
                     <span className="mono" style={{ color: 'var(--dim)' }}>
                       In ${p.inputPricePer1M} / CW ${p.cacheWritePricePer1M} / CR ${p.cacheReadPricePer1M} / Out ${p.outputPricePer1M}
@@ -774,63 +788,78 @@ export function UsageAnalyticsPage({
         />
       ) : (
         <>
-          {/* 5-Card KPI Overview */}
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
-              gap: 10,
-            }}
-          >
-            <div className="cc-kpi-tile" style={{ gridColumn: 'span 1' }}>
-              <div className="cc-kpi-label">总消耗 Token</div>
-              <strong className="cc-kpi-value mono">{fmtCompactTokens(data.totals.totalTokens)}</strong>
-              <div style={{ fontSize: 11, color: 'var(--dim)', marginTop: 2 }} className="mono">
-                精确 {data.totals.totalTokens.toLocaleString()}
+          {/* 4-Card Balanced KPI Grid (Zero Orphan Card on Desktop & Tablet) */}
+          <div className="cc-usage-kpi-grid" aria-label="核心用量指标">
+            <div className="cc-usage-kpi-card">
+              <div className="cc-usage-kpi-top">
+                <span className="cc-usage-kpi-eyebrow">总消耗 Token</span>
+                <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                  {data.totals.tasks} 会话 · {data.totals.turns} 轮
+                </span>
+              </div>
+              <strong className="cc-usage-kpi-val mono">{fmtCompactTokens(data.totals.totalTokens)}</strong>
+              <div className="cc-usage-kpi-meta mono">
+                <span>精确 {data.totals.totalTokens.toLocaleString()}</span>
+                <span>均 {fmtCompactTokens(data.totals.avgTokensPerTurn)}/轮</span>
               </div>
             </div>
 
-            <div className="cc-kpi-tile">
-              <div className="cc-kpi-label">提示词缓存命中率</div>
-              <strong className="cc-kpi-value mono" style={{ color: 'var(--green)' }}>
-                {data.totals.cacheHitRate.toFixed(1)}%
-              </strong>
-              <div style={{ fontSize: 11, color: 'var(--dim)', marginTop: 2 }} className="mono">
-                命中 {fmtCompactTokens(data.totals.cacheReadTokens)} · 写入 {fmtCompactTokens(data.totals.cacheWriteTokens)}
+            <div className="cc-usage-kpi-card">
+              <div className="cc-usage-kpi-top">
+                <span className="cc-usage-kpi-eyebrow">提示词缓存命中率</span>
+                <span className="mono" style={{ fontSize: 10.5, color: 'var(--green)' }}>
+                  缓读 {fmtCompactTokens(data.totals.cacheReadTokens)}
+                </span>
+              </div>
+              <strong className="cc-usage-kpi-val is-green mono">{data.totals.cacheHitRate.toFixed(1)}%</strong>
+              <div className="cc-usage-kpi-meter" aria-hidden="true">
+                <div
+                  className="cc-usage-kpi-meter-fill"
+                  style={{ width: `${Math.min(100, Math.max(0, data.totals.cacheHitRate))}%` }}
+                />
+              </div>
+              <div className="cc-usage-kpi-meta mono">
+                <span>未缓 {fmtCompactTokens(data.totals.uncachedInputTokens)}</span>
+                <span>缓写 {fmtCompactTokens(data.totals.cacheWriteTokens)}</span>
               </div>
             </div>
 
-            <div className="cc-kpi-tile">
-              <div className="cc-kpi-label">实付 API 费用 (BYOK)</div>
-              <strong className="cc-kpi-value mono" style={{ color: 'var(--blue)' }}>
-                {fmtUsd(data.totals.actualCostUsd)}
-              </strong>
-              <div style={{ fontSize: 11, color: 'var(--dim)', marginTop: 2 }}>自定义 API 渠道实付</div>
+            <div className="cc-usage-kpi-card">
+              <div className="cc-usage-kpi-top">
+                <span className="cc-usage-kpi-eyebrow">实付 API 费用 (BYOK)</span>
+                <Badge tone="blue">API 实付</Badge>
+              </div>
+              <strong className="cc-usage-kpi-val is-blue mono">{fmtUsd(data.totals.actualCostUsd)}</strong>
+              <div className="cc-usage-kpi-meta">
+                <span>自定义 API 渠道实付账单</span>
+                <span className="mono">{data.byChannel.filter((c) => c.billingKind === 'byok_api').length} 渠道</span>
+              </div>
             </div>
 
-            <div className="cc-kpi-tile">
-              <div className="cc-kpi-label">官方订阅等价价值</div>
-              <strong className="cc-kpi-value mono" style={{ color: 'var(--purple)' }}>
+            <div className="cc-usage-kpi-card">
+              <div className="cc-usage-kpi-top">
+                <span className="cc-usage-kpi-eyebrow">官方订阅等价价值</span>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 10.5,
+                    color: data.totals.rateLimits > 0 ? 'var(--amber)' : 'var(--quiet)',
+                  }}
+                >
+                  限流 {data.totals.rateLimits}
+                </span>
+              </div>
+              <strong className="cc-usage-kpi-val is-purple mono">
                 {fmtUsd(data.totals.subscriptionEquivalentUsd)}
               </strong>
-              <div style={{ fontSize: 11, color: 'var(--dim)', marginTop: 2 }}>订阅制按 API 单价折算</div>
-            </div>
-
-            <div className="cc-kpi-tile">
-              <div className="cc-kpi-label">活跃会话 · 回合 · 限流</div>
-              <strong className="cc-kpi-value mono">
-                {data.totals.tasks} / {data.totals.turns}
-              </strong>
-              <div style={{ fontSize: 11, color: 'var(--dim)', marginTop: 2 }} className="mono">
-                均 {fmtCompactTokens(data.totals.avgTokensPerTurn)}/轮 · 限流{' '}
-                <span style={{ color: data.totals.rateLimits > 0 ? 'var(--amber)' : 'var(--green)' }}>
-                  {data.totals.rateLimits}
-                </span>
+              <div className="cc-usage-kpi-meta">
+                <span>订阅制按公开 API 单价折算</span>
+                <span className="mono">{data.totals.sessions} 子会话</span>
               </div>
             </div>
           </div>
 
-          {/* 5-Part Token Proportion Bar */}
+          {/* 5-Part Token Proportion Bar & Stacked Time-Series Chart */}
           <Card
             title="五维 Token 构成与趋势"
             subtitle={data.disclaimer}
@@ -866,20 +895,9 @@ export function UsageAnalyticsPage({
               </div>
             }
           >
-            {/* 5-segment horizontal proportion strip */}
             {data.totals.totalTokens > 0 && (
-              <div style={{ display: 'grid', gap: 6, marginBottom: 12 }}>
-                <div
-                  aria-label="Token 五维占比条"
-                  style={{
-                    display: 'flex',
-                    height: 10,
-                    borderRadius: 999,
-                    overflow: 'hidden',
-                    background: 'var(--bg)',
-                    border: '1px solid var(--hair)',
-                  }}
-                >
+              <div className="cc-usage-prop-wrap">
+                <div className="cc-usage-prop-track" aria-label="Token 五维占比条">
                   {[
                     { k: 'cr', v: data.totals.cacheReadTokens, c: 'var(--green)' },
                     { k: 'ui', v: data.totals.uncachedInputTokens, c: 'var(--blue)' },
@@ -897,30 +915,21 @@ export function UsageAnalyticsPage({
                     ) : null,
                   )}
                 </div>
-                <div
-                  style={{
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    gap: '6px 14px',
-                    fontSize: 11.5,
-                    color: 'var(--dim)',
-                  }}
-                  className="mono"
-                >
-                  <span>
-                    <i style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: 'var(--green)', marginRight: 5 }} />
+                <div className="cc-usage-legend mono">
+                  <span className="cc-usage-legend-item">
+                    <i className="cc-usage-swatch" style={{ background: 'var(--green)' }} />
                     缓存命中 {fmtCompactTokens(data.totals.cacheReadTokens)}
                   </span>
-                  <span>
-                    <i style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: 'var(--blue)', marginRight: 5 }} />
+                  <span className="cc-usage-legend-item">
+                    <i className="cc-usage-swatch" style={{ background: 'var(--blue)' }} />
                     未缓存输入 {fmtCompactTokens(data.totals.uncachedInputTokens)}
                   </span>
-                  <span>
-                    <i style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: 'var(--amber)', marginRight: 5 }} />
+                  <span className="cc-usage-legend-item">
+                    <i className="cc-usage-swatch" style={{ background: 'var(--amber)' }} />
                     缓存写入 {fmtCompactTokens(data.totals.cacheWriteTokens)}
                   </span>
-                  <span>
-                    <i style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: 'var(--purple)', marginRight: 5 }} />
+                  <span className="cc-usage-legend-item">
+                    <i className="cc-usage-swatch" style={{ background: 'var(--purple)' }} />
                     总输出 {fmtCompactTokens(data.totals.outputTokens)}
                     {data.totals.reasoningTokens > 0
                       ? `（含推理 ${fmtCompactTokens(data.totals.reasoningTokens)}）`
@@ -930,23 +939,12 @@ export function UsageAnalyticsPage({
               </div>
             )}
 
-            {/* Stacked Bar Time-Series Chart */}
             {data.series.length > 0 ? (
-              <div style={{ display: 'grid', gap: 10 }}>
+              <div style={{ display: 'grid', gap: 9 }}>
                 <div
                   role="img"
                   aria-label="Token 消耗时间趋势图"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'flex-end',
-                    gap: data.series.length > 24 ? 3 : 6,
-                    height: 156,
-                    padding: '10px 8px 4px',
-                    borderRadius: 8,
-                    background: 'var(--bg)',
-                    border: '1px solid var(--hair)',
-                    overflowX: 'auto',
-                  }}
+                  className={`cc-usage-bars-stage ${data.series.length > 24 ? 'is-dense' : ''}`}
                 >
                   {data.series.map((pt) => {
                     const barHeightPct = Math.max(4, Math.round((pt.totalTokens / maxBucketTotal) * 100));
@@ -959,34 +957,9 @@ export function UsageAnalyticsPage({
                         onMouseEnter={() => setHoveredBucket(pt.bucket)}
                         onFocus={() => setHoveredBucket(pt.bucket)}
                         title={`${pt.label} · 总计 ${pt.totalTokens.toLocaleString()} tok · ${pt.turns} 轮`}
-                        style={{
-                          flex: '1 0 18px',
-                          maxWidth: 42,
-                          height: '100%',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          justifyContent: 'flex-end',
-                          alignItems: 'center',
-                          gap: 4,
-                          padding: 0,
-                          border: 'none',
-                          background: 'transparent',
-                          cursor: 'pointer',
-                          opacity: hoveredBucket && !isFocused ? 0.65 : 1,
-                        }}
+                        className={`cc-usage-bar-col ${isFocused ? 'is-focused' : hoveredBucket ? 'is-dimmed' : ''}`}
                       >
-                        <div
-                          style={{
-                            width: '100%',
-                            height: `${barHeightPct}%`,
-                            minHeight: 4,
-                            borderRadius: '4px 4px 2px 2px',
-                            overflow: 'hidden',
-                            display: 'flex',
-                            flexDirection: 'column-reverse',
-                            outline: isFocused ? '1.5px solid var(--ink)' : 'none',
-                          }}
-                        >
+                        <div className="cc-usage-bar-stack" style={{ height: `${barHeightPct}%` }}>
                           {segs.map((seg) => (
                             <div
                               key={seg.key}
@@ -997,46 +970,24 @@ export function UsageAnalyticsPage({
                             />
                           ))}
                         </div>
-                        <span
-                          className="mono"
-                          style={{
-                            fontSize: 9.5,
-                            color: isFocused ? 'var(--ink)' : 'var(--dim)',
-                            whiteSpace: 'nowrap',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            maxWidth: '100%',
-                          }}
-                        >
-                          {pt.label}
-                        </span>
+                        <span className="cc-usage-bar-label mono">{pt.label}</span>
                       </button>
                     );
                   })}
                 </div>
 
                 {activePoint && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      padding: '7px 10px',
-                      borderRadius: 8,
-                      background: 'var(--bg)',
-                      border: '1px solid var(--hair)',
-                      fontSize: 12,
-                    }}
-                    className="mono"
-                  >
-                    <strong>{activePoint.label}</strong>
-                    <span>
-                      总计 {fmtCompactTokens(activePoint.totalTokens)}（未缓 {fmtCompactTokens(activePoint.uncachedInputTokens)} · 缓读 {fmtCompactTokens(activePoint.cacheReadTokens)} · 缓写 {fmtCompactTokens(activePoint.cacheWriteTokens)} · 输出 {fmtCompactTokens(activePoint.outputTokens)}）
-                    </span>
-                    <span>
-                      {activePoint.turns} 轮 · 实付 {fmtUsd(activePoint.actualCostUsd)} · 订阅等价{' '}
+                  <div className="cc-usage-bucket-bar mono">
+                    <strong style={{ color: 'var(--ink)' }}>{activePoint.label}</strong>
+                    <div className="cc-usage-bucket-chips">
+                      <span>总计 {fmtCompactTokens(activePoint.totalTokens)}</span>
+                      <span>未缓 {fmtCompactTokens(activePoint.uncachedInputTokens)}</span>
+                      <span>缓读 {fmtCompactTokens(activePoint.cacheReadTokens)}</span>
+                      <span>缓写 {fmtCompactTokens(activePoint.cacheWriteTokens)}</span>
+                      <span>输出 {fmtCompactTokens(activePoint.outputTokens)}</span>
+                    </div>
+                    <span style={{ color: 'var(--text)' }}>
+                      {activePoint.turns} 轮 · 实付 {fmtUsd(activePoint.actualCostUsd)} · 等价{' '}
                       {fmtUsd(activePoint.subscriptionEquivalentUsd)}
                     </span>
                   </div>
@@ -1048,135 +999,295 @@ export function UsageAnalyticsPage({
           </Card>
 
           {/* 5-Tab Multi-Dimensional Breakdown */}
-          <Card
-            title="多维明细下钻"
-            action={
-              <div className="v3-segmented" role="tablist" aria-label="用量分析维度">
+          <Card>
+            <div className="cc-usage-dim-head">
+              <div className="cc-usage-dim-title-row">
+                <h2 className="cc-card-title">多维明细下钻</h2>
+                <span className="cc-usage-section-note mono">
+                  共 {activeChannelCount} 渠道 · {data.byHarness.length} 引擎 · {data.byModel.length} 模型
+                </span>
+              </div>
+              <div className="cc-usage-dim-tabs" role="tablist" aria-label="用量分析维度">
                 {(
                   [
-                    ['harness_channel', '引擎与渠道'],
-                    ['model_effort', '模型与强度'],
-                    ['project_host', '项目与主机'],
-                    ['orchestration_role', '编排与角色'],
-                    ['top_tasks', `Top 高消耗 (${data.topTasks.length})`],
-                  ] as Array<[BreakdownTab, string]>
-                ).map(([tabKey, tabLabel]) => (
+                    ['harness_channel', '引擎与渠道', activeChannelCount],
+                    ['model_effort', '模型与强度', data.byModel.length],
+                    ['project_host', '项目与主机', data.byProject.length],
+                    ['orchestration_role', '编排与角色', data.byOrchestration.length],
+                    ['top_tasks', `Top 高消耗 (${data.topTasks.length})`, null],
+                  ] as Array<[BreakdownTab, string, number | null]>
+                ).map(([tabKey, tabLabel, count]) => (
                   <button
                     key={tabKey}
                     type="button"
                     role="tab"
                     aria-selected={activeTab === tabKey}
-                    className={activeTab === tabKey ? 'active' : ''}
+                    className={`cc-usage-dim-tab ${activeTab === tabKey ? 'active' : ''}`}
                     onClick={() => setActiveTab(tabKey)}
                   >
-                    {tabLabel}
+                    <span>{tabLabel}</span>
+                    {count !== null && <span className="cc-usage-dim-tab-count mono">{count}</span>}
                   </button>
                 ))}
               </div>
-            }
-          >
+            </div>
+
             {activeTab === 'harness_channel' && (
-              <div style={{ display: 'grid', gap: 14 }}>
-                <div style={{ display: 'grid', gap: 6 }}>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--dim)' }}>按执行引擎 (Harness)</div>
-                  {data.byHarness.length > 0 ? (
-                    data.byHarness.map((row) => (
-                      <div key={row.harness} className="cc-usage-table-row" style={{ gridTemplateColumns: '130px 90px 1fr 90px 150px 72px' }}>
-                        <div>
-                          <HarnessBadge kind={(row.harness as HarnessKind) || 'codex'} />
-                        </div>
-                        <span className="mono" style={{ fontSize: 12 }}>
-                          {row.sessions}会话 / {row.turns}轮
-                        </span>
-                        <span className="mono" style={{ fontSize: 12 }}>
-                          总 {fmtCompactTokens(row.totalTokens)}（未缓 {fmtCompactTokens(row.uncachedInputTokens)} · 缓读{' '}
-                          {fmtCompactTokens(row.cacheReadTokens)} · 出 {fmtCompactTokens(row.outputTokens)}）
-                        </span>
-                        <span className="mono" style={{ fontSize: 12, color: 'var(--green)' }}>
-                          命中 {row.cacheHitRate.toFixed(1)}%
-                        </span>
-                        <span className="mono" style={{ fontSize: 12 }}>
-                          {row.actualCostUsd > 0 ? `实付 ${fmtUsd(row.actualCostUsd)}` : ''}
-                          {row.actualCostUsd > 0 && row.subscriptionEquivalentUsd > 0 ? ' · ' : ''}
-                          {row.subscriptionEquivalentUsd > 0 ? `等价 ${fmtUsd(row.subscriptionEquivalentUsd)}` : row.actualCostUsd === 0 ? '$0.00' : ''}
-                        </span>
-                        <span className="mono" style={{ fontSize: 12, color: row.rateLimits > 0 ? 'var(--amber)' : 'var(--dim)' }}>
-                          限流 {row.rateLimits}
-                        </span>
+              <div className="cc-usage-section-stack">
+                {/* Channels First so every configured / native / historical channel is immediately visible */}
+                <div className="cc-usage-section-block">
+                  <div className="cc-usage-section-head">
+                    <span className="cc-usage-section-title">
+                      按计费渠道与订阅账号 ({data.byChannel.length})
+                    </span>
+                    <span className="cc-usage-section-note">包含全部已配置渠道、本机 CLI 默认通道与历史已删渠道</span>
+                  </div>
+                  {data.byChannel.length > 0 ? (
+                    <div className="cc-usage-table">
+                      <div className="cc-usage-thead is-channel-grid">
+                        <span>渠道名称</span>
+                        <span>计费类型与载体</span>
+                        <span>会话 / 轮次</span>
+                        <span>总消耗与占比</span>
+                        <span>输入 / 缓存 / 输出</span>
+                        <span className="cc-usage-cell-right">实付 / 等价</span>
                       </div>
-                    ))
+                      {data.byChannel.map((row) => {
+                        const badge = resolveChannelTypeBadge(row);
+                        const share = fmtSharePct(row.totalTokens, data.totals.totalTokens);
+                        const isZero = row.totalTokens <= 0;
+                        return (
+                          <div
+                            key={row.channelId}
+                            className={`cc-usage-trow is-channel-grid ${isZero ? 'is-zero' : ''}`}
+                          >
+                            <div className="cc-usage-ident">
+                              <div className="cc-usage-ident-main">
+                                <span className="cc-usage-ident-name" title={row.channelName}>
+                                  {row.channelName}
+                                </span>
+                                {row.isDeleted ? (
+                                  <Badge tone="default">历史已删</Badge>
+                                ) : row.enabled === false ? (
+                                  <Badge tone="amber">已停用</Badge>
+                                ) : null}
+                              </div>
+                              {row.providerHint && (
+                                <span className="cc-usage-ident-sub mono" title={row.providerHint}>
+                                  {row.providerHint}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="cc-usage-badges-cell">
+                              <Badge tone={badge.tone}>{badge.label}</Badge>
+                              <HarnessBadge kind={(row.carrierHarness as HarnessKind) || 'codex'} />
+                            </div>
+
+                            <div className="mono" style={{ fontSize: 11.5, color: 'var(--text)' }}>
+                              {row.sessions} 会话 / {row.turns} 轮
+                              {row.rateLimits > 0 && (
+                                <div style={{ fontSize: 10.5, color: 'var(--amber)' }}>限流 {row.rateLimits}</div>
+                              )}
+                            </div>
+
+                            <div className="cc-usage-share-cell">
+                              {isZero ? (
+                                <span style={{ fontSize: 11.5, color: 'var(--quiet)' }}>本期无消耗</span>
+                              ) : (
+                                <>
+                                  <div className="cc-usage-share-head mono">
+                                    <strong style={{ color: 'var(--ink)' }}>{fmtCompactTokens(row.totalTokens)}</strong>
+                                    <span style={{ fontSize: 10.5, color: 'var(--dim)' }}>{share}%</span>
+                                  </div>
+                                  <div className="cc-usage-share-track">
+                                    <div
+                                      className={`cc-usage-share-fill ${row.billingKind === 'byok_api' ? '' : 'is-purple'}`}
+                                      style={{ width: `${Math.max(2, share)}%` }}
+                                    />
+                                  </div>
+                                </>
+                              )}
+                            </div>
+
+                            <div className="cc-usage-sub-metrics mono">
+                              {isZero ? (
+                                <span>—</span>
+                              ) : (
+                                <>
+                                  <span>In {fmtCompactTokens(row.inputTokens)}</span>
+                                  <span>Out {fmtCompactTokens(row.outputTokens)}</span>
+                                  <span style={{ color: 'var(--green)' }}>缓 {row.cacheHitRate.toFixed(1)}%</span>
+                                </>
+                              )}
+                            </div>
+
+                            <div className="cc-usage-cost-stack mono">
+                              {isZero ? (
+                                <span style={{ color: 'var(--quiet)' }}>$0.00</span>
+                              ) : row.billingKind === 'byok_api' ? (
+                                <span style={{ color: 'var(--blue)', fontWeight: 600 }}>
+                                  实付 {fmtUsd(row.actualCostUsd)}
+                                </span>
+                              ) : (
+                                <span style={{ color: 'var(--purple)', fontWeight: 600 }}>
+                                  等价 {fmtUsd(row.subscriptionEquivalentUsd)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   ) : (
-                    <FieldHint>暂无执行引擎明细</FieldHint>
+                    <FieldHint>暂无计费渠道明细</FieldHint>
                   )}
                 </div>
 
-                <div style={{ display: 'grid', gap: 6 }}>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--dim)' }}>按计费渠道与官方订阅</div>
-                  {data.byChannel.length > 0 ? (
-                    data.byChannel.map((row) => (
-                      <div key={row.channelId} className="cc-usage-table-row is-channel" style={{ gridTemplateColumns: '1.2fr 84px 1fr 86px 140px 64px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
-                          <Badge tone={row.billingKind === 'byok_api' ? 'blue' : 'purple'}>
-                            {row.billingKind === 'byok_api' ? 'BYOK API' : '官方订阅'}
-                          </Badge>
-                          <strong style={{ fontSize: 12.5 }}>{row.channelName}</strong>
-                        </div>
-                        <span className="mono" style={{ fontSize: 12 }}>
-                          {row.turns} 轮
-                        </span>
-                        <span className="mono" style={{ fontSize: 12 }}>
-                          总 {fmtCompactTokens(row.totalTokens)}（In {fmtCompactTokens(row.inputTokens)} / Out {fmtCompactTokens(row.outputTokens)}）
-                        </span>
-                        <span className="mono" style={{ fontSize: 12, color: 'var(--green)' }}>
-                          缓 {row.cacheHitRate.toFixed(1)}%
-                        </span>
-                        <span className="mono" style={{ fontSize: 12, color: row.billingKind === 'byok_api' ? 'var(--blue)' : 'var(--purple)' }}>
-                          {row.billingKind === 'byok_api'
-                            ? `实付 ${fmtUsd(row.actualCostUsd)}`
-                            : `等价 ${fmtUsd(row.subscriptionEquivalentUsd)}`}
-                        </span>
-                        <span className="mono" style={{ fontSize: 12, color: row.rateLimits > 0 ? 'var(--amber)' : 'var(--dim)' }}>
-                          限流 {row.rateLimits}
-                        </span>
+                {/* By Harness */}
+                <div className="cc-usage-section-block">
+                  <div className="cc-usage-section-head">
+                    <span className="cc-usage-section-title">按执行引擎 (Harness · {data.byHarness.length})</span>
+                    <span className="cc-usage-section-note">汇总官方 CLI 与挂载于该载体引擎的自定义渠道</span>
+                  </div>
+                  {data.byHarness.length > 0 ? (
+                    <div className="cc-usage-table">
+                      <div className="cc-usage-thead is-harness-grid">
+                        <span>执行引擎</span>
+                        <span>会话 / 轮次</span>
+                        <span>总消耗与占比</span>
+                        <span>五维拆分</span>
+                        <span className="cc-usage-cell-right">费用 / 等价</span>
+                        <span className="cc-usage-cell-right">限流</span>
                       </div>
-                    ))
+                      {data.byHarness.map((row) => {
+                        const share = fmtSharePct(row.totalTokens, data.totals.totalTokens);
+                        const isZero = row.totalTokens <= 0;
+                        return (
+                          <div key={row.harness} className={`cc-usage-trow is-harness-grid ${isZero ? 'is-zero' : ''}`}>
+                            <div>
+                              <HarnessBadge kind={(row.harness as HarnessKind) || 'codex'} />
+                            </div>
+                            <span className="mono" style={{ fontSize: 11.5 }}>
+                              {row.sessions} 会话 / {row.turns} 轮
+                            </span>
+                            <div className="cc-usage-share-cell">
+                              {isZero ? (
+                                <span style={{ fontSize: 11.5, color: 'var(--quiet)' }}>本期无消耗</span>
+                              ) : (
+                                <>
+                                  <div className="cc-usage-share-head mono">
+                                    <strong style={{ color: 'var(--ink)' }}>{fmtCompactTokens(row.totalTokens)}</strong>
+                                    <span style={{ fontSize: 10.5, color: 'var(--dim)' }}>{share}%</span>
+                                  </div>
+                                  <div className="cc-usage-share-track">
+                                    <div
+                                      className="cc-usage-share-fill"
+                                      style={{
+                                        width: `${Math.max(2, share)}%`,
+                                        background: HARNESS_COLORS[row.harness] ?? 'var(--blue)',
+                                      }}
+                                    />
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                            <div className="cc-usage-sub-metrics mono">
+                              {isZero ? (
+                                <span>—</span>
+                              ) : (
+                                <>
+                                  <span>未缓 {fmtCompactTokens(row.uncachedInputTokens)}</span>
+                                  <span style={{ color: 'var(--green)' }}>
+                                    缓读 {fmtCompactTokens(row.cacheReadTokens)} ({row.cacheHitRate.toFixed(0)}%)
+                                  </span>
+                                  <span>出 {fmtCompactTokens(row.outputTokens)}</span>
+                                </>
+                              )}
+                            </div>
+                            <div className="cc-usage-cost-stack mono">
+                              {row.actualCostUsd > 0 && (
+                                <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
+                              )}
+                              {row.subscriptionEquivalentUsd > 0 && (
+                                <span style={{ color: 'var(--purple)' }}>
+                                  等价 {fmtUsd(row.subscriptionEquivalentUsd)}
+                                </span>
+                              )}
+                              {row.actualCostUsd <= 0 && row.subscriptionEquivalentUsd <= 0 && (
+                                <span style={{ color: 'var(--quiet)' }}>$0.00</span>
+                              )}
+                            </div>
+                            <span
+                              className="cc-usage-cell-right mono"
+                              style={{ fontSize: 11.5, color: row.rateLimits > 0 ? 'var(--amber)' : 'var(--quiet)' }}
+                            >
+                              {row.rateLimits}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
                   ) : (
-                    <FieldHint>暂无计费渠道明细</FieldHint>
+                    <FieldHint>暂无执行引擎明细</FieldHint>
                   )}
                 </div>
               </div>
             )}
 
             {activeTab === 'model_effort' && (
-              <div style={{ display: 'grid', gap: 6 }}>
+              <div className="cc-usage-section-block">
                 {data.byModel.length > 0 ? (
-                  data.byModel.map((row) => (
-                    <div
-                      key={`${row.harness}-${row.model}-${row.effort}`}
-                      className="cc-usage-table-row"
-                      style={{ gridTemplateColumns: '1.3fr 100px 1fr 110px 140px' }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <HarnessBadge kind={(row.harness as HarnessKind) || 'codex'} />
-                        <strong className="mono" style={{ fontSize: 12.5 }}>{row.model}</strong>
-                        <Badge tone="default">{row.effort}</Badge>
-                      </div>
-                      <span className="mono" style={{ fontSize: 12 }}>
-                        {row.turns} 轮 · 均 {fmtCompactTokens(row.avgTokensPerTurn)}
-                      </span>
-                      <span className="mono" style={{ fontSize: 12 }}>
-                        总 {fmtCompactTokens(row.totalTokens)}（未缓 {fmtCompactTokens(row.uncachedInputTokens)} · 缓读{' '}
-                        {fmtCompactTokens(row.cacheReadTokens)} · 出 {fmtCompactTokens(row.outputTokens)}）
-                      </span>
-                      <span className="mono" style={{ fontSize: 12, color: 'var(--dim)' }}>
-                        缓 {row.cacheHitRate.toFixed(1)}%
-                        {row.reasoningTokens > 0 ? ` · 思 ${row.reasoningSharePercent.toFixed(0)}%` : ''}
-                      </span>
-                      <span className="mono" style={{ fontSize: 12 }}>
-                        {row.actualCostUsd > 0 ? `实付 ${fmtUsd(row.actualCostUsd)}` : `等价 ${fmtUsd(row.subscriptionEquivalentUsd)}`}
-                      </span>
+                  <div className="cc-usage-table">
+                    <div className="cc-usage-thead is-model-grid">
+                      <span>模型与推理强度</span>
+                      <span>轮次 / 均耗</span>
+                      <span>总消耗与占比</span>
+                      <span>缓存与思考占比</span>
+                      <span className="cc-usage-cell-right">费用 / 等价</span>
                     </div>
-                  ))
+                    {data.byModel.map((row) => {
+                      const share = fmtSharePct(row.totalTokens, data.totals.totalTokens);
+                      return (
+                        <div key={`${row.harness}-${row.model}-${row.effort}`} className="cc-usage-trow is-model-grid">
+                          <div className="cc-usage-ident">
+                            <div className="cc-usage-ident-main">
+                              <HarnessBadge kind={(row.harness as HarnessKind) || 'codex'} />
+                              <span className="cc-usage-ident-name mono" title={row.model}>
+                                {row.model}
+                              </span>
+                              <Badge tone="default">{row.effort}</Badge>
+                            </div>
+                          </div>
+                          <span className="mono" style={{ fontSize: 11.5 }}>
+                            {row.turns} 轮 · 均 {fmtCompactTokens(row.avgTokensPerTurn)}
+                          </span>
+                          <div className="cc-usage-share-cell">
+                            <div className="cc-usage-share-head mono">
+                              <strong style={{ color: 'var(--ink)' }}>{fmtCompactTokens(row.totalTokens)}</strong>
+                              <span style={{ fontSize: 10.5, color: 'var(--dim)' }}>{share}%</span>
+                            </div>
+                            <div className="cc-usage-share-track">
+                              <div className="cc-usage-share-fill" style={{ width: `${Math.max(2, share)}%` }} />
+                            </div>
+                          </div>
+                          <div className="cc-usage-sub-metrics mono">
+                            <span style={{ color: 'var(--green)' }}>缓 {row.cacheHitRate.toFixed(1)}%</span>
+                            <span>未缓 {fmtCompactTokens(row.uncachedInputTokens)}</span>
+                            <span>出 {fmtCompactTokens(row.outputTokens)}</span>
+                            {row.reasoningTokens > 0 && <span>思 {row.reasoningSharePercent.toFixed(0)}%</span>}
+                          </div>
+                          <div className="cc-usage-cost-stack mono">
+                            {row.actualCostUsd > 0 ? (
+                              <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
+                            ) : (
+                              <span style={{ color: 'var(--purple)' }}>等价 {fmtUsd(row.subscriptionEquivalentUsd)}</span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 ) : (
                   <FieldHint>暂无模型维度数据</FieldHint>
                 )}
@@ -1184,55 +1295,107 @@ export function UsageAnalyticsPage({
             )}
 
             {activeTab === 'project_host' && (
-              <div style={{ display: 'grid', gap: 14 }}>
-                <div style={{ display: 'grid', gap: 6 }}>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--dim)' }}>按代码项目 (Project)</div>
+              <div className="cc-usage-section-stack">
+                <div className="cc-usage-section-block">
+                  <div className="cc-usage-section-head">
+                    <span className="cc-usage-section-title">按代码项目 ({data.byProject.length})</span>
+                  </div>
                   {data.byProject.length > 0 ? (
-                    data.byProject.map((row) => (
-                      <div key={row.projectId} className="cc-usage-table-row" style={{ gridTemplateColumns: '1.2fr 95px 1fr 90px 140px' }}>
-                        <div>
-                          <strong style={{ fontSize: 12.5 }}>{row.projectName}</strong>
-                          <span style={{ fontSize: 11, color: 'var(--dim)', marginLeft: 6 }}>@{row.hostName}</span>
-                        </div>
-                        <span className="mono" style={{ fontSize: 12 }}>
-                          {row.tasks} 会话 / {row.turns} 轮
-                        </span>
-                        <span className="mono" style={{ fontSize: 12 }}>
-                          总 {fmtCompactTokens(row.totalTokens)}（In {fmtCompactTokens(row.inputTokens)} / Out {fmtCompactTokens(row.outputTokens)}）
-                        </span>
-                        <span className="mono" style={{ fontSize: 12, color: 'var(--green)' }}>
-                          缓 {row.cacheHitRate.toFixed(1)}%
-                        </span>
-                        <span className="mono" style={{ fontSize: 12 }}>
-                          实付 {fmtUsd(row.actualCostUsd)} / 等价 {fmtUsd(row.subscriptionEquivalentUsd)}
-                        </span>
+                    <div className="cc-usage-table">
+                      <div className="cc-usage-thead is-entity-grid">
+                        <span>项目名称</span>
+                        <span>会话 / 轮次</span>
+                        <span>总消耗与占比</span>
+                        <span>输入 / 输出 / 缓存</span>
+                        <span className="cc-usage-cell-right">实付 / 等价</span>
                       </div>
-                    ))
+                      {data.byProject.map((row) => {
+                        const share = fmtSharePct(row.totalTokens, data.totals.totalTokens);
+                        return (
+                          <div key={row.projectId} className="cc-usage-trow is-entity-grid">
+                            <div className="cc-usage-ident">
+                              <span className="cc-usage-ident-name">{row.projectName}</span>
+                              <span className="cc-usage-ident-sub mono">@{row.hostName}</span>
+                            </div>
+                            <span className="mono" style={{ fontSize: 11.5 }}>
+                              {row.tasks} 会话 / {row.turns} 轮
+                            </span>
+                            <div className="cc-usage-share-cell">
+                              <div className="cc-usage-share-head mono">
+                                <strong>{fmtCompactTokens(row.totalTokens)}</strong>
+                                <span style={{ fontSize: 10.5, color: 'var(--dim)' }}>{share}%</span>
+                              </div>
+                              <div className="cc-usage-share-track">
+                                <div className="cc-usage-share-fill is-green" style={{ width: `${Math.max(2, share)}%` }} />
+                              </div>
+                            </div>
+                            <div className="cc-usage-sub-metrics mono">
+                              <span>In {fmtCompactTokens(row.inputTokens)}</span>
+                              <span>Out {fmtCompactTokens(row.outputTokens)}</span>
+                              <span style={{ color: 'var(--green)' }}>缓 {row.cacheHitRate.toFixed(1)}%</span>
+                            </div>
+                            <div className="cc-usage-cost-stack mono">
+                              {row.actualCostUsd > 0 && (
+                                <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
+                              )}
+                              <span style={{ color: 'var(--purple)' }}>等价 {fmtUsd(row.subscriptionEquivalentUsd)}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   ) : (
                     <FieldHint>暂无项目消耗记录</FieldHint>
                   )}
                 </div>
 
-                <div style={{ display: 'grid', gap: 6 }}>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--dim)' }}>按宿主机 (Host)</div>
+                <div className="cc-usage-section-block">
+                  <div className="cc-usage-section-head">
+                    <span className="cc-usage-section-title">按宿主机 ({data.byHost.length})</span>
+                  </div>
                   {data.byHost.length > 0 ? (
-                    data.byHost.map((row) => (
-                      <div key={row.hostId} className="cc-usage-table-row" style={{ gridTemplateColumns: '1.2fr 95px 1fr 140px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <strong style={{ fontSize: 12.5 }}>{row.hostName}</strong>
-                          <Badge tone={row.online ? 'green' : 'default'}>{row.online ? '在线' : '离线'}</Badge>
-                        </div>
-                        <span className="mono" style={{ fontSize: 12 }}>
-                          {row.tasks} 会话 / {row.turns} 轮
-                        </span>
-                        <span className="mono" style={{ fontSize: 12 }}>
-                          总 {fmtCompactTokens(row.totalTokens)}（缓读 {fmtCompactTokens(row.cacheReadTokens)}）
-                        </span>
-                        <span className="mono" style={{ fontSize: 12 }}>
-                          实付 {fmtUsd(row.actualCostUsd)} / 等价 {fmtUsd(row.subscriptionEquivalentUsd)}
-                        </span>
+                    <div className="cc-usage-table">
+                      <div className="cc-usage-thead is-entity-grid">
+                        <span>宿主机</span>
+                        <span>会话 / 轮次</span>
+                        <span>总消耗与占比</span>
+                        <span>缓存命中</span>
+                        <span className="cc-usage-cell-right">实付 / 等价</span>
                       </div>
-                    ))
+                      {data.byHost.map((row) => {
+                        const share = fmtSharePct(row.totalTokens, data.totals.totalTokens);
+                        return (
+                          <div key={row.hostId} className="cc-usage-trow is-entity-grid">
+                            <div className="cc-usage-ident-main">
+                              <span className="cc-usage-ident-name">{row.hostName}</span>
+                              <Badge tone={row.online ? 'green' : 'default'}>{row.online ? '在线' : '离线'}</Badge>
+                            </div>
+                            <span className="mono" style={{ fontSize: 11.5 }}>
+                              {row.tasks} 会话 / {row.turns} 轮
+                            </span>
+                            <div className="cc-usage-share-cell">
+                              <div className="cc-usage-share-head mono">
+                                <strong>{fmtCompactTokens(row.totalTokens)}</strong>
+                                <span style={{ fontSize: 10.5, color: 'var(--dim)' }}>{share}%</span>
+                              </div>
+                              <div className="cc-usage-share-track">
+                                <div className="cc-usage-share-fill" style={{ width: `${Math.max(2, share)}%` }} />
+                              </div>
+                            </div>
+                            <div className="cc-usage-sub-metrics mono">
+                              <span>缓读 {fmtCompactTokens(row.cacheReadTokens)}</span>
+                              <span style={{ color: 'var(--green)' }}>缓 {row.cacheHitRate.toFixed(1)}%</span>
+                            </div>
+                            <div className="cc-usage-cost-stack mono">
+                              {row.actualCostUsd > 0 && (
+                                <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
+                              )}
+                              <span style={{ color: 'var(--purple)' }}>等价 {fmtUsd(row.subscriptionEquivalentUsd)}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   ) : (
                     <FieldHint>暂无主机消耗记录</FieldHint>
                   )}
@@ -1241,79 +1404,116 @@ export function UsageAnalyticsPage({
             )}
 
             {activeTab === 'orchestration_role' && (
-              <div style={{ display: 'grid', gap: 14 }}>
-                <div style={{ display: 'grid', gap: 6 }}>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--dim)' }}>
-                    按编排驱动来源（监控 Goal Mode / 守护 / 工作流 ROI）
+              <div className="cc-usage-section-stack">
+                <div className="cc-usage-section-block">
+                  <div className="cc-usage-section-head">
+                    <span className="cc-usage-section-title">按编排驱动来源</span>
+                    <span className="cc-usage-section-note">监控 Goal Mode / 守护 / 工作流与手动交互 ROI</span>
                   </div>
                   {data.byOrchestration.length > 0 ? (
-                    data.byOrchestration.map((row) => {
-                      const sharePct =
-                        data.totals.totalTokens > 0
-                          ? Math.round((row.totalTokens / data.totals.totalTokens) * 1000) / 10
-                          : 0;
-                      return (
-                        <div key={row.source} className="cc-usage-table-row" style={{ gridTemplateColumns: '1.2fr 100px 1fr 80px 140px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <i
-                              style={{
-                                display: 'inline-block',
-                                width: 8,
-                                height: 8,
-                                borderRadius: 2,
-                                background: ORCH_COLORS[row.source] ?? 'var(--dim)',
-                              }}
-                            />
-                            <strong style={{ fontSize: 12.5 }}>{ORCHESTRATION_LABELS[row.source] ?? row.source}</strong>
+                    <div className="cc-usage-table">
+                      <div className="cc-usage-thead is-entity-grid">
+                        <span>编排来源</span>
+                        <span>任务 / 轮次</span>
+                        <span>总消耗与占比</span>
+                        <span>缓存效率</span>
+                        <span className="cc-usage-cell-right">实付 / 等价</span>
+                      </div>
+                      {data.byOrchestration.map((row) => {
+                        const share = fmtSharePct(row.totalTokens, data.totals.totalTokens);
+                        return (
+                          <div key={row.source} className="cc-usage-trow is-entity-grid">
+                            <div className="cc-usage-ident-main">
+                              <i
+                                className="cc-usage-swatch"
+                                style={{ background: ORCH_COLORS[row.source] ?? 'var(--dim)' }}
+                              />
+                              <span className="cc-usage-ident-name">
+                                {ORCHESTRATION_LABELS[row.source] ?? row.source}
+                              </span>
+                            </div>
+                            <span className="mono" style={{ fontSize: 11.5 }}>
+                              {row.tasks} 任务 / {row.turns} 轮
+                            </span>
+                            <div className="cc-usage-share-cell">
+                              <div className="cc-usage-share-head mono">
+                                <strong>{fmtCompactTokens(row.totalTokens)}</strong>
+                                <span style={{ fontSize: 10.5, color: 'var(--blue)' }}>{share}%</span>
+                              </div>
+                              <div className="cc-usage-share-track">
+                                <div
+                                  className="cc-usage-share-fill"
+                                  style={{
+                                    width: `${Math.max(2, share)}%`,
+                                    background: ORCH_COLORS[row.source] ?? 'var(--blue)',
+                                  }}
+                                />
+                              </div>
+                            </div>
+                            <div className="cc-usage-sub-metrics mono">
+                              <span style={{ color: 'var(--green)' }}>缓 {row.cacheHitRate.toFixed(1)}%</span>
+                              <span>Out {fmtCompactTokens(row.outputTokens)}</span>
+                            </div>
+                            <div className="cc-usage-cost-stack mono">
+                              {row.actualCostUsd > 0 && (
+                                <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
+                              )}
+                              <span style={{ color: 'var(--purple)' }}>等价 {fmtUsd(row.subscriptionEquivalentUsd)}</span>
+                            </div>
                           </div>
-                          <span className="mono" style={{ fontSize: 12 }}>
-                            {row.tasks} 任务 / {row.turns} 轮
-                          </span>
-                          <span className="mono" style={{ fontSize: 12 }}>
-                            总 {fmtCompactTokens(row.totalTokens)}（缓 {row.cacheHitRate.toFixed(1)}%）
-                          </span>
-                          <span className="mono" style={{ fontSize: 12, color: 'var(--blue)' }}>
-                            占 {sharePct}%
-                          </span>
-                          <span className="mono" style={{ fontSize: 12 }}>
-                            实付 {fmtUsd(row.actualCostUsd)} / 等价 {fmtUsd(row.subscriptionEquivalentUsd)}
-                          </span>
-                        </div>
-                      );
-                    })
+                        );
+                      })}
+                    </div>
                   ) : (
                     <FieldHint>暂无编排来源数据</FieldHint>
                   )}
                 </div>
 
-                <div style={{ display: 'grid', gap: 6 }}>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--dim)' }}>
-                    按会话职责角色（主会话 vs 旁路监督 / 交叉审查 / 团队角色）
+                <div className="cc-usage-section-block">
+                  <div className="cc-usage-section-head">
+                    <span className="cc-usage-section-title">按会话职责角色</span>
+                    <span className="cc-usage-section-note">主执行会话 vs 旁路监督 / 交叉审查 / 团队角色</span>
                   </div>
                   {data.byRole.length > 0 ? (
-                    data.byRole.map((row) => {
-                      const sharePct =
-                        data.totals.totalTokens > 0
-                          ? Math.round((row.totalTokens / data.totals.totalTokens) * 1000) / 10
-                          : 0;
-                      return (
-                        <div key={row.role} className="cc-usage-table-row" style={{ gridTemplateColumns: '1.2fr 100px 1fr 80px 140px' }}>
-                          <strong style={{ fontSize: 12.5 }}>{ROLE_LABELS[row.role] ?? row.role}</strong>
-                          <span className="mono" style={{ fontSize: 12 }}>
-                            {row.sessions} 会话 / {row.turns} 轮
-                          </span>
-                          <span className="mono" style={{ fontSize: 12 }}>
-                            总 {fmtCompactTokens(row.totalTokens)}（Out {fmtCompactTokens(row.outputTokens)}）
-                          </span>
-                          <span className="mono" style={{ fontSize: 12, color: 'var(--purple)' }}>
-                            占 {sharePct}%
-                          </span>
-                          <span className="mono" style={{ fontSize: 12 }}>
-                            实付 {fmtUsd(row.actualCostUsd)} / 等价 {fmtUsd(row.subscriptionEquivalentUsd)}
-                          </span>
-                        </div>
-                      );
-                    })
+                    <div className="cc-usage-table">
+                      <div className="cc-usage-thead is-entity-grid">
+                        <span>职责角色</span>
+                        <span>会话 / 轮次</span>
+                        <span>总消耗与占比</span>
+                        <span>输出规模</span>
+                        <span className="cc-usage-cell-right">实付 / 等价</span>
+                      </div>
+                      {data.byRole.map((row) => {
+                        const share = fmtSharePct(row.totalTokens, data.totals.totalTokens);
+                        return (
+                          <div key={row.role} className="cc-usage-trow is-entity-grid">
+                            <span className="cc-usage-ident-name">{ROLE_LABELS[row.role] ?? row.role}</span>
+                            <span className="mono" style={{ fontSize: 11.5 }}>
+                              {row.sessions} 会话 / {row.turns} 轮
+                            </span>
+                            <div className="cc-usage-share-cell">
+                              <div className="cc-usage-share-head mono">
+                                <strong>{fmtCompactTokens(row.totalTokens)}</strong>
+                                <span style={{ fontSize: 10.5, color: 'var(--purple)' }}>{share}%</span>
+                              </div>
+                              <div className="cc-usage-share-track">
+                                <div className="cc-usage-share-fill is-purple" style={{ width: `${Math.max(2, share)}%` }} />
+                              </div>
+                            </div>
+                            <div className="cc-usage-sub-metrics mono">
+                              <span>Out {fmtCompactTokens(row.outputTokens)}</span>
+                              <span style={{ color: 'var(--green)' }}>缓 {row.cacheHitRate.toFixed(1)}%</span>
+                            </div>
+                            <div className="cc-usage-cost-stack mono">
+                              {row.actualCostUsd > 0 && (
+                                <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
+                              )}
+                              <span style={{ color: 'var(--purple)' }}>等价 {fmtUsd(row.subscriptionEquivalentUsd)}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   ) : (
                     <FieldHint>暂无角色分布数据</FieldHint>
                   )}
@@ -1322,53 +1522,57 @@ export function UsageAnalyticsPage({
             )}
 
             {activeTab === 'top_tasks' && (
-              <div style={{ display: 'grid', gap: 6 }}>
+              <div className="cc-usage-section-block">
                 {data.topTasks.length > 0 ? (
-                  data.topTasks.map((row, idx) => (
-                    <div
-                      key={row.taskId}
-                      className="cc-usage-table-row"
-                      style={{ gridTemplateColumns: '28px 1.4fr 1fr 120px 80px' }}
-                    >
-                      <span className="mono" style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                        #{idx + 1}
-                      </span>
-                      <div style={{ display: 'grid', gap: 3, minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <strong
-                            style={{
-                              fontSize: 12.5,
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                              maxWidth: 260,
-                            }}
-                            title={row.title}
-                          >
-                            {row.title}
-                          </strong>
-                          <Badge tone="default">
-                            {ORCHESTRATION_LABELS[row.orchestrationSource] ?? row.orchestrationSource}
-                          </Badge>
+                  <div className="cc-usage-table">
+                    <div className="cc-usage-thead is-top-task-grid">
+                      <span>#</span>
+                      <span>会话与接力引擎</span>
+                      <span>总消耗与轮次</span>
+                      <span className="cc-usage-cell-right">费用 / 等价</span>
+                      <span className="cc-usage-cell-right">操作</span>
+                    </div>
+                    {data.topTasks.map((row, idx) => (
+                      <div key={row.taskId} className="cc-usage-trow is-top-task-grid">
+                        <span className="mono" style={{ fontSize: 11.5, color: 'var(--quiet)' }}>
+                          #{idx + 1}
+                        </span>
+                        <div className="cc-usage-ident">
+                          <div className="cc-usage-ident-main">
+                            <span className="cc-usage-ident-name" title={row.title}>
+                              {row.title}
+                            </span>
+                            <Badge tone="default">
+                              {ORCHESTRATION_LABELS[row.orchestrationSource] ?? row.orchestrationSource}
+                            </Badge>
+                          </div>
+                          <div className="cc-usage-ident-sub">
+                            <span>{row.projectName}</span>
+                            {row.harnesses.map((h) => (
+                              <HarnessBadge key={h} kind={(h as HarnessKind) || 'codex'} />
+                            ))}
+                          </div>
                         </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', fontSize: 11, color: 'var(--dim)' }}>
-                          <span>{row.projectName}</span>
-                          {row.harnesses.map((h) => (
-                            <HarnessBadge key={h} kind={(h as HarnessKind) || 'codex'} />
-                          ))}
+                        <div className="cc-usage-sub-metrics mono">
+                          <strong style={{ color: 'var(--ink)' }}>{fmtCompactTokens(row.totalTokens)}</strong>
+                          <span>{row.turns} 轮</span>
+                          <span style={{ color: 'var(--green)' }}>缓 {row.cacheHitRate.toFixed(0)}%</span>
+                        </div>
+                        <div className="cc-usage-cost-stack mono">
+                          {row.actualCostUsd > 0 ? (
+                            <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
+                          ) : (
+                            <span style={{ color: 'var(--purple)' }}>等价 {fmtUsd(row.subscriptionEquivalentUsd)}</span>
+                          )}
+                        </div>
+                        <div className="cc-usage-cell-right">
+                          <Button type="button" size="sm" onClick={() => onOpenTask(row.taskId)}>
+                            打开
+                          </Button>
                         </div>
                       </div>
-                      <span className="mono" style={{ fontSize: 12 }}>
-                        总 {fmtCompactTokens(row.totalTokens)}（{row.turns} 轮 · 缓 {row.cacheHitRate.toFixed(0)}%）
-                      </span>
-                      <span className="mono" style={{ fontSize: 12 }}>
-                        {row.actualCostUsd > 0 ? `实付 ${fmtUsd(row.actualCostUsd)}` : `等价 ${fmtUsd(row.subscriptionEquivalentUsd)}`}
-                      </span>
-                      <Button type="button" size="sm" onClick={() => onOpenTask(row.taskId)}>
-                        打开
-                      </Button>
-                    </div>
-                  ))
+                    ))}
+                  </div>
                 ) : (
                   <FieldHint>暂无会话消耗记录</FieldHint>
                 )}

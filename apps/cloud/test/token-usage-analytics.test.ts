@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
-import { hostEvents, sessions, tokenUsageLedger } from '../src/db/schema.js';
+import { auditLogs, hostEvents, sessions, tokenUsageLedger } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import { normalizeUsageDelta, UsageService } from '../src/usage/service.js';
 
@@ -157,6 +157,128 @@ describe('Multi-Dimensional Token Usage Analytics (Ledger, Dual-Track Cost, Delt
       expect(claudeTurn!.totalTokens).toBe(51_150);
       expect(claudeTurn!.explicitCliCostUsd).toBe(0.1425);
     });
+
+    it('isolates Codex watermarks per threadId (guarding >2^31 pre-existing thread totals) and parses exact Antigravity turnUsage', () => {
+      // Codex multi-threadId on same session: thread A starts with total=150_253 (last=54_162), then thread B arrives with 12B historical total (last=466_847)
+      const thrA1 = normalizeUsageDelta(
+        {
+          threadId: 'thr_A',
+          tokenUsage: {
+            last: { inputTokens: 53_923, cachedInputTokens: 53_799, outputTokens: 239, totalTokens: 54_162 },
+            total: { inputTokens: 149_516, cachedInputTokens: 94_952, outputTokens: 737, totalTokens: 150_253 },
+          },
+        },
+        'codex',
+        {},
+      );
+      expect(thrA1!.totalTokens).toBe(54_162);
+
+      const state1: Record<string, unknown> = {
+        __codexThreadWatermarks: { [thrA1!.codexThreadKey!]: thrA1!.codexTotalWatermark },
+      };
+
+      const thrB1 = normalizeUsageDelta(
+        {
+          threadId: 'thr_B',
+          tokenUsage: {
+            last: { inputTokens: 458_438, cachedInputTokens: 450_077, outputTokens: 8_409, reasoningOutputTokens: 7_760, totalTokens: 466_847 },
+            total: { inputTokens: 12_064_391_023, cachedInputTokens: 11_950_438_871, outputTokens: 15_445_720, reasoningOutputTokens: 8_607_318, totalTokens: 12_079_836_743 },
+          },
+        },
+        'codex',
+        state1,
+      );
+      // MUST bill ONLY `last` (466_847), NOT `12_079_836_743 - 150_253`!
+      expect(thrB1!.totalTokens).toBe(466_847);
+      expect(thrB1!.reasoningTokens).toBe(7_760);
+
+      state1.__codexThreadWatermarks = {
+        ...(state1.__codexThreadWatermarks as Record<string, unknown>),
+        [thrB1!.codexThreadKey!]: thrB1!.codexTotalWatermark,
+      };
+
+      // Returning to thr_A diffs cleanly against thr_A's 150_253 watermark
+      const thrA2 = normalizeUsageDelta(
+        {
+          threadId: 'thr_A',
+          tokenUsage: {
+            last: { inputTokens: 55_024, cachedInputTokens: 53_799, outputTokens: 531, totalTokens: 55_555 },
+            total: { inputTokens: 204_540, cachedInputTokens: 148_751, outputTokens: 1_268, totalTokens: 205_808 },
+          },
+        },
+        'codex',
+        state1,
+      );
+      expect(thrA2!.totalTokens).toBe(55_555);
+
+      // Antigravity bare context-window gauge without `_meta.antigravity.turnUsage` must NOT bill fake tokens
+      const agyGauge = normalizeUsageDelta(
+        { update: { size: 1_048_576, used: 305_399, sessionUpdate: 'usage_update' } },
+        'antigravity',
+        {},
+      );
+      expect(agyGauge).toBeNull();
+
+      // Antigravity exact `_meta.antigravity.turnUsage` step 1 & step 2 cumulative diff
+      const agy1 = normalizeUsageDelta(
+        {
+          update: {
+            size: 1_048_576,
+            used: 313_541,
+            sessionUpdate: 'usage_update',
+            _meta: {
+              antigravity: {
+                turnUsage: {
+                  inputTokens: 312_733,
+                  cachedReadTokens: 0,
+                  cachedWriteTokens: 0,
+                  outputTokens: 808,
+                  thoughtTokens: 404,
+                  totalTokens: 313_541,
+                },
+              },
+            },
+          },
+        },
+        'antigravity',
+        {},
+      );
+      expect(agy1!.isEstimated).toBe(false);
+      expect(agy1!.uncachedInputTokens).toBe(312_733);
+      expect(agy1!.outputTokens).toBe(808);
+      expect(agy1!.reasoningTokens).toBe(404);
+      expect(agy1!.totalTokens).toBe(313_541);
+
+      const agy2 = normalizeUsageDelta(
+        {
+          update: {
+            size: 1_048_576,
+            used: 314_451,
+            sessionUpdate: 'usage_update',
+            _meta: {
+              antigravity: {
+                turnUsage: {
+                  inputTokens: 315_238,
+                  cachedReadTokens: 311_258,
+                  cachedWriteTokens: 0,
+                  outputTokens: 1_496,
+                  thoughtTokens: 912,
+                  totalTokens: 627_992,
+                },
+              },
+            },
+          },
+        },
+        'antigravity',
+        { __antigravityTurnWatermark: agy1!.antigravityTurnWatermark },
+      );
+      expect(agy2!.isEstimated).toBe(false);
+      expect(agy2!.uncachedInputTokens).toBe(2_505);
+      expect(agy2!.cacheReadTokens).toBe(311_258);
+      expect(agy2!.outputTokens).toBe(688);
+      expect(agy2!.reasoningTokens).toBe(508);
+      expect(agy2!.totalTokens).toBe(314_451);
+    });
   });
 
   describe('Live Cloud API: multi-harness turns, dual-track pricing, orchestration/role attribution, task breakdown & backfill', () => {
@@ -284,10 +406,12 @@ describe('Multi-Dimensional Token Usage Analytics (Ledger, Dual-Track Cost, Delt
                   'session.release_lock',
                   'channels.custom',
                   'channels.bridge',
+                  'channels.factory_subscription',
                 ],
                 clis: [
                   { kind: 'codex', installed: true },
                   { kind: 'claude', installed: true },
+                  { kind: 'droid', installed: true },
                   { kind: 'antigravity', installed: true },
                 ],
               }),
@@ -603,6 +727,165 @@ describe('Multi-Dimensional Token Usage Analytics (Ledger, Dual-Track Cost, Delt
       const ledgerAfter = await server.dbHandle.db.select().from(tokenUsageLedger);
       expect(ledgerAfter).toHaveLength(ledgerBefore.length);
       expect((await server.dbHandle.db.select().from(hostEvents).where(eq(hostEvents.eventType, 'usage'))).length).toBeGreaterThanOrEqual(4);
+    });
+
+    it('supports BIGINT ledger rows, coalesces Droid ACP streaming updates, seeds zero-usage channels, and recovers deleted channel names from audit logs', async () => {
+      // 1. Create a Factory Subscription Droid channel + an unused BYOK channel
+      const droidSubRes = await apiJson<{ id: string }>('/api/model-channels', {
+        method: 'POST',
+        body: {
+          name: 'Droid 订阅账号 1',
+          carrierHarness: 'droid',
+          wireProtocol: 'factory_subscription',
+          baseUrl: 'https://api.factory.ai',
+          apiKey: 'fk-test-factory-token-1234',
+          models: [{ id: 'deepseek-v4.1-flash-1017', displayName: 'DeepSeek Flash' }],
+        },
+      });
+      expect(droidSubRes.status).toBe(201);
+      const droidChannelId = droidSubRes.data.id;
+
+      const unusedChRes = await apiJson<{ id: string }>('/api/model-channels', {
+        method: 'POST',
+        body: {
+          name: 'Zero Usage Hub',
+          carrierHarness: 'codex',
+          wireProtocol: 'auto',
+          baseUrl: 'https://hub.example.com',
+          apiKey: 'sk-test-unused-hub-1234',
+          models: [{ id: 'gpt-6.2-sol', displayName: 'GPT-6.2' }],
+        },
+      });
+      expect(unusedChRes.status).toBe(201);
+      const unusedChannelId = unusedChRes.data.id;
+
+      // 2. Start a Droid task on `Droid 订阅账号 1` and emit 4 rapid streaming ACP `usage_update` frames
+      const prevStartsCount = receivedStarts.length;
+      const droidTaskRes = await apiJson<{ id: string }>('/api/tasks', {
+        method: 'POST',
+        body: {
+          projectId,
+          title: 'Droid Streaming Coalesce Test',
+          description: '验证流式 usage_update 聚合',
+          mode: 'worktree',
+          harness: 'droid',
+          channelId: droidChannelId,
+          model: 'deepseek-v4.1-flash-1017',
+          effort: 'high',
+          autoStart: true,
+        },
+      });
+      expect(droidTaskRes.status).toBe(201);
+      const droidTaskId = droidTaskRes.data.id;
+      for (let i = 0; i < 20 && receivedStarts.length <= prevStartsCount; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(receivedStarts.length).toBeGreaterThan(prevStartsCount);
+      const droidSes = receivedStarts[receivedStarts.length - 1]!;
+      expect(droidSes.taskId).toBe(droidTaskId);
+
+      for (const used of [21_000, 22_500, 24_200, 26_000]) {
+        sendHostEvent(droidTaskId, droidSes.sessionId, 'usage', {
+          update: { size: 850_000, used, sessionUpdate: 'usage_update' },
+        });
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      sendHostEvent(droidTaskId, droidSes.sessionId, 'status', { status: 'idle', turn: 'completed' });
+      await new Promise((r) => setTimeout(r, 150));
+
+      // All 4 streaming chunks MUST coalesce into 1 ledger row totaling 26_000 tokens
+      const droidLedgerRows = await server.dbHandle.db
+        .select()
+        .from(tokenUsageLedger)
+        .where(eq(tokenUsageLedger.sessionId, droidSes.sessionId));
+      expect(droidLedgerRows).toHaveLength(1);
+      expect(droidLedgerRows[0]!.totalTokens).toBe(26_000);
+      expect(droidLedgerRows[0]!.billingKind).toBe('subscription');
+
+      // 3. Seed an audit log for a deleted historical channel (`ch_deleted_qwen` -> `qwen`) + a >2^31 BIGINT ledger row
+      await server.dbHandle.db.insert(auditLogs).values({
+        id: 'aud_del_qwen_1',
+        actor: 'owner',
+        action: 'model_channel.created',
+        targetType: 'model_channel',
+        targetId: 'ch_deleted_qwen',
+        detailJson: {
+          name: 'qwen',
+          carrierHarness: 'codex',
+          wireProtocol: 'openai_responses',
+          origin: 'https://qwen-proxy.example.com',
+        },
+      });
+      await server.dbHandle.db.insert(tokenUsageLedger).values({
+        id: 'tul_bigint_qwen_1',
+        sourceKey: 'manual:bigint:qwen:1',
+        hostId,
+        projectId,
+        taskId: droidTaskId,
+        sessionId: droidSes.sessionId,
+        harness: 'codex',
+        channelId: 'ch_deleted_qwen',
+        billingKind: 'byok_api',
+        model: 'qwen3-coder',
+        effort: 'high',
+        sessionRole: 'primary',
+        orchestrationSource: 'manual',
+        uncachedInputTokens: 2_500_000_000,
+        cacheWriteTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 500_000_000,
+        reasoningTokens: 0,
+        totalTokens: 3_000_000_000,
+        actualCostUsd: 12.5,
+        equivalentCostUsd: 12.5,
+        isEstimated: false,
+        recordedAt: new Date(),
+      });
+
+      const res = await apiJson<{
+        byChannel: Array<{
+          channelId: string;
+          channelName: string;
+          billingKind: string;
+          channelKind?: string;
+          isDeleted?: boolean;
+          providerHint?: string | null;
+          totalTokens: number;
+        }>;
+      }>('/api/usage/analytics?days=30');
+      expect(res.status).toBe(200);
+
+      // Configured Factory Subscription channel present with coalesced 26k tokens
+      const droidRow = res.data.byChannel.find((c) => c.channelId === droidChannelId);
+      expect(droidRow).toBeTruthy();
+      expect(droidRow!.channelName).toBe('Droid 订阅账号 1');
+      expect(droidRow!.channelKind).toBe('subscription_channel');
+      expect(droidRow!.billingKind).toBe('subscription');
+      expect(droidRow!.totalTokens).toBe(26_000);
+
+      // Zero-usage configured BYOK channel is STILL visible (not missing!)
+      const unusedRow = res.data.byChannel.find((c) => c.channelId === unusedChannelId);
+      expect(unusedRow).toBeTruthy();
+      expect(unusedRow!.channelName).toBe('Zero Usage Hub');
+      expect(unusedRow!.channelKind).toBe('byok_api');
+      expect(unusedRow!.totalTokens).toBe(0);
+
+      // Deleted channel recovered from audit logs (NOT mislabeled `官方订阅 (codex)`) & preserves BIGINT 3B total
+      const deletedRow = res.data.byChannel.find((c) => c.channelId === 'ch_deleted_qwen');
+      expect(deletedRow).toBeTruthy();
+      expect(deletedRow!.channelName).toBe('qwen（已删除）');
+      expect(deletedRow!.isDeleted).toBe(true);
+      expect(deletedRow!.providerHint).toBe('qwen-proxy.example.com');
+      expect(deletedRow!.totalTokens).toBe(3_000_000_000);
+
+      // Native CLI filter (`__sub_codex`) filters accurately instead of returning empty
+      const subFilterRes = await apiJson<{
+        totals: { totalTokens: number };
+        byChannel: Array<{ channelId: string }>;
+      }>('/api/usage/analytics?days=30&channelId=__sub_codex');
+      expect(subFilterRes.status).toBe(200);
+      expect(subFilterRes.data.totals.totalTokens).toBe(113_000);
+      expect(subFilterRes.data.byChannel.every((c) => c.channelId === '__sub_codex')).toBe(true);
     });
   });
 });

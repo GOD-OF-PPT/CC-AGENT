@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import type { SequencedEventEnvelope } from '@cc-agent/protocol';
-import { and, asc, desc, eq, gte, lte } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, like, lte, sql } from 'drizzle-orm';
 import type { AppDb } from '../db/index.js';
 import {
   artifacts,
+  auditLogs,
   hostEvents,
   hosts,
   modelChannels,
@@ -34,6 +35,7 @@ export const USAGE_DISCLAIMER =
 
 export type UsageGranularity = 'hour' | 'day' | 'week' | 'month';
 export type UsageBillingKind = 'subscription' | 'byok_api';
+export type UsageChannelKind = 'byok_api' | 'subscription_channel' | 'native_cli';
 export type UsageOrchestrationSource =
   | 'manual'
   | 'goal'
@@ -42,6 +44,35 @@ export type UsageOrchestrationSource =
   | 'workflow'
   | 'team'
   | 'external_takeover';
+
+const NATIVE_HARNESS_CHANNEL_NAMES: Record<string, string> = {
+  codex: 'Codex CLI 默认通道',
+  claude: 'Claude Code 官方订阅',
+  droid: 'Factory Droid 官方订阅',
+  antigravity: 'Antigravity 官方订阅',
+  dsh: 'DeepSeek (dsh) 默认通道',
+};
+
+function extractHostFromUrl(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
+    return parsed.host || trimmed;
+  } catch {
+    return trimmed.replace(/^https?:\/\//i, '').split('/')[0] || trimmed;
+  }
+}
+
+export function classifyChannelKind(
+  channelId: string | null | undefined,
+  wireProtocol?: string | null,
+): UsageChannelKind {
+  if (!channelId) return 'native_cli';
+  if (wireProtocol === 'factory_subscription') return 'subscription_channel';
+  return 'byok_api';
+}
 
 export interface NormalizedTokenDelta {
   uncachedInputTokens: number;
@@ -54,7 +85,9 @@ export interface NormalizedTokenDelta {
   contextWindowTokens: number | null;
   explicitCliCostUsd: number | null;
   isEstimated: boolean;
+  codexThreadKey?: string;
   codexTotalWatermark?: CodexTotalWatermark;
+  antigravityTurnWatermark?: CodexTotalWatermark;
   acpUsedWatermark?: number;
 }
 
@@ -235,7 +268,7 @@ export function normalizeUsageDelta(
   payload: Record<string, unknown>,
   harness: string,
   priorSessionUsageJson: Record<string, unknown> | null | undefined,
-  opts?: { isResumedThread?: boolean },
+  opts?: { isResumedThread?: boolean; isParentResumedSession?: boolean },
 ): NormalizedTokenDelta | null {
   const tokenUsage =
     payload.tokenUsage && typeof payload.tokenUsage === 'object'
@@ -279,17 +312,28 @@ export function normalizeUsageDelta(
     positiveFloat((acpUpdate?.cost as Record<string, unknown> | undefined)?.amount) ??
     null;
 
-  // 1. Codex structured `tokenUsage: { last, total }`
+  // 1. Codex structured `tokenUsage: { last, total }` with per-threadId watermarks
   if (tokenUsageLast || tokenUsageTotal) {
     const lastParsed = tokenUsageLast ? parseTokenObject(tokenUsageLast, harness) : null;
     const totalParsed = tokenUsageTotal ? parseTokenObject(tokenUsageTotal, harness) : null;
     const contextUsedTokens = lastParsed && lastParsed.total > 0 ? lastParsed.total : null;
+    const codexThreadKey =
+      typeof payload.threadId === 'string' && payload.threadId.trim()
+        ? payload.threadId.trim()
+        : '__default__';
 
-    const priorWm =
+    const threadWatermarks =
+      priorSessionUsageJson?.__codexThreadWatermarks &&
+      typeof priorSessionUsageJson.__codexThreadWatermarks === 'object'
+        ? (priorSessionUsageJson.__codexThreadWatermarks as Record<string, Partial<CodexTotalWatermark>>)
+        : null;
+    const priorWm: Partial<CodexTotalWatermark> | null =
+      threadWatermarks?.[codexThreadKey] ??
+      (codexThreadKey === '__default__' &&
       priorSessionUsageJson?.__codexTotalWatermark &&
       typeof priorSessionUsageJson.__codexTotalWatermark === 'object'
         ? (priorSessionUsageJson.__codexTotalWatermark as Partial<CodexTotalWatermark>)
-        : null;
+        : null);
 
     let delta: CodexTotalWatermark | null = null;
     let nextWm: CodexTotalWatermark | undefined;
@@ -297,8 +341,11 @@ export function normalizeUsageDelta(
     if (totalParsed && totalParsed.total > 0) {
       nextWm = totalParsed;
       if (priorWm && typeof priorWm.total === 'number') {
+        if (totalParsed.total === priorWm.total) {
+          return null;
+        }
         if (totalParsed.total < priorWm.total) {
-          // Thread compacted/reset within same session -> use last step breakdown
+          // Thread compacted/reset within same thread -> use last step breakdown
           delta = lastParsed && lastParsed.total > 0 ? lastParsed : totalParsed;
         } else {
           const dUncached = Math.max(0, totalParsed.uncachedInput - nonNeg(priorWm.uncachedInput));
@@ -307,7 +354,7 @@ export function normalizeUsageDelta(
           const dOutput = Math.max(0, totalParsed.output - nonNeg(priorWm.output));
           const dReasoning = Math.max(0, totalParsed.reasoning - nonNeg(priorWm.reasoning));
           const dTotal = dUncached + dCacheWrite + dCacheRead + dOutput;
-          delta = {
+          const diff: CodexTotalWatermark = {
             uncachedInput: dUncached,
             cacheWrite: dCacheWrite,
             cacheRead: dCacheRead,
@@ -315,15 +362,24 @@ export function normalizeUsageDelta(
             reasoning: dReasoning,
             total: dTotal,
           };
+          // Guard against anomalous jumps if an app-server reuses or switches thread totals abruptly
+          if (
+            lastParsed &&
+            lastParsed.total > 0 &&
+            dTotal > Math.max(lastParsed.total * 4, lastParsed.total + 2_000_000)
+          ) {
+            delta = lastParsed;
+          } else {
+            delta = diff;
+          }
         }
       } else if (
-        opts?.isResumedThread &&
         lastParsed &&
         lastParsed.total > 0 &&
-        totalParsed.total > lastParsed.total
+        (totalParsed.total > lastParsed.total || opts?.isResumedThread)
       ) {
-        // First tick on a resumed Codex thread: `total` includes prior session history -> bill ONLY `last`
-        // and initialize watermark to `total` so subsequent ticks diff cleanly!
+        // First tick seen for a pre-existing / resumed Codex thread: `total` includes prior history ->
+        // bill ONLY `last` and initialize this thread's watermark to `total`.
         delta = lastParsed;
       } else {
         delta = totalParsed;
@@ -347,11 +403,113 @@ export function normalizeUsageDelta(
       contextWindowTokens,
       explicitCliCostUsd,
       isEstimated: false,
+      codexThreadKey,
       codexTotalWatermark: nextWm,
     };
   }
 
-  // 2. Claude Code / Bridge / Flat usage object (discrete per-turn delta)
+  // 2. Antigravity ACP exact 5-dimensional `_meta.antigravity.turnUsage`
+  const acpMeta =
+    acpUpdate?._meta && typeof acpUpdate._meta === 'object'
+      ? (acpUpdate._meta as Record<string, unknown>)
+      : undefined;
+  const agyMeta =
+    acpMeta?.antigravity && typeof acpMeta.antigravity === 'object'
+      ? (acpMeta.antigravity as Record<string, unknown>)
+      : undefined;
+  const agyTurnUsage =
+    agyMeta?.turnUsage && typeof agyMeta.turnUsage === 'object'
+      ? (agyMeta.turnUsage as Record<string, unknown>)
+      : undefined;
+
+  if (agyTurnUsage) {
+    const uncachedInput = nonNeg(agyTurnUsage.inputTokens) || nonNeg(agyTurnUsage.input_tokens);
+    const cacheWrite =
+      nonNeg(agyTurnUsage.cachedWriteTokens) ||
+      nonNeg(agyTurnUsage.cacheWriteTokens) ||
+      nonNeg(agyTurnUsage.cached_write_tokens);
+    const cacheRead =
+      nonNeg(agyTurnUsage.cachedReadTokens) ||
+      nonNeg(agyTurnUsage.cacheReadTokens) ||
+      nonNeg(agyTurnUsage.cached_read_tokens);
+    const reasoning =
+      nonNeg(agyTurnUsage.thoughtTokens) ||
+      nonNeg(agyTurnUsage.reasoningTokens) ||
+      nonNeg(agyTurnUsage.thought_tokens);
+    const rawOutput = nonNeg(agyTurnUsage.outputTokens) || nonNeg(agyTurnUsage.output_tokens);
+    const output = Math.max(rawOutput, reasoning);
+    const computedTotal = uncachedInput + cacheWrite + cacheRead + output;
+    const total =
+      computedTotal > 0
+        ? computedTotal
+        : nonNeg(agyTurnUsage.totalTokens) || nonNeg(agyTurnUsage.total_tokens);
+
+    if (total > 0) {
+      const cur: CodexTotalWatermark = {
+        uncachedInput,
+        cacheWrite,
+        cacheRead,
+        output,
+        reasoning,
+        total,
+      };
+      const priorAgyWm =
+        priorSessionUsageJson?.__antigravityTurnWatermark &&
+        typeof priorSessionUsageJson.__antigravityTurnWatermark === 'object'
+          ? (priorSessionUsageJson.__antigravityTurnWatermark as Partial<CodexTotalWatermark>)
+          : null;
+
+      let delta: CodexTotalWatermark;
+      if (priorAgyWm && typeof priorAgyWm.total === 'number') {
+        if (cur.total === priorAgyWm.total) {
+          return null;
+        }
+        if (cur.total < priorAgyWm.total) {
+          // New turn reset cumulative counter
+          delta = cur;
+        } else {
+          const dUncached = Math.max(0, cur.uncachedInput - nonNeg(priorAgyWm.uncachedInput));
+          const dCacheWrite = Math.max(0, cur.cacheWrite - nonNeg(priorAgyWm.cacheWrite));
+          const dCacheRead = Math.max(0, cur.cacheRead - nonNeg(priorAgyWm.cacheRead));
+          const dOutput = Math.max(0, cur.output - nonNeg(priorAgyWm.output));
+          const dReasoning = Math.max(0, cur.reasoning - nonNeg(priorAgyWm.reasoning));
+          delta = {
+            uncachedInput: dUncached,
+            cacheWrite: dCacheWrite,
+            cacheRead: dCacheRead,
+            output: dOutput,
+            reasoning: dReasoning,
+            total: dUncached + dCacheWrite + dCacheRead + dOutput,
+          };
+        }
+      } else {
+        delta = cur;
+      }
+
+      if (delta.total <= 0) {
+        return null;
+      }
+
+      return {
+        uncachedInputTokens: delta.uncachedInput,
+        cacheWriteTokens: delta.cacheWrite,
+        cacheReadTokens: delta.cacheRead,
+        outputTokens: delta.output,
+        reasoningTokens: delta.reasoning,
+        totalTokens: delta.total,
+        contextUsedTokens: nonNeg(acpUpdate?.used) || delta.total,
+        contextWindowTokens,
+        explicitCliCostUsd,
+        isEstimated: false,
+        antigravityTurnWatermark: cur,
+      };
+    }
+  } else if (harness === 'antigravity' && acpUpdate?.sessionUpdate === 'usage_update') {
+    // Bare Antigravity context-window gauge emitted on thread ready before any turnUsage exists
+    return null;
+  }
+
+  // 3. Claude Code / Bridge / Flat usage object (discrete per-turn delta)
   const flatSource = nestedUsage ?? payload;
   const flatParsed = parseTokenObject(flatSource, harness);
   if (flatParsed.total > 0) {
@@ -369,9 +527,26 @@ export function normalizeUsageDelta(
     };
   }
 
-  // 3. ACP aggregate `usage_update` (`{ update: { used, size } }`)
+  // 4. Generic ACP aggregate `usage_update` (`{ update: { used, size } }`, e.g. Droid)
   const acpUsed = nonNeg(acpUpdate?.used) || nonNeg(payload.used);
   if (acpUsed > 0) {
+    const hasPriorAcpWm = typeof priorSessionUsageJson?.__acpUsedWatermark === 'number';
+    if (opts?.isParentResumedSession && !hasPriorAcpWm) {
+      // Seed watermark on resumed child session without billing pre-existing context history
+      return {
+        uncachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        contextUsedTokens: acpUsed,
+        contextWindowTokens,
+        explicitCliCostUsd,
+        isEstimated: true,
+        acpUsedWatermark: acpUsed,
+      };
+    }
     const prevAcpUsed = nonNeg(priorSessionUsageJson?.__acpUsedWatermark);
     const deltaUsed = acpUsed >= prevAcpUsed ? acpUsed - prevAcpUsed : acpUsed;
     if (deltaUsed <= 0) return null;
@@ -613,8 +788,10 @@ export class UsageService {
         : {};
 
     const isResumedThread = Boolean(ses.parentSessionId || ses.externalThreadId);
+    const isParentResumedSession = Boolean(ses.parentSessionId);
     const delta = normalizeUsageDelta(payload, ses.harness, priorUsageJson, {
       isResumedThread,
+      isParentResumedSession,
     });
 
     const billingKind = classifyBillingKind(ses.channelId, channelRow);
@@ -638,49 +815,72 @@ export class UsageService {
       equivalentCostUsd: typeof prevNorm.equivalentCostUsd === 'number' ? prevNorm.equivalentCostUsd : 0,
     };
 
+    let lastAcpLiveBucketKey =
+      typeof priorUsageJson.__lastAcpLiveBucketKey === 'string'
+        ? priorUsageJson.__lastAcpLiveBucketKey
+        : undefined;
+
     if (delta && delta.totalTokens > 0) {
       const cost = computeDualTrackUsd(delta, billingKind, rate, delta.explicitCliCostUsd);
-      const sourceKey = `ev:${hostId}:${env.seq}`;
       const recordedAt = env.ts && !Number.isNaN(Date.parse(env.ts)) ? new Date(env.ts) : new Date();
+      const baseValues = {
+        id: `tul_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+        hostId,
+        projectId: taskRow?.projectId ?? null,
+        taskId: ses.taskId,
+        sessionId: ses.id,
+        harness: ses.harness,
+        channelId: ses.channelId ?? null,
+        billingKind,
+        model: ses.model || taskRow?.model || '',
+        effort: ses.effort || taskRow?.effort || '',
+        sessionRole: classifySessionRole(ses, taskRow),
+        orchestrationSource: classifyOrchestrationSource(taskRow, {
+          hasWorkflowRun: wfRows.length > 0,
+        }),
+        uncachedInputTokens: delta.uncachedInputTokens,
+        cacheWriteTokens: delta.cacheWriteTokens,
+        cacheReadTokens: delta.cacheReadTokens,
+        outputTokens: delta.outputTokens,
+        reasoningTokens: delta.reasoningTokens,
+        totalTokens: delta.totalTokens,
+        contextUsedTokens: delta.contextUsedTokens,
+        contextWindowTokens: delta.contextWindowTokens,
+        actualCostUsd: cost.actualCostUsd,
+        equivalentCostUsd: cost.equivalentCostUsd,
+        isEstimated: delta.isEstimated,
+        recordedAt,
+      };
 
-      const inserted = await this.db
-        .insert(tokenUsageLedger)
-        .values({
-          id: `tul_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
-          sourceKey,
-          hostId,
-          projectId: taskRow?.projectId ?? null,
-          taskId: ses.taskId,
-          sessionId: ses.id,
-          harness: ses.harness,
-          channelId: ses.channelId ?? null,
-          billingKind,
-          model: ses.model || taskRow?.model || '',
-          effort: ses.effort || taskRow?.effort || '',
-          sessionRole: classifySessionRole(ses, taskRow),
-          orchestrationSource: classifyOrchestrationSource(taskRow, {
-            hasWorkflowRun: wfRows.length > 0,
-          }),
-          uncachedInputTokens: delta.uncachedInputTokens,
-          cacheWriteTokens: delta.cacheWriteTokens,
-          cacheReadTokens: delta.cacheReadTokens,
-          outputTokens: delta.outputTokens,
-          reasoningTokens: delta.reasoningTokens,
-          totalTokens: delta.totalTokens,
-          contextUsedTokens: delta.contextUsedTokens,
-          contextWindowTokens: delta.contextWindowTokens,
-          actualCostUsd: cost.actualCostUsd,
-          equivalentCostUsd: cost.equivalentCostUsd,
-          isEstimated: delta.isEstimated,
-          recordedAt,
-        })
-        .onConflictDoNothing({ target: tokenUsageLedger.sourceKey })
-        .returning({ id: tokenUsageLedger.id });
-
-      if (inserted.length > 0) {
+      if (delta.acpUsedWatermark !== undefined) {
+        // Coalesce high-frequency streaming generic-ACP `usage_update` ticks (e.g. Droid)
+        // into one ledger row per 5-minute turn bucket so `turns` isn't inflated 300x.
+        const bucketIdx = Math.floor(recordedAt.getTime() / 300_000);
+        const sourceKey = `acp_live:${ses.id}:${bucketIdx}`;
+        const isSameBucket = lastAcpLiveBucketKey === sourceKey;
+        await this.db
+          .insert(tokenUsageLedger)
+          .values({ ...baseValues, sourceKey })
+          .onConflictDoUpdate({
+            target: tokenUsageLedger.sourceKey,
+            set: {
+              uncachedInputTokens: sql`${tokenUsageLedger.uncachedInputTokens} + ${delta.uncachedInputTokens}`,
+              cacheWriteTokens: sql`${tokenUsageLedger.cacheWriteTokens} + ${delta.cacheWriteTokens}`,
+              cacheReadTokens: sql`${tokenUsageLedger.cacheReadTokens} + ${delta.cacheReadTokens}`,
+              outputTokens: sql`${tokenUsageLedger.outputTokens} + ${delta.outputTokens}`,
+              reasoningTokens: sql`${tokenUsageLedger.reasoningTokens} + ${delta.reasoningTokens}`,
+              totalTokens: sql`${tokenUsageLedger.totalTokens} + ${delta.totalTokens}`,
+              contextUsedTokens: delta.contextUsedTokens,
+              contextWindowTokens: delta.contextWindowTokens,
+              actualCostUsd: sql`${tokenUsageLedger.actualCostUsd} + ${cost.actualCostUsd}`,
+              equivalentCostUsd: sql`${tokenUsageLedger.equivalentCostUsd} + ${cost.equivalentCostUsd}`,
+              recordedAt,
+            },
+          });
+        lastAcpLiveBucketKey = sourceKey;
         const deltaIn = delta.uncachedInputTokens + delta.cacheWriteTokens + delta.cacheReadTokens;
         nextNorm = {
-          turns: nextNorm.turns + 1,
+          turns: nextNorm.turns + (isSameBucket ? 0 : 1),
           uncachedInputTokens: nextNorm.uncachedInputTokens + delta.uncachedInputTokens,
           cacheWriteTokens: nextNorm.cacheWriteTokens + delta.cacheWriteTokens,
           cacheReadTokens: nextNorm.cacheReadTokens + delta.cacheReadTokens,
@@ -691,22 +891,61 @@ export class UsageService {
           actualCostUsd: roundUsd(nextNorm.actualCostUsd + cost.actualCostUsd),
           equivalentCostUsd: roundUsd(nextNorm.equivalentCostUsd + cost.equivalentCostUsd),
         };
+      } else {
+        const sourceKey = `ev:${hostId}:${env.seq}`;
+        const inserted = await this.db
+          .insert(tokenUsageLedger)
+          .values({ ...baseValues, sourceKey })
+          .onConflictDoNothing({ target: tokenUsageLedger.sourceKey })
+          .returning({ id: tokenUsageLedger.id });
+
+        if (inserted.length > 0) {
+          const deltaIn = delta.uncachedInputTokens + delta.cacheWriteTokens + delta.cacheReadTokens;
+          nextNorm = {
+            turns: nextNorm.turns + 1,
+            uncachedInputTokens: nextNorm.uncachedInputTokens + delta.uncachedInputTokens,
+            cacheWriteTokens: nextNorm.cacheWriteTokens + delta.cacheWriteTokens,
+            cacheReadTokens: nextNorm.cacheReadTokens + delta.cacheReadTokens,
+            inputTokens: nextNorm.inputTokens + deltaIn,
+            outputTokens: nextNorm.outputTokens + delta.outputTokens,
+            reasoningTokens: nextNorm.reasoningTokens + delta.reasoningTokens,
+            totalTokens: nextNorm.totalTokens + delta.totalTokens,
+            actualCostUsd: roundUsd(nextNorm.actualCostUsd + cost.actualCostUsd),
+            equivalentCostUsd: roundUsd(nextNorm.equivalentCostUsd + cost.equivalentCostUsd),
+          };
+        }
       }
+    }
+
+    const priorThreadWms =
+      priorUsageJson.__codexThreadWatermarks &&
+      typeof priorUsageJson.__codexThreadWatermarks === 'object'
+        ? { ...(priorUsageJson.__codexThreadWatermarks as Record<string, unknown>) }
+        : {};
+    if (delta?.codexTotalWatermark) {
+      priorThreadWms[delta.codexThreadKey ?? '__default__'] = delta.codexTotalWatermark;
     }
 
     const updatedTokenUsageJson: Record<string, unknown> = {
       ...payload,
       __normalizedTotals: nextNorm,
+      ...(Object.keys(priorThreadWms).length > 0 ? { __codexThreadWatermarks: priorThreadWms } : {}),
       ...(delta?.codexTotalWatermark
         ? { __codexTotalWatermark: delta.codexTotalWatermark }
         : priorUsageJson.__codexTotalWatermark
           ? { __codexTotalWatermark: priorUsageJson.__codexTotalWatermark }
+          : {}),
+      ...(delta?.antigravityTurnWatermark
+        ? { __antigravityTurnWatermark: delta.antigravityTurnWatermark }
+        : priorUsageJson.__antigravityTurnWatermark
+          ? { __antigravityTurnWatermark: priorUsageJson.__antigravityTurnWatermark }
           : {}),
       ...(delta?.acpUsedWatermark !== undefined
         ? { __acpUsedWatermark: delta.acpUsedWatermark }
         : priorUsageJson.__acpUsedWatermark !== undefined
           ? { __acpUsedWatermark: priorUsageJson.__acpUsedWatermark }
           : {}),
+      ...(lastAcpLiveBucketKey ? { __lastAcpLiveBucketKey: lastAcpLiveBucketKey } : {}),
     };
 
     await this.db
@@ -916,6 +1155,18 @@ export class UsageService {
    * snapshots missing ledger entries using `ON CONFLICT (source_key) DO NOTHING`.
    */
   async backfillHistoricalUsage(): Promise<{ backfilledEvents: number; backfilledSessions: number }> {
+    // Self-heal any stale v1 Antigravity event rows that fell back to generic ACP estimation
+    // before `_meta.antigravity.turnUsage` exact parsing was added.
+    await this.db
+      .delete(tokenUsageLedger)
+      .where(
+        and(
+          eq(tokenUsageLedger.harness, 'antigravity'),
+          eq(tokenUsageLedger.isEstimated, true),
+          like(tokenUsageLedger.sourceKey, 'ev:%'),
+        ),
+      );
+
     const [allUsageEvents, allSessions, allTasks, allChannels, allOverrides, allWfRuns, existingKeysRows] =
       await Promise.all([
         this.db
@@ -942,11 +1193,11 @@ export class UsageService {
 
     // In-memory rolling watermark per session while replaying historical `usage` events chronologically
     const rollingSessionState = new Map<string, Record<string, unknown>>();
-    let backfilledEvents = 0;
+    const pendingEventInserts: Array<typeof tokenUsageLedger.$inferInsert> = [];
+    const acpBucketMap = new Map<string, typeof tokenUsageLedger.$inferInsert>();
 
     for (const ev of allUsageEvents) {
       if (!ev.sessionId) continue;
-      const sourceKey = `ev:${ev.hostId}:${ev.seq}`;
       const ses = sessionById.get(ev.sessionId);
       if (!ses) continue;
 
@@ -957,16 +1208,25 @@ export class UsageService {
       const priorState = rollingSessionState.get(ses.id) ?? {};
       const delta = normalizeUsageDelta(payload, ses.harness, priorState, {
         isResumedThread: Boolean(ses.parentSessionId || ses.externalThreadId),
+        isParentResumedSession: Boolean(ses.parentSessionId),
       });
       if (delta?.codexTotalWatermark) {
+        const wms =
+          priorState.__codexThreadWatermarks && typeof priorState.__codexThreadWatermarks === 'object'
+            ? (priorState.__codexThreadWatermarks as Record<string, unknown>)
+            : {};
+        wms[delta.codexThreadKey ?? '__default__'] = delta.codexTotalWatermark;
+        priorState.__codexThreadWatermarks = wms;
         priorState.__codexTotalWatermark = delta.codexTotalWatermark;
+      }
+      if (delta?.antigravityTurnWatermark) {
+        priorState.__antigravityTurnWatermark = delta.antigravityTurnWatermark;
       }
       if (delta?.acpUsedWatermark !== undefined) {
         priorState.__acpUsedWatermark = delta.acpUsedWatermark;
       }
       rollingSessionState.set(ses.id, priorState);
 
-      if (existingSourceKeys.has(sourceKey)) continue;
       if (!delta || delta.totalTokens <= 0) continue;
 
       const taskRow = ses.taskId ? taskById.get(ses.taskId) ?? null : null;
@@ -978,50 +1238,117 @@ export class UsageService {
         channelModelDef: chModelDef,
       });
       const cost = computeDualTrackUsd(delta, billingKind, rate, delta.explicitCliCostUsd);
+      const recordedAt = ev.createdAt instanceof Date ? ev.createdAt : new Date(String(ev.createdAt));
+      const recMs = recordedAt.getTime();
 
+      if (delta.acpUsedWatermark !== undefined) {
+        // Coalesce high-frequency streaming ACP `usage_update` events (e.g. Droid) per session-hour
+        const hourBucket = Number.isFinite(recMs) ? Math.floor(recMs / 3_600_000) : 0;
+        const sourceKey = `acp_bf:${ses.id}:${hourBucket}`;
+        sessionsWithLedger.add(ses.id);
+        if (existingSourceKeys.has(sourceKey)) continue;
+        const existingBucket = acpBucketMap.get(sourceKey);
+        if (existingBucket) {
+          existingBucket.uncachedInputTokens = (existingBucket.uncachedInputTokens ?? 0) + delta.uncachedInputTokens;
+          existingBucket.cacheWriteTokens = (existingBucket.cacheWriteTokens ?? 0) + delta.cacheWriteTokens;
+          existingBucket.cacheReadTokens = (existingBucket.cacheReadTokens ?? 0) + delta.cacheReadTokens;
+          existingBucket.outputTokens = (existingBucket.outputTokens ?? 0) + delta.outputTokens;
+          existingBucket.reasoningTokens = (existingBucket.reasoningTokens ?? 0) + delta.reasoningTokens;
+          existingBucket.totalTokens = (existingBucket.totalTokens ?? 0) + delta.totalTokens;
+          existingBucket.contextUsedTokens = delta.contextUsedTokens ?? existingBucket.contextUsedTokens;
+          existingBucket.contextWindowTokens = delta.contextWindowTokens ?? existingBucket.contextWindowTokens;
+          existingBucket.actualCostUsd = roundUsd((existingBucket.actualCostUsd ?? 0) + cost.actualCostUsd);
+          existingBucket.equivalentCostUsd = roundUsd((existingBucket.equivalentCostUsd ?? 0) + cost.equivalentCostUsd);
+          existingBucket.recordedAt = recordedAt;
+        } else {
+          acpBucketMap.set(sourceKey, {
+            id: `tul_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+            sourceKey,
+            hostId: ev.hostId,
+            projectId: taskRow?.projectId ?? null,
+            taskId: ses.taskId,
+            sessionId: ses.id,
+            harness: ses.harness,
+            channelId: ses.channelId ?? null,
+            billingKind,
+            model: ses.model || taskRow?.model || '',
+            effort: ses.effort || taskRow?.effort || '',
+            sessionRole: classifySessionRole(ses, taskRow),
+            orchestrationSource: classifyOrchestrationSource(taskRow, {
+              hasWorkflowRun: Boolean(taskRow && wfTaskIds.has(taskRow.id)),
+            }),
+            uncachedInputTokens: delta.uncachedInputTokens,
+            cacheWriteTokens: delta.cacheWriteTokens,
+            cacheReadTokens: delta.cacheReadTokens,
+            outputTokens: delta.outputTokens,
+            reasoningTokens: delta.reasoningTokens,
+            totalTokens: delta.totalTokens,
+            contextUsedTokens: delta.contextUsedTokens,
+            contextWindowTokens: delta.contextWindowTokens,
+            actualCostUsd: cost.actualCostUsd,
+            equivalentCostUsd: cost.equivalentCostUsd,
+            isEstimated: delta.isEstimated,
+            recordedAt,
+          });
+        }
+        continue;
+      }
+
+      const sourceKey = `ev:${ev.hostId}:${ev.seq}`;
+      if (existingSourceKeys.has(sourceKey)) continue;
+      existingSourceKeys.add(sourceKey);
+      sessionsWithLedger.add(ses.id);
+
+      pendingEventInserts.push({
+        id: `tul_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+        sourceKey,
+        hostId: ev.hostId,
+        projectId: taskRow?.projectId ?? null,
+        taskId: ses.taskId,
+        sessionId: ses.id,
+        harness: ses.harness,
+        channelId: ses.channelId ?? null,
+        billingKind,
+        model: ses.model || taskRow?.model || '',
+        effort: ses.effort || taskRow?.effort || '',
+        sessionRole: classifySessionRole(ses, taskRow),
+        orchestrationSource: classifyOrchestrationSource(taskRow, {
+          hasWorkflowRun: Boolean(taskRow && wfTaskIds.has(taskRow.id)),
+        }),
+        uncachedInputTokens: delta.uncachedInputTokens,
+        cacheWriteTokens: delta.cacheWriteTokens,
+        cacheReadTokens: delta.cacheReadTokens,
+        outputTokens: delta.outputTokens,
+        reasoningTokens: delta.reasoningTokens,
+        totalTokens: delta.totalTokens,
+        contextUsedTokens: delta.contextUsedTokens,
+        contextWindowTokens: delta.contextWindowTokens,
+        actualCostUsd: cost.actualCostUsd,
+        equivalentCostUsd: cost.equivalentCostUsd,
+        isEstimated: delta.isEstimated,
+        recordedAt,
+      });
+    }
+
+    for (const bucketRow of acpBucketMap.values()) {
+      existingSourceKeys.add(bucketRow.sourceKey);
+      pendingEventInserts.push(bucketRow);
+    }
+
+    const BATCH_SIZE = 500;
+    let backfilledEvents = 0;
+    for (let i = 0; i < pendingEventInserts.length; i += BATCH_SIZE) {
+      const chunk = pendingEventInserts.slice(i, i + BATCH_SIZE);
       const inserted = await this.db
         .insert(tokenUsageLedger)
-        .values({
-          id: `tul_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
-          sourceKey,
-          hostId: ev.hostId,
-          projectId: taskRow?.projectId ?? null,
-          taskId: ses.taskId,
-          sessionId: ses.id,
-          harness: ses.harness,
-          channelId: ses.channelId ?? null,
-          billingKind,
-          model: ses.model || taskRow?.model || '',
-          effort: ses.effort || taskRow?.effort || '',
-          sessionRole: classifySessionRole(ses, taskRow),
-          orchestrationSource: classifyOrchestrationSource(taskRow, {
-            hasWorkflowRun: Boolean(taskRow && wfTaskIds.has(taskRow.id)),
-          }),
-          uncachedInputTokens: delta.uncachedInputTokens,
-          cacheWriteTokens: delta.cacheWriteTokens,
-          cacheReadTokens: delta.cacheReadTokens,
-          outputTokens: delta.outputTokens,
-          reasoningTokens: delta.reasoningTokens,
-          totalTokens: delta.totalTokens,
-          contextUsedTokens: delta.contextUsedTokens,
-          contextWindowTokens: delta.contextWindowTokens,
-          actualCostUsd: cost.actualCostUsd,
-          equivalentCostUsd: cost.equivalentCostUsd,
-          isEstimated: delta.isEstimated,
-          recordedAt: ev.createdAt instanceof Date ? ev.createdAt : new Date(String(ev.createdAt)),
-        })
+        .values(chunk)
         .onConflictDoNothing({ target: tokenUsageLedger.sourceKey })
         .returning({ id: tokenUsageLedger.id });
-
-      if (inserted.length > 0) {
-        backfilledEvents += 1;
-        existingSourceKeys.add(sourceKey);
-        sessionsWithLedger.add(ses.id);
-      }
+      backfilledEvents += inserted.length;
     }
 
     // Fallback backfill for legacy sessions that stored `tokenUsageJson` directly without matching `host_events`
-    let backfilledSessions = 0;
+    const pendingSessionInserts: Array<typeof tokenUsageLedger.$inferInsert> = [];
     for (const ses of allSessions) {
       if (sessionsWithLedger.has(ses.id)) continue;
       const sourceKey = `backfill_ses:${ses.id}`;
@@ -1034,6 +1361,7 @@ export class UsageService {
 
       const delta = normalizeUsageDelta(raw, ses.harness, null, {
         isResumedThread: Boolean(ses.parentSessionId || ses.externalThreadId),
+        isParentResumedSession: Boolean(ses.parentSessionId),
       });
       if (!delta || delta.totalTokens <= 0) continue;
 
@@ -1047,49 +1375,53 @@ export class UsageService {
       });
       const cost = computeDualTrackUsd(delta, billingKind, rate, delta.explicitCliCostUsd);
 
+      existingSourceKeys.add(sourceKey);
+      sessionsWithLedger.add(ses.id);
+      pendingSessionInserts.push({
+        id: `tul_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+        sourceKey,
+        hostId: ses.hostId,
+        projectId: taskRow?.projectId ?? null,
+        taskId: ses.taskId,
+        sessionId: ses.id,
+        harness: ses.harness,
+        channelId: ses.channelId ?? null,
+        billingKind,
+        model: ses.model || taskRow?.model || '',
+        effort: ses.effort || taskRow?.effort || '',
+        sessionRole: classifySessionRole(ses, taskRow),
+        orchestrationSource: classifyOrchestrationSource(taskRow, {
+          hasWorkflowRun: Boolean(taskRow && wfTaskIds.has(taskRow.id)),
+        }),
+        uncachedInputTokens: delta.uncachedInputTokens,
+        cacheWriteTokens: delta.cacheWriteTokens,
+        cacheReadTokens: delta.cacheReadTokens,
+        outputTokens: delta.outputTokens,
+        reasoningTokens: delta.reasoningTokens,
+        totalTokens: delta.totalTokens,
+        contextUsedTokens: delta.contextUsedTokens,
+        contextWindowTokens: delta.contextWindowTokens,
+        actualCostUsd: cost.actualCostUsd,
+        equivalentCostUsd: cost.equivalentCostUsd,
+        isEstimated: delta.isEstimated,
+        recordedAt:
+          ses.endedAt instanceof Date
+            ? ses.endedAt
+            : ses.startedAt instanceof Date
+              ? ses.startedAt
+              : new Date(),
+      });
+    }
+
+    let backfilledSessions = 0;
+    for (let i = 0; i < pendingSessionInserts.length; i += BATCH_SIZE) {
+      const chunk = pendingSessionInserts.slice(i, i + BATCH_SIZE);
       const inserted = await this.db
         .insert(tokenUsageLedger)
-        .values({
-          id: `tul_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
-          sourceKey,
-          hostId: ses.hostId,
-          projectId: taskRow?.projectId ?? null,
-          taskId: ses.taskId,
-          sessionId: ses.id,
-          harness: ses.harness,
-          channelId: ses.channelId ?? null,
-          billingKind,
-          model: ses.model || taskRow?.model || '',
-          effort: ses.effort || taskRow?.effort || '',
-          sessionRole: classifySessionRole(ses, taskRow),
-          orchestrationSource: classifyOrchestrationSource(taskRow, {
-            hasWorkflowRun: Boolean(taskRow && wfTaskIds.has(taskRow.id)),
-          }),
-          uncachedInputTokens: delta.uncachedInputTokens,
-          cacheWriteTokens: delta.cacheWriteTokens,
-          cacheReadTokens: delta.cacheReadTokens,
-          outputTokens: delta.outputTokens,
-          reasoningTokens: delta.reasoningTokens,
-          totalTokens: delta.totalTokens,
-          contextUsedTokens: delta.contextUsedTokens,
-          contextWindowTokens: delta.contextWindowTokens,
-          actualCostUsd: cost.actualCostUsd,
-          equivalentCostUsd: cost.equivalentCostUsd,
-          isEstimated: delta.isEstimated,
-          recordedAt:
-            ses.endedAt instanceof Date
-              ? ses.endedAt
-              : ses.startedAt instanceof Date
-                ? ses.startedAt
-                : new Date(),
-        })
+        .values(chunk)
         .onConflictDoNothing({ target: tokenUsageLedger.sourceKey })
         .returning({ id: tokenUsageLedger.id });
-
-      if (inserted.length > 0) {
-        backfilledSessions += 1;
-        sessionsWithLedger.add(ses.id);
-      }
+      backfilledSessions += inserted.length;
     }
 
     return { backfilledEvents, backfilledSessions };
@@ -1175,6 +1507,8 @@ export class UsageService {
       allOverrides,
       rateLimitEvents,
       imageArtifacts,
+      channelAuditRows,
+      allQuotas,
     ] = await Promise.all([
       this.db
         .select()
@@ -1211,6 +1545,12 @@ export class UsageService {
             lte(artifacts.createdAt, toDate),
           ),
         ),
+      this.db
+        .select()
+        .from(auditLogs)
+        .where(eq(auditLogs.targetType, 'model_channel'))
+        .orderBy(asc(auditLogs.createdAt)),
+      this.db.select().from(quotaStates),
     ]);
 
     const projectMap = new Map(allProjects.map((p) => [p.id, p]));
@@ -1219,20 +1559,74 @@ export class UsageService {
     const sessionMap = new Map(allSessions.map((s) => [s.id, s]));
     const channelMap = new Map(allChannels.map((c) => [c.id, c]));
 
+    // Recover display names & metadata for historical deleted channels from audit logs
+    const deletedChannelInfo = new Map<
+      string,
+      { name?: string; carrierHarness?: string; wireProtocol?: string; origin?: string }
+    >();
+    for (const log of channelAuditRows) {
+      if (!log.targetId) continue;
+      const d =
+        log.detailJson && typeof log.detailJson === 'object'
+          ? (log.detailJson as Record<string, unknown>)
+          : {};
+      const prev = deletedChannelInfo.get(log.targetId) ?? {};
+      deletedChannelInfo.set(log.targetId, {
+        name: typeof d.name === 'string' && d.name.trim() ? d.name.trim() : prev.name,
+        carrierHarness:
+          typeof d.carrierHarness === 'string' && d.carrierHarness.trim()
+            ? d.carrierHarness.trim()
+            : prev.carrierHarness,
+        wireProtocol:
+          typeof d.wireProtocol === 'string' && d.wireProtocol.trim()
+            ? d.wireProtocol.trim()
+            : prev.wireProtocol,
+        origin: typeof d.origin === 'string' && d.origin.trim() ? d.origin.trim() : prev.origin,
+      });
+    }
+
+    // Extract native CLI host-level custom provider hints (e.g. ~/.codex/config.toml baseUrlHost)
+    const nativeProviderHintByHarness = new Map<string, string>();
+    for (const q of allQuotas) {
+      if (params.hostId && q.hostId !== params.hostId) continue;
+      if (q.modelKey.startsWith('channel:')) continue;
+      const dj =
+        q.detailJson && typeof q.detailJson === 'object'
+          ? (q.detailJson as Record<string, unknown>)
+          : {};
+      const cp =
+        dj.customProvider && typeof dj.customProvider === 'object'
+          ? (dj.customProvider as Record<string, unknown>)
+          : null;
+      const hint =
+        extractHostFromUrl(typeof cp?.baseUrlHost === 'string' ? cp.baseUrlHost : null) ??
+        extractHostFromUrl(typeof cp?.baseUrl === 'string' ? cp.baseUrl : null);
+      if (hint && !nativeProviderHintByHarness.has(q.harness)) {
+        nativeProviderHintByHarness.set(q.harness, hint);
+      }
+    }
+
+    const matchesChannelFilter = (
+      cid: string | null | undefined,
+      harness: string,
+      bk: UsageBillingKind,
+    ): boolean => {
+      if (params.billingKind && bk !== params.billingKind) return false;
+      if (!params.channelId) return true;
+      if (params.channelId === '__subscription__') return bk === 'subscription';
+      if (params.channelId === '__byok__') return bk === 'byok_api';
+      if (params.channelId.startsWith('__sub_')) {
+        return !cid && harness === params.channelId.slice('__sub_'.length);
+      }
+      return cid === params.channelId;
+    };
+
     const filteredRows = rawLedgerRows.filter((r) => {
       if (params.projectId && r.projectId !== params.projectId) return false;
       if (params.hostId && r.hostId !== params.hostId) return false;
       if (params.harness && r.harness !== params.harness) return false;
-      if (params.billingKind && r.billingKind !== params.billingKind) return false;
-      if (params.channelId) {
-        if (params.channelId === '__subscription__') {
-          if (r.billingKind !== 'subscription') return false;
-        } else if (params.channelId === '__byok__') {
-          if (r.billingKind !== 'byok_api') return false;
-        } else if (r.channelId !== params.channelId) {
-          return false;
-        }
-      }
+      const bk: UsageBillingKind = r.billingKind === 'byok_api' ? 'byok_api' : 'subscription';
+      if (!matchesChannelFilter(r.channelId, r.harness, bk)) return false;
       if (params.model && r.model.toLowerCase() !== params.model.toLowerCase()) return false;
       if (params.orchestrationSource && r.orchestrationSource !== params.orchestrationSource) return false;
       if (params.sessionRole && r.sessionRole !== params.sessionRole) return false;
@@ -1287,8 +1681,12 @@ export class UsageService {
         channelId: string;
         channelName: string;
         billingKind: UsageBillingKind;
+        channelKind: UsageChannelKind;
         carrierHarness: string;
         wireProtocol: string;
+        enabled: boolean;
+        isDeleted: boolean;
+        providerHint: string | null;
         sessionIds: Set<string>;
         turns: number;
         rateLimits: number;
@@ -1299,13 +1697,39 @@ export class UsageService {
       let row = byChannelMap.get(key);
       if (!row) {
         const ch = cid ? channelMap.get(cid) : null;
+        const delInfo = cid && !ch ? deletedChannelInfo.get(cid) : undefined;
+        const isDeleted = Boolean(cid && !ch);
+        const wireProtocol = ch?.wireProtocol ?? (cid ? delInfo?.wireProtocol ?? 'custom_deleted' : 'native_subscription');
+        const channelKind = classifyChannelKind(cid, wireProtocol);
+        const effectiveBilling: UsageBillingKind = ch
+          ? classifyBillingKind(cid, ch)
+          : cid && wireProtocol === 'factory_subscription'
+            ? 'subscription'
+            : billingKind;
+        const channelName = ch
+          ? ch.name
+          : cid
+            ? delInfo?.name
+              ? `${delInfo.name}（已删除）`
+              : `历史自定义渠道 (${cid.slice(0, 8)})`
+            : NATIVE_HARNESS_CHANNEL_NAMES[harness] ?? `官方订阅 (${harness})`;
+        const providerHint = ch
+          ? extractHostFromUrl(ch.baseUrl)
+          : cid
+            ? extractHostFromUrl(delInfo?.origin)
+            : nativeProviderHintByHarness.get(harness) ?? null;
+
         row = {
           ...emptyMetrics(),
-          channelId: cid || `__sub_${harness}`,
-          channelName: ch?.name ?? `官方订阅 (${harness})`,
-          billingKind,
-          carrierHarness: ch?.carrierHarness ?? harness,
-          wireProtocol: ch?.wireProtocol ?? 'native_subscription',
+          channelId: key,
+          channelName,
+          billingKind: effectiveBilling,
+          channelKind,
+          carrierHarness: ch?.carrierHarness ?? delInfo?.carrierHarness ?? harness,
+          wireProtocol,
+          enabled: ch ? Boolean(ch.enabled) : !isDeleted,
+          isDeleted,
+          providerHint,
           sessionIds: new Set(),
           turns: 0,
           rateLimits: 0,
@@ -1314,6 +1738,47 @@ export class UsageService {
       }
       return row;
     };
+
+    // Pre-seed all configured model channels and active host native CLIs so configured channels
+    // remain visible (with 0 usage) instead of vanishing when no turns occurred in the selected period.
+    const hasNarrowEntityFilter = Boolean(
+      params.projectId || params.model || params.orchestrationSource || params.sessionRole,
+    );
+    if (!hasNarrowEntityFilter) {
+      for (const ch of allChannels) {
+        const bk = classifyBillingKind(ch.id, ch);
+        if (params.harness && ch.carrierHarness !== params.harness) continue;
+        if (!matchesChannelFilter(ch.id, ch.carrierHarness, bk)) continue;
+        ensureChannel(ch.id, ch.carrierHarness, bk);
+        ensureHarness(ch.carrierHarness);
+      }
+      const discoveredNativeHarnesses = new Set<string>();
+      for (const hst of allHosts) {
+        if (hst.revokedAt) continue;
+        if (params.hostId && hst.id !== params.hostId) continue;
+        const clis = Array.isArray(hst.clisJson) ? hst.clisJson : [];
+        for (const item of clis) {
+          if (!item || typeof item !== 'object') continue;
+          const cli = item as { kind?: unknown; installed?: unknown; credentialPresent?: unknown };
+          if (typeof cli.kind === 'string' && cli.kind && (cli.installed === true || cli.credentialPresent === true)) {
+            discoveredNativeHarnesses.add(cli.kind);
+          }
+        }
+      }
+      for (const q of allQuotas) {
+        if (params.hostId && q.hostId !== params.hostId) continue;
+        if (q.harness && !q.modelKey.startsWith('channel:')) {
+          discoveredNativeHarnesses.add(q.harness);
+        }
+      }
+      for (const nh of discoveredNativeHarnesses) {
+        if (params.harness && nh !== params.harness) continue;
+        if (matchesChannelFilter(null, nh, 'subscription')) {
+          ensureChannel(null, nh, 'subscription');
+          ensureHarness(nh);
+        }
+      }
+    }
 
     const byModelMap = new Map<
       string,
@@ -1555,21 +2020,12 @@ export class UsageService {
       if (params.harness && s.harness !== params.harness) continue;
       const ch = s.channelId ? channelMap.get(s.channelId) : null;
       const bk = classifyBillingKind(s.channelId, ch);
-      if (params.billingKind && bk !== params.billingKind) continue;
-      if (params.channelId) {
-        if (params.channelId === '__subscription__' && bk !== 'subscription') continue;
-        if (params.channelId === '__byok__' && bk !== 'byok_api') continue;
-        if (params.channelId !== '__subscription__' && params.channelId !== '__byok__' && s.channelId !== params.channelId) {
-          continue;
-        }
-      }
+      if (!matchesChannelFilter(s.channelId, s.harness, bk)) continue;
       if (!sessionIdSet.has(s.id)) {
         sessionIdSet.add(s.id);
         totalSessionsInRange += 1;
         ensureHarness(s.harness).sessionIds.add(s.id);
-        if (s.channelId) {
-          ensureChannel(s.channelId, s.harness, bk).sessionIds.add(s.id);
-        }
+        ensureChannel(s.channelId ?? null, s.harness, bk).sessionIds.add(s.id);
       }
     }
 
@@ -1585,10 +2041,7 @@ export class UsageService {
       const cid = sObj?.channelId ?? tObj?.channelId ?? null;
       const ch = cid ? channelMap.get(cid) : null;
       const bk = classifyBillingKind(cid, ch);
-      if (params.billingKind && bk !== params.billingKind) continue;
-      if (params.channelId && params.channelId !== '__subscription__' && params.channelId !== '__byok__' && cid !== params.channelId) {
-        continue;
-      }
+      if (!matchesChannelFilter(cid, h, bk)) continue;
       ensureHarness(h).rateLimits += 1;
       ensureChannel(cid, h, bk).rateLimits += 1;
       totalRateLimits += 1;
@@ -1629,6 +2082,12 @@ export class UsageService {
       })
       .sort((a, b) => b.totalTokens - a.totalTokens || b.sessions - a.sessions);
 
+    const channelRank = (r: { isDeleted: boolean; channelKind: UsageChannelKind; enabled: boolean }) => {
+      if (r.isDeleted) return 3;
+      if (r.channelKind === 'native_cli') return 2;
+      return r.enabled ? 0 : 1;
+    };
+
     const byChannel = Array.from(byChannelMap.values())
       .map((row) => {
         const fin = finalizeMetrics(row);
@@ -1636,15 +2095,25 @@ export class UsageService {
           channelId: row.channelId,
           channelName: row.channelName,
           billingKind: row.billingKind,
+          channelKind: row.channelKind,
           carrierHarness: row.carrierHarness,
           wireProtocol: row.wireProtocol,
+          enabled: row.enabled,
+          isDeleted: row.isDeleted,
+          providerHint: row.providerHint,
           sessions: row.sessionIds.size,
           turns: row.turns,
           rateLimits: row.rateLimits,
           ...fin,
         };
       })
-      .sort((a, b) => b.totalTokens - a.totalTokens || b.sessions - a.sessions);
+      .sort(
+        (a, b) =>
+          b.totalTokens - a.totalTokens ||
+          b.sessions - a.sessions ||
+          channelRank(a) - channelRank(b) ||
+          a.channelName.localeCompare(b.channelName),
+      );
 
     const byModel = Array.from(byModelMap.values())
       .map((row) => {
@@ -1768,7 +2237,7 @@ export class UsageService {
   }
 
   async getTaskUsage(taskId: string) {
-    const [rows, allOverrides, allChannels] = await Promise.all([
+    const [rows, allOverrides, allChannels, channelAuditRows] = await Promise.all([
       this.db
         .select()
         .from(tokenUsageLedger)
@@ -1776,8 +2245,24 @@ export class UsageService {
         .orderBy(asc(tokenUsageLedger.recordedAt)),
       this.db.select().from(modelPricingOverrides),
       this.db.select().from(modelChannels),
+      this.db
+        .select()
+        .from(auditLogs)
+        .where(eq(auditLogs.targetType, 'model_channel'))
+        .orderBy(asc(auditLogs.createdAt)),
     ]);
     const channelMap = new Map(allChannels.map((c) => [c.id, c]));
+    const deletedNameMap = new Map<string, string>();
+    for (const log of channelAuditRows) {
+      if (!log.targetId) continue;
+      const d =
+        log.detailJson && typeof log.detailJson === 'object'
+          ? (log.detailJson as Record<string, unknown>)
+          : {};
+      if (typeof d.name === 'string' && d.name.trim()) {
+        deletedNameMap.set(log.targetId, d.name.trim());
+      }
+    }
 
     const totals = emptyMetrics();
     let exactTurns = 0;
@@ -1805,11 +2290,18 @@ export class UsageService {
       let hEntry = byHarnessMap.get(hKey);
       if (!hEntry) {
         const ch = r.channelId ? channelMap.get(r.channelId) : null;
+        const delName = r.channelId && !ch ? deletedNameMap.get(r.channelId) : undefined;
         hEntry = {
           ...emptyMetrics(),
           harness: r.harness,
           channelId: r.channelId ?? null,
-          channelName: ch?.name ?? null,
+          channelName: ch
+            ? ch.name
+            : r.channelId
+              ? delName
+                ? `${delName}（已删除）`
+                : `历史渠道 (${r.channelId.slice(0, 8)})`
+              : null,
           billingKind: bk,
           turns: 0,
         };

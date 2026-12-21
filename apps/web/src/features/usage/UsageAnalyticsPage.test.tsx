@@ -109,8 +109,12 @@ const MOCK_ANALYTICS: UsageAnalyticsResponse = {
       channelId: 'ch_or_1',
       channelName: 'OpenRouter BYOK',
       billingKind: 'byok_api',
+      channelKind: 'byok_api',
       carrierHarness: 'claude',
       wireProtocol: 'anthropic_messages',
+      enabled: true,
+      isDeleted: false,
+      providerHint: 'openrouter.ai',
       sessions: 3,
       turns: 8,
       rateLimits: 0,
@@ -125,6 +129,56 @@ const MOCK_ANALYTICS: UsageAnalyticsResponse = {
       actualCostUsd: 0.425,
       subscriptionEquivalentUsd: 0,
       equivalentCostUsd: 0.425,
+    },
+    {
+      channelId: 'ch_droid_sub_1',
+      channelName: 'Droid 订阅账号 1',
+      billingKind: 'subscription',
+      channelKind: 'subscription_channel',
+      carrierHarness: 'droid',
+      wireProtocol: 'factory_subscription',
+      enabled: true,
+      isDeleted: false,
+      providerHint: 'api.factory.ai',
+      sessions: 0,
+      turns: 0,
+      rateLimits: 0,
+      uncachedInputTokens: 0,
+      cacheWriteTokens: 0,
+      cacheReadTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: 0,
+      cacheHitRate: 0,
+      actualCostUsd: 0,
+      subscriptionEquivalentUsd: 0,
+      equivalentCostUsd: 0,
+    },
+    {
+      channelId: 'ch_del_qwen',
+      channelName: 'qwen（已删除）',
+      billingKind: 'byok_api',
+      channelKind: 'byok_api',
+      carrierHarness: 'codex',
+      wireProtocol: 'openai_responses',
+      enabled: false,
+      isDeleted: true,
+      providerHint: 'qwen.example.com',
+      sessions: 1,
+      turns: 2,
+      rateLimits: 0,
+      uncachedInputTokens: 5_000,
+      cacheWriteTokens: 0,
+      cacheReadTokens: 0,
+      inputTokens: 5_000,
+      outputTokens: 1_000,
+      reasoningTokens: 0,
+      totalTokens: 6_000,
+      cacheHitRate: 0,
+      actualCostUsd: 0.01,
+      subscriptionEquivalentUsd: 0,
+      equivalentCostUsd: 0.01,
     },
   ],
   byModel: [
@@ -328,6 +382,18 @@ describe('UsageAnalyticsPage & ContextUsageRing In-Thread Token Inspector', () =
     expect(container.textContent).toContain('$0.4250');
     expect(container.textContent).toContain('$1.85');
     expect(container.textContent).toContain('OpenRouter BYOK');
+    expect(container.textContent).toContain('Droid 订阅账号 1');
+    expect(container.textContent).toContain('本期无消耗');
+    expect(container.textContent).toContain('qwen（已删除）');
+    expect(container.textContent).toContain('历史已删');
+
+    // Verify 4 balanced KPI cards & compact filter StudioSelect triggers (never unstyled full-width inputs)
+    expect(container.querySelectorAll('.cc-usage-kpi-card')).toHaveLength(4);
+    const filterSelects = container.querySelectorAll('.cc-usage-filter-select');
+    expect(filterSelects.length).toBeGreaterThanOrEqual(5);
+    for (const sel of Array.from(filterSelects)) {
+      expect(sel.getAttribute('aria-label')).toBeTruthy();
+    }
 
     // Switch to Orchestration & Role tab
     const orchTab = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="tab"]')).find((b) =>
@@ -493,6 +559,9 @@ describe('UsageAnalyticsPage & ContextUsageRing In-Thread Token Inspector', () =
 
     expect(taskSpy).toHaveBeenCalledWith('t-relay-1');
     const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog?.classList.contains('is-task-inspector')).toBe(true);
+    expect(dialog?.querySelector('.v3-ctx-meter-track')).toBeTruthy();
+    expect(dialog?.querySelector('.v3-ctx-bill-grid')).toBeTruthy();
     expect(dialog?.textContent).toContain('本会话累计 Token 账单');
     expect(dialog?.textContent).toContain('144.0k tok');
     expect(dialog?.textContent).toContain('订阅等价 $0.6540');

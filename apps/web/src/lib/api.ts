@@ -2494,8 +2494,12 @@ export interface UsageAnalyticsResponse {
       channelId: string;
       channelName: string;
       billingKind: 'subscription' | 'byok_api';
+      channelKind?: 'byok_api' | 'subscription_channel' | 'native_cli';
       carrierHarness: string;
       wireProtocol: string;
+      enabled?: boolean;
+      isDeleted?: boolean;
+      providerHint?: string | null;
       sessions: number;
       turns: number;
       rateLimits: number;

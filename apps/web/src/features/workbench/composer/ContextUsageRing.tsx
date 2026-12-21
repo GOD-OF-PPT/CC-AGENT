@@ -217,8 +217,8 @@ export function ContextUsageRing({
       const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
       const margin = 10;
       const popRect = popoverRef.current?.getBoundingClientRect();
-      const popW = Math.min(taskId ? 320 : 240, vw - margin * 2);
-      const popH = popRect && popRect.height > 20 ? Math.ceil(popRect.height) : taskId ? 240 : 132;
+      const popW = Math.min(taskId ? 338 : 248, vw - margin * 2);
+      const popH = popRect && popRect.height > 20 ? Math.ceil(popRect.height) : taskId ? 310 : 140;
       const left = Math.max(margin, Math.min(vw - popW - margin, rect.right - popW));
       const spaceAbove = rect.top - (offsetTop + margin) - 6;
       const spaceBelow = offsetTop + vh - margin - rect.bottom - 6;
@@ -337,7 +337,7 @@ export function ContextUsageRing({
           <div
             ref={popoverRef}
             tabIndex={-1}
-            className="v3-ctx-ring-popover is-fixed-portal"
+            className={`v3-ctx-ring-popover is-fixed-portal${taskId ? ' is-task-inspector' : ''}`}
             role="dialog"
             aria-label="上下文窗口占用详情"
             style={
@@ -345,13 +345,12 @@ export function ContextUsageRing({
                 ? {
                     left: popPos.left,
                     top: popPos.top,
-                    ...(taskId ? { width: 'min(320px, calc(100vw - 20px))' } : {}),
                     transform: popPos.openBelow ? undefined : 'translateY(-100%)',
                   }
                 : { visibility: 'hidden' }
             }
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <div className="v3-ctx-pop-head">
               <div className="v3-ctx-ring-title">上下文占用</div>
               <button
                 type="button"
@@ -363,10 +362,20 @@ export function ContextUsageRing({
                 <CloseIcon size={11} />
               </button>
             </div>
-            <div className="v3-ctx-ring-stats mono">
-              已用 {usedLabel} / {windowLabel}
-              {usage.isEstimatedWindow ? '（估算）' : ''} ({pctLabel})
+
+            <div className="v3-ctx-meter-wrap">
+              <div className="v3-ctx-ring-stats mono">
+                已用 {usedLabel} / {windowLabel}
+                {usage.isEstimatedWindow ? '（估算）' : ''} ({pctLabel})
+              </div>
+              <div className="v3-ctx-meter-track" aria-hidden="true">
+                <div
+                  className={`v3-ctx-meter-fill ${usage.isOverLimit ? 'is-over' : usage.isWarning ? 'is-warning' : ''}`}
+                  style={{ width: `${Math.min(100, Math.max(2, usage.percent))}%` }}
+                />
+              </div>
             </div>
+
             {usage.isOverLimit ? (
               <div className="v3-ctx-ring-warn" style={{ color: 'var(--red)' }}>
                 已超出模型上下文窗口上限，建议立即执行压缩或分叉新会话。
@@ -375,19 +384,10 @@ export function ContextUsageRing({
               <div className="v3-ctx-ring-warn">占用已达 80%+，建议执行压缩以防截断。</div>
             ) : null}
 
-            {/* In-Thread Cumulative Token & Relay Breakdown (3.A) */}
+            {/* In-Thread Cumulative Token & Relay Breakdown */}
             {taskId && (
-              <div
-                style={{
-                  marginTop: 8,
-                  paddingTop: 8,
-                  borderTop: '1px solid var(--hair)',
-                  display: 'grid',
-                  gap: 6,
-                  fontSize: 11.5,
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div className="v3-ctx-bill-section">
+                <div className="v3-ctx-bill-head">
                   <span style={{ fontWeight: 600, color: 'var(--ink)' }}>本会话累计 Token 账单</span>
                   {taskUsage && (
                     <span className="mono" style={{ color: 'var(--dim)', fontSize: 11 }}>
@@ -400,67 +400,85 @@ export function ContextUsageRing({
                   <div style={{ color: 'var(--dim)', fontSize: 11 }}>正在加载本会话累计明细…</div>
                 ) : taskUsage && taskUsage.totals.totalTokens > 0 ? (
                   <>
-                    <div
-                      className="mono"
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'baseline',
-                        gap: 6,
-                      }}
-                    >
-                      <strong style={{ fontSize: 13, color: 'var(--ink)' }}>
+                    <div className="v3-ctx-bill-hero mono">
+                      <strong className="v3-ctx-bill-total">
                         {formatTokensShort(taskUsage.totals.totalTokens)} tok
                       </strong>
-                      <span style={{ fontSize: 11, color: taskUsage.totals.actualCostUsd > 0 ? 'var(--blue)' : 'var(--purple)' }}>
+                      <span
+                        style={{
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          color: taskUsage.totals.actualCostUsd > 0 ? 'var(--blue)' : 'var(--purple)',
+                        }}
+                      >
                         {taskUsage.totals.actualCostUsd > 0
                           ? `实付 $${taskUsage.totals.actualCostUsd.toFixed(4)}`
                           : `订阅等价 $${taskUsage.totals.subscriptionEquivalentUsd.toFixed(4)}`}
                       </span>
                     </div>
 
-                    <div
-                      className="mono"
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-                        gap: '2px 8px',
-                        fontSize: 10.5,
-                        color: 'var(--dim)',
-                      }}
-                    >
-                      <span>未缓输入: {formatTokensShort(taskUsage.totals.uncachedInputTokens)}</span>
-                      <span>缓存命中: {formatTokensShort(taskUsage.totals.cacheReadTokens)}</span>
-                      <span>缓存写入: {formatTokensShort(taskUsage.totals.cacheWriteTokens)}</span>
-                      <span>
-                        输出: {formatTokensShort(taskUsage.totals.outputTokens)}
-                        {taskUsage.totals.reasoningTokens > 0
-                          ? ` (思 ${formatTokensShort(taskUsage.totals.reasoningTokens)})`
-                          : ''}
-                      </span>
+                    <div className="v3-ctx-bill-grid mono">
+                      <div className="v3-ctx-bill-cell">
+                        <span className="v3-ctx-bill-cell-k">
+                          <i className="cc-usage-swatch" style={{ background: 'var(--blue)' }} />
+                          未缓输入
+                        </span>
+                        <span className="v3-ctx-bill-cell-v">
+                          {formatTokensShort(taskUsage.totals.uncachedInputTokens)}
+                        </span>
+                      </div>
+                      <div className="v3-ctx-bill-cell">
+                        <span className="v3-ctx-bill-cell-k">
+                          <i className="cc-usage-swatch" style={{ background: 'var(--green)' }} />
+                          缓存命中
+                        </span>
+                        <span className="v3-ctx-bill-cell-v">
+                          {formatTokensShort(taskUsage.totals.cacheReadTokens)}
+                        </span>
+                      </div>
+                      <div className="v3-ctx-bill-cell">
+                        <span className="v3-ctx-bill-cell-k">
+                          <i className="cc-usage-swatch" style={{ background: 'var(--amber)' }} />
+                          缓存写入
+                        </span>
+                        <span className="v3-ctx-bill-cell-v">
+                          {formatTokensShort(taskUsage.totals.cacheWriteTokens)}
+                        </span>
+                      </div>
+                      <div className="v3-ctx-bill-cell">
+                        <span className="v3-ctx-bill-cell-k">
+                          <i className="cc-usage-swatch" style={{ background: 'var(--purple)' }} />
+                          输出
+                        </span>
+                        <span className="v3-ctx-bill-cell-v">
+                          {formatTokensShort(taskUsage.totals.outputTokens)}
+                          {taskUsage.totals.reasoningTokens > 0
+                            ? ` (思 ${formatTokensShort(taskUsage.totals.reasoningTokens)})`
+                            : ''}
+                        </span>
+                      </div>
                     </div>
 
                     {taskUsage.byHarness.length > 0 && (
-                      <div style={{ display: 'grid', gap: 3 }}>
-                        <div style={{ fontSize: 10.5, color: 'var(--dim)' }}>引擎接力分段</div>
+                      <div className="v3-ctx-relay-list">
+                        <div style={{ fontSize: 10.5, fontWeight: 500, color: 'var(--dim)' }}>引擎接力分段</div>
                         {taskUsage.byHarness.map((h) => (
-                          <div
-                            key={`${h.harness}-${h.channelId ?? 'native'}`}
-                            className="mono"
-                            style={{
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              gap: 6,
-                              fontSize: 10.5,
-                            }}
-                          >
-                            <span>
-                              {h.harness}
-                              {h.channelName ? ` (${h.channelName})` : ''}
-                            </span>
-                            <span style={{ color: 'var(--dim)' }}>
-                              {formatTokensShort(h.totalTokens)} · {h.sharePercent.toFixed(0)}%
-                            </span>
+                          <div key={`${h.harness}-${h.channelId ?? 'native'}`} className="v3-ctx-relay-item mono">
+                            <div className="v3-ctx-relay-top">
+                              <span style={{ color: 'var(--ink)', fontWeight: 500 }}>
+                                {h.harness}
+                                {h.channelName ? ` · ${h.channelName}` : ''}
+                              </span>
+                              <span style={{ color: 'var(--dim)' }}>
+                                {formatTokensShort(h.totalTokens)} · {h.sharePercent.toFixed(0)}%
+                              </span>
+                            </div>
+                            <div className="cc-usage-share-track">
+                              <div
+                                className={`cc-usage-share-fill ${h.billingKind === 'byok_api' ? '' : 'is-purple'}`}
+                                style={{ width: `${Math.max(3, h.sharePercent)}%` }}
+                              />
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -470,21 +488,11 @@ export function ContextUsageRing({
                       const recent = taskUsage.turns.slice(-12);
                       const maxT = Math.max(1, ...recent.map((t) => t.totalTokens));
                       return (
-                        <div style={{ display: 'grid', gap: 3 }}>
-                          <div style={{ fontSize: 10.5, color: 'var(--dim)' }}>近 {recent.length} 轮消耗曲线</div>
-                          <div
-                            aria-label="单轮 Token 消耗趋势"
-                            style={{
-                              display: 'flex',
-                              alignItems: 'flex-end',
-                              gap: 2,
-                              height: 28,
-                              padding: '2px 3px',
-                              borderRadius: 4,
-                              background: 'var(--bg)',
-                              border: '1px solid var(--hair)',
-                            }}
-                          >
+                        <div style={{ display: 'grid', gap: 4 }}>
+                          <div style={{ fontSize: 10.5, fontWeight: 500, color: 'var(--dim)' }}>
+                            近 {recent.length} 轮消耗曲线
+                          </div>
+                          <div className="v3-ctx-sparkline" aria-label="单轮 Token 消耗趋势">
                             {recent.map((t) => (
                               <div
                                 key={t.id}
@@ -494,7 +502,7 @@ export function ContextUsageRing({
                                   height: `${Math.max(12, Math.round((t.totalTokens / maxT) * 100))}%`,
                                   borderRadius: 2,
                                   background: t.isEstimated ? 'var(--dim)' : 'var(--blue)',
-                                  opacity: 0.85,
+                                  opacity: 0.88,
                                 }}
                               />
                             ))}
@@ -509,36 +517,37 @@ export function ContextUsageRing({
               </div>
             )}
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
-              {onCompact && (
-                <button
-                  type="button"
-                  className="cc-mini-btn v3-ctx-compact-btn"
-                  style={{ marginTop: 0 }}
-                  disabled={busy}
-                  title={busy ? '当前回合运行中，请等待结束或先中断后再压缩' : '压缩当前对话上下文'}
-                  onClick={() => {
-                    setOpen(false);
-                    onCompact();
-                  }}
-                >
-                  {busy ? '运行中不可压缩' : '执行 /compact'}
-                </button>
-              )}
-              {onOpenUsageAnalytics && (
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  style={{ width: '100%', justifyContent: 'center' }}
-                  onClick={() => {
-                    setOpen(false);
-                    onOpenUsageAnalytics();
-                  }}
-                >
-                  查看全局多维用量看板 →
-                </button>
-              )}
-            </div>
+            {(onCompact || onOpenUsageAnalytics) && (
+              <div className="v3-ctx-actions-row">
+                {onCompact && (
+                  <button
+                    type="button"
+                    className="cc-mini-btn v3-ctx-compact-btn"
+                    style={{ marginTop: 0 }}
+                    disabled={busy}
+                    title={busy ? '当前回合运行中，请等待结束或先中断后再压缩' : '压缩当前对话上下文'}
+                    onClick={() => {
+                      setOpen(false);
+                      onCompact();
+                    }}
+                  >
+                    {busy ? '运行中不可压缩' : '执行 /compact'}
+                  </button>
+                )}
+                {onOpenUsageAnalytics && (
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => {
+                      setOpen(false);
+                      onOpenUsageAnalytics();
+                    }}
+                  >
+                    查看全局多维用量看板 →
+                  </button>
+                )}
+              </div>
+            )}
           </div>,
           document.body,
         )}

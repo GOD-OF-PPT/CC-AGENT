@@ -96,7 +96,18 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   sessionService.setChannelService(channelService);
   const usageService = new UsageService(dbHandle.db);
   sessionService.setUsageService(usageService);
-  await usageService.backfillHistoricalUsage().catch(() => {});
+  await usageService
+    .backfillHistoricalUsage()
+    .then((bf) => {
+      if (bf.backfilledEvents > 0 || bf.backfilledSessions > 0) {
+        console.log(
+          `[cc-cloud] usage backfill complete: events=${bf.backfilledEvents} sessions=${bf.backfilledSessions}`,
+        );
+      }
+    })
+    .catch((err) => {
+      console.error('[cc-cloud] backfillHistoricalUsage failed:', err);
+    });
   sessionService.onTaskTurnSettled(({ hostId }) => {
     void taskService.drainConcurrencyQueue(hostId).catch(() => {});
     quotaService.requestHostQuotaPoll(hostId, { minIntervalMs: 45_000 });
