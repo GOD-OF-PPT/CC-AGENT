@@ -5,11 +5,33 @@ import { Badge } from '../../components/ui/primitives';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
-  copyTextToClipboard,
   useBackDismiss,
   useIsMobileTouch,
 } from '../../lib/mobileTouch';
+import { useCopyFeedback } from '../../lib/shortcuts';
+import { formatUiError } from '../../lib/uiError';
 import type { ResolvedQuotaDisplay } from '../../lib/quotaDisplay';
+
+const RATE_LIMIT_TYPE_LABELS: Record<string, string> = {
+  primary_window: '主窗口配额已耗尽',
+  secondary_window: '周配额窗口已耗尽',
+  weekly_limit: '已触及周配额上限',
+  five_hour_limit: '已触及 5 小时窗口上限',
+  spend_limit: '已触及消费控制上限',
+  workspace_limit: '已触及工作区配额上限',
+  credits_exhausted: '额外积分已耗尽',
+  plan_limit: '已触及当前订阅方案上限',
+};
+
+function getExpiryUrgency(iso?: string | null): 'expired' | 'soon' | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return null;
+  const diff = ts - Date.now();
+  if (diff <= 0) return 'expired';
+  if (diff <= 3 * 24 * 3600 * 1000) return 'soon';
+  return null;
+}
 
 function formatShortDate(iso?: string | null): string {
   if (!iso) return '';
@@ -45,7 +67,7 @@ export interface CodexQuotaInfoButtonProps {
   hostName?: string;
   hostVersion?: string;
   hostCapabilities?: string[];
-  onRefresh?: () => Promise<void>;
+  onRefresh?: () => Promise<void | { ok: boolean; polledHosts?: number; message?: string }>;
   refreshing?: boolean;
 }
 
@@ -59,7 +81,7 @@ export function CodexQuotaInfoButton({
 }: CodexQuotaInfoButtonProps) {
   const meta = disp.codexMeta;
   const [open, setOpen] = useState(false);
-  const [emailCopyState, setEmailCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const emailCopy = useCopyFeedback(1800);
   const [localRefreshing, setLocalRefreshing] = useState(false);
   const [refreshStatus, setRefreshStatus] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
@@ -68,7 +90,7 @@ export function CodexQuotaInfoButton({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
+  const prevUpdatedAtRef = useRef(disp.quota.updatedAt);
 
   const closePopover = (restoreFocus = false) => {
     setOpen(false);
@@ -80,12 +102,13 @@ export function CodexQuotaInfoButton({
   useBackDismiss(open, () => closePopover(false), `codex-quota-info-${disp.quota.id}`);
 
   useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
+    if (prevUpdatedAtRef.current !== disp.quota.updatedAt) {
+      prevUpdatedAtRef.current = disp.quota.updatedAt;
+      if (open && refreshStatus) {
+        setRefreshStatus('账户与额度数据已更新');
       }
-    };
-  }, []);
+    }
+  }, [disp.quota.updatedAt, open, refreshStatus]);
 
   // Compute smart viewport-safe position on desktop, honoring scrolling ancestor clipping rect
   useLayoutEffect(() => {
@@ -103,13 +126,15 @@ export function CodexQuotaInfoButton({
       const rect = trigger.getBoundingClientRect();
       // Auto-close if trigger scrolled out of viewport or out of its scrolling ancestor (e.g. .v3-settings-content)
       if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
-        setOpen(false);
+        const hadFocus = Boolean(popoverRef.current?.contains(document.activeElement));
+        closePopover(hadFocus);
         return;
       }
       if (e?.type === 'scroll' && e.target instanceof HTMLElement && e.target.contains(trigger)) {
         const sr = e.target.getBoundingClientRect();
         if (rect.bottom < sr.top + 4 || rect.top > sr.bottom - 4) {
-          setOpen(false);
+          const hadFocus = Boolean(popoverRef.current?.contains(document.activeElement));
+          closePopover(hadFocus);
           return;
         }
       }
@@ -279,7 +304,7 @@ export function CodexQuotaInfoButton({
       tabIndex={-1}
       role="dialog"
       aria-modal={isMobile ? 'true' : undefined}
-      aria-label="Codex 订阅与重置卡详情"
+      aria-label="Codex 订阅与额度详情"
       className={`v4-quota-info-popover ${isMobile ? 'is-mobile-sheet' : ''}`}
       style={isMobile ? undefined : (posStyle ?? unmeasuredDesktopStyle)}
     >
@@ -354,33 +379,36 @@ export function CodexQuotaInfoButton({
                         type="button"
                         className="v4-quota-info-copy-btn"
                         title={
-                          emailCopyState === 'ok'
+                          emailCopy.state === 'ok'
                             ? '已复制'
-                            : emailCopyState === 'fail'
+                            : emailCopy.state === 'fail'
                               ? '复制失败，请手动选中'
                               : '复制邮箱'
                         }
                         aria-label="复制订阅账户邮箱"
-                        onClick={async () => {
-                          const ok = await copyTextToClipboard(meta.accountEmail!);
-                          setEmailCopyState(ok ? 'ok' : 'fail');
-                          if (copyTimerRef.current !== null) {
-                            window.clearTimeout(copyTimerRef.current);
-                          }
-                          copyTimerRef.current = window.setTimeout(() => {
-                            setEmailCopyState('idle');
-                            copyTimerRef.current = null;
-                          }, 1600);
-                        }}
+                        onClick={() => void emailCopy.copy(meta.accountEmail!)}
                       >
-                        {emailCopyState === 'ok' ? (
+                        {emailCopy.state === 'ok' ? (
                           <CheckIcon size={11} />
-                        ) : emailCopyState === 'fail' ? (
+                        ) : emailCopy.state === 'fail' ? (
                           <span style={{ fontSize: 10, color: 'var(--red)' }}>!</span>
                         ) : (
                           <CopyIcon size={11} />
                         )}
                       </button>
+                      <span
+                        aria-live="polite"
+                        style={{
+                          fontSize: 10.5,
+                          color: emailCopy.state === 'fail' ? 'var(--red)' : 'var(--green)',
+                        }}
+                      >
+                        {emailCopy.state === 'ok'
+                          ? '已复制'
+                          : emailCopy.state === 'fail'
+                            ? '复制失败，请长按手动复制'
+                            : ''}
+                      </span>
                     </span>
                   ) : (
                     <span className="v4-quota-info-muted">
@@ -413,16 +441,32 @@ export function CodexQuotaInfoButton({
               </div>
             )}
 
-            {(meta.subscriptionActiveStart || meta.subscriptionActiveUntil) && (
-              <div className="v4-quota-info-kv">
-                <span className="v4-quota-info-k">订阅有效期</span>
-                <span className="v4-quota-info-v mono">
-                  {meta.subscriptionActiveStart ? `${formatShortDate(meta.subscriptionActiveStart)} – ` : '至 '}
-                  {meta.subscriptionActiveUntil ? formatShortDate(meta.subscriptionActiveUntil) : '—'}
-                  {meta.subscriptionCountdownText ? `（余 ${meta.subscriptionCountdownText}）` : ''}
-                </span>
-              </div>
-            )}
+            {(meta.subscriptionActiveStart || meta.subscriptionActiveUntil) && (() => {
+              const subUrgency = getExpiryUrgency(meta.subscriptionActiveUntil);
+              return (
+                <div className="v4-quota-info-kv">
+                  <span className="v4-quota-info-k">订阅有效期</span>
+                  <span
+                    className="v4-quota-info-v mono"
+                    style={
+                      subUrgency === 'expired'
+                        ? { color: 'var(--red)' }
+                        : subUrgency === 'soon'
+                          ? { color: 'var(--amber)' }
+                          : undefined
+                    }
+                  >
+                    {meta.subscriptionActiveStart ? `${formatShortDate(meta.subscriptionActiveStart)} – ` : '至 '}
+                    {meta.subscriptionActiveUntil ? formatShortDate(meta.subscriptionActiveUntil) : '—'}
+                    {meta.subscriptionCountdownText
+                      ? meta.subscriptionCountdownText === '已到期'
+                        ? '（已到期）'
+                        : `（余 ${meta.subscriptionCountdownText}）`
+                      : ''}
+                  </span>
+                </div>
+              );
+            })()}
 
             {isCustomProvider && meta.localChatgptAuth && (
               <div className="v4-quota-info-kv">
@@ -487,16 +531,30 @@ export function CodexQuotaInfoButton({
                   {card.description && (
                     <div className="v4-quota-reset-card-desc">{card.description}</div>
                   )}
-                  {(card.grantedAt || card.expiresAt) && (
-                    <div className="v4-quota-reset-card-dates mono">
-                      {[
-                        card.grantedAt ? `发放：${formatShortDate(card.grantedAt)}` : '',
-                        card.expiresAt ? `过期：${formatDateTime(card.expiresAt)}` : '长期有效',
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </div>
-                  )}
+                  {(card.grantedAt || card.expiresAt) && (() => {
+                    const cardUrgency = getExpiryUrgency(card.expiresAt);
+                    return (
+                      <div
+                        className="v4-quota-reset-card-dates mono"
+                        style={
+                          cardUrgency === 'expired'
+                            ? { color: 'var(--red)' }
+                            : cardUrgency === 'soon'
+                              ? { color: 'var(--amber)' }
+                              : undefined
+                        }
+                      >
+                        {[
+                          card.grantedAt ? `发放：${formatShortDate(card.grantedAt)}` : '',
+                          card.expiresAt
+                            ? `过期：${formatDateTime(card.expiresAt)}${cardUrgency === 'expired' ? '（已过期）' : cardUrgency === 'soon' ? '（即将过期）' : ''}`
+                            : '长期有效',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </div>
+                    );
+                  })()}
                 </div>
               ))}
             </div>
@@ -567,7 +625,9 @@ export function CodexQuotaInfoButton({
               {meta.rateLimitReachedType && (
                 <div className="v4-quota-info-kv">
                   <span className="v4-quota-info-k">限流原因</span>
-                  <span className="v4-quota-info-v mono">{meta.rateLimitReachedType}</span>
+                  <span className="v4-quota-info-v">
+                    {RATE_LIMIT_TYPE_LABELS[meta.rateLimitReachedType] ?? meta.rateLimitReachedType}
+                  </span>
                 </div>
               )}
 
@@ -621,11 +681,16 @@ export function CodexQuotaInfoButton({
               setRefreshError(null);
               setRefreshStatus('正在发起采集，等待宿主机上报…');
               try {
-                await onRefresh();
-                setRefreshStatus('已发起采集，数据将在数秒内自动更新');
+                const outcome = await onRefresh();
+                if (outcome && (!outcome.ok || outcome.polledHosts === 0)) {
+                  setRefreshStatus(null);
+                  setRefreshError(outcome.message || '当前没有在线宿主机，无法采集实时额度');
+                } else {
+                  setRefreshStatus('已发起采集，数据将在数秒内自动更新');
+                }
               } catch (err) {
                 setRefreshStatus(null);
-                setRefreshError(err instanceof Error ? err.message : '发起额度采集失败');
+                setRefreshError(formatUiError(err, '发起额度采集失败'));
               } finally {
                 setLocalRefreshing(false);
               }

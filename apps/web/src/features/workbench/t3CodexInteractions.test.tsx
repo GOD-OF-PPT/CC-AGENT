@@ -189,7 +189,7 @@ describe('T3 Code × Codex Desktop interaction helpers & ShortcutsHelpModal', ()
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(container.querySelectorAll('.v3-shortcut-row').length).toBe(1);
-    expect(dialog?.textContent).toContain('新建态后台并发启动会话');
+    expect(dialog?.textContent).toContain('内联新建态后台并发启动');
 
     act(() => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));

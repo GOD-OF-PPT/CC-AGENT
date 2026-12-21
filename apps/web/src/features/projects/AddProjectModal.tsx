@@ -13,7 +13,8 @@ import {
   ServerIcon,
   ZapIcon,
 } from '../../components/ui/icons';
-import { Banner, Button } from '../../components/ui/primitives';
+import { ConfirmModal } from '../../components/ui/ConfirmArm';
+import { Banner, Button, FieldHint } from '../../components/ui/primitives';
 import {
   formatHostOsShort,
   githubApi,
@@ -32,6 +33,8 @@ import {
   attachTouchScrollGuard,
   useBackDismiss,
 } from '../../lib/mobileTouch';
+import { formatUiError } from '../../lib/uiError';
+import { useModalFocus } from '../../lib/useModalFocus';
 
 type AddProjectTab = 'browse' | 'discover' | 'github';
 
@@ -161,19 +164,39 @@ export function AddProjectModal({
   const [ghRepos, setGhRepos] = useState<GithubRepoItem[]>([]);
   const [ghLoadedHostId, setGhLoadedHostId] = useState<string | null>(null);
   const [ghLoading, setGhLoading] = useState(false);
+  const [ghError, setGhError] = useState<string | null>(null);
   const [ghQuery, setGhQuery] = useState('');
   const [manualCloneInput, setManualCloneInput] = useState('');
 
   // Shared submit/error state
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [discardOpen, setDiscardOpen] = useState(false);
 
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const browseReqSeqRef = useRef(0);
+  const ghReqSeqRef = useRef(0);
+  const discoverReqSeqRef = useRef(0);
   const wasOpenRef = useRef(false);
 
-  useBackDismiss(open, onClose, 'add-project-modal');
+  const isDirty = Boolean(nameTouched || manualCloneInput.trim());
+  const requestClose = useCallback(() => {
+    if (busyKey || discoverBusy) return;
+    if (isDirty) {
+      setDiscardOpen(true);
+      return;
+    }
+    onClose();
+  }, [busyKey, discoverBusy, isDirty, onClose]);
+
+  useBackDismiss(open, requestClose, 'add-project-modal');
+  useModalFocus({
+    open: open && !discardOpen,
+    containerRef: cardRef,
+    canClose: !busyKey && !discoverBusy,
+    onClose: requestClose,
+  });
 
   const selectedHost = useMemo(
     () => activeHosts.find((h) => h.id === hostId) ?? activeHosts.find((h) => h.online) ?? activeHosts[0] ?? null,
@@ -203,24 +226,18 @@ export function AddProjectModal({
     setTab('browse');
     setError(null);
     setBrowseError(null);
+    setGhError(null);
     setDiscoverNotice(null);
+    setDiscardOpen(false);
     setDirFilter('');
     setNameTouched(false);
     setManualCloneInput('');
     setGhQuery('');
   }, [open, defaultHostId, activeHosts]);
 
-  // Escape & touch scroll locks
+  // Touch scroll locks
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busyKey) {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
     const cleanups: Array<() => void> = [];
     if (backdropRef.current) cleanups.push(attachBackdropTouchLock(backdropRef.current));
     if (cardRef.current) {
@@ -232,10 +249,9 @@ export function AddProjectModal({
       );
     }
     return () => {
-      window.removeEventListener('keydown', onKey);
       for (const fn of cleanups) fn();
     };
-  }, [open, busyKey, onClose]);
+  }, [open]);
 
   const loadDirectory = useCallback(
     async (targetHostId: string, targetPath?: string) => {
@@ -254,7 +270,7 @@ export function AddProjectModal({
         setNameInput(deriveProjectNameFromPath(res.currentPath));
       } catch (err) {
         if (browseReqSeqRef.current !== reqSeq) return;
-        const msg = err instanceof Error ? err.message : '无法读取宿主机目录';
+        const msg = formatUiError(err, '无法读取宿主机目录');
         setBrowseError(msg);
         if (targetPath) {
           setPathInput(targetPath);
@@ -271,7 +287,15 @@ export function AddProjectModal({
   // Auto-load root directory whenever modal opens or selected host changes
   useEffect(() => {
     if (!open || !selectedHost?.id) return;
+    ghReqSeqRef.current += 1;
+    discoverReqSeqRef.current += 1;
     setBrowseData(null);
+    setBrowseError(null);
+    setError(null);
+    setGhRepos([]);
+    setGhLoadedHostId(null);
+    setGhError(null);
+    setGhLoading(false);
     setPathInput(selectedHost.cloneRoot ?? '');
     setNameInput(deriveProjectNameFromPath(selectedHost.cloneRoot ?? ''));
     setNameTouched(false);
@@ -287,20 +311,27 @@ export function AddProjectModal({
     async (targetHostId: string, force = false) => {
       if (!targetHostId) return;
       if (!force && ghLoadedHostId === targetHostId && ghRepos.length > 0) return;
+      const reqSeq = ++ghReqSeqRef.current;
       setGhLoading(true);
-      setError(null);
+      setGhError(null);
       try {
         const res = await githubApi.listRepos(targetHostId);
+        if (ghReqSeqRef.current !== reqSeq) return;
         setGhRepos(res.items);
         setGhLoadedHostId(targetHostId);
       } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : '无法加载 GitHub 仓库列表（请确认该宿主机已登录 gh CLI，或直接使用下方仓库地址克隆）',
+        if (ghReqSeqRef.current !== reqSeq) return;
+        setGhRepos([]);
+        setGhError(
+          formatUiError(
+            err,
+            '无法加载 GitHub 仓库列表（请确认该宿主机已登录 gh CLI，或直接使用上方仓库地址克隆）',
+          ),
         );
       } finally {
-        setGhLoading(false);
+        if (ghReqSeqRef.current === reqSeq) {
+          setGhLoading(false);
+        }
       }
     },
     [ghLoadedHostId, ghRepos.length],
@@ -365,7 +396,7 @@ export function AddProjectModal({
       onProjectAdded(created, { openNewChat: openNewChatAfter });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '添加项目失败');
+      setError(formatUiError(err, '添加项目失败'));
     } finally {
       setBusyKey(null);
     }
@@ -406,24 +437,32 @@ export function AddProjectModal({
 
   async function handleRunDiscover() {
     if (!selectedHost) return;
+    const reqSeq = ++discoverReqSeqRef.current;
+    const targetHostId = selectedHost.id;
+    const targetHostName = selectedHost.name;
     setDiscoverBusy(true);
     setError(null);
     setDiscoverNotice(null);
     try {
-      const res = await projectsApi.discover(selectedHost.id);
+      const res = await projectsApi.discover(targetHostId);
+      if (discoverReqSeqRef.current !== reqSeq) return;
       if (onWorkspaceDiscovered) {
         await onWorkspaceDiscovered();
       }
+      if (discoverReqSeqRef.current !== reqSeq) return;
       setDiscoverNotice(
-        `扫描完成：在 ${selectedHost.name} 新发现 ${res.projectsDiscovered} 个项目，同步 ${res.totalDiscovered} 条本地会话。`,
+        `扫描完成：在 ${targetHostName} 新发现 ${res.projectsDiscovered} 个项目，同步 ${res.totalDiscovered} 条本地会话。`,
       );
       if (selectedHost.online) {
-        void loadDirectory(selectedHost.id, browseData?.currentPath);
+        void loadDirectory(targetHostId, browseData?.currentPath);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '扫描宿主机项目失败');
+      if (discoverReqSeqRef.current !== reqSeq) return;
+      setError(formatUiError(err, '扫描宿主机项目失败'));
     } finally {
-      setDiscoverBusy(false);
+      if (discoverReqSeqRef.current === reqSeq) {
+        setDiscoverBusy(false);
+      }
     }
   }
 
@@ -442,7 +481,7 @@ export function AddProjectModal({
       onProjectAdded(created, { openNewChat: openNewChatAfter });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '克隆 GitHub 仓库失败');
+      setError(formatUiError(err, '克隆 GitHub 仓库失败'));
     } finally {
       setBusyKey(null);
     }
@@ -470,10 +509,10 @@ export function AddProjectModal({
       aria-label="新建项目"
       className="v3-modal-backdrop cc-ap-backdrop"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !busyKey) onClose();
+        if (e.target === e.currentTarget && !busyKey && !discoverBusy) requestClose();
       }}
     >
-      <div ref={cardRef} className="v3-modal-card wide cc-ap-card">
+      <div ref={cardRef} className="v3-modal-card wide cc-ap-card" tabIndex={-1}>
         {/* Header */}
         <div className="v3-modal-head cc-ap-head">
           <div style={{ minWidth: 0, flex: '1 1 auto' }}>
@@ -492,8 +531,8 @@ export function AddProjectModal({
             className="v3-modal-close-btn"
             title="关闭 (Esc)"
             aria-label="关闭"
-            disabled={Boolean(busyKey)}
-            onClick={onClose}
+            disabled={Boolean(busyKey) || discoverBusy}
+            onClick={requestClose}
           >
             <CloseIcon size={15} />
           </button>
@@ -532,7 +571,24 @@ export function AddProjectModal({
             </div>
           )}
 
-          <div className="cc-segment cc-ap-tabs" role="tablist" aria-label="新增项目方式">
+          <div
+            className="cc-segment cc-ap-tabs"
+            role="tablist"
+            aria-label="新增项目方式"
+            onKeyDown={(e) => {
+              const order: AddProjectTab[] = ['browse', 'discover', 'github'];
+              const idx = order.indexOf(tab);
+              if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                setTab(order[(idx + 1) % order.length]!);
+                setError(null);
+              } else if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                setTab(order[(idx - 1 + order.length) % order.length]!);
+                setError(null);
+              }
+            }}
+          >
             <button
               type="button"
               role="tab"
@@ -638,6 +694,7 @@ export function AddProjectModal({
                     }
                   }}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Enter') {
                       e.preventDefault();
                       if (selectedHost.online && pathInput.trim()) {
@@ -719,6 +776,16 @@ export function AddProjectModal({
                       placeholder="过滤当前目录下的子文件夹…"
                       aria-label="过滤子文件夹"
                     />
+                    {dirFilter && (
+                      <button
+                        type="button"
+                        className="v4-search-clear-btn"
+                        aria-label="清空子文件夹筛选"
+                        onClick={() => setDirFilter('')}
+                      >
+                        <CloseIcon size={10} />
+                      </button>
+                    )}
                   </div>
                   {hiddenCount > 0 && (
                     <label className="cc-ap-hidden-toggle">
@@ -777,6 +844,7 @@ export function AddProjectModal({
                               <span>已添加</span>
                             </span>
                           )}
+                          <ChevronRightIcon size={12} style={{ marginLeft: 'auto', color: 'var(--quiet)', flexShrink: 0 }} aria-hidden="true" />
                         </button>
                         <div className="cc-ap-dir-actions">
                           {entry.alreadyRegistered ? (
@@ -900,6 +968,16 @@ export function AddProjectModal({
                     placeholder="搜索你的 GitHub 仓库…"
                     aria-label="搜索 GitHub 仓库"
                   />
+                  {ghQuery && (
+                    <button
+                      type="button"
+                      className="v4-search-clear-btn"
+                      aria-label="清空仓库搜索"
+                      onClick={() => setGhQuery('')}
+                    >
+                      <CloseIcon size={10} />
+                    </button>
+                  )}
                 </div>
                 <span
                   className="mono"
@@ -920,12 +998,36 @@ export function AddProjectModal({
                   type="button"
                   className="cc-mini-btn"
                   title="重新拉取 GitHub 仓库"
+                  aria-label="重新拉取 GitHub 仓库"
                   disabled={!selectedHost.online || ghLoading}
                   onClick={() => void loadGithubRepos(selectedHost.id, true)}
                 >
                   <RefreshIcon size={12} className={ghLoading ? 'v5-spin' : undefined} />
                 </button>
               </div>
+
+              {ghError && (
+                <div style={{ margin: '6px 0' }}>
+                  <Banner
+                    tone="error"
+                    onDismiss={() => setGhError(null)}
+                    action={
+                      selectedHost.online ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={ghLoading}
+                          onClick={() => void loadGithubRepos(selectedHost.id, true)}
+                        >
+                          重试
+                        </Button>
+                      ) : undefined
+                    }
+                  >
+                    {ghError}
+                  </Banner>
+                </div>
+              )}
 
               <div className="cc-ap-list">
                 {!selectedHost.online ? (
@@ -1010,7 +1112,7 @@ export function AddProjectModal({
               )}
             </div>
             <div className="cc-ap-confirm-actions">
-              <Button type="button" size="sm" variant="ghost" disabled={Boolean(busyKey)} onClick={onClose}>
+              <Button type="button" size="sm" variant="ghost" disabled={Boolean(busyKey)} onClick={requestClose}>
                 取消
               </Button>
               <Button
@@ -1024,14 +1126,35 @@ export function AddProjectModal({
                   {busyKey === 'submit-current'
                     ? '添加中…'
                     : currentIsAlreadyRegistered
-                      ? '已在工作区 · 去对话'
-                      : '添加当前目录'}
+                      ? openedFromNewSession
+                        ? '已在工作区 · 选择此项目'
+                        : '已在工作区 · 去对话'
+                      : openedFromNewSession
+                        ? '添加并选为当前会话项目'
+                        : '添加当前目录'}
                 </span>
               </Button>
             </div>
+            {(!pathInput.trim() || !nameInput.trim()) && (
+              <FieldHint>请输入有效的目录路径与项目名称后提交</FieldHint>
+            )}
           </form>
         )}
       </div>
+
+      <ConfirmModal
+        open={discardOpen}
+        title="放弃当前输入并关闭？"
+        description="您已手动修改项目名称或填写了 Git 克隆地址，关闭后这些输入不会保留。"
+        confirmLabel="放弃并关闭"
+        cancelLabel="继续编辑"
+        danger={false}
+        onCancel={() => setDiscardOpen(false)}
+        onConfirm={() => {
+          setDiscardOpen(false);
+          onClose();
+        }}
+      />
     </div>
   );
 }

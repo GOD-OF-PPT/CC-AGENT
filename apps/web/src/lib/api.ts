@@ -110,6 +110,7 @@ export interface PairingCodeResponse {
 }
 
 let currentCsrfToken: string | null = null;
+const authExpiredListeners = new Set<() => void>();
 
 export function setCsrfToken(token: string | null): void {
   currentCsrfToken = token;
@@ -119,33 +120,111 @@ export function getCsrfToken(): string | null {
   return currentCsrfToken;
 }
 
-export class ApiError extends Error {
-  readonly status: number;
-  readonly body: unknown;
+export function subscribeAuthExpired(listener: () => void): () => void {
+  authExpiredListeners.add(listener);
+  return () => {
+    authExpiredListeners.delete(listener);
+  };
+}
 
-  constructor(status: number, message: string, body?: unknown) {
-    super(message);
-    this.status = status;
-    this.body = body;
+function notifyAuthExpired(): void {
+  for (const listener of authExpiredListeners) {
+    try {
+      listener();
+    } catch {
+      // isolate listener errors
+    }
   }
 }
 
-export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const method = (init.method ?? 'GET').toUpperCase();
-  const headers = new Headers(init.headers);
-  if (init.body !== undefined && !headers.has('content-type')) {
+export class ApiError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+  readonly isTimeout?: boolean;
+  readonly isNetwork?: boolean;
+
+  constructor(
+    status: number,
+    message: string,
+    body?: unknown,
+    opts?: { isTimeout?: boolean; isNetwork?: boolean },
+  ) {
+    super(message);
+    this.status = status;
+    this.body = body;
+    this.isTimeout = opts?.isTimeout;
+    this.isNetwork = opts?.isNetwork;
+  }
+}
+
+export interface ApiFetchInit extends RequestInit {
+  /** Request timeout in ms. Defaults to 30000ms. Pass 0 to disable. */
+  timeoutMs?: number;
+}
+
+const DEFAULT_API_TIMEOUT_MS = 30_000;
+
+export async function apiFetch<T>(path: string, init: ApiFetchInit = {}): Promise<T> {
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: externalSignal, ...restInit } = init;
+  const method = (restInit.method ?? 'GET').toUpperCase();
+  const headers = new Headers(restInit.headers);
+  if (restInit.body !== undefined && !headers.has('content-type')) {
     headers.set('content-type', 'application/json');
   }
   if (currentCsrfToken && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
     headers.set('x-csrf-token', currentCsrfToken);
   }
 
-  const res = await fetch(path, {
-    ...init,
-    method,
-    headers,
-    credentials: 'include',
-  });
+  let controller: AbortController | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  let onExternalAbort: (() => void) | null = null;
+  let effectiveSignal = externalSignal ?? undefined;
+
+  if (timeoutMs > 0 && typeof AbortController !== 'undefined') {
+    controller = new AbortController();
+    effectiveSignal = controller.signal;
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        onExternalAbort = () => controller?.abort();
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller?.abort();
+    }, timeoutMs);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...restInit,
+      method,
+      headers,
+      credentials: 'include',
+      ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(408, '请求超时，请检查网络或宿主机连接后重试', undefined, {
+        isTimeout: true,
+      });
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new ApiError(0, '网络连接异常，请检查网络后重试', undefined, {
+      isNetwork: true,
+    });
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
 
   const text = await res.text();
   let data: unknown = null;
@@ -158,6 +237,9 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   }
 
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith('/api/auth/')) {
+      notifyAuthExpired();
+    }
     const msg =
       typeof data === 'object' && data !== null && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error

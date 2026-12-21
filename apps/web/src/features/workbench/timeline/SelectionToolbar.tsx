@@ -1,9 +1,12 @@
-import { useEffect, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { copyTextToClipboard, isFinePointerDevice } from '../../../lib/mobileTouch';
+
+const MAX_CITE_CHARS = 4000;
 
 interface SelectionState {
   blockId: string;
   text: string;
+  citeTruncated: boolean;
   x: number;
   y: number;
   below: boolean;
@@ -18,6 +21,14 @@ export function SelectionToolbar({
 }) {
   const [sel, setSel] = useState<SelectionState | null>(null);
   const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const scrollStartTopRef = useRef<number | null>(null);
+  const hideTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (hideTimerRef.current !== null) window.clearTimeout(hideTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     let debounceTimer: number | null = null;
@@ -34,7 +45,7 @@ export function SelectionToolbar({
         return;
       }
       const text = selection.toString().trim();
-      if (text.length < 6 || text.length > 4000) {
+      if (text.length < 6) {
         setSel(null);
         return;
       }
@@ -70,8 +81,16 @@ export function SelectionToolbar({
       const y = below
         ? Math.min(rect.bottom + 12, Math.max(safeTop, safeBottom))
         : Math.max(rect.top - 10, safeTop);
+      scrollStartTopRef.current = root.scrollTop;
       setCopyState('idle');
-      setSel({ blockId, text, x, y, below });
+      setSel({
+        blockId,
+        text,
+        citeTruncated: text.length > MAX_CITE_CHARS,
+        x,
+        y,
+        below,
+      });
     };
 
     const onSelectionChange = () => {
@@ -79,7 +98,21 @@ export function SelectionToolbar({
       debounceTimer = window.setTimeout(evaluate, 80);
     };
 
-    const onScroll = () => setSel(null);
+    const onScroll = () => {
+      const root = scrollRef.current;
+      if (root && scrollStartTopRef.current !== null) {
+        if (Math.abs(root.scrollTop - scrollStartTopRef.current) < 12) {
+          return;
+        }
+      }
+      setSel(null);
+    };
+    const onResize = () => setSel(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSel(null);
+      }
+    };
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest('.v3-selection-toolbar')) return;
@@ -88,12 +121,16 @@ export function SelectionToolbar({
 
     document.addEventListener('selectionchange', onSelectionChange);
     document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('keydown', onKeyDown);
     const scrollEl = scrollRef.current;
     scrollEl?.addEventListener('scroll', onScroll, { passive: true });
     return () => {
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
       document.removeEventListener('selectionchange', onSelectionChange);
       document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('keydown', onKeyDown);
       scrollEl?.removeEventListener('scroll', onScroll);
     };
   }, [scrollRef]);
@@ -114,21 +151,30 @@ export function SelectionToolbar({
       <button
         type="button"
         className="v3-sel-btn"
+        title={sel.citeTruncated ? `选中内容共 ${sel.text.length} 字，引用将自动截取前 ${MAX_CITE_CHARS} 字` : '引用到输入框'}
         onClick={() => {
-          onCite(sel.blockId, sel.text);
+          const cited = sel.citeTruncated
+            ? `${sel.text.slice(0, MAX_CITE_CHARS)}…`
+            : sel.text;
+          onCite(sel.blockId, cited);
           setSel(null);
           window.getSelection()?.removeAllRanges();
         }}
       >
-        ❝ 引用
+        {sel.citeTruncated ? `❝ 引用前 ${MAX_CITE_CHARS} 字` : '❝ 引用'}
       </button>
       <button
         type="button"
-        className="v3-sel-btn"
+        className={`v3-sel-btn${copyState === 'fail' ? ' is-fail' : ''}`}
+        style={copyState === 'fail' ? { color: 'var(--red)' } : undefined}
         onClick={async () => {
           const ok = await copyTextToClipboard(sel.text);
           setCopyState(ok ? 'ok' : 'fail');
-          window.setTimeout(() => setSel(null), ok ? 500 : 1200);
+          if (hideTimerRef.current !== null) window.clearTimeout(hideTimerRef.current);
+          hideTimerRef.current = window.setTimeout(() => {
+            setSel(null);
+            hideTimerRef.current = null;
+          }, ok ? 500 : 1400);
         }}
       >
         {copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}

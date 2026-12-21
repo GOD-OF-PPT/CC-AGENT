@@ -14,7 +14,11 @@ export interface WsPhaseSnapshot {
   attempt: number;
   /** True only after continuous disconnect exceeds degradedGraceMs (or max backoff offline). */
   degraded: boolean;
+  nextRetryAt?: number | null;
+  lastCloseCode?: number | null;
 }
+
+export type WsProbeResult = 'started' | 'already_probing' | 'disconnected';
 
 type FrameListener = (frame: WSFrame) => void;
 type StatusListener = (connected: boolean) => void;
@@ -22,6 +26,7 @@ type PhaseListener = (snapshot: WsPhaseSnapshot) => void;
 
 export interface WsSupervisorOptions {
   probeTimeoutMs?: number;
+  connectTimeoutMs?: number;
   keepaliveIntervalMs?: number;
   maxBackoffMs?: number;
   degradedGraceMs?: number;
@@ -31,16 +36,17 @@ export interface WsSupervisorOptions {
 
 const DRAFT_PREFIX = 'cc_draft_v3:';
 
-export function saveThreadDraft(threadKey: string, text: string): void {
-  if (!threadKey) return;
+export function saveThreadDraft(threadKey: string, text: string): boolean {
+  if (!threadKey) return true;
   try {
     if (!text) {
       localStorage.removeItem(`${DRAFT_PREFIX}${threadKey}`);
     } else {
       localStorage.setItem(`${DRAFT_PREFIX}${threadKey}`, text);
     }
+    return true;
   } catch {
-    // ignore storage quota errors
+    return false;
   }
 }
 
@@ -74,8 +80,12 @@ export class WsSupervisor {
   private rttMs: number | null = null;
   private attempt = 0;
   private degraded = false;
+  private nextRetryAt: number | null = null;
+  private lastCloseCode: number | null = null;
+  private connectStartedAt = 0;
 
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private probeTimer: ReturnType<typeof setTimeout> | null = null;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private degradedTimer: ReturnType<typeof setTimeout> | null = null;
@@ -84,6 +94,7 @@ export class WsSupervisor {
   private listenersBound = false;
 
   private readonly probeTimeoutMs: number;
+  private readonly connectTimeoutMs: number;
   private readonly keepaliveIntervalMs: number;
   private readonly maxBackoffMs: number;
   private readonly degradedGraceMs: number;
@@ -119,8 +130,15 @@ export class WsSupervisor {
     }
   };
 
+  private readonly onPageShow = (ev: PageTransitionEvent) => {
+    if (ev.persisted) {
+      this.notifyForeground();
+    }
+  };
+
   constructor(opts: WsSupervisorOptions = {}) {
     this.probeTimeoutMs = opts.probeTimeoutMs ?? 8_000;
+    this.connectTimeoutMs = opts.connectTimeoutMs ?? 12_000;
     this.keepaliveIntervalMs = opts.keepaliveIntervalMs ?? 30_000;
     this.maxBackoffMs = opts.maxBackoffMs ?? 15_000;
     this.degradedGraceMs = opts.degradedGraceMs ?? 4_000;
@@ -135,6 +153,8 @@ export class WsSupervisor {
       rttMs: this.rttMs,
       attempt: this.attempt,
       degraded: this.degraded,
+      nextRetryAt: this.nextRetryAt,
+      lastCloseCode: this.lastCloseCode,
     };
   }
 
@@ -176,20 +196,27 @@ export class WsSupervisor {
       this.clearReconnectTimer();
       this.attempt = 0;
       this.openSocket();
+      return;
+    }
+    if (
+      this.phase === 'connecting' &&
+      this.connectStartedAt > 0 &&
+      Date.now() - this.connectStartedAt >= 5_000
+    ) {
+      this.reapAndReconnect();
     }
   }
 
   /**
    * Immediately sends a round-trip liveness probe over the open socket.
-   * When `silent` is true (periodic keepalive), keeps `phase === 'connected'`
-   * so routine heartbeats never churn UI state.
+   * Returns rich status so callers can distinguish fresh probes from deduped/offline calls.
    */
-  probeNow(opts?: { silent?: boolean }): boolean {
+  probeWithResult(opts?: { silent?: boolean }): WsProbeResult {
     if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return false;
+      return 'disconnected';
     }
     if (this.activeProbeId) {
-      return true;
+      return 'already_probing';
     }
 
     const probeId = `probe_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -203,7 +230,7 @@ export class WsSupervisor {
     if (!sent) {
       this.clearProbeState();
       this.reapAndReconnect();
-      return false;
+      return 'disconnected';
     }
 
     this.probeTimer = setTimeout(() => {
@@ -213,7 +240,14 @@ export class WsSupervisor {
       }
     }, this.probeTimeoutMs);
 
-    return true;
+    return 'started';
+  }
+
+  /**
+   * Backward-compatible boolean probe API.
+   */
+  probeNow(opts?: { silent?: boolean }): boolean {
+    return this.probeWithResult(opts) !== 'disconnected';
   }
 
   /**
@@ -324,14 +358,41 @@ export class WsSupervisor {
     }
 
     this.clearReconnectTimer();
+    this.clearConnectTimer();
+    this.nextRetryAt = null;
+    this.connectStartedAt = Date.now();
     this.setPhase(this.attempt === 0 ? 'connecting' : 'reconnecting');
 
-    const ws = new this.WebSocketCtor(this.resolveUrl());
+    let ws: WebSocket;
+    try {
+      ws = new this.WebSocketCtor(this.resolveUrl());
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
     this.ws = ws;
+
+    if (this.connectTimeoutMs > 0) {
+      this.connectTimer = setTimeout(() => {
+        if (this.ws === ws && ws.readyState === WebSocket.CONNECTING) {
+          this.ws = null;
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          this.scheduleReconnect();
+        }
+      }, this.connectTimeoutMs);
+    }
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      this.clearConnectTimer();
+      this.connectStartedAt = 0;
       this.attempt = 0;
+      this.lastCloseCode = null;
+      this.nextRetryAt = null;
       this.clearProbeState();
       this.setPhase('connected');
       for (const sub of this.cmdOutputSubs.values()) {
@@ -372,14 +433,22 @@ export class WsSupervisor {
           const entry = this.cmdOutputSubs.get(`${delta.taskId}::${delta.callId}`);
           if (entry) {
             for (const listener of entry.listeners) {
-              listener(delta);
+              try {
+                listener(delta);
+              } catch (err) {
+                console.error('[WsSupervisor] command.output listener error:', err);
+              }
             }
           }
         }
       }
 
       for (const listener of this.frameListeners) {
-        listener(frame);
+        try {
+          listener(frame);
+        } catch (err) {
+          console.error('[WsSupervisor] frame listener error:', err);
+        }
       }
     };
 
@@ -387,9 +456,12 @@ export class WsSupervisor {
       // Let onclose drive single-owner backoff
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (this.ws !== ws) return;
+      this.clearConnectTimer();
+      this.connectStartedAt = 0;
       this.ws = null;
+      this.lastCloseCode = typeof ev?.code === 'number' ? ev.code : null;
       this.clearProbeState();
       if (this.closed) {
         this.setPhase('offline');
@@ -400,6 +472,7 @@ export class WsSupervisor {
   }
 
   private reapAndReconnect(): void {
+    this.clearConnectTimer();
     const stale = this.ws;
     this.ws = null;
     if (stale) {
@@ -411,7 +484,6 @@ export class WsSupervisor {
     }
     if (this.closed) return;
     this.attempt = 0;
-    this.setPhase('reconnecting');
     this.openSocket();
   }
 
@@ -420,12 +492,15 @@ export class WsSupervisor {
     const baseDelay =
       this.attempt === 0 ? 300 : Math.min(1000 * 2 ** this.attempt, this.maxBackoffMs);
     const jitter = Math.floor(Math.random() * (this.attempt === 0 ? 150 : 250));
+    const delayMs = baseDelay + jitter;
     this.attempt++;
+    this.nextRetryAt = Date.now() + delayMs;
     this.setPhase(this.attempt >= 5 ? 'offline' : 'reconnecting');
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
+      this.nextRetryAt = null;
       this.openSocket();
-    }, baseDelay + jitter);
+    }, delayMs);
   }
 
   private startKeepalive(): void {
@@ -455,6 +530,13 @@ export class WsSupervisor {
     }
   }
 
+  private clearConnectTimer(): void {
+    if (this.connectTimer !== null) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+  }
+
   private startDegradedTimer(): void {
     if (this.closed || this.degraded || this.degradedTimer !== null) return;
     if (this.degradedGraceMs <= 0) {
@@ -481,6 +563,7 @@ export class WsSupervisor {
   private clearTimers(): void {
     this.clearProbeState();
     this.clearReconnectTimer();
+    this.clearConnectTimer();
     this.clearDegradedTimer();
     if (this.keepaliveTimer !== null) {
       clearInterval(this.keepaliveTimer);
@@ -491,7 +574,11 @@ export class WsSupervisor {
   private emitPhaseSnapshot(): void {
     const snap = this.getSnapshot();
     for (const listener of this.phaseListeners) {
-      listener(snap);
+      try {
+        listener(snap);
+      } catch (err) {
+        console.error('[WsSupervisor] phase listener error:', err);
+      }
     }
   }
 
@@ -515,7 +602,11 @@ export class WsSupervisor {
     this.emitPhaseSnapshot();
     if (prevConnected !== nextConnected) {
       for (const listener of this.statusListeners) {
-        listener(nextConnected);
+        try {
+          listener(nextConnected);
+        } catch (err) {
+          console.error('[WsSupervisor] status listener error:', err);
+        }
       }
     }
   }
@@ -529,6 +620,7 @@ export class WsSupervisor {
     if (typeof window !== 'undefined') {
       window.addEventListener('online', this.onWindowOnline);
       window.addEventListener('offline', this.onWindowOffline);
+      window.addEventListener('pageshow', this.onPageShow);
     }
   }
 
@@ -541,6 +633,7 @@ export class WsSupervisor {
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', this.onWindowOnline);
       window.removeEventListener('offline', this.onWindowOffline);
+      window.removeEventListener('pageshow', this.onPageShow);
     }
   }
 }

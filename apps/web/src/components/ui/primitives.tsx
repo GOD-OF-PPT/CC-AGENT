@@ -13,18 +13,24 @@ import {
 import { createPortal } from 'react-dom';
 import type { HarnessKind } from '@cc-agent/protocol';
 import { attachTouchScrollGuard, VISUAL_VIEWPORT_EVENT, useBackDismiss } from '../../lib/mobileTouch';
-import { CheckIcon, ChevronDownIcon, MoonIcon, SunIcon } from './icons';
+import { AlertCircleIcon, CheckIcon, ChevronDownIcon, CloseIcon, MoonIcon, SunIcon } from './icons';
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'default' | 'primary' | 'danger' | 'ghost';
   size?: 'md' | 'sm';
   block?: boolean;
+  loading?: boolean;
+  loadingLabel?: string;
 }
 
 export function Button({
   variant = 'default',
   size = 'md',
   block = false,
+  loading = false,
+  loadingLabel,
+  disabled,
+  children,
   className = '',
   ...props
 }: ButtonProps) {
@@ -35,11 +41,22 @@ export function Button({
     variant === 'ghost' ? 'cc-btn-ghost' : '',
     size === 'sm' ? 'cc-btn-sm' : '',
     block ? 'cc-btn-block' : '',
+    loading ? 'is-loading' : '',
     className,
   ]
     .filter(Boolean)
     .join(' ');
-  return <button className={classes} {...props} />;
+  return (
+    <button
+      className={classes}
+      disabled={disabled || loading}
+      aria-busy={loading || undefined}
+      {...props}
+    >
+      {loading && <span className="cc-btn-spinner" aria-hidden="true" />}
+      {loading && loadingLabel ? loadingLabel : children}
+    </button>
+  );
 }
 
 export function Card({
@@ -103,18 +120,169 @@ export function StatusDot({ status }: { status: 'online' | 'offline' | 'amber' |
 export function Banner({
   tone = 'info',
   children,
+  action,
+  onDismiss,
+  className = '',
 }: {
   tone?: 'info' | 'error' | 'amber' | 'green';
   children: ReactNode;
+  action?: ReactNode;
+  onDismiss?: () => void;
+  className?: string;
 }) {
   return (
     <div
-      className={`cc-banner cc-banner-${tone}`}
+      className={`cc-banner cc-banner-${tone}${className ? ` ${className}` : ''}`}
       role={tone === 'error' ? 'alert' : 'status'}
       aria-live={tone === 'error' ? 'assertive' : 'polite'}
     >
+      <div className="cc-banner-content">{children}</div>
+      {(action || onDismiss) && (
+        <div className="cc-banner-trailing">
+          {action}
+          {onDismiss && (
+            <button
+              type="button"
+              className="cc-banner-close"
+              aria-label="关闭提示"
+              title="关闭提示"
+              onClick={onDismiss}
+            >
+              <CloseIcon size={12} />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function FieldHint({
+  tone = 'muted',
+  id,
+  children,
+  className = '',
+}: {
+  tone?: 'muted' | 'warn' | 'error';
+  id?: string;
+  children: ReactNode;
+  className?: string;
+}) {
+  return (
+    <div
+      id={id}
+      className={`cc-field-hint tone-${tone}${className ? ` ${className}` : ''}`}
+      role={tone === 'error' ? 'alert' : undefined}
+    >
       {children}
     </div>
+  );
+}
+
+export function StatePanel({
+  variant,
+  title,
+  description,
+  actionLabel,
+  onAction,
+  secondaryActionLabel,
+  onSecondaryAction,
+  compact = false,
+}: {
+  variant: 'loading' | 'empty' | 'filtered-empty' | 'error';
+  title: string;
+  description?: string;
+  actionLabel?: string;
+  onAction?: () => void;
+  secondaryActionLabel?: string;
+  onSecondaryAction?: () => void;
+  compact?: boolean;
+}) {
+  return (
+    <div
+      className={`cc-state-panel is-${variant}${compact ? ' is-compact' : ''}`}
+      role={variant === 'error' ? 'alert' : 'status'}
+      aria-live={variant === 'error' ? 'assertive' : 'polite'}
+    >
+      <div className="cc-state-panel-head">
+        {variant === 'loading' && <span className="cc-btn-spinner" aria-hidden="true" />}
+        {variant === 'error' && <AlertCircleIcon size={16} className="cc-state-panel-err-ic" />}
+        <strong className="cc-state-panel-title">{title}</strong>
+      </div>
+      {description && <p className="cc-state-panel-desc">{description}</p>}
+      {(onAction || onSecondaryAction) && (
+        <div className="cc-state-panel-actions">
+          {onAction && actionLabel && (
+            <Button type="button" size="sm" variant={variant === 'error' ? 'primary' : 'default'} onClick={onAction}>
+              {actionLabel}
+            </Button>
+          )}
+          {onSecondaryAction && secondaryActionLabel && (
+            <Button type="button" size="sm" variant="ghost" onClick={onSecondaryAction}>
+              {secondaryActionLabel}
+            </Button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Wraps a potentially disabled control so desktop hover (`data-tip`) AND touch tap
+ * can still reveal *why* the control is unavailable (native `<button disabled>` suppresses pointer events).
+ */
+export function DisabledHint({
+  disabled,
+  reason,
+  children,
+  className = '',
+}: {
+  disabled: boolean;
+  reason?: string;
+  children: ReactNode;
+  className?: string;
+}) {
+  const [touchVisible, setTouchVisible] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!disabled) setTouchVisible(false);
+  }, [disabled]);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  if (!disabled || !reason) {
+    return <>{children}</>;
+  }
+
+  return (
+    <span
+      className={`cc-disabled-hint-wrap${className ? ` ${className}` : ''}`}
+      data-tip={reason}
+      onClick={(e) => {
+        if (e.target === e.currentTarget || (e.target instanceof HTMLElement && e.target.closest(':disabled'))) {
+          setTouchVisible(true);
+          if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+          timerRef.current = window.setTimeout(() => {
+            setTouchVisible(false);
+            timerRef.current = null;
+          }, 2600);
+        }
+      }}
+    >
+      {children}
+      {touchVisible && (
+        <span className="cc-disabled-touch-tip" role="status" aria-live="polite">
+          {reason}
+        </span>
+      )}
+    </span>
   );
 }
 

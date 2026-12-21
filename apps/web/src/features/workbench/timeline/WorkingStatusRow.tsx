@@ -45,15 +45,20 @@ export function WorkingStatusRow({
 
   if (!isRunning) return null;
 
+  const fullText = (latestReasoningText ?? '').trim();
   const headline = extractReasoningHeadline(latestReasoningText);
 
   return (
-    <div className="v3-working-status" role="status" aria-live="polite">
+    <div className="v3-working-status" role="status" aria-atomic="false">
       <span className="v3-spinner" aria-hidden="true" />
-      <span className="v3-working-headline" title={headline}>
+      <span
+        className="v3-working-headline"
+        aria-live="polite"
+        title={fullText.length > headline.length ? fullText.slice(0, 400) : headline}
+      >
         {headline}
       </span>
-      <span ref={timerRef} className="v3-working-timer mono">
+      <span ref={timerRef} className="v3-working-timer mono" aria-live="off" aria-label="已耗时">
         00:00
       </span>
     </div>

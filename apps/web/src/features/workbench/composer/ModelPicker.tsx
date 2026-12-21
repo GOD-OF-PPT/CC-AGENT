@@ -23,6 +23,7 @@ import {
   resolveChannelModels,
   resolveHarnessModels,
 } from '../../../lib/modelCatalog';
+import { formatUiError } from '../../../lib/uiError';
 import {
   extractFactoryDualPools,
   formatQuotaCountdown,
@@ -357,6 +358,10 @@ export function ModelPicker({
     : browsedTarget.kind === 'builtin'
       ? browsedTarget.harness
       : effectiveHarness;
+
+  useEffect(() => {
+    setProbeError(null);
+  }, [browsedChannelId, browsedHarness]);
   const browsedLabel = browsedChannel
     ? browsedChannel.name
     : (HARNESS_SHORT[browsedHarness] ?? browsedHarness);
@@ -541,6 +546,10 @@ export function ModelPicker({
       if (existsIdx >= 0) {
         next = baseList.filter((_, i) => i !== existsIdx);
       } else {
+        if (baseList.length >= 6) {
+          setProbeError('并行创建最多支持同时选择 6 个模型，请先取消一个后再添加');
+          return;
+        }
         next = [
           ...baseList,
           {
@@ -549,7 +558,7 @@ export function ModelPicker({
             model: modelId,
             effort,
           },
-        ].slice(0, 6);
+        ];
       }
       if (next.length <= 1) {
         onChangeParallelChoices([]);
@@ -903,7 +912,7 @@ export function ModelPicker({
                     try {
                       await onProbeChannelModels(targetId);
                     } catch (err) {
-                      setProbeError(err instanceof Error ? err.message : '探测渠道模型失败');
+                      setProbeError(formatUiError(err, '探测渠道模型失败'));
                     } finally {
                       setProbingChannelId((cur) => (cur === targetId ? null : cur));
                     }
@@ -920,7 +929,14 @@ export function ModelPicker({
                   disabled={modelsRefreshing}
                   title={`实时刷新 ${HARNESS_SHORT[browsedHarness]} 模型目录`}
                   aria-label="刷新实时模型列表"
-                  onClick={() => void onRefreshModels(activeHost?.id, browsedHarness)}
+                  onClick={async () => {
+                    setProbeError(null);
+                    try {
+                      await onRefreshModels(activeHost?.id, browsedHarness);
+                    } catch (err) {
+                      setProbeError(formatUiError(err, '刷新实时模型目录失败'));
+                    }
+                  }}
                 >
                   <RefreshIcon size={12} className={modelsRefreshing ? 'v3-spin-icon' : ''} />
                 </button>
@@ -928,8 +944,16 @@ export function ModelPicker({
             )}
           </div>
           {probeError && (
-            <div className="v3-model-quota-strip danger" role="alert">
-              <span>{probeError}</span>
+            <div className="v3-model-quota-strip danger" role="alert" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ overflowWrap: 'anywhere' }}>{probeError}</span>
+              <button
+                type="button"
+                className="cc-mini-btn"
+                aria-label="关闭模型提示"
+                onClick={() => setProbeError(null)}
+              >
+                <CloseIcon size={10} />
+              </button>
             </div>
           )}
 
@@ -1114,7 +1138,9 @@ export function ModelPicker({
                   {browsedCatalog.models.length === 0
                     ? browsedChannel
                       ? `渠道「${browsedChannel.name}」暂未配置模型`
-                      : `宿主机未安装 ${HARNESS_SHORT[browsedHarness]} CLI`
+                      : activeHost && !activeHost.online
+                        ? `宿主机 ${activeHost.name} 当前离线，无法拉取 ${HARNESS_SHORT[browsedHarness]} 模型目录`
+                        : `宿主机尚未检测到 ${HARNESS_SHORT[browsedHarness]} 模型（未安装 CLI 或尚未同步目录）`
                     : `在 ${browsedLabel} 中无匹配「${query.trim()}」的模型`}
                 </div>
                 {crossTargetMatches.length > 0 && (
@@ -1143,6 +1169,23 @@ export function ModelPicker({
                       }}
                     >
                       清空搜索
+                    </button>
+                  )}
+                  {!browsedChannel && browsedCatalog.models.length === 0 && onRefreshModels && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      disabled={modelsRefreshing}
+                      onClick={async () => {
+                        setProbeError(null);
+                        try {
+                          await onRefreshModels(activeHost?.id, browsedHarness);
+                        } catch (err) {
+                          setProbeError(formatUiError(err, '刷新实时模型目录失败'));
+                        }
+                      }}
+                    >
+                      {modelsRefreshing ? '刷新中…' : '刷新模型列表'}
                     </button>
                   )}
                   {browsedChannel && browsedCatalog.models.length === 0 && onOpenChannelSettings && (

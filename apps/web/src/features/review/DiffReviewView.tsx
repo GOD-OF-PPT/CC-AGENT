@@ -2,7 +2,7 @@ import type { GitDiffFile } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState, type TouchEvent as ReactTouchEvent } from 'react';
 import { tasksApi, type DiffCommentItem, type TaskItem } from '../../lib/api';
 import { CheckIcon, CloseIcon, RefreshIcon, SearchIcon } from '../../components/ui/icons';
-import { Badge, Banner, Button, Card } from '../../components/ui/primitives';
+import { Badge, Banner, Button, Card, FieldHint } from '../../components/ui/primitives';
 import { ConfirmModal, useConfirmArm } from '../../components/ui/ConfirmArm';
 import { isNoiseDiffFile, normalizeLineRange } from '../workbench/RightInspectorDock';
 import {
@@ -12,6 +12,11 @@ import {
   useBackDismiss,
   useIsMobileTouch,
 } from '../../lib/mobileTouch';
+import { formatShortcutForOs } from '../../lib/shortcuts';
+import { formatUiError } from '../../lib/uiError';
+import { useModalFocus } from '../../lib/useModalFocus';
+
+const MAX_DIFF_LINES_INITIAL = 1500;
 
 type SplitDiffPair = {
   left: GitDiffFile['lines'][number] | null;
@@ -70,6 +75,8 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
   const effectiveMode = isNarrowSplit ? 'unified' : mode;
   const [fileQuery, setFileQuery] = useState('');
   const [hideNoise, setHideNoise] = useState(false);
+  const [treeOpen, setTreeOpen] = useState(false);
+  const [expandedLargeFiles, setExpandedLargeFiles] = useState<Record<string, boolean>>({});
   const [viewedFiles, setViewedFiles] = useState<Record<string, boolean>>({});
   const [draftLine, setDraftLine] = useState<{
     filePath: string;
@@ -85,37 +92,60 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
   const [prDraftOpen, setPrDraftOpen] = useState(false);
   const [prTitle, setPrTitle] = useState('');
   const [prBody, setPrBody] = useState('');
+  const [prInitialSnapshot, setPrInitialSnapshot] = useState('');
+  const [prError, setPrError] = useState<string | null>(null);
   const [discardModalOpen, setDiscardModalOpen] = useState(false);
   const mergeConfirm = useConfirmArm(3500);
+  const prCloseConfirm = useConfirmArm(3500);
+  const draftCancelConfirm = useConfirmArm(3000);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const draftCardRef = useRef<HTMLDivElement | null>(null);
   const fileSearchRef = useRef<HTMLInputElement | null>(null);
+  const bannerAnchorRef = useRef<HTMLDivElement | null>(null);
   const prBackdropRef = useRef<HTMLDivElement | null>(null);
   const prCardRef = useRef<HTMLDivElement | null>(null);
 
-  useBackDismiss(prDraftOpen, () => setPrDraftOpen(false), 'diff-pr-modal');
+  const isPrDirty = prDraftOpen && `${prTitle}\n${prBody}` !== prInitialSnapshot;
+
+  function requestClosePrModal() {
+    if (busy) return;
+    if (isPrDirty) {
+      prCloseConfirm.trigger(() => {
+        setPrDraftOpen(false);
+        setPrError(null);
+      });
+      return;
+    }
+    setPrDraftOpen(false);
+    setPrError(null);
+  }
+
+  useBackDismiss(prDraftOpen, requestClosePrModal, 'diff-pr-modal');
+  useModalFocus({
+    open: prDraftOpen,
+    containerRef: prCardRef,
+    canClose: !busy,
+    onClose: requestClosePrModal,
+  });
+
+  useEffect(() => {
+    if ((error || notice) && bannerAnchorRef.current) {
+      bannerAnchorRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [error, notice]);
 
   useEffect(() => {
     if (!prDraftOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
-        e.preventDefault();
-        e.stopPropagation();
-        setPrDraftOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
     const cleanups: Array<() => void> = [];
     if (prBackdropRef.current) cleanups.push(attachBackdropTouchLock(prBackdropRef.current));
     if (prCardRef.current) {
       cleanups.push(attachTouchScrollGuard(prCardRef.current, { allowSelfVerticalScroll: true }));
     }
     return () => {
-      window.removeEventListener('keydown', onKey, true);
       for (const fn of cleanups) fn();
     };
-  }, [prDraftOpen, busy]);
+  }, [prDraftOpen]);
 
   useEffect(() => {
     if (!draftLine) return;
@@ -139,7 +169,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
       setFiles(res.files ?? []);
       setTotals({ add: res.totalAdditions ?? 0, del: res.totalDeletions ?? 0 });
     } catch (err) {
-      setError(err instanceof Error ? err.message : '无法加载 Diff');
+      setError(formatUiError(err, '无法加载 Diff'));
     } finally {
       setLoading(false);
     }
@@ -148,7 +178,11 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
   useEffect(() => {
     setFileQuery('');
     setViewedFiles({});
+    setExpandedLargeFiles({});
     setSelectedIdx(0);
+    setDraftLine(null);
+    setDraftText('');
+    setTreeOpen(false);
     void loadDiff();
   }, [task.id]);
 
@@ -171,10 +205,14 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
   // T3 Code Diff shortcuts: ⌘F focuses file filter; Alt+ArrowUp/Down steps files
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (prDraftOpen || discardModalOpen) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        fileSearchRef.current?.focus();
-        fileSearchRef.current?.select();
+        if (isCompactTree) setTreeOpen(true);
+        window.requestAnimationFrame(() => {
+          fileSearchRef.current?.focus();
+          fileSearchRef.current?.select();
+        });
         return;
       }
       if (e.altKey && !e.metaKey && !e.ctrlKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
@@ -191,7 +229,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [filteredFiles.length]);
+  }, [filteredFiles.length, prDraftOpen, discardModalOpen, isCompactTree]);
 
   const activeFile = filteredFiles[selectedIdx] ?? null;
   const viewedCount = useMemo(
@@ -200,10 +238,45 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
   );
   const unsentCount = comments.filter((c) => !c.sentToAgent).length;
 
+  const commentsByAnchorKey = useMemo(() => {
+    const map = new Map<string, DiffCommentItem[]>();
+    for (const c of comments) {
+      const side = c.side === 'old' ? 'old' : 'new';
+      const anchorLine = c.endLine ?? c.lineNumber;
+      const key = `${c.filePath}::${side}::${anchorLine}`;
+      const list = map.get(key);
+      if (list) list.push(c);
+      else map.set(key, [c]);
+    }
+    return map;
+  }, [comments]);
+
+  const activeFileOrphanedComments = useMemo(() => {
+    if (!activeFile) return [];
+    const safeLines = Array.isArray(activeFile.lines) ? activeFile.lines : [];
+    const validOld = new Set<number>();
+    const validNew = new Set<number>();
+    for (const line of safeLines) {
+      if (line.oldLine > 0) validOld.add(line.oldLine);
+      if (line.newLine > 0) validNew.add(line.newLine);
+    }
+    return comments.filter((c) => {
+      if (c.filePath !== activeFile.path) return false;
+      const anchorLine = c.endLine ?? c.lineNumber;
+      return c.side === 'old' ? !validOld.has(anchorLine) : !validNew.has(anchorLine);
+    });
+  }, [activeFile, comments]);
+
+  const otherFilesOrphanedComments = useMemo(() => {
+    const fileSet = new Set(files.map((f) => f.path));
+    return comments.filter((c) => !fileSet.has(c.filePath));
+  }, [files, comments]);
+
   async function handleSaveComment() {
     if (!draftLine || !draftText.trim()) return;
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
       await tasksApi.addComment(task.id, {
         filePath: draftLine.filePath,
@@ -216,9 +289,10 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
       });
       setDraftLine(null);
       setDraftText('');
+      setNotice('已保存行内批注，可继续添加或点击底部「发回批注」打包提交');
       await onRefresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '添加评论失败');
+      setError(formatUiError(err, '添加批注失败'));
     } finally {
       setBusy(false);
     }
@@ -233,7 +307,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
       setNotice(`已打包 ${res.sentCount} 条行内评论发回 ${task.harness} 继续修改`);
       await onRefresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '发送评论失败');
+      setError(formatUiError(err, '发送批注失败'));
     } finally {
       setBusy(false);
     }
@@ -242,13 +316,16 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
   async function handleOpenPrDraft() {
     setBusy(true);
     setError(null);
+    setPrError(null);
     try {
       const draft = await tasksApi.draftPr(task.id);
       setPrTitle(draft.title);
       setPrBody(draft.body);
+      setPrInitialSnapshot(`${draft.title}\n${draft.body}`);
+      prCloseConfirm.disarm();
       setPrDraftOpen(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '生成 PR 草稿失败');
+      setError(formatUiError(err, '生成 PR 草稿失败'));
     } finally {
       setBusy(false);
     }
@@ -257,7 +334,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
   async function handleCreatePr() {
     if (!prTitle.trim()) return;
     setBusy(true);
-    setError(null);
+    setPrError(null);
     setNotice(null);
     try {
       const res = await tasksApi.createPr(task.id, {
@@ -268,7 +345,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
       setNotice(`已推送分支并创建 PR #${res.number}：${res.url}`);
       await onRefresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '推送并创建 PR 失败');
+      setPrError(formatUiError(err, '推送并创建 PR 失败'));
     } finally {
       setBusy(false);
     }
@@ -287,10 +364,16 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
             ? '已丢弃变更并清理 worktree'
             : '已提交 worktree 变更',
       );
-      await onRefresh();
-      await loadDiff();
+      if (action === 'discard') {
+        setFiles([]);
+        setTotals({ add: 0, del: 0 });
+        await onRefresh();
+      } else {
+        await onRefresh();
+        await loadDiff();
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '收尾操作失败');
+      setError(formatUiError(err, '收尾操作失败'));
     } finally {
       setBusy(false);
     }
@@ -375,8 +458,21 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
     selectCommentLine(filePath, lineNumber, side, e.shiftKey);
   }
 
+  function cancelDraftComment() {
+    if (draftText.trim()) {
+      draftCancelConfirm.trigger(() => {
+        setDraftLine(null);
+        setDraftText('');
+      });
+      return;
+    }
+    setDraftLine(null);
+    setDraftText('');
+  }
+
   function renderInlineDraftCard() {
     if (!draftLine) return null;
+    const fine = isFinePointerDevice();
     const rangeStr =
       draftLine.endLine && draftLine.endLine > draftLine.lineNumber
         ? `L${draftLine.lineNumber}–L${draftLine.endLine}`
@@ -384,20 +480,50 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
     return (
       <div ref={draftCardRef} className="cc-comment-card v3-inline-draft-card" style={{ margin: '6px 8px' }}>
         <div style={{ fontSize: 12, color: 'var(--blue)', marginBottom: 6 }} className="mono">
-          添加行内批注：{draftLine.filePath}:{rangeStr} ({draftLine.side === 'old' ? '旧' : '新'} · Shift+点击其他行可扩展多行范围)
+          添加行内批注：{draftLine.filePath}:{rangeStr} ({draftLine.side === 'old' ? '旧' : '新'}
+          {fine ? ' · Shift+点击其他行可扩展多行范围' : ''})
         </div>
         <textarea
+          autoFocus
           className="cc-input"
           style={{ height: 68, padding: 8, resize: 'vertical' }}
           value={draftText}
-          onChange={(e) => setDraftText(e.target.value)}
-          placeholder="输入审查批注，稍后可一键打包发回当前 Agent 修改…"
+          onChange={(e) => {
+            setDraftText(e.target.value);
+            if (draftCancelConfirm.armed) draftCancelConfirm.disarm();
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !busy && draftText.trim()) {
+              e.preventDefault();
+              void handleSaveComment();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              cancelDraftComment();
+            }
+          }}
+          placeholder={`输入审查批注（${formatShortcutForOs('⌘⏎')} 保存，Esc 取消）…`}
         />
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 8 }}>
-          <Button type="button" size="sm" onClick={() => setDraftLine(null)}>
-            取消
+          <Button
+            type="button"
+            size="sm"
+            variant={draftCancelConfirm.armed ? 'danger' : 'ghost'}
+            disabled={busy}
+            onClick={cancelDraftComment}
+          >
+            {draftCancelConfirm.armed ? '确认丢弃草稿？' : '取消'}
           </Button>
-          <Button type="button" variant="primary" size="sm" disabled={busy || !draftText.trim()} onClick={handleSaveComment}>
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            loading={busy}
+            loadingLabel="保存中…"
+            disabled={busy || !draftText.trim()}
+            onClick={() => void handleSaveComment()}
+          >
             保存批注
           </Button>
         </div>
@@ -455,15 +581,25 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
               </button>
             </div>
           )}
-          <Button type="button" size="sm" aria-label="刷新 Diff" title="刷新 Diff" onClick={loadDiff}>
-            <RefreshIcon size={13} />
-            <span className="cc-diff-btn-label">刷新</span>
+          <Button type="button" size="sm" aria-label="刷新 Diff" title="刷新 Diff" disabled={loading} onClick={() => void loadDiff()}>
+            <RefreshIcon size={13} className={loading ? 'v3-spin-icon' : ''} />
+            <span className="cc-diff-btn-label">{loading ? '刷新中…' : '刷新'}</span>
           </Button>
         </div>
       </div>
 
-      {error && <Banner tone="error">{error}</Banner>}
-      {notice && <Banner tone="green">{notice}</Banner>}
+      <div ref={bannerAnchorRef}>
+        {error && (
+          <Banner tone="error" onDismiss={() => setError(null)}>
+            {error}
+          </Banner>
+        )}
+        {notice && (
+          <Banner tone="green" onDismiss={() => setNotice(null)}>
+            {notice}
+          </Banner>
+        )}
+      </div>
 
       {loading ? (
         <Card>
@@ -476,13 +612,17 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
       ) : (
         <div className="cc-review-grid">
           {isCompactTree ? (
-            <details className="cc-card cc-review-tree cc-review-tree-disclosure">
+            <details
+              className="cc-card cc-review-tree cc-review-tree-disclosure"
+              open={treeOpen}
+              onToggle={(e) => setTreeOpen((e.currentTarget as HTMLDetailsElement).open)}
+            >
               <summary className="cc-review-tree-summary">
                 <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 }}>
                   {activeFile ? activeFile.path.split('/').pop() || activeFile.path : `变更文件 (${filteredFiles.length})`}
                 </span>
                 <span className="mono" style={{ fontSize: 11, color: 'var(--dim)', flexShrink: 0 }}>
-                  {filteredFiles.length > 0 ? `${selectedIdx + 1}/${filteredFiles.length}` : '0'} · 切换文件
+                  {filteredFiles.length > 0 ? `${selectedIdx + 1}/${filteredFiles.length}` : '0'} · {treeOpen ? '收起' : '切换文件'}
                 </span>
               </summary>
               <div style={{ display: 'grid', gap: 8, marginTop: 10 }}>
@@ -507,26 +647,36 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
                   )}
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 4, maxHeight: 220, overflowY: 'auto' }}>
-                  {filteredFiles.map((f, idx) => {
-                    const isViewed = Boolean(viewedFiles[f.path]);
-                    return (
-                      <button
-                        key={f.path}
-                        type="button"
-                        className={`cc-nav-item ${idx === selectedIdx ? 'active' : ''} ${isViewed ? 'is-viewed-file' : ''}`}
-                        onClick={() => setSelectedIdx(idx)}
-                        style={{ justifyContent: 'space-between', minWidth: 0 }}
-                      >
-                        <span className="mono" style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
-                          {f.path}
-                        </span>
-                        <span className="mono" style={{ fontSize: 11, flexShrink: 0 }}>
-                          <span style={{ color: 'var(--green)' }}>+{f.additions}</span>{' '}
-                          <span style={{ color: 'var(--red)' }}>-{f.deletions}</span>
-                        </span>
-                      </button>
-                    );
-                  })}
+                  {filteredFiles.length === 0 ? (
+                    <div style={{ padding: '8px 6px', fontSize: 12, color: 'var(--quiet)' }}>
+                      无匹配变更文件
+                    </div>
+                  ) : (
+                    filteredFiles.map((f, idx) => {
+                      const isViewed = Boolean(viewedFiles[f.path]);
+                      return (
+                        <button
+                          key={f.path}
+                          type="button"
+                          className={`cc-nav-item ${idx === selectedIdx ? 'active' : ''} ${isViewed ? 'is-viewed-file' : ''}`}
+                          onClick={() => {
+                            setSelectedIdx(idx);
+                            setTreeOpen(false);
+                          }}
+                          style={{ justifyContent: 'space-between', minWidth: 0 }}
+                        >
+                          <span className="mono" style={{ minWidth: 0, flex: 1, display: 'inline-flex', alignItems: 'center', gap: 5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
+                            {isViewed && <CheckIcon size={11} style={{ color: 'var(--green)', flexShrink: 0 }} />}
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.path}</span>
+                          </span>
+                          <span className="mono" style={{ fontSize: 11, flexShrink: 0 }}>
+                            <span style={{ color: 'var(--green)' }}>+{f.additions}</span>{' '}
+                            <span style={{ color: 'var(--red)' }}>-{f.deletions}</span>
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
               </div>
             </details>
@@ -543,7 +693,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
                   ref={fileSearchRef}
                   value={fileQuery}
                   onChange={(e) => setFileQuery(e.target.value)}
-                  placeholder="筛选变更文件 (⌘F)…"
+                  placeholder={`筛选变更文件 (${formatShortcutForOs('⌘F')})…`}
                   aria-label="筛选变更文件"
                 />
                 {fileQuery && (
@@ -674,7 +824,18 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
               ) : null
             }
           >
-            {activeFile && (
+            {activeFile && (() => {
+              const rawLines = Array.isArray(activeFile.lines) ? activeFile.lines : [];
+              const isLargeFile = rawLines.length > MAX_DIFF_LINES_INITIAL && !expandedLargeFiles[activeFile.path];
+              const displayLines = isLargeFile ? rawLines.slice(0, MAX_DIFF_LINES_INITIAL) : rawLines;
+              if (rawLines.length === 0) {
+                return (
+                  <div style={{ padding: '18px 12px', fontSize: 12.5, color: 'var(--dim)' }}>
+                    该文件暂无逐行文本 Diff（可能为二进制文件、空文件、权限变更或纯重命名）。
+                  </div>
+                );
+              }
+              return (
               <div
                 className={`cc-diff-table ${effectiveMode === 'split' ? 'is-split' : ''}`}
                 style={
@@ -689,27 +850,17 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
                 }
               >
                 {effectiveMode === 'split' ? (
-                  buildSplitDiffRows(activeFile.lines).map((pair, i) => {
+                  buildSplitDiffRows(displayLines).map((pair, i) => {
                     const leftLine = pair.left;
                     const rightLine = pair.right;
                     const anchorEnd = draftLine?.endLine ?? draftLine?.lineNumber;
                     const leftComments =
                       leftLine && leftLine.oldLine > 0
-                        ? comments.filter(
-                            (c) =>
-                              c.filePath === activeFile.path &&
-                              c.side === 'old' &&
-                              (c.endLine ?? c.lineNumber) === leftLine.oldLine,
-                          )
+                        ? commentsByAnchorKey.get(`${activeFile.path}::old::${leftLine.oldLine}`) ?? []
                         : [];
                     const rightComments =
                       rightLine && rightLine.newLine > 0
-                        ? comments.filter(
-                            (c) =>
-                              c.filePath === activeFile.path &&
-                              c.side !== 'old' &&
-                              (c.endLine ?? c.lineNumber) === rightLine.newLine,
-                          )
+                        ? commentsByAnchorKey.get(`${activeFile.path}::new::${rightLine.newLine}`) ?? []
                         : [];
                     const isLeftDraft = Boolean(
                       leftLine &&
@@ -758,7 +909,9 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
                           {leftComments.map((cm) => (
                             <div key={cm.id} className="cc-comment-card">
                               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <strong style={{ color: 'var(--ink)' }}>你 · 旧行 {cm.lineNumber}</strong>
+                                <strong style={{ color: 'var(--ink)' }}>
+                                  你 · 旧行 {cm.endLine && cm.endLine > cm.lineNumber ? `${cm.lineNumber}–${cm.endLine}` : cm.lineNumber}
+                                </strong>
                                 <Badge tone={cm.resolvedAt ? 'default' : cm.sentToAgent ? 'green' : 'blue'}>
                                   {cm.resolvedAt ? '已解决' : cm.sentToAgent ? '已发回' : '待发回'}
                                 </Badge>
@@ -798,7 +951,9 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
                           {rightComments.map((cm) => (
                             <div key={cm.id} className="cc-comment-card">
                               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <strong style={{ color: 'var(--ink)' }}>你 · 行 {cm.lineNumber}</strong>
+                                <strong style={{ color: 'var(--ink)' }}>
+                                  你 · 行 {cm.endLine && cm.endLine > cm.lineNumber ? `${cm.lineNumber}–${cm.endLine}` : cm.lineNumber}
+                                </strong>
                                 <Badge tone={cm.resolvedAt ? 'default' : cm.sentToAgent ? 'green' : 'blue'}>
                                   {cm.resolvedAt ? '已解决' : cm.sentToAgent ? '已发回' : '待发回'}
                                 </Badge>
@@ -811,12 +966,13 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
                     );
                   })
                 ) : (
-                  (Array.isArray(activeFile.lines) ? activeFile.lines : []).map((line, i) => {
+                  displayLines.map((line, i) => {
                     const lineNum = line.newLine || line.oldLine;
                     const side: 'old' | 'new' = line.newLine > 0 ? 'new' : 'old';
-                    const lineComments = comments.filter(
-                      (c) => c.filePath === activeFile.path && (c.endLine ?? c.lineNumber) === lineNum && lineNum > 0,
-                    );
+                    const lineComments =
+                      lineNum > 0
+                        ? commentsByAnchorKey.get(`${activeFile.path}::${side}::${lineNum}`) ?? []
+                        : [];
                     const anchorEnd = draftLine?.endLine ?? draftLine?.lineNumber;
                     const inSelectedRange = Boolean(
                       draftLine &&
@@ -876,7 +1032,8 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
                           <div key={cm.id} className="cc-comment-card">
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                               <strong style={{ color: 'var(--ink)' }}>
-                                你 · 行 {cm.endLine && cm.endLine > cm.lineNumber ? `${cm.lineNumber}–${cm.endLine}` : cm.lineNumber}
+                                你 · {cm.side === 'old' ? '旧行' : '行'}{' '}
+                                {cm.endLine && cm.endLine > cm.lineNumber ? `${cm.lineNumber}–${cm.endLine}` : cm.lineNumber}
                               </strong>
                               <Badge tone={cm.resolvedAt ? 'default' : cm.sentToAgent ? 'green' : 'blue'}>
                                 {cm.resolvedAt ? '已解决' : cm.sentToAgent ? '已发回' : '待发回'}
@@ -889,7 +1046,47 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
                     );
                   })
                 )}
+                {isLargeFile && (
+                  <div style={{ padding: '10px 12px', borderTop: '1px solid var(--hair)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                      文件较大（共 {rawLines.length} 行），当前仅渲染前 {MAX_DIFF_LINES_INITIAL} 行以保持流畅
+                    </span>
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={() =>
+                        setExpandedLargeFiles((prev) => ({ ...prev, [activeFile.path]: true }))
+                      }
+                    >
+                      展开剩余 {rawLines.length - MAX_DIFF_LINES_INITIAL} 行
+                    </button>
+                  </div>
+                )}
               </div>
+              );
+            })()}
+
+            {(activeFileOrphanedComments.length > 0 || otherFilesOrphanedComments.length > 0) && (
+              <details style={{ marginTop: 10 }}>
+                <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--amber)' }}>
+                  查看已变动或未在当前 Diff 块中的历史批注 ({activeFileOrphanedComments.length + otherFilesOrphanedComments.length})
+                </summary>
+                <div style={{ display: 'grid', gap: 6, marginTop: 8 }}>
+                  {[...activeFileOrphanedComments, ...otherFilesOrphanedComments].map((cm) => (
+                    <div key={cm.id} className="cc-comment-card">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong className="mono" style={{ fontSize: 11.5, color: 'var(--ink)' }}>
+                          {cm.filePath}:{cm.endLine && cm.endLine > cm.lineNumber ? `${cm.lineNumber}–${cm.endLine}` : cm.lineNumber}
+                        </strong>
+                        <Badge tone={cm.resolvedAt ? 'default' : cm.sentToAgent ? 'green' : 'blue'}>
+                          {cm.resolvedAt ? '已解决' : cm.sentToAgent ? '已发回' : '待发回'}
+                        </Badge>
+                      </div>
+                      <p style={{ margin: '4px 0 0', color: 'var(--text)' }}>{cm.body}</p>
+                    </div>
+                  ))}
+                </div>
+              </details>
             )}
 
             {draftLine && (!activeFile || draftLine.filePath !== activeFile.path) && renderInlineDraftCard()}
@@ -903,7 +1100,7 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
             type="button"
             variant="danger"
             size="sm"
-            disabled={busy}
+            disabled={busy || loading}
             onClick={() => setDiscardModalOpen(true)}
           >
             丢弃 worktree
@@ -939,7 +1136,8 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
             type="button"
             variant={mergeConfirm.armed ? 'danger' : 'default'}
             size="sm"
-            disabled={busy}
+            disabled={busy || loading || files.length === 0}
+            title={files.length === 0 ? '当前没有未合并代码改动' : undefined}
             onClick={() => mergeConfirm.trigger(() => handleFinish('merge'))}
           >
             {mergeConfirm.armed ? `确认合并？` : `合并到 ${task.baseBranch}`}
@@ -955,7 +1153,14 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
               PR #{task.prNumber || ''} ↗
             </a>
           ) : (
-            <Button type="button" variant="primary" size="sm" disabled={busy} onClick={() => void handleOpenPrDraft()}>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={busy || loading || files.length === 0}
+              title={files.length === 0 ? '当前没有未合并代码改动' : undefined}
+              onClick={() => void handleOpenPrDraft()}
+            >
               推送并建 PR
             </Button>
           )}
@@ -986,10 +1191,10 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
           className="v3-modal-backdrop"
           style={{ zIndex: 130 }}
           onClick={(e) => {
-            if (e.target === e.currentTarget && !busy) setPrDraftOpen(false);
+            if (e.target === e.currentTarget && !busy) requestClosePrModal();
           }}
         >
-          <div ref={prCardRef} className="v3-modal-card v3-pr-modal-card">
+          <div ref={prCardRef} className="v3-modal-card v3-pr-modal-card" tabIndex={-1}>
             <div className="v3-modal-head">
               <div style={{ minWidth: 0 }}>
                 <h3 className="cc-card-title" style={{ margin: 0 }}>推送分支并创建 Pull Request</h3>
@@ -1002,32 +1207,65 @@ export function DiffReviewView({ task, comments, onRefresh, onBack, onAttachToCo
                 className="v3-modal-close-btn"
                 title="关闭 (Esc)"
                 aria-label="关闭"
-                onClick={() => setPrDraftOpen(false)}
+                disabled={busy}
+                onClick={requestClosePrModal}
               >
                 <CloseIcon size={15} />
               </button>
             </div>
             <div className="v3-pr-modal-body">
+              {prError && (
+                <Banner tone="error" onDismiss={() => setPrError(null)}>
+                  {prError}
+                </Banner>
+              )}
               <label className="cc-field">
                 <span className="cc-label">PR 标题</span>
-                <input className="cc-input" value={prTitle} onChange={(e) => setPrTitle(e.target.value)} />
+                <input
+                  className="cc-input"
+                  value={prTitle}
+                  disabled={busy}
+                  onChange={(e) => {
+                    setPrTitle(e.target.value);
+                    if (prCloseConfirm.armed) prCloseConfirm.disarm();
+                  }}
+                />
+                {!prTitle.trim() && <FieldHint tone="error">请填写 PR 标题后再创建</FieldHint>}
               </label>
               <label className="cc-field">
                 <span className="cc-label">PR 描述（已依据任务目标与实际 Diff 自动草拟，可编辑）</span>
                 <textarea
                   className="cc-input mono"
+                  disabled={busy}
                   style={{ minHeight: 160, padding: 10, resize: 'vertical' }}
                   value={prBody}
-                  onChange={(e) => setPrBody(e.target.value)}
+                  onChange={(e) => {
+                    setPrBody(e.target.value);
+                    if (prCloseConfirm.armed) prCloseConfirm.disarm();
+                  }}
                 />
               </label>
             </div>
             <div className="v3-pr-modal-foot">
-              <Button type="button" size="sm" onClick={() => setPrDraftOpen(false)}>
-                取消
+              <Button
+                type="button"
+                size="sm"
+                variant={prCloseConfirm.armed ? 'danger' : 'ghost'}
+                disabled={busy}
+                onClick={requestClosePrModal}
+              >
+                {prCloseConfirm.armed ? '确认放弃修改？' : '取消'}
               </Button>
-              <Button type="button" variant="primary" size="sm" disabled={busy || !prTitle.trim()} onClick={() => void handleCreatePr()}>
-                {busy ? '正在推送并创建…' : '确认创建 PR'}
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                loading={busy}
+                loadingLabel="正在推送并创建…"
+                disabled={busy || !prTitle.trim()}
+                onClick={() => void handleCreatePr()}
+              >
+                确认创建 PR
               </Button>
             </div>
           </div>

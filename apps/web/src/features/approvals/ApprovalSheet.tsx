@@ -1,14 +1,18 @@
 import type { ApprovalDecisionKind, HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { ChevronRightIcon, CloseIcon, FileTextIcon, ShieldIcon } from '../../components/ui/icons';
-import { Badge, Banner, Button, HarnessBadge } from '../../components/ui/primitives';
+import { CheckIcon, ChevronRightIcon, CloseIcon, CopyIcon, FileTextIcon, ShieldIcon } from '../../components/ui/icons';
+import { Badge, Banner, Button, FieldHint, HarnessBadge } from '../../components/ui/primitives';
+import { ApiError } from '../../lib/api';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
   isFinePointerDevice,
   useBackDismiss,
 } from '../../lib/mobileTouch';
+import { formatShortcutForOs, useCopyFeedback } from '../../lib/shortcuts';
+import { formatUiError } from '../../lib/uiError';
+import { useModalFocus } from '../../lib/useModalFocus';
 import { QuestionCard } from '../workbench/timeline/StructuredCards';
 import { extractQuestionsFromApproval } from '../workbench/timeline/structuredTools';
 
@@ -36,6 +40,19 @@ interface ApprovalCardProps {
   /** Enable Y / N / E / Cmd+Enter keyboard acceleration (enabled inside ApprovalSheet) */
   enableKeyboardShortcuts?: boolean;
   onDismiss?: () => void;
+  onBusyChange?: (busy: boolean) => void;
+}
+
+function formatApprovalAge(iso: string | null | undefined): { label: string; isStale: boolean } | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return null;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return { label: '刚刚发起', isStale: false };
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return { label: `${mins} 分钟前发起`, isStale: mins >= 10 };
+  const hours = Math.floor(mins / 60);
+  return { label: `${hours} 小时前发起`, isStale: true };
 }
 
 export function ApprovalCard({
@@ -44,15 +61,45 @@ export function ApprovalCard({
   onOpenFilePath,
   enableKeyboardShortcuts = false,
   onDismiss,
+  onBusyChange,
 }: ApprovalCardProps) {
   const [showNote, setShowNote] = useState(false);
   const [showRawJson, setShowRawJson] = useState(false);
   const [note, setNote] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [emptyNoteHint, setEmptyNoteHint] = useState(false);
+  const [activeDecision, setActiveDecision] = useState<ApprovalDecisionKind | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [alreadyResolvedHint, setAlreadyResolvedHint] = useState(false);
   const noteInputRef = useRef<HTMLInputElement | null>(null);
+  const focusTimerRef = useRef<number | null>(null);
+  const cmdCopy = useCopyFeedback(1600);
+  const rawCopy = useCopyFeedback(1600);
+  const busy = activeDecision !== null;
+
+  // Reset local state if card instance is ever reused for a different approval ID without keying
+  useEffect(() => {
+    setShowNote(false);
+    setShowRawJson(false);
+    setNote('');
+    setEmptyNoteHint(false);
+    setActiveDecision(null);
+    setError(null);
+    setAlreadyResolvedHint(false);
+  }, [approval.id]);
+
+  useEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
+
+  useEffect(
+    () => () => {
+      if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+    },
+    [],
+  );
 
   const questions = extractQuestionsFromApproval(approval.rawInputJson);
+  const ageInfo = useMemo(() => formatApprovalAge(approval.requestedAt), [approval.requestedAt]);
 
   const formattedRawJson = useMemo(() => {
     if (approval.rawInputJson === undefined || approval.rawInputJson === null) return null;
@@ -67,16 +114,30 @@ export function ApprovalCard({
 
   async function act(decision: ApprovalDecisionKind) {
     if (busy) return;
-    setBusy(true);
+    if (decision === 'deny_with_note' && !note.trim()) {
+      setEmptyNoteHint(true);
+      noteInputRef.current?.focus();
+      return;
+    }
+    setActiveDecision(decision);
     setError(null);
+    setAlreadyResolvedHint(false);
+    setEmptyNoteHint(false);
     try {
       await onDecide(approval.id, decision, decision === 'deny_with_note' ? note.trim() : undefined);
       setShowNote(false);
       setNote('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : '审批操作提交失败，请检查网络连接');
+      const isConflictOrGone =
+        err instanceof ApiError && (err.status === 404 || err.status === 409);
+      setAlreadyResolvedHint(isConflictOrGone);
+      setError(
+        isConflictOrGone
+          ? '该审批可能已在其他端处理或已过期，请关闭后查看最新状态。'
+          : formatUiError(err, '审批操作提交失败，请检查网络连接'),
+      );
     } finally {
-      setBusy(false);
+      setActiveDecision(null);
     }
   }
 
@@ -86,15 +147,17 @@ export function ApprovalCard({
       return;
     }
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (busy) return;
       const target = e.target instanceof Element ? e.target : null;
-      const inTextInput = Boolean(target?.closest('input, textarea, [contenteditable="true"]'));
+      const inTextInput = Boolean(target?.closest('input, textarea, [contenteditable="true"], [contenteditable=""]'));
 
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         if (showNote) {
           setShowNote(false);
+          setEmptyNoteHint(false);
         } else {
           onDismiss?.();
         }
@@ -103,9 +166,9 @@ export function ApprovalCard({
 
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault();
-        if (showNote && note.trim()) {
+        if (showNote) {
           void act('deny_with_note');
-        } else if (!showNote) {
+        } else {
           void act('allow_once');
         }
         return;
@@ -115,7 +178,11 @@ export function ApprovalCard({
       if (e.key.toLowerCase() === 'e') {
         e.preventDefault();
         setShowNote(true);
-        window.setTimeout(() => noteInputRef.current?.focus(), 0);
+        if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = window.setTimeout(() => {
+          focusTimerRef.current = null;
+          noteInputRef.current?.focus();
+        }, 0);
       }
     };
     window.addEventListener('keydown', onKey, true);
@@ -127,9 +194,11 @@ export function ApprovalCard({
       <QuestionCard
         questions={questions}
         interactive={approval.status === 'pending'}
+        resolvedStatus={approval.status}
         stepped={questions.length > 1}
         resolvedNote={approval.decisionNote}
         onOpenFilePath={onOpenFilePath}
+        onBusyChange={onBusyChange}
         onSubmitStructured={async (payload) => {
           await onDecide(approval.id, 'allow_once', JSON.stringify(payload));
         }}
@@ -139,6 +208,9 @@ export function ApprovalCard({
       />
     );
   }
+
+  const showKeycaps = enableKeyboardShortcuts && isFinePointerDevice();
+  const cmdOrFile = approval.commandText || approval.filePath;
 
   return (
     <article
@@ -152,13 +224,26 @@ export function ApprovalCard({
           </span>
           <strong className="v3-approval-title">{approval.title}</strong>
           <HarnessBadge kind={approval.harness} />
+          {ageInfo && (
+            <span
+              className="mono"
+              style={{
+                fontSize: 11,
+                color: ageInfo.isStale && approval.status === 'pending' ? 'var(--amber)' : 'var(--dim)',
+              }}
+              title={approval.requestedAt}
+            >
+              {ageInfo.label}
+              {ageInfo.isStale && approval.status === 'pending' ? ' · 可能已过时' : ''}
+            </span>
+          )}
         </div>
         <Badge tone={approval.status === 'pending' ? 'amber' : approval.status === 'allowed' ? 'green' : 'red'}>
           {approval.status === 'pending' ? '待审批' : approval.status === 'allowed' ? '已允许' : '已拒绝'}
         </Badge>
       </div>
 
-      {approval.filePath && approval.commandText && (
+      {approval.filePath && (
         <div style={{ marginBottom: 6 }}>
           {onOpenFilePath ? (
             <button
@@ -176,29 +261,64 @@ export function ApprovalCard({
         </div>
       )}
 
-      {(approval.commandText || approval.filePath) && (
-        <pre className="cc-code-block v3-approval-code">
-          {approval.commandText || approval.filePath}
-        </pre>
+      {cmdOrFile && (
+        <div style={{ position: 'relative' }}>
+          <pre className="cc-code-block v3-approval-code">{cmdOrFile}</pre>
+          <button
+            type="button"
+            className="cc-mini-btn"
+            style={{ position: 'absolute', top: 6, right: 6 }}
+            aria-label="复制审批内容"
+            onClick={() => void cmdCopy.copy(cmdOrFile)}
+          >
+            {cmdCopy.state === 'ok' ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
+            <span>
+              {cmdCopy.state === 'ok' ? '已复制' : cmdCopy.state === 'fail' ? '复制失败' : '复制'}
+            </span>
+          </button>
+        </div>
       )}
 
       {error && (
         <div style={{ marginTop: 8 }}>
-          <Banner tone="error">{error}</Banner>
+          <Banner
+            tone="error"
+            onDismiss={() => setError(null)}
+            action={
+              alreadyResolvedHint && onDismiss ? (
+                <Button type="button" size="sm" onClick={onDismiss}>
+                  关闭并查看最新状态
+                </Button>
+              ) : undefined
+            }
+          >
+            {error}
+          </Banner>
         </div>
       )}
 
       {formattedRawJson && (
         <div className="v3-approval-raw-wrap">
-          <button
-            type="button"
-            className="v3-approval-raw-toggle"
-            aria-expanded={showRawJson}
-            onClick={() => setShowRawJson((v) => !v)}
-          >
-            <ChevronRightIcon size={11} className={`v3-chev-svg ${showRawJson ? 'open' : ''}`} />
-            <span>{showRawJson ? '收起原始参数 (JSON)' : '查看完整原始参数 (JSON)'}</span>
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <button
+              type="button"
+              className="v3-approval-raw-toggle"
+              aria-expanded={showRawJson}
+              onClick={() => setShowRawJson((v) => !v)}
+            >
+              <ChevronRightIcon size={11} className={`v3-chev-svg ${showRawJson ? 'open' : ''}`} />
+              <span>{showRawJson ? '收起原始参数 (JSON)' : '查看完整原始参数 (JSON)'}</span>
+            </button>
+            {showRawJson && (
+              <button
+                type="button"
+                className="cc-mini-btn"
+                onClick={() => void rawCopy.copy(formattedRawJson)}
+              >
+                {rawCopy.state === 'ok' ? '已复制' : rawCopy.state === 'fail' ? '复制失败' : '复制 JSON'}
+              </button>
+            )}
+          </div>
           {showRawJson && (
             <pre className="v3-approval-raw-pre mono">{formattedRawJson}</pre>
           )}
@@ -213,6 +333,8 @@ export function ApprovalCard({
                 type="button"
                 variant="danger"
                 size="sm"
+                loading={activeDecision === 'deny'}
+                loadingLabel="拒绝中…"
                 disabled={busy}
                 onClick={() => void act('deny')}
               >
@@ -221,67 +343,81 @@ export function ApprovalCard({
               <Button
                 type="button"
                 size="sm"
+                aria-expanded={showNote}
                 disabled={busy}
                 onClick={() => {
                   if (showNote) {
                     setShowNote(false);
+                    setEmptyNoteHint(false);
                   } else {
                     flushSync(() => setShowNote(true));
                     noteInputRef.current?.focus();
                   }
                 }}
               >
-                附说明拒绝
-                {enableKeyboardShortcuts && <span className="v3-kbd">E</span>}
+                {showNote ? '收起说明' : '附说明拒绝'}
+                {showKeycaps && !showNote && <span className="v3-kbd">E</span>}
               </Button>
             </div>
             <Button
               type="button"
               variant="primary"
               size="sm"
+              loading={activeDecision === 'allow_once'}
+              loadingLabel="允许中…"
               disabled={busy}
               onClick={() => void act('allow_once')}
             >
               允许本次
-              {enableKeyboardShortcuts && <span className="v3-kbd">⌘⏎</span>}
+              {showKeycaps && <span className="v3-kbd">{formatShortcutForOs('⌘⏎')}</span>}
             </Button>
           </div>
           {showNote && (
-            <div className="v3-approval-note-row">
-              <input
-                ref={noteInputRef}
-                className="cc-input"
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                placeholder={
-                  isFinePointerDevice()
-                    ? '输入拒绝原因，将作为指令反馈给 Agent（⌘⏎ 发送）…'
-                    : '输入拒绝原因，点击右侧按钮发送…'
-                }
-                enterKeyHint="send"
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  if (
-                    e.key === 'Enter' &&
-                    note.trim() &&
-                    !e.shiftKey &&
-                    (isFinePointerDevice() || e.metaKey || e.ctrlKey)
-                  ) {
-                    e.preventDefault();
-                    void act('deny_with_note');
+            <>
+              <div className="v3-approval-note-row">
+                <input
+                  ref={noteInputRef}
+                  className="cc-input"
+                  aria-label="拒绝原因"
+                  value={note}
+                  onChange={(e) => {
+                    setNote(e.target.value);
+                    if (emptyNoteHint && e.target.value.trim()) setEmptyNoteHint(false);
+                  }}
+                  placeholder={
+                    isFinePointerDevice()
+                      ? `输入拒绝原因，将作为指令反馈给 Agent（${formatShortcutForOs('⌘⏎')} 发送）…`
+                      : '输入拒绝原因，点击右侧按钮发送…'
                   }
-                }}
-              />
-              <Button
-                type="button"
-                variant="danger"
-                size="sm"
-                disabled={busy || !note.trim()}
-                onClick={() => void act('deny_with_note')}
-              >
-                发送拒绝
-              </Button>
-            </div>
+                  enterKeyHint="send"
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (
+                      e.key === 'Enter' &&
+                      !e.shiftKey &&
+                      (isFinePointerDevice() || e.metaKey || e.ctrlKey)
+                    ) {
+                      e.preventDefault();
+                      void act('deny_with_note');
+                    }
+                  }}
+                />
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  loading={activeDecision === 'deny_with_note'}
+                  loadingLabel="发送中…"
+                  disabled={busy || !note.trim()}
+                  onClick={() => void act('deny_with_note')}
+                >
+                  发送拒绝
+                </Button>
+              </div>
+              {emptyNoteHint && (
+                <FieldHint tone="warn">请先填写拒绝原因，或直接点击「拒绝」</FieldHint>
+              )}
+            </>
           )}
         </div>
       ) : (
@@ -306,8 +442,24 @@ export function ApprovalSheet({
 }) {
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const [cardBusy, setCardBusy] = useState(false);
 
-  useBackDismiss(Boolean(approval), onClose, 'approval-sheet');
+  useEffect(() => {
+    setCardBusy(false);
+  }, [approval?.id]);
+
+  useBackDismiss(Boolean(approval), () => {
+    if (!cardBusy) onClose();
+  }, 'approval-sheet');
+
+  useModalFocus({
+    open: Boolean(approval),
+    containerRef: panelRef,
+    onClose,
+    canClose: !cardBusy,
+    // ApprovalCard handles Escape first when closing note input; fallback handled here when not prevented
+    handleEscape: true,
+  });
 
   useEffect(() => {
     if (!approval) return;
@@ -323,19 +475,10 @@ export function ApprovalSheet({
         }),
       );
     }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
     return () => {
-      window.removeEventListener('keydown', onKey, true);
       for (const fn of cleanups) fn();
     };
-  }, [approval, onClose]);
+  }, [approval]);
 
   if (!approval) return null;
   return (
@@ -346,7 +489,7 @@ export function ApprovalSheet({
       aria-label="审批弹层"
       className="v3-approval-sheet-backdrop"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !cardBusy) onClose();
       }}
     >
       <div
@@ -361,8 +504,9 @@ export function ApprovalSheet({
           <button
             type="button"
             className="v3-modal-close-btn"
-            title="关闭 (Esc)"
+            data-tip="关闭 (Esc)"
             aria-label="关闭"
+            disabled={cardBusy}
             onClick={onClose}
           >
             <CloseIcon size={15} />
@@ -370,9 +514,13 @@ export function ApprovalSheet({
         </div>
         <div className="v3-approval-sheet-body">
           <ApprovalCard
+            key={approval.id}
             approval={approval}
             enableKeyboardShortcuts
-            onDismiss={onClose}
+            onBusyChange={setCardBusy}
+            onDismiss={() => {
+              if (!cardBusy) onClose();
+            }}
             onOpenFilePath={onOpenFilePath}
             onDecide={async (id, d, n) => {
               await onDecide(id, d, n);

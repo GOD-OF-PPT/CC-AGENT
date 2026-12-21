@@ -1,8 +1,9 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { HarnessKind } from '@cc-agent/protocol';
 import { AlertCircleIcon, ArrowRightIcon, CheckIcon, CloseIcon } from '../../components/ui/icons';
 import type { SwitchPreflightResponse, SwitchRecommendedAlternativeItem } from '../../lib/api';
 import { attachBackdropTouchLock, attachTouchScrollGuard, useBackDismiss } from '../../lib/mobileTouch';
+import { useModalFocus } from '../../lib/useModalFocus';
 
 const HARNESS_DISPLAY_LABELS: Record<HarnessKind, string> = {
   codex: 'Codex',
@@ -47,26 +48,32 @@ export function StagedSwitchBanner({
     HARNESS_DISPLAY_LABELS[fromHarness as HarnessKind] ?? fromHarness;
   const hasBridges = bridgeMcpNames.length > 0 || bridgeSkillSlugs.length > 0;
   const isActionDisabled = Boolean(busy || resuming);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+  const showResumeError = Boolean(!resuming && resumeError && dismissedError !== resumeError);
+
+  useEffect(() => {
+    if (!resumeError) setDismissedError(null);
+  }, [resumeError]);
 
   return (
     <div
       className={`cc-staged-switch-banner${resuming ? ' is-resuming' : ''}`}
-      role="status"
-      aria-live="polite"
       aria-busy={resuming ? true : undefined}
     >
       <div className="cc-staged-switch-meta">
-        <span className="cc-staged-switch-title">
-          {resuming ? <span className="v3-spinner" aria-hidden="true" /> : <CheckIcon size={12} />}
-          {resuming
-            ? `正在唤醒 ${targetLabel}${targetModel ? ` · ${targetModel}` : ''}…`
-            : `已切至 ${targetLabel}${targetModel ? ` · ${targetModel}` : ''} 待命`}
-        </span>
-        <span className="cc-staged-switch-sub">
-          {resuming
-            ? '（正在连接宿主机恢复线程并同步增量账本，大会话首次唤醒约需数秒…）'
-            : `（自 ${fromLabel} · ${willResumeNativeThread ? '将热恢复原生线程 + 离线磁盘对账' : '将携带账本交接'}）`}
-        </span>
+        <div role="status" aria-live="polite" style={{ display: 'contents' }}>
+          <span className="cc-staged-switch-title">
+            {resuming ? <span className="v3-spinner" aria-hidden="true" /> : <CheckIcon size={12} />}
+            {resuming
+              ? `正在唤醒 ${targetLabel}${targetModel ? ` · ${targetModel}` : ''}…`
+              : `已切至 ${targetLabel}${targetModel ? ` · ${targetModel}` : ''} 待命`}
+          </span>
+          <span className="cc-staged-switch-sub">
+            {resuming
+              ? '（正在连接宿主机恢复线程并同步增量账本，大会话首次唤醒约需数秒…）'
+              : `（自 ${fromLabel} · ${willResumeNativeThread ? '将热恢复原生线程 + 离线磁盘对账' : '将携带账本交接'}）`}
+          </span>
+        </div>
         {hasBridges && (
           <span className="cc-staged-switch-bridges">
             {bridgeMcpNames.map((m) => (
@@ -81,7 +88,7 @@ export function StagedSwitchBanner({
             ))}
           </span>
         )}
-        {!resuming && resumeError && (
+        {showResumeError && resumeError && (
           <div
             className="cc-staged-switch-error"
             role="alert"
@@ -100,6 +107,15 @@ export function StagedSwitchBanner({
           >
             <AlertCircleIcon size={12} />
             <span>断点唤醒失败：{resumeError}</span>
+            <button
+              type="button"
+              className="cc-mini-btn"
+              aria-label="忽略此错误提示"
+              style={{ padding: '0 4px', minHeight: 20, marginLeft: 2 }}
+              onClick={() => setDismissedError(resumeError)}
+            >
+              <CloseIcon size={10} />
+            </button>
           </div>
         )}
       </div>
@@ -172,7 +188,9 @@ export function SwitchPreflightModal({
   onClose,
 }: SwitchPreflightModalProps) {
   const targetLabel = HARNESS_DISPLAY_LABELS[preflight.targetHarness] ?? preflight.targetHarness;
-  const hasDirectoryConflict = preflight.warnings.some((w) => w.kind === 'directory_occupied');
+  const directoryConflicts = preflight.warnings.filter((w) => w.kind === 'directory_occupied');
+  const capabilityWarnings = preflight.warnings.filter((w) => w.kind !== 'directory_occupied');
+  const hasDirectoryConflict = directoryConflicts.length > 0;
   const effectiveActionLabel = hasDirectoryConflict ? '中断占用会话并继续' : actionLabel;
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
@@ -181,25 +199,23 @@ export function SwitchPreflightModal({
     if (!busy) onClose();
   }, 'switch-preflight-modal');
 
+  useModalFocus({
+    open: true,
+    containerRef: cardRef,
+    canClose: !busy,
+    onClose,
+  });
+
   useEffect(() => {
     const d1 = backdropRef.current ? attachBackdropTouchLock(backdropRef.current) : undefined;
     const d2 = cardRef.current
       ? attachTouchScrollGuard(cardRef.current, { verticalScrollSelectors: ['.v3-switch-preflight-body'] })
       : undefined;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!busy) onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
     return () => {
-      window.removeEventListener('keydown', onKey, true);
       d1?.();
       d2?.();
     };
-  }, [busy, onClose]);
+  }, []);
 
   return (
     <div
@@ -215,6 +231,7 @@ export function SwitchPreflightModal({
     >
       <div
         ref={cardRef}
+        tabIndex={-1}
         className="v3-modal-card v3-switch-preflight-card"
         style={{
           width: '100%',
@@ -269,23 +286,54 @@ export function SwitchPreflightModal({
             </div>
           )}
 
-          <div
-            style={{
-              padding: '10px',
-              borderRadius: '8px',
-              background: 'var(--amberwash)',
-              border: '1px solid var(--amberline)',
-              marginBottom: '12px',
-              fontSize: '12px',
-            }}
-          >
-            <div style={{ fontWeight: 600, marginBottom: '6px' }}>发现 {preflight.warnings.length} 项无法自动迁移的环境差异：</div>
-            <ul style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px' }}>
-              {preflight.warnings.map((w, i) => (
-                <li key={`${w.kind}-${w.name}-${i}`}>{w.message}</li>
-              ))}
-            </ul>
-          </div>
+          {directoryConflicts.length > 0 && (
+            <div
+              role="alert"
+              style={{
+                padding: '10px',
+                borderRadius: '8px',
+                background: 'var(--redwash)',
+                border: '1px solid var(--redline)',
+                color: 'var(--red)',
+                marginBottom: '12px',
+                fontSize: '12px',
+              }}
+            >
+              <div style={{ fontWeight: 600, marginBottom: '6px' }}>
+                工作目录写入冲突（继续将中断占用会话，建议分叉到独立 Worktree）：
+              </div>
+              <ul style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px' }}>
+                {directoryConflicts.map((w, i) => (
+                  <li key={`dir-${w.name}-${i}`}>
+                    {w.name ? <strong>{w.name}：</strong> : null}
+                    {w.message}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {capabilityWarnings.length > 0 && (
+            <div
+              style={{
+                padding: '10px',
+                borderRadius: '8px',
+                background: 'var(--amberwash)',
+                border: '1px solid var(--amberline)',
+                marginBottom: '12px',
+                fontSize: '12px',
+              }}
+            >
+              <div style={{ fontWeight: 600, marginBottom: '6px' }}>
+                发现 {capabilityWarnings.length} 项无法自动迁移的环境差异：
+              </div>
+              <ul style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px' }}>
+                {capabilityWarnings.map((w, i) => (
+                  <li key={`${w.kind}-${w.name}-${i}`}>{w.message}</li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {preflight.recommendedAlternatives.some((a) => a.compatible && a.harness !== preflight.targetHarness) && (
             <div style={{ marginBottom: '4px', fontSize: '12px' }}>
@@ -303,7 +351,7 @@ export function SwitchPreflightModal({
                       onClick={() => onSelectAlternative(alt)}
                     >
                       改选 {HARNESS_DISPLAY_LABELS[alt.harness] ?? alt.harness}
-                      {alt.remainingPercent !== null ? ` (${alt.remainingPercent}%)` : ''}
+                      {alt.remainingPercent !== null ? ` (剩余 ${alt.remainingPercent}%)` : ''}
                     </button>
                   ))}
               </div>
@@ -340,9 +388,12 @@ export function SwitchPreflightModal({
             type="button"
             className="cc-mini-btn v3-error-primary-btn"
             disabled={busy}
+            aria-busy={busy ? true : undefined}
             onClick={onConfirmProceed}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
           >
-            {effectiveActionLabel}
+            {busy && <span className="v3-spinner" aria-hidden="true" />}
+            <span>{busy ? '切换处理中…' : effectiveActionLabel}</span>
           </button>
         </div>
       </div>

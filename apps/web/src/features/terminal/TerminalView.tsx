@@ -3,8 +3,8 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FolderIcon, PlayIcon, RefreshIcon, TerminalIcon } from '../../components/ui/icons';
-import { Badge, Banner, Button, StatusDot, StudioSelect } from '../../components/ui/primitives';
+import { CopyIcon, FolderIcon, PlayIcon, RefreshIcon, TerminalIcon } from '../../components/ui/icons';
+import { Badge, Banner, Button, DisabledHint, StatusDot, StudioSelect } from '../../components/ui/primitives';
 import { useConfirmArm } from '../../components/ui/ConfirmArm';
 import type { HostItem } from '../../lib/api';
 import {
@@ -13,6 +13,7 @@ import {
   useIsMobileTouch,
   VISUAL_VIEWPORT_EVENT,
 } from '../../lib/mobileTouch';
+import { useCopyFeedback } from '../../lib/shortcuts';
 import type { ThemePreset } from '../../lib/theme';
 import type { CloudWSClient } from '../../lib/ws';
 
@@ -44,25 +45,71 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function base64ToBytes(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    out[i] = binary.charCodeAt(i);
+function base64ToBytes(b64: string): Uint8Array | null {
+  try {
+    const binary = atob(b64);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
   }
-  return out;
 }
 
-const MOBILE_KEYS: ReadonlyArray<{ label: string; seq: string }> = [
-  { label: 'Esc', seq: '\x1b' },
-  { label: 'Tab', seq: '\t' },
-  { label: 'Ctrl+C', seq: '\x03' },
-  { label: 'Ctrl+D', seq: '\x04' },
-  { label: '↑', seq: '\x1b[A' },
-  { label: '↓', seq: '\x1b[B' },
-  { label: '←', seq: '\x1b[D' },
-  { label: '→', seq: '\x1b[C' },
-  { label: 'Enter', seq: '\r' },
+function resolveXtermTheme(theme: 'dark' | 'light', themePreset: ThemePreset) {
+  if (themePreset === 'monochrome') {
+    return theme === 'light'
+      ? {
+          background: '#f7f7f8',
+          foreground: '#0a0a0a',
+          cursor: '#0a0a0a',
+          selectionBackground: 'rgba(10, 10, 10, 0.14)',
+        }
+      : {
+          background: '#0a0a0a',
+          foreground: '#e4e4e7',
+          cursor: '#fafafa',
+          selectionBackground: 'rgba(250, 250, 250, 0.18)',
+        };
+  }
+  if (theme === 'light') {
+    return themePreset === 'song_zen'
+      ? {
+          background: '#efeee6',
+          foreground: '#1a1a17',
+          cursor: '#3a6661',
+          selectionBackground: 'rgba(58, 102, 97, 0.20)',
+        }
+      : {
+          background: '#eae2cc',
+          foreground: '#1e1915',
+          cursor: '#b83b2b',
+          selectionBackground: 'rgba(184, 59, 43, 0.20)',
+        };
+  }
+  return {
+    background: '#0b0d12',
+    foreground: '#dcdad5',
+    cursor: '#6e7bf2',
+    selectionBackground: 'rgba(110, 123, 242, 0.28)',
+  };
+}
+
+const MOBILE_KEYS: ReadonlyArray<{ label: string; ariaLabel: string; seq: string }> = [
+  { label: 'Esc', ariaLabel: '发送 Escape 键', seq: '\x1b' },
+  { label: 'Tab', ariaLabel: '发送 Tab 键', seq: '\t' },
+  { label: 'Ctrl+C', ariaLabel: '发送中断信号 Ctrl+C', seq: '\x03' },
+  { label: 'Ctrl+D', ariaLabel: '发送文件结束 Ctrl+D', seq: '\x04' },
+  { label: 'Ctrl+L', ariaLabel: '发送清屏快捷键 Ctrl+L', seq: '\x0c' },
+  { label: '|', ariaLabel: '输入管道符 |', seq: '|' },
+  { label: '/', ariaLabel: '输入斜杠 /', seq: '/' },
+  { label: '↑', ariaLabel: '上方向键', seq: '\x1b[A' },
+  { label: '↓', ariaLabel: '下方向键', seq: '\x1b[B' },
+  { label: '←', ariaLabel: '左方向键', seq: '\x1b[D' },
+  { label: '→', ariaLabel: '右方向键', seq: '\x1b[C' },
+  { label: 'Enter', ariaLabel: '发送回车键', seq: '\r' },
 ];
 
 const QUICK_COMMANDS: ReadonlyArray<{ label: string; cmd: string }> = [
@@ -80,6 +127,8 @@ function safeFit(addon: FitAddon | null, el: HTMLElement | null): boolean {
     return false;
   }
 }
+
+type PtyLifecycleState = 'idle' | 'connecting' | 'open' | 'disconnected' | 'closed';
 
 export function TerminalView({
   ws,
@@ -99,15 +148,21 @@ export function TerminalView({
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const activePtyIdRef = useRef<string | null>(null);
+  const openedHostIdRef = useRef<string | null>(null);
+  const connectTimeoutRef = useRef<number | null>(null);
 
-  const [ptyState, setPtyState] = useState<'idle' | 'open' | 'closed'>('idle');
+  const [ptyState, setPtyState] = useState<PtyLifecycleState>('idle');
+  const [wsConnected, setWsConnected] = useState<boolean>(() => ws?.getSnapshot().connected ?? false);
+  const [lastExitCode, setLastExitCode] = useState<number | null>(null);
   const [openedCwd, setOpenedCwd] = useState<string | null>(null);
-  const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [statusNote, setStatusNote] = useState<{ tone: 'error' | 'amber' | 'green' | 'info'; text: string } | null>(null);
   const [queuedCmd, setQueuedCmd] = useState<string | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
+  const [pendingHostSwitchId, setPendingHostSwitchId] = useState<string | null>(null);
   const isTouch = useIsMobileTouch(860);
   const disconnectConfirm = useConfirmArm(3500);
   const reopenConfirm = useConfirmArm(3500);
+  const copyFeedback = useCopyFeedback(1600);
 
   useBackDismiss(fullscreen, () => setFullscreen(false), 'terminal-fullscreen');
 
@@ -116,59 +171,112 @@ export function TerminalView({
   const targetHostId = targetHost?.id ?? null;
   const resolvedCwd = (cwd && cwd.trim()) || targetHost?.cloneRoot || '';
 
-  // Keep latest ws/host in refs so host metric refreshes NEVER tear down xterm!
+  // Keep latest ws/host/state in refs so host metric refreshes NEVER tear down xterm!
   const wsRef = useRef(ws);
   wsRef.current = ws;
   const targetHostRef = useRef(targetHost);
   targetHostRef.current = targetHost;
+  const ptyStateRef = useRef(ptyState);
+  ptyStateRef.current = ptyState;
+  const themeRef = useRef({ theme, themePreset });
+  themeRef.current = { theme, themePreset };
 
-  const sendInputText = useCallback((text: string) => {
+  const clearConnectTimer = useCallback(() => {
+    if (connectTimeoutRef.current !== null) {
+      window.clearTimeout(connectTimeoutRef.current);
+      connectTimeoutRef.current = null;
+    }
+  }, []);
+
+  const closeCurrentPty = useCallback(
+    (nextState: 'closed' | 'disconnected' = 'closed') => {
+      clearConnectTimer();
+      const ptyId = activePtyIdRef.current;
+      const curWs = wsRef.current;
+      const hostId = openedHostIdRef.current ?? targetHostRef.current?.id ?? null;
+      if (ptyId && curWs && hostId) {
+        curWs.send(
+          createWSFrame('pty.close', {
+            ptyId,
+            hostId,
+          }),
+        );
+      }
+      activePtyIdRef.current = null;
+      openedHostIdRef.current = null;
+      setPtyState(nextState);
+    },
+    [clearConnectTimer],
+  );
+
+  // If external selectedHostId prop changes while PTY is active on another host, close old PTY cleanly
+  useEffect(() => {
+    if (
+      activePtyIdRef.current &&
+      openedHostIdRef.current &&
+      targetHostId &&
+      openedHostIdRef.current !== targetHostId
+    ) {
+      closeCurrentPty('closed');
+      setStatusNote({
+        tone: 'info',
+        text: '已切换目标宿主机，原终端会话已断开，点击「启动终端」在新主机上打开。',
+      });
+    }
+  }, [targetHostId, closeCurrentPty]);
+
+  const sendInputText = useCallback((text: string): boolean => {
     const curWs = wsRef.current;
-    const curHost = targetHostRef.current;
-    if (!curWs || !curHost || !activePtyIdRef.current) return;
+    const hostId = openedHostIdRef.current ?? targetHostRef.current?.id ?? null;
+    if (!curWs || !hostId || !activePtyIdRef.current) {
+      setStatusNote({ tone: 'amber', text: '终端尚未连接，请先点击「启动终端」。' });
+      return false;
+    }
     const bytes = new TextEncoder().encode(text);
-    curWs.send(
+    const ok = curWs.send(
       createWSFrame('pty.input', {
         ptyId: activePtyIdRef.current,
-        hostId: curHost.id,
+        hostId,
         dataBase64: bytesToBase64(bytes),
       }),
     );
-  }, []);
-
-  const closeCurrentPty = useCallback(() => {
-    const ptyId = activePtyIdRef.current;
-    const curWs = wsRef.current;
-    const curHost = targetHostRef.current;
-    if (ptyId && curWs && curHost) {
-      curWs.send(
-        createWSFrame('pty.close', {
-          ptyId,
-          hostId: curHost.id,
-        }),
-      );
+    if (!ok) {
+      setPtyState('disconnected');
+      setStatusNote({
+        tone: 'error',
+        text: '输入未送达：云端实时连接已断开，请等待重连后点击「重开」。',
+      });
     }
-    activePtyIdRef.current = null;
-    setPtyState('closed');
+    return ok;
   }, []);
 
   const openNewPty = useCallback(
     (overrideCwd?: string) => {
       const curWs = wsRef.current;
       const curHost = targetHostRef.current;
-      if (!curWs || !curHost) return;
+      if (!curWs || !curHost) {
+        setStatusNote({ tone: 'error', text: '未检测到可用实时连接或宿主机，无法启动终端。' });
+        return;
+      }
+      if (!curWs.getSnapshot().connected) {
+        setPtyState('disconnected');
+        setStatusNote({ tone: 'error', text: '云端 WebSocket 当前未连接，请等待重连后再启动终端。' });
+        return;
+      }
       if (!curHost.online) {
-        setStatusNote(`主机 ${curHost.name} 当前离线，无法打开远程终端。`);
+        setStatusNote({ tone: 'amber', text: `主机 ${curHost.name} 当前离线，无法打开远程终端。` });
         return;
       }
       if (activePtyIdRef.current) {
-        closeCurrentPty();
+        closeCurrentPty('closed');
       }
 
       const desiredCwd = (overrideCwd ?? resolvedCwd).trim() || undefined;
       const ptyId = `pty_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
       activePtyIdRef.current = ptyId;
-      setPtyState('open');
+      openedHostIdRef.current = curHost.id;
+      setLastExitCode(null);
+      setPtyState('connecting');
       setOpenedCwd(desiredCwd ?? null);
       setStatusNote(null);
 
@@ -180,7 +288,7 @@ export function TerminalView({
         `\x1b[36m[CC-AGENT] Connecting to ${curHost.name} (${curHost.os}/${curHost.arch})${desiredCwd ? ` · ${desiredCwd}` : ''}...\x1b[0m`,
       );
 
-      curWs.send(
+      const sent = curWs.send(
         createWSFrame('pty.open', {
           ptyId,
           hostId: curHost.id,
@@ -189,12 +297,53 @@ export function TerminalView({
           rows,
         }),
       );
+      if (!sent) {
+        activePtyIdRef.current = null;
+        openedHostIdRef.current = null;
+        setPtyState('disconnected');
+        setStatusNote({ tone: 'error', text: '启动终端失败：WebSocket 发送被拒绝，请检查连接后重试。' });
+        return;
+      }
+
+      clearConnectTimer();
+      connectTimeoutRef.current = window.setTimeout(() => {
+        connectTimeoutRef.current = null;
+        if (activePtyIdRef.current === ptyId && ptyStateRef.current === 'connecting') {
+          setStatusNote({
+            tone: 'amber',
+            text: '终端已发起连接但尚未收到 Shell 输出，宿主机可能繁忙或目录不可访问；可稍候或点击「重开」。',
+          });
+        }
+      }, 8_000);
+
       if (isFinePointerDevice()) {
         termRef.current?.focus();
       }
     },
-    [resolvedCwd, closeCurrentPty],
+    [resolvedCwd, closeCurrentPty, clearConnectTimer],
   );
+
+  // Subscribe to WS connection phase so terminal never masquerades as connected after WS drops
+  useEffect(() => {
+    if (!ws) {
+      setWsConnected(false);
+      return;
+    }
+    return ws.onPhaseChange((snap) => {
+      setWsConnected(snap.connected);
+      if (!snap.connected && (ptyStateRef.current === 'open' || ptyStateRef.current === 'connecting')) {
+        clearConnectTimer();
+        activePtyIdRef.current = null;
+        openedHostIdRef.current = null;
+        setPtyState('disconnected');
+        termRef.current?.writeln('\r\n\x1b[31m[CC-AGENT] 连接已中断，请待网络恢复后点击「重开」\x1b[0m');
+        setStatusNote({
+          tone: 'error',
+          text: '与云端实时连接已中断，终端输入暂停；重连后请点击「重新启动」恢复。',
+        });
+      }
+    });
+  }, [ws, clearConnectTimer]);
 
   // Consume pending command sent from chat code blocks: show confirmation bar & auto-open PTY if idle/closed
   const lastConsumedSeqRef = useRef<number>(0);
@@ -204,16 +353,19 @@ export function TerminalView({
     const text = pendingCommand.text.trim();
     if (text) {
       setQueuedCmd(text);
-      if (ptyState !== 'open' && targetHostRef.current?.online && wsRef.current) {
+      if (
+        ptyState !== 'open' &&
+        ptyState !== 'connecting' &&
+        targetHostRef.current?.online &&
+        wsRef.current?.getSnapshot().connected
+      ) {
         openNewPty();
       }
     }
     onConsumePendingCommand?.();
   }, [pendingCommand, ptyState, openNewPty, onConsumePendingCommand]);
 
-  // Initialize xterm cleanly ONLY when theme or selected host ID changes (never on host metrics!)
-  // Defer open() by 1 animation frame so React StrictMode double-mount cancels before xterm's
-  // internal Viewport setTimeout(() => syncScrollArea()) can fire against a disposed RenderService.
+  // Initialize xterm ONCE per mount (never wipe scrollback on theme toggle or host metrics!)
   useEffect(() => {
     let disposed = false;
     let term: Terminal | null = null;
@@ -221,6 +373,7 @@ export function TerminalView({
     let dataDisposable: { dispose(): void } | null = null;
     let resizeObs: ResizeObserver | null = null;
     let fitRafId: number | null = null;
+    let resizeDebounceTimer: number | null = null;
     let onVisualViewportChange: (() => void) | null = null;
 
     const mountRafId = window.requestAnimationFrame(() => {
@@ -233,41 +386,7 @@ export function TerminalView({
         fontSize: 12,
         fontFamily:
           "'Geist Mono', ui-monospace, 'SFMono-Regular', 'SF Mono', 'Cascadia Code', Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei UI', monospace",
-        theme:
-          themePreset === 'monochrome'
-            ? theme === 'light'
-              ? {
-                  background: '#f7f7f8',
-                  foreground: '#0a0a0a',
-                  cursor: '#0a0a0a',
-                  selectionBackground: 'rgba(10, 10, 10, 0.14)',
-                }
-              : {
-                  background: '#0a0a0a',
-                  foreground: '#e4e4e7',
-                  cursor: '#fafafa',
-                  selectionBackground: 'rgba(250, 250, 250, 0.18)',
-                }
-            : theme === 'light'
-              ? themePreset === 'song_zen'
-                ? {
-                    background: '#efeee6',
-                    foreground: '#1a1a17',
-                    cursor: '#3a6661',
-                    selectionBackground: 'rgba(58, 102, 97, 0.20)',
-                  }
-                : {
-                    background: '#eae2cc',
-                    foreground: '#1e1915',
-                    cursor: '#b83b2b',
-                    selectionBackground: 'rgba(184, 59, 43, 0.20)',
-                  }
-              : {
-                  background: '#0b0d12',
-                  foreground: '#dcdad5',
-                  cursor: '#6e7bf2',
-                  selectionBackground: 'rgba(110, 123, 242, 0.28)',
-                },
+        theme: resolveXtermTheme(themeRef.current.theme, themeRef.current.themePreset),
       });
       const nextFit = new FitAddon();
       nextTerm.loadAddon(nextFit);
@@ -281,49 +400,73 @@ export function TerminalView({
 
       dataDisposable = nextTerm.onData((data) => {
         const curWs = wsRef.current;
-        const curHost = targetHostRef.current;
-        if (!curWs || !activePtyIdRef.current || !curHost) return;
+        const hostId = openedHostIdRef.current ?? targetHostRef.current?.id ?? null;
+        if (!curWs || !activePtyIdRef.current || !hostId) {
+          setStatusNote({ tone: 'amber', text: '终端未连接，键入内容未发送，请先启动或重开终端。' });
+          return;
+        }
         const bytes = new TextEncoder().encode(data);
-        curWs.send(
+        const sent = curWs.send(
           createWSFrame('pty.input', {
             ptyId: activePtyIdRef.current,
-            hostId: curHost.id,
+            hostId,
             dataBase64: bytesToBase64(bytes),
           }),
         );
+        if (!sent) {
+          setPtyState('disconnected');
+          setStatusNote({
+            tone: 'error',
+            text: '键入内容未送达：云端连接已断开，请恢复后重开终端。',
+          });
+        }
       });
 
-      const syncFit = () => {
+      const sendResize = () => {
         if (disposed || !safeFit(fitAddon, containerRef.current) || !term) return;
         const curWs = wsRef.current;
-        const curHost = targetHostRef.current;
-        if (curWs && activePtyIdRef.current && curHost) {
+        const hostId = openedHostIdRef.current ?? targetHostRef.current?.id ?? null;
+        if (curWs && activePtyIdRef.current && hostId) {
           curWs.send(
             createWSFrame('pty.resize', {
               ptyId: activePtyIdRef.current,
-              hostId: curHost.id,
-              cols: term.cols,
-              rows: term.rows,
+              hostId,
+              cols: Math.max(20, term.cols),
+              rows: Math.max(6, term.rows),
             }),
           );
         }
       };
 
-      fitRafId = window.requestAnimationFrame(() => syncFit());
-      resizeObs = new ResizeObserver(syncFit);
+      const debouncedSyncFit = () => {
+        if (resizeDebounceTimer !== null) window.clearTimeout(resizeDebounceTimer);
+        resizeDebounceTimer = window.setTimeout(() => {
+          resizeDebounceTimer = null;
+          sendResize();
+        }, 90);
+      };
+
+      fitRafId = window.requestAnimationFrame(() => sendResize());
+      resizeObs = new ResizeObserver(debouncedSyncFit);
       resizeObs.observe(el);
 
       onVisualViewportChange = () => {
-        syncFit();
-        term?.scrollToBottom();
+        const buf = term?.buffer?.active;
+        const nearBottom = !buf || buf.viewportY >= Math.max(0, buf.baseY - 2);
+        debouncedSyncFit();
+        if (nearBottom) {
+          term?.scrollToBottom();
+        }
       };
       window.addEventListener(VISUAL_VIEWPORT_EVENT, onVisualViewportChange);
     });
 
     return () => {
       disposed = true;
+      clearConnectTimer();
       window.cancelAnimationFrame(mountRafId);
       if (fitRafId !== null) window.cancelAnimationFrame(fitRafId);
+      if (resizeDebounceTimer !== null) window.clearTimeout(resizeDebounceTimer);
       if (onVisualViewportChange) {
         window.removeEventListener(VISUAL_VIEWPORT_EVENT, onVisualViewportChange);
       }
@@ -333,8 +476,6 @@ export function TerminalView({
       if (termRef.current === dyingTerm) termRef.current = null;
       if (fitRef.current === fitAddon) fitRef.current = null;
       if (dyingTerm) {
-        // Defer dispose() by one macrotask so xterm's internal Viewport setTimeout(syncScrollArea)
-        // completes before _renderer is torn down.
         window.setTimeout(() => {
           try {
             dyingTerm.dispose();
@@ -344,7 +485,14 @@ export function TerminalView({
         }, 0);
       }
     };
-  }, [theme, themePreset, targetHostId]);
+  }, [clearConnectTimer]);
+
+  // Update xterm colors in-place when theme/preset changes (preserves scrollback & active PTY!)
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.theme = resolveXtermTheme(theme, themePreset);
+    }
+  }, [theme, themePreset]);
 
   useEffect(() => {
     if (!ws) return;
@@ -353,28 +501,45 @@ export function TerminalView({
       const ev = frame.payload as PtyOutputEvent;
       if (ev.ptyId !== activePtyIdRef.current) return;
 
+      clearConnectTimer();
+      if (!ev.closed && ptyStateRef.current === 'connecting') {
+        setPtyState('open');
+        setStatusNote(null);
+      }
+
       if (ev.dataBase64) {
         const bytes = base64ToBytes(ev.dataBase64);
-        termRef.current?.write(bytes);
+        if (bytes) {
+          termRef.current?.write(bytes);
+        }
       }
       if (ev.error) {
         termRef.current?.writeln(`\r\n\x1b[31m[PTY error] ${ev.error}\x1b[0m`);
-        setStatusNote(ev.error);
+        setStatusNote({ tone: 'error', text: ev.error });
       }
       if (ev.closed) {
+        const code = typeof ev.exitCode === 'number' ? ev.exitCode : null;
+        setLastExitCode(code);
         termRef.current?.writeln(
-          `\r\n\x1b[33m[PTY closed${ev.exitCode !== undefined ? ` exit=${ev.exitCode}` : ''}]\x1b[0m`,
+          `\r\n\x1b[33m[PTY closed${code !== null ? ` exit=${code}` : ''}]\x1b[0m`,
         );
         activePtyIdRef.current = null;
+        openedHostIdRef.current = null;
         setPtyState('closed');
+        if (!ev.error) {
+          setStatusNote({
+            tone: code && code !== 0 ? 'error' : 'info',
+            text: code !== null ? `远程终端进程已退出（exit code ${code}）` : '远程终端会话已关闭',
+          });
+        }
       }
     });
-  }, [ws]);
+  }, [ws, clearConnectTimer]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape' && fullscreen) {
-        // Don't hijack Escape while typing inside Vim/TUI in xterm; Shift+Esc or button exits fullscreen
         const active = document.activeElement instanceof Element ? document.activeElement : null;
         if (active?.closest('.xterm') && !e.shiftKey) return;
         e.preventDefault();
@@ -386,17 +551,18 @@ export function TerminalView({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [fullscreen]);
 
+  const isPtyUsable = ptyState === 'open' || ptyState === 'connecting';
   const cwdDrifted = Boolean(
-    ptyState === 'open' && resolvedCwd && openedCwd && resolvedCwd !== openedCwd,
+    isPtyUsable && resolvedCwd && openedCwd && resolvedCwd !== openedCwd,
   );
 
   const handleRunQuickCmd = (cmd: string) => {
-    if (ptyState === 'open' && activePtyIdRef.current) {
+    if (isPtyUsable && activePtyIdRef.current) {
       sendInputText(`${cmd}\r`);
       if (isFinePointerDevice()) termRef.current?.focus();
     } else {
       setQueuedCmd(cmd);
-      if (targetHost?.online && ws) {
+      if (targetHost?.online && wsConnected) {
         openNewPty();
       }
     }
@@ -417,6 +583,71 @@ export function TerminalView({
     }
     return collected.reverse().join('\n').trim();
   }
+
+  async function handleCopyTerminalOutput() {
+    const text = termRef.current?.getSelection()?.trim() || extractRecentTerminalText(24);
+    if (!text) {
+      setStatusNote({ tone: 'info', text: '当前终端暂无可复制的输出内容。' });
+      return;
+    }
+    const ok = await copyFeedback.copy(text);
+    if (!ok) {
+      setStatusNote({ tone: 'amber', text: '剪贴板写入失败，请手动选中终端文本复制。' });
+    }
+  }
+
+  async function handlePasteFromClipboard() {
+    if (!isPtyUsable) return;
+    try {
+      const text = await navigator.clipboard?.readText?.();
+      if (text) {
+        sendInputText(text);
+      } else {
+        setStatusNote({ tone: 'info', text: '剪贴板为空，无可粘贴文本。' });
+      }
+    } catch {
+      setStatusNote({ tone: 'amber', text: '浏览器未授予剪贴板读取权限，请直接长按终端区粘贴。' });
+    }
+  }
+
+  const startDisabledReason = !targetHost
+    ? '请先配对至少一台宿主机'
+    : !wsConnected
+      ? '云端实时连接未就绪，请等待重连'
+      : !targetHost.online
+        ? `宿主机 ${targetHost.name} 当前离线`
+        : undefined;
+
+  const badgeTone =
+    ptyState === 'open'
+      ? 'green'
+      : ptyState === 'connecting'
+        ? 'amber'
+        : ptyState === 'disconnected'
+          ? 'red'
+          : 'default';
+
+  const statusDotKind =
+    ptyState === 'open'
+      ? 'online'
+      : ptyState === 'connecting'
+        ? 'amber'
+        : ptyState === 'disconnected'
+          ? 'red'
+          : 'offline';
+
+  const badgeLabel =
+    ptyState === 'open'
+      ? '已连接'
+      : ptyState === 'connecting'
+        ? '连接中…'
+        : ptyState === 'disconnected'
+          ? '连接中断'
+          : ptyState === 'closed'
+            ? lastExitCode !== null
+              ? `已退出 (${lastExitCode})`
+              : '已关闭'
+            : '未连接';
 
   return (
     <div
@@ -454,8 +685,10 @@ export function TerminalView({
             style={{ maxWidth: 165 }}
             value={targetHost?.id ?? ''}
             onChange={(nextHostId) => {
-              if (nextHostId !== targetHost?.id && ptyState === 'open') {
-                closeCurrentPty();
+              if (nextHostId === targetHost?.id) return;
+              if (isPtyUsable) {
+                setPendingHostSwitchId(nextHostId);
+                return;
               }
               onSelectHost(nextHostId);
             }}
@@ -466,43 +699,85 @@ export function TerminalView({
               label: `${h.name} (${h.os})`,
             }))}
           />
-          <Badge tone={ptyState === 'open' ? 'green' : 'default'}>
-            <StatusDot status={ptyState === 'open' ? 'online' : 'offline'} />
-            {ptyState === 'open' ? '已连接' : '未连接'}
+          <Badge tone={badgeTone}>
+            <StatusDot status={statusDotKind} />
+            {badgeLabel}
           </Badge>
         </div>
 
         <div className="v3-terminal-header-right">
-          <Button
-            type="button"
-            variant={ptyState === 'open' ? 'ghost' : 'primary'}
-            size="sm"
-            disabled={!targetHost || !targetHost.online}
-            onClick={() => {
-              if (ptyState === 'open') {
-                reopenConfirm.trigger(() => openNewPty());
-              } else {
-                openNewPty();
-              }
-            }}
-          >
-            {ptyState === 'open' ? (reopenConfirm.armed ? '确认重开？' : '重开') : '启动终端'}
-          </Button>
-          {ptyState === 'open' && (
+          <DisabledHint disabled={Boolean(startDisabledReason)} reason={startDisabledReason}>
+            <Button
+              type="button"
+              variant={isPtyUsable ? 'ghost' : 'primary'}
+              size="sm"
+              disabled={Boolean(startDisabledReason)}
+              onClick={() => {
+                if (isPtyUsable) {
+                  reopenConfirm.trigger(() => openNewPty());
+                } else {
+                  openNewPty();
+                }
+              }}
+            >
+              {isPtyUsable
+                ? reopenConfirm.armed
+                  ? '确认重开？'
+                  : '重开'
+                : ptyState === 'closed' || ptyState === 'disconnected'
+                  ? '重新启动'
+                  : '启动终端'}
+            </Button>
+          </DisabledHint>
+          {isPtyUsable && (
             <Button
               type="button"
               variant="danger"
               size="sm"
-              onClick={() => disconnectConfirm.trigger(closeCurrentPty)}
+              onClick={() => disconnectConfirm.trigger(() => closeCurrentPty('closed'))}
             >
               {disconnectConfirm.armed ? '确认断开？' : '断开'}
             </Button>
           )}
-          <Button type="button" size="sm" variant="ghost" onClick={() => setFullscreen((v) => !v)}>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            data-tip={fullscreen ? '退出全屏（在终端内按 Shift+Esc）' : '全屏终端'}
+            onClick={() => setFullscreen((v) => !v)}
+          >
             {fullscreen ? '退出全屏' : '全屏'}
           </Button>
         </div>
       </div>
+
+      {pendingHostSwitchId && (
+        <Banner
+          tone="amber"
+          action={
+            <div style={{ display: 'inline-flex', gap: 6 }}>
+              <Button
+                type="button"
+                size="sm"
+                variant="danger"
+                onClick={() => {
+                  const target = pendingHostSwitchId;
+                  setPendingHostSwitchId(null);
+                  closeCurrentPty('closed');
+                  onSelectHost(target);
+                }}
+              >
+                断开并切换
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={() => setPendingHostSwitchId(null)}>
+                取消
+              </Button>
+            </div>
+          }
+        >
+          当前终端正在运行，切换宿主机将断开当前 PTY 会话，是否继续？
+        </Banner>
+      )}
 
       {/* Exact Worktree / Repository CWD indicator */}
       <div className="v3-terminal-cwd-bar">
@@ -511,11 +786,24 @@ export function TerminalView({
           {cwdLabel ? `${cwdLabel} · ` : ''}
           {openedCwd || resolvedCwd || '宿主机默认目录'}
         </span>
+        <button
+          type="button"
+          className="cc-mini-btn"
+          aria-label="复制终端输出"
+          onClick={() => void handleCopyTerminalOutput()}
+        >
+          <CopyIcon size={11} />{' '}
+          {copyFeedback.state === 'ok'
+            ? '已复制'
+            : copyFeedback.state === 'fail'
+              ? '复制失败'
+              : '复制'}
+        </button>
         {onQuoteSelection && (
           <button
             type="button"
             className="cc-mini-btn"
-            title={
+            data-tip={
               isTouch
                 ? '将终端最近一屏输出作为引用 Chip 插入对话框'
                 : '将终端内鼠标选中的输出作为引用 Chip 插入对话框'
@@ -524,15 +812,17 @@ export function TerminalView({
               const sel = termRef.current?.getSelection()?.trim();
               if (sel) {
                 onQuoteSelection(sel);
+                setStatusNote({ tone: 'green', text: '已将选中终端输出引用到输入框。' });
               } else if (isTouch) {
                 const recent = extractRecentTerminalText(24);
                 if (recent) {
                   onQuoteSelection(recent);
+                  setStatusNote({ tone: 'green', text: '已将终端最近输出引用到输入框。' });
                 } else {
-                  setStatusNote('当前终端暂无可引用的输出内容。');
+                  setStatusNote({ tone: 'info', text: '当前终端暂无可引用的输出内容。' });
                 }
               } else {
-                setStatusNote('请先在终端内拖拽选中一段输出文本，再点击引用。');
+                setStatusNote({ tone: 'info', text: '请先在终端内拖拽选中一段输出文本，再点击引用。' });
               }
             }}
           >
@@ -564,27 +854,34 @@ export function TerminalView({
             $ {queuedCmd}
           </code>
           <div className="v3-terminal-cmd-actions">
-            <Button
-              type="button"
-              size="sm"
-              variant="primary"
-              disabled={ptyState !== 'open'}
-              onClick={() => {
-                sendInputText(`${queuedCmd}\r`);
-                setQueuedCmd(null);
-                if (isFinePointerDevice()) termRef.current?.focus();
-              }}
+            <DisabledHint
+              disabled={!isPtyUsable}
+              reason={startDisabledReason ?? '终端尚未启动，请先点击「启动终端」'}
             >
-              <PlayIcon size={11} /> 立即执行 ⏎
-            </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="primary"
+                disabled={!isPtyUsable}
+                onClick={() => {
+                  if (sendInputText(`${queuedCmd}\r`)) {
+                    setQueuedCmd(null);
+                    if (isFinePointerDevice()) termRef.current?.focus();
+                  }
+                }}
+              >
+                <PlayIcon size={11} /> 立即执行 ⏎
+              </Button>
+            </DisabledHint>
             <Button
               type="button"
               size="sm"
-              disabled={ptyState !== 'open'}
+              disabled={!isPtyUsable}
               onClick={() => {
-                sendInputText(queuedCmd);
-                setQueuedCmd(null);
-                if (isFinePointerDevice()) termRef.current?.focus();
+                if (sendInputText(queuedCmd)) {
+                  setQueuedCmd(null);
+                  if (isFinePointerDevice()) termRef.current?.focus();
+                }
               }}
             >
               仅填入
@@ -596,22 +893,27 @@ export function TerminalView({
         </div>
       )}
 
-      {statusNote && <Banner tone="amber">{statusNote}</Banner>}
+      {statusNote && (
+        <Banner
+          tone={statusNote.tone}
+          onDismiss={() => setStatusNote(null)}
+          action={
+            (ptyState === 'closed' || ptyState === 'disconnected') && !startDisabledReason ? (
+              <Button type="button" size="sm" onClick={() => openNewPty()}>
+                重新启动
+              </Button>
+            ) : undefined
+          }
+        >
+          {statusNote.text}
+        </Banner>
+      )}
 
       <div
         ref={containerRef}
         className="v3-terminal-stage"
         style={{
-          background:
-            themePreset === 'monochrome'
-              ? theme === 'light'
-                ? '#f7f7f8'
-                : '#0a0a0a'
-              : theme === 'light'
-                ? themePreset === 'song_zen'
-                  ? '#efeee6'
-                  : '#eae2cc'
-                : '#0b0d12',
+          background: resolveXtermTheme(theme, themePreset).background,
         }}
       />
 
@@ -623,7 +925,7 @@ export function TerminalView({
               key={item.cmd}
               type="button"
               className="v3-terminal-quick-chip mono"
-              disabled={!targetHost?.online}
+              disabled={Boolean(startDisabledReason)}
               onClick={() => handleRunQuickCmd(item.cmd)}
             >
               $ {item.label}
@@ -638,7 +940,8 @@ export function TerminalView({
                 key={k.label}
                 type="button"
                 size="sm"
-                disabled={ptyState !== 'open'}
+                aria-label={k.ariaLabel}
+                disabled={!isPtyUsable}
                 onPointerDown={(e) => e.preventDefault()}
                 onClick={() => {
                   sendInputText(k.seq);
@@ -648,6 +951,17 @@ export function TerminalView({
                 <span className="mono">{k.label}</span>
               </Button>
             ))}
+          {isTouch && (
+            <Button
+              type="button"
+              size="sm"
+              disabled={!isPtyUsable}
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => void handlePasteFromClipboard()}
+            >
+              粘贴
+            </Button>
+          )}
           <Button
             type="button"
             size="sm"

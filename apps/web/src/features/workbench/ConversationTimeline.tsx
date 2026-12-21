@@ -8,6 +8,7 @@ import type {
 } from '@cc-agent/protocol';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
+  AlertCircleIcon,
   BrainIcon,
   CheckIcon,
   ChevronRightIcon,
@@ -40,7 +41,9 @@ import {
   normalizeLiveToolEvent,
 } from '../../lib/modelCatalog';
 import type { CloudWSClient } from '../../lib/ws';
-import { copyTextToClipboard, useIsMobileTouch } from '../../lib/mobileTouch';
+import { useIsMobileTouch } from '../../lib/mobileTouch';
+import { useCopyFeedback } from '../../lib/shortcuts';
+import { formatUiError } from '../../lib/uiError';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
 import { AssistantMessageActions, UserMessageActions } from './timeline/MessageActions';
 import { MessageRail, type MessageRailItem } from './timeline/MessageRail';
@@ -68,6 +71,7 @@ import {
   extractInlineDiffLines,
   formatDayAwareTime,
   formatDurationBetween,
+  MAX_INLINE_DIFF_LINES,
 } from './timeline/timelineFormat';
 import { parseFileLineRef, sortEventsChronologically } from './timeline/timelineModel';
 import {
@@ -1333,11 +1337,15 @@ function ToolStepRow({
 }) {
   const [expanded, setExpanded] = useState(defaultOpen || item.isError);
   const isExpanded = forceExpand || expanded;
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
   const [lazyDetail, setLazyDetail] = useState<LazyEventDetailResponse | null>(null);
   const [lazyErr, setLazyErr] = useState<string | null>(null);
+  const [lazyRetrySeq, setLazyRetrySeq] = useState(0);
   const [showSpinner, setShowSpinner] = useState(false);
   const [liveStreamText, setLiveStreamText] = useState('');
-  const [diffCopied, setDiffCopied] = useState(false);
+  const [liveStreamTruncated, setLiveStreamTruncated] = useState(false);
+  const outputCopy = useCopyFeedback(1500);
+  const cmdCopy = useCopyFeedback(1500);
 
   const meta = item.toolMeta;
   const reasoningDuration =
@@ -1374,7 +1382,7 @@ function ToolStepRow({
         if (!cancelled) setLazyDetail(res);
       })
       .catch((err) => {
-        if (!cancelled) setLazyErr(err instanceof Error ? err.message : '加载完整输出失败');
+        if (!cancelled) setLazyErr(formatUiError(err, '加载完整输出失败'));
       })
       .finally(() => {
         window.clearTimeout(spinTimer);
@@ -1385,14 +1393,22 @@ function ToolStepRow({
       cancelled = true;
       window.clearTimeout(spinTimer);
     };
-  }, [needsLazyFetch, taskId, detailSeq]);
+  }, [needsLazyFetch, taskId, detailSeq, lazyRetrySeq]);
 
-  // Subscribe to 100ms-coalesced side-channel stdout/stderr while expanded & running
+  // Subscribe to 100ms-coalesced side-channel stdout/stderr while expanded & running (capped at 256 KiB tail)
   useEffect(() => {
     if (!isExpanded || !isRunning || !ws || !taskId || !meta?.callId) return;
+    const MAX_LIVE_CHARS = 256 * 1024;
     const unsub = ws.subscribeCommandOutput(taskId, meta.callId, (delta) => {
       if (!delta.chunk) return;
-      setLiveStreamText((prev) => (delta.replay ? delta.chunk : prev + delta.chunk));
+      setLiveStreamText((prev) => {
+        const combined = delta.replay ? delta.chunk : prev + delta.chunk;
+        if (combined.length > MAX_LIVE_CHARS) {
+          setLiveStreamTruncated(true);
+          return combined.slice(combined.length - MAX_LIVE_CHARS);
+        }
+        return combined;
+      });
     });
     return unsub;
   }, [isExpanded, isRunning, ws, taskId, meta?.callId]);
@@ -1459,6 +1475,27 @@ function ToolStepRow({
 
         {isExpanded && displayedOutput && (
           <div className="v3-tool-detail v3-reasoning-detail">
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 4 }}>
+              <button
+                type="button"
+                className={`cc-mini-btn${outputCopy.state === 'ok' ? ' is-ok' : outputCopy.state === 'fail' ? ' is-fail' : ''}`}
+                onClick={() => void outputCopy.copy(displayedOutput)}
+              >
+                {outputCopy.state === 'ok' ? (
+                  <>
+                    <CheckIcon size={11} /> 已复制
+                  </>
+                ) : outputCopy.state === 'fail' ? (
+                  <>
+                    <AlertCircleIcon size={11} /> 复制失败
+                  </>
+                ) : (
+                  <>
+                    <CopyIcon size={11} /> 复制思考
+                  </>
+                )}
+              </button>
+            </div>
             <pre className="v3-tool-pre v3-reasoning-pre">{displayedOutput}</pre>
           </div>
         )}
@@ -1466,7 +1503,11 @@ function ToolStepRow({
     );
   }
 
-  const [summaryExpanded, setSummaryExpanded] = useState(false);
+  const inlineDiffTruncated = Boolean(
+    inlineDiff &&
+      inlineDiff.length >= MAX_INLINE_DIFF_LINES &&
+      displayedOutput.split('\n').length > MAX_INLINE_DIFF_LINES,
+  );
 
   return (
     <div className={`v3-tool-item ${item.isError ? 'is-error' : ''} ${isQuietWait ? 'is-wait' : ''}`}>
@@ -1499,8 +1540,11 @@ function ToolStepRow({
           <span className="v3-tool-size mono">{formatByteSize(meta.outputByteSize)}</span>
         )}
         {item.isError && <span className="v3-tool-err-tag">失败</span>}
-        {hasBody && (
-          <ChevronRightIcon size={12} className={`v3-chev-svg ${isExpanded ? 'open' : ''}`} />
+        {(hasBody || summary.length > 48) && (
+          <ChevronRightIcon
+            size={12}
+            className={`v3-chev-svg ${(hasBody ? isExpanded : summaryExpanded) ? 'open' : ''}`}
+          />
         )}
       </button>
 
@@ -1510,6 +1554,14 @@ function ToolStepRow({
             <div className="v3-tool-meta-row">
               <span className="v3-tool-meta-label">命令</span>
               <code className="v3-tool-meta-code mono">{meta.command}</code>
+              <button
+                type="button"
+                className={`cc-mini-btn${cmdCopy.state === 'ok' ? ' is-ok' : cmdCopy.state === 'fail' ? ' is-fail' : ''}`}
+                style={{ flexShrink: 0 }}
+                onClick={() => void cmdCopy.copy(meta.command!)}
+              >
+                {cmdCopy.state === 'ok' ? '已复制' : cmdCopy.state === 'fail' ? '失败' : '复制'}
+              </button>
             </div>
           )}
           {meta?.filePath && (
@@ -1529,12 +1581,26 @@ function ToolStepRow({
             </div>
           )}
           {showSpinner && (
-            <div className="v3-tool-loading">
+            <div className="v3-tool-loading" role="status">
               <span className="v3-spinner" />
               <span>正在按需加载完整输出…</span>
             </div>
           )}
-          {lazyErr && <div className="v3-tool-err-inline">{lazyErr}</div>}
+          {lazyErr && (
+            <div className="v3-tool-err-inline" role="alert" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span>{lazyErr}</span>
+              <button
+                type="button"
+                className="cc-mini-btn"
+                onClick={() => {
+                  setLazyErr(null);
+                  setLazyRetrySeq((n) => n + 1);
+                }}
+              >
+                重试加载
+              </button>
+            </div>
+          )}
           {inlineDiff && inlineDiff.length > 0 ? (
             <div className="v3-inline-diff">
               <div className="v3-inline-diff-bar">
@@ -1547,18 +1613,16 @@ function ToolStepRow({
                 </span>
                 <button
                   type="button"
-                  className="cc-mini-btn"
-                  onClick={async () => {
-                    const ok = await copyTextToClipboard(displayedOutput);
-                    if (ok) {
-                      setDiffCopied(true);
-                      window.setTimeout(() => setDiffCopied(false), 1400);
-                    }
-                  }}
+                  className={`cc-mini-btn${outputCopy.state === 'ok' ? ' is-ok' : outputCopy.state === 'fail' ? ' is-fail' : ''}`}
+                  onClick={() => void outputCopy.copy(displayedOutput)}
                 >
-                  {diffCopied ? (
+                  {outputCopy.state === 'ok' ? (
                     <>
                       <CheckIcon size={11} /> 已复制
+                    </>
+                  ) : outputCopy.state === 'fail' ? (
+                    <>
+                      <AlertCircleIcon size={11} /> 复制失败
                     </>
                   ) : (
                     <>
@@ -1574,9 +1638,44 @@ function ToolStepRow({
                   </div>
                 ))}
               </div>
+              {inlineDiffTruncated && (
+                <div className="v3-tool-cap-note mono">
+                  仅显示前 {MAX_INLINE_DIFF_LINES} 行变更，点击上方「复制 Diff」或右侧 Diff 面板查看完整内容
+                </div>
+              )}
             </div>
           ) : (
-            displayedOutput && <pre className="v3-tool-pre mono">{displayedOutput}</pre>
+            displayedOutput && (
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 4 }}>
+                  <button
+                    type="button"
+                    className={`cc-mini-btn${outputCopy.state === 'ok' ? ' is-ok' : outputCopy.state === 'fail' ? ' is-fail' : ''}`}
+                    onClick={() => void outputCopy.copy(displayedOutput)}
+                  >
+                    {outputCopy.state === 'ok' ? (
+                      <>
+                        <CheckIcon size={11} /> 已复制
+                      </>
+                    ) : outputCopy.state === 'fail' ? (
+                      <>
+                        <AlertCircleIcon size={11} /> 复制失败
+                      </>
+                    ) : (
+                      <>
+                        <CopyIcon size={11} /> 复制输出
+                      </>
+                    )}
+                  </button>
+                </div>
+                <pre className="v3-tool-pre mono">{displayedOutput}</pre>
+              </div>
+            )
+          )}
+          {liveStreamTruncated && !lazyDetail && (
+            <div className="v3-tool-cap-note mono">
+              实时输出超过 256 KiB，已自动保留最新末尾日志
+            </div>
           )}
           {lazyDetail?.truncatedToCap && (
             <div className="v3-tool-cap-note mono">
@@ -1881,7 +1980,11 @@ function CollapsibleUserBody({
               setExpanded((v) => !v);
             }}
           >
-            {expanded ? '收起' : `展开全文 (${lineCount} 行)`}
+            {expanded
+              ? '收起'
+              : lineCount <= 2
+                ? `展开全文 (${text.length} 字)`
+                : `展开全文 (${lineCount} 行)`}
           </button>
         </div>
       )}
@@ -1980,12 +2083,24 @@ function CrossSessionBanner({
   const deployed = disp?.deployed === true;
   const prUrl = typeof disp?.url === 'string' ? disp.url : null;
 
+  const DISPOSAL_POLICY_LABELS: Record<string, string> = {
+    merge_push_deploy: '合并并推送部署',
+    merge_and_push: '合并并推送',
+    merge: '仅合并分支',
+    commit: '仅提交变更',
+    create_pr: '发起 PR',
+    require_human_approval: '需人工审批',
+    report_only: '仅回报验收',
+  };
+
   return (
     <div className={`v3-cross-session-banner kind-${meta.kind}`}>
       <div className="v3-cross-session-banner-main">
         <span className="v3-cross-session-kind">{kindTitle}</span>
         {meta.disposalPolicy && (
-          <span className="v3-cross-session-pill mono">{meta.disposalPolicy}</span>
+          <span className="v3-cross-session-pill" title={meta.disposalPolicy}>
+            {DISPOSAL_POLICY_LABELS[meta.disposalPolicy] ?? meta.disposalPolicy}
+          </span>
         )}
         {mergedHead && <span className="v3-cross-session-pill mono">merged {mergedHead}</span>}
         {pushed && <span className="v3-cross-session-pill">已推送远端</span>}
@@ -1995,6 +2110,7 @@ function CrossSessionBanner({
             href={prUrl}
             target="_blank"
             rel="noreferrer"
+            title={prUrl}
             className="v3-cross-session-pill mono"
           >
             PR ↗
@@ -2005,6 +2121,7 @@ function CrossSessionBanner({
         <button
           type="button"
           className="v3-handoff-peer-link"
+          title={peerTitle ?? undefined}
           onClick={() => onSelectThread(peerTaskId)}
         >
           <span>跳转至「{peerTitle}」→</span>
@@ -2370,6 +2487,17 @@ export function ConversationTimeline({
     };
   }, [scrollRef, onLoadMoreHistory, hasMoreHistory, loadingMoreHistory, triggerLoadMore]);
 
+  const [jumpMissNotice, setJumpMissNotice] = useState<string | null>(null);
+  const [brokenImgKeys, setBrokenImgKeys] = useState<Record<string, boolean>>({});
+  const jumpMissTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (jumpMissTimerRef.current !== null) window.clearTimeout(jumpMissTimerRef.current);
+    },
+    [],
+  );
+
   const handleJumpInternal = useCallback(
     (blockId: string) => {
       if (onJumpToBlock) {
@@ -2379,7 +2507,16 @@ export function ConversationTimeline({
       const root = scrollRef.current;
       if (!root) return;
       const target = root.querySelector<HTMLElement>(`[data-block-id="${CSS.escape(blockId)}"]`);
-      if (!target) return;
+      if (!target) {
+        setJumpMissNotice('目标消息不在当前已加载历史中，请先向上加载更早消息');
+        if (jumpMissTimerRef.current !== null) window.clearTimeout(jumpMissTimerRef.current);
+        jumpMissTimerRef.current = window.setTimeout(() => {
+          setJumpMissNotice(null);
+          jumpMissTimerRef.current = null;
+        }, 3200);
+        return;
+      }
+      setJumpMissNotice(null);
       target.scrollIntoView({ block: 'center', behavior: 'smooth' });
       target.classList.add('v3-block-flash');
       window.setTimeout(() => target.classList.remove('v3-block-flash'), 1800);
@@ -2490,7 +2627,7 @@ export function ConversationTimeline({
                 <span>正在加载更早的历史消息…</span>
               </div>
             ) : historyError ? (
-              <div className="v3-history-bar is-error">
+              <div className="v3-history-bar is-error" role="alert">
                 <span>{historyError}</span>
                 {onLoadMoreHistory && (
                   <button
@@ -2522,10 +2659,25 @@ export function ConversationTimeline({
               </div>
             ) : null)}
 
+          {jumpMissNotice && (
+            <div className="v3-history-bar is-muted" role="status" aria-live="polite">
+              <span>{jumpMissNotice}</span>
+            </div>
+          )}
+
           {loading && visibleBlocks.length === 0 ? (
-            <div className="cc-feed-empty">{loadingText}</div>
+            <div className="cc-feed-empty" role="status" aria-live="polite" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 8, width: '100%' }}>
+              <span className="cc-btn-spinner" aria-hidden="true" />
+              <span>{loadingText}</span>
+            </div>
           ) : visibleBlocks.length === 0 ? (
-            <div className="cc-feed-empty">{emptyText}</div>
+            blocks.length > 0 ? (
+              <div className="cc-feed-empty" role="status">
+                <span>当前视图筛选隐藏了 {blocks.length} 条记录，可在顶部切换至「全部」查看。</span>
+              </div>
+            ) : (
+              <div className="cc-feed-empty">{emptyText}</div>
+            )
           ) : (
             visibleBlocks.map((block, blockIdx) => {
               const showUnreadMarker = !isFollowing && firstUnreadBlockId === block.id;
@@ -2606,6 +2758,11 @@ export function ConversationTimeline({
                       <QuestionCard
                         questions={apQuestions}
                         interactive={ap.status === 'pending' && Boolean(onDecideApproval)}
+                        resolvedStatus={
+                          ap.status === 'pending' && !onDecideApproval
+                            ? 'readonly_pending'
+                            : ap.status
+                        }
                         stepped={apQuestions.length > 1}
                         resolvedNote={ap.decisionNote}
                         forceExpand={findOpen}
@@ -2631,7 +2788,13 @@ export function ConversationTimeline({
                 if (ap.status === 'pending') {
                   return (
                     <div data-block-id={block.id}>
-                      {onDecideApproval && <ApprovalCard approval={ap} onDecide={onDecideApproval} />}
+                      {onDecideApproval ? (
+                        <ApprovalCard approval={ap} onDecide={onDecideApproval} />
+                      ) : (
+                        <div className="cc-banner cc-banner-amber" role="status">
+                          待审批高危操作（只读视图）：{ap.title}
+                        </div>
+                      )}
                     </div>
                   );
                 }
@@ -2669,12 +2832,21 @@ export function ConversationTimeline({
               }
 
               if (block.type === 'plan') {
+                let lastPlanIdx = -1;
+                for (let i = visibleBlocks.length - 1; i >= 0; i -= 1) {
+                  if (visibleBlocks[i]?.type === 'plan') {
+                    lastPlanIdx = i;
+                    break;
+                  }
+                }
+                const isLatestPlan = lastPlanIdx === blockIdx;
                 return (
                   <div data-block-id={block.id}>
                     <ProposedPlanCard
                       blockId={block.id}
                       planMarkdown={block.planMarkdown}
                       isTaskMode={isTaskMode}
+                      isLatestPlan={isLatestPlan}
                       forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
@@ -2721,6 +2893,13 @@ export function ConversationTimeline({
                     <QuestionCard
                       questions={block.questions}
                       interactive={isActiveQuestion}
+                      resolvedStatus={
+                        isActiveQuestion
+                          ? 'pending'
+                          : block.resolvedAnswers && block.resolvedAnswers.length > 0
+                            ? 'allowed'
+                            : 'expired'
+                      }
                       resolvedAnswers={block.resolvedAnswers}
                       disabledReason={
                         isRunning && isActiveQuestion && block.questionDelivery !== 'async'
@@ -2858,13 +3037,25 @@ export function ConversationTimeline({
                         }
                         if (ch.kind === 'thread') {
                           const tid = ch.value || ch.label;
+                          if (!onSelectThread || tid === 'auto') {
+                            return (
+                              <span
+                                key={ch.id}
+                                className="v3-msg-chip"
+                                title={tid === 'auto' ? '自动新建验收会话' : fullTip}
+                              >
+                                <span>◈</span>
+                                <span>{tid === 'auto' ? '自动新建验收会话' : ch.label}</span>
+                              </span>
+                            );
+                          }
                           return (
                             <button
                               key={ch.id}
                               type="button"
                               className="v3-msg-chip clickable"
                               title={`跳转到会话：${fullTip}`}
-                              onClick={() => onSelectThread?.(tid)}
+                              onClick={() => onSelectThread(tid)}
                             >
                               <span>◈</span>
                               <span>{ch.label}</span>
@@ -2913,33 +3104,55 @@ export function ConversationTimeline({
                   )}
                   {Array.isArray(block.images) && block.images.length > 0 && (
                     <div className="cc-msg-images">
-                      {block.images.map((img, ii) => (
-                        <button
-                          key={ii}
-                          type="button"
-                          className="cc-msg-img-card"
-                          onClick={() => onZoomImage(img.dataUrl, `历史图片 #${ii + 1}`)}
-                          title="点击放大查看图片"
-                        >
-                          <img src={img.dataUrl} alt={`历史图片 ${ii + 1}`} />
-                        </button>
-                      ))}
+                      {block.images.map((img, ii) => {
+                        const imgKey = `${block.id}:uimg:${ii}`;
+                        return brokenImgKeys[imgKey] ? (
+                          <div key={ii} className="v3-msg-chip mono" title="历史图片加载失败">
+                            图片加载失败 (#{ii + 1})
+                          </div>
+                        ) : (
+                          <button
+                            key={ii}
+                            type="button"
+                            className="cc-msg-img-card"
+                            onClick={() => onZoomImage(img.dataUrl, `历史图片 #${ii + 1}`)}
+                            title="点击放大查看图片"
+                          >
+                            <img
+                              src={img.dataUrl}
+                              alt={`历史图片 ${ii + 1}`}
+                              onError={() => setBrokenImgKeys((prev) => ({ ...prev, [imgKey]: true }))}
+                            />
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                   {Array.isArray(block.attachments) && block.attachments.length > 0 && (
                     <div className="cc-msg-images">
-                      {block.attachments.map((att, ai) =>
-                        att.dataUrl ? (
-                          <button
-                            key={ai}
-                            type="button"
-                            className="cc-msg-img-card"
-                            onClick={() => onZoomImage(att.dataUrl!, att.name)}
-                            title={`点击放大查看：${att.name || '图片'}`}
-                          >
-                            <img src={att.dataUrl} alt={att.name || 'attachment'} />
-                            <span className="cc-msg-img-name mono">{att.name || 'image'}</span>
-                          </button>
+                      {block.attachments.map((att, ai) => {
+                        const imgKey = `${block.id}:uatt:${ai}`;
+                        return att.dataUrl ? (
+                          brokenImgKeys[imgKey] ? (
+                            <div key={ai} className="v3-msg-chip mono" title={`图片附件加载失败：${att.name || 'image'}`}>
+                              图片损坏：{att.name || 'image'}
+                            </div>
+                          ) : (
+                            <button
+                              key={ai}
+                              type="button"
+                              className="cc-msg-img-card"
+                              onClick={() => onZoomImage(att.dataUrl!, att.name)}
+                              title={`点击放大查看：${att.name || '图片'}`}
+                            >
+                              <img
+                                src={att.dataUrl}
+                                alt={att.name || 'attachment'}
+                                onError={() => setBrokenImgKeys((prev) => ({ ...prev, [imgKey]: true }))}
+                              />
+                              <span className="cc-msg-img-name mono">{att.name || 'image'}</span>
+                            </button>
+                          )
                         ) : typeof att.textContent === 'string' ? (
                           <button
                             key={ai}
@@ -2958,11 +3171,16 @@ export function ConversationTimeline({
                             <span>{att.name || 'file'}</span>
                           </button>
                         ) : (
-                          <Badge key={ai} tone="blue">
-                            <PaperclipIcon size={11} /> {att.name || 'file'}
-                          </Badge>
-                        ),
-                      )}
+                          <span
+                            key={ai}
+                            title={`二进制或体积超限附件「${att.name || 'file'}」，暂不支持在线预览`}
+                          >
+                            <Badge tone="blue">
+                              <PaperclipIcon size={11} /> {att.name || 'file'}
+                            </Badge>
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
                     </article>
@@ -3027,17 +3245,28 @@ export function ConversationTimeline({
                   )}
                   {Array.isArray(block.images) && block.images.length > 0 && (
                     <div className="cc-msg-images">
-                      {block.images.map((img, ii) => (
-                        <button
-                          key={ii}
-                          type="button"
-                          className="cc-msg-img-card"
-                          onClick={() => onZoomImage(img.dataUrl, `历史图片 #${ii + 1}`)}
-                          title="点击放大查看图片"
-                        >
-                          <img src={img.dataUrl} alt={`历史图片 ${ii + 1}`} />
-                        </button>
-                      ))}
+                      {block.images.map((img, ii) => {
+                        const imgKey = `${block.id}:aimg:${ii}`;
+                        return brokenImgKeys[imgKey] ? (
+                          <div key={ii} className="v3-msg-chip mono" title="图片加载失败">
+                            图片加载失败 (#{ii + 1})
+                          </div>
+                        ) : (
+                          <button
+                            key={ii}
+                            type="button"
+                            className="cc-msg-img-card"
+                            onClick={() => onZoomImage(img.dataUrl, `历史图片 #${ii + 1}`)}
+                            title="点击放大查看图片"
+                          >
+                            <img
+                              src={img.dataUrl}
+                              alt={`历史图片 ${ii + 1}`}
+                              onError={() => setBrokenImgKeys((prev) => ({ ...prev, [imgKey]: true }))}
+                            />
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                   {!isCommentary && !isStreamingTail && (
@@ -3124,7 +3353,11 @@ export function ConversationTimeline({
           onClick={jumpToBottom}
           aria-label="回到底部最新消息"
         >
-          {unreadCount > 0 ? `↓ ${unreadCount} 条新消息` : '↓ 回到底部'}
+          {unreadCount > 0
+            ? `↓ ${unreadCount} 条新消息`
+            : isRunning
+              ? '↓ 正在输出 · 回到底部'
+              : '↓ 回到底部'}
         </button>
       )}
     </div>

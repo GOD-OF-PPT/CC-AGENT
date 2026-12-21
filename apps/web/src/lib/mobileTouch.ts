@@ -76,14 +76,16 @@ export function useVisualViewport(): void {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
     const root = document.documentElement;
     let rafId = 0;
+    let focusOutTimer: number | null = null;
 
     const apply = () => {
       rafId = 0;
       const vv = window.visualViewport;
       const layoutH = window.innerHeight || root.clientHeight || 0;
-      const vvh = vv ? Math.max(200, Math.round(vv.height)) : layoutH;
+      const isPinchZoomed = Boolean(vv && typeof vv.scale === 'number' && Math.abs(vv.scale - 1) > 0.05);
+      const vvh = vv && !isPinchZoomed ? Math.max(200, Math.round(vv.height)) : layoutH;
       const offsetTop = vv ? Math.max(0, vv.offsetTop) : 0;
-      const rawKb = vv ? Math.round(layoutH - vv.height - offsetTop) : 0;
+      const rawKb = vv && !isPinchZoomed ? Math.round(layoutH - vv.height - offsetTop) : 0;
       const kbInset = rawKb > 60 ? rawKb : 0;
 
       if (vvh > 0) {
@@ -109,7 +111,9 @@ export function useVisualViewport(): void {
 
     // Recover stray iOS Safari scroll offset after virtual keyboard closes
     const onFocusOut = () => {
-      window.setTimeout(() => {
+      if (focusOutTimer !== null) window.clearTimeout(focusOutTimer);
+      focusOutTimer = window.setTimeout(() => {
+        focusOutTimer = null;
         const active = document.activeElement;
         const stillInput =
           active instanceof HTMLElement &&
@@ -133,6 +137,7 @@ export function useVisualViewport(): void {
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (focusOutTimer !== null) window.clearTimeout(focusOutTimer);
       window.removeEventListener('resize', schedule);
       window.removeEventListener('orientationchange', schedule);
       window.removeEventListener('focusout', onFocusOut);
@@ -156,6 +161,7 @@ let sentinelPushed = false;
 let sentinelDepth = 0;
 let suppressNextSentinelPop = false;
 let sentinelCleanupTimer: number | null = null;
+let sentinelCleanupToken = 0;
 let popListenerAttached = false;
 
 function hasSentinelState(): boolean {
@@ -196,6 +202,7 @@ function pushBackSentinel(): void {
 }
 
 function cancelPendingSentinelCleanup(): void {
+  sentinelCleanupToken += 1;
   if (sentinelCleanupTimer !== null) {
     clearTimeout(sentinelCleanupTimer);
     sentinelCleanupTimer = null;
@@ -205,9 +212,10 @@ function cancelPendingSentinelCleanup(): void {
 function scheduleSentinelCleanup(): void {
   if (typeof window === 'undefined') return;
   cancelPendingSentinelCleanup();
+  const token = sentinelCleanupToken;
   sentinelCleanupTimer = window.setTimeout(() => {
     sentinelCleanupTimer = null;
-    if (backDismissStack.length > 0) return;
+    if (token !== sentinelCleanupToken || backDismissStack.length > 0) return;
     if (sentinelDepth > 0 && sentinelPushed && hasSentinelState()) {
       sentinelPushed = false;
       sentinelDepth = Math.max(0, sentinelDepth - 1);
@@ -345,7 +353,11 @@ function findMatchingContainers(
 function isEditableTouchTarget(target: Node | null): boolean {
   const el = target instanceof Element ? target : target?.parentElement;
   if (!el) return false;
-  return Boolean(el.closest('input, textarea, select, [contenteditable="true"]'));
+  return Boolean(
+    el.closest(
+      'input, textarea, select, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]',
+    ),
+  );
 }
 
 function canScrollVerticallyInDirection(el: HTMLElement, dy: number): boolean {
@@ -378,7 +390,6 @@ export function attachTouchScrollGuard(
   };
 
   const onTouchMove = (e: TouchEvent) => {
-    e.stopPropagation();
     if (e.touches.length !== 1) return;
     const t = e.touches[0];
     if (!t) return;
@@ -393,6 +404,8 @@ export function attachTouchScrollGuard(
     if (isEditableTouchTarget(target)) {
       return;
     }
+
+    e.stopPropagation();
 
     const horizHits = findMatchingContainers(target, container, options.horizontalScrollSelectors);
     const horiz = horizHits[0] ?? null;

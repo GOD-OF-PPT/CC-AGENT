@@ -1,0 +1,551 @@
+// @vitest-environment jsdom
+import { act, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MermaidBlock } from '../../components/ui/MermaidBlock';
+import { inferToastTone, ToastHost, type ToastItem } from '../../components/ui/ToastHost';
+import { ApiError, tasksApi, type QuotaStateItem, type TaskItem } from '../../lib/api';
+import { formatQuotaCountdown, resolveQuotaDisplay } from '../../lib/quotaDisplay';
+import { formatShortcutForOs } from '../../lib/shortcuts';
+import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
+import { useModalFocus } from '../../lib/useModalFocus';
+import { ApprovalCard, ApprovalSheet, type ApprovalItem } from '../approvals/ApprovalSheet';
+import { KanbanBoardPage } from '../board/KanbanBoardPage';
+import { PlanApprovalPage } from '../plans/PlanApprovalPage';
+import { TaskTimelinePage } from '../timeline/TaskTimelinePage';
+import { parseLeadingShellCommand } from './composer/composerTriggers';
+import { extractContextUsage } from './composer/ContextUsageRing';
+import { QuestionCard } from './timeline/StructuredCards';
+
+const NOW_ISO = '2026-12-20T12:00:00.000Z';
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function makeTask(overrides: Partial<TaskItem> = {}): TaskItem {
+  return {
+    id: 'task_1',
+    hostId: 'h1',
+    projectId: 'p1',
+    parentTaskId: null,
+    role: 'orchestrator',
+    title: '实现边界交互提示优化',
+    description: 'test',
+    harness: 'codex',
+    model: 'gpt-5.4',
+    effort: 'high',
+    mode: 'worktree',
+    worktreePath: '/repo/wt',
+    branchName: 'feat/ux',
+    baseBranch: 'main',
+    permissionLevel: 'auto_in_worktree',
+    status: 'plan_review',
+    queueOrder: 0,
+    queuedOffline: false,
+    createdAt: NOW_ISO,
+    updatedAt: NOW_ISO,
+    ...overrides,
+  };
+}
+
+function makeApproval(overrides: Partial<ApprovalItem> = {}): ApprovalItem {
+  return {
+    id: 'apr_1',
+    taskId: 'task_1',
+    sessionId: 'ses_1',
+    hostId: 'h1',
+    harness: 'codex',
+    category: 'shell',
+    title: '执行高危构建脚本',
+    commandText: 'rm -rf dist && pnpm build',
+    filePath: null,
+    status: 'pending',
+    decisionNote: null,
+    requestedAt: NOW_ISO,
+    resolvedAt: null,
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  document.body.innerHTML = '';
+  delete window.mermaid;
+  vi.restoreAllMocks();
+});
+
+describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
+  it('WS0: formatUiError & formatWebAuthnUiError localize timeouts, network errors, HTTP statuses, and raw backend strings', () => {
+    expect(formatUiError(new ApiError(408, 'Request timed out', undefined, { isTimeout: true }))).toContain('超时');
+    expect(formatUiError(new ApiError(0, 'Failed to fetch', undefined, { isNetwork: true }))).toContain('网络连接中断');
+    expect(formatUiError(new ApiError(404, 'Task not found'))).toBe('未找到该任务，可能已被删除或已归档清理');
+    expect(formatUiError(new ApiError(403, 'Invalid CSRF token'))).toContain('安全校验令牌已失效');
+    expect(formatUiError(new ApiError(503, 'Host offline'))).toContain('离线');
+    expect(formatUiError(new ApiError(429, 'HTTP 429'))).toContain('频繁');
+    expect(formatUiError(new ApiError(502, 'HTTP 502'))).toContain('502');
+    expect(formatUiError(new ApiError(500, '宿主机磁盘空间不足'))).toBe('宿主机磁盘空间不足');
+
+    const cancelledErr = Object.assign(new Error('The operation either timed out or was not allowed'), {
+      name: 'NotAllowedError',
+    });
+    expect(formatWebAuthnUiError(cancelledErr)).toContain('已取消或超时');
+    const secErr = Object.assign(new Error('insecure'), { name: 'SecurityError' });
+    expect(formatWebAuthnUiError(secErr)).toContain('HTTPS');
+  });
+
+  it('WS0: formatShortcutForOs adapts macOS glyphs on non-Apple platforms', () => {
+    const origPlatform = Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform');
+    try {
+      Object.defineProperty(Navigator.prototype, 'platform', {
+        configurable: true,
+        get: () => 'Win32',
+      });
+      expect(formatShortcutForOs('⌘K')).toBe('Ctrl+K');
+      expect(formatShortcutForOs('⌘⇧P')).toBe('Ctrl+Shift+P');
+      expect(formatShortcutForOs('⌘⏎')).toBe('Ctrl+Enter');
+      expect(formatShortcutForOs('⌃J / ⌘⇧J')).toBe('Ctrl+J / Ctrl+Shift+J');
+
+      Object.defineProperty(Navigator.prototype, 'platform', {
+        configurable: true,
+        get: () => 'MacIntel',
+      });
+      expect(formatShortcutForOs('⌘⇧P')).toBe('⌘⇧P');
+    } finally {
+      if (origPlatform) {
+        Object.defineProperty(Navigator.prototype, 'platform', origPlatform);
+      }
+    }
+  });
+
+  it('WS0: ToastHost caps visible stack at 3, sets assertive alert role for errors, and supports dismiss', () => {
+    expect(inferToastTone('保存失败：网络断开')).toBe('error');
+    expect(inferToastTone('当前主机离线，重连后将自动同步')).toBe('warning');
+    expect(inferToastTone('已复制命令')).toBe('success');
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onDismiss = vi.fn();
+    const toasts: ToastItem[] = [
+      { id: 1, message: '第一条提示', tone: 'info', durationMs: 5000, sticky: true },
+      { id: 2, message: '已保存设置', tone: 'success', durationMs: 5000, sticky: true },
+      { id: 3, message: '主机已离线', tone: 'warning', durationMs: 6500, sticky: true },
+      { id: 4, message: '提交失败：参数无效', tone: 'error', durationMs: 8500, sticky: true },
+    ];
+
+    act(() => {
+      root.render(<ToastHost toasts={toasts} onDismiss={onDismiss} />);
+    });
+
+    const rows = Array.from(container.querySelectorAll('.v3-toast'));
+    expect(rows.length).toBe(3); // Capped at latest 3
+    expect(container.textContent).not.toContain('第一条提示');
+
+    const errorRow = rows.find((r) => r.className.includes('tone-error'));
+    expect(errorRow?.getAttribute('role')).toBe('alert');
+    expect(errorRow?.getAttribute('aria-live')).toBe('assertive');
+
+    const successRow = rows.find((r) => r.className.includes('tone-success'));
+    expect(successRow?.getAttribute('role')).toBe('status');
+    expect(successRow?.getAttribute('aria-live')).toBe('polite');
+
+    const closeBtn = errorRow?.querySelector<HTMLButtonElement>('button[aria-label="关闭提示"]');
+    act(() => {
+      closeBtn?.click();
+    });
+    expect(onDismiss).toHaveBeenCalledWith(4);
+
+    act(() => root.unmount());
+  });
+
+  it('WS1: ApprovalCard clears stale note/error across approval IDs and ApprovalSheet blocks Esc while busy', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    let resolveDecide!: () => void;
+    const onDecide = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDecide = resolve;
+        }),
+    );
+    const onDismiss = vi.fn();
+
+    act(() => {
+      root.render(
+        <ApprovalSheet
+          approval={makeApproval({ id: 'apr_1', title: '审批一' })}
+          onDecide={onDecide}
+          onClose={onDismiss}
+        />,
+      );
+    });
+
+    // Click allow to enter busy state
+    const allowBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('允许本次'),
+    );
+    expect(allowBtn).toBeTruthy();
+    act(() => {
+      allowBtn!.click();
+    });
+
+    // Escape while busy must NOT dismiss sheet
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    // Resolve and test ApprovalCard ID isolation
+    await act(async () => {
+      resolveDecide();
+    });
+
+    act(() => {
+      root.render(<ApprovalCard approval={makeApproval({ id: 'apr_A' })} onDecide={vi.fn()} />);
+    });
+    const noteToggle = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('附说明拒绝'),
+    );
+    act(() => {
+      noteToggle?.click();
+    });
+    const input = container.querySelector<HTMLInputElement>('input[placeholder]');
+    expect(input).toBeTruthy();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(input, '临时备注');
+      input!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Switch approval ID without changing key -> note input must reset & hide
+    act(() => {
+      root.render(<ApprovalCard approval={makeApproval({ id: 'apr_B' })} onDecide={vi.fn()} />);
+    });
+    expect(container.querySelector('input[placeholder]')).toBeNull();
+
+    act(() => root.unmount());
+  });
+
+  it('WS1: QuestionCard distinguishes skipped, readonly_pending, expired_unanswered, and real answered receipts', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const qs = [
+      {
+        id: 'q1',
+        header: '密钥',
+        question: '请输入 API Token',
+        options: [],
+        isSecret: true,
+      },
+    ];
+
+    // 1. Expired without answer -> must NOT say 已回答
+    act(() => {
+      root.render(<QuestionCard questions={qs} interactive={false} resolvedStatus="expired" />);
+    });
+    expect(container.textContent).toContain('未作答（已过期）');
+    expect(container.textContent).not.toContain('✓ 已回答');
+
+    // 2. Readonly pending
+    act(() => {
+      root.render(<QuestionCard questions={qs} interactive={false} resolvedStatus="readonly_pending" />);
+    });
+    expect(container.textContent).toContain('待处理（只读）');
+    expect(container.textContent).not.toContain('✓ 已回答');
+
+    // 3. Skipped (denied)
+    act(() => {
+      root.render(<QuestionCard questions={qs} interactive={false} resolvedStatus="denied" />);
+    });
+    expect(container.textContent).toContain('已跳过');
+    expect(container.textContent).not.toContain('✓ 已回答');
+
+    // 4. Real answered receipt masks secret
+    act(() => {
+      root.render(
+        <QuestionCard
+          questions={qs}
+          interactive={false}
+          forceExpand={true}
+          resolvedAnswers={[{ questionItemId: 'q1', question: '请输入 API Token', answer: 'sk-secret-123', isSecret: true }]}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('✓ 已回答');
+    expect(container.textContent).toContain('••••••');
+    expect(container.textContent).not.toContain('sk-secret-123');
+
+    act(() => root.unmount());
+  });
+
+  it('WS1: MermaidBlock offers Retry button on render failure and recovers cleanly', async () => {
+    let attempt = 0;
+    window.mermaid = {
+      initialize: vi.fn(),
+      render: vi.fn(async () => {
+        attempt += 1;
+        if (attempt === 1) throw new Error('Syntax error in diagram');
+        return { svg: '<svg data-testid="ok-svg"><text>OK</text></svg>' };
+      }),
+    };
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MermaidBlock code="graph TD; A-->B;" />);
+      await Promise.resolve();
+    });
+
+    const retryBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('重试渲染'),
+    );
+    expect(retryBtn).toBeTruthy();
+
+    await act(async () => {
+      retryBtn!.click();
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector('[data-testid="ok-svg"]')).toBeTruthy();
+
+    act(() => root.unmount());
+  });
+
+  it('WS2a: parseLeadingShellCommand accepts fullwidth ！ and rejects markdown images / multiline', () => {
+    expect(parseLeadingShellCommand('!git status')).toEqual({ isShellMode: true, command: 'git status' });
+    expect(parseLeadingShellCommand('！pnpm test')).toEqual({ isShellMode: true, command: 'pnpm test' });
+    expect(parseLeadingShellCommand('![diagram](a.png)')).toEqual({ isShellMode: false, command: '' });
+    expect(parseLeadingShellCommand('!line1\nline2')).toEqual({ isShellMode: false, command: '' });
+  });
+
+  it('WS2a: extractContextUsage reports isOverLimit and isEstimatedWindow accurately', () => {
+    const over = extractContextUsage(
+      { tokenUsage: { last: { totalTokens: 300_000 }, modelContextWindow: 272_000 } },
+      'codex',
+    );
+    expect(over).toEqual({
+      usedTokens: 300_000,
+      windowTokens: 272_000,
+      percent: 100,
+      isWarning: true,
+      isOverLimit: true,
+      isEstimatedWindow: false,
+    });
+  });
+
+  it('WS2b: quotaDisplay preserves 即将重置, prevents 99.6% premature exhausted, and never mislabels weekly as 5h', () => {
+    const now = Date.parse('2026-12-20T12:00:00.000Z');
+    expect(formatQuotaCountdown('2026-12-20T12:00:00.000Z', now)).toBe('即将重置');
+    expect(formatQuotaCountdown('2026-12-20T11:59:50.000Z', now)).toBe('即将重置');
+
+    const nearFullQuota: QuotaStateItem = {
+      id: 'q_near',
+      hostId: 'h1',
+      harness: 'codex',
+      modelKey: 'gpt-5.4',
+      status: 'warning',
+      usedPercent: 99.6,
+      resetAt: null,
+      source: 'codex_rpc',
+      detail: {
+        primaryUsedPercent: 99.6,
+        windowDurationMins: 300,
+      },
+      updatedAt: NOW_ISO,
+    };
+    const resolvedNear = resolveQuotaDisplay(nearFullQuota);
+    expect(resolvedNear.usedPct).toBe(99);
+    expect(resolvedNear.remainingPct).toBe(1);
+    expect(resolvedNear.exhausted).toBe(false);
+
+    const weeklyOnlyQuota: QuotaStateItem = {
+      id: 'q_weekly',
+      hostId: 'h1',
+      harness: 'codex',
+      modelKey: 'gpt-5.4',
+      status: 'normal',
+      usedPercent: null,
+      resetAt: null,
+      source: 'codex_rpc',
+      detail: {
+        weeklyPercent: 40,
+        secondaryWindowDurationMins: 10080,
+      },
+      updatedAt: NOW_ISO,
+    };
+    const resolvedWeekly = resolveQuotaDisplay(weeklyOnlyQuota);
+    expect(resolvedWeekly.windowLabel).not.toContain('5h');
+  });
+
+  it('WS2b: PlanApprovalPage shows error StatePanel with retry and blocks circular step dependencies', async () => {
+    const getPlanSpy = vi.spyOn(tasksApi, 'getPlan').mockRejectedValueOnce(new ApiError(500, 'HTTP 500'));
+    const approveSpy = vi.spyOn(tasksApi, 'approvePlan').mockResolvedValue({
+      ok: true,
+      planId: 'plan_1',
+      status: 'approved',
+      dispatchedSubtaskIds: [],
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <PlanApprovalPage
+          task={makeTask()}
+          onOpenSubtask={vi.fn()}
+          onPlanChanged={vi.fn(async () => {})}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain('加载任务计划失败');
+    const retryBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('重试加载'),
+    );
+    expect(retryBtn).toBeTruthy();
+
+    // Retry returns cyclic plan (step 1 -> 2, step 2 -> 1)
+    getPlanSpy.mockResolvedValueOnce({
+      plan: {
+        id: 'plan_1',
+        taskId: 'task_1',
+        status: 'pending_review',
+        feedbackNote: null,
+        steps: [
+          { stepNo: 1, title: 'Step A', role: 'implementer', harness: 'codex', model: 'gpt-5.4', goal: 'A', dependsOn: [2] },
+          { stepNo: 2, title: 'Step B', role: 'reviewer', harness: 'codex', model: 'gpt-5.4', goal: 'B', dependsOn: [1] },
+        ],
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      },
+      subtasks: [],
+    });
+
+    await act(async () => {
+      retryBtn!.click();
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain('循环依赖');
+    const approveBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('确认并派发'),
+    );
+    expect(approveBtn?.disabled).toBe(true);
+    expect(approveSpy).not.toHaveBeenCalled();
+
+    act(() => root.unmount());
+  });
+
+  it('WS2b: TaskTimelinePage exits loading into error StatePanel on fetch failure instead of hanging', async () => {
+    vi.spyOn(tasksApi, 'getTimeline').mockRejectedValueOnce(new ApiError(0, 'Failed to fetch', undefined, { isNetwork: true }));
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<TaskTimelinePage task={makeTask()} onOpenSubtask={vi.fn()} />);
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain('加载任务时间线失败');
+    expect(container.textContent).toContain('重试加载');
+
+    act(() => root.unmount());
+  });
+
+  it('WS2b: KanbanBoardPage keeps default active filter count at 0 and displays read-only subtitle', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <KanbanBoardPage
+          hosts={[]}
+          projects={[]}
+          tasks={[makeTask({ status: 'running' })]}
+          onOpenTask={vi.fn()}
+          onOpenNewTask={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('自动随任务生命周期流转');
+    expect(container.textContent).not.toContain('清除筛选');
+
+    act(() => root.unmount());
+  });
+
+  it('WS0: useModalFocus restores trigger focus on close and honors canClose on Escape', () => {
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      const [canClose, setCanClose] = useState(false);
+      const cardRef = useRef<HTMLDivElement | null>(null);
+      useModalFocus({
+        open,
+        containerRef: cardRef,
+        canClose,
+        onClose: () => setOpen(false),
+      });
+      return (
+        <div>
+          <button type="button" data-testid="trigger" onClick={() => setOpen(true)}>
+            打开
+          </button>
+          <button type="button" data-testid="unlock" onClick={() => setCanClose(true)}>
+            解锁
+          </button>
+          {open && (
+            <div className="v3-modal-backdrop">
+              <div ref={cardRef} className="v3-modal-card" tabIndex={-1}>
+                <button type="button" data-testid="inside">
+                  内部按钮
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<Harness />);
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>('[data-testid="trigger"]')!;
+    act(() => {
+      trigger.focus();
+      trigger.click();
+    });
+    expect(container.querySelector('[data-testid="inside"]')).toBeTruthy();
+
+    // Locked modal ignores Escape
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="inside"]')).toBeTruthy();
+
+    // Unlock and press Escape -> closes and restores focus to trigger
+    const unlock = container.querySelector<HTMLButtonElement>('[data-testid="unlock"]')!;
+    act(() => {
+      unlock.click();
+    });
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="inside"]')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    act(() => root.unmount());
+  });
+});

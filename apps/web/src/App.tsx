@@ -12,8 +12,15 @@ import {
   reconcileHostNotifications,
   type HostNotificationItem,
 } from './components/ui/HostOfflineNotifications';
+import {
+  ToastHost,
+  defaultToastDuration,
+  inferToastTone,
+  type ShowToastOptions,
+  type ToastItem,
+} from './components/ui/ToastHost';
 import { CloseIcon } from './components/ui/icons';
-import { Button } from './components/ui/primitives';
+import { Banner, Button } from './components/ui/primitives';
 import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
 import { AutomationsUsagePage } from './features/automations/AutomationsUsagePage';
 import { LoginPage } from './features/auth/LoginPage';
@@ -46,6 +53,7 @@ import {
   modelsApi,
   projectsApi,
   quotasApi,
+  subscribeAuthExpired,
   tasksApi,
   type AuthUser,
   type ExternalSessionItem,
@@ -69,6 +77,8 @@ import {
   type ThemePreset,
 } from './lib/theme';
 import { WsSupervisor, type WsPhaseSnapshot } from './lib/wsSupervisor';
+import { formatUiError } from './lib/uiError';
+import { useModalFocus } from './lib/useModalFocus';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
@@ -77,13 +87,6 @@ import {
 } from './lib/mobileTouch';
 
 type SecondaryModalView = 'board' | 'automations' | 'workflows' | 'plan' | 'timeline' | 'diff' | null;
-
-interface UndoToastState {
-  id: number;
-  message: string;
-  undo?: () => void;
-  actionLabel?: string;
-}
 
 /**
  * Inherit the currently active non-scratch project when creating a new thread
@@ -211,6 +214,9 @@ export function App() {
   const [selection, setSelection] = useState<WorkbenchSelection>({ kind: 'new', projectId: null });
   const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [authExpiredNotice, setAuthExpiredNotice] = useState(false);
   const [activeApproval, setActiveApproval] = useState<ApprovalItem | null>(null);
 
   // Local fallbacks for not-yet-resumed external threads (pin/settle/visited/snooze/custom title)
@@ -269,8 +275,9 @@ export function App() {
   const [syncing, setSyncing] = useState(false);
 
   useVisualViewport();
-  const [undoToast, setUndoToast] = useState<UndoToastState | null>(null);
-  const undoTimerRef = useRef<number | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastSeqRef = useRef(1);
+  const lastToastRef = useRef<{ message: string; at: number } | null>(null);
 
   const [takeoverConflict, setTakeoverConflict] = useState<{
     ext: ExternalSessionItem;
@@ -327,6 +334,7 @@ export function App() {
 
   const updateSelection = useCallback((next: WorkbenchSelection) => {
     selectedTaskIdRef.current = next.kind === 'task' ? next.id : null;
+    setDetailError(null);
     if (next.kind === 'task') {
       const cached = taskDetailCacheRef.current.get(next.id) ?? null;
       setTaskDetail(cached);
@@ -479,16 +487,51 @@ export function App() {
     }
   }, [user, approvals, unifiedSessions, selection]);
 
-  const showToast = useCallback((message: string, undo?: () => void, actionLabel?: string) => {
-    if (undoTimerRef.current !== null) {
-      window.clearTimeout(undoTimerRef.current);
-    }
-    const id = Date.now();
-    setUndoToast({ id, message, undo, actionLabel });
-    undoTimerRef.current = window.setTimeout(() => {
-      setUndoToast((cur) => (cur?.id === id ? null : cur));
-      undoTimerRef.current = null;
-    }, 5000);
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const showToast = useCallback(
+    (
+      message: string,
+      undoOrOpts?: (() => void) | ShowToastOptions,
+      actionLabel?: string,
+    ) => {
+      const opts: ShowToastOptions =
+        typeof undoOrOpts === 'function'
+          ? { undo: undoOrOpts, actionLabel }
+          : (undoOrOpts ?? {});
+      const now = Date.now();
+      if (
+        !opts.undo &&
+        lastToastRef.current &&
+        lastToastRef.current.message === message &&
+        now - lastToastRef.current.at < 1500
+      ) {
+        return;
+      }
+      lastToastRef.current = { message, at: now };
+      const tone = inferToastTone(message, opts.tone);
+      const id = toastSeqRef.current++;
+      const item: ToastItem = {
+        id,
+        message,
+        tone,
+        undo: opts.undo,
+        actionLabel: opts.actionLabel ?? actionLabel,
+        durationMs: opts.durationMs ?? defaultToastDuration(tone),
+        sticky: opts.sticky,
+      };
+      setToasts((prev) => [...prev.slice(-4), item]);
+    },
+    [],
+  );
+
+  // Global 401 session-expiry notification
+  useEffect(() => {
+    return subscribeAuthExpired(() => {
+      setAuthExpiredNotice(true);
+    });
   }, []);
 
   useEffect(() => {
@@ -602,15 +645,15 @@ export function App() {
       } else if (
         mod &&
         key === 'z' &&
-        undoToast?.undo &&
-        !undoToast.actionLabel &&
-        document.activeElement?.tagName !== 'TEXTAREA' &&
-        document.activeElement?.tagName !== 'INPUT'
+        !inEditable
       ) {
-        e.preventDefault();
-        const fn = undoToast.undo;
-        setUndoToast(null);
-        fn();
+        const latestUndo = [...toasts].reverse().find((t) => t.undo && !t.actionLabel);
+        if (latestUndo?.undo) {
+          e.preventDefault();
+          const fn = latestUndo.undo;
+          dismissToast(latestUndo.id);
+          fn();
+        }
       } else if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
         // Never dismiss underlying modals when a higher-priority overlay (ConfirmModal, ApprovalSheet, Takeover, PR draft, AddProject, NewTask, Fullscreen Terminal) is active
         if (
@@ -632,7 +675,9 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [undoToast, shortcutsHelpOpen, jumpOpen, secondaryView, settingsOpen]);
+  }, [toasts, dismissToast, shortcutsHelpOpen, jumpOpen, secondaryView, settingsOpen]);
+
+  const workspaceHasLoadedRef = useRef(false);
 
   const refreshWorkspace = useCallback(async () => {
     try {
@@ -642,10 +687,13 @@ export function App() {
         tasksApi.list(),
         approvalsApi.list(),
         externalApi.list(),
-        modelsApi.list().catch(() => ({ items: [] as StoredHarnessCatalogItem[] })),
-        quotasApi.get().catch(() => ({ items: [] as QuotaStateItem[], groups: [] })),
-        modelChannelsApi.list().catch(() => ({ items: [] as ModelChannelItem[] })),
+        modelsApi.list().catch(() => null),
+        quotasApi.get().catch(() => null),
+        modelChannelsApi.list().catch(() => null),
       ]);
+      workspaceHasLoadedRef.current = true;
+      setWorkspaceError(null);
+      setAuthExpiredNotice(false);
       const mergedTasks =
         pendingTaskLifecycleRef.current.size > 0
           ? tRes.items.map((t) => {
@@ -665,9 +713,9 @@ export function App() {
       setTasks(mergedTasks);
       setApprovals(aRes.items);
       setExternalSessions(mergedExts);
-      setModelCatalogs(mRes.items);
-      setQuotas(qRes.items);
-      setModelChannels(chRes.items);
+      if (mRes) setModelCatalogs(mRes.items);
+      if (qRes) setQuotas(qRes.items);
+      if (chRes) setModelChannels(chRes.items);
       setSelectedHostId((prev) => {
         if (prev && hRes.items.some((h) => h.id === prev && !h.revokedAt)) return prev;
         return hRes.items.find((h) => h.online && !h.revokedAt)?.id ?? hRes.items[0]?.id ?? null;
@@ -691,8 +739,11 @@ export function App() {
           );
         }
       }
-    } catch {
-      // ignore transient HTTP failure — never tear down healthy WS!
+    } catch (err) {
+      // Never tear down healthy WS on transient HTTP error, but surface initial load failure clearly
+      if (!workspaceHasLoadedRef.current) {
+        setWorkspaceError(formatUiError(err, '工作区初始化数据加载失败，请检查网络后重试'));
+      }
     }
   }, [updateSelection]);
 
@@ -764,9 +815,17 @@ export function App() {
         cacheTaskDetail(merged);
         if (selectedTaskIdRef.current === id) {
           setTaskDetail(merged);
+          setDetailError(null);
         }
-      } catch {
-        // ignore transient HTTP error
+      } catch (err) {
+        if (selectedTaskIdRef.current === id) {
+          const msg = formatUiError(err, '加载会话详情失败，请稍后重试');
+          if (!taskDetailCacheRef.current.has(id)) {
+            setDetailError(msg);
+          } else {
+            showToast(`会话最新状态同步失败：${msg}`, { tone: 'warning' });
+          }
+        }
       } finally {
         if (selectedTaskIdRef.current === id) {
           setDetailLoading(false);
@@ -786,7 +845,7 @@ export function App() {
     })();
     inFlightDetailRef.current = entry;
     return entry.promise;
-  }, [cacheTaskDetail]);
+  }, [cacheTaskDetail, showToast]);
 
   const handlePrependTaskHistory = useCallback(
     (taskId: string, page: TaskHistoryPageResponse) => {
@@ -1225,33 +1284,38 @@ export function App() {
     };
   }, [secondaryView]);
 
+  useModalFocus({
+    open: Boolean(takeoverConflict),
+    containerRef: takeoverCardRef,
+    onClose: () => setTakeoverConflict(null),
+    canClose: !takeoverBusy,
+  });
+
+  useModalFocus({
+    open: Boolean(secondaryView),
+    containerRef: secondaryCardRef,
+    onClose: () => setSecondaryView(null),
+    handleEscape: false,
+  });
+
   useEffect(() => {
     if (!takeoverConflict) return;
     const d1 = takeoverBackdropRef.current ? attachBackdropTouchLock(takeoverBackdropRef.current) : undefined;
     const d2 = takeoverCardRef.current ? attachTouchScrollGuard(takeoverCardRef.current) : undefined;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!takeoverBusy) setTakeoverConflict(null);
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
     return () => {
       d1?.();
       d2?.();
-      window.removeEventListener('keydown', onKey, true);
     };
-  }, [takeoverConflict, takeoverBusy]);
+  }, [takeoverConflict]);
 
   const handleRefreshChannels = useCallback(async () => {
     try {
       const chRes = await modelChannelsApi.list();
       setModelChannels(chRes.items);
-    } catch {
-      // ignore
+    } catch (err) {
+      showToast(`刷新模型渠道列表失败：${formatUiError(err)}`, { tone: 'warning' });
     }
-  }, []);
+  }, [showToast]);
 
   const handleProbeChannelModels = useCallback(
     async (channelId: string) => {
@@ -1328,9 +1392,9 @@ export function App() {
     try {
       await projectsApi.discover();
       await refreshWorkspace();
-      showToast('已同步宿主机项目与本地 CLI 会话');
-    } catch {
-      // ignore
+      showToast('已同步宿主机项目与本地 CLI 会话', { tone: 'success' });
+    } catch (err) {
+      showToast(`同步工作区失败：${formatUiError(err)}`, { tone: 'error' });
     } finally {
       setSyncing(false);
     }
@@ -1346,7 +1410,14 @@ export function App() {
             t.id === item.id ? { ...t, pinnedAt: val ? new Date().toISOString() : null } : t,
           ),
         );
-        void tasksApi.updateLifecycle(item.id, { pinned: val }).catch(() => {});
+        void tasksApi.updateLifecycle(item.id, { pinned: val }).catch((err) => {
+          setTasks((prev) =>
+            prev.map((t) =>
+              t.id === item.id ? { ...t, pinnedAt: val ? null : new Date().toISOString() } : t,
+            ),
+          );
+          showToast(`置顶状态同步失败，已恢复原状态：${formatUiError(err)}`, { tone: 'error' });
+        });
       };
       apply(nextPinned);
       showToast(nextPinned ? `已置顶「${item.title}」` : `已取消置顶「${item.title}」`, () =>
@@ -1482,9 +1553,19 @@ export function App() {
               pendingExtLifecycleRef.current.delete(item.id);
             }
           })
-          .catch(() => {
+          .catch((err) => {
             if (pendingExtLifecycleRef.current.get(item.id) === val) {
               pendingExtLifecycleRef.current.delete(item.id);
+              const rollback: 'active' | 'settled' = val === 'settled' ? 'active' : 'settled';
+              setExternalSessions((prev) =>
+                prev.map((ext) => (ext.id === item.id ? { ...ext, lifecycleState: rollback } : ext)),
+              );
+              setLocalSettledKeys((prev) =>
+                rollback === 'settled'
+                  ? [item.key, ...prev.filter((k) => k !== item.key)]
+                  : prev.filter((k) => k !== item.key),
+              );
+              showToast(`外部会话归档同步失败，已回滚：${formatUiError(err)}`, { tone: 'error' });
             }
           });
       };
@@ -1611,7 +1692,19 @@ export function App() {
                 }
               }),
             ),
-          );
+          ).then((results) => {
+            const failedIds = taskIds.filter((_, idx) => results[idx]?.status === 'rejected');
+            if (failedIds.length > 0) {
+              const failSet = new Set(failedIds);
+              const rollback: 'active' | 'settled' = state === 'settled' ? 'active' : 'settled';
+              setTasks((prev) =>
+                prev.map((t) => (failSet.has(t.id) ? { ...t, lifecycleState: rollback } : t)),
+              );
+              showToast(`批量归档中有 ${failedIds.length}/${taskIds.length} 个托管任务同步失败，已回滚`, {
+                tone: 'error',
+              });
+            }
+          });
         }
         if (extKeys.length > 0) {
           const keySet = new Set(extKeys);
@@ -1642,7 +1735,25 @@ export function App() {
                 }
               }),
             ),
-          );
+          ).then((results) => {
+            const failedExts = extItems.filter((_, idx) => results[idx]?.status === 'rejected');
+            if (failedExts.length > 0) {
+              const failIds = new Set(failedExts.map((x) => x.id));
+              const failKeys = new Set(failedExts.map((x) => x.key));
+              const rollback: 'active' | 'settled' = state === 'settled' ? 'active' : 'settled';
+              setExternalSessions((prev) =>
+                prev.map((ext) => (failIds.has(ext.id) ? { ...ext, lifecycleState: rollback } : ext)),
+              );
+              setLocalSettledKeys((prev) =>
+                rollback === 'settled'
+                  ? [...failKeys, ...prev.filter((k) => !failKeys.has(k))]
+                  : prev.filter((k) => !failKeys.has(k)),
+              );
+              showToast(`批量归档中有 ${failedExts.length}/${extIds.length} 个本地会话同步失败，已回滚`, {
+                tone: 'error',
+              });
+            }
+          });
         }
       };
       apply('settled');
@@ -1851,15 +1962,20 @@ export function App() {
   }
 
   async function handleLogout() {
-    await authApi.logout();
-    setSettingsOpen(false);
-    setSecondaryView(null);
-    setJumpOpen(false);
-    setShortcutsHelpOpen(false);
-    setUser(null);
-    setHosts([]);
-    setTasks([]);
-    hasAutoSelectedRef.current = false;
+    try {
+      await authApi.logout();
+      setSettingsOpen(false);
+      setSecondaryView(null);
+      setJumpOpen(false);
+      setShortcutsHelpOpen(false);
+      setAuthExpiredNotice(false);
+      setUser(null);
+      setHosts([]);
+      setTasks([]);
+      hasAutoSelectedRef.current = false;
+    } catch (err) {
+      showToast(`退出登录失败：${formatUiError(err)}`, { tone: 'error' });
+    }
   }
 
   function openSettingsModal(tab: SettingsModalTab = 'hosts') {
@@ -1943,8 +2059,14 @@ export function App() {
         onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
         onOpenSecondaryView={(v) => setSecondaryView(v)}
         onProbeWs={() => {
-          const ok = wsRef.current?.probeNow();
-          showToast(ok ? '已发起 WS 即刻探活…' : '当前未连接，正在尝试重连');
+          const status = wsRef.current?.probeWithResult() ?? 'disconnected';
+          if (status === 'started') {
+            showToast('已发起 WS 即刻探活…', { tone: 'info' });
+          } else if (status === 'already_probing') {
+            showToast('探活正在进行中，请稍候…', { tone: 'info' });
+          } else {
+            showToast('当前连接未就绪，请点击「重连」或等待自动重连', { tone: 'warning' });
+          }
         }}
         onProbeOrReconnect={() => wsRef.current?.forceReconnect()}
         onJumpToPendingApproval={() => {
@@ -1960,6 +2082,14 @@ export function App() {
           selection={selection}
           detail={taskDetail}
           detailLoading={detailLoading}
+          detailError={detailError}
+          workspaceError={workspaceError}
+          authExpiredNotice={authExpiredNotice}
+          onRelogin={() => {
+            setAuthExpiredNotice(false);
+            setUser(null);
+            hasAutoSelectedRef.current = false;
+          }}
           hosts={hosts}
           projects={projects}
           tasks={tasks}
@@ -2048,8 +2178,14 @@ export function App() {
         themePreset={themePreset}
         onSelectThemePreset={selectThemePreset}
         onProbeWs={() => {
-          const ok = wsRef.current?.probeNow();
-          showToast(ok ? '已发起 WS 即刻探活…' : '当前未连接，正在尝试重连');
+          const status = wsRef.current?.probeWithResult() ?? 'disconnected';
+          if (status === 'started') {
+            showToast('已发起 WS 即刻探活…', { tone: 'info' });
+          } else if (status === 'already_probing') {
+            showToast('探活正在进行中，请稍候…', { tone: 'info' });
+          } else {
+            showToast('当前连接未就绪，请点击「重连」或等待自动重连', { tone: 'warning' });
+          }
         }}
         onForceReconnectWs={() => {
           wsRef.current?.forceReconnect();
@@ -2060,6 +2196,7 @@ export function App() {
         onRefreshChannels={handleRefreshChannels}
         onUserUpdated={setUser}
         onToggleTheme={toggleTheme}
+        onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
         onLogout={handleLogout}
         onToast={showToast}
       />
@@ -2201,6 +2338,23 @@ export function App() {
                     setSecondaryView(null);
                   }}
                 />
+              ) : detailError ? (
+                <div style={{ padding: 20 }}>
+                  <Banner
+                    tone="error"
+                    action={
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => void refreshTaskDetail(selectedTaskId)}
+                      >
+                        重试加载
+                      </Button>
+                    }
+                  >
+                    {detailError}
+                  </Banner>
+                </div>
               ) : (
                 <div style={{ padding: 28, textAlign: 'center', fontSize: 13, color: 'var(--dim)' }}>
                   正在加载任务详情，或当前未选中托管任务会话…
@@ -2397,33 +2551,8 @@ export function App() {
         }}
       />
 
-      {/* 5-second Undo / Action Toast Host */}
-      {undoToast && (
-        <div className="v3-toast-host" role="status" aria-live="polite">
-          <div className="v3-toast">
-            <span>{undoToast.message}</span>
-            {undoToast.undo && (
-              <Button
-                type="button"
-                size="sm"
-                onClick={() => {
-                  const fn = undoToast.undo!;
-                  setUndoToast(null);
-                  fn();
-                }}
-              >
-                {undoToast.actionLabel ? (
-                  undoToast.actionLabel
-                ) : (
-                  <>
-                    撤销 <span className="v3-kbd">⌘Z</span>
-                  </>
-                )}
-              </Button>
-            )}
-          </div>
-        </div>
-      )}
+      {/* Queued Toned Undo / Action Toast Host */}
+      <ToastHost toasts={toasts} onDismiss={dismissToast} />
     </>
   );
 }

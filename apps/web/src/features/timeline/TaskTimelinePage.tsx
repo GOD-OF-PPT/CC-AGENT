@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { tasksApi, type TaskItem, type TaskTimelineResponse } from '../../lib/api';
-import { Badge, Banner, Button, Card, StudioSelect } from '../../components/ui/primitives';
+import { useConfirmArm } from '../../components/ui/ConfirmArm';
+import { RefreshIcon } from '../../components/ui/icons';
+import { Badge, Banner, Button, Card, FieldHint, StatePanel, StudioSelect } from '../../components/ui/primitives';
+import { useCopyFeedback } from '../../lib/shortcuts';
+import { formatUiError } from '../../lib/uiError';
 
 interface TaskTimelinePageProps {
   task: TaskItem;
@@ -16,34 +20,85 @@ const ACTION_LABELS: Record<string, string> = {
   approve_milestone: '确认阶段里程碑',
 };
 
+const TIMELINE_KIND_LABELS: Record<string, string> = {
+  plan: '计划',
+  subtask: '子任务',
+  dispatch: '派发',
+  handoff: '执行器切换',
+  switch: '执行器切换',
+  supervisor: '监督',
+  note: '监督笔记',
+  approval: '审批',
+  milestone: '里程碑',
+  error: '异常',
+  alert: '告警',
+  status: '状态变更',
+};
+
+function formatTimelineTs(ts: string): { short: string; full: string } {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return { short: ts || '—', full: ts || '—' };
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const hhmmss = d.toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  const short = sameDay
+    ? hhmmss
+    : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hhmmss}`;
+  return { short, full: d.toLocaleString('zh-CN', { hour12: false }) };
+}
+
 export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePageProps) {
   const [timeline, setTimeline] = useState<TaskTimelineResponse | null>(null);
   const [action, setAction] = useState<'post_note' | 'request_changes' | 'pause_task' | 'escalate' | 'approve_milestone'>('post_note');
   const [targetRole, setTargetRole] = useState('implementer');
   const [summary, setSummary] = useState('');
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [waking, setWaking] = useState(false);
+  const [submittingNote, setSubmittingNote] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const backConfirm = useConfirmArm(3500);
+  const dangerActionConfirm = useConfirmArm(4000);
+  const copyMd = useCopyFeedback(1600);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
+    setError(null);
     try {
       const res = await tasksApi.getTimeline(task.id);
+      if (seq !== loadSeqRef.current) return;
       setTimeline(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载任务时间线失败');
+      if (seq !== loadSeqRef.current) return;
+      setError(formatUiError(err, '加载任务时间线失败'));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [task.id]);
 
   useEffect(() => {
+    setTimeline(null);
+    setSummary('');
+    setNotice(null);
+    setError(null);
+    dangerActionConfirm.disarm();
     void load();
-  }, [load]);
+  }, [task.id, load]);
 
   async function handleWakeSupervisor() {
-    setBusy(true);
+    setWaking(true);
     setError(null);
     setNotice(null);
     try {
@@ -55,18 +110,18 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
       );
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '唤醒监督者失败');
+      setError(formatUiError(err, '唤醒监督者失败'));
     } finally {
-      setBusy(false);
+      setWaking(false);
     }
   }
 
-  async function handleAddNote() {
+  async function executeAddNote() {
     if (!summary.trim()) {
       setError('请输入监督笔记或纠偏内容');
       return;
     }
-    setBusy(true);
+    setSubmittingNote(true);
     setError(null);
     setNotice(null);
     try {
@@ -76,15 +131,19 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
         targetRole: action === 'request_changes' ? targetRole : undefined,
       });
       setSummary('');
-      setNotice(`已执行监督动作 ${action} 并同步 .agents/task/supervisor.md`);
+      const label = ACTION_LABELS[action] ?? action;
+      setNotice(`已执行监督动作「${label}」并同步 .agents/task/supervisor.md`);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '写入监督笔记失败');
+      setError(formatUiError(err, '写入监督笔记失败'));
     } finally {
-      setBusy(false);
+      setSubmittingNote(false);
     }
   }
 
+  const isDangerAction = action === 'pause_task' || action === 'escalate';
+  const initialLoading = loading && !timeline;
+  const refreshing = loading && Boolean(timeline);
   const pct =
     timeline && timeline.progress.totalSteps > 0
       ? Math.round((timeline.progress.completedSteps / timeline.progress.totalSteps) * 100)
@@ -95,8 +154,19 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, minWidth: 0, flex: '1 1 220px' }}>
           {onBack && (
-            <Button type="button" size="sm" variant="ghost" onClick={onBack}>
-              ← 返回工作台
+            <Button
+              type="button"
+              size="sm"
+              variant={backConfirm.armed ? 'danger' : 'ghost'}
+              onClick={() => {
+                if (summary.trim()) {
+                  backConfirm.trigger(onBack);
+                } else {
+                  onBack();
+                }
+              }}
+            >
+              {backConfirm.armed ? '有未提交笔记，确认返回？' : '← 返回工作台'}
             </Button>
           )}
           <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
@@ -107,22 +177,47 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <Button type="button" size="sm" onClick={() => void load()}>
-            刷新
+          <Button type="button" size="sm" disabled={loading} onClick={() => void load()}>
+            <RefreshIcon size={12} className={refreshing ? 'v3-spin-icon' : ''} />
+            {refreshing ? '刷新中…' : '刷新'}
           </Button>
-          <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => void handleWakeSupervisor()}>
-            {busy ? '巡检中…' : '立即唤醒监督者'}
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            loading={waking}
+            loadingLabel="巡检中…"
+            disabled={waking || submittingNote}
+            onClick={() => void handleWakeSupervisor()}
+          >
+            立即唤醒监督者
           </Button>
         </div>
       </div>
 
-      {error && <Banner tone="error">{error}</Banner>}
-      {notice && <Banner tone="green">{notice}</Banner>}
+      {error && (
+        <Banner tone="error" onDismiss={() => setError(null)}>
+          {error}
+        </Banner>
+      )}
+      {notice && (
+        <Banner tone="green" onDismiss={() => setNotice(null)}>
+          {notice}
+        </Banner>
+      )}
 
-      {loading || !timeline ? (
+      {initialLoading ? (
         <Card title="正在加载时间线…">
           <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>汇总计划、子任务、执行器切换与监督笔记…</div>
         </Card>
+      ) : !timeline ? (
+        <StatePanel
+          variant="error"
+          title="加载任务时间线失败"
+          description={error || '暂无法读取时间线数据，请稍后重试。'}
+          actionLabel="重试加载"
+          onAction={() => void load()}
+        />
       ) : (
         <div className="cc-timeline-grid">
           <Card title={`任务时间线 (${timeline.items.length})`}>
@@ -134,6 +229,8 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
               <div style={{ display: 'grid', gap: 10 }}>
                 {timeline.items.map((item) => {
                   const subtaskId = typeof item.meta?.subtaskId === 'string' ? item.meta.subtaskId : null;
+                  const tsInfo = formatTimelineTs(item.ts);
+                  const kindLabel = TIMELINE_KIND_LABELS[item.kind] ?? item.kind;
                   return (
                     <div
                       key={item.id}
@@ -148,11 +245,11 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                         <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, minWidth: 0, flex: '1 1 160px' }}>
-                          <Badge tone={item.tone}>{item.kind}</Badge>
+                          <Badge tone={item.tone}>{kindLabel}</Badge>
                           <strong style={{ fontSize: 13, color: 'var(--ink)', overflowWrap: 'anywhere' }}>{item.title}</strong>
                         </div>
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)', flexShrink: 0 }}>
-                          {new Date(item.ts).toLocaleTimeString()}
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)', flexShrink: 0 }} title={tsInfo.full}>
+                          {tsInfo.short}
                         </span>
                       </div>
                       <div style={{ fontSize: 12, color: 'var(--text)', lineHeight: 1.45, overflowWrap: 'anywhere' }}>{item.detail}</div>
@@ -189,7 +286,14 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
               }
             >
               <div style={{ display: 'grid', gap: 10 }}>
-                <div style={{ height: 8, borderRadius: 999, background: 'var(--well)', overflow: 'hidden', border: '1px solid var(--hair)' }}>
+                <div
+                  role="progressbar"
+                  aria-label="任务计划完成进度"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={pct}
+                  style={{ height: 8, borderRadius: 999, background: 'var(--well)', overflow: 'hidden', border: '1px solid var(--hair)' }}
+                >
                   <div style={{ width: `${pct}%`, height: '100%', background: 'var(--blue)', transition: 'width 0.2s ease' }} />
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--dim)' }}>
@@ -199,9 +303,25 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
                   <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--blue)' }}>
                     查看 <code className="mono">.agents/task/supervisor.md</code> 精简摘要
                   </summary>
-                  <pre className="cc-code-block" style={{ marginTop: 6, maxHeight: 220, overflowY: 'auto', whiteSpace: 'pre-wrap' }}>
-                    {timeline.supervisorMarkdown}
-                  </pre>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 6 }}>
+                    <button
+                      type="button"
+                      className={`cc-mini-btn${copyMd.state === 'ok' ? ' is-ok' : copyMd.state === 'fail' ? ' is-fail' : ''}`}
+                      disabled={!timeline.supervisorMarkdown?.trim()}
+                      onClick={() => void copyMd.copy(timeline.supervisorMarkdown || '')}
+                    >
+                      {copyMd.state === 'ok' ? '已复制摘要' : copyMd.state === 'fail' ? '复制失败' : '复制摘要'}
+                    </button>
+                  </div>
+                  {timeline.supervisorMarkdown?.trim() ? (
+                    <pre className="cc-code-block" style={{ marginTop: 6, maxHeight: 220, overflowY: 'auto', whiteSpace: 'pre-wrap' }}>
+                      {timeline.supervisorMarkdown}
+                    </pre>
+                  ) : (
+                    <div style={{ marginTop: 6, fontSize: 12, color: 'var(--dim)' }}>
+                      暂无 <code className="mono">supervisor.md</code> 摘要内容，唤醒监督者后自动生成。
+                    </div>
+                  )}
                 </details>
               </div>
             </Card>
@@ -213,7 +333,8 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
                   <StudioSelect
                     ariaLabel="选择监督动作"
                     value={action}
-                    onChange={(val) =>
+                    onChange={(val) => {
+                      dangerActionConfirm.disarm();
                       setAction(
                         val as
                           | 'post_note'
@@ -221,8 +342,8 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
                           | 'pause_task'
                           | 'escalate'
                           | 'approve_milestone',
-                      )
-                    }
+                      );
+                    }}
                     options={Object.entries(ACTION_LABELS).map(([k, label]) => ({
                       value: k,
                       label,
@@ -247,6 +368,14 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
                   </div>
                 )}
 
+                {isDangerAction && (
+                  <FieldHint tone="warn">
+                    {action === 'pause_task'
+                      ? '此操作会暂停当前异常任务并中断自动派发，提交时需二次点击确认。'
+                      : '此操作会将告警升级给用户并标记任务待人工介入，提交时需二次点击确认。'}
+                  </FieldHint>
+                )}
+
                 <label className="cc-field">
                   <span className="cc-label">监督说明</span>
                   <textarea
@@ -260,13 +389,28 @@ export function TaskTimelinePage({ task, onBack, onOpenSubtask }: TaskTimelinePa
 
                 <Button
                   type="button"
-                  variant="primary"
+                  variant={isDangerAction ? 'danger' : 'primary'}
                   block
-                  disabled={busy || !summary.trim()}
-                  onClick={() => void handleAddNote()}
+                  loading={submittingNote}
+                  loadingLabel="提交中…"
+                  disabled={submittingNote || waking || !summary.trim()}
+                  onClick={() => {
+                    if (isDangerAction) {
+                      dangerActionConfirm.trigger(() => void executeAddNote());
+                    } else {
+                      void executeAddNote();
+                    }
+                  }}
                 >
-                  提交监督动作
+                  {dangerActionConfirm.armed
+                    ? action === 'pause_task'
+                      ? '再次点击确认暂停任务'
+                      : '再次点击确认升级告警'
+                    : isDangerAction
+                      ? `执行：${ACTION_LABELS[action]}`
+                      : '提交监督动作'}
                 </Button>
+                {!summary.trim() && <FieldHint>请输入监督笔记或干预说明后提交</FieldHint>}
               </div>
             </Card>
           </div>

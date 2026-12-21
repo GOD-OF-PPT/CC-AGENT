@@ -1,7 +1,7 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDownIcon, ChevronRightIcon } from '../../../components/ui/icons';
-import { attachTouchScrollGuard, useBackDismiss } from '../../../lib/mobileTouch';
+import { attachTouchScrollGuard, isFinePointerDevice, useBackDismiss } from '../../../lib/mobileTouch';
 import {
   countAnsweredDraftQuestions,
   createEmptyQuestionDraft,
@@ -128,6 +128,7 @@ export function DockedQuestionTray({
         <button
           type="button"
           className="v3-q-collapsed-btn"
+          title={firstClean}
           onClick={() => {
             setCollapsed(false);
             window.setTimeout(() => {
@@ -200,7 +201,11 @@ export function DockedQuestionTray({
             <button
               type="button"
               className="cc-mini-btn v3-q-collapse-btn"
-              title="收起提问卡（保留已选草稿，按 Esc 亦可收起）"
+              title={
+                isFinePointerDevice()
+                  ? '收起提问卡（保留已选草稿，按 Esc 亦可收起）'
+                  : '收起提问卡（保留已选草稿）'
+              }
               onClick={() => setCollapsed(true)}
             >
               <ChevronDownIcon size={11} />

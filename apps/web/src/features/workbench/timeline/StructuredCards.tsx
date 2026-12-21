@@ -11,9 +11,12 @@ import {
   RefreshIcon,
 } from '../../../components/ui/icons';
 import { MarkdownContent } from '../../../components/ui/MarkdownContent';
+import { useConfirmArm } from '../../../components/ui/ConfirmArm';
 import { Button } from '../../../components/ui/primitives';
 import { tasksApi, type ThreadCheckpointItem } from '../../../lib/api';
 import { copyTextToClipboard, isFinePointerDevice } from '../../../lib/mobileTouch';
+import { useCopyFeedback } from '../../../lib/shortcuts';
+import { formatUiError } from '../../../lib/uiError';
 import type { InteractiveQuestionItem } from './structuredTools';
 import { classifyTimelineError } from './timelineFormat';
 
@@ -152,6 +155,7 @@ export function ProposedPlanCard({
   blockId,
   planMarkdown,
   isTaskMode,
+  isLatestPlan = true,
   forceExpand = false,
   onOpenFilePath,
   onZoomImage,
@@ -163,6 +167,7 @@ export function ProposedPlanCard({
   blockId: string;
   planMarkdown: string;
   isTaskMode: boolean;
+  isLatestPlan?: boolean;
   forceExpand?: boolean;
   onOpenFilePath: (filePath: string, line?: number) => void;
   onZoomImage: (src: string, alt?: string, filePath?: string) => void;
@@ -175,8 +180,10 @@ export function ProposedPlanCard({
   const lineCount = planMarkdown.split('\n').length;
   const shouldFold = lineCount > 20 || planMarkdown.length > 900;
   const [expanded, setExpanded] = useState(false);
-  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const { state: copyState, copy } = useCopyFeedback(1600);
   const [sending, setSending] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const staleExecConfirm = useConfirmArm(3500);
   const isCollapsed = shouldFold && !expanded && !forceExpand;
 
   function handleDownload() {
@@ -189,9 +196,22 @@ export function ProposedPlanCard({
       document.body.appendChild(a);
       a.click();
       a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
     } catch {
-      // ignore download errors in headless environments
+      setActionError('导出计划文件失败，请使用「复制」按钮保存内容');
+    }
+  }
+
+  async function runExecutePlan() {
+    if (!onSendDirect || sending) return;
+    setSending(true);
+    setActionError(null);
+    try {
+      await onSendDirect('请按上述计划开始实施。');
+    } catch (err) {
+      setActionError(formatUiError(err, '发送执行计划指令失败，请重试'));
+    } finally {
+      setSending(false);
     }
   }
 
@@ -204,12 +224,8 @@ export function ProposedPlanCard({
         <div className="v3-struct-card-actions">
           <button
             type="button"
-            className="cc-mini-btn"
-            onClick={async () => {
-              const ok = await copyTextToClipboard(planMarkdown);
-              setCopyState(ok ? 'ok' : 'fail');
-              window.setTimeout(() => setCopyState('idle'), 1500);
-            }}
+            className={`cc-mini-btn${copyState === 'ok' ? ' is-ok' : copyState === 'fail' ? ' is-fail' : ''}`}
+            onClick={() => void copy(planMarkdown)}
           >
             {copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}
           </button>
@@ -220,7 +236,13 @@ export function ProposedPlanCard({
             <button
               type="button"
               className="cc-mini-btn"
-              onClick={() => onQuoteText(planMarkdown.slice(0, 600), blockId)}
+              onClick={() => {
+                const snippet =
+                  planMarkdown.length > 600
+                    ? `${planMarkdown.slice(0, 600)}…\n（仅引用前 600 字）`
+                    : planMarkdown;
+                onQuoteText(snippet, blockId);
+              }}
             >
               提修改意见
             </button>
@@ -229,22 +251,32 @@ export function ProposedPlanCard({
             <Button
               type="button"
               size="sm"
-              variant="primary"
+              variant={isLatestPlan === false ? 'default' : 'primary'}
+              loading={sending}
+              loadingLabel="发送中…"
               disabled={sending}
-              onClick={async () => {
-                setSending(true);
-                try {
-                  await onSendDirect('请按上述计划开始实施。');
-                } finally {
-                  setSending(false);
+              onClick={() => {
+                if (isLatestPlan === false) {
+                  staleExecConfirm.trigger(() => void runExecutePlan());
+                } else {
+                  void runExecutePlan();
                 }
               }}
             >
-              {sending ? '发送中…' : '按此计划执行'}
+              {staleExecConfirm.armed
+                ? '确认执行历史计划？'
+                : isLatestPlan === false
+                  ? '执行此历史计划'
+                  : '按此计划执行'}
             </Button>
           )}
         </div>
       </div>
+      {actionError && (
+        <div className="v3-tool-err-inline" role="alert" style={{ margin: '0 12px 8px' }}>
+          {actionError}
+        </div>
+      )}
 
       <div
         data-msg-body={blockId}
@@ -281,6 +313,7 @@ export function QuestionCard({
   stepped,
   forceExpand = false,
   disabledReason,
+  resolvedStatus,
   resolvedNote,
   resolvedAnswers,
   bannerNotice,
@@ -292,6 +325,7 @@ export function QuestionCard({
   onSubmitStructured,
   onSkip,
   onRequestCollapse,
+  onBusyChange,
 }: {
   questions: InteractiveQuestionItem[];
   interactive: boolean;
@@ -299,6 +333,8 @@ export function QuestionCard({
   stepped?: boolean;
   forceExpand?: boolean;
   disabledReason?: string;
+  /** Explicit resolution status so skipped/readonly/expired questions never falsely render "✓ 已回答" */
+  resolvedStatus?: 'pending' | 'allowed' | 'denied' | 'expired' | 'readonly_pending';
   resolvedNote?: string | null;
   resolvedAnswers?: ToolQuestionAnswerItem[];
   bannerNotice?: ReactNode;
@@ -313,6 +349,7 @@ export function QuestionCard({
   ) => Promise<void>;
   onSkip?: () => Promise<void>;
   onRequestCollapse?: () => void;
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const [internalDraft, setInternalDraft] = useState<QuestionDraftState>(createEmptyQuestionDraft);
   const draft = controlledDraft ?? internalDraft;
@@ -331,13 +368,19 @@ export function QuestionCard({
   const isStepped = stepped ?? (variant === 'docked' && questions.length > 1);
 
   const [submitted, setSubmitted] = useState(false);
+  const [localSkipped, setLocalSkipped] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [receiptOpen, setReceiptOpen] = useState(false);
   const [localResolvedByIdx, setLocalResolvedByIdx] = useState<Record<number, string>>({});
+  const skipConfirm = useConfirmArm(3500);
   const advanceTimerRef = useRef<number | null>(null);
   const freeInputRef = useRef<HTMLInputElement | null>(null);
   const stepperRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    onBusyChange?.(submitting);
+  }, [submitting, onBusyChange]);
 
   useEffect(() => {
     return () => {
@@ -410,6 +453,24 @@ export function QuestionCard({
   }, [resolvedNote, resolvedAnswers, questions, localResolvedByIdx]);
 
   const hasResolvedAnswers = Boolean(resolvedAnswers && resolvedAnswers.length > 0);
+  const hasAnyResolvedAnswer = hasResolvedAnswers || Object.keys(answerByIndex).length > 0;
+  const isSkippedReceipt =
+    localSkipped ||
+    resolvedStatus === 'denied' ||
+    Boolean(resolvedNote && /跳过提问|用户跳过/.test(resolvedNote));
+  const isReadonlyPendingReceipt =
+    !interactive &&
+    !submitted &&
+    !isSkippedReceipt &&
+    !hasAnyResolvedAnswer &&
+    resolvedStatus === 'readonly_pending';
+  const isExpiredUnansweredReceipt =
+    !interactive &&
+    !submitted &&
+    !isSkippedReceipt &&
+    !isReadonlyPendingReceipt &&
+    !hasAnyResolvedAnswer &&
+    (resolvedStatus === 'expired' || resolvedStatus === undefined);
   const isAnswered = !interactive || submitted || hasResolvedAnswers;
   const showReceiptBody = forceExpand || receiptOpen;
 
@@ -422,6 +483,20 @@ export function QuestionCard({
         ? `${answerByIndex[0].slice(0, 48)}…`
         : answerByIndex[0]
       : '';
+    const receiptStatusCls = isSkippedReceipt
+      ? 'warn'
+      : isReadonlyPendingReceipt
+        ? 'warn'
+        : isExpiredUnansweredReceipt
+          ? 'muted'
+          : 'ok';
+    const receiptStatusLabel = isSkippedReceipt
+      ? '已跳过'
+      : isReadonlyPendingReceipt
+        ? '待处理（只读）'
+        : isExpiredUnansweredReceipt
+          ? '未作答（已过期）'
+          : '✓ 已回答';
     return (
       <div className="v3-question-receipt">
         <button
@@ -431,7 +506,9 @@ export function QuestionCard({
           aria-expanded={showReceiptBody}
         >
           <ChevronRightIcon size={11} className={`v3-chev-svg ${showReceiptBody ? 'open' : ''}`} />
-          <span className="v3-approval-receipt-status ok">✓ 已回答</span>
+          <span className={`v3-approval-receipt-status ${receiptStatusCls}`}>
+            {receiptStatusLabel}
+          </span>
           <span className="v3-approval-receipt-title">
             {firstTitle}
             {questions.length > 1 ? `（共 ${questions.length} 题）` : ''}
@@ -540,8 +617,16 @@ export function QuestionCard({
     updateDraft((prev) => {
       const nextSel = { ...prev.selectedByIdx };
       const nextCustom = { ...prev.customByIdx };
+      const hasUnansweredRecommended = Object.keys(recommendedByIdx).some((qiStr) => {
+        const qi = Number(qiStr);
+        return (prev.selectedByIdx[qi] ?? []).length === 0 && !(prev.customByIdx[qi] ?? '').trim();
+      });
       for (const [qiStr, label] of Object.entries(recommendedByIdx)) {
         const qi = Number(qiStr);
+        const alreadyFilled =
+          (prev.selectedByIdx[qi] ?? []).length > 0 || Boolean((prev.customByIdx[qi] ?? '').trim());
+        // Preserve existing custom/selected answers when filling remaining unanswered items
+        if (hasUnansweredRecommended && alreadyFilled) continue;
         nextSel[qi] = [label];
         if (!questions[qi]?.multiSelect) {
           nextCustom[qi] = '';
@@ -614,24 +699,34 @@ export function QuestionCard({
       setLocalResolvedByIdx(nextLocal);
       setSubmitted(true);
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : '提交回答失败，请重试');
+      setSubmitError(formatUiError(err, '提交回答失败，请重试'));
     } finally {
       setSubmitting(false);
     }
   }
 
-  async function handleSkip() {
+  async function executeSkip() {
     if (!onSkip || submitting) return;
     setSubmitting(true);
     setSubmitError(null);
     try {
       await onSkip();
+      setLocalSkipped(true);
       setSubmitted(true);
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : '跳过提问失败，请重试');
+      setSubmitError(formatUiError(err, '跳过提问失败，请重试'));
     } finally {
       setSubmitting(false);
     }
+  }
+
+  function handleSkip() {
+    if (!onSkip || submitting) return;
+    if (answeredCount > 0) {
+      skipConfirm.trigger(() => void executeSkip());
+      return;
+    }
+    void executeSkip();
   }
 
   const visibleQuestionIndices = isStepped ? [activeQ] : questions.map((_, idx) => idx);
@@ -946,11 +1041,11 @@ export function QuestionCard({
             <Button
               type="button"
               size="sm"
-              variant="ghost"
-              disabled={submitting}
-              onClick={() => void handleSkip()}
+              disabled={submitting || Boolean(disabledReason)}
+              variant={skipConfirm.armed ? 'danger' : 'ghost'}
+              onClick={handleSkip}
             >
-              跳过提问
+              {skipConfirm.armed ? `确认放弃已答 ${answeredCount} 题并跳过？` : '跳过提问'}
             </Button>
           )}
           <Button
@@ -1002,7 +1097,16 @@ export function TurnRollupCard({
   const [diffLoading, setDiffLoading] = useState(false);
   const [showSpinner, setShowSpinner] = useState(false);
   const [diffErr, setDiffErr] = useState<string | null>(null);
-  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [diffRetrySeq, setDiffRetrySeq] = useState(0);
+  const [copiedPathState, setCopiedPathState] = useState<{ path: string; ok: boolean } | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
 
   const visibleFiles = showAll ? files : files.slice(0, 6);
   const extraCount = Math.max(0, files.length - visibleFiles.length);
@@ -1029,7 +1133,7 @@ export function TurnRollupCard({
       })
       .catch((err) => {
         if (!cancelled) {
-          setDiffErr(err instanceof Error ? err.message : '加载本轮 Diff 失败');
+          setDiffErr(formatUiError(err, '加载本轮 Diff 失败'));
         }
       })
       .finally(() => {
@@ -1044,7 +1148,7 @@ export function TurnRollupCard({
       cancelled = true;
       window.clearTimeout(spinTimer);
     };
-  }, [hasAnyExpanded, taskId, checkpoint.turnSeq, diffFilesByPath, diffLoading]);
+  }, [hasAnyExpanded, taskId, checkpoint.turnSeq, diffFilesByPath, diffLoading, diffRetrySeq]);
 
   function toggleInlineFileDiff(filePath: string) {
     onToggleExpand?.();
@@ -1128,7 +1232,22 @@ export function TurnRollupCard({
                         <span>正在加载改动 Diff…</span>
                       </div>
                     )}
-                    {diffErr && <div className="v3-tool-err-inline">{diffErr}</div>}
+                    {diffErr && (
+                      <div className="v3-tool-err-inline" role="alert" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <span>{diffErr}</span>
+                        <button
+                          type="button"
+                          className="cc-mini-btn"
+                          onClick={() => {
+                            setDiffErr(null);
+                            setDiffFilesByPath(null);
+                            setDiffRetrySeq((n) => n + 1);
+                          }}
+                        >
+                          重试加载
+                        </button>
+                      </div>
+                    )}
                     {diffFilesByPath !== null && !fileDiff && !diffErr && (
                       <div className="v3-tool-cap-note mono">该文件在本轮快照中无文本差异（可能为二进制或已还原）</div>
                     )}
@@ -1138,19 +1257,27 @@ export function TurnRollupCard({
                           <span className="mono">{fileDiff.status || 'modified'}</span>
                           <button
                             type="button"
-                            className="cc-mini-btn"
+                            className={`cc-mini-btn${copiedPathState?.path === filePath ? (copiedPathState.ok ? ' is-ok' : ' is-fail') : ''}`}
                             onClick={async () => {
                               const ok = await copyTextToClipboard(formatDiffFileAsText(fileDiff));
-                              if (ok) {
-                                setCopiedPath(filePath);
-                                window.setTimeout(() => setCopiedPath((cur) => (cur === filePath ? null : cur)), 1400);
-                              }
+                              if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                              setCopiedPathState({ path: filePath, ok });
+                              copyTimerRef.current = window.setTimeout(() => {
+                                setCopiedPathState((cur) => (cur?.path === filePath ? null : cur));
+                                copyTimerRef.current = null;
+                              }, ok ? 1500 : 2800);
                             }}
                           >
-                            {copiedPath === filePath ? (
-                              <>
-                                <CheckIcon size={11} /> 已复制
-                              </>
+                            {copiedPathState?.path === filePath ? (
+                              copiedPathState.ok ? (
+                                <>
+                                  <CheckIcon size={11} /> 已复制
+                                </>
+                              ) : (
+                                <>
+                                  <AlertCircleIcon size={11} /> 复制失败
+                                </>
+                              )
                             ) : (
                               <>
                                 <CopyIcon size={11} /> 复制 Diff
@@ -1173,15 +1300,21 @@ export function TurnRollupCard({
                             );
                           })}
                         </div>
-                        {totalLines > MAX_INLINE_ROLLUP_LINES && onOpenTurnDiff && (
+                        {totalLines > MAX_INLINE_ROLLUP_LINES && (
                           <div className="v3-inline-diff-more">
-                            <button
-                              type="button"
-                              className="cc-mini-btn"
-                              onClick={() => onOpenTurnDiff(checkpoint.turnSeq)}
-                            >
-                              共 {totalLines} 行，在右侧查看完整 Diff
-                            </button>
+                            {onOpenTurnDiff ? (
+                              <button
+                                type="button"
+                                className="cc-mini-btn"
+                                onClick={() => onOpenTurnDiff(checkpoint.turnSeq)}
+                              >
+                                已截断，仅显示前 {MAX_INLINE_ROLLUP_LINES} 行（共 {totalLines} 行），点击查看完整 Diff
+                              </button>
+                            ) : (
+                              <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                                已截断，仅显示前 {MAX_INLINE_ROLLUP_LINES} 行（共 {totalLines} 行）
+                              </span>
+                            )}
                           </div>
                         )}
                       </div>
@@ -1240,9 +1373,10 @@ export function ErrorRecoveryCard({
 }) {
   const classified = useMemo(() => classifyTimelineError(text), [text]);
   const [detailOpen, setDetailOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const copyFeedback = useCopyFeedback(1600);
   const [retrying, setRetrying] = useState(false);
   const [switchingFallback, setSwitchingFallback] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const showQuickFallback = classified.kind === 'rate_limit' && Boolean(quickFallback);
   const highlightModelSwitch =
@@ -1266,8 +1400,11 @@ export function ErrorRecoveryCard({
             title={`通过 16k Portable Handoff 切换至 ${quickFallback.label} (${quickFallback.model}) 并继续执行`}
             onClick={async () => {
               setSwitchingFallback(true);
+              setActionError(null);
               try {
                 await quickFallback.onSwitchAndContinue();
+              } catch (err) {
+                setActionError(formatUiError(err, `切换至 ${quickFallback.label} 失败，请重试`));
               } finally {
                 setSwitchingFallback(false);
               }
@@ -1295,8 +1432,11 @@ export function ErrorRecoveryCard({
             disabled={retrying || switchingFallback}
             onClick={async () => {
               setRetrying(true);
+              setActionError(null);
               try {
                 await onRetry();
+              } catch (err) {
+                setActionError(formatUiError(err, '重试上一条失败，请检查宿主机状态'));
               } finally {
                 setRetrying(false);
               }
@@ -1308,17 +1448,23 @@ export function ErrorRecoveryCard({
         )}
         <button
           type="button"
-          className="cc-mini-btn"
-          onClick={async () => {
-            const ok = await copyTextToClipboard(text);
-            if (ok) {
-              setCopied(true);
-              window.setTimeout(() => setCopied(false), 1400);
-            }
-          }}
+          className={`cc-mini-btn${copyFeedback.state === 'ok' ? ' is-ok' : copyFeedback.state === 'fail' ? ' is-fail' : ''}`}
+          onClick={() => void copyFeedback.copy(text)}
         >
-          {copied ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
-          <span>{copied ? '已复制' : '复制错误'}</span>
+          {copyFeedback.state === 'ok' ? (
+            <CheckIcon size={11} />
+          ) : copyFeedback.state === 'fail' ? (
+            <AlertCircleIcon size={11} />
+          ) : (
+            <CopyIcon size={11} />
+          )}
+          <span>
+            {copyFeedback.state === 'ok'
+              ? '已复制'
+              : copyFeedback.state === 'fail'
+                ? '复制失败'
+                : '复制错误'}
+          </span>
         </button>
         {classified.detail && (
           <button
@@ -1332,6 +1478,12 @@ export function ErrorRecoveryCard({
           </button>
         )}
       </div>
+
+      {actionError && (
+        <div className="v3-tool-err-inline" role="alert" style={{ marginTop: 6 }}>
+          {actionError}
+        </div>
+      )}
 
       {detailOpen && classified.detail && (
         <pre className="v3-error-card-pre mono">{classified.detail}</pre>

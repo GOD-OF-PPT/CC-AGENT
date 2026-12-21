@@ -129,7 +129,11 @@ describe('v6 UX Hierarchy & Reachability Polish regressions', () => {
     const miniRailBtns = Array.from(container.querySelectorAll<HTMLButtonElement>('.v5-desktop-mini-rail button'));
     expect(miniRailBtns.length).toBeGreaterThanOrEqual(14);
     for (const btn of miniRailBtns) {
-      expect(btn.getAttribute('title')).toBeTruthy();
+      const hasDataTip = Boolean(btn.getAttribute('data-tip'));
+      const hasTitle = Boolean(btn.getAttribute('title'));
+      expect(hasDataTip || hasTitle).toBe(true);
+      // Avoid native browser tooltip overlapping CSS data-tip tooltip
+      expect(hasDataTip && hasTitle).toBe(false);
     }
     const themeToggleBtn = miniRailBtns.find((b) => (b.getAttribute('aria-label') || '').includes('切换'));
     expect(themeToggleBtn).toBeTruthy();

@@ -35,6 +35,7 @@ export function TimelineFindBar({
 }) {
   const [query, setQuery] = useState('');
   const [matchCount, setMatchCount] = useState(0);
+  const [matchCapped, setMatchCapped] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -132,13 +133,13 @@ export function TimelineFindBar({
     [clearVisualHighlights],
   );
 
-  // Re-scan DOM text nodes whenever query or expanded content changes
+  // Re-scan DOM text nodes whenever query or expanded content changes (debounced 100ms)
   useEffect(() => {
     if (!open) {
       rangesRef.current = [];
       setMatchCount(0);
+      setMatchCapped(false);
       setActiveIdx(0);
-      setQuery('');
       clearVisualHighlights();
       return;
     }
@@ -147,44 +148,56 @@ export function TimelineFindBar({
     if (!q || !containerRef.current) {
       rangesRef.current = [];
       setMatchCount(0);
+      setMatchCapped(false);
       setActiveIdx(0);
       clearVisualHighlights();
       return;
     }
 
-    const frame = window.requestAnimationFrame(() => {
-      const root = containerRef.current;
-      if (!root) return;
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-      const found: Range[] = [];
-      let node = walker.nextNode();
-      while (node) {
-        const text = node.textContent ?? '';
-        const lower = text.toLowerCase();
-        let pos = 0;
-        while (pos < lower.length) {
-          const hit = lower.indexOf(q, pos);
-          if (hit === -1) break;
-          try {
-            const range = document.createRange();
-            range.setStart(node, hit);
-            range.setEnd(node, hit + q.length);
-            found.push(range);
-          } catch {
-            // ignore invalid range
+    let frame = 0;
+    const timer = window.setTimeout(() => {
+      frame = window.requestAnimationFrame(() => {
+        const root = containerRef.current;
+        if (!root) return;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        const found: Range[] = [];
+        let capped = false;
+        let node = walker.nextNode();
+        while (node) {
+          const text = node.textContent ?? '';
+          const lower = text.toLowerCase();
+          let pos = 0;
+          while (pos < lower.length) {
+            const hit = lower.indexOf(q, pos);
+            if (hit === -1) break;
+            if (found.length >= 500) {
+              capped = true;
+              break;
+            }
+            try {
+              const range = document.createRange();
+              range.setStart(node, hit);
+              range.setEnd(node, hit + q.length);
+              found.push(range);
+            } catch {
+              // ignore invalid range
+            }
+            pos = hit + q.length;
           }
-          pos = hit + q.length;
-          if (found.length >= 500) break;
+          if (capped) break;
+          node = walker.nextNode();
         }
-        if (found.length >= 500) break;
-        node = walker.nextNode();
-      }
-      rangesRef.current = found;
-      setMatchCount(found.length);
-      setActiveIdx(0);
-      highlightCurrent(0);
-    });
-    return () => window.cancelAnimationFrame(frame);
+        rangesRef.current = found;
+        setMatchCount(found.length);
+        setMatchCapped(capped);
+        setActiveIdx(0);
+        highlightCurrent(0);
+      });
+    }, 100);
+    return () => {
+      window.clearTimeout(timer);
+      if (frame) window.cancelAnimationFrame(frame);
+    };
   }, [open, query, containerRef, contentVersion, clearVisualHighlights, highlightCurrent]);
 
   // Cleanup on unmount
@@ -212,6 +225,7 @@ export function TimelineFindBar({
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === 'Escape') {
             e.preventDefault();
+            e.stopPropagation();
             onOpenChange(false);
           } else if (e.key === 'Enter') {
             e.preventDefault();
@@ -233,8 +247,17 @@ export function TimelineFindBar({
           清空
         </button>
       )}
-      <span className="v3-find-count mono">
-        {matchCount > 0 ? `${activeIdx + 1}/${matchCount}` : '0/0'}
+      <span
+        className="v3-find-count mono"
+        aria-live="polite"
+        style={query.trim() && matchCount === 0 ? { color: 'var(--red)' } : undefined}
+        title={matchCapped ? '匹配数量超过 500 处，仅高亮前 500 处' : undefined}
+      >
+        {matchCount > 0
+          ? `${activeIdx + 1}/${matchCapped ? '500+' : matchCount}`
+          : query.trim()
+            ? '无匹配'
+            : '0/0'}
       </span>
       <button
         type="button"

@@ -110,7 +110,7 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
 
     expect(container.textContent).toContain('发现 1 项无法自动迁移的环境差异');
     expect(container.textContent).toContain('codex-hook');
-    expect(container.textContent).toContain('改选 Droid (85%)');
+    expect(container.textContent).toContain('改选 Droid (剩余 85%)');
 
     const closeBtn = container.querySelector('button[aria-label="关闭"]');
     expect(closeBtn).toBeTruthy();

@@ -638,7 +638,7 @@ describe('iPhone Safari & mobile responsive layout', () => {
 
     const restartBtn = container.querySelector('.v3-restart-chip') as HTMLButtonElement;
     expect(restartBtn).toBeTruthy();
-    expect(restartBtn.textContent).toBe('Restart');
+    expect(restartBtn.textContent).toBe('重启');
 
     // Touching Restart must not bubble into parent row long-press or select-row
     act(() => {
@@ -650,7 +650,7 @@ describe('iPhone Safari & mobile responsive layout', () => {
     expect(onSelectSession).not.toHaveBeenCalled();
     expect(sidebar.className).toContain('collapsed');
     expect(restartBtn.disabled).toBe(true);
-    expect(restartBtn.textContent).toBe('Restart…');
+    expect(restartBtn.textContent).toBe('重启中…');
 
     // Second rapid tap while in flight is ignored
     act(() => {
@@ -663,7 +663,7 @@ describe('iPhone Safari & mobile responsive layout', () => {
       await Promise.resolve();
     });
     expect(restartBtn.disabled).toBe(false);
-    expect(restartBtn.textContent).toBe('Restart');
+    expect(restartBtn.textContent).toBe('重启');
 
     act(() => {
       root.unmount();

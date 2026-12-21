@@ -2,7 +2,7 @@ import type { ChannelAuthMode, ChannelHeaderEntry, ChannelWireProtocol } from '@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { CheckIcon, CopyIcon, RefreshIcon } from '../../components/ui/icons';
-import { Badge, Banner, Button, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
+import { Badge, Banner, Button, FieldHint, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
 import {
   modelChannelsApi,
   type CarrierHarnessKind,
@@ -17,6 +17,11 @@ import {
 } from '../../lib/api';
 import { copyTextToClipboard, useBackDismiss } from '../../lib/mobileTouch';
 import { formatQuotaCountdown } from '../../lib/quotaDisplay';
+import { formatUiError } from '../../lib/uiError';
+
+interface HeaderDraftRow extends ChannelHeaderEntry {
+  id: string;
+}
 
 export interface ChannelPresetTemplate {
   id: string;
@@ -306,15 +311,19 @@ export function ModelChannelsPanel({
   const [apiKey, setApiKey] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
   const [clearSavedApiKey, setClearSavedApiKey] = useState(false);
+  const [editingHasKey, setEditingHasKey] = useState(false);
   const [editingMaskedKey, setEditingMaskedKey] = useState('');
   const [editingHeaderKeys, setEditingHeaderKeys] = useState<string[]>([]);
   const [replaceCustomHeaders, setReplaceCustomHeaders] = useState(false);
   const [explicitClearHeaders, setExplicitClearHeaders] = useState(false);
-  const [customHeaders, setCustomHeaders] = useState<ChannelHeaderEntry[]>([]);
-  const [shownHeaderIndices, setShownHeaderIndices] = useState<Record<number, boolean>>({});
+  const [customHeaders, setCustomHeaders] = useState<HeaderDraftRow[]>([]);
+  const [shownHeaderIds, setShownHeaderIds] = useState<Record<string, boolean>>({});
+  const nextHeaderRowIdRef = useRef(1);
   const [models, setModels] = useState<ChannelModelDef[]>([]);
   const [manualModelInput, setManualModelInput] = useState('');
   const [manualModelHint, setManualModelHint] = useState<string | null>(null);
+  const [priceHint, setPriceHint] = useState<string | null>(null);
+  const [presetNote, setPresetNote] = useState<string | null>(null);
   const [slotMapping, setSlotMapping] = useState<ChannelSlotMappingDef>({});
   const [slotMappingOpen, setSlotMappingOpen] = useState(false);
   const [budgetOpen, setBudgetOpen] = useState(false);
@@ -359,8 +368,9 @@ export function ModelChannelsPanel({
         apiKey,
         clearSavedApiKey,
         replaceCustomHeaders,
-        customHeaders,
+        customHeaders: customHeaders.map(({ key, value }) => ({ key, value })),
         models,
+        manualModelInput,
         slotMapping,
         budgetPeriod,
         budgetMaxTokens,
@@ -380,6 +390,7 @@ export function ModelChannelsPanel({
       replaceCustomHeaders,
       customHeaders,
       models,
+      manualModelInput,
       slotMapping,
       budgetPeriod,
       budgetMaxTokens,
@@ -478,6 +489,7 @@ export function ModelChannelsPanel({
       replaceCustomHeaders: fields.replaceCustomHeaders ?? false,
       customHeaders: fields.customHeaders ?? [],
       models: fields.models,
+      manualModelInput: '',
       slotMapping: fields.slotMapping,
       budgetPeriod: fields.budgetPeriod,
       budgetMaxTokens: fields.budgetMaxTokens,
@@ -499,15 +511,18 @@ export function ModelChannelsPanel({
     setApiKey('');
     setShowApiKey(false);
     setClearSavedApiKey(false);
+    setEditingHasKey(false);
     setEditingMaskedKey('');
     setEditingHeaderKeys([]);
     setReplaceCustomHeaders(false);
     setExplicitClearHeaders(false);
     setCustomHeaders([]);
-    setShownHeaderIndices({});
+    setShownHeaderIds({});
     setModels([]);
     setManualModelInput('');
     setManualModelHint(null);
+    setPriceHint(null);
+    setPresetNote(null);
     setSlotMapping({});
     setSlotMappingOpen(false);
     setBudgetOpen(false);
@@ -576,6 +591,7 @@ export function ModelChannelsPanel({
     setCarrierHarness(ch.carrierHarness);
     setAuthMode(ch.authMode);
     setBaseUrl(ch.baseUrl);
+    setEditingHasKey(Boolean(ch.hasApiKey));
     setEditingMaskedKey(ch.apiKeyMasked || '');
     setEditingHeaderKeys(ch.customHeaderKeys ?? []);
     setModels(initModels);
@@ -630,6 +646,8 @@ export function ModelChannelsPanel({
           models.every((m, idx) => m.id === prevPreset.models[idx]?.id),
       );
 
+    const overrodeFactoryPreset =
+      preset.wireProtocol === 'factory_subscription' && (!isNameFromPrevPreset || !isModelsFromPrevPreset);
     if (isNameFromPrevPreset || preset.wireProtocol === 'factory_subscription') {
       setName(
         preset.wireProtocol === 'factory_subscription'
@@ -644,6 +662,11 @@ export function ModelChannelsPanel({
     if (isModelsFromPrevPreset || preset.wireProtocol === 'factory_subscription') {
       setModels(preset.models.map((m) => ({ ...m })));
     }
+    setPresetNote(
+      overrodeFactoryPreset
+        ? '已切换为 Factory Droid 官方订阅预设，名称与默认模型清单已按官方双池配置更新。'
+        : null,
+    );
     setLastAppliedPresetId(preset.id);
     setProbeResult(null);
     setFormProbeError(null);
@@ -651,7 +674,10 @@ export function ModelChannelsPanel({
 
   function addManualModel() {
     const cleanId = manualModelInput.trim();
-    if (!cleanId) return;
+    if (!cleanId) {
+      setManualModelHint('请输入模型 ID 后再点击「添加模型」');
+      return;
+    }
     if (models.some((m) => m.id === cleanId)) {
       setManualModelHint(`模型「${cleanId}」已在列表中`);
       return;
@@ -711,12 +737,17 @@ export function ModelChannelsPanel({
   function updateModelPrice(modelId: string, field: 'inputPricePer1M' | 'outputPricePer1M', raw: string) {
     const trimmed = raw.trim();
     const parsed = trimmed === '' ? undefined : Number(trimmed);
+    if (trimmed !== '' && (!Number.isFinite(parsed) || (parsed ?? 0) < 0)) {
+      setPriceHint('单价必须为大于等于 0 的数字（USD / 百万 Token）');
+      return;
+    }
+    setPriceHint(null);
     setModels((prev) =>
       prev.map((m) =>
         m.id === modelId
           ? {
               ...m,
-              [field]: parsed !== undefined && Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined,
+              [field]: parsed,
             }
           : m,
       ),
@@ -762,7 +793,9 @@ export function ModelChannelsPanel({
     setFormProbeError(null);
     setProbeResult(null);
     try {
-      const validHeaders = customHeaders.filter((h) => h.key.trim().length > 0);
+      const validHeaders = customHeaders
+        .map(({ key, value }) => ({ key: key.trim(), value }))
+        .filter((h) => h.key.length > 0);
       const primaryModel =
         models.find((m) => m.isDefault)?.id || models[0]?.id || manualModelInput.trim() || undefined;
       const rawRes = await modelChannelsApi.probe({
@@ -780,20 +813,37 @@ export function ModelChannelsPanel({
       const discovered = Array.isArray(rawRes?.discoveredModels) ? rawRes.discoveredModels : [];
       const res: ChannelProbeResult = { ...rawRes, discoveredModels: discovered };
       setProbeResult(res);
-      if (res.ok && discovered.length > 0 && (models.length === 0 || wireProtocol === 'factory_subscription')) {
-        setModels(
-          discovered.slice(0, wireProtocol === 'factory_subscription' ? 40 : 12).map((m, idx) => ({
-            id: m.id,
-            displayName: m.displayName || m.id,
-            efforts: m.efforts,
-            defaultEffort: m.defaultEffort,
-            supportsImageInput: m.supportsImageInput,
-            isDefault: Boolean(m.isDefault) || idx === 0,
-          })),
-        );
+      if (res.ok && discovered.length > 0) {
+        if (models.length === 0) {
+          setModels(
+            discovered.slice(0, wireProtocol === 'factory_subscription' ? 40 : 12).map((m, idx) => ({
+              id: m.id,
+              displayName: m.displayName || m.id,
+              efforts: m.efforts,
+              defaultEffort: m.defaultEffort,
+              supportsImageInput: m.supportsImageInput,
+              isDefault: Boolean(m.isDefault) || idx === 0,
+            })),
+          );
+        } else if (wireProtocol === 'factory_subscription') {
+          setModels((prev) => {
+            const existingIds = new Set(prev.map((m) => m.id));
+            const additions = discovered
+              .filter((m) => !existingIds.has(m.id))
+              .map((m) => ({
+                id: m.id,
+                displayName: m.displayName || m.id,
+                efforts: m.efforts,
+                defaultEffort: m.defaultEffort,
+                supportsImageInput: m.supportsImageInput,
+                isDefault: false,
+              }));
+            return [...prev, ...additions].slice(0, 60);
+          });
+        }
       }
     } catch (err) {
-      setFormProbeError(err instanceof Error ? err.message : '渠道探测失败');
+      setFormProbeError(formatUiError(err, '渠道探测失败'));
     } finally {
       setFormProbeBusy(false);
     }
@@ -869,12 +919,16 @@ export function ModelChannelsPanel({
       setError('Base URL 格式不正确，必须以 http:// 或 https:// 开头（例如 https://api.example.com/v1）');
       return;
     }
-    if (isFactorySub && !editingId && !apiKey.trim()) {
+    if (isFactorySub && (!editingId || !editingHasKey) && !apiKey.trim()) {
       setError('请粘贴该 Droid 订阅账号的 Factory API Key (fk-...)');
       return;
     }
-    if (!isFactorySub && authMode !== 'none' && !editingId && !apiKey.trim()) {
-      setError('当前鉴权模式需要填写 API Key；如为本地免鉴权网关，请将鉴权模式切换为「免鉴权」');
+    if (!isFactorySub && authMode !== 'none' && (!editingId || !editingHasKey || clearSavedApiKey) && !apiKey.trim()) {
+      setError(
+        clearSavedApiKey
+          ? '已勾选清空原密钥，如需保留鉴权模式请填写新的 API Key，或将鉴权模式切换为「免鉴权」'
+          : '当前鉴权模式需要填写 API Key；如为本地免鉴权网关，请将鉴权模式切换为「免鉴权」',
+      );
       return;
     }
     let finalModels = [...models];
@@ -1018,7 +1072,7 @@ export function ModelChannelsPanel({
           <span>
             <strong>{label}</strong>
             {parts.length > 0 ? ` · ${parts.join(' · ')}` : ''}
-            {cd && cd !== '即将重置' ? ` · ${cd}后重置` : ''}
+            {cd ? (cd === '即将重置' ? ' · 即将重置' : ` · ${cd}后重置`) : ''}
           </span>
           <span style={{ color: tone, fontWeight: 600 }}>
             {pool.exhausted ? '已耗尽' : `剩余 ${pool.effectiveRemainingPct}%`}
@@ -1374,7 +1428,14 @@ export function ModelChannelsPanel({
                       )}
                     </div>
                     {budgetPct !== null && (
-                      <div className="v3-channel-budget-bar">
+                      <div
+                        className="v3-channel-budget-bar"
+                        role="progressbar"
+                        aria-label={`${ch.name} 软预算已用比例`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={Math.min(100, Math.max(0, Math.round(budgetPct)))}
+                      >
                         <div
                           style={{
                             width: `${Math.min(100, Math.max(0, budgetPct))}%`,
@@ -1434,6 +1495,7 @@ export function ModelChannelsPanel({
                   </button>
                 ))}
               </div>
+              {presetNote && <FieldHint tone="warn">{presetNote}</FieldHint>}
             </div>
           )}
 
@@ -1588,11 +1650,21 @@ export function ModelChannelsPanel({
                     style={{ flexShrink: 0, minHeight: 34 }}
                     aria-pressed={showApiKey}
                     aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+                    title={
+                      editingId && editingMaskedKey && !apiKey
+                        ? '云端仅保存加密摘要，无法还原原密钥明文；输入新密钥后可预览'
+                        : showApiKey
+                          ? '隐藏输入明文'
+                          : '显示输入明文'
+                    }
                     onClick={() => setShowApiKey((v) => !v)}
                   >
                     {showApiKey ? '隐藏' : '显示'}
                   </button>
                 </div>
+                {!isFactorySubForm && clearSavedApiKey && (
+                  <FieldHint tone="warn">已勾选「清空已保存的 API Key」，取消勾选后可重新输入新密钥。</FieldHint>
+                )}
               </label>
             )}
 
@@ -1653,7 +1725,8 @@ export function ModelChannelsPanel({
                   onClick={() => {
                     setReplaceCustomHeaders(true);
                     setExplicitClearHeaders(false);
-                    setCustomHeaders((prev) => [...prev, { key: '', value: '' }]);
+                    const id = `hdr-${nextHeaderRowIdRef.current++}`;
+                    setCustomHeaders((prev) => [...prev, { id, key: '', value: '' }]);
                   }}
                 >
                   + 添加请求头
@@ -1678,7 +1751,7 @@ export function ModelChannelsPanel({
                     setReplaceCustomHeaders(false);
                     setExplicitClearHeaders(false);
                     setCustomHeaders([]);
-                    setShownHeaderIndices({});
+                    setShownHeaderIds({});
                   }}
                 >
                   撤销并保留原请求头
@@ -1688,10 +1761,10 @@ export function ModelChannelsPanel({
 
             {customHeaders.length > 0 && (
               <div style={{ display: 'grid', gap: 6, marginTop: 8 }}>
-                {customHeaders.map((hdr, idx) => {
-                  const isShown = Boolean(shownHeaderIndices[idx]);
+                {customHeaders.map((hdr) => {
+                  const isShown = Boolean(shownHeaderIds[hdr.id]);
                   return (
-                    <div key={idx} className="v3-channel-header-row">
+                    <div key={hdr.id} className="v3-channel-header-row">
                       <input
                         className="cc-input mono"
                         placeholder="Header 名称 (如 X-Title)"
@@ -1699,7 +1772,7 @@ export function ModelChannelsPanel({
                         onKeyDown={preventFormSubmitOnEnter}
                         onChange={(e) =>
                           setCustomHeaders((prev) =>
-                            prev.map((item, i) => (i === idx ? { ...item, key: e.target.value } : item)),
+                            prev.map((item) => (item.id === hdr.id ? { ...item, key: e.target.value } : item)),
                           )
                         }
                       />
@@ -1714,7 +1787,7 @@ export function ModelChannelsPanel({
                           onKeyDown={preventFormSubmitOnEnter}
                           onChange={(e) =>
                             setCustomHeaders((prev) =>
-                              prev.map((item, i) => (i === idx ? { ...item, value: e.target.value } : item)),
+                              prev.map((item) => (item.id === hdr.id ? { ...item, value: e.target.value } : item)),
                             )
                           }
                         />
@@ -1724,11 +1797,12 @@ export function ModelChannelsPanel({
                           style={{ flexShrink: 0 }}
                           aria-pressed={isShown}
                           aria-label={isShown ? '隐藏请求头值' : '显示请求头值'}
+                          title={isShown ? '隐藏请求头明文' : '显示请求头明文'}
                           onClick={() =>
-                            setShownHeaderIndices((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                            setShownHeaderIds((prev) => ({ ...prev, [hdr.id]: !prev[hdr.id] }))
                           }
                         >
-                          {isShown ? '隐' : '显'}
+                          {isShown ? '隐藏' : '显示'}
                         </button>
                       </div>
                       <button
@@ -1736,8 +1810,14 @@ export function ModelChannelsPanel({
                         className="cc-mini-btn"
                         aria-label="移除该请求头"
                         onClick={() => {
+                          setShownHeaderIds((prev) => {
+                            if (!(hdr.id in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[hdr.id];
+                            return next;
+                          });
                           setCustomHeaders((prev) => {
-                            const next = prev.filter((_, i) => i !== idx);
+                            const next = prev.filter((item) => item.id !== hdr.id);
                             if (next.length === 0 && editingHeaderKeys.length > 0 && !explicitClearHeaders) {
                               setReplaceCustomHeaders(false);
                             }
@@ -1794,7 +1874,7 @@ export function ModelChannelsPanel({
                   disabled={
                     formProbeBusy ||
                     (isFactorySubForm
-                      ? !editingId && !apiKey.trim()
+                      ? (!editingId || !editingHasKey) && !apiKey.trim()
                       : !baseUrl.trim())
                   }
                   onClick={() => void handleProbeForm()}
@@ -1808,6 +1888,13 @@ export function ModelChannelsPanel({
                 </Button>
               </div>
             </div>
+            {(isFactorySubForm ? (!editingId || !editingHasKey) && !apiKey.trim() : !baseUrl.trim()) && (
+              <FieldHint>
+                {isFactorySubForm
+                  ? '请先在上方粘贴 fk-... 密钥后再执行验证。'
+                  : '请先填写有效 Base URL 后再测试连通性。'}
+              </FieldHint>
+            )}
 
             {formProbeError && (
               <div style={{ marginTop: 8 }}>
@@ -1859,7 +1946,8 @@ export function ModelChannelsPanel({
                         className="cc-mini-btn"
                         onClick={() => importAllFilteredDiscovered(filteredDiscovered)}
                       >
-                        导入当前全部 ({filteredDiscovered.length})
+                        导入当前全部 ({filteredDiscovered.length}
+                        {filteredDiscovered.length + models.length > 200 ? ' · 上限 200' : ''})
                       </button>
                     </div>
                     <div className="v3-channel-discovered-chips">
@@ -1923,6 +2011,11 @@ export function ModelChannelsPanel({
             {manualModelHint && (
               <div style={{ fontSize: 11.5, color: 'var(--amber)', marginBottom: 6 }} role="status">
                 {manualModelHint}
+              </div>
+            )}
+            {priceHint && (
+              <div style={{ fontSize: 11.5, color: 'var(--red)', marginBottom: 6 }} role="alert">
+                {priceHint}
               </div>
             )}
 

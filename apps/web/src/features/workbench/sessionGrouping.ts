@@ -7,6 +7,8 @@ import {
   type TaskItem,
 } from '../../lib/api';
 
+export const INDEFINITE_SNOOZE = 0;
+
 export type WorkbenchSelection =
   | { kind: 'task'; id: string }
   | { kind: 'external'; id: string }
@@ -32,6 +34,8 @@ export interface UnifiedSessionItem {
   activeWriting?: boolean;
   isWorktree?: boolean;
   parentTaskId?: string | null;
+  parentTitle?: string | null;
+  supersededAttempts?: number;
   role?: string | null;
   snoozedUntil?: number | null;
   task?: TaskItem;
@@ -147,8 +151,10 @@ export function buildUnifiedSessions(
 ): UnifiedSessionItem[] {
   const projectMap = new Map(projects.map((p) => [p.id, p]));
   const taskIdSet = new Set(tasks.map((t) => t.id));
+  const taskTitleById = new Map(tasks.map((t) => [t.id, t.title.replace(/^\[接管\]\s*/, '')]));
   const resumedExtKeys = new Set<string>();
   const winnerByExtKey = new Map<string, TaskItem>();
+  const attemptCountByExtKey = new Map<string, number>();
   const extractTaskOriginHarnesses = (t: TaskItem): string[] => {
     const ref = t.sourceRef as Record<string, unknown> | undefined;
     const srcH = typeof ref?.sourceHarness === 'string' ? ref.sourceHarness.trim().toLowerCase() : '';
@@ -169,6 +175,7 @@ export function buildUnifiedSessions(
       resumedExtKeys.add(`${t.hostId}::${h}::${extId}`);
     }
     const extKey = canonicalTaskExtKey(t, extId);
+    attemptCountByExtKey.set(extKey, (attemptCountByExtKey.get(extKey) ?? 0) + 1);
     const prev = winnerByExtKey.get(extKey);
     if (!prev) {
       winnerByExtKey.set(extKey, t);
@@ -198,11 +205,13 @@ export function buildUnifiedSessions(
     }
     seenTaskIds.add(t.id);
     const extId = extractTaskExternalId(t);
+    let supersededAttempts = 0;
     if (extId) {
       const extKey = canonicalTaskExtKey(t, extId);
       if (winnerByExtKey.get(extKey)?.id !== t.id) {
         continue;
       }
+      supersededAttempts = Math.max(0, (attemptCountByExtKey.get(extKey) ?? 1) - 1);
     }
 
     const proj = projectMap.get(t.projectId) ?? null;
@@ -212,16 +221,25 @@ export function buildUnifiedSessions(
     const serverVisitedMs = parseMs(t.lastVisitedAt);
     const localVisitedMs = visitedMap[key] ?? 0;
     const visitedMs = Math.max(serverVisitedMs, localVisitedMs);
+    const isManagedOrigin =
+      t.originKind !== 'external_resumed' && t.source !== 'external_takeover';
     const unread =
       t.lifecycleState !== 'settled' &&
       updatedMs > 0 &&
-      (visitedMs === 0 ? t.status === 'waiting_approval' || t.status === 'plan_review' || t.status === 'review' || t.status === 'failed' : updatedMs > visitedMs + 1000);
+      (visitedMs === 0
+        ? t.status === 'waiting_approval' ||
+          t.status === 'plan_review' ||
+          t.status === 'review' ||
+          t.status === 'failed' ||
+          (t.status === 'completed' && isManagedOrigin)
+        : updatedMs > visitedMs + 1000);
     const autoWake =
       t.status === 'waiting_approval' || t.status === 'plan_review' || t.status === 'failed';
     const rawSnooze = snoozedMap[key];
     const snoozedUntil =
       !autoWake && typeof rawSnooze === 'number' ? rawSnooze : null;
     const customTitle = customTitleMap[key]?.trim();
+    const parentTitle = t.parentTaskId ? taskTitleById.get(t.parentTaskId) ?? null : null;
 
     out.push({
       key,
@@ -247,6 +265,8 @@ export function buildUnifiedSessions(
           : 'managed',
       isWorktree: t.mode === 'worktree',
       parentTaskId: t.parentTaskId ?? null,
+      parentTitle,
+      supersededAttempts: supersededAttempts > 0 ? supersededAttempts : undefined,
       role: t.role ?? null,
       snoozedUntil,
       task: t,
@@ -413,7 +433,7 @@ export function partitionLifecycleBuckets(
     const isSnoozed =
       item.status !== 'failed' &&
       item.snoozedUntil != null &&
-      (item.snoozedUntil === 0 || item.snoozedUntil > nowMs);
+      (item.snoozedUntil === INDEFINITE_SNOOZE || item.snoozedUntil > nowMs);
     if (isSnoozed) {
       snoozed.push(item);
       continue;
@@ -502,7 +522,7 @@ export function formatSessionCountBadge(count: number): string {
 
 export function countSessionsByHarness(
   items: ReadonlyArray<{ harness: HarnessKind }>,
-): { total: number; byHarness: Record<HarnessKind, number> } {
+): { total: number; byHarness: Record<HarnessKind, number>; other: number } {
   const byHarness: Record<HarnessKind, number> = {
     codex: 0,
     droid: 0,
@@ -511,12 +531,15 @@ export function countSessionsByHarness(
     dsh: 0,
     pty: 0,
   };
+  let other = 0;
   for (const item of items) {
     if (item.harness in byHarness) {
       byHarness[item.harness] += 1;
+    } else {
+      other += 1;
     }
   }
-  return { total: items.length, byHarness };
+  return { total: items.length, byHarness, other };
 }
 
 export function formatShortTime(iso: string | null | undefined): string {
@@ -531,5 +554,15 @@ export function formatShortTime(iso: string | null | undefined): string {
   if (sameDay) {
     return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
   }
+  if (d.getFullYear() !== now.getFullYear()) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
   return d.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' });
+}
+
+export function formatFullTimestamp(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('zh-CN', { hour12: false });
 }

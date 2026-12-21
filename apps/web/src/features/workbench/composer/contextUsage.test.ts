@@ -17,6 +17,8 @@ describe('Stage 7 ContextUsageRing extractContextUsage', () => {
       windowTokens: 272_000,
       percent: 81,
       isWarning: true,
+      isOverLimit: false,
+      isEstimatedWindow: false,
     });
   });
 
@@ -35,6 +37,8 @@ describe('Stage 7 ContextUsageRing extractContextUsage', () => {
       windowTokens: 200_000,
       percent: 19,
       isWarning: false,
+      isOverLimit: false,
+      isEstimatedWindow: true,
     });
   });
 
@@ -45,6 +49,8 @@ describe('Stage 7 ContextUsageRing extractContextUsage', () => {
       windowTokens: 1_000_000,
       percent: 12,
       isWarning: false,
+      isOverLimit: false,
+      isEstimatedWindow: true,
     });
     expect(extractContextUsage({}, 'droid')).toBeNull();
   });
@@ -66,6 +72,8 @@ describe('Stage 7 ContextUsageRing extractContextUsage', () => {
       windowTokens: 131_072,
       percent: 25,
       isWarning: false,
+      isOverLimit: false,
+      isEstimatedWindow: false,
     });
   });
 });

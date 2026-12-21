@@ -2,6 +2,7 @@ import type { WorktreeMode } from '@cc-agent/protocol';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertCircleIcon,
   ArrowUpIcon,
   CheckIcon,
   CopyIcon,
@@ -12,7 +13,13 @@ import {
 } from '../../../components/ui/icons';
 import type { ComposerChipItem, ThreadCheckpointItem } from '../../../lib/api';
 import { useConfirmArm } from '../../../components/ui/ConfirmArm';
-import { copyTextToClipboard, isFinePointerDevice } from '../../../lib/mobileTouch';
+import {
+  isFinePointerDevice,
+  useBackDismiss,
+  VISUAL_VIEWPORT_EVENT,
+} from '../../../lib/mobileTouch';
+import { useCopyFeedback } from '../../../lib/shortcuts';
+import { formatUiError } from '../../../lib/uiError';
 import type { DayAwareTime } from './timelineFormat';
 
 export function findPrecedingCheckpoint(
@@ -65,13 +72,29 @@ export function UserMessageActions({
     restoreDraft: { text: string; chips?: ComposerChipItem[] },
   ) => Promise<void>;
 }) {
-  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const copyFeedback = useCopyFeedback(1600);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [disabledHint, setDisabledHint] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [rewindError, setRewindError] = useState<string | null>(null);
+  const [busyMode, setBusyMode] = useState<'chat' | 'files' | null>(null);
+  const busy = busyMode !== null;
+  const disabledHintTimerRef = useRef<number | null>(null);
   const rewindWrapRef = useRef<HTMLDivElement | null>(null);
   const rewindPopRef = useRef<HTMLDivElement | null>(null);
   const [popPos, setPopPos] = useState<{ left: number; top: number; openBelow: boolean } | null>(null);
+
+  useBackDismiss(confirmOpen, () => {
+    if (!busy) setConfirmOpen(false);
+  }, 'message-rewind-confirm');
+
+  useEffect(
+    () => () => {
+      if (disabledHintTimerRef.current !== null) {
+        window.clearTimeout(disabledHintTimerRef.current);
+      }
+    },
+    [],
+  );
 
   useLayoutEffect(() => {
     if ((!confirmOpen && !disabledHint) || !rewindWrapRef.current || typeof window === 'undefined') {
@@ -81,7 +104,7 @@ export function UserMessageActions({
     const update = () => {
       if (!rewindWrapRef.current) return;
       const rect = rewindWrapRef.current.getBoundingClientRect();
-      const popW = Math.min(280, window.innerWidth - 20);
+      const popW = Math.min(286, window.innerWidth - 20);
       const left = Math.max(10, Math.min(window.innerWidth - popW - 10, rect.right - popW));
       const openBelow = rect.top < 200;
       const top = openBelow ? Math.min(window.innerHeight - 160, rect.bottom + 6) : Math.max(10, rect.top - 6);
@@ -89,19 +112,23 @@ export function UserMessageActions({
     };
     update();
     window.addEventListener('resize', update);
+    window.addEventListener(VISUAL_VIEWPORT_EVENT, update);
     window.addEventListener('scroll', update, true);
     return () => {
       window.removeEventListener('resize', update);
+      window.removeEventListener(VISUAL_VIEWPORT_EVENT, update);
       window.removeEventListener('scroll', update, true);
     };
   }, [confirmOpen, disabledHint]);
 
   useEffect(() => {
-    if (!confirmOpen) return;
+    if (!confirmOpen && !disabledHint) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
-        setConfirmOpen(false);
+        if (confirmOpen && !busy) setConfirmOpen(false);
+        if (disabledHint) setDisabledHint(null);
       }
     };
     const onPointerDown = (e: PointerEvent) => {
@@ -111,7 +138,8 @@ export function UserMessageActions({
         !rewindWrapRef.current.contains(target) &&
         (!rewindPopRef.current || !rewindPopRef.current.contains(target))
       ) {
-        setConfirmOpen(false);
+        if (confirmOpen && !busy) setConfirmOpen(false);
+        if (disabledHint) setDisabledHint(null);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -120,7 +148,7 @@ export function UserMessageActions({
       window.removeEventListener('keydown', onKey);
       document.removeEventListener('pointerdown', onPointerDown);
     };
-  }, [confirmOpen]);
+  }, [confirmOpen, disabledHint, busy]);
 
   const targetCp = isTaskMode ? findPrecedingCheckpoint(checkpoints, timestamp) : null;
   const rewindDisabled = isRunning || !targetCp || busy;
@@ -131,13 +159,16 @@ export function UserMessageActions({
       : `回退至检查点 #${targetCp.turnSeq}（${targetCp.label || '快照'}）并填回输入框重编`;
 
   async function runRewind(restoreFiles: boolean) {
-    if (!targetCp || !onRewindAndEdit) return;
-    setBusy(true);
+    if (!targetCp || !onRewindAndEdit || busy) return;
+    setBusyMode(restoreFiles ? 'files' : 'chat');
+    setRewindError(null);
     try {
       await onRewindAndEdit(targetCp.turnSeq, restoreFiles, { text, chips });
       setConfirmOpen(false);
+    } catch (err) {
+      setRewindError(formatUiError(err, '回退检查点失败，请稍后重试'));
     } finally {
-      setBusy(false);
+      setBusyMode(null);
     }
   }
 
@@ -146,17 +177,36 @@ export function UserMessageActions({
       {text && (
         <button
           type="button"
-          className={`v3-msg-act-btn v5-icon-act ${copyState === 'ok' ? 'is-ok' : copyState === 'fail' ? 'is-fail' : ''}`}
-          data-tip={copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}
-          aria-label="复制用户消息"
-          onClick={async (e) => {
+          className={`v3-msg-act-btn v5-icon-act ${copyFeedback.state === 'ok' ? 'is-ok' : copyFeedback.state === 'fail' ? 'is-fail' : ''}`}
+          data-tip={
+            copyFeedback.state === 'ok'
+              ? '已复制'
+              : copyFeedback.state === 'fail'
+                ? '复制失败'
+                : '复制'
+          }
+          aria-label={
+            copyFeedback.state === 'ok'
+              ? '已复制用户消息'
+              : copyFeedback.state === 'fail'
+                ? '复制用户消息失败'
+                : '复制用户消息'
+          }
+          onClick={(e) => {
             e.stopPropagation();
-            const ok = await copyTextToClipboard(text);
-            setCopyState(ok ? 'ok' : 'fail');
-            window.setTimeout(() => setCopyState('idle'), 1500);
+            void copyFeedback.copy(text);
           }}
         >
-          {copyState === 'ok' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+          {copyFeedback.state === 'ok' ? (
+            <CheckIcon size={13} />
+          ) : copyFeedback.state === 'fail' ? (
+            <>
+              <AlertCircleIcon size={13} />
+              <span className="v5-arm-micro">失败</span>
+            </>
+          ) : (
+            <CopyIcon size={13} />
+          )}
         </button>
       )}
       {text && onReply && (
@@ -185,10 +235,17 @@ export function UserMessageActions({
               e.stopPropagation();
               if (rewindDisabled) {
                 setDisabledHint(rewindTitle);
-                window.setTimeout(() => setDisabledHint(null), 2800);
+                if (disabledHintTimerRef.current !== null) {
+                  window.clearTimeout(disabledHintTimerRef.current);
+                }
+                disabledHintTimerRef.current = window.setTimeout(() => {
+                  setDisabledHint(null);
+                  disabledHintTimerRef.current = null;
+                }, 2800);
                 return;
               }
               setDisabledHint(null);
+              setRewindError(null);
               setConfirmOpen((v) => !v);
             }}
           >
@@ -201,6 +258,7 @@ export function UserMessageActions({
                 ref={rewindPopRef}
                 className="v3-rewind-confirm-pop v3-rewind-disabled-tip is-fixed-portal"
                 role="status"
+                aria-live="polite"
                 style={
                   popPos
                     ? {
@@ -237,8 +295,15 @@ export function UserMessageActions({
                 <div className="v3-rewind-confirm-title">
                   回退至 #{targetCp.turnSeq}（{targetCp.label || '前置快照'}）并回填草稿？
                 </div>
-                {taskMode !== 'worktree' && (
+                {taskMode !== 'worktree' ? (
                   <div className="v3-rewind-confirm-note">主目录直写模式仅支持回退对话，禁止回滚文件</div>
+                ) : (
+                  <div className="v3-rewind-confirm-note">「对话 + 文件」会覆盖该检查点之后工作区中未提交的文件改动</div>
+                )}
+                {rewindError && (
+                  <div className="v3-tool-err-inline" role="alert" style={{ marginTop: 4 }}>
+                    {rewindError}
+                  </div>
                 )}
                 <div className="v3-rewind-confirm-btns">
                   <button
@@ -247,7 +312,7 @@ export function UserMessageActions({
                     disabled={busy}
                     onClick={() => void runRewind(false)}
                   >
-                    仅回退对话
+                    {busyMode === 'chat' ? '回退中…' : '仅回退对话'}
                   </button>
                   <button
                     type="button"
@@ -256,7 +321,7 @@ export function UserMessageActions({
                     title={taskMode !== 'worktree' ? '主目录直写模式禁止回滚文件' : '同时恢复工作区文件至该检查点'}
                     onClick={() => void runRewind(true)}
                   >
-                    对话 + 文件
+                    {busyMode === 'files' ? '回滚中…' : '对话 + 文件'}
                   </button>
                   <button
                     type="button"
@@ -301,8 +366,9 @@ export function AssistantMessageActions({
   onScrollToTop: () => void;
   onForkFromEvent?: (eventId: string) => Promise<void>;
 }) {
-  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const copyFeedback = useCopyFeedback(1600);
   const [forking, setForking] = useState(false);
+  const [forkError, setForkError] = useState<string | null>(null);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const forkConfirm = useConfirmArm(3500);
 
@@ -316,17 +382,36 @@ export function AssistantMessageActions({
         {text && (
           <button
             type="button"
-            className={`v3-msg-act-btn v5-icon-act ${copyState === 'ok' ? 'is-ok' : copyState === 'fail' ? 'is-fail' : ''}`}
-            data-tip={copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制回复'}
-            aria-label="复制本条回复"
-            onClick={async (e) => {
+            className={`v3-msg-act-btn v5-icon-act ${copyFeedback.state === 'ok' ? 'is-ok' : copyFeedback.state === 'fail' ? 'is-fail' : ''}`}
+            data-tip={
+              copyFeedback.state === 'ok'
+                ? '已复制'
+                : copyFeedback.state === 'fail'
+                  ? '复制失败'
+                  : '复制回复'
+            }
+            aria-label={
+              copyFeedback.state === 'ok'
+                ? '已复制本条回复'
+                : copyFeedback.state === 'fail'
+                  ? '复制本条回复失败'
+                  : '复制本条回复'
+            }
+            onClick={(e) => {
               e.stopPropagation();
-              const ok = await copyTextToClipboard(text);
-              setCopyState(ok ? 'ok' : 'fail');
-              window.setTimeout(() => setCopyState('idle'), 1500);
+              void copyFeedback.copy(text);
             }}
           >
-            {copyState === 'ok' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+            {copyFeedback.state === 'ok' ? (
+              <CheckIcon size={13} />
+            ) : copyFeedback.state === 'fail' ? (
+              <>
+                <AlertCircleIcon size={13} />
+                <span className="v5-arm-micro">失败</span>
+              </>
+            ) : (
+              <CopyIcon size={13} />
+            )}
           </button>
         )}
         {text && onReply && (
@@ -348,14 +433,17 @@ export function AssistantMessageActions({
             type="button"
             className={`v3-msg-act-btn v5-icon-act ${forkConfirm.armed ? 'v3-inline-confirm-danger has-arm-label' : ''}`}
             disabled={forking}
-            data-tip="从此条回复分叉新会话"
+            data-tip={forking ? '正在分叉新会话…' : '从此条回复分叉新会话'}
             aria-label="从此条回复分叉出独立 Worktree 新会话"
             onClick={(e) => {
               e.stopPropagation();
               const runFork = async () => {
                 setForking(true);
+                setForkError(null);
                 try {
                   await onForkFromEvent(blockId);
+                } catch (err) {
+                  setForkError(formatUiError(err, '分叉会话失败，请重试'));
                 } finally {
                   setForking(false);
                 }
@@ -368,7 +456,11 @@ export function AssistantMessageActions({
             }}
           >
             <GitForkIcon size={13} />
-            {forkConfirm.armed && <span className="v5-arm-micro">确认?</span>}
+            {forking ? (
+              <span className="v5-arm-micro">分叉中…</span>
+            ) : (
+              forkConfirm.armed && <span className="v5-arm-micro">确认?</span>
+            )}
           </button>
         )}
         {showSecondaryInline && (
@@ -400,6 +492,11 @@ export function AssistantMessageActions({
           </button>
         )}
       </div>
+      {forkError && (
+        <span className="v3-tool-err-inline" role="alert" style={{ fontSize: 11 }}>
+          {forkError}
+        </span>
+      )}
       {(turnDuration || dayTime) && (
         <span className="v3-msg-act-meta mono" data-tip={dayTime?.full}>
           {turnDuration ? `${turnDuration}` : null}

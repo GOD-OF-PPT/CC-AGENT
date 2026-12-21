@@ -8,7 +8,8 @@ import {
   type ProjectItem,
   type UsageSummaryResponse,
 } from '../../lib/api';
-import { Badge, Banner, Button, Card, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
+import { formatUiError } from '../../lib/uiError';
+import { Badge, Banner, Button, Card, FieldHint, HarnessBadge, StatePanel, StudioSelect } from '../../components/ui/primitives';
 import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { resolveChannelModels } from '../../lib/modelCatalog';
 
@@ -16,6 +17,33 @@ interface AutomationsUsagePageProps {
   projects: ProjectItem[];
   modelChannels?: ModelChannelItem[];
   onOpenTask: (taskId: string) => void;
+}
+
+const DEFAULT_CRON_BY_MODE: Record<'task' | 'watchdog_task' | 'wake_task', string> = {
+  task: '0 9 * * *',
+  watchdog_task: '*/3 * * * *',
+  wake_task: '*/30 * * * *',
+};
+
+function formatDateTimeSafe(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function isValidFiveFieldCron(expr: string): boolean {
+  const trimmed = expr.trim();
+  if (!trimmed) return false;
+  if (trimmed === '@once') return true;
+  const parts = trimmed.split(/\s+/);
+  return parts.length === 5 && parts.every((p) => /^[\d*,/-]+$/.test(p));
 }
 
 export function AutomationsUsagePage({
@@ -26,38 +54,54 @@ export function AutomationsUsagePage({
   const [autos, setAutos] = useState<AutomationItem[]>([]);
   const [runs, setRuns] = useState<Array<{ id: string; automationId: string; taskId: string | null; status: string; note: string | null; triggeredAt: string }>>([]);
   const [usage, setUsage] = useState<UsageSummaryResponse | null>(null);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [activeTab, setActiveTab] = useState<'schedules' | 'usage'>('schedules');
+  const [createOpen, setCreateOpen] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth > 640));
+  const [showAllRuns, setShowAllRuns] = useState(false);
   const [projectId, setProjectId] = useState(projects[0]?.id || '');
   const [mode, setMode] = useState<'task' | 'watchdog_task' | 'wake_task'>('task');
   const [targetTaskId, setTargetTaskId] = useState('');
   const [name, setName] = useState('');
   const [triggerKind, setTriggerKind] = useState<'cron' | 'delay'>('cron');
   const [delayMinutes, setDelayMinutes] = useState('15');
-  const [cronExpr, setCronExpr] = useState('0 9 * * *');
+  const [cronExpr, setCronExpr] = useState(DEFAULT_CRON_BY_MODE.task);
   const [prompt, setPrompt] = useState('');
   const [harness, setHarness] = useState<HarnessKind>('codex');
   const [channelId, setChannelId] = useState<string | null>(null);
   const [offlinePolicy, setOfflinePolicy] = useState<'queue' | 'skip'>('queue');
   const enabledChannels = modelChannels.filter((c) => c.enabled);
   const channelById = new Map(modelChannels.map((c) => [c.id, c]));
-  const [busy, setBusy] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
   const deleteConfirm = useKeyedConfirmArm(3500);
 
-  async function refresh() {
+  async function refresh(isManual = false) {
+    if (isManual) setRefreshing(true);
+    setError(null);
     try {
       const [aRes, uRes] = await Promise.all([automationsApi.list(), usageApi.summary(30)]);
       setAutos(aRes.items);
       setRuns(aRes.recentRuns ?? []);
       setUsage(uRes);
+      setLoadFailed(false);
+      if (aRes.items.length === 0) {
+        setCreateOpen(true);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载自动化与用量数据失败');
+      setLoadFailed(true);
+      setError(formatUiError(err, '加载自动化与用量数据失败'));
+    } finally {
+      setInitialLoading(false);
+      if (isManual) setRefreshing(false);
     }
   }
 
   useEffect(() => {
-    void refresh();
+    void refresh(false);
   }, []);
 
   useEffect(() => {
@@ -69,23 +113,40 @@ export function AutomationsUsagePage({
     const pid = projectId || projects[0]?.id;
     const trimmedTarget = targetTaskId.trim();
     const parsedDelayMins = Number(delayMinutes);
-    if (!name.trim()) return;
-    if (triggerKind === 'cron' && !cronExpr.trim()) return;
+    setFormError(null);
+    setError(null);
+    setNotice(null);
+    if (!name.trim()) {
+      setFormError('请填写自动化任务名称');
+      return;
+    }
+    if (triggerKind === 'cron') {
+      if (!cronExpr.trim()) {
+        setFormError('请填写 5 段 Cron 表达式（例如 0 9 * * * 表示每天 09:00）');
+        return;
+      }
+      if (!isValidFiveFieldCron(cronExpr)) {
+        setFormError('Cron 表达式需为标准 5 段格式（分 时 日 月 周），例如 0 9 * * * 或 */15 * * * *');
+        return;
+      }
+    }
     if (triggerKind === 'delay' && (!Number.isFinite(parsedDelayMins) || parsedDelayMins <= 0)) {
-      setError('请填写大于 0 的倒计时分钟数');
+      setFormError('请填写大于 0 的倒计时分钟数');
       return;
     }
     if (isExistingTaskMode && !trimmedTarget) {
-      setError('请填写目标会话 ID（例如 t-d1694dd2）');
+      setFormError('请填写目标会话 ID（例如 t-d1694dd2）');
       return;
     }
-    if (!isExistingTaskMode && !pid) return;
-    setBusy(true);
-    setError(null);
-    setNotice(null);
+    if (!isExistingTaskMode && !pid) {
+      setFormError('暂无已登记项目，请先在侧栏新建项目后再创建定时任务');
+      return;
+    }
+    setBusyKey('create');
     try {
       const selectedCh = channelId ? channelById.get(channelId) : undefined;
       const chCat = selectedCh ? resolveChannelModels(selectedCh) : null;
+      const delaySec = Math.max(1, Math.round(parsedDelayMins * 60));
       await automationsApi.create({
         ...(isExistingTaskMode ? { targetTaskId: trimmedTarget } : { projectId: pid }),
         mode,
@@ -93,7 +154,7 @@ export function AutomationsUsagePage({
         ...(triggerKind === 'delay'
           ? {
               cronExpr: '@once',
-              delaySeconds: Math.max(1, Math.round(parsedDelayMins * 60)),
+              delaySeconds: delaySec,
               maxRuns: 1,
             }
           : {
@@ -113,16 +174,16 @@ export function AutomationsUsagePage({
         mode === 'watchdog_task'
           ? '已创建云端防停守护规则'
           : triggerKind === 'delay'
-            ? `已创建单次倒计时唤醒（${parsedDelayMins} 分钟后触发一次）`
+            ? `已创建单次倒计时唤醒（约 ${parsedDelayMins} 分钟 / ${delaySec} 秒后触发一次）`
             : mode === 'wake_task'
               ? '已创建定时唤醒规则'
               : '已创建 Cron 定时自动化任务',
       );
-      await refresh();
+      await refresh(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '创建定时任务失败');
+      setFormError(formatUiError(err, '创建定时任务失败'));
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   }
 
@@ -140,8 +201,11 @@ export function AutomationsUsagePage({
     if (status === 'healthy_running') return '健康运行中';
     if (status === 'queued_offline') return '离线排队';
     if (status === 'skipped_offline') return '离线跳过';
-    return status;
+    if (status === 'failed' || status === 'error') return '执行失败';
+    return `状态：${status}`;
   }
+
+  const visibleRuns = showAllRuns ? runs : runs.slice(0, 12);
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14 }}>
@@ -173,14 +237,37 @@ export function AutomationsUsagePage({
               近 30 天用量
             </button>
           </div>
-          <Button type="button" size="sm" onClick={() => void refresh()}>
+          <Button
+            type="button"
+            size="sm"
+            loading={refreshing}
+            loadingLabel="刷新中…"
+            disabled={refreshing || initialLoading}
+            onClick={() => void refresh(true)}
+          >
             刷新数据
           </Button>
         </div>
       </div>
 
-      {error && <Banner tone="error">{error}</Banner>}
-      {notice && <Banner tone="green">{notice}</Banner>}
+      {error && (
+        <Banner
+          tone="error"
+          onDismiss={() => setError(null)}
+          action={
+            <Button type="button" size="sm" onClick={() => void refresh(true)}>
+              重试
+            </Button>
+          }
+        >
+          {error}
+        </Banner>
+      )}
+      {notice && (
+        <Banner tone="green" onDismiss={() => setNotice(null)}>
+          {notice}
+        </Banner>
+      )}
 
       {activeTab === 'usage' && (
         usage ? (
@@ -213,7 +300,7 @@ export function AutomationsUsagePage({
               </div>
             </div>
 
-            {usage.byHarness.length > 0 && (
+            {usage.byHarness.length > 0 ? (
               <div style={{ display: 'grid', gap: 6 }}>
                 <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--dim)' }}>按执行器 CLI 汇总</div>
                 {usage.byHarness.map((row) => (
@@ -231,6 +318,8 @@ export function AutomationsUsagePage({
                   </div>
                 ))}
               </div>
+            ) : (
+              <FieldHint>近 30 天暂无按执行器维度汇总的调用记录</FieldHint>
             )}
 
             {usage.byChannel && usage.byChannel.length > 0 && (
@@ -259,10 +348,16 @@ export function AutomationsUsagePage({
               </div>
             )}
           </Card>
+        ) : initialLoading ? (
+          <StatePanel variant="loading" title="正在加载近 30 天用量统计…" />
         ) : (
-          <Card title="近 30 天用量与运行统计">
-            <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>正在加载用量统计…</div>
-          </Card>
+          <StatePanel
+            variant="error"
+            title="用量统计加载失败"
+            description={error || '无法连接服务端拉取用量统计，请重试。'}
+            actionLabel="重新加载"
+            onAction={() => void refresh(true)}
+          />
         )
       )}
 
@@ -270,14 +365,17 @@ export function AutomationsUsagePage({
         <>
           <details
             className="cc-card cc-auto-create-details"
-            open={autos.length === 0 || (typeof window === 'undefined' ? true : window.innerWidth > 640)}
+            open={createOpen}
+            onToggle={(e) => setCreateOpen(e.currentTarget.open)}
           >
             <summary className="cc-auto-create-summary">
               <div>
                 <strong>新建定时自动化</strong>
                 <span>支持 Cron 周期任务、云端防停守护与单次倒计时唤醒</span>
               </div>
-              <span className="cc-auto-create-toggle-pill">+ 配置</span>
+              <span className="cc-auto-create-toggle-pill">
+                {createOpen ? '收起配置' : '+ 配置'}
+              </span>
             </summary>
             <div style={{ display: 'grid', gap: 12, marginTop: 12 }}>
               <div className="cc-auto-fields-grid">
@@ -288,16 +386,19 @@ export function AutomationsUsagePage({
                     value={mode}
                     onChange={(raw) => {
                       const next = raw as 'task' | 'watchdog_task' | 'wake_task';
+                      const wasDefaultCron = Object.values(DEFAULT_CRON_BY_MODE).includes(cronExpr.trim());
                       setMode(next);
+                      setFormError(null);
                       if (next === 'watchdog_task') {
                         setTriggerKind('cron');
-                        setCronExpr('*/3 * * * *');
+                        if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.watchdog_task);
                         setOfflinePolicy('skip');
                       } else if (next === 'wake_task') {
-                        setCronExpr('*/30 * * * *');
+                        if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.wake_task);
                         setOfflinePolicy('skip');
                       } else {
-                        setCronExpr('0 9 * * *');
+                        if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.task);
+                        setOfflinePolicy('queue');
                       }
                     }}
                     options={[
@@ -321,7 +422,10 @@ export function AutomationsUsagePage({
                     <input
                       className="cc-input mono"
                       value={targetTaskId}
-                      onChange={(e) => setTargetTaskId(e.target.value)}
+                      onChange={(e) => {
+                        setTargetTaskId(e.target.value);
+                        if (formError) setFormError(null);
+                      }}
                       placeholder="目标会话 ID，如 t-d1694dd2"
                     />
                   )}
@@ -331,7 +435,10 @@ export function AutomationsUsagePage({
                   <input
                     className="cc-input"
                     value={name}
-                    onChange={(e) => setName(e.target.value)}
+                    onChange={(e) => {
+                      setName(e.target.value);
+                      if (formError) setFormError(null);
+                    }}
                     placeholder="任务名称（如每日巡检依赖）"
                   />
                 </label>
@@ -340,7 +447,10 @@ export function AutomationsUsagePage({
                   <StudioSelect
                     ariaLabel="选择触发方式"
                     value={triggerKind}
-                    onChange={(raw) => setTriggerKind(raw as 'cron' | 'delay')}
+                    onChange={(raw) => {
+                      setTriggerKind(raw as 'cron' | 'delay');
+                      setFormError(null);
+                    }}
                     options={[
                       { value: 'cron', label: '周期 Cron' },
                       { value: 'delay', label: '单次倒计时 (分钟)' },
@@ -350,19 +460,29 @@ export function AutomationsUsagePage({
                 <label className="cc-field">
                   <span className="cc-label">{triggerKind === 'cron' ? 'Cron 表达式 (上海时区)' : '倒计时分钟数'}</span>
                   {triggerKind === 'cron' ? (
-                    <input
-                      className="cc-input mono"
-                      value={cronExpr}
-                      onChange={(e) => setCronExpr(e.target.value)}
-                      placeholder="0 9 * * *"
-                    />
+                    <>
+                      <input
+                        className="cc-input mono"
+                        value={cronExpr}
+                        onChange={(e) => {
+                          setCronExpr(e.target.value);
+                          if (formError) setFormError(null);
+                        }}
+                        placeholder="0 9 * * *"
+                      />
+                      <FieldHint>5 段格式（分 时 日 月 周），如 0 9 * * *（每日 9:00）</FieldHint>
+                    </>
                   ) : (
                     <input
                       type="number"
                       min={1}
+                      step={1}
                       className="cc-input mono"
                       value={delayMinutes}
-                      onChange={(e) => setDelayMinutes(e.target.value)}
+                      onChange={(e) => {
+                        setDelayMinutes(e.target.value);
+                        if (formError) setFormError(null);
+                      }}
                       placeholder="分钟数，如 15"
                     />
                   )}
@@ -424,12 +544,21 @@ export function AutomationsUsagePage({
                 />
               </label>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              {formError && <FieldHint tone="error">{formError}</FieldHint>}
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                {!name.trim() ? (
+                  <FieldHint>请先填写任务名称后再创建</FieldHint>
+                ) : (
+                  <span />
+                )}
                 <Button
                   type="button"
                   variant="primary"
                   size="sm"
-                  disabled={busy || !name.trim()}
+                  loading={busyKey === 'create'}
+                  loadingLabel="创建中…"
+                  disabled={busyKey !== null || !name.trim()}
                   onClick={() => void handleCreate()}
                 >
                   创建定时任务
@@ -439,119 +568,156 @@ export function AutomationsUsagePage({
           </details>
 
           <Card title={`已配置的定时任务 (${autos.length})`}>
-            {autos.length === 0 ? (
+            {initialLoading ? (
+              <StatePanel variant="loading" compact title="正在加载定时任务…" />
+            ) : loadFailed && autos.length === 0 ? (
+              <StatePanel
+                variant="error"
+                compact
+                title="定时任务列表加载失败"
+                description={error || '无法连接服务端拉取定时任务配置。'}
+                actionLabel="重试"
+                onAction={() => void refresh(true)}
+              />
+            ) : autos.length === 0 ? (
               <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>尚未配置定时自动化任务。</div>
             ) : (
               <div style={{ display: 'grid', gap: 8 }}>
-                {autos.map((a) => (
-                  <div
-                    key={a.id}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      flexWrap: 'wrap',
-                      gap: 10,
-                      padding: '10px 12px',
-                      borderRadius: 8,
-                      background: 'var(--well)',
-                      border: '1px solid var(--hair)',
-                      minWidth: 0,
-                    }}
-                  >
-                    <div style={{ minWidth: 0, flex: '1 1 200px', overflowWrap: 'anywhere' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <strong style={{ color: 'var(--ink)', fontSize: 13 }}>{a.name}</strong>
-                        {renderModeBadge(a.mode)}
-                        <Badge tone={a.enabled ? 'green' : 'default'}>{a.enabled ? '运行中' : '已暂停'}</Badge>
-                        {(a.maxRuns != null || (a.runCount ?? 0) > 0) && (
-                          <Badge tone="blue">
-                            {a.maxRuns != null ? `${a.runCount ?? 0}/${a.maxRuns} 次` : `已执行 ${a.runCount ?? 0} 次`}
-                          </Badge>
+                {autos.map((a) => {
+                  const toggleKey = `toggle:${a.id}`;
+                  const triggerKey = `trigger:${a.id}`;
+                  const delKey = `delete:${a.id}`;
+                  const rowBusy = busyKey === toggleKey || busyKey === triggerKey || busyKey === delKey;
+                  return (
+                    <div
+                      key={a.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 10,
+                        padding: '10px 12px',
+                        borderRadius: 8,
+                        background: 'var(--well)',
+                        border: '1px solid var(--hair)',
+                        minWidth: 0,
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: '1 1 200px', overflowWrap: 'anywhere' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <strong style={{ color: 'var(--ink)', fontSize: 13 }}>{a.name}</strong>
+                          {renderModeBadge(a.mode)}
+                          <Badge tone={a.enabled ? 'green' : 'default'}>{a.enabled ? '运行中' : '已暂停'}</Badge>
+                          {(a.maxRuns != null || (a.runCount ?? 0) > 0) && (
+                            <Badge tone="blue">
+                              {a.maxRuns != null ? `${a.runCount ?? 0}/${a.maxRuns} 次` : `已执行 ${a.runCount ?? 0} 次`}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--dim)', marginTop: 3 }}>
+                          {a.cronExpr === '@once' && a.runAt
+                            ? `单次 ${formatDateTimeSafe(a.runAt)}`
+                            : `${a.cronExpr} (${a.timezone || 'Asia/Shanghai'})`}
+                          {' · '}
+                          {a.channelId ? `${channelById.get(a.channelId)?.name ?? a.channelId} (${a.harness})` : a.harness}
+                          {' · '}离线：{a.offlinePolicy === 'skip' ? '跳过' : '排队补跑'}
+                          {a.lastRunAt ? ` · 上次：${formatDateTimeSafe(a.lastRunAt)}` : ''}
+                        </div>
+                        {a.targetTaskId && (
+                          <div style={{ marginTop: 4 }}>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => onOpenTask(a.targetTaskId!)}
+                            >
+                              目标会话：{a.targetTaskId} →
+                            </Button>
+                          </div>
                         )}
                       </div>
-                      <div className="mono" style={{ fontSize: 11, color: 'var(--dim)', marginTop: 3 }}>
-                        {a.cronExpr === '@once' && a.runAt
-                          ? `单次 ${new Date(a.runAt).toLocaleString()}`
-                          : `${a.cronExpr} (${a.timezone || 'Asia/Shanghai'})`}
-                        {' · '}
-                        {a.channelId ? `${channelById.get(a.channelId)?.name ?? a.channelId} (${a.harness})` : a.harness}
-                        {' · '}离线：{a.offlinePolicy === 'skip' ? '跳过' : '排队补跑'}
-                        {a.lastRunAt ? ` · 上次：${new Date(a.lastRunAt).toLocaleString()}` : ''}
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          loading={busyKey === toggleKey}
+                          loadingLabel={a.enabled ? '暂停中…' : '启用中…'}
+                          disabled={rowBusy}
+                          onClick={async () => {
+                            setBusyKey(toggleKey);
+                            setError(null);
+                            setNotice(null);
+                            try {
+                              await automationsApi.update(a.id, { enabled: !a.enabled });
+                              setNotice(a.enabled ? `已暂停「${a.name}」` : `已启用「${a.name}」`);
+                              await refresh(false);
+                            } catch (err) {
+                              setError(formatUiError(err, '更新状态失败'));
+                            } finally {
+                              setBusyKey(null);
+                            }
+                          }}
+                        >
+                          {a.enabled ? '暂停' : '启用'}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="default"
+                          loading={busyKey === triggerKey}
+                          loadingLabel="触发中…"
+                          disabled={rowBusy}
+                          onClick={async () => {
+                            setBusyKey(triggerKey);
+                            setError(null);
+                            setNotice(null);
+                            try {
+                              const r = await automationsApi.trigger(a.id);
+                              setNotice(`已触发「${a.name}」（状态：${formatRunStatus(r.status)}）`);
+                              await refresh(false);
+                            } catch (err) {
+                              setError(formatUiError(err, '手动触发失败'));
+                            } finally {
+                              setBusyKey(null);
+                            }
+                          }}
+                        >
+                          立即触发
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="danger"
+                          aria-label={deleteConfirm.armedKey === a.id ? `确认删除 ${a.name}` : `删除 ${a.name}`}
+                          data-tip={deleteConfirm.armedKey === a.id ? '3.5 秒内再次点击确认，按 Esc 取消' : undefined}
+                          loading={busyKey === delKey}
+                          loadingLabel="删除中…"
+                          disabled={rowBusy}
+                          onClick={() =>
+                            deleteConfirm.trigger(a.id, async () => {
+                              setBusyKey(delKey);
+                              setError(null);
+                              setNotice(null);
+                              try {
+                                await automationsApi.delete(a.id);
+                                setNotice(`已删除定时任务「${a.name}」`);
+                                await refresh(false);
+                              } catch (err) {
+                                setError(formatUiError(err, `删除定时任务「${a.name}」失败`));
+                              } finally {
+                                setBusyKey(null);
+                              }
+                            })
+                          }
+                        >
+                          {deleteConfirm.armedKey === a.id ? '确认删除？' : '删除'}
+                        </Button>
                       </div>
-                      {a.targetTaskId && (
-                        <div style={{ marginTop: 4 }}>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => onOpenTask(a.targetTaskId!)}
-                          >
-                            目标会话：{a.targetTaskId} →
-                          </Button>
-                        </div>
-                      )}
                     </div>
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        disabled={busy}
-                        onClick={async () => {
-                          setBusy(true);
-                          try {
-                            await automationsApi.update(a.id, { enabled: !a.enabled });
-                            setNotice(a.enabled ? `已暂停「${a.name}」` : `已启用「${a.name}」`);
-                            await refresh();
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : '更新状态失败');
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        {a.enabled ? '暂停' : '启用'}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="default"
-                        disabled={busy}
-                        onClick={async () => {
-                          setBusy(true);
-                          setError(null);
-                          try {
-                            const r = await automationsApi.trigger(a.id);
-                            setNotice(`已触发「${a.name}」（状态：${formatRunStatus(r.status)}）`);
-                            await refresh();
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : '手动触发失败');
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        立即触发
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="danger"
-                        disabled={busy}
-                        onClick={() =>
-                          deleteConfirm.trigger(a.id, async () => {
-                            await automationsApi.delete(a.id);
-                            setNotice(`已删除定时任务「${a.name}」`);
-                            await refresh();
-                          })
-                        }
-                      >
-                        {deleteConfirm.armedKey === a.id ? '确认删除？' : '删除'}
-                      </Button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </Card>
@@ -559,7 +725,7 @@ export function AutomationsUsagePage({
           {runs.length > 0 && (
             <Card title={`近期触发记录 (${runs.length})`}>
               <div style={{ display: 'grid', gap: 6 }}>
-                {runs.slice(0, 12).map((r) => (
+                {visibleRuns.map((r) => (
                   <div
                     key={r.id}
                     style={{
@@ -586,14 +752,16 @@ export function AutomationsUsagePage({
                             ? 'green'
                             : r.status === 'queued_offline'
                               ? 'amber'
-                              : 'default'
+                              : r.status === 'failed' || r.status === 'error'
+                                ? 'red'
+                                : 'default'
                         }
                       >
                         {formatRunStatus(r.status)}
                       </Badge>
                       <span style={{ color: 'var(--text)' }}>{r.note || r.automationId}</span>
                       <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                        {new Date(r.triggeredAt).toLocaleString()}
+                        {formatDateTimeSafe(r.triggeredAt)}
                       </span>
                     </div>
                     {r.taskId && (
@@ -603,6 +771,21 @@ export function AutomationsUsagePage({
                     )}
                   </div>
                 ))}
+                {runs.length > 12 && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 4 }}>
+                    <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                      {showAllRuns ? `已显示全部 ${runs.length} 条记录` : `当前仅显示最近 12 条（共 ${runs.length} 条）`}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setShowAllRuns((v) => !v)}
+                    >
+                      {showAllRuns ? '收起' : `展开全部 (${runs.length})`}
+                    </Button>
+                  </div>
+                )}
               </div>
             </Card>
           )}

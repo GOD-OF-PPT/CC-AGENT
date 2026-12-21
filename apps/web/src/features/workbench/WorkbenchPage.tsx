@@ -60,7 +60,10 @@ import {
 } from '../../lib/mobileTouch';
 import { DharmaLotusBuddhaBackdrop } from '../../components/dharma/DharmaLotusBuddhaBackdrop';
 import { DharmaWoodenFishWidget } from '../../components/dharma/DharmaWoodenFishWidget';
-import { Banner, Badge, Button, StatusDot, StudioSelect } from '../../components/ui/primitives';
+import { Banner, Badge, Button, StatePanel, StatusDot, StudioSelect } from '../../components/ui/primitives';
+import { useConfirmArm } from '../../components/ui/ConfirmArm';
+import { formatUiError } from '../../lib/uiError';
+import { useModalFocus } from '../../lib/useModalFocus';
 import {
   getDharmaVariant,
   isDharmaLightTheme,
@@ -299,6 +302,10 @@ interface WorkbenchPageProps {
   selection: WorkbenchSelection;
   detail: TaskDetailResponse | null;
   detailLoading?: boolean;
+  detailError?: string | null;
+  workspaceError?: string | null;
+  authExpiredNotice?: boolean;
+  onRelogin?: () => void;
   hosts: HostItem[];
   projects: ProjectItem[];
   tasks: TaskItem[];
@@ -353,6 +360,10 @@ export function WorkbenchPage({
   selection,
   detail,
   detailLoading = false,
+  detailError = null,
+  workspaceError = null,
+  authExpiredNotice = false,
+  onRelogin,
   hosts,
   projects,
   tasks,
@@ -401,6 +412,10 @@ export function WorkbenchPage({
 }: WorkbenchPageProps) {
   const [prompt, setPrompt] = useState('');
   const [chips, setChips] = useState<ComposerChipItem[]>([]);
+  const promptRef = useRef(prompt);
+  promptRef.current = prompt;
+  const chipsRef = useRef(chips);
+  chipsRef.current = chips;
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [queueItems, setQueueItems] = useState<ThreadQueueItem[]>([]);
   const [checkpoints, setCheckpoints] = useState<ThreadCheckpointItem[]>([]);
@@ -432,7 +447,25 @@ export function WorkbenchPage({
   const [viewFilterOpen, setViewFilterOpen] = useState(false);
   const [mobileSessionSheetOpen, setMobileSessionSheetOpen] = useState(false);
   const [timelineFindOpen, setTimelineFindOpen] = useState(false);
+  const [extStaleError, setExtStaleError] = useState<string | null>(null);
+  const [approvingSetupTaskId, setApprovingSetupTaskId] = useState<string | null>(null);
+  const [mobileRenameModal, setMobileRenameModal] = useState<{
+    item: { kind: 'task' | 'external'; id: string; key: string; title: string };
+    value: string;
+    error: string | null;
+  } | null>(null);
+  const mobileRenameCardRef = useRef<HTMLDivElement | null>(null);
+  const cancelContractConfirm = useConfirmArm(3500);
+  const quickPromptReplaceConfirm = useConfirmArm(3500);
+  const [pendingQuickPrompt, setPendingQuickPrompt] = useState<string | null>(null);
   const isMobileTouch = useIsMobileTouch();
+
+  useModalFocus({
+    open: Boolean(mobileRenameModal),
+    containerRef: mobileRenameCardRef,
+    onClose: () => setMobileRenameModal(null),
+  });
+  useBackDismiss(Boolean(mobileRenameModal), () => setMobileRenameModal(null), 'mobile-rename-modal');
   const [isMobileDockViewport, setIsMobileDockViewport] = useState<boolean>(
     () => typeof window !== 'undefined' && window.innerWidth <= 920,
   );
@@ -581,6 +614,11 @@ export function WorkbenchPage({
     setAttachments([]);
     attachmentsOwnerKeyRef.current = null;
     setAttachmentsOwnerKey(null);
+    setError(null);
+    setExtStaleError(null);
+    setPendingQuickPrompt(null);
+    quickPromptReplaceConfirm.disarm();
+    cancelContractConfirm.disarm();
     setHeaderMoreOpen(false);
     setViewFilterOpen(false);
     setTimelineFindOpen(false);
@@ -1045,9 +1083,15 @@ export function WorkbenchPage({
         if (oldestKey) cache.delete(oldestKey);
       }
       setExtPreview(mergedRes);
+      setExtStaleError(null);
     } catch (err) {
-      if (extReqSeqRef.current === reqSeq && !cached) {
-        setExtError(err instanceof Error ? err.message : '无法加载外部会话记录');
+      if (extReqSeqRef.current === reqSeq) {
+        const msg = formatUiError(err, '无法加载外部会话记录');
+        if (!cached) {
+          setExtError(msg);
+        } else {
+          setExtStaleError(msg);
+        }
       }
     } finally {
       if (extReqSeqRef.current === reqSeq) {
@@ -1515,12 +1559,20 @@ export function WorkbenchPage({
       c: ComposerChipItem[],
       a: ComposerAttachment[],
     ) => {
-      saveThreadTextAndChips(submitThreadKey, p, c);
-      saveThreadAttachmentsImmediate(submitThreadKey, a);
       if (isStillOnSubmitThread()) {
+        const hasNewUserInput = Boolean(promptRef.current.trim() || chipsRef.current.length > 0);
+        if (hasNewUserInput) {
+          showTransientNotice('上一条发送失败；已保留你当前正在输入的新内容，未强行覆盖');
+          return;
+        }
+        saveThreadTextAndChips(submitThreadKey, p, c);
+        saveThreadAttachmentsImmediate(submitThreadKey, a);
         setPrompt(p);
         setChips(c);
         setAttachments(a);
+      } else {
+        saveThreadTextAndChips(submitThreadKey, p, c);
+        saveThreadAttachmentsImmediate(submitThreadKey, a);
       }
     };
 
@@ -1542,6 +1594,10 @@ export function WorkbenchPage({
     }
     if (selection.kind === 'external' && !selectedExternal) {
       setError('正在同步宿主机历史会话，请稍候再试。');
+      return false;
+    }
+    if (attachmentsOwnerKeyRef.current !== submitThreadKey) {
+      showTransientNotice('正在恢复本会话草稿附件，请稍候再试…');
       return false;
     }
 
@@ -1577,13 +1633,23 @@ export function WorkbenchPage({
         setSubmitBusyLabel('正在下发 Steer 纠偏指令…');
       }
       if (isCrossExecutorSubmit && opts.targetHarness) {
-        const pf = await tasksApi
-          .switchPreflight(activeTask.id, {
+        let pf: SwitchPreflightResponse | null = null;
+        try {
+          pf = await tasksApi.switchPreflight(activeTask.id, {
             targetHarness: opts.targetHarness,
             targetChannelId: opts.targetChannelId ?? null,
             targetModel: opts.targetModel || undefined,
-          })
-          .catch(() => null);
+          });
+        } catch (pfErr) {
+          const isUnsupported =
+            pfErr && typeof pfErr === 'object' && 'status' in pfErr && (pfErr as { status: number }).status === 404;
+          if (!isUnsupported) {
+            setError(`跨引擎切换预检失败，已暂停切换以免误中断占用目录：${formatUiError(pfErr)}`);
+            setSubmitBusyLabel(null);
+            setBusy(false);
+            return false;
+          }
+        }
         if (pf?.status === 'blocked') {
           setError(pf.blockReason || '当前无法切换至该目标引擎');
           setSubmitBusyLabel(null);
@@ -1667,27 +1733,35 @@ export function WorkbenchPage({
           .map((c) => c.id.slice('review::'.length))
           .filter(Boolean);
         if (sentReviewIds.length > 0) {
-          await Promise.all(
-            sentReviewIds.map((cid) =>
-              tasksApi.resolveComment(activeTask.id, cid, true).catch(() => {}),
-            ),
+          const resolveResults = await Promise.allSettled(
+            sentReviewIds.map((cid) => tasksApi.resolveComment(activeTask.id, cid, true)),
           );
+          const failedCount = resolveResults.filter((r) => r.status === 'rejected').length;
+          if (failedCount > 0) {
+            showTransientNotice(
+              `指令已发送，但 ${failedCount}/${sentReviewIds.length} 条批注自动标记已解决失败，请在 Diff 面板手动确认`,
+            );
+          }
         }
         if (!useOptimistic) {
           clearSubmittedDraft();
         }
-        await onRefreshDetail();
-        setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
-        if (res.switched) {
-          await onRefreshWorkspace();
+        try {
+          await onRefreshDetail();
+          if (res.switched) {
+            await onRefreshWorkspace();
+          }
+        } catch {
+          showTransientNotice('指令已成功送达，但最新状态刷新失败，请稍后手动刷新');
         }
+        setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
         return true;
       } catch (err) {
         if (useOptimistic) {
           setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
           restoreSubmittedDraft(savedPrompt, savedChips, savedAttachments);
         }
-        setError(err instanceof Error ? err.message : '发送指令失败');
+        setError(formatUiError(err, '发送指令失败'));
         return false;
       } finally {
         setSubmitBusyLabel(null);
@@ -2441,9 +2515,13 @@ export function WorkbenchPage({
       const res = await tasksApi.resumeQueue(activeTask.id);
       setQueueItems(res.items);
       showTransientNotice(res.dispatched ? '已恢复队列并派发下一条指令' : '队列已解除暂停');
-      await onRefreshDetail();
+      try {
+        await onRefreshDetail();
+      } catch {
+        showTransientNotice('队列已恢复，但刷新会话状态失败');
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '恢复队列失败');
+      setError(formatUiError(err, '恢复队列失败'));
     } finally {
       setBusy(false);
     }
@@ -2452,10 +2530,22 @@ export function WorkbenchPage({
   async function handleInterrupt() {
     if (!activeTask) return;
     setBusy(true);
+    setError(null);
+    setSubmitBusyLabel('正在向宿主机发送中断信号…');
     try {
       await tasksApi.interrupt(activeTask.id);
-      await onRefreshDetail();
+      showTransientNotice('已发送中断信号，等待当前回合安全停止');
+      try {
+        await onRefreshDetail();
+      } catch {
+        showTransientNotice('中断信号已送达，但状态刷新失败，请稍后刷新');
+      }
+    } catch (err) {
+      const msg = formatUiError(err, '中断任务失败，请检查网络或宿主机在线状态');
+      setError(msg);
+      throw err;
     } finally {
+      setSubmitBusyLabel(null);
       setBusy(false);
     }
   }
@@ -2858,30 +2948,20 @@ export function WorkbenchPage({
         break;
       }
     }
-    if (composerMode === 'task' && activeTask && activeTask.status !== 'running' && lastUser) {
-      const cp = findPrecedingCheckpoint(checkpoints, lastUser.timestamp);
-      if (cp) {
-        void handleRewindAndEdit(cp.turnSeq, false, {
-          text: lastUser.text,
-          chips: lastUser.chips,
-        });
-        return;
-      }
-    }
     const history = getHistoryForThread(threadDraftKey);
     const latestHist = history[history.length - 1];
     if (latestHist && latestHist.prompt.trim()) {
       setPrompt(latestHist.prompt);
       setChips(latestHist.chips);
       composerApiRef.current?.focus();
-      showTransientNotice('已回填上一条指令草稿（Esc×2）');
+      showTransientNotice('已回填上一条指令草稿（Esc×2；如需回退服务端历史，请点击消息旁的「回退重编」）');
       return;
     }
     if (lastUser) {
       setPrompt(lastUser.text);
       if (Array.isArray(lastUser.chips)) setChips(lastUser.chips);
       composerApiRef.current?.focus();
-      showTransientNotice('已回填上一条用户消息（Esc×2）');
+      showTransientNotice('已回填上一条用户消息（Esc×2；如需回退服务端历史，请点击消息旁的「回退重编」）');
       return;
     }
     showTransientNotice('当前会话暂无可重编的上一条用户消息');
@@ -2889,9 +2969,6 @@ export function WorkbenchPage({
     composerMode,
     taskTimelineBlocks,
     externalTimelineBlocks,
-    activeTask,
-    checkpoints,
-    handleRewindAndEdit,
     threadDraftKey,
     showTransientNotice,
   ]);
@@ -2912,6 +2989,11 @@ export function WorkbenchPage({
 
   const handleExportMarkdown = useCallback(() => {
     const blocks = composerMode === 'task' ? taskTimelineBlocks : externalTimelineBlocks;
+    const messageBlocks = blocks.filter((b) => b.type === 'message' || b.type === 'error');
+    if (messageBlocks.length === 0) {
+      showTransientNotice('当前会话暂无可导出的对话记录');
+      return;
+    }
     const title =
       composerMode === 'task' && activeTask
         ? activeTask.title
@@ -2938,7 +3020,7 @@ export function WorkbenchPage({
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
     showTransientNotice('已导出当前会话为 Markdown 文件');
   }, [
     composerMode,
@@ -2954,11 +3036,16 @@ export function WorkbenchPage({
     (command: string) => {
       const clean = command.trim();
       if (!clean) return;
-      void navigator.clipboard?.writeText(clean);
       setInspectorOpen(true);
       setInspectorTab('terminal');
       setPendingTerminalCommand((prev) => ({ text: clean, seq: (prev?.seq ?? 0) + 1 }));
-      showTransientNotice('已在右侧终端载入命令确认条（同时已复制到剪贴板）');
+      void copyTextToClipboard(clean).then((ok) => {
+        showTransientNotice(
+          ok
+            ? '已在右侧终端载入命令确认条（同时已复制到剪贴板）'
+            : '已在右侧终端载入命令确认条（剪贴板复制未获授权）',
+        );
+      });
     },
     [showTransientNotice],
   );
@@ -3633,12 +3720,52 @@ export function WorkbenchPage({
         {isDharmaLight && (
           <DharmaLotusBuddhaBackdrop variant={dharmaVariant} emphasized={composerMode === 'new'} />
         )}
+        {authExpiredNotice && (
+          <div style={{ padding: '8px 14px 0' }}>
+            <Banner
+              tone="error"
+              action={
+                onRelogin ? (
+                  <Button type="button" size="sm" variant="primary" onClick={onRelogin}>
+                    重新登录
+                  </Button>
+                ) : undefined
+              }
+            >
+              登录会话已过期，部分操作将被拒绝；请重新登录后继续使用。
+            </Banner>
+          </div>
+        )}
+        {workspaceError && (
+          <div style={{ padding: '8px 14px 0' }}>
+            <Banner
+              tone="error"
+              action={
+                <Button type="button" size="sm" onClick={() => void onRefreshWorkspace()}>
+                  重试同步
+                </Button>
+              }
+            >
+              {workspaceError}
+            </Banner>
+          </div>
+        )}
         {wsSnapshot?.degraded && (
           <div className="v3-net-banner offline" role="status" aria-live="polite">
-            <span>与云端连接中断，正在自动重连（草稿已落盘保护）</span>
+            <span>
+              {typeof navigator !== 'undefined' && navigator.onLine === false
+                ? '设备当前似乎处于离线状态，恢复联网后将自动重连（草稿已落盘保护）'
+                : `与云端连接中断，正在自动重连${wsSnapshot.attempt > 0 ? `（第 ${wsSnapshot.attempt} 次尝试）` : ''}（草稿已落盘保护）`}
+            </span>
             {onForceReconnectWs && (
-              <Button type="button" size="sm" variant="ghost" onClick={onForceReconnectWs}>
-                立即重连
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={wsSnapshot.phase === 'connecting'}
+                onClick={onForceReconnectWs}
+              >
+                {wsSnapshot.phase === 'connecting' ? '重连中…' : '立即重连'}
               </Button>
             )}
           </div>
@@ -3840,7 +3967,6 @@ export function WorkbenchPage({
                   <button
                     type="button"
                     className="v4-header-ghost-btn v5-cp-icon-btn mono"
-                    title={`检查点与原子回退 (${checkpoints.length})`}
                     data-tip={`检查点与原子回退 (${checkpoints.length})`}
                     aria-label="打开检查点与原子回退 (Rewind)"
                     onClick={() => {
@@ -3859,7 +3985,6 @@ export function WorkbenchPage({
                     className="v4-header-ghost-btn cc-watchdog-toggle-btn is-active"
                     disabled={togglingWatchdog}
                     aria-pressed={true}
-                    title="云端 24h 防停守护已开启（每 3 分钟巡检，点击关闭）"
                     data-tip="云端 24h 防停守护已开启（每 3 分钟巡检，点击关闭）"
                     aria-label="关闭云端防停守护"
                     onClick={() => void handleToggleTaskWatchdog()}
@@ -4150,49 +4275,68 @@ export function WorkbenchPage({
             </header>
             )}
 
-            {activeTask && worktreeProgressByTask[activeTask.id]?.requiresApproval && (
-              <div className="v3-setup-gate-banner v3-security-surface" data-security-surface="true">
-                <span style={{ minWidth: 0, overflowWrap: 'anywhere', flex: '1 1 180px' }}>
-                  {worktreeProgressByTask[activeTask.id].message}
-                  {worktreeProgressByTask[activeTask.id].setupHash && (
-                    <span className="mono" style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--quiet)' }}>
-                      SHA-256 {worktreeProgressByTask[activeTask.id].setupHash!.slice(0, 12)}…
-                    </span>
-                  )}
-                </span>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  {worktreeProgressByTask[activeTask.id].setupHash && (
+            {activeTask && worktreeProgressByTask[activeTask.id]?.requiresApproval && (() => {
+              const prog = worktreeProgressByTask[activeTask.id]!;
+              const fullHash = prog.setupHash ?? '';
+              const isApproving = approvingSetupTaskId === activeTask.id;
+              return (
+                <div className="v3-setup-gate-banner v3-security-surface" data-security-surface="true">
+                  <span style={{ minWidth: 0, overflowWrap: 'anywhere', flex: '1 1 180px' }}>
+                    {prog.message}
+                    {fullHash && (
+                      <button
+                        type="button"
+                        className="cc-mini-btn mono"
+                        style={{ marginLeft: 6, fontSize: 10.5 }}
+                        title={`点击复制完整 SHA-256：${fullHash}`}
+                        onClick={() => {
+                          void copyTextToClipboard(fullHash).then((ok) => {
+                            showTransientNotice(ok ? `已复制完整 SHA-256：${fullHash.slice(0, 16)}…` : '复制 SHA-256 失败');
+                          });
+                        }}
+                      >
+                        SHA-256 {fullHash.slice(0, 12)}…（点击复制全文）
+                      </button>
+                    )}
+                  </span>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {fullHash && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="primary"
+                        loading={isApproving}
+                        loadingLabel="批准中…"
+                        disabled={isApproving}
+                        onClick={async () => {
+                          setApprovingSetupTaskId(activeTask.id);
+                          try {
+                            await projectsApi.approveWorktreeSetup(activeTask.projectId, fullHash);
+                            onClearWorktreeProgress?.(activeTask.id);
+                            showTransientNotice('已批准该仓库 Worktree Setup 脚本 SHA-256 哈希');
+                          } catch (err) {
+                            setError(formatUiError(err, '批准 Setup 脚本失败'));
+                          } finally {
+                            setApprovingSetupTaskId(null);
+                          }
+                        }}
+                      >
+                        批准脚本哈希
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       size="sm"
-                      variant="primary"
-                      onClick={async () => {
-                        try {
-                          await projectsApi.approveWorktreeSetup(
-                            activeTask.projectId,
-                            worktreeProgressByTask[activeTask.id].setupHash!,
-                          );
-                          onClearWorktreeProgress?.(activeTask.id);
-                          showTransientNotice('已批准该仓库 Worktree Setup 脚本 SHA-256 哈希');
-                        } catch (err) {
-                          setError(err instanceof Error ? err.message : '批准 Setup 脚本失败');
-                        }
-                      }}
+                      variant="ghost"
+                      disabled={isApproving}
+                      onClick={() => onClearWorktreeProgress?.(activeTask.id)}
                     >
-                      批准脚本哈希
+                      忽略
                     </Button>
-                  )}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => onClearWorktreeProgress?.(activeTask.id)}
-                  >
-                    忽略
-                  </Button>
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {(() => {
               const activeContract = matchedDetail?.handoffOverview?.asSource?.find(
@@ -4250,18 +4394,24 @@ export function WorkbenchPage({
                   {!isReviewerView && (c.status === 'armed' || c.status === 'in_review') && (
                     <button
                       type="button"
-                      className="cc-mini-btn"
-                      onClick={async () => {
-                        try {
-                          await tasksApi.cancelHandoffContract(activeTask.id, c.id);
-                          showTransientNotice('已取消当前完工移交验收契约');
-                          await onRefreshDetail();
-                        } catch (err) {
-                          setError(err instanceof Error ? err.message : '取消契约失败');
-                        }
-                      }}
+                      className={`cc-mini-btn${cancelContractConfirm.armed ? ' v3-inline-confirm-danger' : ''}`}
+                      onClick={() =>
+                        cancelContractConfirm.trigger(async () => {
+                          try {
+                            await tasksApi.cancelHandoffContract(activeTask.id, c.id);
+                            showTransientNotice('已取消当前完工移交验收契约');
+                            try {
+                              await onRefreshDetail();
+                            } catch {
+                              showTransientNotice('契约已取消，但刷新详情失败');
+                            }
+                          } catch (err) {
+                            setError(formatUiError(err, '取消契约失败'));
+                          }
+                        })
+                      }
                     >
-                      取消移交
+                      {cancelContractConfirm.armed ? '确认取消移交？' : '取消移交'}
                     </button>
                   )}
                 </div>
@@ -4647,18 +4797,59 @@ export function WorkbenchPage({
               );
             })()}
 
-            {(error || extError) && (
+            {extError && (
               <div style={{ padding: '8px 16px 0' }}>
-                <Banner tone="error">{error || extError}</Banner>
+                <Banner
+                  tone="error"
+                  onDismiss={() => setExtError(null)}
+                  action={
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => void loadExternalPreview(selectedExternal.id)}
+                    >
+                      重试加载
+                    </Button>
+                  }
+                >
+                  {extError}
+                </Banner>
               </div>
             )}
 
-            <div className="cc-external-session-notice" role="status">
-              <span className="cc-dot online" aria-hidden="true" />
-              <span>
-                本地 {selectedExternal.harness.toUpperCase()} 原生会话只读预览 · 在下方输入新指令将通过原生 Resume 原地接管续聊
-              </span>
-            </div>
+            {extStaleError && !extError && (
+              <div style={{ padding: '8px 16px 0' }}>
+                <Banner
+                  tone="amber"
+                  onDismiss={() => setExtStaleError(null)}
+                  action={
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => void loadExternalPreview(selectedExternal.id)}
+                    >
+                      重试同步
+                    </Button>
+                  }
+                >
+                  当前显示本地缓存记录，最新同步失败：{extStaleError}
+                </Banner>
+              </div>
+            )}
+
+            {(() => {
+              const extHostOnline = hosts.find((h) => h.id === selectedExternal.hostId)?.online ?? true;
+              return (
+                <div className="cc-external-session-notice" role="status">
+                  <span className={`cc-dot ${extHostOnline ? 'online' : 'offline'}`} aria-hidden="true" />
+                  <span>
+                    {extHostOnline
+                      ? `本地 ${selectedExternal.harness.toUpperCase()} 原生会话只读预览 · 在下方输入新指令将通过原生 Resume 原地接管续聊`
+                      : `本地 ${selectedExternal.harness.toUpperCase()} 会话缓存预览 · 宿主机当前离线，仅可查阅缓存，恢复在线后可续聊`}
+                  </span>
+                </div>
+              );
+            })()}
 
             <div className="v3-timeline-area" data-workspace-area="timeline">
               <ConversationTimeline
@@ -4695,6 +4886,36 @@ export function WorkbenchPage({
               />
             </div>
           </>
+        ) : selection.kind !== 'new' ? (
+          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+            {detailLoading ? (
+              <StatePanel
+                variant="loading"
+                title="正在加载会话详情…"
+                description="请稍候，正在同步会话上下文与历史记录。"
+              />
+            ) : detailError ? (
+              <StatePanel
+                variant="error"
+                title="会话详情加载失败"
+                description={detailError}
+                actionLabel="重试加载"
+                onAction={() => void onRefreshDetail()}
+                secondaryActionLabel="返回新建会话"
+                onSecondaryAction={() => onSelectSession({ kind: 'new', projectId: null })}
+              />
+            ) : (
+              <StatePanel
+                variant="empty"
+                title="未找到该会话"
+                description="该会话可能已被删除、移出列表或尚未完成同步。"
+                actionLabel="刷新工作区"
+                onAction={() => void onRefreshWorkspace()}
+                secondaryActionLabel="新建会话"
+                onSecondaryAction={() => onSelectSession({ kind: 'new', projectId: null })}
+              />
+            )}
+          </div>
         ) : (
           <>
             {isMobileTouch ? (
@@ -4799,6 +5020,7 @@ export function WorkbenchPage({
                     )}
                     <span
                       className="mono"
+                      title={draftProject.repoPath}
                       style={{
                         fontSize: 11.5,
                         color: 'var(--dim)',
@@ -4988,16 +5210,33 @@ export function WorkbenchPage({
                   );
                 })()}
                 <div className="cc-quick-prompts">
-                  {(draftProject ? QUICK_PROMPTS : FREE_CHAT_QUICK_PROMPTS).map((qp) => (
-                    <button
-                      key={qp}
-                      type="button"
-                      className="cc-quick-chip"
-                      onClick={() => setPrompt(qp)}
-                    >
-                      {qp}
-                    </button>
-                  ))}
+                  {(draftProject ? QUICK_PROMPTS : FREE_CHAT_QUICK_PROMPTS).map((qp) => {
+                    const isArmedReplace = quickPromptReplaceConfirm.armed && pendingQuickPrompt === qp;
+                    return (
+                      <button
+                        key={qp}
+                        type="button"
+                        className={`cc-quick-chip${isArmedReplace ? ' v3-inline-confirm-danger' : ''}`}
+                        onClick={() => {
+                          if (prompt.trim() && prompt.trim() !== qp) {
+                            if (isArmedReplace) {
+                              quickPromptReplaceConfirm.disarm();
+                              setPendingQuickPrompt(null);
+                              setPrompt(qp);
+                            } else {
+                              setPendingQuickPrompt(qp);
+                              quickPromptReplaceConfirm.arm();
+                              showTransientNotice('当前输入框已有草稿，再次点击该快捷模板将替换现有内容');
+                            }
+                            return;
+                          }
+                          setPrompt(qp);
+                        }}
+                      >
+                        {isArmedReplace ? '确认替换当前草稿？' : qp}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -5592,20 +5831,18 @@ export function WorkbenchPage({
                     const curTitle = activeTask
                       ? activeTask.title
                       : customTitlesByKey[`ext:${selectedExternal!.id}`] ?? selectedExternal!.title;
-                    const next = window.prompt('重命名会话', curTitle)?.trim();
-                    if (next && next !== curTitle && onRenameSession) {
-                      onRenameSession(
-                        activeTask
-                          ? { kind: 'task', id: activeTask.id, key: `task:${activeTask.id}`, title: curTitle }
-                          : {
-                              kind: 'external',
-                              id: selectedExternal!.id,
-                              key: `ext:${selectedExternal!.id}`,
-                              title: curTitle,
-                            },
-                        next,
-                      );
-                    }
+                    setMobileRenameModal({
+                      item: activeTask
+                        ? { kind: 'task', id: activeTask.id, key: `task:${activeTask.id}`, title: curTitle }
+                        : {
+                            kind: 'external',
+                            id: selectedExternal!.id,
+                            key: `ext:${selectedExternal!.id}`,
+                            title: curTitle,
+                          },
+                      value: curTitle,
+                      error: null,
+                    });
                   }}
                 >
                   <EditPenIcon size={18} />
@@ -5857,6 +6094,79 @@ export function WorkbenchPage({
           }}
         />
       )}
+
+      {mobileRenameModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="重命名会话"
+            className="v3-modal-backdrop"
+            style={{ zIndex: 150 }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setMobileRenameModal(null);
+            }}
+          >
+            <div
+              ref={mobileRenameCardRef}
+              className="v3-modal-card"
+              style={{ maxWidth: 400, padding: 16, display: 'grid', gap: 12 }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <strong style={{ fontSize: 14, color: 'var(--ink)' }}>重命名会话</strong>
+                <button
+                  type="button"
+                  className="v3-modal-close-btn"
+                  aria-label="关闭重命名对话框"
+                  onClick={() => setMobileRenameModal(null)}
+                >
+                  <CloseIcon size={15} />
+                </button>
+              </div>
+              <form
+                style={{ display: 'grid', gap: 10 }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const next = mobileRenameModal.value.trim().slice(0, 160);
+                  if (!next) {
+                    setMobileRenameModal((cur) => (cur ? { ...cur, error: '会话名称不能为空' } : cur));
+                    return;
+                  }
+                  if (next !== mobileRenameModal.item.title && onRenameSession) {
+                    onRenameSession(mobileRenameModal.item, next);
+                  }
+                  setMobileRenameModal(null);
+                }}
+              >
+                <input
+                  className="cc-input"
+                  aria-label="新会话名称"
+                  maxLength={160}
+                  value={mobileRenameModal.value}
+                  onChange={(e) =>
+                    setMobileRenameModal((cur) => (cur ? { ...cur, value: e.target.value, error: null } : cur))
+                  }
+                  placeholder="输入新的会话名称（最多 160 字）"
+                />
+                {mobileRenameModal.error && (
+                  <div style={{ fontSize: 12, color: 'var(--red)' }} role="alert">
+                    {mobileRenameModal.error}
+                  </div>
+                )}
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <Button type="button" size="sm" variant="ghost" onClick={() => setMobileRenameModal(null)}>
+                    取消
+                  </Button>
+                  <Button type="submit" size="sm" variant="primary" disabled={!mobileRenameModal.value.trim()}>
+                    保存名称
+                  </Button>
+                </div>
+              </form>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

@@ -60,21 +60,29 @@ function ensureLanguagesRegistered() {
   hljs.registerAliases(['toml', 'cfg', 'conf'], { languageName: 'ini' });
 }
 
-export function highlightCodeHtml(code: string, lang: string): string | null {
+export function getHighlightSkipReason(
+  code: string,
+  lang: string,
+): 'oversized' | 'unsupported' | null {
   const cleanLang = (lang || '').trim().toLowerCase();
   if (!cleanLang || !code) return null;
-  if (code.length > MAX_HIGHLIGHT_CHARS) return null;
-
+  if (code.length > MAX_HIGHLIGHT_CHARS) return 'oversized';
   let lines = 1;
   for (let i = 0; i < code.length; i++) {
     if (code.charCodeAt(i) === 10) {
       lines++;
-      if (lines > MAX_HIGHLIGHT_LINES) return null;
+      if (lines > MAX_HIGHLIGHT_LINES) return 'oversized';
     }
   }
-
   ensureLanguagesRegistered();
-  if (!hljs.getLanguage(cleanLang)) return null;
+  if (!hljs.getLanguage(cleanLang)) return 'unsupported';
+  return null;
+}
+
+export function highlightCodeHtml(code: string, lang: string): string | null {
+  const cleanLang = (lang || '').trim().toLowerCase();
+  if (!cleanLang || !code) return null;
+  if (getHighlightSkipReason(code, cleanLang) !== null) return null;
 
   try {
     return hljs.highlight(code, { language: cleanLang, ignoreIllegals: true }).value;

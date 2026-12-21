@@ -17,6 +17,9 @@ import { ErrorBoundary } from '../../components/ui/ErrorBoundary';
 import { Button, StudioSelect } from '../../components/ui/primitives';
 import { attachBackdropTouchLock, attachTouchScrollGuard, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
 import { resolveQuotaDisplay } from '../../lib/quotaDisplay';
+import { formatShortcutForOs } from '../../lib/shortcuts';
+import { formatUiError } from '../../lib/uiError';
+import { isTopmostModalContainer } from '../../lib/useModalFocus';
 import {
   getThemePresetDefinition,
   THEME_PRESETS,
@@ -66,6 +69,7 @@ export interface SettingsModalProps {
   onUserUpdated: (user: AuthUser) => void;
   onToggleTheme: () => void;
   onSelectThemePreset?: (preset: ThemePreset) => void;
+  onOpenShortcutsHelp?: () => void;
   onLogout?: () => Promise<void> | void;
   onToast?: (msg: string) => void;
 }
@@ -77,17 +81,6 @@ const PHASE_LABEL: Record<WsPhaseSnapshot['phase'], string> = {
   reconnecting: '断线重连中…',
   offline: '当前离线',
 };
-
-function isApplePlatform(): boolean {
-  if (typeof navigator === 'undefined') return true;
-  const plat = `${navigator.platform || ''} ${navigator.userAgent || ''}`.toLowerCase();
-  return /mac|iphone|ipad|ipod/.test(plat);
-}
-
-function formatShortcutForOs(kbd: string, apple: boolean): string {
-  if (apple) return kbd;
-  return kbd.replace(/⌘/g, 'Ctrl+').replace(/⌥/g, 'Alt+').replace(/⇧/g, 'Shift+');
-}
 
 function formatCatalogUpdatedAt(iso?: string | null): string {
   if (!iso) return '';
@@ -128,11 +121,11 @@ export function SettingsModal({
   onUserUpdated,
   onToggleTheme,
   onSelectThemePreset,
+  onOpenShortcutsHelp,
   onLogout,
   onToast,
 }: SettingsModalProps) {
   const isMobileTouch = useIsMobileTouch();
-  const appleOs = useMemo(() => isApplePlatform(), []);
   const [wtProjId, setWtProjId] = useState<string>('');
   const [wtConfig, setWtConfig] = useState<WorktreeConfigInspectionItem | null>(null);
   const [wtBusy, setWtBusy] = useState(false);
@@ -146,6 +139,7 @@ export function SettingsModal({
     tab === 'quotas' ? 'quotas' : 'channels',
   );
   const [expandedCatalogKeys, setExpandedCatalogKeys] = useState<Record<string, boolean>>({});
+  const [refreshingCatalogKey, setRefreshingCatalogKey] = useState<string | null>(null);
   const [pageDirty, setPageDirty] = useState(false);
   const [channelDirty, setChannelDirty] = useState(false);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<(() => void) | null>(null);
@@ -155,6 +149,8 @@ export function SettingsModal({
   const navRef = useRef<HTMLElement | null>(null);
   const subtabsRef = useRef<HTMLDivElement | null>(null);
   const themeGridRef = useRef<HTMLDivElement | null>(null);
+  const wtProjIdRef = useRef(wtProjId);
+  wtProjIdRef.current = wtProjId;
   const wasOpenRef = useRef(false);
 
   const activePrimaryMenu: PrimarySettingsMenu = tab === 'quotas' ? 'models' : tab;
@@ -248,16 +244,16 @@ export function SettingsModal({
 
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      // Yield to any higher-priority nested modal/popover (ConfirmModal, QuotaInfoPopover, StudioSelect, Channel form)
+      // Yield to any higher-priority nested modal/popover (JumpPalette, ShortcutsHelp, ConfirmModal, QuotaInfoPopover, StudioSelect)
       const hasHigherOverlay = Boolean(
         document.querySelector(
-          '.v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v4-quota-info-popover, .cc-studio-select-menu',
+          '.v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v4-quota-info-popover, .cc-studio-select-menu, .v3-jump-backdrop, .v3-shortcuts-backdrop',
         ),
       );
       if (hasHigherOverlay) return;
+      if (cardRef.current && !isTopmostModalContainer(cardRef.current)) return;
 
       if (e.key === 'Escape') {
-        if (document.querySelectorAll('.v3-modal-backdrop').length > 1) return;
         e.preventDefault();
         e.stopPropagation();
         requestCloseRef.current();
@@ -426,6 +422,7 @@ export function SettingsModal({
     container: HTMLElement | null,
     selector: string,
     orientation: 'vertical' | 'horizontal',
+    activateOnFocus = true,
   ) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     const prevKey = orientation === 'vertical' ? 'ArrowUp' : 'ArrowLeft';
@@ -443,7 +440,9 @@ export function SettingsModal({
           ? buttons.length - 1
           : (curIdx + (e.key === nextKey ? 1 : -1) + buttons.length) % buttons.length;
     buttons[nextIdx]?.focus();
-    buttons[nextIdx]?.click();
+    if (activateOnFocus) {
+      buttons[nextIdx]?.click();
+    }
   };
 
   return (
@@ -482,6 +481,7 @@ export function SettingsModal({
                 navRef.current,
                 '.cc-settings-nav-item',
                 isMobileTouch ? 'horizontal' : 'vertical',
+                !hasUnsavedChanges,
               )
             }
           >
@@ -542,10 +542,22 @@ export function SettingsModal({
                         {wsSnapshot.rttMs != null ? ` · ${wsSnapshot.rttMs}ms` : ''}
                       </span>
                       <div className="cc-ws-live-actions">
-                        <Button type="button" size="sm" onClick={onProbeWs}>
-                          探活
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={wsSnapshot.phase === 'probing'}
+                          title="发送实时心跳探测当前 WebSocket 通道是否健康"
+                          onClick={onProbeWs}
+                        >
+                          {wsSnapshot.phase === 'probing' ? '探活中…' : '探活'}
                         </Button>
-                        <Button type="button" size="sm" variant="default" onClick={onForceReconnectWs}>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="default"
+                          title="立即断开并重建云端 WebSocket 实时通道"
+                          onClick={onForceReconnectWs}
+                        >
                           重连
                         </Button>
                       </div>
@@ -694,25 +706,31 @@ export function SettingsModal({
                                           variant="primary"
                                           disabled={wtApproving}
                                           onClick={async () => {
+                                            const reqProjId = wtProjId;
+                                            const reqHash = wtConfig.setupHash!;
                                             setWtApproving(true);
                                             setWtMsg(null);
                                             try {
                                               const updated = await projectsApi.approveWorktreeSetup(
-                                                wtProjId,
-                                                wtConfig.setupHash!,
+                                                reqProjId,
+                                                reqHash,
                                               );
+                                              if (wtProjIdRef.current !== reqProjId) return;
                                               setWtConfig(updated);
                                               const okText =
                                                 '已记录该 SHA-256 哈希审批，后续新建 Worktree 将自动执行';
                                               setWtMsg({ tone: 'green', text: okText });
                                               onToast?.('已批准该 Worktree Setup 脚本哈希');
                                             } catch (err) {
+                                              if (wtProjIdRef.current !== reqProjId) return;
                                               setWtMsg({
                                                 tone: 'error',
-                                                text: err instanceof Error ? err.message : '审批失败',
+                                                text: formatUiError(err, '审批失败'),
                                               });
                                             } finally {
-                                              setWtApproving(false);
+                                              if (wtProjIdRef.current === reqProjId) {
+                                                setWtApproving(false);
+                                              }
                                             }
                                           }}
                                         >
@@ -775,12 +793,14 @@ export function SettingsModal({
                     role="tablist"
                     aria-label="模型与配额子页面"
                     onKeyDown={(e) =>
-                      handleRovingNavKeyDown(e, subtabsRef.current, '.cc-settings-subtab', 'horizontal')
+                      handleRovingNavKeyDown(e, subtabsRef.current, '.cc-settings-subtab', 'horizontal', !hasUnsavedChanges)
                     }
                   >
                     <button
                       type="button"
                       role="tab"
+                      id="cc-models-tab-channels"
+                      aria-controls="cc-models-panel-channels"
                       tabIndex={modelsSubTab === 'channels' ? 0 : -1}
                       aria-selected={modelsSubTab === 'channels'}
                       className={`cc-settings-subtab ${modelsSubTab === 'channels' ? 'active' : ''}`}
@@ -797,6 +817,8 @@ export function SettingsModal({
                     <button
                       type="button"
                       role="tab"
+                      id="cc-models-tab-quotas"
+                      aria-controls="cc-models-panel-quotas"
                       tabIndex={modelsSubTab === 'quotas' ? 0 : -1}
                       aria-selected={modelsSubTab === 'quotas'}
                       className={`cc-settings-subtab ${modelsSubTab === 'quotas' ? 'active' : ''}`}
@@ -815,6 +837,8 @@ export function SettingsModal({
                     <button
                       type="button"
                       role="tab"
+                      id="cc-models-tab-catalogs"
+                      aria-controls="cc-models-panel-catalogs"
                       tabIndex={modelsSubTab === 'catalogs' ? 0 : -1}
                       aria-selected={modelsSubTab === 'catalogs'}
                       className={`cc-settings-subtab ${modelsSubTab === 'catalogs' ? 'active' : ''}`}
@@ -831,6 +855,7 @@ export function SettingsModal({
                   </div>
 
                   {modelsSubTab === 'channels' && (
+                    <div id="cc-models-panel-channels" role="tabpanel" aria-labelledby="cc-models-tab-channels">
                     <ModelChannelsPanel
                       hosts={hosts}
                       channels={modelChannels}
@@ -838,9 +863,11 @@ export function SettingsModal({
                       onDirtyChange={setChannelDirty}
                       onToast={onToast}
                     />
+                    </div>
                   )}
 
                   {modelsSubTab === 'quotas' && (
+                    <div id="cc-models-panel-quotas" role="tabpanel" aria-labelledby="cc-models-tab-quotas">
                     <QuotaPage
                       embedded
                       hosts={hosts}
@@ -850,10 +877,11 @@ export function SettingsModal({
                       onNavigateHosts={() => requestActionWithDirtyGuard(() => onTabChange('hosts'))}
                       onToast={onToast}
                     />
+                    </div>
                   )}
 
                   {modelsSubTab === 'catalogs' && (
-                    <div style={{ display: 'grid', gap: 10 }}>
+                    <div id="cc-models-panel-catalogs" role="tabpanel" aria-labelledby="cc-models-tab-catalogs" style={{ display: 'grid', gap: 10 }}>
                       <div className="cc-embedded-action-bar">
                         <span style={{ fontSize: 12, color: 'var(--dim)' }}>
                           {onlineHostCount === 0
@@ -863,11 +891,18 @@ export function SettingsModal({
                         <Button
                           type="button"
                           size="sm"
-                          disabled={modelsRefreshing || onlineHostCount === 0}
-                          onClick={() => void onRefreshModels()}
+                          disabled={modelsRefreshing || refreshingCatalogKey !== null || onlineHostCount === 0}
+                          onClick={async () => {
+                            setRefreshingCatalogKey('all');
+                            try {
+                              await onRefreshModels();
+                            } finally {
+                              setRefreshingCatalogKey(null);
+                            }
+                          }}
                         >
-                          <RefreshIcon size={12} className={modelsRefreshing ? 'v3-spin-icon' : ''} />{' '}
-                          {modelsRefreshing ? '刷新中…' : '刷新全部主机模型'}
+                          <RefreshIcon size={12} className={modelsRefreshing || refreshingCatalogKey === 'all' ? 'v3-spin-icon' : ''} />{' '}
+                          {modelsRefreshing || refreshingCatalogKey === 'all' ? '刷新中…' : '刷新全部主机模型'}
                         </Button>
                       </div>
                       <div className="v3-settings-group">
@@ -884,6 +919,7 @@ export function SettingsModal({
                             const visibleModels = isExpanded ? cat.models : cat.models.slice(0, 14);
                             const remainingCount = cat.models.length - visibleModels.length;
                             const updatedTime = formatCatalogUpdatedAt(cat.updatedAt);
+                            const rowRefreshing = refreshingCatalogKey === key || refreshingCatalogKey === 'all';
                             return (
                               <div key={key} className="v3-settings-row cc-catalog-row">
                                 <div style={{ minWidth: 0, flex: 1 }}>
@@ -904,11 +940,19 @@ export function SettingsModal({
                                     <button
                                       type="button"
                                       className="cc-mini-btn"
-                                      disabled={modelsRefreshing || (hostObj ? !hostObj.online : false)}
+                                      disabled={rowRefreshing || modelsRefreshing || (hostObj ? !hostObj.online : false)}
                                       title={`单独刷新 ${hostName} 的 ${cat.harness} 模型目录`}
-                                      onClick={() => void onRefreshModels(cat.hostId, cat.harness)}
+                                      onClick={async () => {
+                                        setRefreshingCatalogKey(key);
+                                        try {
+                                          await onRefreshModels(cat.hostId, cat.harness);
+                                        } finally {
+                                          setRefreshingCatalogKey((cur) => (cur === key ? null : cur));
+                                        }
+                                      }}
                                     >
-                                      <RefreshIcon size={11} className={modelsRefreshing ? 'v3-spin-icon' : ''} /> 刷新
+                                      <RefreshIcon size={11} className={rowRefreshing ? 'v3-spin-icon' : ''} />{' '}
+                                      {rowRefreshing ? '刷新中…' : '刷新'}
                                     </button>
                                   </div>
                                   {cat.models.length > 0 ? (
@@ -1081,7 +1125,19 @@ export function SettingsModal({
                       </div>
 
                       <div className="v3-kbd-only">
-                        <div className="v3-settings-group-title">高频全局快捷键</div>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
+                          <div className="v3-settings-group-title" style={{ margin: 0 }}>高频全局快捷键</div>
+                          {onOpenShortcutsHelp && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              onClick={onOpenShortcutsHelp}
+                            >
+                              查看完整快捷键表 ({formatShortcutForOs('⌘/')})
+                            </Button>
+                          )}
+                        </div>
                         <div className="cc-settings-kbd-grid">
                           {SHORTCUT_ITEMS.map((sc) => (
                             <div key={sc.kbd} className="cc-settings-kbd-card">
@@ -1089,7 +1145,7 @@ export function SettingsModal({
                                 <strong>{sc.title}</strong>
                                 <span>{sc.desc}</span>
                               </div>
-                              <span className="v3-kbd">{formatShortcutForOs(sc.kbd, appleOs)}</span>
+                              <span className="v3-kbd">{formatShortcutForOs(sc.kbd)}</span>
                             </div>
                           ))}
                         </div>

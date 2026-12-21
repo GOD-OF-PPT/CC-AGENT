@@ -1,6 +1,7 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { CloseIcon } from '../../../components/ui/icons';
 import type { TaskDetailResponse } from '../../../lib/api';
 import { VISUAL_VIEWPORT_EVENT, useBackDismiss } from '../../../lib/mobileTouch';
 
@@ -9,6 +10,8 @@ export interface ContextUsageSummary {
   windowTokens: number;
   percent: number;
   isWarning: boolean;
+  isOverLimit?: boolean;
+  isEstimatedWindow?: boolean;
 }
 
 const DEFAULT_CONTEXT_WINDOW: Record<HarnessKind, number> = {
@@ -55,7 +58,7 @@ export function extractContextUsage(
       ? (payload.update as Record<string, unknown>)
       : undefined;
 
-  const windowTokens =
+  const explicitWindowTokens =
     positiveNum(payload.modelContextWindow) ??
     positiveNum(payload.model_context_window) ??
     positiveNum(tokenUsage?.modelContextWindow) ??
@@ -65,8 +68,8 @@ export function extractContextUsage(
     positiveNum(nestedUsage?.contextWindow) ??
     positiveNum(nestedUsage?.context_window) ??
     positiveNum(acpUpdate?.size) ??
-    positiveNum(payload.size) ??
-    defaultWindow;
+    positiveNum(payload.size);
+  const windowTokens = explicitWindowTokens ?? defaultWindow;
 
   let usedTokens = 0;
 
@@ -117,12 +120,15 @@ export function extractContextUsage(
 
   if (usedTokens <= 0) return null;
 
+  const isOverLimit = usedTokens > windowTokens;
   const percent = Math.min(100, Math.round((usedTokens / windowTokens) * 100));
   return {
     usedTokens,
     windowTokens,
     percent,
-    isWarning: percent >= 80,
+    isWarning: percent >= 80 || isOverLimit,
+    isOverLimit,
+    isEstimatedWindow: explicitWindowTokens === undefined,
   };
 }
 
@@ -246,6 +252,11 @@ export function ContextUsageRing({
   const dashOffset = circumference * (1 - Math.max(0.02, usage.percent / 100));
   const usedLabel = formatTokensShort(usage.usedTokens);
   const windowLabel = formatTokensShort(usage.windowTokens);
+  const pctLabel = usage.isOverLimit
+    ? '已超窗'
+    : usage.usedTokens > 0 && usage.percent === 0
+      ? '<1%'
+      : `${usage.percent}%`;
 
   return (
     <div ref={wrapRef} className="v3-ctx-ring-wrap">
@@ -253,10 +264,10 @@ export function ContextUsageRing({
         ref={triggerRef}
         type="button"
         className={`v3-ctx-ring-btn ${usage.isWarning ? 'is-warning' : ''}`}
-        aria-label={`上下文占用 ${usage.percent}%`}
+        aria-label={`上下文占用 ${pctLabel}`}
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={`上下文已用 ${usedLabel} / ${windowLabel} (${usage.percent}%)`}
+        title={`上下文已用 ${usedLabel} / ${windowLabel}${usage.isEstimatedWindow ? '（估算）' : ''} (${pctLabel})`}
         onClick={() => setOpen((v) => !v)}
       >
         <svg width="16" height="16" viewBox="0 0 18 18" aria-hidden="true">
@@ -273,7 +284,7 @@ export function ContextUsageRing({
             cy="9"
             r={radius}
             fill="none"
-            stroke={usage.isWarning ? 'var(--amber)' : 'var(--ink)'}
+            stroke={usage.isOverLimit ? 'var(--red)' : usage.isWarning ? 'var(--amber)' : 'var(--ink)'}
             strokeWidth="2.2"
             strokeDasharray={circumference}
             strokeDashoffset={dashOffset}
@@ -281,7 +292,9 @@ export function ContextUsageRing({
             transform="rotate(-90 9 9)"
           />
         </svg>
-        <span className="mono v3-ctx-ring-pct">{usage.percent}%</span>
+        <span className="mono v3-ctx-ring-pct" style={usage.isOverLimit ? { color: 'var(--red)' } : undefined}>
+          {pctLabel}
+        </span>
       </button>
 
       {open &&
@@ -303,13 +316,29 @@ export function ContextUsageRing({
                 : { visibility: 'hidden' }
             }
           >
-            <div className="v3-ctx-ring-title">上下文占用</div>
-            <div className="v3-ctx-ring-stats mono">
-              已用 {usedLabel} / {windowLabel} ({usage.percent}%)
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              <div className="v3-ctx-ring-title">上下文占用</div>
+              <button
+                type="button"
+                className="cc-mini-btn"
+                aria-label="关闭上下文详情"
+                style={{ padding: '1px 4px', minHeight: 22 }}
+                onClick={() => setOpen(false)}
+              >
+                <CloseIcon size={11} />
+              </button>
             </div>
-            {usage.isWarning && (
+            <div className="v3-ctx-ring-stats mono">
+              已用 {usedLabel} / {windowLabel}
+              {usage.isEstimatedWindow ? '（估算）' : ''} ({pctLabel})
+            </div>
+            {usage.isOverLimit ? (
+              <div className="v3-ctx-ring-warn" style={{ color: 'var(--red)' }}>
+                已超出模型上下文窗口上限，建议立即执行压缩或分叉新会话。
+              </div>
+            ) : usage.isWarning ? (
               <div className="v3-ctx-ring-warn">占用已达 80%+，建议执行压缩以防截断。</div>
-            )}
+            ) : null}
             {onCompact && (
               <button
                 type="button"

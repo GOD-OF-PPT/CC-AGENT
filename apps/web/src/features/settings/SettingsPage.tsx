@@ -23,9 +23,10 @@ import {
   StopSquareIcon,
   UnlockIcon,
 } from '../../components/ui/icons';
-import { Badge, Banner, Button, Card, HarnessBadge, StatusDot } from '../../components/ui/primitives';
+import { Badge, Banner, Button, Card, FieldHint, HarnessBadge, StatusDot } from '../../components/ui/primitives';
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
+import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
 
 const LATEST_HOST_VERSION = '0.4.20';
 
@@ -41,11 +42,11 @@ function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: strin
   return `EXE="$(command -v cc-host 2>/dev/null || ([ -x "$HOME/.local/bin/cc-host" ] && echo "$HOME/.local/bin/cc-host") || echo "/usr/local/bin/cc-host")"; mkdir -p "$(dirname "$EXE")"; "$EXE" service stop 2>/dev/null || true; curl -fsSL "${origin}/downloads/cc-host-darwin-${arch}" -o "$EXE.tmp" && chmod +x "$EXE.tmp" && mv "$EXE.tmp" "$EXE" && ("$EXE" service start || nohup "$EXE" run >/tmp/cc-host.log 2>&1 &)`;
 }
 
-function formatRelativeSeen(iso: string | null | undefined): string {
+function formatRelativeSeen(iso: string | null | undefined, nowMs: number): string {
   if (!iso) return '未知';
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso;
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
   if (diffSec < 60) return '刚刚';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
@@ -144,7 +145,8 @@ export function SettingsPage({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [seenNowMs, setSeenNowMs] = useState(() => Date.now());
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [stopTarget, setStopTarget] = useState<HostItem | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<HostItem | null>(null);
@@ -222,6 +224,12 @@ export function SettingsPage({
     };
   }, [onDirtyChange]);
 
+  // 30s tick so relative "上次活跃 X 分钟前" labels stay fresh while modal is open
+  useEffect(() => {
+    const id = window.setInterval(() => setSeenNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
   // 1s live countdown while pairing code is active
   useEffect(() => {
     if (!pairingCode) return;
@@ -277,9 +285,24 @@ export function SettingsPage({
       setAuditLogs(auditRes.items);
       setAuditHasMore(auditRes.items.length >= 40);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载安全数据失败');
+      setError(formatUiError(err, '加载安全数据失败'));
     } finally {
       setSecurityLoading(false);
+    }
+  }
+
+  async function handleRefreshHostsClick() {
+    if (busyKey === 'refresh-hosts') return;
+    setBusyKey('refresh-hosts');
+    setError(null);
+    try {
+      await onRefreshHosts();
+      setNotice('宿主机列表已刷新');
+      onToast?.('宿主机列表已刷新');
+    } catch (err) {
+      setError(formatUiError(err, '刷新宿主机列表失败'));
+    } finally {
+      setBusyKey((cur) => (cur === 'refresh-hosts' ? null : cur));
     }
   }
 
@@ -304,7 +327,7 @@ export function SettingsPage({
         setAuditHasMore(res.items.length >= 40);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载更早审计日志失败');
+      setError(formatUiError(err, '加载更早审计日志失败'));
     } finally {
       setAuditLoadingMore(false);
     }
@@ -319,7 +342,7 @@ export function SettingsPage({
     e?.preventDefault();
     setError(null);
     setNotice(null);
-    setBusy(true);
+    setBusyKey('pair');
     try {
       const res = await hostsApi.createPairingCode(labelHint.trim() || undefined);
       setPairingCode(res);
@@ -330,36 +353,39 @@ export function SettingsPage({
       onToast?.(msg);
       void loadSecurityData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '生成配对码失败');
+      setError(formatUiError(err, '生成配对码失败'));
     } finally {
-      setBusy(false);
+      setBusyKey((cur) => (cur === 'pair' ? null : cur));
     }
   }
 
   async function handleStopHost(host: HostItem) {
+    const k = `stop:${host.id}`;
     setError(null);
     setNotice(null);
-    setBusy(true);
+    setBusyKey(k);
     try {
       const res = await hostsApi.stop(host.id);
       await onRefreshHosts();
       await loadSecurityData();
+      const resumeCmd = buildHostResumeCommand(host);
       const msg = res.rpcAcked
-        ? `已显式停止主机「${host.name}」的 cc-host 守护进程（配对凭证保留，随时可执行 cc-host service start 恢复）`
-        : `已标记主机「${host.name}」为手动停止并断开连接（若本机进程仍在，可执行 cc-host service stop；配对凭证保留）`;
+        ? `已显式停止主机「${host.name}」的 cc-host 守护进程（配对凭证保留，随时可执行 ${resumeCmd} 恢复）`
+        : `已标记主机「${host.name}」为手动停止并断开连接（配对凭证保留，恢复命令：${resumeCmd}）`;
       setNotice(msg);
       onToast?.(`已停止主机「${host.name}」连接`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '停止主机连接失败');
+      setError(formatUiError(err, '停止主机连接失败'));
     } finally {
-      setBusy(false);
+      setBusyKey((cur) => (cur === k ? null : cur));
     }
   }
 
   async function handleRevokeHost(host: HostItem) {
+    const k = `revoke:${host.id}`;
     setError(null);
     setNotice(null);
-    setBusy(true);
+    setBusyKey(k);
     try {
       await hostsApi.revoke(host.id);
       await onRefreshHosts();
@@ -368,16 +394,17 @@ export function SettingsPage({
       setNotice(msg);
       onToast?.(msg);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '吊销主机失败');
+      setError(formatUiError(err, '吊销主机失败'));
     } finally {
-      setBusy(false);
+      setBusyKey((cur) => (cur === k ? null : cur));
     }
   }
 
   async function handleReleaseIdleSessions(host: HostItem) {
+    const k = `release:${host.id}`;
     setError(null);
     setNotice(null);
-    setBusy(true);
+    setBusyKey(k);
     try {
       const res = await hostsApi.releaseIdleSessions(host.id);
       await onRefreshHosts();
@@ -392,9 +419,9 @@ export function SettingsPage({
       setNotice(msg);
       onToast?.(msg);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '释放空闲会话锁失败');
+      setError(formatUiError(err, '释放空闲会话锁失败'));
     } finally {
-      setBusy(false);
+      setBusyKey((cur) => (cur === k ? null : cur));
     }
   }
 
@@ -428,7 +455,7 @@ export function SettingsPage({
       onToast?.(msg);
       void loadSecurityData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存设置失败');
+      setError(formatUiError(err, '保存偏好设置失败'));
     } finally {
       setPrefsSaving(false);
     }
@@ -444,8 +471,12 @@ export function SettingsPage({
     try {
       const perm = await Notification.requestPermission();
       setPushState(perm as 'default' | 'granted' | 'denied');
+      if (perm === 'denied') {
+        setError('浏览器已拒绝通知权限，请在地址栏站点权限中手动改为「允许」后刷新重试');
+        return;
+      }
       if (perm !== 'granted') {
-        setError('浏览器通知权限未授予，请在站点权限设置中允许通知后重试');
+        setNotice('已取消本次通知授权弹窗，后续可随时再次点击开启');
         return;
       }
       const reg = await navigator.serviceWorker.ready;
@@ -472,7 +503,7 @@ export function SettingsPage({
       setNotice(msg);
       onToast?.(msg);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '开启 Web Push 推送失败');
+      setError(formatUiError(err, '开启 Web Push 推送失败'));
     } finally {
       setPushBusy(false);
     }
@@ -498,16 +529,17 @@ export function SettingsPage({
       onToast?.(msg);
       await loadSecurityData();
     } catch (err) {
-      setError(formatWebAuthnError(err));
+      setError(formatWebAuthnUiError(err) || formatWebAuthnError(err));
     } finally {
       setPasskeyBusy(false);
     }
   }
 
   async function handleDeletePasskey(id: string) {
+    const k = `del-pk:${id}`;
     setError(null);
     setNotice(null);
-    setBusy(true);
+    setBusyKey(k);
     try {
       await authApi.deletePasskey(id);
       const msg = 'Passkey 已移除';
@@ -515,9 +547,9 @@ export function SettingsPage({
       onToast?.(msg);
       await loadSecurityData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '移除 Passkey 失败');
+      setError(formatUiError(err, '移除 Passkey 失败'));
     } finally {
-      setBusy(false);
+      setBusyKey((cur) => (cur === k ? null : cur));
     }
   }
 
@@ -572,10 +604,16 @@ export function SettingsPage({
 
       {error && (
         <div ref={errorBannerRef}>
-          <Banner tone="error">{error}</Banner>
+          <Banner tone="error" onDismiss={() => setError(null)}>
+            {error}
+          </Banner>
         </div>
       )}
-      {notice && <Banner tone="green">{notice}</Banner>}
+      {notice && (
+        <Banner tone="green" onDismiss={() => setNotice(null)}>
+          {notice}
+        </Banner>
+      )}
 
       <div className="cc-settings-grid">
         {showHostsSection && (
@@ -589,10 +627,11 @@ export function SettingsPage({
                 type="button"
                 size="sm"
                 variant="ghost"
-                disabled={busy}
-                onClick={() => void onRefreshHosts()}
+                disabled={busyKey === 'refresh-hosts'}
+                onClick={() => void handleRefreshHostsClick()}
               >
-                <RefreshIcon size={12} /> 刷新
+                <RefreshIcon size={12} className={busyKey === 'refresh-hosts' ? 'v3-spin-icon' : ''} />{' '}
+                {busyKey === 'refresh-hosts' ? '刷新中…' : '刷新'}
               </Button>
               {hosts.length > 0 && (
                 <Button
@@ -640,8 +679,8 @@ export function SettingsPage({
                       <Badge>v{h.version}</Badge>
                       {!h.revokedAt && !h.online && h.stoppedAt && <Badge tone="amber">已手动停止</Badge>}
                       {!h.revokedAt && !h.online && !h.stoppedAt && h.lastSeenAt && (
-                        <span style={{ fontSize: 11, color: 'var(--dim)' }}>
-                          离线 · 上次活跃 {formatRelativeSeen(h.lastSeenAt)}
+                        <span style={{ fontSize: 11, color: 'var(--dim)' }} title={new Date(h.lastSeenAt).toLocaleString()}>
+                          离线 · 上次活跃 {formatRelativeSeen(h.lastSeenAt, seenNowMs)}
                         </span>
                       )}
                       {h.revokedAt && <Badge tone="red">已吊销</Badge>}
@@ -690,11 +729,12 @@ export function SettingsPage({
                           type="button"
                           size="sm"
                           variant="ghost"
-                          disabled={busy}
+                          disabled={busyKey === `release:${h.id}` || busyKey === `stop:${h.id}` || busyKey === `revoke:${h.id}`}
                           title="释放该宿主机上全部空闲会话的写入锁（运行中的会话不受影响）"
                           onClick={() => void handleReleaseIdleSessions(h)}
                         >
-                          <UnlockIcon size={12} /> 释放空闲锁 ({h.metrics?.activeSessions})
+                          <UnlockIcon size={12} />{' '}
+                          {busyKey === `release:${h.id}` ? '释放中…' : `释放空闲锁 (${h.metrics?.activeSessions})`}
                         </Button>
                       )}
                       {h.online && (
@@ -702,7 +742,7 @@ export function SettingsPage({
                           type="button"
                           size="sm"
                           variant="ghost"
-                          disabled={busy}
+                          disabled={busyKey === `stop:${h.id}` || busyKey === `revoke:${h.id}`}
                           title="显式停止宿主机 cc-host 守护进程以释放资源（保留配对凭证，不触发掉线告警）"
                           onClick={() => setStopTarget(h)}
                         >
@@ -716,14 +756,15 @@ export function SettingsPage({
                           variant="ghost"
                           title="复制宿主机恢复启动命令（保留原配对凭证）"
                           onClick={async () => {
-                            const ok = await copyTextToClipboard(buildHostResumeCommand(h));
+                            const resumeCmd = buildHostResumeCommand(h);
+                            const ok = await copyTextToClipboard(resumeCmd);
                             if (ok) {
                               markCopied(
                                 resumeCopyKey,
                                 '已复制宿主机恢复启动命令（在宿主机终端执行即可重新连接）',
                               );
                             } else {
-                              setError('复制失败，请在宿主机终端执行 cc-host service start');
+                              setError(`复制失败，请在宿主机终端执行：${resumeCmd}`);
                             }
                           }}
                         >
@@ -736,7 +777,7 @@ export function SettingsPage({
                         variant="danger"
                         size="sm"
                         style={{ marginLeft: 'auto' }}
-                        disabled={busy}
+                        disabled={busyKey === `revoke:${h.id}` || busyKey === `stop:${h.id}`}
                         onClick={() => setRevokeTarget(h)}
                       >
                         吊销令牌
@@ -763,12 +804,13 @@ export function SettingsPage({
               <form onSubmit={handleGeneratePairingCode} className="cc-inline-form-row" style={{ marginBottom: pairingCode ? 12 : 0 }}>
                 <input
                   className="cc-input"
+                  aria-label="主机别名"
                   value={labelHint}
                   onChange={(e) => setLabelHint(e.target.value)}
                   placeholder="主机别名（如 Win11-PC / Mac-Dev）"
                 />
-                <Button type="submit" variant="primary" disabled={busy}>
-                  {busy ? '生成中…' : '生成配对码'}
+                <Button type="submit" variant="primary" loading={busyKey === 'pair'} loadingLabel="生成中…" disabled={busyKey === 'pair'}>
+                  生成配对码
                 </Button>
               </form>
 
@@ -778,23 +820,23 @@ export function SettingsPage({
                     <Banner tone="error">
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                         <span>配对码已过期，请重新生成新配对码。</span>
-                        <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => void handleGeneratePairingCode()}>
+                        <Button type="button" size="sm" variant="primary" disabled={busyKey === 'pair'} onClick={() => void handleGeneratePairingCode()}>
                           重新生成
                         </Button>
                       </div>
                     </Banner>
                   ) : (
                     <>
-                      <Banner tone="amber">
+                      <Banner tone={pairingRemainingSec < 60 ? 'error' : 'amber'}>
                         一次性配对码：<strong className="mono">{pairingCode.code}</strong>（剩余{' '}
                         <strong className="mono">
                           {String(Math.floor(pairingRemainingSec / 60)).padStart(2, '0')}:
                           {String(pairingRemainingSec % 60).padStart(2, '0')}
-                        </strong>{' '}
-                        · 配对成功后将自动刷新上线）
+                        </strong>
+                        {pairingRemainingSec < 60 ? ' · 即将过期' : ''} · 配对成功后将自动刷新上线）
                       </Banner>
                       <div className="cc-code-block">{pairingCode.cliCommand}</div>
-                      <div>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                         <Button
                           type="button"
                           size="sm"
@@ -809,6 +851,22 @@ export function SettingsPage({
                         >
                           {copiedKey === 'pairing-cmd' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}{' '}
                           {copiedKey === 'pairing-cmd' ? '已复制' : '复制配对命令'}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={async () => {
+                            const ok = await copyTextToClipboard(pairingCode.code);
+                            if (ok) {
+                              markCopied('pairing-code', '已复制短配对码');
+                            } else {
+                              setError('复制短配对码失败，请手动输入上方配对码');
+                            }
+                          }}
+                        >
+                          {copiedKey === 'pairing-code' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}{' '}
+                          {copiedKey === 'pairing-code' ? '已复制短码' : '仅复制短码'}
                         </Button>
                       </div>
                     </>
@@ -908,9 +966,15 @@ export function SettingsPage({
               </label>
             </div>
             {dndEnabled && (
-              <div style={{ fontSize: 11.5, color: 'var(--dim)' }} className="mono">
-                静默区间：{dndStart} – {isCrossMidnightDnd ? `次日 ${dndEnd}` : dndEnd}（本机时区 {localTz} · 服务端按部署时区评估）
-              </div>
+              dndStart === dndEnd ? (
+                <FieldHint tone="warn">
+                  开始与结束时间相同（{dndStart}），免打扰区间长度为 0；请错开起止时间。
+                </FieldHint>
+              ) : (
+                <div style={{ fontSize: 11.5, color: 'var(--dim)' }} className="mono">
+                  静默区间：{dndStart} – {isCrossMidnightDnd ? `次日 ${dndEnd}` : dndEnd}（本机时区 {localTz} · 服务端按部署时区评估）
+                </div>
+              )
             )}
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <Button type="submit" variant="primary" disabled={prefsSaving || !isPrefsDirty}>
@@ -949,12 +1013,13 @@ export function SettingsPage({
           <form onSubmit={handleAddPasskey} className="cc-inline-form-row" style={{ marginBottom: 12 }}>
             <input
               className="cc-input"
+              aria-label="新设备名称"
               value={passkeyLabel}
               onChange={(e) => setPasskeyLabel(e.target.value)}
               placeholder="新设备名称（如 iPhone Face ID）"
             />
-            <Button type="submit" variant="primary" disabled={busy || passkeyBusy}>
-              <KeyIcon size={14} /> {passkeyBusy ? '绑定中…' : '添加 Passkey'}
+            <Button type="submit" variant="primary" loading={passkeyBusy} loadingLabel="绑定中…" disabled={passkeyBusy}>
+              <KeyIcon size={14} /> 添加 Passkey
             </Button>
           </form>
 
@@ -996,15 +1061,24 @@ export function SettingsPage({
                     type="button"
                     variant="danger"
                     size="sm"
-                    disabled={busy || loginFactorCount <= 1}
+                    disabled={busyKey === `del-pk:${cr.id}` || loginFactorCount <= 1}
                     title={loginFactorCount <= 1 ? '至少保留一种登录凭证（Passkey 或 TOTP）' : '移除此设备 Passkey'}
                     onClick={() => passkeyDeleteConfirm.trigger(cr.id, () => handleDeletePasskey(cr.id))}
                   >
-                    {passkeyDeleteConfirm.armedKey === cr.id ? '确认移除？' : '移除'}
+                    {busyKey === `del-pk:${cr.id}`
+                      ? '移除中…'
+                      : passkeyDeleteConfirm.armedKey === cr.id
+                        ? '确认移除？'
+                        : '移除'}
                   </Button>
                 )}
               </div>
             ))}
+            {credentials.some((c) => c.kind === 'passkey') && loginFactorCount <= 1 && (
+              <FieldHint>
+                至少需保留一种登录凭证（Passkey 或 TOTP），绑定新凭证后才可移除当前 Passkey。
+              </FieldHint>
+            )}
           </div>
         </Card>
 
@@ -1024,35 +1098,42 @@ export function SettingsPage({
           }
         >
           {auditLogs.length > 0 && (
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 10 }}>
-              <input
-                className="cc-input"
-                style={{ flex: 1, minWidth: 0 }}
-                aria-label="筛选审计日志"
-                placeholder="筛选操作、目标、详情或 IP…"
-                value={auditQuery}
-                onChange={(e) => {
-                  setAuditQuery(e.target.value);
-                  setAuditVisibleCount(8);
-                }}
-              />
-              {auditQuery && (
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  aria-label="清空审计日志筛选"
-                  onClick={() => {
-                    setAuditQuery('');
+            <div style={{ display: 'grid', gap: 4, marginBottom: 10 }}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <input
+                  className="cc-input"
+                  style={{ flex: 1, minWidth: 0 }}
+                  aria-label="筛选审计日志"
+                  placeholder="筛选操作、目标、详情或 IP…"
+                  value={auditQuery}
+                  onChange={(e) => {
+                    setAuditQuery(e.target.value);
                     setAuditVisibleCount(8);
                   }}
-                >
-                  <CloseIcon size={11} />
-                </button>
-              )}
-              {auditQuery.trim() && (
-                <span className="mono" style={{ fontSize: 11, color: 'var(--dim)', flexShrink: 0 }}>
-                  {filteredAuditLogs.length} 条
-                </span>
+                />
+                {auditQuery && (
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    aria-label="清空审计日志筛选"
+                    onClick={() => {
+                      setAuditQuery('');
+                      setAuditVisibleCount(8);
+                    }}
+                  >
+                    <CloseIcon size={11} />
+                  </button>
+                )}
+                {auditQuery.trim() && (
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--dim)', flexShrink: 0 }}>
+                    {filteredAuditLogs.length} / {auditLogs.length} 条
+                  </span>
+                )}
+              </div>
+              {auditQuery.trim() && auditHasMore && (
+                <FieldHint>
+                  当前仅在已加载的最近 {auditLogs.length} 条记录中检索；可点击底部「加载更早记录」扩大搜索范围。
+                </FieldHint>
               )}
             </div>
           )}
@@ -1092,7 +1173,12 @@ export function SettingsPage({
                       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6, color: 'var(--dim)', fontSize: 11.5, marginTop: 2 }}>
                         <span>
                           actor={log.actor} · target={log.targetType}
-                          {log.targetId ? `/${log.targetId.slice(0, 12)}` : ''} · ip={log.ip || '—'}
+                          {log.targetId ? (
+                            <span title={log.targetId}>/{log.targetId.slice(0, 12)}</span>
+                          ) : (
+                            ''
+                          )}{' '}
+                          · ip={log.ip || '—'}
                         </span>
                         {hasDetail && (
                           <button
@@ -1109,12 +1195,32 @@ export function SettingsPage({
                         )}
                       </div>
                       {hasDetail && isDetailOpen && (
-                        <pre
-                          className="cc-code-block mono"
-                          style={{ margin: '6px 0 0', fontSize: 11, whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}
-                        >
-                          {JSON.stringify(log.detail, null, 2)}
-                        </pre>
+                        <div style={{ marginTop: 6, display: 'grid', gap: 4 }}>
+                          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                            <button
+                              type="button"
+                              className="cc-mini-btn"
+                              style={{ padding: '1px 6px', minHeight: 22, fontSize: 11 }}
+                              onClick={async () => {
+                                const json = JSON.stringify(log.detail, null, 2);
+                                const ok = await copyTextToClipboard(json);
+                                if (ok) {
+                                  markCopied(`audit:${log.id}`, '已复制审计详情 JSON');
+                                } else {
+                                  setError('复制审计详情失败，请手动选中复制');
+                                }
+                              }}
+                            >
+                              {copiedKey === `audit:${log.id}` ? '已复制 JSON' : '复制 JSON'}
+                            </button>
+                          </div>
+                          <pre
+                            className="cc-code-block mono"
+                            style={{ margin: 0, fontSize: 11, whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}
+                          >
+                            {JSON.stringify(log.detail, null, 2)}
+                          </pre>
+                        </div>
                       )}
                     </div>
                   );
@@ -1214,9 +1320,9 @@ export function SettingsPage({
             : undefined
         }
         confirmLabel="确认停止连接"
-        busy={busy}
+        busy={Boolean(stopTarget && busyKey === `stop:${stopTarget.id}`)}
         onCancel={() => {
-          if (!busy) setStopTarget(null);
+          if (!(stopTarget && busyKey === `stop:${stopTarget.id}`)) setStopTarget(null);
         }}
         onConfirm={async () => {
           const target = stopTarget;
@@ -1239,9 +1345,9 @@ export function SettingsPage({
         warning="吊销后无法通过远程恢复连接，必须在该宿主机本机重新运行 cc-host pair 完成配对。"
         confirmLabel="确认吊销令牌"
         danger
-        busy={busy}
+        busy={Boolean(revokeTarget && busyKey === `revoke:${revokeTarget.id}`)}
         onCancel={() => {
-          if (!busy) setRevokeTarget(null);
+          if (!(revokeTarget && busyKey === `revoke:${revokeTarget.id}`)) setRevokeTarget(null);
         }}
         onConfirm={async () => {
           const target = revokeTarget;

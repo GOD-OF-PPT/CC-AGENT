@@ -183,7 +183,7 @@ export interface InlineDiffLine {
   text: string;
 }
 
-const MAX_INLINE_DIFF_LINES = 160;
+export const MAX_INLINE_DIFF_LINES = 160;
 
 /**
  * Extracts unified diff lines (`@@`, `+`, `-`, context) from a tool output or

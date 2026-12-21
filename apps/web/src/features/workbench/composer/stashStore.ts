@@ -29,7 +29,7 @@ function normalizeEntry(raw: unknown): ThreadStashEntry | null {
   };
 }
 
-function writeStack(threadKey: string, items: ThreadStashEntry[]): void {
+function writeStack(threadKey: string, items: ThreadStashEntry[]): boolean {
   try {
     if (items.length === 0) {
       localStorage.removeItem(`${STASH_STACK_PREFIX}${threadKey}`);
@@ -39,8 +39,9 @@ function writeStack(threadKey: string, items: ThreadStashEntry[]): void {
         JSON.stringify(items.slice(0, MAX_STASH_SLOTS)),
       );
     }
+    return true;
   } catch {
-    // ignore storage quota errors
+    return false;
   }
 }
 
@@ -92,11 +93,11 @@ export function listThreadStashes(threadKey: string): ThreadStashEntry[] {
   return stack;
 }
 
-export function pushThreadStash(
+export function pushThreadStashDetailed(
   threadKey: string,
   payload: { prompt: string; chips: ComposerChipItem[] },
-): ThreadStashEntry[] {
-  if (!threadKey) return [];
+): { items: ThreadStashEntry[]; evicted: boolean; persisted: boolean } {
+  if (!threadKey) return { items: [], evicted: false, persisted: false };
   const existing = listThreadStashes(threadKey);
   const entry: ThreadStashEntry = {
     id: `st_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -104,9 +105,17 @@ export function pushThreadStash(
     chips: payload.chips,
     savedAt: Date.now(),
   };
+  const evicted = existing.length >= MAX_STASH_SLOTS;
   const next = [entry, ...existing].slice(0, MAX_STASH_SLOTS);
-  writeStack(threadKey, next);
-  return next;
+  const persisted = writeStack(threadKey, next);
+  return { items: next, evicted, persisted };
+}
+
+export function pushThreadStash(
+  threadKey: string,
+  payload: { prompt: string; chips: ComposerChipItem[] },
+): ThreadStashEntry[] {
+  return pushThreadStashDetailed(threadKey, payload).items;
 }
 
 export function popLatestThreadStash(threadKey: string): ThreadStashEntry | null {

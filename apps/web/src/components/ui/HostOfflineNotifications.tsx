@@ -176,7 +176,7 @@ export function HostOfflineNotifications({
               type="button"
               className="v5-notify-compact-body"
               onClick={() => {
-                for (const item of notifications) onDismiss(item);
+                if (primary) onDismiss(primary);
                 onOpenHostSettings();
               }}
             >

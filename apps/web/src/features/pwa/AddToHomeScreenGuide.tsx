@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { CheckIcon, CopyIcon } from '../../components/ui/icons';
-import { Banner, Button, Card } from '../../components/ui/primitives';
-import { copyTextToClipboard } from '../../lib/mobileTouch';
+import { Banner, Button, Card, FieldHint } from '../../components/ui/primitives';
+import { useCopyFeedback } from '../../lib/shortcuts';
+import { formatUiError } from '../../lib/uiError';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -9,14 +10,23 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 export function AddToHomeScreenGuide() {
-  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const copyUrl = useCopyFeedback(2000);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [installing, setInstalling] = useState(false);
-  const copyTimerRef = useRef<number | null>(null);
+  const [installedNow, setInstalledNow] = useState(false);
+  const [installNotice, setInstallNotice] = useState<string | null>(null);
+  const [installError, setInstallError] = useState<string | null>(null);
 
   const env = useMemo(() => {
     if (typeof window === 'undefined' || typeof navigator === 'undefined') {
-      return { isStandalone: false, isIOS: false, isIOSSafari: false, isAndroid: false };
+      return {
+        isStandalone: false,
+        isIOS: false,
+        isIOSSafari: false,
+        isAndroid: false,
+        inAppName: null as string | null,
+        isInsecureContext: false,
+      };
     }
     const nav = window.navigator as Navigator & { standalone?: boolean };
     const ua = navigator.userAgent || '';
@@ -27,7 +37,17 @@ export function AddToHomeScreenGuide() {
     const isIOSThirdParty = /CriOS|FxiOS|EdgiOS|OPiOS/.test(ua);
     const isIOSSafari = isIOS && !isIOSThirdParty && /Safari/i.test(ua);
     const isAndroid = /Android/i.test(ua);
-    return { isStandalone: standalone, isIOS, isIOSSafari, isAndroid };
+    const inAppName = /MicroMessenger/i.test(ua)
+      ? '微信内置浏览器'
+      : /\bQQ\//i.test(ua)
+        ? 'QQ 内置浏览器'
+        : /Lark|Feishu/i.test(ua)
+          ? '飞书内置浏览器'
+          : /DingTalk/i.test(ua)
+            ? '钉钉内置浏览器'
+            : null;
+    const isInsecureContext = window.isSecureContext === false;
+    return { isStandalone: standalone, isIOS, isIOSSafari, isAndroid, inAppName, isInsecureContext };
   }, []);
 
   useEffect(() => {
@@ -35,38 +55,40 @@ export function AddToHomeScreenGuide() {
       e.preventDefault();
       setInstallPrompt(e as BeforeInstallPromptEvent);
     };
+    const onAppInstalled = () => {
+      setInstalledNow(true);
+      setInstallPrompt(null);
+      setInstallError(null);
+      setInstallNotice('已成功安装到主屏幕 / 桌面，可从应用图标独立打开。');
+    };
     window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onAppInstalled);
     return () => {
       window.removeEventListener('beforeinstallprompt', onBeforeInstall);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
+      window.removeEventListener('appinstalled', onAppInstalled);
     };
   }, []);
 
   const currentUrl = typeof window !== 'undefined' ? window.location.origin : '';
 
-  const handleCopyUrl = async () => {
-    const ok = await copyTextToClipboard(currentUrl);
-    setCopyState(ok ? 'ok' : 'fail');
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-    }
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopyState('idle');
-      copyTimerRef.current = null;
-    }, 1800);
-  };
-
   const handleNativeInstall = async () => {
     if (!installPrompt || installing) return;
     setInstalling(true);
+    setInstallError(null);
+    setInstallNotice(null);
     try {
       await installPrompt.prompt();
       const choice = await installPrompt.userChoice;
+      setInstallPrompt(null);
       if (choice.outcome === 'accepted') {
-        setInstallPrompt(null);
+        setInstalledNow(true);
+        setInstallNotice('已确认安装，正在将 CC-AGENT 添加到桌面 / 主屏幕。');
+      } else {
+        setInstallNotice('已取消浏览器安装弹窗，后续仍可通过浏览器菜单随时安装。');
       }
+    } catch (err) {
+      setInstallPrompt(null);
+      setInstallError(formatUiError(err, '唤起浏览器安装弹窗失败，请改用浏览器菜单手动安装'));
     } finally {
       setInstalling(false);
     }
@@ -89,16 +111,49 @@ export function AddToHomeScreenGuide() {
         </p>
       </div>
 
-      {env.isStandalone ? (
+      {env.isInsecureContext && (
+        <Banner tone="amber">
+          当前访问地址非安全上下文（非 HTTPS / localhost），浏览器将禁用 PWA 一键安装、Passkey 生物识别与 Web Push 通知。请通过 HTTPS 域名访问。
+        </Banner>
+      )}
+
+      {env.inAppName && (
+        <Banner tone="amber">
+          检测到当前正在「{env.inAppName}」中打开，内置网页视图不支持添加到主屏幕或 Passkey。请点击右上角菜单选择「在系统浏览器中打开」，或复制下方地址前往 {env.isIOS ? 'Safari' : 'Chrome / 系统浏览器'} 打开。
+        </Banner>
+      )}
+
+      {installError && (
+        <Banner tone="error" onDismiss={() => setInstallError(null)}>
+          {installError}
+        </Banner>
+      )}
+      {installNotice && (
+        <Banner tone="info" onDismiss={() => setInstallNotice(null)}>
+          {installNotice}
+        </Banner>
+      )}
+
+      {env.isStandalone || installedNow ? (
         <Banner tone="green">
-          当前已运行在独立 PWA（Standalone）模式下，可直接使用全屏体验与系统推送。
+          {env.isStandalone
+            ? '当前已运行在独立 PWA（Standalone）模式下，可直接使用全屏体验与系统推送。'
+            : '已完成应用安装！可从桌面或主屏幕图标独立启动 CC-AGENT。'}
         </Banner>
       ) : installPrompt ? (
         <Banner tone="green">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <span>当前浏览器支持一键安装为独立应用窗口。</span>
-            <Button type="button" size="sm" variant="primary" disabled={installing} onClick={() => void handleNativeInstall()}>
-              {installing ? '安装中…' : '立即安装应用'}
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              loading={installing}
+              loadingLabel="安装中…"
+              disabled={installing}
+              onClick={() => void handleNativeInstall()}
+            >
+              立即安装应用
             </Button>
           </div>
         </Banner>
@@ -127,11 +182,14 @@ export function AddToHomeScreenGuide() {
               <div className="cc-code-block" style={{ flex: '1 1 180px', minWidth: 0, overflowWrap: 'anywhere' }}>
                 {currentUrl}
               </div>
-              <Button type="button" size="sm" onClick={() => void handleCopyUrl()}>
-                {copyState === 'ok' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}{' '}
-                {copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}
+              <Button type="button" size="sm" onClick={() => void copyUrl.copy(currentUrl)}>
+                {copyUrl.state === 'ok' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}{' '}
+                {copyUrl.state === 'ok' ? '已复制' : copyUrl.state === 'fail' ? '复制失败' : '复制'}
               </Button>
             </div>
+            {copyUrl.state === 'fail' && (
+              <FieldHint tone="error">剪贴板写入被拒绝，请长按或手动选中上方网址后复制。</FieldHint>
+            )}
           </li>
           <li>
             <strong style={{ color: 'var(--ink)' }}>

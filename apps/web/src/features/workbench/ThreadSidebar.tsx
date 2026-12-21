@@ -33,7 +33,7 @@ import {
   ShieldAlertIcon,
 } from '../../components/ui/icons';
 import { HarnessBadge, HarnessGlyph } from '../../components/ui/IconFirst';
-import { Button } from '../../components/ui/primitives';
+import { Button, DisabledHint } from '../../components/ui/primitives';
 import { useConfirmArm } from '../../components/ui/ConfirmArm';
 import {
   attachBackdropTouchLock,
@@ -43,6 +43,8 @@ import {
   useBackDismiss,
   useIsMobileTouch,
 } from '../../lib/mobileTouch';
+import { formatShortcutForOs } from '../../lib/shortcuts';
+import { formatUiError } from '../../lib/uiError';
 import {
   isScratchChatProject,
   projectsApi,
@@ -52,8 +54,10 @@ import {
 } from '../../lib/api';
 import {
   countSessionsByHarness,
+  formatFullTimestamp,
   formatSessionCountBadge,
   formatShortTime,
+  INDEFINITE_SNOOZE,
   nestChildSessions,
   partitionLifecycleBuckets,
   SIDEBAR_HARNESS_OPTIONS,
@@ -196,6 +200,7 @@ export function ThreadSidebar({
   const [snoozeMenuPos, setSnoozeMenuPos] = useState<{ left: number; top: number; openUp: boolean } | null>(null);
   const [actionSheetItem, setActionSheetItem] = useState<UnifiedSessionItem | null>(null);
   const [restartingKey, setRestartingKey] = useState<string | null>(null);
+  const [sidebarFeedback, setSidebarFeedback] = useState<{ text: string; tone: 'info' | 'error' } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const actionSheetBackdropRef = useRef<HTMLDivElement | null>(null);
@@ -204,8 +209,27 @@ export function ThreadSidebar({
   const rowLongPressTimerRef = useRef<number | null>(null);
   const rowLongPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const rowLongPressFiredRef = useRef(false);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
   const isMobileTouch = useIsMobileTouch(860);
   const batchSettleConfirm = useConfirmArm(3500);
+
+  function flashSidebarFeedback(text: string, tone: 'info' | 'error' = 'info') {
+    setSidebarFeedback({ text, tone });
+    if (feedbackTimerRef.current !== null) window.clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setSidebarFeedback(null);
+      feedbackTimerRef.current = null;
+    }, tone === 'error' ? 4000 : 2200);
+  }
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+      if (feedbackTimerRef.current !== null) window.clearTimeout(feedbackTimerRef.current);
+    };
+  }, []);
 
   useBackDismiss(Boolean(actionSheetItem), () => setActionSheetItem(null), 'thread-action-sheet');
   useBackDismiss(pressureOpen, () => setPressureOpen(false), 'host-pressure-modal');
@@ -569,15 +593,16 @@ export function ThreadSidebar({
     }
   }
 
-  function startSidebarResize(e: React.MouseEvent) {
+  function startSidebarResize(e: React.PointerEvent) {
     if (!onWidthChange) return;
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const startX = e.clientX;
     const startW = width ?? 268;
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
 
-    const onMove = (ev: MouseEvent) => {
+    const onMove = (ev: PointerEvent) => {
       const next = startW + (ev.clientX - startX);
       if (next < 150) {
         onCollapse?.();
@@ -589,11 +614,28 @@ export function ThreadSidebar({
     const cleanup = () => {
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', cleanup);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      resizeCleanupRef.current = null;
     };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', cleanup);
+    resizeCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
+  }
+
+  function runRestartThread(item: UnifiedSessionItem) {
+    if (!onRestartThread || restartingKey === item.key) return;
+    setRestartingKey(item.key);
+    onCloseMobileDrawer?.();
+    void Promise.resolve(onRestartThread(item))
+      .catch((err) => {
+        flashSidebarFeedback(formatUiError(err, '重启会话失败，请重试'), 'error');
+      })
+      .finally(() => {
+        setRestartingKey((cur) => (cur === item.key ? null : cur));
+      });
   }
 
   function triggerAddProject() {
@@ -617,7 +659,14 @@ export function ThreadSidebar({
         .pop()
         ?.trim() ||
       '';
-    if (!targetHostId || !derivedName || !cleanPath) return;
+    if (!targetHostId) {
+      setAddProjError('请先配对并选择一台宿主机');
+      return;
+    }
+    if (!cleanPath || !derivedName) {
+      setAddProjError('请输入有效的宿主机项目目录路径');
+      return;
+    }
     setAddProjBusy(true);
     setAddProjError(null);
     try {
@@ -630,8 +679,9 @@ export function ThreadSidebar({
       setNewProjName('');
       setNewProjPath('');
       setShowAddProj(false);
+      flashSidebarFeedback(`已登记项目「${created.name}」`);
     } catch (err) {
-      setAddProjError(err instanceof Error ? err.message : '登记项目失败');
+      setAddProjError(formatUiError(err, '登记项目失败'));
     } finally {
       setAddProjBusy(false);
     }
@@ -660,7 +710,9 @@ export function ThreadSidebar({
   function renderSingleRow(item: UnifiedSessionItem, isChild = false) {
     const selected = isSelected(item);
     const isSettled = item.lifecycleState === 'settled';
-    const isSnoozed = item.snoozedUntil != null && (item.snoozedUntil === 0 || item.snoozedUntil > nowMs);
+    const isSnoozed =
+      item.snoozedUntil != null &&
+      (item.snoozedUntil === INDEFINITE_SNOOZE || item.snoozedUntil > nowMs);
     const wtProg = item.kind === 'task' ? worktreeProgressByTask[item.id] : undefined;
     const showWtProgress = Boolean(wtProg && wtProg.phase !== 'ready');
     const showRestart =
@@ -679,7 +731,7 @@ export function ThreadSidebar({
         key={item.key}
         role="button"
         tabIndex={0}
-        draggable={isFinePointerDevice() && !isRenaming}
+        draggable={isFinePointerDevice() && !isRenaming && mode === 'lifecycle'}
         className={`v3-thread-row ${selected ? 'selected' : ''} ${item.unread ? 'unread' : ''} ${isRunningRow ? 'is-running' : ''} ${isAttentionRow ? 'is-attention' : ''} ${isIdleRow ? 'is-idle' : ''} ${isSettled ? 'receded' : ''} ${isChild ? 'is-child' : ''} ${isDragTarget ? 'drag-file-target' : ''} ${draggingThreadKey === item.key ? 'is-dragging' : ''} ${snoozeMenuKey === item.key ? 'has-open-actions' : ''}`}
         onClick={() => {
           if (rowLongPressFiredRef.current) {
@@ -767,6 +819,8 @@ export function ThreadSidebar({
               <input
                 ref={renameInputRef}
                 className="v3-thread-rename-input"
+                aria-label="重命名会话标题"
+                maxLength={160}
                 value={renameDraft}
                 onClick={(e) => e.stopPropagation()}
                 onChange={(e) => setRenameDraft(e.target.value)}
@@ -787,7 +841,9 @@ export function ThreadSidebar({
             ) : (
               <span className="v3-thread-title">{item.title}</span>
             )}
-            <span className="v3-thread-time">{formatShortTime(item.updatedAt)}</span>
+            <span className="v3-thread-time" title={formatFullTimestamp(item.updatedAt)}>
+              {formatShortTime(item.updatedAt)}
+            </span>
           </div>
           <div className="v3-thread-sub">
             <HarnessBadge harness={item.harness} size="xs" />
@@ -804,6 +860,31 @@ export function ThreadSidebar({
                         : item.role === 'debugger'
                           ? '排障'
                           : item.role}
+              </span>
+            )}
+            {isSnoozed && (
+              <span
+                className="v3-origin-tag"
+                title={
+                  item.snoozedUntil === INDEFINITE_SNOOZE
+                    ? '无限期延后（遇审批或报错自动唤醒）'
+                    : `延后至 ${formatFullTimestamp(new Date(item.snoozedUntil!).toISOString())}`
+                }
+              >
+                延后
+              </span>
+            )}
+            {item.supersededAttempts && item.supersededAttempts > 0 && (
+              <span
+                className="v3-origin-tag"
+                title={`已自动合并 ${item.supersededAttempts} 次较早的重试/接管记录`}
+              >
+                +{item.supersededAttempts}次重试
+              </span>
+            )}
+            {!isChild && item.parentTitle && (
+              <span className="v3-origin-tag" title={`子任务 · 所属父任务：${item.parentTitle}`}>
+                子任务
               </span>
             )}
             <span className="v3-thread-project">
@@ -825,15 +906,10 @@ export function ThreadSidebar({
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (restartingKey === item.key) return;
-                  setRestartingKey(item.key);
-                  onCloseMobileDrawer?.();
-                  void Promise.resolve(onRestartThread(item)).finally(() => {
-                    setRestartingKey((cur) => (cur === item.key ? null : cur));
-                  });
+                  runRestartThread(item);
                 }}
               >
-                {restartingKey === item.key ? 'Restart…' : 'Restart'}
+                {restartingKey === item.key ? '重启中…' : '重启'}
               </button>
             )}
           </div>
@@ -992,7 +1068,7 @@ export function ThreadSidebar({
             <button
               type="button"
               className="v3-thread-action-btn"
-              title={isSettled ? '恢复到活跃' : '结案 Settle (5s 可 ⌘Z 撤销)'}
+              title={isSettled ? '恢复到活跃' : `结案 Settle (5s 可 ${formatShortcutForOs('⌘Z')} 撤销)`}
               onClick={(e) => {
                 e.stopPropagation();
                 onToggleSettle(item);
@@ -1119,6 +1195,14 @@ export function ThreadSidebar({
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === 'Escape' && query) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setQuery('');
+                }
+              }}
               placeholder={isMobileTouch ? '搜索会话或项目…' : '搜索会话、项目或分支…'}
               aria-label="筛选会话、项目或分支"
             />
@@ -1139,10 +1223,10 @@ export function ThreadSidebar({
                 className="v4-search-jump-kbd"
                 onClick={onOpenJumpPalette}
                 data-tip="全局快速跳转"
-                data-kbd="⌘J"
+                data-kbd={formatShortcutForOs('⌘J')}
                 aria-label="快速跳转会话、文件或命令"
               >
-                {isMobileTouch ? <CommandIcon size={13} /> : '⌘J'}
+                {isMobileTouch ? <CommandIcon size={13} /> : formatShortcutForOs('⌘J')}
               </button>
             )}
           </div>
@@ -1160,16 +1244,21 @@ export function ThreadSidebar({
             </button>
           ) : (
             onDiscoverProjects && (
-              <button
-                type="button"
-                className="v4-rail-icon-btn v4-sidebar-sync-btn"
-                disabled={syncing || !currentHost?.online}
-                onClick={onDiscoverProjects}
-                data-tip={syncing ? '正在同步…' : '同步宿主机项目与本地历史'}
-                aria-label="同步宿主机项目与本地历史"
+              <DisabledHint
+                disabled={!currentHost?.online}
+                reason={!currentHost?.online ? '当前宿主机离线，上线后可同步项目与本地历史' : undefined}
               >
-                <RefreshIcon size={13} className={syncing ? 'v5-spin' : undefined} />
-              </button>
+                <button
+                  type="button"
+                  className="v4-rail-icon-btn v4-sidebar-sync-btn"
+                  disabled={syncing || !currentHost?.online}
+                  onClick={onDiscoverProjects}
+                  data-tip={syncing ? '正在同步…' : '同步宿主机项目与本地历史'}
+                  aria-label="同步宿主机项目与本地历史"
+                >
+                  <RefreshIcon size={13} className={syncing ? 'v5-spin' : undefined} />
+                </button>
+              </DisabledHint>
             )
           )}
         </div>
@@ -1226,9 +1315,8 @@ export function ThreadSidebar({
                 type="button"
                 className={`v4-rail-icon-btn cc-desktop-filter-toggle ${desktopFiltersOpen || hasHostOrHarnessFilter ? 'active' : ''}`}
                 aria-expanded={showFilterRows}
-                aria-label="按主机或引擎筛选"
-                title={showFilterRows ? '收起主机与引擎筛选' : '按主机或引擎筛选'}
-                data-tip="按主机 / 引擎筛选"
+                aria-label={showFilterRows ? '收起主机与引擎筛选' : '按主机或引擎筛选'}
+                data-tip={showFilterRows ? '收起主机与引擎筛选' : '按主机 / 引擎筛选'}
                 onClick={() => setDesktopFiltersOpen((v) => !v)}
               >
                 <FilterFunnelIcon size={12} />
@@ -1266,13 +1354,24 @@ export function ThreadSidebar({
         )}
 
         {showAddProj && (
-          <form onSubmit={handleQuickAddProject} className="cc-rail-add-form">
+          <form
+            onSubmit={handleQuickAddProject}
+            className="cc-rail-add-form"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && !addProjBusy) {
+                e.preventDefault();
+                e.stopPropagation();
+                setShowAddProj(false);
+              }
+            }}
+          >
             {currentHost && (
               <div style={{ fontSize: 11, color: 'var(--dim)' }}>
                 目标宿主机：{activeHosts.find((h) => h.id === (hostFilterId ?? currentHost.id))?.name ?? currentHost.name}
               </div>
             )}
             <input
+              autoFocus
               className="cc-input mono"
               style={{ minHeight: 30, fontSize: 11.5 }}
               required
@@ -1280,6 +1379,7 @@ export function ThreadSidebar({
               onChange={(e) => {
                 const next = e.target.value;
                 setNewProjPath(next);
+                if (addProjError) setAddProjError(null);
                 if (!newProjName.trim()) {
                   const seg = next.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
                   if (seg) setNewProjName(seg);
@@ -1292,17 +1392,20 @@ export function ThreadSidebar({
               style={{ minHeight: 30, fontSize: 12 }}
               required
               value={newProjName}
-              onChange={(e) => setNewProjName(e.target.value)}
+              onChange={(e) => {
+                setNewProjName(e.target.value);
+                if (addProjError) setAddProjError(null);
+              }}
               placeholder="项目名称（自动取目录名）"
             />
             {addProjError && (
-              <div style={{ fontSize: 11, color: 'var(--red, #d9534f)' }}>{addProjError}</div>
+              <div style={{ fontSize: 11, color: 'var(--red, #d9534f)' }} role="alert">{addProjError}</div>
             )}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-              <Button type="button" size="sm" variant="ghost" onClick={() => setShowAddProj(false)}>
+              <Button type="button" size="sm" variant="ghost" disabled={addProjBusy} onClick={() => setShowAddProj(false)}>
                 取消
               </Button>
-              <Button type="submit" size="sm" variant="primary" disabled={addProjBusy}>
+              <Button type="submit" size="sm" variant="primary" loading={addProjBusy} loadingLabel="登记中…" disabled={addProjBusy}>
                 登记
               </Button>
             </div>
@@ -1425,6 +1528,22 @@ export function ThreadSidebar({
           </div>
         )}
 
+        {sidebarFeedback && (
+          <div
+            role={sidebarFeedback.tone === 'error' ? 'alert' : 'status'}
+            style={{
+              fontSize: 11.5,
+              padding: '5px 8px',
+              borderRadius: 6,
+              background: sidebarFeedback.tone === 'error' ? 'var(--redwash)' : 'var(--well)',
+              color: sidebarFeedback.tone === 'error' ? 'var(--red)' : 'var(--dim)',
+              border: `1px solid ${sidebarFeedback.tone === 'error' ? 'var(--redline)' : 'var(--hair)'}`,
+            }}
+          >
+            {sidebarFeedback.text}
+          </div>
+        )}
+
         {/* Desktop subtle project-register bar removed: Tier 1 + Tier 2b handle project creation & view count */}
       </div>
 
@@ -1505,11 +1624,11 @@ export function ThreadSidebar({
               <span>
                 {inboxOnly
                   ? '收件箱已清空，当前无待审批或待审阅会话。'
-                  : harnessFilter || query.trim()
+                  : hasClearableFilter
                     ? '当前筛选条件下暂无匹配会话。'
                     : '暂无会话。点击上方新建图标开启对话，或点击同步图标扫描宿主机。'}
               </span>
-              {(inboxOnly || harnessFilter || query.trim()) && (
+              {hasClearableFilter && (
                 <div>
                   <button
                     type="button"
@@ -1518,6 +1637,7 @@ export function ThreadSidebar({
                       setInboxOnly(false);
                       setHarnessFilter(null);
                       setQuery('');
+                      onChangeHostFilter?.(null);
                     }}
                   >
                     清除筛选
@@ -1558,6 +1678,7 @@ export function ThreadSidebar({
                     <button
                       type="button"
                       className="v3-rail-section-head"
+                      aria-expanded={!isClosed}
                       style={{ flex: 1 }}
                       onClick={() => toggleSection(sec.key)}
                     >
@@ -1569,7 +1690,7 @@ export function ThreadSidebar({
                       <button
                         type="button"
                         className={`v3-rail-batch-btn ${batchSettleConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
-                        title={`将 ${completedInActive.length} 条已完成会话一键结案（5s 可 ⌘Z 撤销）`}
+                        title={`将 ${completedInActive.length} 条已完成会话一键结案（5s 可 ${formatShortcutForOs('⌘Z')} 撤销）`}
                         onClick={() => {
                           if (!isFinePointerDevice()) {
                             batchSettleConfirm.trigger(() => onBatchSettleCompleted(completedInActive));
@@ -1618,18 +1739,20 @@ export function ThreadSidebar({
         ) : projectGroups.length === 0 && settledInProjectMode.length === 0 ? (
           <div style={{ padding: '16px 8px', color: 'var(--quiet)', fontSize: 12, display: 'grid', gap: 8 }}>
             <span>
-              {harnessFilter || query.trim()
+              {hasClearableFilter
                 ? '当前筛选条件下暂无匹配项目会话。'
-                : '暂无项目。点击上方「+」登记目录或点击「同步」。'}
+                : '暂无项目。点击上方「新建项目」登记目录或点击「同步」。'}
             </span>
-            {(harnessFilter || query.trim()) && (
+            {hasClearableFilter && (
               <div>
                 <button
                   type="button"
                   className="v4-harness-clear-btn"
                   onClick={() => {
+                    setInboxOnly(false);
                     setHarnessFilter(null);
                     setQuery('');
+                    onChangeHostFilter?.(null);
                   }}
                 >
                   清除筛选
@@ -1652,6 +1775,7 @@ export function ThreadSidebar({
                   <button
                     type="button"
                     className="v3-rail-section-head"
+                    aria-expanded={!isClosed}
                     style={{ flex: 1 }}
                     onClick={() => {
                       toggleSection(key);
@@ -1750,6 +1874,7 @@ export function ThreadSidebar({
                   <button
                     type="button"
                     className="v3-rail-section-head"
+                    aria-expanded={!isClosed}
                     style={{ flex: 1 }}
                     onClick={() => toggleSection('settled')}
                   >
@@ -1809,10 +1934,27 @@ export function ThreadSidebar({
         <div
           className="v3-sidebar-resizer"
           role="separator"
+          tabIndex={0}
           aria-orientation="vertical"
-          aria-label="拖拽调整左侧会话轨宽度"
-          title="拖拽调整宽度（向左拖过阈值可收起，快捷键 ⌘B）"
-          onMouseDown={startSidebarResize}
+          aria-label="拖拽或使用方向键调整左侧会话轨宽度"
+          aria-valuenow={width ?? 268}
+          aria-valuemin={220}
+          aria-valuemax={420}
+          title={`拖拽调整宽度（向左拖过阈值可收起，快捷键 ${formatShortcutForOs('⌘B')}；方向键微调，Enter 恢复默认）`}
+          onPointerDown={startSidebarResize}
+          onKeyDown={(e) => {
+            const cur = width ?? 268;
+            if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              onWidthChange(Math.max(220, cur - 16));
+            } else if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              onWidthChange(Math.min(420, cur + 16));
+            } else if (e.key === 'Enter') {
+              e.preventDefault();
+              onWidthChange(268);
+            }
+          }}
         />
       )}
 
@@ -1903,9 +2045,21 @@ export function ThreadSidebar({
                 role="menuitem"
                 className="v3-session-more-item"
                 onClick={() => {
+                  const isBranch = Boolean(ctxMenu.item.task?.branchName);
                   const val = ctxMenu.item.task?.branchName || ctxMenu.item.external?.cwd || '';
                   setCtxMenu(null);
-                  if (val) void copyTextToClipboard(val);
+                  if (val) {
+                    void copyTextToClipboard(val).then((ok) => {
+                      flashSidebarFeedback(
+                        ok
+                          ? isBranch
+                            ? `已复制分支名：${val}`
+                            : '已复制目录路径'
+                          : '复制失败，请检查剪贴板权限',
+                        ok ? 'info' : 'error',
+                      );
+                    });
+                  }
                 }}
               >
                 <CopyIcon size={13} />
@@ -2045,14 +2199,15 @@ export function ThreadSidebar({
                     <button
                       type="button"
                       className="v3-thread-action-sheet-row"
+                      disabled={restartingKey === actionSheetItem.key}
                       onClick={() => {
-                        onRestartThread(actionSheetItem);
+                        const target = actionSheetItem;
                         setActionSheetItem(null);
-                        onCloseMobileDrawer?.();
+                        runRestartThread(target);
                       }}
                     >
                       <RefreshIcon size={15} />
-                      <span>重启并恢复会话</span>
+                      <span>{restartingKey === actionSheetItem.key ? '正在重启会话…' : '重启并恢复会话'}</span>
                     </button>
                   )}
                 <button

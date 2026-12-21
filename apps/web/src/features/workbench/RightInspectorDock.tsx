@@ -27,8 +27,9 @@ import {
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { Badge, Banner, Button, HarnessBadge, StatusDot, StudioSelect } from '../../components/ui/primitives';
 import { EFFORT_LABELS } from '../../lib/modelCatalog';
-import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { useConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard, isFinePointerDevice, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
+import { formatUiError } from '../../lib/uiError';
 import {
   externalApi,
   projectsApi,
@@ -374,8 +375,7 @@ export function RightInspectorDock({
   const [viewedFiles, setViewedFiles] = useState<Record<string, boolean>>({});
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [expandedDiffLines, setExpandedDiffLines] = useState<Record<string, boolean>>({});
-  const [confirmMergeArm, setConfirmMergeArm] = useState(false);
-  const mergeConfirmTimerRef = useRef<number | null>(null);
+  const mergeConfirm = useConfirmArm(3500);
   const diffCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [draftRange, setDraftRange] = useState<{
     filePath: string;
@@ -385,7 +385,12 @@ export function RightInspectorDock({
   } | null>(null);
   const [draftCommentBody, setDraftCommentBody] = useState('');
   const [diffActionBusy, setDiffActionBusy] = useState(false);
+  const [draftingPr, setDraftingPr] = useState(false);
+  const [pendingCommentIds, setPendingCommentIds] = useState<Record<string, boolean>>({});
   const [diffNotice, setDiffNotice] = useState<string | null>(null);
+  const [prCreatedInfo, setPrCreatedInfo] = useState<{ number: number; url: string } | null>(null);
+  const [remoteSearchError, setRemoteSearchError] = useState<string | null>(null);
+  const [rulesSyncExpanded, setRulesSyncExpanded] = useState(false);
   const [commitDrawerOpen, setCommitDrawerOpen] = useState(false);
   const [commitMessage, setCommitMessage] = useState('');
   const [prDrawerOpen, setPrDrawerOpen] = useState(false);
@@ -445,12 +450,16 @@ export function RightInspectorDock({
   }, [rewindDrawerRequestSeq]);
 
   useEffect(() => {
-    if (!gitMenuOpen) return;
+    if (!gitMenuOpen) {
+      mergeConfirm.disarm();
+      return;
+    }
     const onDown = (e: PointerEvent) => {
       if (gitMenuRef.current && gitMenuRef.current.contains(e.target as Node)) return;
       setGitMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') setGitMenuOpen(false);
     };
     document.addEventListener('pointerdown', onDown, true);
@@ -459,7 +468,20 @@ export function RightInspectorDock({
       document.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('keydown', onKey);
     };
-  }, [gitMenuOpen]);
+  }, [gitMenuOpen, mergeConfirm.disarm]);
+
+  useEffect(() => {
+    if (!confirmRewindTarget) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape' && !diffActionBusy) {
+        e.preventDefault();
+        setConfirmRewindTarget(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [confirmRewindTarget, diffActionBusy]);
 
   // Switch to specific turn checkpoint diff when requested from TurnRollupCard
   useEffect(() => {
@@ -628,21 +650,34 @@ export function RightInspectorDock({
     setFilesError(null);
     setFileFilter('');
     setRemoteSearchEntries(null);
+    setRemoteSearchError(null);
     setCodeSelectRange(null);
     setDraftRange(null);
+    setDraftCommentBody('');
     setDiffFileQuery('');
     setViewedFiles({});
     setCollapsedFiles({});
     setExpandedDiffLines({});
     setDiffFiles([]);
     setDiffStats({ add: 0, del: 0 });
+    setDiffScope('working');
     setDiffError(null);
     setDiffNotice(null);
+    setPrCreatedInfo(null);
     setDiffLoading(false);
-    setConfirmMergeArm(false);
+    setPendingCommentIds({});
+    mergeConfirm.disarm();
     setCommitDrawerOpen(false);
+    setCommitMessage('');
     setPrDrawerOpen(false);
+    setPrTitle('');
+    setPrBody('');
+    setRewindOpen(false);
     setConfirmRewindTarget(null);
+    setRulesSyncDiff(null);
+    setRulesSyncExpanded(false);
+    setArtNotice(null);
+    setArtError(null);
     setLedgerNotesOpen(false);
     setLedgerNotesDraft('');
     setLedgerNotesLoadedForTask(null);
@@ -715,6 +750,7 @@ export function RightInspectorDock({
       return;
     }
     let cancelled = false;
+    setRemoteSearchError(null);
     const timer = window.setTimeout(async () => {
       setRemoteSearching(true);
       try {
@@ -731,8 +767,12 @@ export function RightInspectorDock({
         } else if (!cancelled) {
           setRemoteSearchEntries(null);
         }
-      } catch {
-        if (!cancelled) setRemoteSearchEntries(null);
+        if (!cancelled) setRemoteSearchError(null);
+      } catch (err) {
+        if (!cancelled) {
+          setRemoteSearchEntries(null);
+          setRemoteSearchError(formatUiError(err, '全仓搜索失败'));
+        }
       } finally {
         if (!cancelled) setRemoteSearching(false);
       }
@@ -857,9 +897,13 @@ export function RightInspectorDock({
       });
       setDraftRange(null);
       setDraftCommentBody('');
-      await onRefreshDetail();
+      try {
+        await onRefreshDetail();
+      } catch {
+        setDiffNotice('批注已保存，但刷新详情失败，请稍后手动刷新');
+      }
     } catch (err) {
-      setDiffError(err instanceof Error ? err.message : '保存批注失败');
+      setDiffError(formatUiError(err, '保存批注失败'));
     } finally {
       setDiffActionBusy(false);
     }
@@ -870,15 +914,20 @@ export function RightInspectorDock({
     setDiffActionBusy(true);
     setDiffError(null);
     setDiffNotice(null);
+    setPrCreatedInfo(null);
     try {
       await tasksApi.finish(activeTask.id, 'commit', commitMessage.trim() || undefined);
       setCommitDrawerOpen(false);
       setCommitMessage('');
       setDiffNotice('已提交当前工作区变更');
-      await onRefreshDetail();
-      await loadDiffNow();
+      try {
+        await onRefreshDetail();
+        await loadDiffNow();
+      } catch {
+        setDiffNotice('已提交当前工作区变更，但刷新最新 Diff 失败，请稍后手动刷新');
+      }
     } catch (err) {
-      setDiffError(err instanceof Error ? err.message : '提交失败');
+      setDiffError(formatUiError(err, '提交失败'));
     } finally {
       setDiffActionBusy(false);
     }
@@ -889,13 +938,18 @@ export function RightInspectorDock({
     setDiffActionBusy(true);
     setDiffError(null);
     setDiffNotice(null);
+    setPrCreatedInfo(null);
     try {
       await tasksApi.finish(activeTask.id, 'merge');
       setDiffNotice(`已将 ${activeTask.branchName || '分支'} 合并回 ${activeTask.baseBranch}`);
-      await onRefreshDetail();
-      await loadDiffNow();
+      try {
+        await onRefreshDetail();
+        await loadDiffNow();
+      } catch {
+        setDiffNotice(`已合并回 ${activeTask.baseBranch}，但刷新最新状态失败，请稍后手动刷新`);
+      }
     } catch (err) {
-      setDiffError(err instanceof Error ? err.message : '合并收尾失败');
+      setDiffError(formatUiError(err, '合并收尾失败'));
     } finally {
       setDiffActionBusy(false);
     }
@@ -904,6 +958,7 @@ export function RightInspectorDock({
   async function handleOpenPrInline() {
     if (!activeTask) return;
     setDiffActionBusy(true);
+    setDraftingPr(true);
     setDiffError(null);
     try {
       const draft = await tasksApi.draftPr(activeTask.id);
@@ -911,8 +966,9 @@ export function RightInspectorDock({
       setPrBody(draft.body);
       setPrDrawerOpen(true);
     } catch (err) {
-      setDiffError(err instanceof Error ? err.message : '自动草拟 PR 失败');
+      setDiffError(formatUiError(err, '自动草拟 PR 失败'));
     } finally {
+      setDraftingPr(false);
       setDiffActionBusy(false);
     }
   }
@@ -922,16 +978,22 @@ export function RightInspectorDock({
     setDiffActionBusy(true);
     setDiffError(null);
     setDiffNotice(null);
+    setPrCreatedInfo(null);
     try {
       const res = await tasksApi.createPr(activeTask.id, {
         title: prTitle.trim(),
         body: prBody,
       });
       setPrDrawerOpen(false);
-      setDiffNotice(`已推送分支并创建 PR #${res.number}：${res.url}`);
-      await onRefreshDetail();
+      setPrCreatedInfo({ number: res.number, url: res.url });
+      setDiffNotice(`已推送分支并创建 PR #${res.number}`);
+      try {
+        await onRefreshDetail();
+      } catch {
+        setDiffNotice(`已创建 PR #${res.number}，但刷新详情失败，请稍后手动刷新`);
+      }
     } catch (err) {
-      setDiffError(err instanceof Error ? err.message : '创建 PR 失败');
+      setDiffError(formatUiError(err, '创建 PR 失败'));
     } finally {
       setDiffActionBusy(false);
     }
@@ -945,9 +1007,13 @@ export function RightInspectorDock({
     try {
       const ck = await tasksApi.captureCheckpoint(activeTask.id, '手动快照');
       setDiffNotice(`已写入隐藏 Ref 检查点 #${ck.turnSeq}（${ck.refName}）`);
-      await onRefreshDetail();
+      try {
+        await onRefreshDetail();
+      } catch {
+        setDiffNotice(`已写入检查点 #${ck.turnSeq}，但刷新列表失败，请稍后重试`);
+      }
     } catch (err) {
-      setDiffError(err instanceof Error ? err.message : '捕获检查点失败');
+      setDiffError(formatUiError(err, '捕获检查点失败'));
     } finally {
       setDiffActionBusy(false);
     }
@@ -969,10 +1035,14 @@ export function RightInspectorDock({
           ? `已原子回退至检查点 #${res.turnSeq}（已恢复 ${res.restoredFiles} 个工作区文件）`
           : `已回退对话上下文至检查点 #${res.turnSeq}（工作区文件保持不变）`,
       );
-      await onRefreshDetail();
-      await loadDiffNow();
+      try {
+        await onRefreshDetail();
+        await loadDiffNow();
+      } catch {
+        setDiffNotice(`已回退至检查点 #${res.turnSeq}，但刷新状态失败，请稍后手动刷新`);
+      }
     } catch (err) {
-      setDiffError(err instanceof Error ? err.message : '回退检查点失败');
+      setDiffError(formatUiError(err, '回退检查点失败'));
     } finally {
       setDiffActionBusy(false);
     }
@@ -1075,10 +1145,20 @@ export function RightInspectorDock({
     setCodeSelectRange(null);
   };
 
+  const dockResizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dockResizeCleanupRef.current?.();
+      dockResizeCleanupRef.current = null;
+    };
+  }, []);
+
   const startResizeDock = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!onChangeDockWidth) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
+    dockResizeCleanupRef.current?.();
     const handleEl = e.currentTarget;
     const pointerId = e.pointerId;
     const startX = e.clientX;
@@ -1098,8 +1178,7 @@ export function RightInspectorDock({
       const next = Math.max(300, Math.min(maxAllowed, Math.round(startW + delta)));
       onChangeDockWidth(next);
     };
-    const onUp = (up: PointerEvent) => {
-      if (up.pointerId !== pointerId) return;
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
@@ -1110,7 +1189,13 @@ export function RightInspectorDock({
       }
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
+      dockResizeCleanupRef.current = null;
     };
+    const onUp = (up: PointerEvent) => {
+      if (up.pointerId !== pointerId) return;
+      cleanup();
+    };
+    dockResizeCleanupRef.current = cleanup;
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
     window.addEventListener('pointermove', onMove);
@@ -1151,10 +1236,23 @@ export function RightInspectorDock({
         <div
           className="v3-dock-resizer"
           role="separator"
+          tabIndex={0}
           aria-orientation="vertical"
-          aria-label="调整右侧检查器宽度"
-          data-tip="拖拽调整宽度"
+          aria-label="拖拽或使用方向键调整右侧检查器宽度"
+          aria-valuenow={dockWidth}
+          aria-valuemin={300}
+          aria-valuemax={780}
+          data-tip="拖拽或方向键调整宽度"
           onPointerDown={startResizeDock}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              onChangeDockWidth(Math.min(780, dockWidth + 24));
+            } else if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              onChangeDockWidth(Math.max(300, dockWidth - 24));
+            }
+          }}
         />
       )}
       <div className="cc-dock-header v5-dock-header">
@@ -1180,7 +1278,6 @@ export function RightInspectorDock({
             role="tab"
             aria-selected={activeTab === 'diff'}
             aria-label={`代码 Diff${diffFiles.length > 0 ? ` (${diffFiles.length})` : ''}`}
-            title={`代码 Diff${unsentComments > 0 ? ` · ${unsentComments} 条批注` : ''}`}
             data-tip={`代码 Diff${unsentComments > 0 ? ` · ${unsentComments} 条批注` : ''}`}
             className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'diff' ? 'active' : ''}`}
             onClick={() => onTabChange('diff')}
@@ -1196,7 +1293,6 @@ export function RightInspectorDock({
             role="tab"
             aria-selected={activeTab === 'files'}
             aria-label="文件目录"
-            title="文件目录"
             data-tip="文件目录"
             className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'files' ? 'active' : ''}`}
             onClick={() => onTabChange('files')}
@@ -1209,7 +1305,6 @@ export function RightInspectorDock({
             role="tab"
             aria-selected={activeTab === 'terminal'}
             aria-label="宿主机终端"
-            title="宿主机终端"
             data-tip="宿主机终端"
             className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'terminal' ? 'active' : ''}`}
             onClick={() => onTabChange('terminal')}
@@ -1222,7 +1317,6 @@ export function RightInspectorDock({
             role="tab"
             aria-selected={activeTab === 'artifacts'}
             aria-label={`产物画廊${artifactCount > 0 ? ` (${artifactCount})` : ''}`}
-            title="产物与工具"
             data-tip="产物与工具"
             className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'artifacts' ? 'active' : ''}`}
             onClick={() => onTabChange('artifacts')}
@@ -1237,7 +1331,6 @@ export function RightInspectorDock({
               role="tab"
               aria-selected={activeTab === 'subtasks'}
               aria-label={`协同子任务 (${childTasks.length})`}
-              title={`协同子任务 (${childTasks.length})`}
               data-tip={`协同子任务 (${childTasks.length})`}
               className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'subtasks' ? 'active' : ''}`}
               onClick={() => onTabChange('subtasks')}
@@ -1252,7 +1345,6 @@ export function RightInspectorDock({
             role="tab"
             aria-selected={activeTab === 'details'}
             aria-label="会话详情"
-            title="会话详情"
             data-tip="会话详情"
             className={`cc-dock-tab v5-dock-icon-tab ${activeTab === 'details' ? 'active' : ''}`}
             onClick={() => onTabChange('details')}
@@ -1360,12 +1452,14 @@ export function RightInspectorDock({
                   placeholder="全仓模糊搜索文件..."
                 />
                 {fileFilter.trim().length >= 2 && (
-                  <div className="v3-dock-search-hint">
+                  <div className="v3-dock-search-hint" style={remoteSearchError ? { color: 'var(--amber)' } : undefined}>
                     {remoteSearching
                       ? '全仓检索中…'
-                      : remoteSearchEntries
-                        ? `全仓命中 ${remoteSearchEntries.length} 个文件`
-                        : `本地目录匹配 ${visibleEntries.length} 项`}
+                      : remoteSearchError
+                        ? `${remoteSearchError} · 当前仅筛选已加载目录 (${visibleEntries.length} 项)`
+                        : remoteSearchEntries
+                          ? `全仓命中 ${remoteSearchEntries.length} 个文件`
+                          : `本地目录匹配 ${visibleEntries.length} 项`}
                   </div>
                 )}
                 {subPath && !fileFilter && (
@@ -1400,7 +1494,18 @@ export function RightInspectorDock({
                   )}
 
                   {filesError ? (
-                    <div style={{ padding: 8, fontSize: 11.5, color: 'var(--red)' }}>{filesError}</div>
+                    <div style={{ padding: 8, fontSize: 11.5, color: 'var(--red)', display: 'grid', gap: 6 }} role="alert">
+                      <span>{filesError}</span>
+                      <div>
+                        <button
+                          type="button"
+                          className="cc-mini-btn"
+                          onClick={() => void loadDirectory(subPath)}
+                        >
+                          重试加载目录
+                        </button>
+                      </div>
+                    </div>
                   ) : filesLoading ? (
                     <div style={{ padding: 10, fontSize: 11.5, color: 'var(--dim)' }}>读取目录中…</div>
                   ) : visibleEntries.length === 0 ? (
@@ -1480,7 +1585,7 @@ export function RightInspectorDock({
                             <span>目录</span>
                           </button>
                         )}
-                        <span className="mono cc-dock-viewer-path" title={selectedFile} data-tip={selectedFile}>
+                        <span className="mono cc-dock-viewer-path" data-tip={selectedFile}>
                           {selectedFile.split('/').pop() || selectedFile}
                         </span>
                       </div>
@@ -1839,32 +1944,20 @@ export function RightInspectorDock({
                         {activeTask.mode === 'worktree' && (
                           <button
                             type="button"
-                            className={`v3-session-more-item ${confirmMergeArm ? 'danger' : ''}`}
+                            className={`v3-session-more-item ${mergeConfirm.armed ? 'danger' : ''}`}
                             role="menuitem"
                             disabled={diffActionBusy}
-                            onClick={() => {
-                              if (!confirmMergeArm) {
-                                setConfirmMergeArm(true);
-                                if (mergeConfirmTimerRef.current !== null) {
-                                  window.clearTimeout(mergeConfirmTimerRef.current);
-                                }
-                                mergeConfirmTimerRef.current = window.setTimeout(() => {
-                                  setConfirmMergeArm(false);
-                                  mergeConfirmTimerRef.current = null;
-                                }, 3500);
-                                return;
-                              }
-                              if (mergeConfirmTimerRef.current !== null) {
-                                window.clearTimeout(mergeConfirmTimerRef.current);
-                                mergeConfirmTimerRef.current = null;
-                              }
-                              setConfirmMergeArm(false);
-                              setGitMenuOpen(false);
-                              void handleMergeInline();
-                            }}
+                            onClick={() =>
+                              mergeConfirm.trigger(() => {
+                                setGitMenuOpen(false);
+                                void handleMergeInline();
+                              })
+                            }
                           >
                             <span>
-                              {confirmMergeArm ? `再次点击确认合并回 ${activeTask.baseBranch}` : `合并回 ${activeTask.baseBranch}`}
+                              {mergeConfirm.armed
+                                ? `再次点击确认合并回 ${activeTask.baseBranch}`
+                                : `合并回 ${activeTask.baseBranch}`}
                             </span>
                           </button>
                         )}
@@ -1915,9 +2008,13 @@ export function RightInspectorDock({
                       try {
                         const res = await tasksApi.sendComments(activeTask.id);
                         setDiffNotice(`已打包 ${res.sentCount} 条行级/多行批注发回 ${activeTask.harness} 修订`);
-                        await onRefreshDetail();
+                        try {
+                          await onRefreshDetail();
+                        } catch {
+                          setDiffNotice(`已发送 ${res.sentCount} 条批注，但刷新详情失败，请稍后刷新`);
+                        }
                       } catch (err) {
-                        setDiffError(err instanceof Error ? err.message : '发送批注失败');
+                        setDiffError(formatUiError(err, '发送批注失败'));
                       } finally {
                         setDiffActionBusy(false);
                       }
@@ -1974,6 +2071,13 @@ export function RightInspectorDock({
                       {diffActionBusy ? '提交中…' : '确认 Commit'}
                     </Button>
                   </div>
+                </div>
+              )}
+
+              {draftingPr && (
+                <div className="v3-diff-subcard" role="status" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--dim)' }}>
+                  <span className="cc-btn-spinner" aria-hidden="true" />
+                  <span>正在分析本分支改动并草拟 PR 标题与说明…</span>
                 </div>
               )}
 
@@ -2040,114 +2144,150 @@ export function RightInspectorDock({
                     </div>
                   ) : (
                     <div className="v3-rewind-list">
-                      {[...checkpoints].reverse().map((ck) => (
-                        <div key={ck.id} className="v3-rewind-row">
-                          <div className="v3-rewind-meta">
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <span className="mono" style={{ fontWeight: 600, color: 'var(--ink)' }}>
-                                #{ck.turnSeq}
-                              </span>
-                              <span style={{ fontSize: 12, color: 'var(--text)' }}>
-                                {ck.label || '回合快照'}
-                              </span>
-                              <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
-                                {formatShortTime(ck.createdAt)}
-                              </span>
+                      {[...checkpoints].reverse().map((ck) => {
+                        const isConfirmTarget = confirmRewindTarget?.id === ck.id;
+                        return (
+                          <div key={ck.id} style={{ display: 'grid', gap: 6 }}>
+                            <div className="v3-rewind-row">
+                              <div className="v3-rewind-meta">
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                  <span className="mono" style={{ fontWeight: 600, color: 'var(--ink)' }}>
+                                    #{ck.turnSeq}
+                                  </span>
+                                  <span style={{ fontSize: 12, color: 'var(--text)' }}>
+                                    {ck.label || '回合快照'}
+                                  </span>
+                                  <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                                    {formatShortTime(ck.createdAt)}
+                                  </span>
+                                </div>
+                                <div className="mono" style={{ fontSize: 10.5, color: 'var(--dim)' }}>
+                                  {ck.authoredFiles.length} 文件 ·{' '}
+                                  <span style={{ color: 'var(--green)' }}>+{ck.additions}</span>{' '}
+                                  <span style={{ color: 'var(--red)' }}>-{ck.deletions}</span>
+                                </div>
+                              </div>
+                              <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  className="cc-mini-btn"
+                                  onClick={() => {
+                                    setSelectedTurnSeq(ck.turnSeq);
+                                    setDiffScope('turn');
+                                  }}
+                                >
+                                  看本轮
+                                </button>
+                                <button
+                                  type="button"
+                                  className="cc-mini-btn v3-rewind-trigger-btn"
+                                  onClick={() => {
+                                    setConfirmRewindTarget(isConfirmTarget ? null : ck);
+                                    setRewindRestoreFiles(false);
+                                  }}
+                                >
+                                  <RewindIcon size={11} /> {isConfirmTarget ? '收起' : '回退'}
+                                </button>
+                              </div>
                             </div>
-                            <div className="mono" style={{ fontSize: 10.5, color: 'var(--dim)' }}>
-                              {ck.authoredFiles.length} 文件 ·{' '}
-                              <span style={{ color: 'var(--green)' }}>+{ck.additions}</span>{' '}
-                              <span style={{ color: 'var(--red)' }}>-{ck.deletions}</span>
-                            </div>
-                          </div>
-                          <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-                            <button
-                              type="button"
-                              className="cc-mini-btn"
-                              onClick={() => {
-                                setSelectedTurnSeq(ck.turnSeq);
-                                setDiffScope('turn');
-                              }}
-                            >
-                              看本轮
-                            </button>
-                            <button
-                              type="button"
-                              className="cc-mini-btn v3-rewind-trigger-btn"
-                              onClick={() => {
-                                setConfirmRewindTarget(ck);
-                                setRewindRestoreFiles(false);
-                              }}
-                            >
-                              <RewindIcon size={11} /> 回退
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
 
-                  {confirmRewindTarget && (
-                    <div className="v3-rewind-confirm v3-security-surface" data-security-surface="true">
-                      <div style={{ fontWeight: 600, fontSize: 12.5, color: 'var(--ink)' }}>
-                        确认原子回退至检查点 #{confirmRewindTarget.turnSeq}（{confirmRewindTarget.label || '快照'}）
-                      </div>
-                      <div className="v3-rewind-modes">
-                        <label className="v3-rewind-radio">
-                          <input
-                            type="radio"
-                            name="rewindMode"
-                            checked={!rewindRestoreFiles}
-                            onChange={() => setRewindRestoreFiles(false)}
-                          />
-                          <span>仅回退对话上下文（保留当前代码文件不变）</span>
-                        </label>
-                        <label
-                          className={`v3-rewind-radio ${activeTask.mode !== 'worktree' ? 'disabled' : ''}`}
-                          title={
-                            activeTask.mode !== 'worktree'
-                              ? '当前为主目录直写模式（main_dir），为防误删本地文件已锁定不可回滚文件'
-                              : '先清理后续对话状态，再将隔离 Worktree 恢复到该检查点快照'
-                          }
-                        >
-                          <input
-                            type="radio"
-                            name="rewindMode"
-                            disabled={activeTask.mode !== 'worktree'}
-                            checked={rewindRestoreFiles}
-                            onChange={() => setRewindRestoreFiles(true)}
-                          />
-                          <span>
-                            连同工作区文件一起回滚至该检查点
-                            {activeTask.mode !== 'worktree' ? '（仅独立 Worktree 可用）' : ''}
-                          </span>
-                        </label>
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => setConfirmRewindTarget(null)}
-                        >
-                          取消
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="danger"
-                          disabled={diffActionBusy}
-                          onClick={() => void handleExecuteRewind()}
-                        >
-                          {diffActionBusy ? '回退中…' : '确认回退'}
-                        </Button>
-                      </div>
+                            {isConfirmTarget && confirmRewindTarget && (
+                              <div className="v3-rewind-confirm v3-security-surface" data-security-surface="true">
+                                <div style={{ fontWeight: 600, fontSize: 12.5, color: 'var(--ink)' }}>
+                                  确认原子回退至检查点 #{confirmRewindTarget.turnSeq}（{confirmRewindTarget.label || '快照'}）
+                                </div>
+                                <div className="v3-rewind-modes">
+                                  <label className="v3-rewind-radio">
+                                    <input
+                                      type="radio"
+                                      name="rewindMode"
+                                      checked={!rewindRestoreFiles}
+                                      onChange={() => setRewindRestoreFiles(false)}
+                                    />
+                                    <span>仅回退对话上下文（保留当前代码文件不变）</span>
+                                  </label>
+                                  <label
+                                    className={`v3-rewind-radio ${activeTask.mode !== 'worktree' ? 'disabled' : ''}`}
+                                    title={
+                                      activeTask.mode !== 'worktree'
+                                        ? '当前为主目录直写模式（main_dir），为防误删本地文件已锁定不可回滚文件'
+                                        : '先清理后续对话状态，再将隔离 Worktree 恢复到该检查点快照'
+                                    }
+                                  >
+                                    <input
+                                      type="radio"
+                                      name="rewindMode"
+                                      disabled={activeTask.mode !== 'worktree'}
+                                      checked={rewindRestoreFiles}
+                                      onChange={() => setRewindRestoreFiles(true)}
+                                    />
+                                    <span>
+                                      连同工作区文件一起回滚至该检查点
+                                      {activeTask.mode !== 'worktree' ? '（仅独立 Worktree 可用）' : ''}
+                                    </span>
+                                  </label>
+                                </div>
+                                {rewindRestoreFiles && (
+                                  <div style={{ fontSize: 11.5, color: 'var(--amber)' }}>
+                                    警告：当前工作区中 {diffFiles.length > 0 ? `${diffFiles.length} 个未提交改动文件` : '该检查点之后的全部文件改动'} 将被覆盖还原，不可撤销。
+                                  </div>
+                                )}
+                                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    disabled={diffActionBusy}
+                                    onClick={() => setConfirmRewindTarget(null)}
+                                  >
+                                    取消
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="danger"
+                                    loading={diffActionBusy}
+                                    loadingLabel="回退中…"
+                                    disabled={diffActionBusy}
+                                    onClick={() => void handleExecuteRewind()}
+                                  >
+                                    确认回退
+                                  </Button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
               )}
 
-              {diffNotice && <Banner tone="green">{diffNotice}</Banner>}
+              {diffNotice && (
+                <Banner
+                  tone="green"
+                  onDismiss={() => {
+                    setDiffNotice(null);
+                    setPrCreatedInfo(null);
+                  }}
+                  action={
+                    prCreatedInfo ? (
+                      <a
+                        href={prCreatedInfo.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="cc-mini-btn"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        打开 PR #{prCreatedInfo.number} ↗
+                      </a>
+                    ) : undefined
+                  }
+                >
+                  {diffNotice}
+                </Banner>
+              )}
               {!diffLoading && !diffError && diffFiles.length > 0 && (
                 <div className="v3-diff-filter-row" role="search" aria-label="筛选变更文件">
                   <div className="v3-diff-filter-input-wrap">
@@ -2195,9 +2335,22 @@ export function RightInspectorDock({
                 </div>
               )}
               {diffLoading ? (
-                <div style={{ fontSize: 12, color: 'var(--dim)' }}>正在计算实时 Git Diff…</div>
+                <div style={{ fontSize: 12, color: 'var(--dim)', display: 'inline-flex', alignItems: 'center', gap: 6 }} role="status">
+                  <span className="cc-btn-spinner" aria-hidden="true" />
+                  <span>正在计算实时 Git Diff…</span>
+                </div>
               ) : diffError ? (
-                <Banner tone="error">{diffError}</Banner>
+                <Banner
+                  tone="error"
+                  onDismiss={() => setDiffError(null)}
+                  action={
+                    <Button type="button" size="sm" onClick={() => void loadDiffNow()}>
+                      重试
+                    </Button>
+                  }
+                >
+                  {diffError}
+                </Banner>
               ) : visibleDiffFiles.length === 0 ? (
                 <div style={{ fontSize: 12.5, color: 'var(--dim)', padding: '12px 4px' }}>
                   {diffFiles.length > 0 && diffFileQuery.trim()
@@ -2361,21 +2514,59 @@ export function RightInspectorDock({
                                             <button
                                               type="button"
                                               className="cc-mini-btn"
+                                              disabled={Boolean(pendingCommentIds[note.id])}
                                               onClick={async () => {
-                                                await tasksApi.resolveComment(activeTask.id, note.id, !isResolved);
-                                                await onRefreshDetail();
+                                                setPendingCommentIds((prev) => ({ ...prev, [note.id]: true }));
+                                                setDiffError(null);
+                                                try {
+                                                  await tasksApi.resolveComment(activeTask.id, note.id, !isResolved);
+                                                  try {
+                                                    await onRefreshDetail();
+                                                  } catch {
+                                                    setDiffNotice('批注状态已更新，但刷新列表失败，请稍后手动刷新');
+                                                  }
+                                                } catch (err) {
+                                                  setDiffError(formatUiError(err, isResolved ? '重开批注失败' : '标记已解决失败'));
+                                                } finally {
+                                                  setPendingCommentIds((prev) => {
+                                                    const next = { ...prev };
+                                                    delete next[note.id];
+                                                    return next;
+                                                  });
+                                                }
                                               }}
                                             >
-                                              {isResolved ? '重开' : '解决'}
+                                              {pendingCommentIds[note.id]
+                                                ? '处理中…'
+                                                : isResolved
+                                                  ? '重开'
+                                                  : '解决'}
                                             </button>
                                             <button
                                               type="button"
                                               className={`cc-mini-btn ${deleteNoteConfirm.armedKey === note.id ? 'v3-inline-confirm-danger' : ''}`}
                                               aria-label={`删除批注 ${rangeTag}`}
+                                              disabled={Boolean(pendingCommentIds[note.id])}
                                               onClick={() =>
                                                 deleteNoteConfirm.trigger(note.id, async () => {
-                                                  await tasksApi.deleteComment(activeTask.id, note.id);
-                                                  await onRefreshDetail();
+                                                  setPendingCommentIds((prev) => ({ ...prev, [note.id]: true }));
+                                                  setDiffError(null);
+                                                  try {
+                                                    await tasksApi.deleteComment(activeTask.id, note.id);
+                                                    try {
+                                                      await onRefreshDetail();
+                                                    } catch {
+                                                      setDiffNotice('批注已删除，但刷新列表失败，请稍后手动刷新');
+                                                    }
+                                                  } catch (err) {
+                                                    setDiffError(formatUiError(err, '删除批注失败'));
+                                                  } finally {
+                                                    setPendingCommentIds((prev) => {
+                                                      const next = { ...prev };
+                                                      delete next[note.id];
+                                                      return next;
+                                                    });
+                                                  }
                                                 })
                                               }
                                             >
@@ -2472,8 +2663,16 @@ export function RightInspectorDock({
         <div className="cc-dock-scroll">
           {activeTask && activeDetail ? (
             <div style={{ display: 'grid', gap: 10 }}>
-              {artNotice && <Banner tone="green">{artNotice}</Banner>}
-              {artError && <Banner tone="error">{artError}</Banner>}
+              {artNotice && (
+                <Banner tone="green" onDismiss={() => setArtNotice(null)}>
+                  {artNotice}
+                </Banner>
+              )}
+              {artError && (
+                <Banner tone="error" onDismiss={() => setArtError(null)}>
+                  {artError}
+                </Banner>
+              )}
               {(() => {
                 const ledgerArt = activeDetail.artifacts.find((a) => a.kind === 'ledger');
                 const meta = (ledgerArt?.metaJson ?? {}) as Record<string, unknown>;
@@ -2702,44 +2901,69 @@ export function RightInspectorDock({
 
               {rulesSyncDiff && (
                 <div className="cc-card" style={{ padding: 10, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 6, borderColor: 'var(--blueborder)' }}>
-                  <strong style={{ fontSize: 12, color: 'var(--ink)' }}>AGENTS.md → CLAUDE.md Diff 预览</strong>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                    <strong style={{ fontSize: 12, color: 'var(--ink)' }}>AGENTS.md → CLAUDE.md Diff 预览</strong>
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={() => setRulesSyncExpanded((v) => !v)}
+                    >
+                      {rulesSyncExpanded ? '收起预览' : '展开全文'}
+                    </button>
+                  </div>
                   {rulesSyncDiff.files.map((f) => (
                     <div key={f.targetFile} style={{ minWidth: 0 }}>
                       <div className="mono" style={{ fontSize: 11, color: 'var(--blue)' }}>
                         {f.targetFile} ({f.changed ? '有变更' : '已一致'})
                       </div>
                       {f.unifiedDiff && (
-                        <pre className="cc-code-block" style={{ maxHeight: 120, overflow: 'auto', margin: '4px 0 0', fontSize: 10.5 }}>
+                        <pre
+                          className="cc-code-block"
+                          style={{
+                            maxHeight: rulesSyncExpanded ? 460 : 120,
+                            overflow: 'auto',
+                            margin: '4px 0 0',
+                            fontSize: 10.5,
+                          }}
+                        >
                           {f.unifiedDiff}
                         </pre>
                       )}
                     </div>
                   ))}
-                  <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
-                    <Button type="button" size="sm" onClick={() => setRulesSyncDiff(null)}>
-                      取消
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="primary"
-                      disabled={artBusy}
-                      onClick={async () => {
-                        setArtBusy(true);
-                        try {
-                          await projectsApi.applySyncRules(activeTask.projectId);
-                          setRulesSyncDiff(null);
-                          setArtNotice('已确认并同步 AGENTS.md → CLAUDE.md');
-                        } catch (err) {
-                          setArtError(err instanceof Error ? err.message : '应用同步失败');
-                        } finally {
-                          setArtBusy(false);
-                        }
-                      }}
-                    >
-                      确认写入
-                    </Button>
-                  </div>
+                  {(() => {
+                    const hasAnyChange = rulesSyncDiff.files.some((f) => f.changed);
+                    return (
+                      <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end', alignItems: 'center' }}>
+                        <Button type="button" size="sm" onClick={() => setRulesSyncDiff(null)}>
+                          取消
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="primary"
+                          loading={artBusy}
+                          loadingLabel="写入中…"
+                          disabled={artBusy || !hasAnyChange}
+                          onClick={async () => {
+                            setArtBusy(true);
+                            setArtError(null);
+                            try {
+                              await projectsApi.applySyncRules(activeTask.projectId);
+                              setRulesSyncDiff(null);
+                              setArtNotice('已确认并同步 AGENTS.md → CLAUDE.md');
+                            } catch (err) {
+                              setArtError(formatUiError(err, '应用同步失败'));
+                            } finally {
+                              setArtBusy(false);
+                            }
+                          }}
+                        >
+                          {hasAnyChange ? '确认写入' : '已一致，无需写入'}
+                        </Button>
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
 

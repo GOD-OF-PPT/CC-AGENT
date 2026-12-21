@@ -13,6 +13,8 @@ import {
   isFinePointerDevice,
   useBackDismiss,
 } from '../../lib/mobileTouch';
+import { formatShortcutForOs } from '../../lib/shortcuts';
+import { formatUiError } from '../../lib/uiError';
 import {
   getNextThemePreset,
   getThemePresetDefinition,
@@ -136,24 +138,34 @@ export function JumpPaletteModal({
   const [frozenThreads, setFrozenThreads] = useState<UnifiedSessionItem[]>([]);
   const [fileHits, setFileHits] = useState<FileSearchMatch[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
+  const [fileSearchError, setFileSearchError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const prevFocusedRef = useRef<HTMLElement | null>(null);
 
   useBackDismiss(open, onClose, 'jump-palette');
 
   useEffect(() => {
     if (open) {
+      prevFocusedRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setMode(initialMode);
       setFrozenThreads(rankThreadsForJumpPalette(unifiedSessions));
       setQuery('');
       setFileHits([]);
+      setFileSearchError(null);
       setSelectedIdx(0);
       // Avoid surprising Android soft-keyboard popups / detached iOS focus on touch devices
       if (isFinePointerDevice()) {
         window.setTimeout(() => inputRef.current?.focus(), 10);
       }
+      return () => {
+        const opener = prevFocusedRef.current;
+        if (opener && opener.isConnected) {
+          window.requestAnimationFrame(() => opener.focus());
+        }
+      };
     }
   }, [open, initialMode]);
 
@@ -185,6 +197,7 @@ export function JumpPaletteModal({
 
     let cancelled = false;
     setFilesLoading(true);
+    setFileSearchError(null);
     const timer = window.setTimeout(async () => {
       try {
         const res = activeTaskId
@@ -192,9 +205,13 @@ export function JumpPaletteModal({
           : await projectsApi.searchFiles(activeProjectId!, pq, effectiveMode === 'files' ? 24 : 8);
         if (!cancelled) {
           setFileHits(Array.isArray(res.items) ? res.items.filter((m) => !m.isDir) : []);
+          setFileSearchError(null);
         }
-      } catch {
-        if (!cancelled) setFileHits([]);
+      } catch (err) {
+        if (!cancelled) {
+          setFileHits([]);
+          setFileSearchError(formatUiError(err, '搜索工作区文件失败'));
+        }
       } finally {
         if (!cancelled) setFilesLoading(false);
       }
@@ -256,7 +273,7 @@ export function JumpPaletteModal({
         ? [{ kind: 'action' as const, key: 'act:diff', label: '展开右侧代码 Diff 检视', hint: 'Diff', run: onOpenDiffInspector }]
         : []),
       ...(onOpenTerminal
-        ? [{ kind: 'action' as const, key: 'act:terminal', label: '展开 / 收起宿主机终端', hint: '⌃J', run: onOpenTerminal }]
+        ? [{ kind: 'action' as const, key: 'act:terminal', label: '展开 / 收起宿主机终端', hint: '⌃J / ⌘⇧J', run: onOpenTerminal }]
         : []),
       ...(onOpenShortcutsHelp
         ? [{ kind: 'action' as const, key: 'act:shortcuts', label: '打开快捷键与触发器速查表', hint: '⌘/', run: onOpenShortcutsHelp }]
@@ -403,6 +420,7 @@ export function JumpPaletteModal({
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
         return;
       }
@@ -478,6 +496,11 @@ export function JumpPaletteModal({
           </span>
           <input
             ref={inputRef}
+            role="combobox"
+            aria-expanded="true"
+            aria-autocomplete="list"
+            aria-controls="cc-jump-listbox"
+            aria-activedescendant={entries[selectedIdx] ? `cc-jump-opt-${selectedIdx}` : undefined}
             value={query}
             enterKeyHint="go"
             onChange={(e) => setQuery(e.target.value)}
@@ -489,6 +512,9 @@ export function JumpPaletteModal({
                   : '搜索会话、@ 文件或 > 命令…'
             }
           />
+          {filesLoading && (
+            <span className="v3-spinner" style={{ flexShrink: 0 }} title="正在检索工作区文件…" aria-label="检索文件中" />
+          )}
           {query && (
             <button
               type="button"
@@ -531,7 +557,7 @@ export function JumpPaletteModal({
             className={`v3-jump-mode-chip ${effectiveMode === 'files' ? 'active' : ''}`}
             onClick={() => setMode('files')}
           >
-            文件 <span className="v3-kbd">⌘P</span>
+            文件 <span className="v3-kbd">{formatShortcutForOs('⌘P')}</span>
           </button>
           <button
             type="button"
@@ -540,21 +566,45 @@ export function JumpPaletteModal({
             className={`v3-jump-mode-chip ${effectiveMode === 'commands' ? 'active' : ''}`}
             onClick={() => setMode('commands')}
           >
-            命令 <span className="v3-kbd">&gt;</span>
+            命令 <span className="v3-kbd">{formatShortcutForOs('⌘⇧P')}</span>
           </button>
           <span className="v3-jump-mode-hint">输入 &gt; 搜命令 · @ 搜文件 · Tab 切换</span>
         </div>
 
-        <div ref={listRef} className="v3-jump-list">
+        {fileSearchError && (effectiveMode === 'files' || effectiveMode === 'all') && (
+          <div role="alert" style={{ padding: '6px 14px', fontSize: 11.5, color: 'var(--red)', background: 'var(--redwash)', borderBottom: '1px solid var(--redline)' }}>
+            工作区文件检索失败：{fileSearchError}
+          </div>
+        )}
+
+        <div ref={listRef} id="cc-jump-listbox" role="listbox" aria-label="跳转候选列表" className="v3-jump-list">
           {effectiveMode === 'files' && filesLoading && entries.length === 0 ? (
             <div style={{ padding: 14, color: 'var(--quiet)', fontSize: 12 }}>
               正在模糊检索工作区文件…
             </div>
           ) : entries.length === 0 ? (
-            <div style={{ padding: 14, color: 'var(--quiet)', fontSize: 12 }}>
-              {effectiveMode === 'files' && !activeTaskId && !activeProjectId
-                ? '请先选择或登记一个项目以搜索工作区文件'
-                : '无匹配结果'}
+            <div style={{ padding: 14, color: 'var(--quiet)', fontSize: 12, display: 'grid', gap: 8 }}>
+              <span>
+                {effectiveMode === 'files' && !activeTaskId && !activeProjectId
+                  ? '请先选择或登记一个项目以搜索工作区文件'
+                  : cleanQuery.trim()
+                    ? `未找到与「${cleanQuery.trim()}」匹配的结果`
+                    : '无匹配结果'}
+              </span>
+              {query && (
+                <div>
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => {
+                      setQuery('');
+                      inputRef.current?.focus();
+                    }}
+                  >
+                    清空搜索
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             entries.map((entry, idx) => {
@@ -570,12 +620,16 @@ export function JumpPaletteModal({
                   : entry.kind === 'file'
                     ? '工作区文件'
                     : '常用命令';
-              const quickBadge = idx < 6 ? <span className="v3-kbd">⌘{idx + 1}</span> : null;
+              const quickBadge =
+                idx < 6 ? <span className="v3-kbd">{formatShortcutForOs(`⌘${idx + 1}`)}</span> : null;
               let rowNode: ReactNode;
               if (entry.kind === 'thread') {
                 const t = entry.item;
                 rowNode = (
                   <button
+                    id={`cc-jump-opt-${idx}`}
+                    role="option"
+                    aria-selected={isActive}
                     type="button"
                     className={`v3-jump-row ${isActive ? 'selected' : ''}`}
                     onPointerEnter={(e) => {
@@ -632,6 +686,9 @@ export function JumpPaletteModal({
               } else if (entry.kind === 'file') {
                 rowNode = (
                   <button
+                    id={`cc-jump-opt-${idx}`}
+                    role="option"
+                    aria-selected={isActive}
                     type="button"
                     className={`v3-jump-row ${isActive ? 'selected' : ''}`}
                     onPointerEnter={(e) => {
@@ -667,6 +724,9 @@ export function JumpPaletteModal({
               } else if (entry.kind === 'create') {
                 rowNode = (
                   <button
+                    id={`cc-jump-opt-${idx}`}
+                    role="option"
+                    aria-selected={isActive}
                     type="button"
                     className={`v3-jump-row ${isActive ? 'selected' : ''}`}
                     onPointerEnter={(e) => {
@@ -687,6 +747,9 @@ export function JumpPaletteModal({
               } else {
                 rowNode = (
                   <button
+                    id={`cc-jump-opt-${idx}`}
+                    role="option"
+                    aria-selected={isActive}
                     type="button"
                     className={`v3-jump-row ${isActive ? 'selected' : ''}`}
                     onPointerEnter={(e) => {
@@ -700,7 +763,7 @@ export function JumpPaletteModal({
                     <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{entry.label}</span>
                     {entry.hint ? (
                       <span className={/^[⌘⌥⇧⌃]|^Esc$|^⏎$/.test(entry.hint) ? 'v3-kbd' : 'v3-meta-tag'}>
-                        {entry.hint}
+                        {/^[⌘⌥⇧⌃]/.test(entry.hint) ? formatShortcutForOs(entry.hint) : entry.hint}
                       </span>
                     ) : (
                       quickBadge

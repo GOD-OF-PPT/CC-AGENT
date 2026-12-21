@@ -3,6 +3,13 @@ import { useEffect, useRef } from 'react';
 export const WORKSPACE_AREA_ORDER = ['sidebar', 'timeline', 'composer', 'inspector'] as const;
 export type WorkspaceArea = (typeof WORKSPACE_AREA_ORDER)[number];
 
+const AREA_LABELS: Record<WorkspaceArea, string> = {
+  sidebar: '左侧会话栏',
+  timeline: '对话时间线',
+  composer: '消息输入框',
+  inspector: '右侧检查器',
+};
+
 const FOCUSABLE_SELECTOR = [
   'textarea:not([disabled])',
   'input:not([disabled]):not([type="hidden"])',
@@ -11,6 +18,14 @@ const FOCUSABLE_SELECTOR = [
   'a[href]',
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
+
+function isVisibleElement(el: HTMLElement): boolean {
+  if (el.getAttribute('aria-hidden') === 'true') return false;
+  if (el.hasAttribute('disabled')) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden') return false;
+  return el.offsetParent !== null || el.getClientRects().length > 0;
+}
 
 function isVisibleLandmark(el: HTMLElement): boolean {
   if (el.getAttribute('aria-hidden') === 'true') return false;
@@ -21,6 +36,14 @@ function isVisibleLandmark(el: HTMLElement): boolean {
   }
   const rect = el.getBoundingClientRect();
   return rect.width > 16 && rect.height > 16;
+}
+
+function findFirstVisibleFocusable(root: HTMLElement): HTMLElement | null {
+  const candidates = root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+  for (const el of candidates) {
+    if (isVisibleElement(el)) return el;
+  }
+  return null;
 }
 
 function getVisibleAreas(): Array<{ area: WorkspaceArea; el: HTMLElement }> {
@@ -51,9 +74,25 @@ export function resolveNextAreaIndex(
  */
 export function useWorkspaceFocusCycle(enabled: boolean): void {
   const lastFocusedByAreaRef = useRef<Map<WorkspaceArea, HTMLElement>>(new Map());
+  const ringTimerRef = useRef<number | null>(null);
+  const activeRingElRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!enabled) return;
+
+    let liveRegion: HTMLDivElement | null = null;
+    const announceArea = (area: WorkspaceArea) => {
+      if (typeof document === 'undefined') return;
+      if (!liveRegion) {
+        liveRegion = document.createElement('div');
+        liveRegion.setAttribute('aria-live', 'polite');
+        liveRegion.setAttribute('aria-atomic', 'true');
+        liveRegion.style.cssText =
+          'position:fixed;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;';
+        document.body.appendChild(liveRegion);
+      }
+      liveRegion.textContent = `已聚焦：${AREA_LABELS[area] ?? area}`;
+    };
 
     const onFocusIn = (e: FocusEvent) => {
       const target = e.target instanceof HTMLElement ? e.target : null;
@@ -88,15 +127,16 @@ export function useWorkspaceFocusCycle(enabled: boolean): void {
         remembered &&
         remembered.isConnected &&
         next.el.contains(remembered) &&
-        !remembered.hasAttribute('disabled')
+        isVisibleElement(remembered)
       ) {
         focusTarget = remembered;
       } else if (next.area === 'composer') {
-        focusTarget = next.el.querySelector<HTMLElement>('textarea:not([disabled])');
+        const ta = next.el.querySelector<HTMLElement>('textarea:not([disabled])');
+        focusTarget = ta && isVisibleElement(ta) ? ta : findFirstVisibleFocusable(next.el);
       } else if (next.area === 'timeline') {
         focusTarget = next.el.querySelector<HTMLElement>('.cc-feed') ?? next.el;
       } else {
-        focusTarget = next.el.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+        focusTarget = findFirstVisibleFocusable(next.el);
       }
 
       const targetToFocus = focusTarget ?? next.el;
@@ -110,12 +150,23 @@ export function useWorkspaceFocusCycle(enabled: boolean): void {
         targetToFocus.setAttribute('tabindex', '-1');
       }
       targetToFocus.focus({ preventScroll: true });
+      announceArea(next.area);
 
+      if (ringTimerRef.current !== null) {
+        window.clearTimeout(ringTimerRef.current);
+        ringTimerRef.current = null;
+      }
+      if (activeRingElRef.current && activeRingElRef.current !== next.el) {
+        activeRingElRef.current.classList.remove('v3-area-focus-ring');
+      }
+      activeRingElRef.current = next.el;
       next.el.classList.remove('v3-area-focus-ring');
       void next.el.offsetWidth;
       next.el.classList.add('v3-area-focus-ring');
-      window.setTimeout(() => {
+      ringTimerRef.current = window.setTimeout(() => {
         next.el.classList.remove('v3-area-focus-ring');
+        if (activeRingElRef.current === next.el) activeRingElRef.current = null;
+        ringTimerRef.current = null;
       }, 900);
     };
 
@@ -124,6 +175,18 @@ export function useWorkspaceFocusCycle(enabled: boolean): void {
     return () => {
       document.removeEventListener('focusin', onFocusIn, true);
       window.removeEventListener('keydown', onKeyDown);
+      if (ringTimerRef.current !== null) {
+        window.clearTimeout(ringTimerRef.current);
+        ringTimerRef.current = null;
+      }
+      if (activeRingElRef.current) {
+        activeRingElRef.current.classList.remove('v3-area-focus-ring');
+        activeRingElRef.current = null;
+      }
+      if (liveRegion) {
+        liveRegion.remove();
+        liveRegion = null;
+      }
     };
   }, [enabled]);
 }

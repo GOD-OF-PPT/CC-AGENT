@@ -15,6 +15,34 @@ export interface ThreadTextChipsDraft {
 
 const memoryAttachments = new Map<string, ComposerAttachment[]>();
 const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingWritePayloads = new Map<string, ComposerAttachment[]>();
+let flushListenersInstalled = false;
+
+export function flushPendingAttachmentDrafts(): void {
+  if (pendingWritePayloads.size === 0) return;
+  for (const [key, timer] of debounceTimers.entries()) {
+    clearTimeout(timer);
+    debounceTimers.delete(key);
+  }
+  const entries = Array.from(pendingWritePayloads.entries());
+  pendingWritePayloads.clear();
+  for (const [key, attachments] of entries) {
+    void writeAttachmentsToIdb(key, attachments);
+  }
+}
+
+function ensureFlushListeners(): void {
+  if (flushListenersInstalled || typeof window === 'undefined') return;
+  flushListenersInstalled = true;
+  window.addEventListener('pagehide', flushPendingAttachmentDrafts);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingAttachmentDrafts();
+      }
+    });
+  }
+}
 
 function hasIndexedDb(): boolean {
   return typeof indexedDB !== 'undefined' && indexedDB !== null;
@@ -71,20 +99,21 @@ export function saveThreadTextAndChips(
   threadKey: string,
   prompt: string,
   chips: ComposerChipItem[],
-): void {
-  if (!threadKey) return;
+): boolean {
+  if (!threadKey) return true;
   try {
     if (!prompt && chips.length === 0) {
       localStorage.removeItem(`${DRAFT_V3_PREFIX}${threadKey}`);
       clearLegacyTextDraft(threadKey);
-      return;
+      return true;
     }
     localStorage.setItem(
       `${DRAFT_V3_PREFIX}${threadKey}`,
       JSON.stringify({ prompt, chips }),
     );
+    return true;
   } catch {
-    // ignore storage quota errors
+    return false;
   }
 }
 
@@ -157,11 +186,13 @@ export function saveThreadAttachmentsImmediate(
   attachments: ComposerAttachment[],
 ): void {
   if (!threadKey) return;
+  ensureFlushListeners();
   const existingTimer = debounceTimers.get(threadKey);
   if (existingTimer !== undefined) {
     clearTimeout(existingTimer);
     debounceTimers.delete(threadKey);
   }
+  pendingWritePayloads.delete(threadKey);
   if (attachments.length === 0) {
     memoryAttachments.delete(threadKey);
   } else {
@@ -175,18 +206,22 @@ export function saveThreadAttachmentsDebounced(
   attachments: ComposerAttachment[],
 ): void {
   if (!threadKey) return;
+  ensureFlushListeners();
   if (attachments.length === 0) {
     memoryAttachments.delete(threadKey);
   } else {
     memoryAttachments.set(threadKey, [...attachments]);
   }
+  const snapshot = [...attachments];
+  pendingWritePayloads.set(threadKey, snapshot);
   const existingTimer = debounceTimers.get(threadKey);
   if (existingTimer !== undefined) {
     clearTimeout(existingTimer);
   }
   const timer = setTimeout(() => {
     debounceTimers.delete(threadKey);
-    void writeAttachmentsToIdb(threadKey, attachments);
+    pendingWritePayloads.delete(threadKey);
+    void writeAttachmentsToIdb(threadKey, snapshot);
   }, DEBOUNCE_MS);
   debounceTimers.set(threadKey, timer);
 }
@@ -198,6 +233,7 @@ export function clearThreadFullDraft(threadKey: string): void {
     clearTimeout(existingTimer);
     debounceTimers.delete(threadKey);
   }
+  pendingWritePayloads.delete(threadKey);
   memoryAttachments.delete(threadKey);
   try {
     localStorage.removeItem(`${DRAFT_V3_PREFIX}${threadKey}`);

@@ -211,12 +211,12 @@ export function extractFolderCandidates(
 }
 
 /**
- * Detect Codex Desktop-style leading `!` single-line host shell command mode
- * (e.g. `!git status`, `!pnpm test`), ignoring Markdown image syntax `![alt](...)`
- * and multi-line prose blocks that happen to begin with `!`.
+ * Detect Codex Desktop-style leading `!` (or Chinese fullwidth `！`) single-line host
+ * shell command mode (e.g. `!git status`, `!pnpm test`), ignoring Markdown image syntax
+ * `![alt](...)` and multi-line prose blocks that happen to begin with `!`.
  */
 export function parseLeadingShellCommand(text: string): { isShellMode: boolean; command: string } {
-  if (!text.startsWith('!') || text.startsWith('![')) {
+  if ((!text.startsWith('!') && !text.startsWith('！')) || text.startsWith('![')) {
     return { isShellMode: false, command: '' };
   }
   const trimmedEnd = text.trimEnd();

@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { CloseIcon } from '../../../components/ui/icons';
+import { CloseIcon, RefreshIcon } from '../../../components/ui/icons';
+import { FieldHint } from '../../../components/ui/primitives';
 import { projectsApi, type GitBranchListItem } from '../../../lib/api';
+import { formatUiError } from '../../../lib/uiError';
+
+const INVALID_GIT_REF_RE = /[\s~^:?*[\]\\]|\.\.|\/\/|@\{|^[.-]|[./]$|\.lock$/;
 import {
   acquireModelSheetBodyLock,
   attachBackdropTouchLock,
@@ -68,7 +72,7 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
       if (seq !== loadSeqRef.current) return;
       setBranches([]);
       setSource('fallback');
-      setLoadError(err instanceof Error ? err.message : '读取分支列表失败');
+      setLoadError(formatUiError(err, '读取分支列表失败'));
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
@@ -94,9 +98,10 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
   }, [branches, query]);
 
   const trimmedQuery = query.trim();
+  const invalidCustomBranch = trimmedQuery.length > 0 && INVALID_GIT_REF_RE.test(trimmedQuery);
   const canUseCustomBranch =
     trimmedQuery.length > 0 &&
-    !/\s/.test(trimmedQuery) &&
+    !invalidCustomBranch &&
     !branches.some((b) => b.name.toLowerCase() === trimmedQuery.toLowerCase());
 
   const totalOptions = filtered.length + (canUseCustomBranch ? 1 : 0);
@@ -308,9 +313,15 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
           title="重新从宿主机读取分支列表"
           onClick={() => void loadBranches()}
         >
-          {loading ? '…' : '↻'}
+          <RefreshIcon size={11} className={loading ? 'v3-spin-icon' : ''} />
         </button>
       </div>
+
+      {invalidCustomBranch && (
+        <div style={{ padding: '4px 10px 0' }}>
+          <FieldHint tone="error">分支名不能包含空格、.. 或 ~ ^ : ? * [ \ 等非法 Git 字符</FieldHint>
+        </div>
+      )}
 
       <div className="v3-branch-list" role="listbox" aria-label="分支列表">
         {loadError && filtered.length === 0 ? (
@@ -378,24 +389,41 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
     </div>
   ) : null;
 
+  const isCustomSelection =
+    source === 'live' &&
+    Boolean(value) &&
+    !branches.some((b) => b.name === value);
+
   return (
     <div ref={wrapRef} className="v3-branch-picker-wrap">
       <button
         ref={triggerRef}
         type="button"
-        className="cc-inline-select v3-branch-trigger mono"
+        className={`cc-inline-select v3-branch-trigger mono${loadError ? ' is-warning' : ''}`}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label="选择 Worktree 基础分支"
-        title={`Worktree 基础分支：${displayBranch}（来源：${source === 'live' ? '宿主机实时' : '项目默认回退'}）`}
+        title={
+          loadError
+            ? `分支读取失败（已回退为 ${displayBranch}）：${loadError}`
+            : `Worktree 基础分支：${displayBranch}（来源：${loading && source === null ? '加载中' : source === 'live' ? '宿主机实时' : '项目默认回退'}）`
+        }
         onClick={() => setOpen((v) => !v)}
       >
         <span>⑂ {displayBranch}</span>
-        {source && (
+        {loading && source === null ? (
+          <span className="v3-branch-src-tag">加载中…</span>
+        ) : loadError ? (
+          <span className="v3-branch-src-tag fallback" style={{ color: 'var(--amber)' }}>
+            读取失败
+          </span>
+        ) : isCustomSelection ? (
+          <span className="v3-branch-src-tag">自定义</span>
+        ) : source ? (
           <span className={`v3-branch-src-tag ${source}`}>
             {source === 'live' ? '实时' : '回退'}
           </span>
-        )}
+        ) : null}
       </button>
 
       {open &&

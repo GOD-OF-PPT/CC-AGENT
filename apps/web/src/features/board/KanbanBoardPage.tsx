@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { FilterFunnelIcon, PlusIcon } from '../../components/ui/icons';
 import { Badge, Button, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
 import { useIsMobileTouch } from '../../lib/mobileTouch';
@@ -89,12 +89,21 @@ export function KanbanBoardPage({
   const [hideEmptyCols, setHideEmptyCols] = useState(true);
   const [includeLocalExternal, setIncludeLocalExternal] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [expandedExtCols, setExpandedExtCols] = useState<Record<string, boolean>>({});
+  const [highlightedColKey, setHighlightedColKey] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const hasActiveFilter = Boolean(projectFilter || hostFilter || roleFilter || includeLocalExternal);
   const activeFilterCount =
     (projectFilter ? 1 : 0) +
     (hostFilter ? 1 : 0) +
     (roleFilter ? 1 : 0) +
-    (includeLocalExternal ? 1 : 0) +
-    (hideEmptyCols ? 1 : 0);
+    (includeLocalExternal ? 1 : 0);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
 
   const filteredTasks = useMemo(() => {
     return tasks.filter((t) => {
@@ -170,6 +179,12 @@ export function KanbanBoardPage({
   function jumpToColumn(colKey: string) {
     const el = document.querySelector(`[data-testid="kanban-col-${colKey}"]`);
     el?.scrollIntoView({ behavior: 'smooth', inline: 'start', block: 'nearest' });
+    setHighlightedColKey(colKey);
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedColKey(null);
+      highlightTimerRef.current = null;
+    }, 1200);
   }
 
   return (
@@ -180,7 +195,7 @@ export function KanbanBoardPage({
             <h1 className="v4-kanban-title">并行任务看板</h1>
             {!isMobileTouch && (
               <p className="v4-kanban-sub">
-                7 列全生命周期状态流转 · 每个托管任务独立 Git Worktree 并发运行
+                7 列自动随任务生命周期流转 · 点击任意卡片进入处理（托管任务独立 Worktree 并发运行）
               </p>
             )}
           </div>
@@ -249,12 +264,18 @@ export function KanbanBoardPage({
             {externalOnlyItems.length > 0 && onOpenExternal && (
               <button
                 type="button"
-                className={`v4-kanban-filter-chip ${includeLocalExternal ? 'active' : ''}`}
-                aria-pressed={includeLocalExternal}
-                title="在看板中一并显示宿主机未接管的本地 CLI 历史会话"
+                className={`v4-kanban-filter-chip ${includeLocalExternal && !roleFilter ? 'active' : ''}`}
+                aria-pressed={includeLocalExternal && !roleFilter}
+                disabled={Boolean(roleFilter)}
+                title={
+                  roleFilter
+                    ? '本地会话无角色标签，清空「按角色筛选」后可显示本地会话'
+                    : '在看板中一并显示宿主机未接管的本地 CLI 历史会话'
+                }
                 onClick={() => setIncludeLocalExternal((v) => !v)}
               >
                 含本地会话 ({externalOnlyItems.length})
+                {roleFilter ? ' · 角色筛选下不可用' : ''}
               </button>
             )}
             <button
@@ -311,9 +332,27 @@ export function KanbanBoardPage({
       >
         {hideEmptyCols && visibleColumns.length === 0 ? (
           <div className="v4-kanban-all-empty">
-            <div>当前筛选条件下暂无活跃或托管任务</div>
+            <div>
+              {hasActiveFilter
+                ? '当前筛选条件下暂无匹配任务'
+                : '当前暂无活跃托管任务，点击「新建任务」即可在独立 Worktree 启动并行会话'}
+            </div>
             <div className="v4-kanban-all-empty-actions">
-              {externalOnlyItems.length > 0 && onOpenExternal && !includeLocalExternal && (
+              {hasActiveFilter && (
+                <button
+                  type="button"
+                  className="v4-kanban-filter-chip active"
+                  onClick={() => {
+                    setProjectFilter('');
+                    setHostFilter('');
+                    setRoleFilter('');
+                    setIncludeLocalExternal(false);
+                  }}
+                >
+                  重置筛选
+                </button>
+              )}
+              {externalOnlyItems.length > 0 && onOpenExternal && !includeLocalExternal && !roleFilter && (
                 <button
                   type="button"
                   className="v4-kanban-filter-chip"
@@ -329,14 +368,21 @@ export function KanbanBoardPage({
               >
                 显示全部 7 列
               </button>
+              <Button type="button" size="sm" variant="primary" onClick={onOpenNewTask}>
+                <PlusIcon size={12} /> 新建任务
+              </Button>
             </div>
           </div>
         ) : (
           visibleColumns.map(
-          ({ col, colTasks, colExternal, totalCount }) => (
+          ({ col, colTasks, colExternal, totalCount }) => {
+            const isExtExpanded = Boolean(expandedExtCols[col.key]);
+            const visibleExternal = isExtExpanded ? colExternal : colExternal.slice(0, 30);
+            const hiddenExtCount = Math.max(0, colExternal.length - visibleExternal.length);
+            return (
             <section
               key={col.key}
-              className={`cc-kanban-col ${totalCount === 0 ? 'is-empty' : 'has-items'}`}
+              className={`cc-kanban-col ${totalCount === 0 ? 'is-empty' : 'has-items'}${highlightedColKey === col.key ? ' is-jump-highlight' : ''}`}
               data-testid={`kanban-col-${col.key}`}
             >
               <div className="v4-kanban-col-head">
@@ -366,6 +412,7 @@ export function KanbanBoardPage({
                               <span
                                 className={`cc-role-avatar ${roleInfo.className}`}
                                 title={roleInfo.label}
+                                aria-label={roleInfo.label}
                               >
                                 {roleInfo.short}
                               </span>
@@ -394,7 +441,7 @@ export function KanbanBoardPage({
                       );
                     })}
 
-                    {colExternal.slice(0, 30).map((ext) => (
+                    {visibleExternal.map((ext) => (
                       <button
                         key={ext.key}
                         type="button"
@@ -414,11 +461,26 @@ export function KanbanBoardPage({
                         </div>
                       </button>
                     ))}
+                    {colExternal.length > 30 && (
+                      <button
+                        type="button"
+                        className="cc-mini-btn"
+                        style={{ width: '100%', justifyContent: 'center' }}
+                        onClick={() =>
+                          setExpandedExtCols((prev) => ({ ...prev, [col.key]: !prev[col.key] }))
+                        }
+                      >
+                        {isExtExpanded
+                          ? `收起本地会话（保留前 30 条）`
+                          : `还有 ${hiddenExtCount} 条本地会话未显示 · 展开全部`}
+                      </button>
+                    )}
                   </>
                 )}
               </div>
             </section>
-          ))
+            );
+          })
         )}
       </div>
     </div>

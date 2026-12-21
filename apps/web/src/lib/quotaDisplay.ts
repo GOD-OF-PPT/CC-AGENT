@@ -5,6 +5,13 @@ import type {
   QuotaStateItem,
 } from './api';
 
+function roundUsedPercentSafe(raw: number): number {
+  if (!Number.isFinite(raw)) return 0;
+  if (raw <= 0) return 0;
+  if (raw >= 100) return 100;
+  return Math.min(99, Math.max(1, Math.round(raw)));
+}
+
 export function formatQuotaCountdown(resetAt?: string | null, nowMs = Date.now()): string {
   if (!resetAt) return '';
   const targetMs = Date.parse(resetAt);
@@ -212,7 +219,11 @@ function resolveCodexQuotaMeta(q: QuotaStateItem, nowMs: number): ResolvedCodexQ
   const subscriptionActiveStart = pickStr(d?.subscriptionActiveStart);
   const subscriptionActiveUntil = pickStr(d?.subscriptionActiveUntil);
   const rawSubCd = formatQuotaCountdown(subscriptionActiveUntil, nowMs);
-  const subscriptionCountdownText = rawSubCd && rawSubCd !== '即将重置' ? rawSubCd : null;
+  const subscriptionCountdownText = rawSubCd
+    ? rawSubCd === '即将重置'
+      ? '已到期'
+      : rawSubCd
+    : null;
   const ordinaryUsageAllowed =
     typeof d?.ordinaryUsageAllowed === 'boolean' ? d.ordinaryUsageAllowed : null;
   const spendControlReached =
@@ -270,11 +281,11 @@ function resolveCodexQuotaMeta(q: QuotaStateItem, nowMs: number): ResolvedCodexQ
       if (!limitId) continue;
       const pUsed =
         typeof b.primaryUsedPercent === 'number' && Number.isFinite(b.primaryUsedPercent)
-          ? Math.min(100, Math.max(0, Math.round(b.primaryUsedPercent)))
+          ? roundUsedPercentSafe(b.primaryUsedPercent)
           : null;
       const sUsed =
         typeof b.secondaryUsedPercent === 'number' && Number.isFinite(b.secondaryUsedPercent)
-          ? Math.min(100, Math.max(0, Math.round(b.secondaryUsedPercent)))
+          ? roundUsedPercentSafe(b.secondaryUsedPercent)
           : null;
       const pResetIso = pickStr(b.primaryResetAt);
       const sResetIso = pickStr(b.secondaryResetAt);
@@ -290,10 +301,10 @@ function resolveCodexQuotaMeta(q: QuotaStateItem, nowMs: number): ResolvedCodexQ
           pResetIso,
           nowMs,
         ),
-        primaryResetText: pCd && pCd !== '即将重置' ? pCd : null,
+        primaryResetText: pCd || null,
         secondaryUsedPct: sUsed,
         secondaryRemainingPct: sUsed !== null ? Math.max(0, 100 - sUsed) : null,
-        secondaryResetText: sCd && sCd !== '即将重置' ? sCd : null,
+        secondaryResetText: sCd || null,
       });
     }
   }
@@ -521,13 +532,21 @@ function inferWindowLabel(
   if (mins >= 1200) return '日配额';
   if (mins > 0 && mins <= 360) return '5h 配额';
 
+  const hasExplicitWeeklyOnly =
+    typeof detail?.weeklyPercent === 'number' &&
+    typeof detail?.window5hPercent !== 'number' &&
+    !detail?.window5hResetAt;
+  if (hasExplicitWeeklyOnly) return '周配额';
+
   if (resetIso) {
     const resetMs = Date.parse(resetIso);
     if (Number.isFinite(resetMs)) {
       const remMs = resetMs - nowMs;
       if (remMs > 24 * 3600 * 1000) return '周配额';
       if (remMs > 6 * 3600 * 1000) return '日配额';
-      if (remMs > 0) return '5h 配额';
+      if (remMs > 0 && (detail?.window5hResetAt || typeof detail?.window5hPercent === 'number')) {
+        return '5h 配额';
+      }
     }
   }
   return '配额';
@@ -557,7 +576,7 @@ export function resolveQuotaDisplay(
             ? 100
             : null;
 
-  const usedPct = rawUsed !== null ? Math.min(100, Math.max(0, Math.round(rawUsed))) : null;
+  const usedPct = rawUsed !== null ? roundUsedPercentSafe(rawUsed) : null;
   const resetIso =
     (typeof q.detail?.primaryResetAt === 'string' && q.detail.primaryResetAt.trim()
       ? q.detail.primaryResetAt.trim()
@@ -567,7 +586,7 @@ export function resolveQuotaDisplay(
       : null) ??
     (typeof q.resetAt === 'string' && q.resetAt.trim() ? q.resetAt.trim() : null);
   const rawCountdown = formatQuotaCountdown(resetIso, nowMs);
-  const resetText = rawCountdown && rawCountdown !== '即将重置' ? rawCountdown : null;
+  const resetText = rawCountdown || null;
   const windowLabel = inferWindowLabel(q.detail, resetIso, nowMs);
 
   const weeklyUsedRaw =
@@ -579,7 +598,7 @@ export function resolveQuotaDisplay(
           ? q.detail.secondaryUsedPercent
           : null;
   const weeklyUsedPct =
-    weeklyUsedRaw !== null ? Math.min(100, Math.max(0, Math.round(weeklyUsedRaw))) : null;
+    weeklyUsedRaw !== null ? roundUsedPercentSafe(weeklyUsedRaw) : null;
   const weeklyRemainingPct =
     weeklyUsedPct !== null ? Math.max(0, 100 - weeklyUsedPct) : null;
   const weeklyResetIso =
@@ -592,7 +611,7 @@ export function resolveQuotaDisplay(
           ? q.detail.secondaryResetAt.trim()
           : null);
   const rawWeeklyCd = formatQuotaCountdown(weeklyResetIso, nowMs);
-  const weeklyResetText = rawWeeklyCd && rawWeeklyCd !== '即将重置' ? rawWeeklyCd : null;
+  const weeklyResetText = rawWeeklyCd || null;
 
   const remainingPct =
     usedPct !== null

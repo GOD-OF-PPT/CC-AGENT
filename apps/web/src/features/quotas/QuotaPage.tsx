@@ -10,8 +10,19 @@ import {
 } from '../../lib/api';
 import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { RefreshIcon } from '../../components/ui/icons';
-import { Badge, Banner, Button, Card, HarnessBadge, StatusDot, StudioSelect } from '../../components/ui/primitives';
+import {
+  Badge,
+  Banner,
+  Button,
+  Card,
+  FieldHint,
+  HarnessBadge,
+  StatePanel,
+  StatusDot,
+  StudioSelect,
+} from '../../components/ui/primitives';
 import { useIsMobileTouch } from '../../lib/mobileTouch';
+import { formatUiError } from '../../lib/uiError';
 import {
   EFFORT_LABELS,
   EMERGENCY_BASELINES,
@@ -67,14 +78,20 @@ export function QuotaPage({
   const [addEffort, setAddEffort] = useState<string>('high');
   const [addInlineError, setAddInlineError] = useState<string | null>(null);
   const [savingGroupSlug, setSavingGroupSlug] = useState<string | null>(null);
+  const [clearingId, setClearingId] = useState<string | null>(null);
+  const [initialLoading, setInitialLoading] = useState(() => !liveQuotas);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [awaitingReport, setAwaitingReport] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [warnNotice, setWarnNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
+  const shouldScrollErrorRef = useRef(false);
+  const itemsRef = useRef<QuotaStateItem[]>(liveQuotas ?? []);
   const pollTimersRef = useRef<number[]>([]);
   const removeMemberConfirm = useKeyedConfirmArm(3500);
+  const clearMarkConfirm = useKeyedConfirmArm(3500);
 
   const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
   const preferredOnlineHostId = useMemo(
@@ -104,8 +121,13 @@ export function QuotaPage({
   }, []);
 
   useEffect(() => {
-    if (error && errorBannerRef.current) {
+    itemsRef.current = items;
+  }, [items]);
+
+  useEffect(() => {
+    if (error && shouldScrollErrorRef.current && errorBannerRef.current) {
       errorBannerRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+      shouldScrollErrorRef.current = false;
     }
   }, [error]);
 
@@ -116,28 +138,60 @@ export function QuotaPage({
     }
   }, [liveQuotas]);
 
-  async function load() {
+  function snapshotQuotaTimestamps(list: QuotaStateItem[]): string {
+    return list
+      .map((q) => {
+        const sampled =
+          typeof q.detail?.sampledAt === 'string' && q.detail.sampledAt.trim()
+            ? q.detail.sampledAt
+            : q.updatedAt;
+        return `${q.id}:${sampled}:${q.usedPercent ?? ''}:${q.status}`;
+      })
+      .sort()
+      .join('|');
+  }
+
+  async function load(opts?: { silentScroll?: boolean; initial?: boolean }): Promise<QuotaStateItem[] | null> {
+    if (opts?.initial) {
+      setInitialLoading(true);
+      setLoadFailed(false);
+    }
     try {
       const res = await quotasApi.get();
       setItems(res.items);
+      itemsRef.current = res.items;
       setGroups(res.groups);
       setError(null);
+      setLoadFailed(false);
+      return res.items;
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载额度失败');
+      if (!opts?.silentScroll) {
+        shouldScrollErrorRef.current = true;
+      }
+      if (opts?.initial) {
+        setLoadFailed(true);
+      }
+      setError(formatUiError(err, '加载额度失败'));
+      return null;
+    } finally {
+      if (opts?.initial) {
+        setInitialLoading(false);
+      }
     }
   }
 
   useEffect(() => {
-    void load();
+    void load({ initial: true, silentScroll: true });
   }, []);
 
-  async function handleRefresh() {
+  async function handleRefresh(): Promise<{ ok: boolean; polledHosts: number; message?: string }> {
     setBusy(true);
     setError(null);
     setNotice(null);
     setWarnNotice(null);
     for (const id of pollTimersRef.current) window.clearTimeout(id);
     pollTimersRef.current = [];
+    const baselineSig = snapshotQuotaTimestamps(itemsRef.current);
     try {
       const res = await quotasApi.refresh();
       if (res.polledHosts <= 0) {
@@ -145,23 +199,38 @@ export function QuotaPage({
         setWarnNotice(msg);
         onToast?.(msg);
         setAwaitingReport(false);
-        return;
+        return { ok: false, polledHosts: 0, message: msg };
       }
       const msg = `已向 ${res.polledHosts} 台在线主机发起实时额度采集，正在等待宿主机上报…`;
       setNotice(msg);
       onToast?.(`已向 ${res.polledHosts} 台在线主机发起额度采集`);
       setAwaitingReport(true);
-      void load();
+      void load({ silentScroll: true });
       // Windows codex.cmd app-server can take 5-9s to respond; follow up twice
       pollTimersRef.current = [
-        window.setTimeout(() => void load(), 2000),
+        window.setTimeout(() => void load({ silentScroll: true }), 2000),
         window.setTimeout(() => {
-          void load().finally(() => setAwaitingReport(false));
+          void load({ silentScroll: true })
+            .then((latest) => {
+              if (!latest) return;
+              const afterSig = snapshotQuotaTimestamps(latest);
+              if (afterSig === baselineSig) {
+                setNotice(null);
+                setWarnNotice('已向宿主机发起采集，但 7 秒内暂未收到新的额度快照（可能 CLI 未登录或采集耗时较长，可稍后重试）');
+              } else {
+                setNotice('宿主机已上报最新额度快照');
+              }
+            })
+            .finally(() => setAwaitingReport(false));
         }, 7000),
       ];
+      return { ok: true, polledHosts: res.polledHosts, message: msg };
     } catch (err) {
       setAwaitingReport(false);
-      setError(err instanceof Error ? err.message : '刷新失败');
+      const errMsg = formatUiError(err, '刷新额度失败');
+      shouldScrollErrorRef.current = true;
+      setError(errMsg);
+      return { ok: false, polledHosts: 0, message: errMsg };
     } finally {
       setBusy(false);
     }
@@ -170,19 +239,27 @@ export function QuotaPage({
   const equivGroups = groups.filter((g) => g.slug !== 'default-fallback');
   const fallbackGroup = groups.find((g) => g.slug === 'default-fallback');
 
-  async function saveGroupMembers(slug: string, nextMembers: ModelGroupItem['members'], msg: string) {
-    if (savingGroupSlug === slug) return;
+  async function saveGroupMembers(
+    slug: string,
+    nextMembers: ModelGroupItem['members'],
+    msg: string,
+  ): Promise<boolean> {
+    if (savingGroupSlug === slug) return false;
     setSavingGroupSlug(slug);
     setError(null);
+    setNotice(null);
     setWarnNotice(null);
     setGroups((prev) => prev.map((g) => (g.slug === slug ? { ...g, members: nextMembers } : g)));
     try {
       await quotasApi.updateGroup(slug, nextMembers);
       setNotice(msg);
       onToast?.(msg);
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存模型组失败');
-      await load();
+      shouldScrollErrorRef.current = true;
+      setError(`保存模型组失败，已恢复为云端原配置：${formatUiError(err, '请重试')}`);
+      await load({ silentScroll: true });
+      return false;
     } finally {
       setSavingGroupSlug((cur) => (cur === slug ? null : cur));
     }
@@ -257,8 +334,17 @@ export function QuotaPage({
       setAddInlineError(`「${cleanModel}」已在「${group.name}」中，请选择其他模型或渠道`);
       return;
     }
-    setAddingSlug(null);
-    await saveGroupMembers(group.slug, [...group.members, nextMember], `已向「${group.name}」添加成员`);
+    const ok = await saveGroupMembers(
+      group.slug,
+      [...group.members, nextMember],
+      `已向「${group.name}」添加成员`,
+    );
+    if (ok) {
+      setAddingSlug(null);
+      setAddInlineError(null);
+    } else {
+      setAddInlineError('添加失败，请检查网络或配置后重试');
+    }
   }
 
   function renderAddMemberBox(group: ModelGroupItem) {
@@ -428,12 +514,35 @@ export function QuotaPage({
 
       {error && (
         <div ref={errorBannerRef}>
-          <Banner tone="error">{error}</Banner>
+          <Banner tone="error" onDismiss={() => setError(null)}>
+            {error}
+          </Banner>
         </div>
       )}
-      {warnNotice && <Banner tone="amber">{warnNotice}</Banner>}
-      {notice && <Banner tone="green">{notice}</Banner>}
+      {warnNotice && (
+        <Banner tone="amber" onDismiss={() => setWarnNotice(null)}>
+          {warnNotice}
+        </Banner>
+      )}
+      {notice && (
+        <Banner tone="green" onDismiss={() => setNotice(null)}>
+          {notice}
+        </Banner>
+      )}
 
+      {initialLoading ? (
+        <Card title="正在加载额度与切换策略…">
+          <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>同步各宿主机实时额度与跨引擎等价模型组…</div>
+        </Card>
+      ) : loadFailed && items.length === 0 && groups.length === 0 ? (
+        <StatePanel
+          variant="error"
+          title="加载额度配置失败"
+          description={error || '网络异常或服务暂不可用，请稍后重试。'}
+          actionLabel="重试加载"
+          onAction={() => void load({ initial: true })}
+        />
+      ) : (
       <div className="cc-settings-grid">
         <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, alignContent: 'start', minWidth: 0 }}>
           {activeHosts.length === 0 ? (
@@ -542,22 +651,33 @@ export function QuotaPage({
                                 {(q.source === 'passive_event' || q.source === 'soft_budget') && disp.exhausted && (
                                   <button
                                     type="button"
-                                    className="cc-mini-btn"
-                                    title="清除被动限流或软预算锁定标记"
-                                    onClick={async () => {
-                                      setError(null);
-                                      try {
-                                        await quotasApi.deleteState(q.id);
-                                        const msg = `已清除 ${q.modelKey || q.harness} 的限流状态`;
-                                        setNotice(msg);
-                                        onToast?.(msg);
-                                        await load();
-                                      } catch (err) {
-                                        setError(err instanceof Error ? err.message : '清除失败');
-                                      }
-                                    }}
+                                    className={`cc-mini-btn${clearMarkConfirm.armedKey === q.id ? ' v3-inline-confirm-danger' : ''}`}
+                                    disabled={clearingId === q.id}
+                                    title="清除被动限流或软预算锁定标记（需二次点击确认）"
+                                    onClick={() =>
+                                      clearMarkConfirm.trigger(q.id, async () => {
+                                        setClearingId(q.id);
+                                        setError(null);
+                                        try {
+                                          await quotasApi.deleteState(q.id);
+                                          const msg = `已清除 ${q.modelKey || q.harness} 的限流状态`;
+                                          setNotice(msg);
+                                          onToast?.(msg);
+                                          await load({ silentScroll: true });
+                                        } catch (err) {
+                                          shouldScrollErrorRef.current = true;
+                                          setError(formatUiError(err, '清除限流状态失败'));
+                                        } finally {
+                                          setClearingId((cur) => (cur === q.id ? null : cur));
+                                        }
+                                      })
+                                    }
                                   >
-                                    清除标记
+                                    {clearingId === q.id
+                                      ? '清除中…'
+                                      : clearMarkConfirm.armedKey === q.id
+                                        ? '确认清除？'
+                                        : '清除标记'}
                                   </button>
                                 )}
                               </div>
@@ -621,11 +741,22 @@ export function QuotaPage({
                             )}
                             <div className="cc-quota-meta-line">
                               <span>{disp.sourceLabel}</span>
-                              {disp.resetText && <span>· {disp.resetText} 后重置</span>}
+                              {disp.resetText && (
+                                <span>
+                                  {disp.resetText === '即将重置'
+                                    ? '· 即将重置'
+                                    : `· ${disp.resetText} 后重置`}
+                                </span>
+                              )}
                               {sampleInfo && (
                                 <span
                                   className="mono"
                                   style={sampleInfo.isStale ? { color: 'var(--amber)' } : undefined}
+                                  title={
+                                    sampleInfo.isStale
+                                      ? '该额度快照已超过 1 小时未刷新，可点击右上角「立即刷新额度」获取最新状态'
+                                      : undefined
+                                  }
                                 >
                                   · {sampleInfo.text}
                                   {sampleInfo.isStale ? '（已过时）' : ''}
@@ -649,6 +780,7 @@ export function QuotaPage({
               key={group.slug}
               title={group.name}
               subtitle="同档模型限流时可一键无损跨平台切换（支持自定义渠道）"
+              action={savingGroupSlug === group.slug ? <Badge tone="blue">保存中…</Badge> : undefined}
             >
               <div style={{ display: 'grid', gap: 8 }}>
                 {group.members.map((m, i) => {
@@ -684,10 +816,13 @@ export function QuotaPage({
                           </Badge>
                         )}
                         <code style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{m.model}</code>
+                        {chMissing && (
+                          <span style={{ fontSize: 11, color: 'var(--red)' }}>建议移除并重新绑定可用渠道</span>
+                        )}
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                         <Badge>{m.effort}</Badge>
-                        {group.members.length > 1 && (
+                        {group.members.length > 1 ? (
                           <Button
                             type="button"
                             size="sm"
@@ -695,29 +830,40 @@ export function QuotaPage({
                             disabled={savingGroupSlug === group.slug}
                             aria-label={rmArmed ? `确认移除 ${m.model}` : `移除 ${m.model}`}
                             onClick={() =>
-                              removeMemberConfirm.trigger(rmKey, () =>
-                                saveGroupMembers(
+                              removeMemberConfirm.trigger(rmKey, () => {
+                                void saveGroupMembers(
                                   group.slug,
                                   group.members.filter((_, idx) => idx !== i),
                                   `已从「${group.name}」移除成员`,
-                                ),
-                              )
+                                );
+                              })
                             }
                           >
                             {rmArmed ? '确认删？' : '×'}
                           </Button>
+                        ) : (
+                          <span style={{ fontSize: 11, color: 'var(--quiet)' }} title="等价组至少保留 1 个成员，先添加新成员后再移除">
+                            保底成员
+                          </span>
                         )}
                       </div>
                     </div>
                   );
                 })}
+                {group.members.length <= 1 && (
+                  <FieldHint>等价组至少需保留 1 个成员，添加其他成员后即可移除当前成员。</FieldHint>
+                )}
                 {renderAddMemberBox(group)}
               </div>
             </Card>
           ))}
 
           {fallbackGroup && (
-            <Card title={fallbackGroup.name} subtitle="支持拖拽排序、上/下移或加入自定义模型渠道作为限流兜底">
+            <Card
+              title={fallbackGroup.name}
+              subtitle="支持拖拽排序、上/下移或加入自定义模型渠道作为限流兜底"
+              action={savingGroupSlug === 'default-fallback' ? <Badge tone="blue">保存中…</Badge> : undefined}
+            >
               <div role="list" style={{ display: 'grid', gap: 8 }}>
                 {fallbackGroup.members.map((m, i) => {
                   const ch = m.channelId ? channelById.get(m.channelId) : undefined;
@@ -814,13 +960,13 @@ export function QuotaPage({
                             disabled={savingGroupSlug === 'default-fallback'}
                             aria-label={rmArmed ? `确认移除备选 ${m.model}` : `移除备选 ${m.model}`}
                             onClick={() =>
-                              removeMemberConfirm.trigger(rmKey, () =>
-                                saveGroupMembers(
+                              removeMemberConfirm.trigger(rmKey, async () => {
+                                await saveGroupMembers(
                                   fallbackGroup.slug,
                                   fallbackGroup.members.filter((_, idx) => idx !== i),
                                   '已更新默认编码备选链',
-                                ),
-                              )
+                                );
+                              })
                             }
                           >
                             {rmArmed ? '确认删？' : '×'}
@@ -830,12 +976,16 @@ export function QuotaPage({
                     </div>
                   );
                 })}
+                {fallbackGroup.members.length <= 1 && (
+                  <FieldHint>默认备选链至少需保留 1 个成员，添加其他成员后即可移除当前成员。</FieldHint>
+                )}
                 {renderAddMemberBox(fallbackGroup)}
               </div>
             </Card>
           )}
         </div>
       </div>
+      )}
     </div>
   );
 }

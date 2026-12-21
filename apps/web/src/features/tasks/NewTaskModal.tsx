@@ -37,7 +37,10 @@ import {
   resolveChannelModels,
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
-import { Banner, Button, StudioSelect } from '../../components/ui/primitives';
+import { Banner, Button, FieldHint, StudioSelect } from '../../components/ui/primitives';
+import { formatShortcutForOs } from '../../lib/shortcuts';
+import { formatUiError } from '../../lib/uiError';
+import { useModalFocus } from '../../lib/useModalFocus';
 
 interface NewTaskModalProps {
   open: boolean;
@@ -101,6 +104,7 @@ export function NewTaskModal({
   const [description, setDescription] = useState('');
   const [dispatchMode, setDispatchMode] = useState<'single' | 'team'>('single');
   const [teamTemplates, setTeamTemplates] = useState<TeamTemplateItem[]>([]);
+  const [teamsError, setTeamsError] = useState<string | null>(null);
   const [teamTemplateId, setTeamTemplateId] = useState<string>('tpl_default_coding_team');
   const [harness, setHarness] = useState<HarnessKind>('codex');
   const [channelId, setChannelId] = useState<string | null>(null);
@@ -112,25 +116,60 @@ export function NewTaskModal({
   const [listening, setListening] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const formRef = useRef<HTMLFormElement | null>(null);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const errorBannerRef = useRef<HTMLDivElement | null>(null);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const voiceRecRef = useRef<any>(null);
   const wasOpenRef = useRef(false);
   const lastInjectedSeqRef = useRef(0);
 
   useBackDismiss(open, onClose, 'new-task-modal');
+  useModalFocus({
+    open,
+    containerRef: cardRef,
+    canClose: !busy,
+    onClose,
+    initialFocusSelector: isFinePointerDevice() ? '.cc-nt-prompt-input' : undefined,
+  });
+
+  useEffect(() => {
+    if (error && errorBannerRef.current) {
+      errorBannerRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [error]);
+
+  // Stop speech recognition whenever modal closes or unmounts
+  useEffect(() => {
+    if (!open && voiceRecRef.current) {
+      try {
+        voiceRecRef.current.abort?.();
+        voiceRecRef.current.stop?.();
+      } catch {
+        // ignore
+      }
+      voiceRecRef.current = null;
+      setListening(false);
+    }
+    return () => {
+      if (voiceRecRef.current) {
+        try {
+          voiceRecRef.current.abort?.();
+          voiceRecRef.current.stop?.();
+        } catch {
+          // ignore
+        }
+        voiceRecRef.current = null;
+      }
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy && !document.querySelector('.cc-ap-backdrop')) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
     const cleanups: Array<() => void> = [];
     if (backdropRef.current) cleanups.push(attachBackdropTouchLock(backdropRef.current));
     if (cardRef.current) {
@@ -142,10 +181,9 @@ export function NewTaskModal({
       );
     }
     return () => {
-      window.removeEventListener('keydown', onKey);
       for (const fn of cleanups) fn();
     };
-  }, [open, busy, onClose]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -160,15 +198,21 @@ export function NewTaskModal({
     setDispatchMode('single');
     setAdvancedOpen(false);
     setWatchdogEnabled(false);
-    if (isFinePointerDevice()) {
-      window.setTimeout(() => promptRef.current?.focus(), 20);
+    setDraftNotice(
+      title.trim() || description.trim() ? '已保留您上次未提交的标题/目标草稿' : null,
+    );
+    // Validate stale/disabled channelId on open
+    let effChannelId = channelId;
+    if (effChannelId && !modelChannels.some((c) => c.id === effChannelId && c.enabled)) {
+      effChannelId = null;
+      setChannelId(null);
     }
     if (defaultProjectId) {
       const targetProj = projects.find((p) => p.id === defaultProjectId && !isScratchChatProject(p));
       if (targetProj) {
         setHostId(targetProj.hostId);
         setProjectId(targetProj.id);
-        if (!channelId) {
+        if (!effChannelId) {
           const cat = resolveHarnessModels(modelCatalogs, targetProj.hostId, harness);
           setModel(cat.defaultModel);
           setEffort(cat.defaultEffort);
@@ -183,7 +227,7 @@ export function NewTaskModal({
       '';
     if (nextHost) {
       setHostId(nextHost);
-      if (!channelId) {
+      if (!effChannelId) {
         const cat = resolveHarnessModels(modelCatalogs, nextHost, harness);
         setModel(cat.defaultModel);
         setEffort(cat.defaultEffort);
@@ -191,7 +235,7 @@ export function NewTaskModal({
     }
     // Default to free-chat ('') unless a concrete project was explicitly requested
     setProjectId('');
-  }, [open, defaultHostId, defaultProjectId, projects, activeHosts, modelCatalogs, harness, channelId]);
+  }, [open, defaultHostId, defaultProjectId, projects, activeHosts, modelCatalogs, modelChannels, harness, channelId, title, description]);
 
   // Receive newly created project from standalone AddProjectModal when opened from here
   useEffect(() => {
@@ -208,8 +252,8 @@ export function NewTaskModal({
     }
   }, [open, injectedProjectSelection, channelId, modelCatalogs, harness]);
 
-  useEffect(() => {
-    if (!open) return;
+  function loadTeamTemplates() {
+    setTeamsError(null);
     teamsApi
       .list()
       .then((res) => {
@@ -218,17 +262,26 @@ export function NewTaskModal({
           setTeamTemplateId(res.items[0].id);
         }
       })
-      .catch(() => {});
-  }, [open, teamTemplateId]);
+      .catch((err) => {
+        setTeamsError(formatUiError(err, '加载团队模板列表失败'));
+      });
+  }
+
+  useEffect(() => {
+    if (!open) return;
+    loadTeamTemplates();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   useEffect(() => {
     if (!open || sourceMode === 'manual') return;
+    setIssues([]);
+    setPrs([]);
+    setSelectedPr(null);
+    setPrComments([]);
+    setSelectedCommentIds([]);
     if (!projectId) {
-      setIssues([]);
-      setPrs([]);
-      setSelectedPr(null);
-      setPrComments([]);
-      setSelectedCommentIds([]);
+      setSourceLoading(false);
       return;
     }
     let cancelled = false;
@@ -242,14 +295,18 @@ export function NewTaskModal({
         : githubApi.listPrs(projectId).then((res) => {
             if (!cancelled) {
               setPrs(res.items);
-              setSelectedPr(null);
-              setPrComments([]);
-              setSelectedCommentIds([]);
             }
           });
     req
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : '读取 GitHub 数据失败');
+        if (!cancelled) {
+          setIssues([]);
+          setPrs([]);
+          setSelectedPr(null);
+          setPrComments([]);
+          setSelectedCommentIds([]);
+          setError(formatUiError(err, '读取 GitHub 数据失败'));
+        }
       })
       .finally(() => {
         if (!cancelled) setSourceLoading(false);
@@ -303,7 +360,7 @@ export function NewTaskModal({
   function handleSelectChannel(ch: ModelChannelItem) {
     const keepCarrier =
       channelId === ch.id &&
-      (harness === 'codex' || harness === 'claude' || harness === 'droid')
+      (harness === 'codex' || harness === 'claude' || harness === 'droid' || harness === 'dsh')
         ? harness
         : ch.carrierHarness;
     setChannelId(ch.id);
@@ -314,23 +371,59 @@ export function NewTaskModal({
   }
 
   function triggerVoiceInput() {
+    if (listening && voiceRecRef.current) {
+      try {
+        voiceRecRef.current.stop?.();
+      } catch {
+        // ignore
+      }
+      voiceRecRef.current = null;
+      setListening(false);
+      return;
+    }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SR) {
-      setError('当前浏览器不支持 Web Speech API，请直接使用键盘输入或 iOS 系统语音听写。');
+      setError('当前浏览器不支持 Web Speech API，请直接使用键盘输入或系统语音听写。');
       return;
     }
-    const rec = new SR();
-    rec.lang = 'zh-CN';
-    rec.interimResults = false;
-    setListening(true);
-    rec.onresult = (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => {
-      const text = ev.results?.[0]?.[0]?.transcript || '';
-      if (text) setDescription((prev) => (prev ? `${prev}\n${text}` : text));
-    };
-    rec.onend = () => setListening(false);
-    rec.onerror = () => setListening(false);
-    rec.start();
+    try {
+      const rec = new SR();
+      rec.lang = 'zh-CN';
+      rec.interimResults = false;
+      voiceRecRef.current = rec;
+      setListening(true);
+      setError(null);
+      rec.onresult = (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => {
+        const text = ev.results?.[0]?.[0]?.transcript || '';
+        if (text) setDescription((prev) => (prev ? `${prev}\n${text}` : text));
+      };
+      rec.onend = () => {
+        if (voiceRecRef.current === rec) voiceRecRef.current = null;
+        setListening(false);
+      };
+      rec.onerror = (ev: { error?: string }) => {
+        if (voiceRecRef.current === rec) voiceRecRef.current = null;
+        setListening(false);
+        const code = ev?.error || '';
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setError('麦克风权限被拒绝，请在浏览器地址栏允许麦克风访问后重试。');
+        } else if (code === 'no-speech') {
+          setError('未检测到语音输入，请靠近麦克风重试。');
+        } else if (code === 'audio-capture') {
+          setError('未检测到可用麦克风设备。');
+        } else if (code === 'network') {
+          setError('语音识别服务网络异常，请检查连接后重试。');
+        } else if (code && code !== 'aborted') {
+          setError(`语音听写失败（${code}），请改用键盘或系统输入法听写。`);
+        }
+      };
+      rec.start();
+    } catch (err) {
+      voiceRecRef.current = null;
+      setListening(false);
+      setError(formatUiError(err, '无法启动语音听写，请检查浏览器麦克风权限'));
+    }
   }
 
   async function handleSwitchSourceMode(next: 'manual' | 'issue' | 'pr') {
@@ -366,7 +459,7 @@ export function NewTaskModal({
       onTaskCreated(created);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Issue 转任务失败');
+      setError(formatUiError(err, 'Issue 转任务失败'));
     } finally {
       setBusy(false);
     }
@@ -383,7 +476,9 @@ export function NewTaskModal({
       setPrComments(res.comments);
       setSelectedCommentIds(res.comments.map((c) => c.id));
     } catch (err) {
-      setError(err instanceof Error ? err.message : '读取 PR 评论失败');
+      setPrComments([]);
+      setSelectedCommentIds([]);
+      setError(formatUiError(err, '读取 PR 评论失败'));
     } finally {
       setSourceLoading(false);
     }
@@ -415,7 +510,7 @@ export function NewTaskModal({
       onTaskCreated(created);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '创建 PR 评论修复任务失败');
+      setError(formatUiError(err, '创建 PR 评论修复任务失败'));
     } finally {
       setBusy(false);
     }
@@ -468,7 +563,7 @@ export function NewTaskModal({
       setDescription('');
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '创建会话失败');
+      setError(formatUiError(err, '创建会话失败'));
     } finally {
       setBusy(false);
     }
@@ -485,7 +580,7 @@ export function NewTaskModal({
         if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
-      <div ref={cardRef} className="v3-modal-card v3-new-task-card">
+      <div ref={cardRef} className="v3-modal-card v3-new-task-card" tabIndex={-1}>
         <div className="v3-modal-head v3-new-task-head">
           <div style={{ minWidth: 0, flex: '1 1 auto' }}>
             <h2 className="cc-card-title" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -532,8 +627,34 @@ export function NewTaskModal({
         <form ref={formRef} onSubmit={handleSubmit} className="cc-nt-modal-form">
         <div className="v3-new-task-body">
           {error && (
+            <div ref={errorBannerRef} style={{ marginBottom: 10 }}>
+              <Banner tone="error" onDismiss={() => setError(null)}>
+                {error}
+              </Banner>
+            </div>
+          )}
+          {draftNotice && (
             <div style={{ marginBottom: 10 }}>
-              <Banner tone="error">{error}</Banner>
+              <Banner
+                tone="info"
+                onDismiss={() => setDraftNotice(null)}
+                action={
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setTitle('');
+                      setDescription('');
+                      setDraftNotice(null);
+                    }}
+                  >
+                    清空草稿
+                  </Button>
+                }
+              >
+                {draftNotice}
+              </Banner>
             </div>
           )}
 
@@ -629,8 +750,13 @@ export function NewTaskModal({
               <label className="cc-field">
                 <span className="cc-label cc-nt-label-row">
                   <span>任务目标 / 初始消息（选填）</span>
-                  <button type="button" className="cc-mini-btn" onClick={triggerVoiceInput}>
-                    {listening ? '正在听写…' : '语音'}
+                  <button
+                    type="button"
+                    className={`cc-mini-btn${listening ? ' active' : ''}`}
+                    aria-pressed={listening}
+                    onClick={triggerVoiceInput}
+                  >
+                    {listening ? '停止听写…' : '语音'}
                   </button>
                 </span>
                 <textarea
@@ -639,12 +765,13 @@ export function NewTaskModal({
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !busy) {
                       e.preventDefault();
                       formRef.current?.requestSubmit();
                     }
                   }}
-                  placeholder="留空直接进入会话；或输入你的任务目标（⌘⏎ 快速创建）…"
+                  placeholder={`留空直接进入会话；或输入你的任务目标（${formatShortcutForOs('⌘⏎')} 快速创建）…`}
                 />
               </label>
             )}
@@ -692,7 +819,7 @@ export function NewTaskModal({
                   <div className="cc-new-harness-row">
                     <span className="cc-new-harness-label">承载 CLI</span>
                     <div className="cc-new-harness-pills" role="group" aria-label="选择承载 CLI">
-                      {(['codex', 'claude', 'droid'] as const).map((c) => (
+                      {(['codex', 'claude', 'droid', 'dsh'] as const).map((c) => (
                         <button
                           key={c}
                           type="button"
@@ -831,7 +958,11 @@ export function NewTaskModal({
 
                 {sourceMode === 'issue' ? (
                   <div style={{ display: 'grid', gap: 6, maxHeight: 240, overflowY: 'auto' }}>
-                    {sourceLoading ? (
+                    {!projectId ? (
+                      <div style={{ fontSize: 12, color: 'var(--dim)' }}>
+                        请先在上方「会话上下文」中选择或新建一个已登记项目，才能读取该仓库的 GitHub Issues。
+                      </div>
+                    ) : sourceLoading ? (
                       <div style={{ fontSize: 12, color: 'var(--dim)' }}>正在加载项目 GitHub Issues…</div>
                     ) : issues.length === 0 ? (
                       <div style={{ fontSize: 12, color: 'var(--dim)' }}>未找到开放中的 Issue</div>
@@ -860,7 +991,14 @@ export function NewTaskModal({
                               {iss.author || 'author'} · {iss.comments.length} 条评论
                             </div>
                           </div>
-                          <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => void handleCreateFromIssue(iss)}>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="primary"
+                            disabled={busy || selectedHostMissingCli}
+                            title={selectedHostMissingCli ? `目标宿主机未安装 ${harness.toUpperCase()} CLI` : undefined}
+                            onClick={() => void handleCreateFromIssue(iss)}
+                          >
                             一键建任务
                           </Button>
                         </div>
@@ -869,7 +1007,11 @@ export function NewTaskModal({
                   </div>
                 ) : sourceMode === 'pr' ? (
                   <div style={{ display: 'grid', gap: 8 }}>
-                    {sourceLoading ? (
+                    {!projectId ? (
+                      <div style={{ fontSize: 12, color: 'var(--dim)' }}>
+                        请先在上方「会话上下文」中选择或新建一个已登记项目，才能读取该仓库的 Pull Request。
+                      </div>
+                    ) : sourceLoading ? (
                       <div style={{ fontSize: 12, color: 'var(--dim)' }}>正在加载 PR 与 Review 评论…</div>
                     ) : !selectedPr ? (
                       <div style={{ display: 'grid', gap: 6, maxHeight: 200, overflowY: 'auto' }}>
@@ -973,7 +1115,7 @@ export function NewTaskModal({
                           type="button"
                           variant="primary"
                           block
-                          disabled={busy || selectedCommentIds.length === 0}
+                          disabled={busy || selectedCommentIds.length === 0 || selectedHostMissingCli}
                           onClick={() => void handleCreatePrFixTask()}
                         >
                           创建 PR 评论修复任务 ({selectedCommentIds.length} 条)
@@ -988,6 +1130,18 @@ export function NewTaskModal({
                         {isFreeChat && (
                           <Banner tone="amber">
                             多角色团队模板需要绑定目标代码仓库，请在上方「会话上下文」中选择或新建一个项目。
+                          </Banner>
+                        )}
+                        {teamsError && (
+                          <Banner
+                            tone="error"
+                            action={
+                              <Button type="button" size="sm" onClick={loadTeamTemplates}>
+                                重试
+                              </Button>
+                            }
+                          >
+                            {teamsError}
                           </Banner>
                         )}
                         <div className="cc-field">
@@ -1061,6 +1215,11 @@ export function NewTaskModal({
                             { value: 'full_auto', label: '完全放开（仍拦截关机）' },
                           ]}
                         />
+                        {permissionLevel === 'full_auto' && (
+                          <FieldHint tone="warn">
+                            完全放开模式将跳过大部分写入与命令审批，请确保目标仓库有 Git 备份。
+                          </FieldHint>
+                        )}
                       </div>
                     </div>
 
@@ -1104,11 +1263,13 @@ export function NewTaskModal({
               <Button
                 type="submit"
                 variant="primary"
-                disabled={busy || selectedHostMissingCli || (dispatchMode === 'team' && isFreeChat)}
+                loading={busy}
+                loadingLabel="正在创建…"
+                disabled={busy || !hostId || selectedHostMissingCli || (dispatchMode === 'team' && isFreeChat)}
               >
-                {busy
-                  ? '正在创建…'
-                  : !selectedHost?.online
+                {!selectedHost
+                  ? '请先配对宿主机'
+                  : !selectedHost.online
                     ? '加入离线队列'
                     : description.trim()
                       ? '创建并发送'

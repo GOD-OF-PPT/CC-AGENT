@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   teamsApi,
   workflowsApi,
@@ -12,8 +12,20 @@ import {
   type WorkflowItem,
   type WorkflowRunItem,
 } from '../../lib/api';
-import { Badge, Banner, Button, Card, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
+import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { RefreshIcon } from '../../components/ui/icons';
+import {
+  Badge,
+  Banner,
+  Button,
+  Card,
+  FieldHint,
+  HarnessBadge,
+  StatePanel,
+  StudioSelect,
+} from '../../components/ui/primitives';
 import { resolveChannelModels, resolveHarnessModels } from '../../lib/modelCatalog';
+import { formatUiError } from '../../lib/uiError';
 import { ROLE_META } from '../board/KanbanBoardPage';
 
 const WORKFLOW_PERMISSION_LABELS: Record<string, string> = {
@@ -59,11 +71,29 @@ export function WorkflowPage({
   const [useTeamBindings, setUseTeamBindings] = useState(true);
   const [autoSwitch, setAutoSwitch] = useState(true);
   const [safeReturn, setSafeReturn] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [runningWf, setRunningWf] = useState(false);
+  const [savingTeam, setSavingTeam] = useState(false);
+  const [teamSavedMsg, setTeamSavedMsg] = useState<string | null>(null);
+  const [lastStartedTaskId, setLastStartedTaskId] = useState<string | null>(null);
+  const [showAllRuns, setShowAllRuns] = useState(false);
+  const [teamPanelOpen, setTeamPanelOpen] = useState(
+    () => (typeof window === 'undefined' ? false : window.innerWidth > 900),
+  );
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const teamSwitchConfirm = useKeyedConfirmArm(3500);
 
-  async function refresh() {
+  async function refresh(isInitial = false) {
+    if (isInitial) {
+      setInitialLoading(true);
+    } else {
+      setRefreshing(true);
+    }
+    setError(null);
+    setLoadFailed(false);
     try {
       const [wfRes, runRes, teamRes] = await Promise.all([
         workflowsApi.list(),
@@ -81,12 +111,16 @@ export function WorkflowPage({
         setEditingRoles(teamRes.items[0].roles);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载工作流失败');
+      setLoadFailed(true);
+      setError(formatUiError(err, '加载工作流失败'));
+    } finally {
+      setInitialLoading(false);
+      setRefreshing(false);
     }
   }
 
   useEffect(() => {
-    void refresh();
+    void refresh(true);
   }, []);
 
   useEffect(() => {
@@ -96,6 +130,10 @@ export function WorkflowPage({
   const activeWf = items.find((w) => w.id === selectedWfId) ?? items[0] ?? null;
   const activeTeam = teamTemplates.find((t) => t.id === selectedTeamId) ?? teamTemplates[0] ?? null;
   const rolesDraft = editingRoles ?? activeTeam?.roles ?? [];
+  const isRolesDirty = useMemo(() => {
+    if (!activeTeam || !editingRoles) return false;
+    return JSON.stringify(editingRoles) !== JSON.stringify(activeTeam.roles);
+  }, [activeTeam, editingRoles]);
   const enabledChannels = modelChannels.filter((c) => c.enabled);
   const channelById = new Map(modelChannels.map((c) => [c.id, c]));
   const selectedProject = projects.find((p) => p.id === projectId) ?? projects[0] ?? null;
@@ -107,12 +145,23 @@ export function WorkflowPage({
     !targetHost!.capabilities!.includes('mcp.inject');
   const roleBindingByRole = new Map(rolesDraft.map((r) => [r.role, r]));
 
-  function handleSelectTeam(tpl: TeamTemplateItem) {
+  function applyTeamSelection(tpl: TeamTemplateItem) {
     setSelectedTeamId(tpl.id);
     setEditingRoles(tpl.roles.map((r) => ({ ...r, fallbacks: [...(r.fallbacks ?? [])] })));
+    setTeamSavedMsg(null);
+  }
+
+  function handleSelectTeam(tpl: TeamTemplateItem) {
+    if (tpl.id === activeTeam?.id) return;
+    if (isRolesDirty) {
+      teamSwitchConfirm.trigger(tpl.id, () => applyTeamSelection(tpl));
+      return;
+    }
+    applyTeamSelection(tpl);
   }
 
   function updateRoleField(idx: number, patch: Partial<RoleBindingItem>) {
+    setTeamSavedMsg(null);
     setEditingRoles((prev) => {
       const base = prev ?? activeTeam?.roles ?? [];
       return base.map((r, i) => (i === idx ? { ...r, ...patch } : r));
@@ -121,17 +170,20 @@ export function WorkflowPage({
 
   async function handleSaveTeamTemplate() {
     if (!activeTeam) return;
-    setBusy(true);
+    setSavingTeam(true);
     setError(null);
     setNotice(null);
+    setTeamSavedMsg(null);
     try {
       await teamsApi.update(activeTeam.id, { roles: rolesDraft });
-      setNotice(`已更新团队模板「${activeTeam.name}」的 5 角色执行器绑定`);
+      const msg = `已更新团队模板「${activeTeam.name}」的 5 角色执行器绑定`;
+      setNotice(msg);
+      setTeamSavedMsg('已保存');
       await refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存团队模板失败');
+      setError(formatUiError(err, '保存团队模板失败'));
     } finally {
-      setBusy(false);
+      setSavingTeam(false);
     }
   }
 
@@ -142,9 +194,10 @@ export function WorkflowPage({
       setError('请先在「+ 新建任务」中登记至少一个项目');
       return;
     }
-    setBusy(true);
+    setRunningWf(true);
     setError(null);
     setNotice(null);
+    setLastStartedTaskId(null);
     try {
       const res = await workflowsApi.run(activeWf.id, {
         projectId: pid,
@@ -154,6 +207,7 @@ export function WorkflowPage({
         autoSwitchEnabled: autoSwitch,
         safeReturnEnabled: safeReturn,
       });
+      setLastStartedTaskId(res.taskId);
       setNotice(
         `已启动工作流运行 ${res.runId}（任务 ${res.taskId}），各步骤将共享同一 worktree${useTeamBindings && activeTeam ? ` 并按团队模板「${activeTeam.name}」调度` : ''}`,
       );
@@ -161,11 +215,13 @@ export function WorkflowPage({
       setDescription('');
       await refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '启动工作流失败');
+      setError(formatUiError(err, '启动工作流失败'));
     } finally {
-      setBusy(false);
+      setRunningWf(false);
     }
   }
+
+  const visibleRuns = showAllRuns ? runs : runs.slice(0, 20);
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14, minWidth: 0 }}>
@@ -176,13 +232,35 @@ export function WorkflowPage({
             有序步骤共享同一 worktree · 支持审查修复循环与额度自动切换
           </p>
         </div>
-        <Button type="button" size="sm" onClick={() => void refresh()}>
-          刷新列表
+        <Button type="button" size="sm" disabled={refreshing || initialLoading} onClick={() => void refresh()}>
+          <RefreshIcon size={12} className={refreshing ? 'v3-spin-icon' : ''} />
+          {refreshing ? '刷新中…' : '刷新列表'}
         </Button>
       </div>
 
-      {error && <Banner tone="error">{error}</Banner>}
-      {notice && <Banner tone="green">{notice}</Banner>}
+      {error && (
+        <Banner tone="error" onDismiss={() => setError(null)}>
+          {error}
+        </Banner>
+      )}
+      {notice && (
+        <Banner
+          tone="green"
+          onDismiss={() => {
+            setNotice(null);
+            setLastStartedTaskId(null);
+          }}
+          action={
+            lastStartedTaskId ? (
+              <Button type="button" size="sm" variant="primary" onClick={() => onOpenTask(lastStartedTaskId)}>
+                查看任务 →
+              </Button>
+            ) : undefined
+          }
+        >
+          {notice}
+        </Banner>
+      )}
       {hostNeedsMcpUpgrade && targetHost && (
         <Banner tone="amber">
           宿主机「{targetHost.name}」当前版本（v{targetHost.version}）尚未启用{' '}
@@ -191,7 +269,25 @@ export function WorkflowPage({
         </Banner>
       )}
 
-      {activeWf && (
+      {initialLoading ? (
+        <Card title="正在加载工作流与团队模板…">
+          <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>读取内置流水线、执行记录与 5 角色绑定…</div>
+        </Card>
+      ) : !activeWf && loadFailed ? (
+        <StatePanel
+          variant="error"
+          title="加载工作流模板失败"
+          description={error || '网络异常或服务暂不可用，请重试。'}
+          actionLabel="重试加载"
+          onAction={() => void refresh(true)}
+        />
+      ) : !activeWf ? (
+        <StatePanel
+          variant="empty"
+          title="暂无可用工作流模板"
+          description="云端尚未初始化工作流模板，请点击右上角「刷新列表」重试。"
+        />
+      ) : (
         <Card
           title={activeWf.name}
           subtitle={(() => {
@@ -248,7 +344,8 @@ export function WorkflowPage({
                   : undefined;
               const effHarness = (roleBind?.harness ?? step.harness) as HarnessKind;
               const effChannelId = roleBind ? (roleBind.channelId ?? null) : (step.channelId ?? null);
-              const effModel = roleBind?.model || step.model || 'default';
+              const effChannel = effChannelId ? channelById.get(effChannelId) : null;
+              const effModel = roleBind?.model || step.model || '默认模型';
               return (
                 <div key={`${step.name}-${idx}`} className="cc-wf-step-item">
                   {idx > 0 && (
@@ -270,10 +367,12 @@ export function WorkflowPage({
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <HarnessBadge kind={effHarness} />
                       {effChannelId && (
-                        <Badge tone="purple">{channelById.get(effChannelId)?.name ?? effChannelId}</Badge>
+                        <Badge tone={effChannel ? 'purple' : 'amber'}>
+                          {effChannel ? effChannel.name : `已删除渠道 (${effChannelId.slice(0, 8)})`}
+                        </Badge>
                       )}
                       <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
-                        {effModel}
+                        {effModel === 'default' ? '默认模型' : effModel}
                       </span>
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
@@ -364,9 +463,22 @@ export function WorkflowPage({
                   额度恢复后安全点切回
                 </label>
               </div>
-              <Button type="button" variant="primary" size="sm" disabled={busy} onClick={() => void handleRunWorkflow()}>
-                {busy ? '正在启动…' : '运行此工作流'}
-              </Button>
+              <div style={{ display: 'grid', gap: 4, justifyItems: 'end' }}>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  loading={runningWf}
+                  loadingLabel="正在启动…"
+                  disabled={runningWf || projects.length === 0}
+                  onClick={() => void handleRunWorkflow()}
+                >
+                  运行此工作流
+                </Button>
+                {projects.length === 0 && (
+                  <FieldHint tone="warn">请先在「+ 新建任务」中登记至少一个项目后再启动</FieldHint>
+                )}
+              </div>
             </div>
           </div>
         </Card>
@@ -377,7 +489,7 @@ export function WorkflowPage({
           <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>尚未运行过工作流。</div>
         ) : (
           <div style={{ display: 'grid', gap: 6 }}>
-            {runs.map((r) => {
+            {visibleRuns.map((r) => {
               const wfName = items.find((w) => w.id === r.workflowId)?.name ?? '工作流';
               return (
                 <div
@@ -413,6 +525,16 @@ export function WorkflowPage({
                 </div>
               );
             })}
+            {runs.length > 20 && (
+              <button
+                type="button"
+                className="cc-mini-btn"
+                style={{ justifySelf: 'center', marginTop: 4 }}
+                onClick={() => setShowAllRuns((v) => !v)}
+              >
+                {showAllRuns ? '仅展示最近 20 条' : `展开其余 ${runs.length - 20} 条执行记录`}
+              </button>
+            )}
           </div>
         )}
       </Card>
@@ -420,38 +542,72 @@ export function WorkflowPage({
       {activeTeam && (
         <details
           className="cc-card cc-auto-create-details"
-          open={typeof window === 'undefined' ? false : window.innerWidth > 900}
+          open={teamPanelOpen}
+          onToggle={(e) => setTeamPanelOpen((e.currentTarget as HTMLDetailsElement).open)}
         >
           <summary className="cc-auto-create-summary">
             <div>
-              <strong>5 角色团队模板配置（{activeTeam.name}）</strong>
+              <strong>
+                5 角色团队模板配置（{activeTeam.name}）
+                {isRolesDirty ? ' · 有未保存修改' : ''}
+              </strong>
               <span>映射编排 / 设计 / 实施 / 审查 / 监督角色至各 CLI 与自定义渠道</span>
             </div>
-            <span className="cc-auto-create-toggle-pill">展开配置</span>
+            <span className="cc-auto-create-toggle-pill">{teamPanelOpen ? '收起配置' : '展开配置'}</span>
           </summary>
           <div style={{ display: 'grid', gap: 12, marginTop: 12 }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
               {teamTemplates.length > 1 ? (
-                <div className="v3-segmented" role="tablist" aria-label="选择团队模板">
-                  {teamTemplates.map((tpl) => (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={tpl.id === activeTeam.id}
-                      className={tpl.id === activeTeam.id ? 'active' : ''}
-                      onClick={() => handleSelectTeam(tpl)}
-                    >
-                      {tpl.name}
-                    </button>
-                  ))}
+                <div style={{ display: 'grid', gap: 4 }}>
+                  <div className="v3-segmented" role="tablist" aria-label="选择团队模板">
+                    {teamTemplates.map((tpl) => {
+                      const armed = teamSwitchConfirm.armedKey === tpl.id;
+                      return (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={tpl.id === activeTeam.id}
+                          className={tpl.id === activeTeam.id ? 'active' : ''}
+                          onClick={() => handleSelectTeam(tpl)}
+                        >
+                          {armed ? `确认放弃修改并切至 ${tpl.name}？` : tpl.name}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               ) : (
                 <span style={{ fontSize: 12, color: 'var(--dim)' }}>当前模板：{activeTeam.name}</span>
               )}
-              <Button type="button" size="sm" variant="default" disabled={busy} onClick={() => void handleSaveTeamTemplate()}>
-                保存角色绑定
-              </Button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {isRolesDirty && <Badge tone="amber">未保存修改</Badge>}
+                {teamSavedMsg && !isRolesDirty && (
+                  <span style={{ fontSize: 12, color: 'var(--green)' }}>{teamSavedMsg}</span>
+                )}
+                {isRolesDirty && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={savingTeam}
+                    onClick={() => applyTeamSelection(activeTeam)}
+                  >
+                    重置
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={isRolesDirty ? 'primary' : 'default'}
+                  loading={savingTeam}
+                  loadingLabel="保存中…"
+                  disabled={savingTeam}
+                  onClick={() => void handleSaveTeamTemplate()}
+                >
+                  保存角色绑定
+                </Button>
+              </div>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(228px, 1fr))', gap: 10 }}>
               {rolesDraft.map((rb, idx) => {
@@ -470,7 +626,7 @@ export function WorkflowPage({
                   >
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                        <span className={`cc-role-avatar ${meta.className}`}>
+                        <span className={`cc-role-avatar ${meta.className}`} aria-label={meta.label} title={meta.label}>
                           {meta.short}
                         </span>
                         <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{rb.label || meta.label}</strong>
@@ -520,6 +676,7 @@ export function WorkflowPage({
                       />
                       <input
                         className="cc-input mono"
+                        aria-label={`${rb.label || meta.label} 模型 ID`}
                         list={`cc-role-models-${rb.role}`}
                         value={rb.model}
                         onChange={(e) => updateRoleField(idx, { model: e.target.value })}

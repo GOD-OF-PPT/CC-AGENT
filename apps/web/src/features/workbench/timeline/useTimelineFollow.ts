@@ -87,6 +87,9 @@ export function useTimelineFollow(params: {
 
   const followingRef = useRef(true);
   followingRef.current = isFollowing;
+  const unreadCountRef = useRef(0);
+  unreadCountRef.current = unreadCount;
+  const lastScrollTopRef = useRef(0);
   const prevCountRef = useRef(blockCount);
   const prevFirstBlockIdRef = useRef<string | null>(firstBlockId);
   const prevLastBlockIdRef = useRef<string | null>(lastBlockId);
@@ -254,11 +257,17 @@ export function useTimelineFollow(params: {
     };
     const onScroll = () => {
       if (suspendFollowRef?.current) return;
+      const curTop = el.scrollTop;
+      const scrolledUp = curTop < lastScrollTopRef.current - 4;
+      lastScrollTopRef.current = curTop;
       const near = isNearBottom(el);
       if (near) {
         programmaticJumpUntilRef.current = 0;
+      } else if (scrolledUp) {
+        // User scrolled upward — immediately cancel programmatic smooth scroll guard
+        programmaticJumpUntilRef.current = 0;
       } else if (Date.now() < programmaticJumpUntilRef.current) {
-        // Ignore mid-animation frames during programmatic smooth jumpToBottom
+        // Ignore mid-animation downward frames during programmatic smooth jumpToBottom
         return;
       }
       if (near !== followingRef.current) {
@@ -268,11 +277,12 @@ export function useTimelineFollow(params: {
           setUnreadCount(0);
           setFirstUnreadBlockId(null);
         }
-      } else if (near && unreadCount > 0) {
+      } else if (near && unreadCountRef.current > 0) {
         setUnreadCount(0);
         setFirstUnreadBlockId(null);
       }
     };
+    lastScrollTopRef.current = el.scrollTop;
     el.addEventListener('wheel', onWheel, { passive: true });
     el.addEventListener('touchstart', onTouchStart, { passive: true });
     el.addEventListener('touchmove', onTouchMove, { passive: true });
@@ -285,7 +295,7 @@ export function useTimelineFollow(params: {
       el.removeEventListener('touchend', onTouchEnd);
       el.removeEventListener('scroll', onScroll);
     };
-  }, [scrollRef, unreadCount, detachFollow, suspendFollowRef]);
+  }, [scrollRef, detachFollow, suspendFollowRef]);
 
   // Keep pinned to bottom when inner height grows OR outer scroll viewport shrinks (Composer grow / keyboard open)
   useEffect(() => {

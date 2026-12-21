@@ -1,7 +1,8 @@
-import { Fragment, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import '../../styles/timeline-typography.css';
 import { parseFileLineRef, type ParsedFileLineRef } from '../../features/workbench/timeline/timelineModel';
-import { CodeHighlight } from './CodeHighlight';
+import { CodeHighlight, getHighlightSkipReason } from './CodeHighlight';
+import { useConfirmArm } from './ConfirmArm';
 import {
   CheckIcon,
   CopyIcon,
@@ -11,7 +12,7 @@ import {
   WrapTextIcon,
 } from './icons';
 import { MermaidBlock } from './MermaidBlock';
-import { copyTextToClipboard } from '../../lib/mobileTouch';
+import { useCopyFeedback } from '../../lib/shortcuts';
 
 export { parseFileLineRef };
 
@@ -114,6 +115,64 @@ function LocalImagePreviewCard({
   );
 }
 
+function ExternalMarkdownImage({
+  src,
+  alt,
+  onZoomImage,
+}: {
+  src: string;
+  alt: string;
+  onZoomImage?: (src: string, alt?: string, filePath?: string) => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
+  const effectiveSrc =
+    retryTick > 0 && !src.startsWith('data:')
+      ? `${src}${src.includes('?') ? '&' : '?'}_r=${retryTick}`
+      : src;
+
+  if (failed) {
+    return (
+      <span className="cc-md-local-img-fallback" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <ImageIcon size={13} />
+        <span>图片加载失败：{alt}</span>
+        {!src.startsWith('data:') && (
+          <button
+            type="button"
+            className="cc-mini-btn"
+            onClick={() => {
+              setFailed(false);
+              setRetryTick((n) => n + 1);
+            }}
+          >
+            重试
+          </button>
+        )}
+        {/^https?:\/\//i.test(src) && (
+          <a href={src} target="_blank" rel="noreferrer" className="cc-md-link">
+            打开原图 ↗
+          </a>
+        )}
+      </span>
+    );
+  }
+
+  if (onZoomImage) {
+    return (
+      <button
+        type="button"
+        className="cc-md-img-btn"
+        onClick={() => onZoomImage(effectiveSrc, alt)}
+        title={`点击放大查看：${alt}`}
+      >
+        <img src={effectiveSrc} alt={alt} className="cc-md-img" onError={() => setFailed(true)} />
+      </button>
+    );
+  }
+
+  return <img src={effectiveSrc} alt={alt} className="cc-md-img" onError={() => setFailed(true)} />;
+}
+
 const IMAGE_VARIANT_SHORTHAND_RE = /(?:^|[-_])\d{2,4}\/\d{2,4}\.(?:png|jpe?g|gif|webp|bmp|ico|svg)$/i;
 
 /**
@@ -121,7 +180,7 @@ const IMAGE_VARIANT_SHORTHAND_RE = /(?:^|[-_])\d{2,4}\/\d{2,4}\.(?:png|jpe?g|gif
  * (outside fenced code blocks and `<details>` blocks, and excluding images already rendered
  * inline by explicit `![alt](path)` syntax) so messages can show automatic inline thumbnails.
  */
-export function extractReferencedLocalImages(markdown: string): Array<{ path: string; label: string }> {
+export function extractReferencedLocalImagesAll(markdown: string): Array<{ path: string; label: string }> {
   if (!markdown) return [];
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const explicitImageKeys = new Set<string>();
@@ -194,9 +253,11 @@ export function extractReferencedLocalImages(markdown: string): Array<{ path: st
     }
   }
 
-  return collected
-    .filter((item) => !explicitImageKeys.has(normKey(item.path)))
-    .slice(0, 6);
+  return collected.filter((item) => !explicitImageKeys.has(normKey(item.path)));
+}
+
+export function extractReferencedLocalImages(markdown: string): Array<{ path: string; label: string }> {
+  return extractReferencedLocalImagesAll(markdown).slice(0, 6);
 }
 
 const SHELL_LANG_RE = /^(?:sh|bash|zsh|fish|shell|powershell|pwsh)$/i;
@@ -357,15 +418,12 @@ function renderInline(
         const src = im[2].trim();
         if (src.startsWith('data:image/') || src.startsWith('https://') || src.startsWith('http://') || src.startsWith('/api/')) {
           nodes.push(
-            <button
+            <ExternalMarkdownImage
               key={`${keyPrefix}-img-${idx++}`}
-              type="button"
-              className="cc-md-img-btn"
-              onClick={() => onZoomImage?.(src, alt)}
-              title={`点击放大查看：${alt}`}
-            >
-              <img src={src} alt={alt} className="cc-md-img" />
-            </button>,
+              src={src}
+              alt={alt}
+              onZoomImage={onZoomImage}
+            />,
           );
         } else {
           const { display, fullPath, openPath, isCodeLabel } = compactLocalLinkLabel(alt || src, src);
@@ -598,20 +656,42 @@ function CodeBlock({
   code: string;
   onRunCommandInTerminal?: (command: string) => void;
 }) {
-  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const copyFb = useCopyFeedback(1500);
   const [wrapped, setWrapped] = useState(false);
+  const [sentToTerm, setSentToTerm] = useState(false);
+  const sentTimerRef = useRef<number | null>(null);
+  const runMultiConfirm = useConfirmArm(3500);
   const codeLines = code.split('\n');
   const isLong = codeLines.length > 48;
   const [collapsed, setCollapsed] = useState(isLong);
   const isDiff = lang.toLowerCase() === 'diff' || lang.toLowerCase() === 'patch';
   const displayed = collapsed ? codeLines.slice(0, 24) : codeLines;
+  const displayedText = displayed.join('\n');
+  const highlightSkipReason = !isDiff && lang ? getHighlightSkipReason(displayedText, lang) : null;
   const trimmedCmd = code.trim();
+  const isMultiLineShell = trimmedCmd.includes('\n');
   const canRunShell =
     Boolean(onRunCommandInTerminal) &&
     SHELL_LANG_RE.test(lang) &&
     trimmedCmd.length > 0 &&
     trimmedCmd.length <= 2000 &&
     !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(trimmedCmd);
+
+  useEffect(() => {
+    return () => {
+      if (sentTimerRef.current !== null) window.clearTimeout(sentTimerRef.current);
+    };
+  }, []);
+
+  function fireRunShell() {
+    onRunCommandInTerminal?.(trimmedCmd);
+    setSentToTerm(true);
+    if (sentTimerRef.current !== null) window.clearTimeout(sentTimerRef.current);
+    sentTimerRef.current = window.setTimeout(() => {
+      setSentToTerm(false);
+      sentTimerRef.current = null;
+    }, 1500);
+  }
 
   return (
     <div className="cc-md-codewrap">
@@ -632,6 +712,11 @@ function CodeBlock({
           <span className="cc-md-code-lines" style={{ flexShrink: 0 }}>
             {codeLines.length} 行
           </span>
+          {highlightSkipReason === 'oversized' && (
+            <span className="cc-md-code-lines" style={{ flexShrink: 0 }} title="代码块过大，已跳过语法高亮以保持流畅">
+              未高亮
+            </span>
+          )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           {isLong && (
@@ -656,26 +741,35 @@ function CodeBlock({
           {canRunShell && (
             <button
               type="button"
-              className="cc-md-copy"
-              title="发送到右侧终端"
-              onClick={() => onRunCommandInTerminal?.(trimmedCmd)}
+              className={`cc-md-copy${runMultiConfirm.armed ? ' v3-inline-confirm-danger' : sentToTerm ? ' is-active' : ''}`}
+              title={isMultiLineShell ? '发送多行脚本至右侧终端（需二次点击确认）' : '发送到右侧终端'}
+              onClick={() => {
+                if (isMultiLineShell) {
+                  runMultiConfirm.trigger(fireRunShell);
+                } else {
+                  fireRunShell();
+                }
+              }}
             >
-              <PlayIcon size={11} />
-              <span>终端</span>
+              {sentToTerm ? <CheckIcon size={11} /> : <PlayIcon size={11} />}
+              <span>
+                {sentToTerm
+                  ? '已发送'
+                  : runMultiConfirm.armed
+                    ? `确认执行 ${codeLines.length} 行？`
+                    : '终端'}
+              </span>
             </button>
           )}
           <button
             type="button"
-            className="cc-md-copy"
+            className={`cc-md-copy${copyFb.state === 'fail' ? ' is-fail' : ''}`}
+            style={copyFb.state === 'fail' ? { color: 'var(--red)' } : undefined}
             title="复制代码"
-            onClick={async () => {
-              const ok = await copyTextToClipboard(code);
-              setCopyState(ok ? 'ok' : 'fail');
-              window.setTimeout(() => setCopyState('idle'), 1500);
-            }}
+            onClick={() => void copyFb.copy(code)}
           >
-            {copyState === 'ok' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-            <span>{copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}</span>
+            {copyFb.state === 'ok' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+            <span>{copyFb.state === 'ok' ? '已复制' : copyFb.state === 'fail' ? '复制失败' : '复制'}</span>
           </button>
         </div>
       </div>
@@ -697,11 +791,27 @@ function CodeBlock({
             );
           })
         ) : (
-          <CodeHighlight code={displayed.join('\n')} lang={lang} />
+          <CodeHighlight code={displayedText} lang={lang} />
         )}
-        {collapsed && (
-          <div className="cc-md-collapsed-hint">… 已折叠其余 {codeLines.length - displayed.length} 行 …</div>
-        )}
+        {collapsed ? (
+          <button
+            type="button"
+            className="cc-md-collapsed-hint"
+            style={{ display: 'block', width: '100%', border: 0, background: 'transparent', cursor: 'pointer', textAlign: 'center' }}
+            onClick={() => setCollapsed(false)}
+          >
+            … 点击展开其余 {codeLines.length - displayed.length} 行 …
+          </button>
+        ) : isLong ? (
+          <button
+            type="button"
+            className="cc-md-collapsed-hint"
+            style={{ display: 'block', width: '100%', border: 0, background: 'transparent', cursor: 'pointer', textAlign: 'center' }}
+            onClick={() => setCollapsed(true)}
+          >
+            收起代码块 ({codeLines.length} 行)
+          </button>
+        ) : null}
       </pre>
     </div>
   );
@@ -773,6 +883,7 @@ export function MarkdownContent({
   resolveLocalImageUrl,
 }: MarkdownContentProps) {
   const [failedGalleryPaths, setFailedGalleryPaths] = useState<Record<string, true>>({});
+  const [galleryExpanded, setGalleryExpanded] = useState(false);
   if (!text) return null;
 
   const lines = text.replace(/\r\n/g, '\n').split('\n');
@@ -1119,8 +1230,8 @@ export function MarkdownContent({
     );
   }
 
-  const referencedImages = resolveLocalImageUrl
-    ? extractReferencedLocalImages(text)
+  const allReferencedImages = resolveLocalImageUrl
+    ? extractReferencedLocalImagesAll(text)
         .filter((item) => !failedGalleryPaths[item.path])
         .map((item) => {
           const url = resolveLocalImageUrl(item.path);
@@ -1128,6 +1239,8 @@ export function MarkdownContent({
         })
         .filter((x): x is { path: string; label: string; url: string } => x !== null)
     : [];
+  const referencedImages = galleryExpanded ? allReferencedImages : allReferencedImages.slice(0, 6);
+  const hiddenGalleryCount = Math.max(0, allReferencedImages.length - referencedImages.length);
 
   return (
     <div className="cc-md">
@@ -1149,6 +1262,15 @@ export function MarkdownContent({
               }
             />
           ))}
+          {hiddenGalleryCount > 0 && (
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={() => setGalleryExpanded(true)}
+            >
+              +{hiddenGalleryCount} 张未预览（点击展开）
+            </button>
+          )}
         </div>
       )}
     </div>

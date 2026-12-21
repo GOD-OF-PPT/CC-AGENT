@@ -49,7 +49,9 @@ import {
 } from '../../components/ui/icons';
 import { getEffortSignalLevel } from '../../components/ui/IconFirst';
 import { Button, StudioSelect } from '../../components/ui/primitives';
-import { useConfirmArm } from '../../components/ui/ConfirmArm';
+import { useConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { formatShortcutForOs } from '../../lib/shortcuts';
+import { formatUiError } from '../../lib/uiError';
 import {
   DockedQuestionTray,
   type DockedQuestionDescriptor,
@@ -368,6 +370,16 @@ function formatShortBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function mimeToExtension(mimeType: string): string {
+  const low = mimeType.toLowerCase();
+  if (low.includes('jpeg') || low.includes('jpg')) return 'jpg';
+  if (low.includes('webp')) return 'webp';
+  if (low.includes('gif')) return 'gif';
+  if (low.includes('svg')) return 'svg';
+  if (low.includes('heic')) return 'heic';
+  return 'png';
+}
+
 async function fileToAttachment(file: File): Promise<ComposerAttachment> {
   const buf = await file.arrayBuffer();
   const dataBase64 = bytesToBase64(new Uint8Array(buf));
@@ -375,7 +387,7 @@ async function fileToAttachment(file: File): Promise<ComposerAttachment> {
   const isImg = mimeType.toLowerCase().startsWith('image/');
   return {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    name: file.name || (isImg ? `pasted-${Date.now()}.png` : 'attachment'),
+    name: file.name || (isImg ? `pasted-${Date.now()}.${mimeToExtension(mimeType)}` : 'attachment'),
     mimeType,
     size: file.size,
     dataBase64,
@@ -663,6 +675,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   // Mod+Shift+V 1s force-inline paste bypass window
   const forceInlinePasteUntilRef = useRef<number>(0);
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const chipsRef = useRef(chips);
+  chipsRef.current = chips;
+  const userStoppedVoiceRef = useRef(false);
+  const [interrupting, setInterrupting] = useState(false);
+  const [crossSwitchBusy, setCrossSwitchBusy] = useState<'resume' | 'standby' | null>(null);
+  const [skillsError, setSkillsError] = useState<string | null>(null);
+  const [fileSearchError, setFileSearchError] = useState<string | null>(null);
+  const [quickPickerFeedback, setQuickPickerFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [brokenAttThumbIds, setBrokenAttThumbIds] = useState<Record<string, boolean>>({});
+  const stashDeleteConfirm = useKeyedConfirmArm(3500);
+  const draftClearConfirm = useConfirmArm(4000);
+  const [unmatchedEnterWarnKey, setUnmatchedEnterWarnKey] = useState<string | null>(null);
 
   // Mid-thread cross-harness / cross-channel switch preview state (both task & external sessions)
   const [pendingHarness, setPendingHarness] = useState<HarnessKind | null>(null);
@@ -775,6 +801,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const ro = new ResizeObserver(sync);
     ro.observe(el);
     return () => ro.disconnect();
+  }, []);
+
+  // Reset global drag overlay if drag exits browser window abruptly
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setDragOver(false);
+    };
+    window.addEventListener('dragend', resetDrag);
+    window.addEventListener('drop', resetDrag);
+    return () => {
+      window.removeEventListener('dragend', resetDrag);
+      window.removeEventListener('drop', resetDrag);
+    };
   }, []);
 
   // Cleanup speech recognition & confirm timers on unmount
@@ -959,15 +1000,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   // Fetch dynamic local skills for current host + project
   useEffect(() => {
     let cancelled = false;
+    setSkillsError(null);
     skillsApi
       .list({ hostId: activeHost?.id ?? null, projectId: activeProjectId })
       .then((res) => {
         if (!cancelled && Array.isArray(res.items)) {
           setSkills(res.items);
+          setSkillsError(null);
         }
       })
-      .catch(() => {
-        // fallback cleanly to built-in workbench actions
+      .catch((err) => {
+        if (!cancelled) {
+          setSkillsError(formatUiError(err, '本地 Skills 加载失败'));
+        }
       });
     return () => {
       cancelled = true;
@@ -976,6 +1021,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   async function handleRefreshSkills() {
     setSkillsRefreshing(true);
+    setSkillsError(null);
+    setQuickPickerFeedback(null);
     try {
       const res = await skillsApi.refresh({
         hostId: activeHost?.id ?? null,
@@ -985,9 +1032,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (Array.isArray(res.items)) {
         setSkills(res.items);
       }
-      onNotice(`已刷新 ${res.items?.length ?? 0} 项本地 Skills`);
+      const msg = `已刷新 ${res.items?.length ?? 0} 项本地 Skills`;
+      onNotice(msg);
+      setQuickPickerFeedback({ tone: 'ok', text: msg });
     } catch (err) {
-      onError(err instanceof Error ? err.message : '刷新本地 Skills 失败');
+      const msg = formatUiError(err, '刷新本地 Skills 失败');
+      setSkillsError(msg);
+      onError(msg);
+      setQuickPickerFeedback({ tone: 'err', text: msg });
     } finally {
       setSkillsRefreshing(false);
     }
@@ -1207,15 +1259,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return;
     }
     setSearchingFiles(true);
+    setFileSearchError(null);
     const timer = window.setTimeout(() => {
       req()
         .then((res) => {
           if (!cancelled && Array.isArray(res.items)) {
             setRemoteFileHits(res.items);
+            setFileSearchError(null);
           }
         })
-        .catch(() => {
-          if (!cancelled) setRemoteFileHits(null);
+        .catch((err) => {
+          if (!cancelled) {
+            setRemoteFileHits(null);
+            setFileSearchError(formatUiError(err, '宿主机文件检索失败'));
+          }
         })
         .finally(() => {
           if (!cancelled) setSearchingFiles(false);
@@ -1352,13 +1409,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       ?.scrollIntoView?.({ block: 'nearest' });
   }, [popoverIdx, hasCompletionPopover]);
 
-  function addChipUnique(chip: ComposerChipItem) {
+  function addChipUnique(chip: ComposerChipItem): 'added' | 'duplicate' | 'limit' {
+    const cur = chipsRef.current;
+    if (cur.some((c) => c.kind === chip.kind && c.value === chip.value)) {
+      onNotice(`已引用「${chip.label}」，无需重复添加`);
+      return 'duplicate';
+    }
+    if (cur.length >= 12) {
+      onError('最多可附加 12 个上下文引用（当前已达 12/12），请先移除部分引用');
+      return 'limit';
+    }
     onChangeChips((prev) => {
-      if (prev.some((c) => c.kind === chip.kind && c.value === chip.value)) {
-        return prev;
-      }
-      return [...prev, chip].slice(0, 12);
+      if (prev.some((c) => c.kind === chip.kind && c.value === chip.value)) return prev;
+      if (prev.length >= 12) return prev;
+      return [...prev, chip];
     });
+    return 'added';
   }
 
   function openModelPickerInternal() {
@@ -1368,12 +1434,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   function applySkillChip(entry: SkillCatalogItem) {
     const rawName = (entry.name || entry.trigger.replace(/^[/\$]+/, '')).trim();
     if (!rawName) return;
-    addChipUnique({
+    const status = addChipUnique({
       id: `skill::${rawName}`,
       kind: 'skill',
       label: rawName,
       value: rawName,
     });
+    if (status === 'limit') return;
     if (activeTrigger) {
       const next = replaceRange(prompt, activeTrigger.start, activeTrigger.end, '');
       syncPromptAndCaret(next.text, next.caret);
@@ -1394,10 +1461,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       };
 
       if (entry.action === 'draft-clear') {
-        syncPromptAndCaret('', 0);
-        onChangeChips([]);
-        onChangeAttachments([]);
-        setCompactLongText(false);
+        const hasRichDraft = attachmentsRef.current.length > 0 || chipsRef.current.length > 0 || prompt.trim().length > 60;
+        const doClear = () => {
+          syncPromptAndCaret('', 0);
+          onChangeChips([]);
+          onChangeAttachments([]);
+          setCompactLongText(false);
+          onNotice('已清空当前草稿、引用与附件');
+        };
+        if (hasRichDraft && !draftClearConfirm.armed) {
+          draftClearConfirm.arm();
+          onNotice('当前草稿包含附件或引用，再次选择 /draft-clear 确认清空（4 秒内有效）');
+          return;
+        }
+        draftClearConfirm.disarm();
+        doClear();
       } else if (entry.action === 'diff') {
         stripTrigger(fromQuickPicker);
         onOpenDiff();
@@ -1408,12 +1486,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         stripTrigger(fromQuickPicker);
         openModelPickerInternal();
       } else if (entry.action === 'fork') {
+        if (!onForkSession) {
+          onNotice('当前视图暂不支持分叉会话');
+          return;
+        }
         stripTrigger(fromQuickPicker);
-        void onForkSession?.();
+        void Promise.resolve(onForkSession()).catch((err) => {
+          onError(formatUiError(err, '分叉会话失败'));
+        });
       } else if (entry.action === 'compact') {
+        if (!onResetContext) {
+          onNotice('当前会话暂不支持压缩上下文');
+          return;
+        }
         stripTrigger(fromQuickPicker);
         armContextConfirm('compact');
       } else if (entry.action === 'clear') {
+        if (!onResetContext) {
+          onNotice('当前会话暂不支持重置上下文');
+          return;
+        }
         stripTrigger(fromQuickPicker);
         armContextConfirm('clear');
       }
@@ -1426,13 +1518,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   function applyAtMention(item: AtMentionItem) {
     if (!atToken) return;
-    addChipUnique({
+    const status = addChipUnique({
       id: `chip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       kind: item.kind,
       label: item.label,
       value: item.value,
       ...(item.snippet ? { snippet: item.snippet } : {}),
     });
+    if (status === 'limit') return;
     const next = replaceRange(prompt, atToken.start, atToken.end, '');
     syncPromptAndCaret(next.text, next.caret);
   }
@@ -1440,9 +1533,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   async function addFilesToComposer(files: File[]) {
     if (files.length === 0) return;
     onError(null);
-    const remainingSlots = Math.max(0, 8 - attachments.length);
+    const currentAttachments = attachmentsRef.current;
+    const remainingSlots = Math.max(0, 8 - currentAttachments.length);
     if (remainingSlots === 0) {
-      onError('最多可添加 8 个附件，请先移除部分附件后再添加');
+      onError('最多可添加 8 个附件（当前已满 8/8），请先移除部分附件后再添加');
       return;
     }
     const errors: string[] = [];
@@ -1451,8 +1545,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
     const added: ComposerAttachment[] = [];
     for (const f of files.slice(0, remainingSlots)) {
+      if (f.size === 0) {
+        errors.push(`文件 ${f.name || '（未命名）'} 为空文件（0 B），已跳过`);
+        continue;
+      }
       if (f.size > 10 * 1024 * 1024) {
-        errors.push(`文件 ${f.name} 超过 10MB 限制`);
+        errors.push(`文件 ${f.name}（${formatShortBytes(f.size)}）超过单文件 10 MB 限制`);
         continue;
       }
       try {
@@ -1462,10 +1560,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       }
     }
     if (added.length > 0) {
-      const nextList = [...attachments, ...added].slice(0, 8);
+      const latest = attachmentsRef.current;
+      const nextList = [...latest, ...added].slice(0, 8);
+      attachmentsRef.current = nextList;
       onChangeAttachments(nextList);
       if (willExceedIdbDraftLimit(nextList)) {
-        onNotice('当前附件总大小超过 25MB，刷新页面后草稿附件可能无法保留，请及时发送');
+        onNotice('当前附件编码后超过浏览器本地草稿上限（约 18.5 MB 原始文件），刷新页面后附件无法保留，请及时发送');
       }
     }
     if (errors.length > 0) {
@@ -1499,6 +1599,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       void addFilesToComposer(pastedFiles);
       if (isGlobalPaste) {
         textareaRef.current?.focus();
+        if (plainText && plainText.trim()) {
+          onNotice(`已粘贴 ${pastedFiles.length} 个文件（剪贴板伴随的纯文本已跳过）`);
+        }
       }
       return !plainText || isGlobalPaste;
     }
@@ -1506,16 +1609,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const plainText = dataTransfer.getData('text/plain') ?? '';
     if (!plainText) return false;
 
+    const pastePlainKey = formatShortcutForOs('⌘⇧V');
     if (shouldConvertPasteToAttachment(plainText)) {
       if (!forceInline) {
-        if (attachments.length >= 8) {
-          onError('已达 8 个附件上限，无法将超长文本转为附件（请先移除附件，或按 ⌘⇧V 以纯文本粘贴）');
+        if (attachmentsRef.current.length >= 8) {
+          onError(
+            isMobileTouch
+              ? '已达 8 个附件上限，无法将超长文本转为附件，请先移除部分附件'
+              : `已达 8 个附件上限，无法将超长文本转为附件（请先移除附件，或按 ${pastePlainKey} 以纯文本粘贴）`,
+          );
           return true;
         }
         const att = textToAttachment(plainText);
-        const nextList = [...attachments, att].slice(0, 8);
+        const nextList = [...attachmentsRef.current, att].slice(0, 8);
+        attachmentsRef.current = nextList;
         onChangeAttachments(nextList);
-        onNotice(`超长文本（${formatShortBytes(att.size)} ≥ 32 KiB）已自动转为附件 ${att.name}（按 ⌘⇧V 可按纯文本粘贴）`);
+        onNotice(
+          isMobileTouch
+            ? `超长文本（${formatShortBytes(att.size)} ≥ 32 KiB）已自动转为附件 ${att.name}`
+            : `超长文本（${formatShortBytes(att.size)} ≥ 32 KiB）已自动转为附件 ${att.name}（按 ${pastePlainKey} 可按纯文本粘贴）`,
+        );
         if (isGlobalPaste) {
           textareaRef.current?.focus();
         }
@@ -1525,9 +1638,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
 
     if (isGlobalPaste) {
-      const start = textareaRef.current?.selectionStart ?? prompt.length;
+      const curPrompt = promptRef.current;
+      const start = textareaRef.current?.selectionStart ?? curPrompt.length;
       const end = textareaRef.current?.selectionEnd ?? start;
-      const next = replaceRange(prompt, start, end, plainText);
+      const next = replaceRange(curPrompt, start, end, plainText);
       setHistoryIdx(null);
       syncPromptAndCaret(next.text, next.caret);
       return true;
@@ -1553,7 +1667,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       onChangeEffort(nextEffort);
     }
     const label = EFFORT_LABELS[nextEffort] ?? nextEffort;
-    onNotice(`推理强度已切换：${label} (⌘⇧E)`);
+    onNotice(
+      isMobileTouch
+        ? `推理强度已切换：${label}`
+        : `推理强度已切换：${label} (${formatShortcutForOs('⌘⇧E')})`,
+    );
   }
 
   function cyclePermissionInternal() {
@@ -1561,8 +1679,27 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const curIdx = supportedPermModes.indexOf(currentPerm);
     const nextPerm = supportedPermModes[(curIdx + 1) % supportedPermModes.length]!;
     onChangePerm(nextPerm);
-    onNotice(`权限档位已切换：${PERM_LABELS[nextPerm] ?? nextPerm} (⌘⇧A)`);
+    onNotice(
+      isMobileTouch
+        ? `权限档位已切换：${PERM_LABELS[nextPerm] ?? nextPerm}`
+        : `权限档位已切换：${PERM_LABELS[nextPerm] ?? nextPerm} (${formatShortcutForOs('⌘⇧A')})`,
+    );
   }
+
+  const imperativeHandlersRef = useRef({
+    processClipboardData,
+    addFilesToComposer,
+    openModelPickerInternal,
+    cycleEffortInternal,
+    cyclePermissionInternal,
+  });
+  imperativeHandlersRef.current = {
+    processClipboardData,
+    addFilesToComposer,
+    openModelPickerInternal,
+    cycleEffortInternal,
+    cyclePermissionInternal,
+  };
 
   useImperativeHandle(
     ref,
@@ -1571,37 +1708,25 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         textareaRef.current?.focus();
       },
       ingestPaste(dataTransfer: DataTransfer | null) {
-        processClipboardData(dataTransfer, true);
+        imperativeHandlersRef.current.processClipboardData(dataTransfer, true);
       },
       ingestFiles(files: File[]) {
         if (files.length > 0) {
-          void addFilesToComposer(files);
+          void imperativeHandlersRef.current.addFilesToComposer(files);
           textareaRef.current?.focus();
         }
       },
       openModelPicker() {
-        openModelPickerInternal();
+        imperativeHandlersRef.current.openModelPickerInternal();
       },
       cycleEffort() {
-        cycleEffortInternal();
+        imperativeHandlersRef.current.cycleEffortInternal();
       },
       cyclePermission() {
-        cyclePermissionInternal();
+        imperativeHandlersRef.current.cyclePermissionInternal();
       },
     }),
-    [
-      prompt,
-      onChangeAttachments,
-      onNotice,
-      onError,
-      supportedEfforts,
-      effectiveEffort,
-      pendingCrossHarness,
-      onChangeEffort,
-      supportedPermModes,
-      currentPerm,
-      onChangePerm,
-    ],
+    [],
   );
 
   function hasDraggedFiles(dt: DataTransfer | null): boolean {
@@ -1612,6 +1737,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   function handleDragEnter(e: DragEvent<HTMLDivElement>) {
     if (!hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = attachmentsRef.current.length >= 8 ? 'none' : 'copy';
+    }
     dragDepthRef.current += 1;
     setDragOver(true);
   }
@@ -1619,6 +1747,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   function handleDragOver(e: DragEvent<HTMLDivElement>) {
     if (!hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = attachmentsRef.current.length >= 8 ? 'none' : 'copy';
+    }
     if (!dragOver) setDragOver(true);
   }
 
@@ -1723,6 +1854,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   function stopVoiceDictation() {
     if (!speechRecRef.current) return;
+    userStoppedVoiceRef.current = true;
     try {
       speechRecRef.current.stop();
     } catch {
@@ -1803,20 +1935,30 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         onError(errMap[code ?? ''] ?? `语音听写中断：${code || '未知错误'}`);
       };
       rec.onend = () => {
+        const endedUnexpectedly = !userStoppedVoiceRef.current && speechRecRef.current === rec;
+        userStoppedVoiceRef.current = false;
         setIsDictating(false);
         setInterimVoiceText('');
         speechRecRef.current = null;
+        if (endedUnexpectedly) {
+          onNotice('语音听写已自动结束，如需继续请再次点击录音');
+        }
       };
+      userStoppedVoiceRef.current = false;
       speechRecRef.current = rec;
       rec.start();
       setIsDictating(true);
       setInterimVoiceText('');
-      onNotice(isMobileTouch ? '语音听写已开启，点击「录音中」按钮即可停止' : '语音听写已开启（再次点击或按 ⌘⇧D 停止）');
-    } catch {
+      onNotice(
+        isMobileTouch
+          ? '语音听写已开启，点击「录音中」按钮即可停止'
+          : `语音听写已开启（再次点击或按 ${formatShortcutForOs('⌘⇧D')} 停止）`,
+      );
+    } catch (err) {
       setIsDictating(false);
       setInterimVoiceText('');
       speechRecRef.current = null;
-      onError('无法启动语音听写，请检查麦克风权限或浏览器兼容性');
+      onError(formatUiError(err, '无法启动语音听写，请检查麦克风权限或浏览器兼容性'));
     }
   }
 
@@ -1964,6 +2106,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           setPendingEffort('');
         }
       }
+    } catch (err) {
+      onError(formatUiError(err, '发送失败，请检查网络连接后重试'));
     } finally {
       submitLockRef.current = false;
       setLocalSubmittingMode(null);
@@ -2034,6 +2178,24 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       setDismissedTriggerKey(triggerKey);
       if (atToken) setRemoteFileHits(null);
       return;
+    }
+
+    // 3a-empty. Prevent accidental Enter submission on an unmatched `/` command typo
+    if (
+      activeTrigger?.trigger === '/' &&
+      slashMatches.length === 0 &&
+      e.key === 'Enter' &&
+      !e.shiftKey &&
+      !mod
+    ) {
+      const warnKey = `${activeTrigger.trigger}:${activeTrigger.query}`;
+      if (unmatchedEnterWarnKey !== warnKey) {
+        e.preventDefault();
+        setUnmatchedEnterWarnKey(warnKey);
+        onNotice(`未匹配到「/${activeTrigger.query}」命令；按 Esc 关闭补全，或再按一次回车直接作为普通消息发送`);
+        return;
+      }
+      setUnmatchedEnterWarnKey(null);
     }
 
     // 3a. Popover navigation: `/` Slash & Skills
@@ -2611,7 +2773,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         >
           <div className="cc-popover-head v3-popover-head-bar">
             <span>
-              @ 引用目录、文件与会话 ({atItems.length})
+              @ 引用目录、文件与会话 ({atItems.length}) · 已选 {chips.length}/12
               {!isMobileTouch && ' · Enter / Tab 插入 Chip'}
             </span>
             {searchingFiles && (
@@ -2620,6 +2782,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               </span>
             )}
           </div>
+          {fileSearchError && (
+            <div className="cc-popover-empty" role="alert" style={{ color: 'var(--amber)', padding: '6px 10px' }}>
+              <span>{fileSearchError}（当前仅展示已缓存目录与会话）</span>
+            </div>
+          )}
           {atItems.length === 0 ? (
             <div className="cc-popover-empty">
               <span>
@@ -2819,20 +2986,36 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           </button>
         </div>
       )}
-      {((effectiveBusy && busyLabel) || feedbackNotice) && (
+      {effectiveBusy && busyLabel && (
         <div
-          className={`cc-composer-feedback-strip ${effectiveBusy && busyLabel ? 'is-busy' : 'is-notice'}`}
+          className="cc-composer-feedback-strip is-busy"
           role="status"
           aria-live="polite"
         >
           <span className="cc-composer-feedback-body">
-            {effectiveBusy && busyLabel ? (
-              <span className="v3-spinner" style={{ width: 12, height: 12, flexShrink: 0 }} aria-hidden="true" />
-            ) : (
-              <CheckIcon size={12} style={{ flexShrink: 0 }} />
-            )}
-            <span>{effectiveBusy && busyLabel ? busyLabel : feedbackNotice}</span>
+            <span className="v3-spinner" style={{ width: 12, height: 12, flexShrink: 0 }} aria-hidden="true" />
+            <span>{busyLabel}</span>
           </span>
+        </div>
+      )}
+      {feedbackNotice && (
+        <div
+          className="cc-composer-feedback-strip is-notice"
+          role="status"
+          aria-live="polite"
+        >
+          <span className="cc-composer-feedback-body">
+            <CheckIcon size={12} style={{ flexShrink: 0 }} />
+            <span>{feedbackNotice}</span>
+          </span>
+          <button
+            type="button"
+            className="cc-composer-feedback-close"
+            aria-label="关闭提示"
+            onClick={() => onNotice(null)}
+          >
+            <CloseIcon size={12} />
+          </button>
         </div>
       )}
       {/* Codex-style Docked Interactive Question Card (replaces generic Allow/Deny strip for user_question) */}
@@ -2936,12 +3119,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   type="button"
                   size="sm"
                   variant="danger"
-                  disabled={approvalBusyId === firstAp.id}
+                  loading={approvalBusyId === `${firstAp.id}:deny`}
+                  loadingLabel="拒绝中…"
+                  disabled={approvalBusyId !== null}
                   onClick={async () => {
-                    setApprovalBusyId(firstAp.id);
+                    setApprovalBusyId(`${firstAp.id}:deny`);
                     try {
                       await onDecideApproval(firstAp.id, 'deny');
                       setApprovalExpanded(false);
+                    } catch (err) {
+                      onError(formatUiError(err, '拒绝审批失败，请重试'));
                     } finally {
                       setApprovalBusyId(null);
                     }
@@ -2965,12 +3152,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     type="button"
                     size="sm"
                     variant="primary"
-                    disabled={approvalBusyId === firstAp.id}
+                    loading={approvalBusyId === `${firstAp.id}:allow`}
+                    loadingLabel="允许中…"
+                    disabled={approvalBusyId !== null}
                     onClick={async () => {
-                      setApprovalBusyId(firstAp.id);
+                      setApprovalBusyId(`${firstAp.id}:allow`);
                       try {
                         await onDecideApproval(firstAp.id, 'allow_once');
                         setApprovalExpanded(false);
+                      } catch (err) {
+                        onError(formatUiError(err, '允许审批失败，请重试'));
                       } finally {
                         setApprovalBusyId(null);
                       }
@@ -3028,9 +3219,38 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               <button
                 type="button"
                 className="cc-mini-btn v3-error-primary-btn"
-                disabled={busy}
+                disabled={busy || crossSwitchBusy !== null}
                 onClick={async () => {
-                  await onImmediateResumeHarness(
+                  setCrossSwitchBusy('resume');
+                  try {
+                    await onImmediateResumeHarness(
+                      pendingHarness,
+                      pendingModel || resolvedModelCatalog.defaultModel,
+                      pendingEffort || resolvedModelCatalog.defaultEffort,
+                      pendingChannelId ?? null,
+                    );
+                    setPendingHarness(null);
+                    setPendingChannelId(undefined);
+                    setPendingModel('');
+                    setPendingEffort('');
+                  } catch (err) {
+                    onError(formatUiError(err, '跨引擎断点续跑切换失败'));
+                  } finally {
+                    setCrossSwitchBusy(null);
+                  }
+                }}
+              >
+                {crossSwitchBusy === 'resume' ? '切换续跑中…' : '中断并从断点继续执行'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="cc-mini-btn"
+              disabled={busy || crossSwitchBusy !== null}
+              onClick={async () => {
+                setCrossSwitchBusy('standby');
+                try {
+                  await onImmediateSwitchHarness(
                     pendingHarness,
                     pendingModel || resolvedModelCatalog.defaultModel,
                     pendingEffort || resolvedModelCatalog.defaultEffort,
@@ -3040,33 +3260,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   setPendingChannelId(undefined);
                   setPendingModel('');
                   setPendingEffort('');
-                }}
-              >
-                中断并从断点继续执行
-              </button>
-            )}
-            <button
-              type="button"
-              className="cc-mini-btn"
-              disabled={busy}
-              onClick={async () => {
-                await onImmediateSwitchHarness(
-                  pendingHarness,
-                  pendingModel || resolvedModelCatalog.defaultModel,
-                  pendingEffort || resolvedModelCatalog.defaultEffort,
-                  pendingChannelId ?? null,
-                );
-                setPendingHarness(null);
-                setPendingChannelId(undefined);
-                setPendingModel('');
-                setPendingEffort('');
+                } catch (err) {
+                  onError(formatUiError(err, '跨引擎切换待命失败'));
+                } finally {
+                  setCrossSwitchBusy(null);
+                }
               }}
             >
-              中断并进入待命
+              {crossSwitchBusy === 'standby' ? '切换中…' : '中断并进入待命'}
             </button>
             <button
               type="button"
               className="cc-mini-btn"
+              disabled={busy || crossSwitchBusy !== null}
               onClick={() => {
                 setPendingHarness(null);
                 setPendingChannelId(undefined);
@@ -3093,19 +3299,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               type="button"
               size="sm"
               variant="primary"
+              loading={effectiveBusy}
+              loadingLabel="处理中…"
               disabled={effectiveBusy}
-              onClick={() => {
+              onClick={async () => {
                 const act = pendingContextConfirm;
-                clearContextConfirm();
-                void onResetContext?.(act);
+                try {
+                  await onResetContext?.(act);
+                  clearContextConfirm();
+                } catch (err) {
+                  onError(formatUiError(err, act === 'compact' ? '压缩上下文失败' : '清空上下文失败'));
+                }
                 textareaRef.current?.focus();
               }}
             >
-              {effectiveBusy
-                ? '处理中…'
-                : pendingContextConfirm === 'compact'
-                  ? '确认压缩'
-                  : '确认清空'}
+              {pendingContextConfirm === 'compact' ? '确认压缩' : '确认清空'}
             </Button>
             <Button
               type="button"
@@ -3117,7 +3325,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 textareaRef.current?.focus();
               }}
             >
-              取消 (Esc)
+              {isMobileTouch ? '取消' : '取消 (Esc)'}
             </Button>
           </div>
         </div>
@@ -3128,7 +3336,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         <div className="v3-stash-pill">
           <span className="v3-stash-label" style={{ minWidth: 0, flex: '1 1 160px' }}>
             <ArchiveIcon size={12} style={{ flexShrink: 0 }} />
-            <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            <span
+              style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+              title={stashes[0]!.prompt.trim() || '（仅引用 Chips）'}
+            >
               已暂存 {stashes.length} 条草稿（最新：
               {stashes[0]!.prompt.trim()
                 ? `${stashes[0]!.prompt.trim().slice(0, 38)}${stashes[0]!.prompt.trim().length > 38 ? '…' : ''}`
@@ -3138,20 +3349,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           </span>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button type="button" className="cc-mini-btn" onClick={toggleDraftStash}>
-              {isMobileTouch ? '恢复最新' : '恢复最新 (⌘S)'}
+              {isMobileTouch ? '恢复最新' : `恢复最新 (${formatShortcutForOs('⌘S')})`}
             </button>
-            {stashes.length > 1 && (
-              <button
-                type="button"
-                className="cc-mini-btn"
-                onClick={() => {
-                  if (stashUseSheet) setOverflowOpen(false);
-                  setStashMenuOpen((v) => !v);
-                }}
-              >
-                全部 ({stashes.length})
-              </button>
-            )}
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={() => {
+                if (stashUseSheet) setOverflowOpen(false);
+                setStashMenuOpen((v) => !v);
+              }}
+            >
+              {stashes.length > 1 ? `全部 (${stashes.length})` : '查看全文'}
+            </button>
             <button
               type="button"
               className={`cc-mini-btn ${clearStashConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
@@ -3172,6 +3381,24 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
       {/* Unified Seamless Floating Composer Pod */}
       <div className={`cc-composer-pod ${shellMode ? 'is-shell-mode' : ''} ${hidePodForMobileQuestion ? 'is-question-collapsed' : ''}`}>
+      {dragOver && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            padding: '6px 12px',
+            fontSize: 12,
+            fontWeight: 600,
+            color: attachments.length >= 8 ? 'var(--red)' : 'var(--accent, var(--ink))',
+            textAlign: 'center',
+            borderBottom: '1px dashed var(--line)',
+          }}
+        >
+          {attachments.length >= 8
+            ? '附件已满 8/8，请先移除部分附件后再拖入'
+            : `释放以添加附件（剩余 ${8 - attachments.length} 个槽位 · 单文件 ≤ 10 MB）`}
+        </div>
+      )}
       {completionPopoversNode}
       {/* Codex Desktop-style Leading `!` Shell Command Banner */}
       {shellMode && (
@@ -3298,14 +3525,27 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             return (
               <div key={att.id} className="cc-att-chip">
                 {att.previewUrl ? (
-                  <button
-                    type="button"
-                    className="cc-att-thumb-btn"
-                    onClick={() => onZoomImage(att.previewUrl!, att.name)}
-                    title={`点击预览：${att.name}`}
-                  >
-                    <img src={att.previewUrl} alt={att.name} className="cc-att-thumb" />
-                  </button>
+                  brokenAttThumbIds[att.id] ? (
+                    <span className="cc-att-thumb-btn" title={`图片预览不可用：${att.name}`}>
+                      <PaperclipIcon size={13} />
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="cc-att-thumb-btn"
+                      onClick={() => onZoomImage(att.previewUrl!, att.name)}
+                      title={`点击预览：${att.name}`}
+                    >
+                      <img
+                        src={att.previewUrl}
+                        alt={att.name}
+                        className="cc-att-thumb"
+                        onError={() =>
+                          setBrokenAttThumbIds((prev) => ({ ...prev, [att.id]: true }))
+                        }
+                      />
+                    </button>
+                  )
                 ) : canPreviewText ? (
                   <button
                     type="button"
@@ -3315,12 +3555,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       const decoded = decodeBase64Utf8(att.dataBase64);
                       setTextPreview({
                         name: att.name,
-                        content: decoded,
-                        onInsertInline: () => {
-                          onChangeAttachments((prev) => prev.filter((x) => x.id !== att.id));
-                          const next = prompt ? `${prompt}\n${decoded}` : decoded;
-                          syncPromptAndCaret(next, next.length);
-                        },
+                        content: decoded || (att.size > 0 ? '（文本解码失败，可能包含非 UTF-8 字节）' : '（空文本）'),
+                        onInsertInline:
+                          decoded.length > 0
+                            ? () => {
+                                if (decoded.length > 32 * 1024) {
+                                  onNotice('已将大段文本内容插回输入框（内容较长，建议以附件形式发送）');
+                                }
+                                onChangeAttachments((prev) => prev.filter((x) => x.id !== att.id));
+                                const next = prompt ? `${prompt}\n${decoded}` : decoded;
+                                syncPromptAndCaret(next, next.length);
+                              }
+                            : undefined,
                       });
                     }}
                   >
@@ -3337,7 +3583,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       <span className="mono cc-att-name" title={att.name}>
                         {att.name}
                       </span>
-                      <span className="mono cc-att-size">{formatShortBytes(att.size)}</span>
+                      <span className="mono cc-att-size">
+                        {formatShortBytes(att.size)} · 仅发送
+                      </span>
                     </div>
                   </>
                 )}
@@ -3346,12 +3594,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     <span className="mono cc-att-name" title={att.name}>
                       {att.name}
                     </span>
-                    <span className="mono cc-att-size">{formatShortBytes(att.size)}</span>
+                    <span className="mono cc-att-size">
+                      {brokenAttThumbIds[att.id] ? '预览不可用' : formatShortBytes(att.size)}
+                    </span>
                   </div>
                 )}
                 <button
                   type="button"
                   className="cc-att-remove"
+                  data-tip={`移除 ${att.name}`}
                   aria-label={`移除 ${att.name}`}
                   onClick={() => {
                     onChangeAttachments((prev) => prev.filter((x) => x.id !== att.id));
@@ -3438,7 +3689,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         onChange={(e) => {
           setHistoryIdx(null);
           setDismissedTriggerKey(null);
-          if (feedbackError) {
+          setUnmatchedEnterWarnKey(null);
+          if (feedbackError && /请先输入|不能为空/.test(feedbackError)) {
             onError(null);
           }
           onChangePrompt(e.target.value);
@@ -3802,19 +4054,48 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   <button
                     type="button"
                     className={`v5-composer-icon-cta danger ${showStopOnly || isWaitingApproval ? 'round' : ''} ${interruptConfirm.armed ? 'is-armed' : ''}`}
-                    disabled={effectiveBusy}
-                    aria-label={interruptConfirm.armed ? '确认中断当前运行' : '中断当前运行'}
-                    data-tip={interruptConfirm.armed ? '再次点击确认中断' : isWaitingApproval ? '中断等待审批的会话' : '中断运行'}
+                    disabled={interrupting}
+                    aria-busy={interrupting ? 'true' : undefined}
+                    aria-label={
+                      interrupting
+                        ? '正在中断运行'
+                        : interruptConfirm.armed
+                          ? '确认中断当前运行'
+                          : '中断当前运行'
+                    }
+                    data-tip={
+                      interrupting
+                        ? '正在中断运行…'
+                        : interruptConfirm.armed
+                          ? '再次点击确认中断'
+                          : isWaitingApproval
+                            ? '中断等待审批的会话'
+                            : '中断运行'
+                    }
                     onClick={() => {
+                      const runStop = async () => {
+                        setInterrupting(true);
+                        try {
+                          await onInterrupt();
+                        } catch (err) {
+                          onError(formatUiError(err, '中断任务失败，请检查网络或宿主机状态'));
+                        } finally {
+                          setInterrupting(false);
+                        }
+                      };
                       if (!isFinePointerDevice()) {
-                        interruptConfirm.trigger(() => onInterrupt());
+                        interruptConfirm.trigger(runStop);
                       } else {
-                        void onInterrupt();
+                        void runStop();
                       }
                     }}
                   >
-                    <StopSquareIcon size={12} />
-                    {interruptConfirm.armed && <span className="v5-arm-micro">确认?</span>}
+                    {interrupting ? (
+                      <span className="v3-spinner v5-cta-spinner" aria-hidden="true" />
+                    ) : (
+                      <StopSquareIcon size={12} />
+                    )}
+                    {interruptConfirm.armed && !interrupting && <span className="v5-arm-micro">确认?</span>}
                   </button>
                   {isRunning && !showStopOnly && (
                     <>
@@ -3905,14 +4186,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     onPointerDown={handleSubmitCtaPointerDown}
                     onClick={() => void dispatchSubmit('auto', true)}
                     aria-label="后台创建并继续新建"
-                    data-tip="后台启动会话（保持当前新建面板，便于连续并发派发）"
-                    data-kbd="⌘⏎"
+                    data-tip={
+                      effectiveBusy
+                        ? '正在发送…'
+                        : !canCreateNew
+                          ? '暂无已配对宿主机，请先在设置中配对'
+                          : !hasDraftContent
+                            ? '请先输入任务描述后再后台启动'
+                            : '后台启动会话（保持当前新建面板，便于连续并发派发）'
+                    }
+                    data-kbd={formatShortcutForOs('⌘⏎')}
                   >
                     {bgSubmitting && (
                       <span className="v3-spinner v5-cta-spinner" aria-hidden="true" />
                     )}
                     <span>后台</span>
-                    <span className="v3-kbd">⌘⏎</span>
+                    <span className="v3-kbd">{formatShortcutForOs('⌘⏎')}</span>
                   </button>
                 )}
                 <button
@@ -4232,7 +4521,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       <button
                         type="button"
                         className="v4-rail-icon-btn"
-                        aria-label="压缩上下文"
+                        disabled={busy}
+                        aria-label={busy ? '任务运行中不可压缩上下文' : '压缩上下文'}
+                        title={busy ? '任务运行中不可压缩上下文' : '压缩上下文 (/compact)'}
                         onClick={() => {
                           setOverflowOpen(false);
                           armContextConfirm('compact');
@@ -4423,16 +4714,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     </button>
                     <button
                       type="button"
-                      className="v3-stash-slot-del"
-                      aria-label="删除该暂存草稿"
-                      title="删除此条暂存"
-                      onClick={() => {
-                        const next = deleteThreadStashById(threadKey, entry.id);
-                        setStashes(next);
-                        if (next.length === 0) setStashMenuOpen(false);
-                      }}
+                      className={`v3-stash-slot-del${stashDeleteConfirm.armedKey === entry.id ? ' v3-inline-confirm-danger' : ''}`}
+                      aria-label={stashDeleteConfirm.armedKey === entry.id ? '再次点击确认删除暂存' : '删除该暂存草稿'}
+                      title={stashDeleteConfirm.armedKey === entry.id ? '再次点击确认删除' : '删除此条暂存'}
+                      onClick={() =>
+                        stashDeleteConfirm.trigger(entry.id, () => {
+                          const next = deleteThreadStashById(threadKey, entry.id);
+                          setStashes(next);
+                          if (next.length === 0) setStashMenuOpen(false);
+                        })
+                      }
                     >
-                      <CloseIcon size={13} />
+                      {stashDeleteConfirm.armedKey === entry.id ? (
+                        <span style={{ fontSize: 10.5 }}>确认?</span>
+                      ) : (
+                        <CloseIcon size={13} />
+                      )}
                     </button>
                   </div>
                 ))}
@@ -4503,13 +4800,41 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 </div>
               </div>
 
-              <input
-                className="cc-input cc-quick-picker-search"
-                value={quickPickerQuery}
-                onChange={(e) => setQuickPickerQuery(e.target.value)}
-                placeholder={quickPickerMode === 'skill' ? '搜索技能名称或用途…' : '搜索内置功能、指令或技能…'}
-                aria-label="搜索内置功能或技能"
-              />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <input
+                  className="cc-input cc-quick-picker-search"
+                  style={{ flex: 1, minWidth: 0 }}
+                  value={quickPickerQuery}
+                  onChange={(e) => setQuickPickerQuery(e.target.value)}
+                  placeholder={quickPickerMode === 'skill' ? '搜索技能名称或用途…' : '搜索内置功能、指令或技能…'}
+                  aria-label="搜索内置功能或技能"
+                />
+                {quickPickerQuery && (
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    aria-label="清空搜索"
+                    onClick={() => setQuickPickerQuery('')}
+                  >
+                    <CloseIcon size={12} />
+                  </button>
+                )}
+              </div>
+
+              {(quickPickerFeedback || skillsError) && (
+                <div
+                  role={quickPickerFeedback?.tone === 'err' || skillsError ? 'alert' : 'status'}
+                  style={{
+                    fontSize: 11.5,
+                    padding: '4px 10px',
+                    borderRadius: 6,
+                    color: quickPickerFeedback?.tone === 'err' || skillsError ? 'var(--red)' : 'var(--green)',
+                    background: 'var(--well)',
+                  }}
+                >
+                  {quickPickerFeedback?.text || skillsError}
+                </div>
+              )}
 
               <div className="cc-quick-picker-list" role="listbox">
                 {(() => {
@@ -4523,7 +4848,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         it.description.toLowerCase().includes(q),
                     );
                     if (items.length === 0) {
-                      return <div className="cc-popover-empty">未找到匹配的内置功能或命令</div>;
+                      return (
+                        <div className="cc-popover-empty" style={{ display: 'grid', gap: 8, justifyItems: 'center' }}>
+                          <span>未找到匹配的内置功能或命令</span>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            {quickPickerQuery && (
+                              <button type="button" className="cc-mini-btn" onClick={() => setQuickPickerQuery('')}>
+                                清空搜索
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="cc-mini-btn"
+                              disabled={skillsRefreshing}
+                              onClick={() => void handleRefreshSkills()}
+                            >
+                              {skillsRefreshing ? '扫描中…' : '重新扫描 Skills'}
+                            </button>
+                          </div>
+                        </div>
+                      );
                     }
                     return items.map((item, idx) => {
                       const prevSource = idx > 0 ? items[idx - 1]?.source : null;

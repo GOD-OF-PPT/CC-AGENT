@@ -76,14 +76,21 @@ export function recordPromptHistory(entry: {
 
 /**
  * Returns chronological prompt history entries (oldest first, newest last).
- * Prefers entries for `threadKey`; falls back to global history if the thread has none.
+ * Prefers entries for `threadKey`; falls back to global history (stripping repo-specific
+ * file/diff chips from foreign threads so they never silently leak into another repo).
  */
 export function getHistoryForThread(
   threadKey: string,
   allEntries: PromptHistoryEntry[] = loadPromptHistory(),
 ): PromptHistoryEntry[] {
   const threadSpecific = allEntries.filter((e) => e.threadKey === threadKey);
-  return threadSpecific.length > 0 ? threadSpecific : allEntries;
+  if (threadSpecific.length > 0) return threadSpecific;
+  return allEntries
+    .map((e) => ({
+      ...e,
+      chips: e.chips.filter((c) => c.kind !== 'file' && c.kind !== 'diff_comments'),
+    }))
+    .filter((e) => e.prompt.trim().length > 0 || e.chips.length > 0);
 }
 
 export function stepHistoryIndex(

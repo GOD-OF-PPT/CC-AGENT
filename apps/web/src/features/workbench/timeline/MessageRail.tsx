@@ -124,6 +124,7 @@ export function MessageRail({
             type="button"
             className={`v3-msg-rail-tick ${isLit ? 'active' : ''}`}
             aria-label={ariaLabel}
+            aria-current={activeId === item.id ? 'location' : undefined}
             onPointerEnter={(e) => {
               if (e.pointerType === 'mouse') showPreview(item, e.currentTarget);
             }}
@@ -164,14 +165,22 @@ export function MessageRail({
             <span className="mono">#{hovered.item.index + 1}</span>
             {hovered.item.timeLabel && <span className="mono">{hovered.item.timeLabel}</span>}
           </div>
-          <div className="v3-rail-hover-user">
-            {cleanRailPreview(hovered.item.preview).slice(0, 96)}
-          </div>
-          {hovered.item.replyPreview && (
-            <div className="v3-rail-hover-reply">
-              {cleanRailPreview(hovered.item.replyPreview).slice(0, 96)}
-            </div>
-          )}
+          {(() => {
+            const userClean = cleanRailPreview(hovered.item.preview);
+            const replyClean = hovered.item.replyPreview ? cleanRailPreview(hovered.item.replyPreview) : '';
+            return (
+              <>
+                <div className="v3-rail-hover-user">
+                  {userClean.length > 96 ? `${userClean.slice(0, 96)}…` : userClean}
+                </div>
+                {replyClean && (
+                  <div className="v3-rail-hover-reply">
+                    {replyClean.length > 96 ? `${replyClean.slice(0, 96)}…` : replyClean}
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </div>
       )}
     </nav>

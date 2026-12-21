@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from 'react';
-import { copyTextToClipboard } from '../../lib/mobileTouch';
+import { useCopyFeedback } from '../../lib/shortcuts';
 
 interface MermaidGlobalApi {
   initialize: (config: Record<string, unknown>) => void;
@@ -31,13 +31,13 @@ function loadMermaidRuntime(): Promise<MermaidGlobalApi> {
         resolve(window.mermaid);
       } else {
         mermaidLoadPromise = null;
-        reject(new Error('Mermaid 运行时已加载但未暴露 window.mermaid'));
+        reject(new Error('Mermaid 渲染组件加载异常，请重试'));
       }
     };
     script.onerror = () => {
       mermaidLoadPromise = null;
       script.remove();
-      reject(new Error('加载 /vendor/mermaid.min.js 失败'));
+      reject(new Error('Mermaid 渲染脚本加载失败，请检查网络后重试'));
     };
     document.head.appendChild(script);
   });
@@ -62,8 +62,10 @@ export function MermaidBlock({
   const [mode, setMode] = useState<'diagram' | 'source'>('diagram');
   const [svg, setSvg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [rawError, setRawError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const [retrySeq, setRetrySeq] = useState(0);
+  const { state: copyState, copy } = useCopyFeedback(1600);
   const [isLight, setIsLight] = useState<boolean>(detectIsLightTheme);
 
   // Re-render Mermaid diagram when dark/light theme toggles
@@ -84,6 +86,7 @@ export function MermaidBlock({
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setRawError(null);
 
     const safePrefix = reactId.replace(/[^a-zA-Z0-9_-]/g, '');
     const diagramId = `cc-mmd-${safePrefix}-${++renderSeq}`;
@@ -101,12 +104,16 @@ export function MermaidBlock({
         if (!cancelled) {
           setSvg(rendered.svg);
           setError(null);
+          setRawError(null);
         }
       })
       .catch((err) => {
         if (!cancelled) {
           setSvg(null);
-          setError(err instanceof Error ? err.message : 'Mermaid 图表语法解析失败');
+          const msg = err instanceof Error ? err.message : '';
+          const isLoadFailure = /脚本加载失败|渲染组件加载异常|浏览器环境/.test(msg);
+          setError(isLoadFailure ? msg : 'Mermaid 图表语法解析失败，已自动回退为源码视图');
+          setRawError(msg && !isLoadFailure ? msg : null);
         }
         // Clean up any detached error container Mermaid may leave in body
         if (typeof document !== 'undefined') {
@@ -121,7 +128,16 @@ export function MermaidBlock({
     return () => {
       cancelled = true;
     };
-  }, [code, isLight, mode, reactId]);
+  }, [code, isLight, mode, reactId, retrySeq]);
+
+  const showingSource = mode === 'source' || Boolean(error);
+
+  const handleRetryRender = () => {
+    setError(null);
+    setRawError(null);
+    setMode('diagram');
+    setRetrySeq((n) => n + 1);
+  };
 
   return (
     <div className="cc-md-codewrap v3-mermaid-wrap">
@@ -129,9 +145,12 @@ export function MermaidBlock({
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 8px', minWidth: 0 }}>
           <span className="mono">mermaid</span>
           {error && <span className="v3-mermaid-err-pill">渲染失败 · 已回退源码</span>}
+          {!error && loading && svg && (
+            <span style={{ fontSize: 11, color: 'var(--dim)' }}>正在更新图表…</span>
+          )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-          {svg && mode === 'diagram' && onZoomImage && (
+          {svg && !showingSource && onZoomImage && (
             <button
               type="button"
               className="cc-md-copy"
@@ -143,36 +162,57 @@ export function MermaidBlock({
               放大
             </button>
           )}
+          {error ? (
+            <button
+              type="button"
+              className="cc-md-copy"
+              disabled={loading}
+              onClick={handleRetryRender}
+            >
+              {loading ? '重试中…' : '重试渲染'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="cc-md-copy"
+              onClick={() => setMode((m) => (m === 'diagram' ? 'source' : 'diagram'))}
+            >
+              {showingSource ? '图表' : '源码'}
+            </button>
+          )}
           <button
             type="button"
-            className="cc-md-copy"
-            onClick={() => setMode((m) => (m === 'diagram' ? 'source' : 'diagram'))}
-          >
-            {mode === 'diagram' ? '源码' : '图表'}
-          </button>
-          <button
-            type="button"
-            className="cc-md-copy"
-            onClick={async () => {
-              const ok = await copyTextToClipboard(code);
-              setCopyState(ok ? 'ok' : 'fail');
-              window.setTimeout(() => setCopyState('idle'), 1500);
-            }}
+            className={`cc-md-copy${copyState === 'ok' ? ' is-ok' : copyState === 'fail' ? ' is-fail' : ''}`}
+            onClick={() => void copy(code)}
           >
             {copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制'}
           </button>
         </div>
       </div>
 
-      {mode === 'source' || error ? (
+      {showingSource ? (
         <div className="v3-mermaid-fallback">
-          {error && <div className="v3-mermaid-err-msg mono">{error}</div>}
+          {error && (
+            <div className="v3-mermaid-err-msg" role="alert">
+              <span>{error}</span>
+              {rawError && (
+                <details style={{ marginTop: 4 }}>
+                  <summary style={{ cursor: 'pointer', fontSize: 11, color: 'var(--dim)' }}>
+                    查看语法错误详情
+                  </summary>
+                  <pre className="mono" style={{ margin: '4px 0 0', fontSize: 11, whiteSpace: 'pre-wrap' }}>
+                    {rawError}
+                  </pre>
+                </details>
+              )}
+            </div>
+          )}
           <pre className="cc-md-pre mono">
             <code>{code}</code>
           </pre>
         </div>
       ) : loading && !svg ? (
-        <div className="v3-mermaid-loading">
+        <div className="v3-mermaid-loading" role="status">
           <span className="v3-spinner" />
           <span>正在渲染 Mermaid 图表…</span>
         </div>
