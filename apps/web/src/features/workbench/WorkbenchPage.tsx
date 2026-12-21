@@ -79,6 +79,8 @@ import {
   type ExternalPreviewMessage,
   type ExternalSessionItem,
   type ExternalSessionPreviewResponse,
+  type GoalActionPayload,
+  type GoalConfigInput,
   type HostItem,
   type ModelChannelItem,
   type ProjectItem,
@@ -109,6 +111,11 @@ import {
   type ModelTpsSnapshot,
 } from '../../lib/modelTps';
 import { useLiveModelTps } from '../../lib/useLiveModelTps';
+import {
+  buildGoalConfigFromDraft,
+  DEFAULT_DRAFT_GOAL_STATE,
+  type DraftGoalState,
+} from './composer/GoalHudPanel';
 import { Composer, type ComposerAttachment, type ComposerHandle } from './Composer';
 import { ModelTpsBadge } from './composer/ModelTpsBadge';
 import { StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
@@ -205,40 +212,38 @@ function saveThreadPlanMode(threadKey: string, enabled: boolean): void {
   }
 }
 
-function loadThreadDraftGoal(threadKey: string): string {
+function loadThreadDraftGoalState(threadKey: string): DraftGoalState {
   try {
-    return localStorage.getItem(`${DRAFT_GOAL_STORAGE_PREFIX}${threadKey}`) ?? '';
-  } catch {
-    return '';
-  }
-}
-
-function saveThreadDraftGoal(threadKey: string, goal: string): void {
-  try {
-    const trimmed = goal.trim();
-    if (trimmed) {
-      localStorage.setItem(`${DRAFT_GOAL_STORAGE_PREFIX}${threadKey}`, trimmed);
-    } else {
-      localStorage.removeItem(`${DRAFT_GOAL_STORAGE_PREFIX}${threadKey}`);
+    const raw = localStorage.getItem(`${DRAFT_GOAL_STORAGE_PREFIX}v2:${threadKey}`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<DraftGoalState>;
+      return {
+        ...DEFAULT_DRAFT_GOAL_STATE,
+        ...parsed,
+        acceptanceCriteria: Array.isArray(parsed.acceptanceCriteria) ? parsed.acceptanceCriteria : [],
+      };
     }
+    const legacy = localStorage.getItem(`${DRAFT_GOAL_STORAGE_PREFIX}${threadKey}`) ?? '';
+    if (legacy.trim()) {
+      return {
+        ...DEFAULT_DRAFT_GOAL_STATE,
+        enabled: true,
+        objective: legacy.trim(),
+      };
+    }
+    return { ...DEFAULT_DRAFT_GOAL_STATE };
   } catch {
-    // ignore
+    return { ...DEFAULT_DRAFT_GOAL_STATE };
   }
 }
 
-function loadThreadDraftWatchdog(threadKey: string): boolean {
+function saveThreadDraftGoalState(threadKey: string, state: DraftGoalState): void {
   try {
-    return localStorage.getItem(`${DRAFT_WATCHDOG_STORAGE_PREFIX}${threadKey}`) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function saveThreadDraftWatchdog(threadKey: string, enabled: boolean): void {
-  try {
-    if (enabled) {
-      localStorage.setItem(`${DRAFT_WATCHDOG_STORAGE_PREFIX}${threadKey}`, '1');
+    if (state.enabled || state.objective.trim() || state.verifyCommand.trim() || state.acceptanceCriteria.length > 0) {
+      localStorage.setItem(`${DRAFT_GOAL_STORAGE_PREFIX}v2:${threadKey}`, JSON.stringify(state));
     } else {
+      localStorage.removeItem(`${DRAFT_GOAL_STORAGE_PREFIX}v2:${threadKey}`);
+      localStorage.removeItem(`${DRAFT_GOAL_STORAGE_PREFIX}${threadKey}`);
       localStorage.removeItem(`${DRAFT_WATCHDOG_STORAGE_PREFIX}${threadKey}`);
     }
   } catch {
@@ -633,9 +638,15 @@ export function WorkbenchPage({
   const [draftOwnerKey, setDraftOwnerKey] = useState<string | null>(null);
   const [attachmentsOwnerKey, setAttachmentsOwnerKey] = useState<string | null>(null);
   const [planMode, setPlanMode] = useState<boolean>(() => loadThreadPlanMode(threadDraftKey));
-  const [draftGoal, setDraftGoal] = useState<string>(() => loadThreadDraftGoal(threadDraftKey));
-  const [draftWatchdog, setDraftWatchdog] = useState<boolean>(() =>
-    loadThreadDraftWatchdog(threadDraftKey),
+  const [draftGoalState, setDraftGoalState] = useState<DraftGoalState>(() =>
+    loadThreadDraftGoalState(threadDraftKey),
+  );
+  const updateDraftGoalState = useCallback(
+    (next: DraftGoalState) => {
+      setDraftGoalState(next);
+      saveThreadDraftGoalState(threadDraftKey, next);
+    },
+    [threadDraftKey],
   );
 
   const prevDraftKeyRef = useRef<string | null>(null);
@@ -665,8 +676,7 @@ export function WorkbenchPage({
     setChips(loaded.chips);
     setDraftOwnerKey(threadDraftKey);
     setPlanMode(loadThreadPlanMode(threadDraftKey));
-    setDraftGoal(loadThreadDraftGoal(threadDraftKey));
-    setDraftWatchdog(loadThreadDraftWatchdog(threadDraftKey));
+    setDraftGoalState(loadThreadDraftGoalState(threadDraftKey));
     if (!threadDraftKey.startsWith('new:')) {
       setParallelChoices([]);
     }
@@ -1379,57 +1389,37 @@ export function WorkbenchPage({
     }
   }, [activeTask, togglingWatchdog, onRefreshDetail, onRefreshWorkspace, showTransientNotice]);
 
-  const handleSaveSessionGoal = useCallback(
-    async (nextGoal: string, opts?: { enableWatchdog?: boolean }) => {
-      const cleaned = nextGoal.trim();
+  const handleGoalAction = useCallback(
+    async (payload: GoalActionPayload) => {
+      if (!activeTask) return;
       setError(null);
-      if (composerMode === 'task' && activeTask) {
-        await tasksApi.updateSettings(activeTask.id, { description: cleaned });
-        if (opts?.enableWatchdog && !activeTask.watchdogEnabled) {
-          await tasksApi.setWatchdog(activeTask.id, {
-            enabled: true,
-            reviveNow: true,
-          });
-        } else if (opts?.enableWatchdog === false && activeTask.watchdogEnabled && !cleaned) {
-          await tasksApi.setWatchdog(activeTask.id, {
-            enabled: false,
-            reviveNow: false,
-          });
-        }
+      try {
+        const res = await tasksApi.updateGoal(activeTask.id, payload);
         await onRefreshDetail();
         onRefreshWorkspace?.();
-        showTransientNotice(
-          cleaned
-            ? opts?.enableWatchdog
-              ? '已更新会话目标并同步刷新进度账本与 24h 防停守护'
-              : '已更新会话目标并同步刷新 .agents/task/ledger.md'
-            : '已清空当前会话目标',
-        );
-        return;
+        if (payload.action === 'pause') {
+          showTransientNotice('目标模式已暂停，可随时一键恢复推进');
+        } else if (payload.action === 'resume') {
+          showTransientNotice('目标模式已恢复，正在继续自治推进');
+        } else if (payload.action === 'stop') {
+          showTransientNotice('已退出目标模式');
+        } else if (payload.action === 'verify_now') {
+          const ok = res.verifyResult?.ok && res.verifyResult?.exitCode === 0;
+          showTransientNotice(
+            ok
+              ? '硬验证门禁命令执行通过（exit 0）'
+              : `硬验证门禁命令失败（exit ${res.verifyResult?.exitCode ?? 1}），请展开查看输出`,
+          );
+        } else if (payload.action === 'arm') {
+          showTransientNotice('已启动目标模式 2.0（结构化验收清单 + 0 延迟续跑）');
+        } else {
+          showTransientNotice('已更新目标契约与 .agents/task/goal.json');
+        }
+      } catch (err) {
+        setError(formatUiError(err, '目标模式操作失败'));
       }
-
-      setDraftGoal(cleaned);
-      saveThreadDraftGoal(threadDraftKey, cleaned);
-      if (opts?.enableWatchdog !== undefined) {
-        setDraftWatchdog(opts.enableWatchdog);
-        saveThreadDraftWatchdog(threadDraftKey, opts.enableWatchdog);
-      }
-      showTransientNotice(
-        cleaned
-          ? opts?.enableWatchdog
-            ? '已锁定新会话目标与 24h 防停守护，发送首条指令后自动生效'
-            : '已锁定当前草稿目标，发送首条指令后自动写入任务目标与进度账本'
-          : '已清空草稿目标',
-      );
     },
-    [
-      composerMode,
-      activeTask,
-      threadDraftKey,
-      onRefreshDetail,
-      onRefreshWorkspace,
-      showTransientNotice,
-    ],
+    [activeTask, onRefreshDetail, onRefreshWorkspace, showTransientNotice],
   );
 
   const activeExternalProject = useMemo(() => {
@@ -1651,6 +1641,7 @@ export function WorkbenchPage({
     dispatchMode: 'auto' | 'queue' | 'steer';
     backgroundLaunch?: boolean;
     promptOverride?: string;
+    goalOverride?: GoalConfigInput;
     targetHarness?: HarnessKind;
     targetChannelId?: string | null;
     targetModel?: string;
@@ -1798,6 +1789,10 @@ export function WorkbenchPage({
             }
           : undefined;
 
+        const effectiveGoalForSend =
+          opts.goalOverride ??
+          (draftGoalState.enabled ? buildGoalConfigFromDraft(draftGoalState, finalSendText) : undefined);
+
         const res = await tasksApi.sendMessage(
           activeTask.id,
           finalSendText,
@@ -1811,8 +1806,14 @@ export function WorkbenchPage({
             targetEffort: opts.targetEffort,
             collaborationMode,
             ...(handoffContract ? { handoffContract } : {}),
+            ...(effectiveGoalForSend ? { goal: effectiveGoalForSend } : {}),
           },
         );
+        if (effectiveGoalForSend) {
+          saveThreadDraftGoalState(submitThreadKey, DEFAULT_DRAFT_GOAL_STATE);
+          if (isStillOnSubmitThread()) setDraftGoalState(DEFAULT_DRAFT_GOAL_STATE);
+          showTransientNotice('🎯 目标模式已启动：未达验收标准将 0 延迟自动续跑');
+        }
         if (handoffContract) {
           showTransientNotice(
             '已登记完工验收契约：本轮完成后自动移交独立验收，通过即提交合并推送部署（最多 5 轮自动返工）',
@@ -2006,6 +2007,9 @@ export function WorkbenchPage({
             formatPromptWithChips(currentPrompt.trim(), chips, choice.harness) || '请查看附件图片/文件',
             choice.harness,
           );
+          const parallelGoal =
+            opts.goalOverride ??
+            (draftGoalState.enabled ? buildGoalConfigFromDraft(draftGoalState, perHarnessText) : undefined);
           const created = await tasksApi.create({
             ...(pid ? { projectId: pid } : { hostId: activeHost!.id, chatOnly: true }),
             title: `${baseTitle.slice(0, 42)} · ${choice.model}`.slice(0, 64),
@@ -2017,6 +2021,7 @@ export function WorkbenchPage({
             model: choice.model,
             effort: choice.effort,
             permissionLevel: draftPerm,
+            ...(parallelGoal ? { goal: parallelGoal } : {}),
             collaborationMode,
           });
           if (apiAtts && apiAtts.length > 0) {
@@ -2064,16 +2069,14 @@ export function WorkbenchPage({
           }
         : undefined;
       const hasFollowupAtts = Boolean(apiAtts && apiAtts.length > 0);
-      const lockedDraftGoal = draftGoal.trim();
       const firstMessageText = text || '请查看附件图片/文件';
-      const effectiveDescription =
-        lockedDraftGoal && lockedDraftGoal !== firstMessageText
-          ? `【会话目标】\n${lockedDraftGoal}\n\n【首条指令】\n${firstMessageText}`
-          : lockedDraftGoal || firstMessageText;
+      const effectiveGoalForCreate =
+        opts.goalOverride ??
+        (draftGoalState.enabled ? buildGoalConfigFromDraft(draftGoalState, firstMessageText) : undefined);
       const created = await tasksApi.create({
         ...(pid ? { projectId: pid } : { hostId: activeHost!.id, chatOnly: true }),
         title: baseTitle,
-        description: effectiveDescription,
+        description: firstMessageText,
         mode: isFreeChat ? 'main_dir' : draftMode,
         ...(!isFreeChat && draftMode === 'worktree' && draftBaseBranch ? { baseBranch: draftBaseBranch } : {}),
         harness: draftHarness,
@@ -2081,17 +2084,15 @@ export function WorkbenchPage({
         model: draftModel,
         effort: draftEffort,
         permissionLevel: draftPerm,
-        ...(draftWatchdog ? { watchdogEnabled: true } : {}),
+        ...(effectiveGoalForCreate ? { goal: effectiveGoalForCreate } : {}),
         collaborationMode,
         ...(handoffContract ? { handoffContract } : {}),
         ...(!hasFollowupAtts ? { asyncStart: true } : {}),
       });
-      if (lockedDraftGoal || draftWatchdog) {
-        saveThreadDraftGoal(submitThreadKey, '');
-        saveThreadDraftWatchdog(submitThreadKey, false);
+      if (draftGoalState.enabled || draftGoalState.objective.trim() || draftGoalState.verifyCommand.trim()) {
+        saveThreadDraftGoalState(submitThreadKey, DEFAULT_DRAFT_GOAL_STATE);
         if (isStillOnSubmitThread()) {
-          setDraftGoal('');
-          setDraftWatchdog(false);
+          setDraftGoalState(DEFAULT_DRAFT_GOAL_STATE);
         }
       }
       if (hasFollowupAtts) {
@@ -5655,11 +5656,9 @@ export function WorkbenchPage({
               return next;
             });
           }}
-          sessionGoal={composerMode === 'task' ? (activeTask?.description ?? '') : draftGoal}
-          watchdogEnabled={
-            composerMode === 'task' ? Boolean(activeTask?.watchdogEnabled) : draftWatchdog
-          }
-          onSaveGoal={handleSaveSessionGoal}
+          draftGoal={draftGoalState}
+          onChangeDraftGoal={updateDraftGoalState}
+          onGoalAction={handleGoalAction}
           onChangeDraftHarness={(next, defaultModel, defaultEffort, channelId) => {
             setDraftHarness(next);
             setDraftChannelId(channelId ?? null);

@@ -37,6 +37,12 @@ import {
   coalesceTaskEventsForWire,
   sortAndFilterTaskEvents,
 } from '../sessions/wireProjection.js';
+import type { GoalEngine } from '../goals/engine.js';
+import {
+  createInitialGoalContract,
+  extractGoalSlashCommand,
+  type TaskGoalContract,
+} from '../goals/types.js';
 import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engine.js';
 import type { TaskService } from './service.js';
 
@@ -46,6 +52,37 @@ const composerChipSchema = z.object({
   label: z.string().min(1).max(300),
   value: z.string().max(4000).optional(),
   snippet: z.string().max(4000).optional(),
+});
+
+const goalCriterionInputSchema = z.object({
+  id: z.string().max(40).optional(),
+  title: z.string().min(1).max(280),
+  passes: z.boolean().optional(),
+  evidence: z.string().max(500).optional(),
+  locked: z.boolean().optional(),
+});
+
+const goalConfigInputSchema = z.object({
+  enabled: z.boolean().optional(),
+  objective: z.string().max(20_000).optional(),
+  acceptanceCriteria: z.array(goalCriterionInputSchema).max(24).optional(),
+  verifyCommand: z.string().max(600).nullable().optional(),
+  maxIterations: z.number().int().min(1).max(100).optional(),
+  autoRotateContext: z.boolean().optional(),
+  contextRotatePercent: z.number().int().min(50).max(95).optional(),
+  completionPromise: z.string().max(64).optional(),
+});
+
+const putGoalSchema = z.object({
+  action: z.enum(['arm', 'update', 'pause', 'resume', 'stop', 'verify_now']).optional(),
+  objective: z.string().max(20_000).optional(),
+  acceptanceCriteria: z.array(goalCriterionInputSchema).max(24).optional(),
+  verifyCommand: z.string().max(600).nullable().optional(),
+  maxIterations: z.number().int().min(1).max(100).optional(),
+  autoRotateContext: z.boolean().optional(),
+  contextRotatePercent: z.number().int().min(50).max(95).optional(),
+  completionPromise: z.string().max(64).optional(),
+  reviveNow: z.boolean().optional(),
 });
 
 const sendMessageSchema = z.object({
@@ -58,6 +95,7 @@ const sendMessageSchema = z.object({
   targetEffort: z.string().max(40).optional(),
   collaborationMode: z.enum(['plan', 'default']).optional(),
   handoffContract: handoffContractInputSchema.optional(),
+  goal: goalConfigInputSchema.optional(),
   attachments: z
     .array(
       z.object({
@@ -179,6 +217,7 @@ const createTaskSchema = z.object({
   skipSetupScript: z.boolean().optional(),
   collaborationMode: z.enum(['plan', 'default']).optional(),
   handoffContract: handoffContractInputSchema.optional(),
+  goal: goalConfigInputSchema.optional(),
 });
 
 const patchWatchdogSchema = z.object({
@@ -280,6 +319,7 @@ function formatTask(t: TaskRow) {
     autoSwitchEnabled: t.autoSwitchEnabled,
     safeReturnEnabled: t.safeReturnEnabled,
     watchdogEnabled: Boolean(t.watchdogEnabled),
+    goal: (t.goalJson as TaskGoalContract | null | undefined) ?? null,
     originalHarness: t.originalHarness,
     originalChannelId: t.originalChannelId ?? null,
     originalModel: t.originalModel,
@@ -349,6 +389,7 @@ export function createTaskRoutes(
   supervisorEngine?: SupervisorEngine,
   externalService?: ExternalSessionService,
   automationScheduler?: AutomationScheduler,
+  goalEngine?: GoalEngine,
 ): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
   if (mcpService) {
@@ -394,19 +435,46 @@ export function createTaskRoutes(
     }
 
     try {
+      const rawDesc = parsed.data.description ?? '';
+      const goalSlash = extractGoalSlashCommand(rawDesc);
+      const wantsGoal = Boolean(parsed.data.goal?.enabled || (goalSlash.invoked && goalSlash.objective));
+      const cleanDescription = goalSlash.invoked && goalSlash.objective ? goalSlash.objective : rawDesc;
+      const initialGoalContract = wantsGoal
+        ? createInitialGoalContract({
+            objective:
+              parsed.data.goal?.objective?.trim() ||
+              goalSlash.objective ||
+              cleanDescription.trim() ||
+              parsed.data.title?.trim() ||
+              '完成当前任务目标',
+            acceptanceCriteria: parsed.data.goal?.acceptanceCriteria,
+            verifyCommand: parsed.data.goal?.verifyCommand ?? null,
+            maxIterations: parsed.data.goal?.maxIterations,
+            autoRotateContext: parsed.data.goal?.autoRotateContext,
+            contextRotatePercent: parsed.data.goal?.contextRotatePercent,
+            completionPromise: parsed.data.goal?.completionPromise,
+          })
+        : null;
+
       const hasInitialContract = Boolean(parsed.data.handoffContract && mcpService);
       const shouldDeferAutoStart =
         hasInitialContract &&
         parsed.data.autoStart !== false &&
-        Boolean(parsed.data.description?.trim());
+        Boolean(cleanDescription.trim());
 
       const task = await taskService.createTask({
         ...parsed.data,
+        description: cleanDescription,
+        ...(initialGoalContract ? { goalJson: initialGoalContract } : {}),
         ...(shouldDeferAutoStart ? { autoStart: false } : {}),
         actor: auth.user.username,
         ip: getClientIp(c),
         userAgent: c.req.header('user-agent'),
       });
+
+      if (initialGoalContract && goalEngine) {
+        await goalEngine.syncGoalArtifactToWorktree(task, initialGoalContract).catch(() => {});
+      }
 
       if (parsed.data.handoffContract && mcpService) {
         await mcpService.requestTaskAcceptance({
@@ -975,16 +1043,46 @@ export function createTaskRoutes(
         }
       }
 
-      const effectiveRawPrompt = `${parsed.data.prompt}${contractPromptSuffix}`;
+      let activeTask = task;
+      const msgGoalSlash = extractGoalSlashCommand(parsed.data.prompt);
+      const wantsMsgGoal = Boolean(
+        parsed.data.goal?.enabled || (msgGoalSlash.invoked && msgGoalSlash.objective),
+      );
+      if (wantsMsgGoal && goalEngine) {
+        const objectiveText =
+          parsed.data.goal?.objective?.trim() ||
+          msgGoalSlash.objective ||
+          parsed.data.prompt.trim();
+        await goalEngine.configureGoal(activeTask.id, {
+          action: 'arm',
+          objective: objectiveText,
+          acceptanceCriteria: parsed.data.goal?.acceptanceCriteria,
+          verifyCommand: parsed.data.goal?.verifyCommand,
+          maxIterations: parsed.data.goal?.maxIterations,
+          autoRotateContext: parsed.data.goal?.autoRotateContext,
+          contextRotatePercent: parsed.data.goal?.contextRotatePercent,
+          completionPromise: parsed.data.goal?.completionPromise,
+          reviveNow: false,
+          actor: auth.user.username,
+          ip: getClientIp(c),
+          userAgent: c.req.header('user-agent'),
+        });
+        const [reloaded] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+        if (reloaded) activeTask = reloaded;
+      }
+
+      const strippedPrompt =
+        msgGoalSlash.invoked && msgGoalSlash.objective ? msgGoalSlash.objective : parsed.data.prompt;
+      const effectiveRawPrompt = `${strippedPrompt}${contractPromptSuffix}`;
 
       // Mid-thread cross-harness or cross-channel switch with 16k dynamic Portable Handoff + follow-up prompt
       const channelChanged =
         parsed.data.targetChannelId !== undefined &&
-        (parsed.data.targetChannelId ?? null) !== (task.channelId ?? null);
-      const harnessChanged = Boolean(parsed.data.targetHarness && parsed.data.targetHarness !== task.harness);
+        (parsed.data.targetChannelId ?? null) !== (activeTask.channelId ?? null);
+      const harnessChanged = Boolean(parsed.data.targetHarness && parsed.data.targetHarness !== activeTask.harness);
       if (harnessChanged || channelChanged) {
-        const switched = await sessionService.switchExecutor(task, taskService, {
-          targetHarness: (parsed.data.targetHarness ?? task.harness) as HarnessKind,
+        const switched = await sessionService.switchExecutor(activeTask, taskService, {
+          targetHarness: (parsed.data.targetHarness ?? activeTask.harness) as HarnessKind,
           targetChannelId:
             parsed.data.targetChannelId !== undefined ? parsed.data.targetChannelId : null,
           targetModel: parsed.data.targetModel,
@@ -1003,7 +1101,7 @@ export function createTaskRoutes(
 
       if (parsed.data.dispatchMode === 'queue') {
         const queued = await sessionService.enqueueMessage(
-          task.id,
+          activeTask.id,
           effectiveRawPrompt,
           parsed.data.attachments,
           parsed.data.chips,
@@ -1013,7 +1111,7 @@ export function createTaskRoutes(
 
       if (parsed.data.dispatchMode === 'steer') {
         const steered = await sessionService.steerMessage(
-          task,
+          activeTask,
           effectiveRawPrompt,
           parsed.data.attachments,
           parsed.data.chips,
@@ -1028,10 +1126,10 @@ export function createTaskRoutes(
       const composedPrompt = formatPromptWithChips(
         effectiveRawPrompt,
         parsed.data.chips,
-        task.harness as HarnessKind,
+        activeTask.harness as HarnessKind,
       );
       const res = await sessionService.sendMessage(
-        task,
+        activeTask,
         composedPrompt,
         parsed.data.attachments,
         auth.user.username,
@@ -1120,8 +1218,55 @@ export function createTaskRoutes(
     const id = c.req.param('id');
     const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
     if (!task) return c.json({ error: 'Task not found' }, 404);
+    const curGoal = task.goalJson as TaskGoalContract | null | undefined;
+    if (goalEngine && curGoal && (curGoal.status === 'active' || curGoal.status === 'verifying')) {
+      await goalEngine
+        .configureGoal(task.id, {
+          action: 'pause',
+          actor: auth.user.username,
+          ip: getClientIp(c),
+          userAgent: c.req.header('user-agent'),
+        })
+        .catch(() => {});
+    }
     await sessionService.interruptTask(task, auth.user.username);
     return c.json({ ok: true });
+  });
+
+  // Goal Mode 2.0 contract inspection, live control & deterministic verify gate
+  router.get('/:id/goal', async (c) => {
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) return c.json({ error: 'Task not found' }, 404);
+    const suggestedVerifyCommands = goalEngine
+      ? await goalEngine.suggestVerifyCommands(task).catch(() => [])
+      : [];
+    return c.json({
+      goal: (task.goalJson as TaskGoalContract | null | undefined) ?? null,
+      suggestedVerifyCommands,
+    });
+  });
+
+  router.put('/:id/goal', async (c) => {
+    if (!goalEngine) return c.json({ error: 'Goal engine not configured' }, 500);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = putGoalSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid goal payload', details: parsed.error.flatten() }, 400);
+    }
+    try {
+      const res = await goalEngine.configureGoal(id, {
+        ...parsed.data,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update goal';
+      return c.json({ error: msg }, msg === 'Task not found' ? 404 : 400);
+    }
   });
 
   router.patch('/:id/settings', async (c) => {

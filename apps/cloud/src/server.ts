@@ -10,6 +10,7 @@ import { ContextService } from './context/service.js';
 import { createDb, type DbHandle } from './db/index.js';
 import { ExternalSessionService } from './external/routes.js';
 import { GithubService } from './github/routes.js';
+import { GoalEngine } from './goals/engine.js';
 import { HostHub, type HostHubOptions } from './hosts/hub.js';
 import { McpOrchestrationService } from './mcp/server.js';
 import { ModelCatalogService } from './models/routes.js';
@@ -37,6 +38,7 @@ export interface CloudServerOptions {
   hubOptions?: HostHubOptions;
   offlineTaskGraceMs?: number;
   sessionServiceOptions?: SessionServiceOptions;
+  goalEngineOptions?: { settleDelayMs?: number; sweepIntervalMs?: number };
 }
 
 export interface RunningCloudServer {
@@ -149,6 +151,18 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   });
   mcpService.setSupervisorHandler(supervisorEngine);
   supervisorEngine.start();
+  const goalEngine = new GoalEngine({
+    db: dbHandle.db,
+    hub,
+    taskService,
+    sessionService,
+    contextService,
+    pushService,
+    settleDelayMs: options.goalEngineOptions?.settleDelayMs,
+    sweepIntervalMs: options.goalEngineOptions?.sweepIntervalMs,
+  });
+  mcpService.setGoalEngine(goalEngine);
+  goalEngine.start();
   taskService.setOnTaskDispatched(async (task, project) => {
     if (task.description && task.description.trim() !== '') {
       const ref =
@@ -212,6 +226,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     teamService,
     mcpService,
     supervisorEngine,
+    goalEngine,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),
@@ -253,6 +268,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
       externalService.stop();
       sessionService.stop();
       supervisorEngine.stop();
+      goalEngine.stop();
       automationScheduler.stop();
       await hub.closeAll();
       await new Promise<void>((resolve, reject) => {

@@ -531,6 +531,22 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
     '## 1. 原始任务目标',
     sliceUtf8Bytes(input.task.description?.trim() || input.task.title, 1_500).text,
     '',
+    ...(input.task.goalJson
+      ? (() => {
+          const g = input.task.goalJson;
+          const passed = g.acceptanceCriteria.filter((c) => c.passes).length;
+          return [
+            `## 1b. 目标模式契约 (Goal Mode · ${g.status} · 第 ${g.currentIteration}/${g.maxIterations} 轮 · 验收 ${passed}/${g.acceptanceCriteria.length})`,
+            `- **锁定目标**: ${sliceUtf8Bytes(g.objective, 800).text}`,
+            ...(g.verifyCommand ? [`- **硬验证门禁**: \`${g.verifyCommand}\``] : []),
+            ...g.acceptanceCriteria.map(
+              (c) =>
+                `- [${c.passes ? 'x' : ' '}] \`${c.id}\` ${c.title}${c.evidence ? `（证据：${c.evidence}）` : ''}`,
+            ),
+            '',
+          ];
+        })()
+      : []),
     '## 2. 进度清单（Checklist）',
   ];
 

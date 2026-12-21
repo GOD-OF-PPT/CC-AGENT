@@ -55,6 +55,11 @@ import {
   upsertTaskLedgerArtifact,
 } from '../context/service.js';
 import {
+  buildGoalContractWireAppendix,
+  extractGoalSlashCommand,
+  type TaskGoalContract,
+} from '../goals/types.js';
+import {
   buildAuthoritativeHandoffSkillPrompt,
   extractHandoffSkillInvocation,
 } from '../skills/handoffSkill.js';
@@ -379,13 +384,15 @@ function formatQueueRow(row: ThreadQueueItemRow): ThreadQueueItemPayload {
   };
 }
 
-export type TaskTurnSettledListener = (info: {
+export interface TaskTurnSettledInfo {
   hostId: string;
   taskId: string;
   sessionId?: string;
   sessionRole?: string | null;
   status: 'idle' | 'failed';
-}) => Promise<void> | void;
+}
+
+export type TaskTurnSettledListener = (info: TaskTurnSettledInfo) => Promise<void> | void;
 
 export interface SessionServiceOptions {
   offlineTaskGraceMs?: number;
@@ -1530,13 +1537,30 @@ export class SessionService {
       opts.userVisiblePrompt !== null
         ? extractHandoffSkillInvocation(rawPrompt, opts.chips)
         : { invoked: false, focusArgs: '', displayPrompt: rawPrompt };
-    const prompt = handoffInv.invoked
+    const goalSlash =
+      !handoffInv.invoked && opts.userVisiblePrompt !== null
+        ? extractGoalSlashCommand(rawPrompt)
+        : { invoked: false, objective: '' };
+    const baseWirePrompt = handoffInv.invoked
       ? buildAuthoritativeHandoffSkillPrompt({
           focusArgs: handoffInv.focusArgs,
           taskId: task.id,
           ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
         })
-      : rawPrompt;
+      : goalSlash.invoked && goalSlash.objective
+        ? goalSlash.objective
+        : rawPrompt;
+    const activeGoalContract = task.goalJson as TaskGoalContract | null | undefined;
+    const prompt =
+      !handoffInv.invoked &&
+      !isSideChannelSessionRole(role) &&
+      activeGoalContract?.status === 'active' &&
+      baseWirePrompt &&
+      !baseWirePrompt.includes('[GOAL_MODE_CONTRACT')
+        ? `${baseWirePrompt}${buildGoalContractWireAppendix(activeGoalContract, {
+            hasWorktree: Boolean(task.worktreePath),
+          })}`
+        : baseWirePrompt;
     if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role) && prompt) {
       await this.db
         .update(tasks)
@@ -1833,6 +1857,7 @@ export class SessionService {
     chips?: ComposerChipPayload[],
     collaborationMode?: 'plan' | 'default',
     crossSession?: CrossSessionMessageMeta,
+    internalOpts?: { wirePromptOverride?: string },
   ): Promise<{ sessionId: string }> {
     const [project] = await this.db
       .select()
@@ -1842,13 +1867,28 @@ export class SessionService {
     if (!project) throw new Error('Project not found');
 
     const handoffInv = extractHandoffSkillInvocation(prompt, chips);
-    const wirePrompt = handoffInv.invoked
-      ? buildAuthoritativeHandoffSkillPrompt({
-          focusArgs: handoffInv.focusArgs,
-          taskId: task.id,
-          ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
-        })
-      : prompt;
+    const goalSlash = !handoffInv.invoked
+      ? extractGoalSlashCommand(prompt)
+      : { invoked: false, objective: '' };
+    const activeGoalContract = task.goalJson as TaskGoalContract | null | undefined;
+    let wirePrompt: string;
+    if (internalOpts?.wirePromptOverride) {
+      wirePrompt = internalOpts.wirePromptOverride;
+    } else if (handoffInv.invoked) {
+      wirePrompt = buildAuthoritativeHandoffSkillPrompt({
+        focusArgs: handoffInv.focusArgs,
+        taskId: task.id,
+        ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
+      });
+    } else {
+      const stripped = goalSlash.invoked && goalSlash.objective ? goalSlash.objective : prompt;
+      wirePrompt =
+        activeGoalContract?.status === 'active' && !stripped.includes('[GOAL_MODE_CONTRACT')
+          ? `${stripped}${buildGoalContractWireAppendix(activeGoalContract, {
+              hasWorktree: Boolean(task.worktreePath),
+            })}`
+          : stripped;
+    }
     const visiblePrompt = handoffInv.invoked ? handoffInv.displayPrompt : prompt;
 
     // Auto-title placeholder free-chat sessions from the user's first message
@@ -2913,13 +2953,27 @@ export class SessionService {
 
     const composedPrompt = formatPromptWithChips(prompt, chips, task.harness as HarnessKind);
     const steerHandoffInv = extractHandoffSkillInvocation(composedPrompt, chips);
-    const wireSteerPrompt = steerHandoffInv.invoked
+    const steerGoalSlash = !steerHandoffInv.invoked
+      ? extractGoalSlashCommand(composedPrompt)
+      : { invoked: false, objective: '' };
+    const steerGoal = task.goalJson as TaskGoalContract | null | undefined;
+    const baseSteerWire = steerHandoffInv.invoked
       ? buildAuthoritativeHandoffSkillPrompt({
           focusArgs: steerHandoffInv.focusArgs,
           taskId: task.id,
           ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
         })
-      : composedPrompt;
+      : steerGoalSlash.invoked && steerGoalSlash.objective
+        ? steerGoalSlash.objective
+        : composedPrompt;
+    const wireSteerPrompt =
+      !steerHandoffInv.invoked &&
+      steerGoal?.status === 'active' &&
+      !baseSteerWire.includes('[GOAL_MODE_CONTRACT')
+        ? `${baseSteerWire}${buildGoalContractWireAppendix(steerGoal, {
+            hasWorktree: Boolean(task.worktreePath),
+          })}`
+        : baseSteerWire;
     const visibleSteerPrompt = steerHandoffInv.invoked
       ? steerHandoffInv.displayPrompt
       : composedPrompt;

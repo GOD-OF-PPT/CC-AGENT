@@ -646,6 +646,84 @@ export interface SwitchPreflightResponse {
   willResumeNativeThread?: boolean;
 }
 
+export type GoalModeStatus = 'active' | 'verifying' | 'paused' | 'blocked' | 'completed';
+
+export interface GoalAcceptanceCriterion {
+  id: string;
+  title: string;
+  passes: boolean;
+  evidence?: string;
+  locked?: boolean;
+  updatedAt?: string;
+}
+
+export type GoalIterationOutcome =
+  | 'launched'
+  | 'continued_missing_sentinel'
+  | 'continued_unchecked_ac'
+  | 'continued_verify_failed'
+  | 'context_rotated'
+  | 'blocked_thrash'
+  | 'blocked_max_iterations'
+  | 'completed';
+
+export interface GoalIterationRecord {
+  round: number;
+  ts: string;
+  sessionId?: string | null;
+  outcome: GoalIterationOutcome;
+  reason: string;
+  verifyExitCode?: number | null;
+  verifyOutputSnippet?: string;
+  diffFingerprint?: string;
+}
+
+export interface TaskGoalContract {
+  version: 2;
+  status: GoalModeStatus;
+  objective: string;
+  acceptanceCriteria: GoalAcceptanceCriterion[];
+  verifyCommand?: string | null;
+  completionPromise: string;
+  currentIteration: number;
+  maxIterations: number;
+  autoRotateContext: boolean;
+  contextRotatePercent: number;
+  consecutiveNoProgress: number;
+  lastDiffFingerprint?: string | null;
+  lastVerifyFailureHash?: string | null;
+  lastDecisionReason?: string | null;
+  lastVerifiedAt?: string | null;
+  lastVerifyOk?: boolean | null;
+  lastVerifyOutput?: string | null;
+  history: GoalIterationRecord[];
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string | null;
+}
+
+export interface GoalConfigInput {
+  enabled?: boolean;
+  objective?: string;
+  acceptanceCriteria?: Array<{
+    id?: string;
+    title: string;
+    passes?: boolean;
+    evidence?: string;
+    locked?: boolean;
+  }>;
+  verifyCommand?: string | null;
+  maxIterations?: number;
+  autoRotateContext?: boolean;
+  contextRotatePercent?: number;
+  completionPromise?: string;
+}
+
+export interface GoalActionPayload extends Omit<GoalConfigInput, 'enabled'> {
+  action?: 'arm' | 'update' | 'pause' | 'resume' | 'stop' | 'verify_now';
+  reviveNow?: boolean;
+}
+
 export interface TaskItem {
   id: string;
   projectId: string;
@@ -681,6 +759,7 @@ export interface TaskItem {
   autoSwitchEnabled?: boolean;
   safeReturnEnabled?: boolean;
   watchdogEnabled?: boolean;
+  goal?: TaskGoalContract | null;
   originKind?: 'managed' | 'external_resumed';
   originExternalId?: string | null;
   stagedSwitch?: StagedSwitchItem | null;
@@ -973,9 +1052,26 @@ export const tasksApi = {
     asyncStart?: boolean;
     collaborationMode?: 'plan' | 'default';
     watchdogEnabled?: boolean;
+    goal?: GoalConfigInput;
     handoffContract?: HandoffContractPayload;
   }) {
     return apiFetch<TaskItem>('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
+  },
+  getGoal(id: string) {
+    return apiFetch<{
+      goal: TaskGoalContract | null;
+      suggestedVerifyCommands: string[];
+    }>(`/api/tasks/${encodeURIComponent(id)}/goal`);
+  },
+  updateGoal(id: string, payload: GoalActionPayload) {
+    return apiFetch<{
+      ok: true;
+      goal: TaskGoalContract | null;
+      verifyResult?: { ok: boolean; exitCode: number; output: string };
+    }>(`/api/tasks/${encodeURIComponent(id)}/goal`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
   },
   setWatchdog(
     id: string,
@@ -1023,6 +1119,7 @@ export const tasksApi = {
       targetEffort?: string;
       collaborationMode?: 'plan' | 'default';
       handoffContract?: HandoffContractPayload;
+      goal?: GoalConfigInput;
     },
   ) {
     return apiFetch<{
@@ -1047,6 +1144,7 @@ export const tasksApi = {
         ...(options?.targetEffort ? { targetEffort: options.targetEffort } : {}),
         ...(options?.collaborationMode ? { collaborationMode: options.collaborationMode } : {}),
         ...(options?.handoffContract ? { handoffContract: options.handoffContract } : {}),
+        ...(options?.goal ? { goal: options.goal } : {}),
       }),
     });
   },

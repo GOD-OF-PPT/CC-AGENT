@@ -21,6 +21,7 @@ import {
   resolveCodexWorktreesDir,
   resolveWorkspaceFileTargets,
 } from '../lib/workspaceFilePath.js';
+import type { TaskGoalContract } from '../goals/types.js';
 import { readWorkspaceFileWithFallback } from '../skills/routes.js';
 import type { TeamService } from '../teams/routes.js';
 
@@ -44,6 +45,7 @@ export interface CreateTaskInput {
   autoSwitchEnabled?: boolean;
   safeReturnEnabled?: boolean;
   watchdogEnabled?: boolean;
+  goalJson?: TaskGoalContract | null;
   imageBudgetLimit?: number | null;
   parentTaskId?: string | null;
   role?: string | null;
@@ -300,6 +302,7 @@ export class TaskService {
         autoSwitchEnabled: Boolean(input.autoSwitchEnabled),
         safeReturnEnabled: Boolean(input.safeReturnEnabled),
         watchdogEnabled: Boolean(input.watchdogEnabled),
+        goalJson: input.goalJson ?? null,
         imageBudgetLimit: input.imageBudgetLimit ?? null,
         parentTaskId: input.parentTaskId ?? null,
         role: effectiveRole,

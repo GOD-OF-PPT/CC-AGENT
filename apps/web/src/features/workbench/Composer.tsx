@@ -64,6 +64,8 @@ import {
   tasksApi,
   type ComposerChipItem,
   type FileSearchMatch,
+  type GoalActionPayload,
+  type GoalConfigInput,
   type HostItem,
   type ModelChannelItem,
   type QuotaStateItem,
@@ -73,6 +75,12 @@ import {
   type TaskItem,
   type ThreadQueueItem,
 } from '../../lib/api';
+import {
+  buildGoalConfigFromDraft,
+  DEFAULT_DRAFT_GOAL_STATE,
+  GoalHudPanel,
+  type DraftGoalState,
+} from './composer/GoalHudPanel';
 import {
   EFFORT_LABELS,
   resolveChannelModels,
@@ -203,8 +211,8 @@ const WORKBENCH_SLASH_ACTIONS: ReadonlyArray<WorkbenchSlashAction> = [
   {
     trigger: '/goal',
     name: 'goal',
-    description: '设置或更新当前会话目标与完成标准（可联动 24h 防停守护）',
-    argumentHint: '输入目标内容，或回车打开目标编辑框',
+    description: '启动目标模式（Goal Mode 2.0）：输入目标即开始自治执行，未达验收标准 0 延迟续跑',
+    argumentHint: '输入目标内容回车立即推进，或留空打开验收契约配置',
     source: 'workbench',
     action: 'goal',
   },
@@ -454,6 +462,9 @@ export interface ComposerProps {
   contextUsage?: ContextUsageSummary | null;
   planMode?: boolean;
   onTogglePlanMode?: () => void;
+  draftGoal?: DraftGoalState;
+  onChangeDraftGoal?: (next: DraftGoalState) => void;
+  onGoalAction?: (payload: GoalActionPayload) => Promise<void>;
   sessionGoal?: string;
   watchdogEnabled?: boolean;
   onSaveGoal?: (goal: string, opts?: { enableWatchdog?: boolean }) => Promise<void> | void;
@@ -505,6 +516,7 @@ export interface ComposerProps {
     dispatchMode: 'auto' | 'queue' | 'steer';
     backgroundLaunch?: boolean;
     promptOverride?: string;
+    goalOverride?: GoalConfigInput;
     targetHarness?: HarnessKind;
     targetChannelId?: string | null;
     targetModel?: string;
@@ -566,9 +578,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     contextUsage = null,
     planMode = false,
     onTogglePlanMode,
-    sessionGoal = '',
-    watchdogEnabled = false,
-    onSaveGoal,
+    draftGoal: draftGoalProp,
+    onChangeDraftGoal,
+    onGoalAction,
+    sessionGoal: _sessionGoal = '',
+    watchdogEnabled: _watchdogEnabled = false,
+    onSaveGoal: _onSaveGoal,
     onChangeDraftHarness,
     onChangeModel,
     onChangeEffort,
@@ -650,11 +665,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [planStripExpanded, setPlanStripExpanded] = useState(false);
   const [textPreview, setTextPreview] = useState<TextPreviewTarget | null>(null);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [goalEditorOpen, setGoalEditorOpen] = useState(false);
-  const [goalDraft, setGoalDraft] = useState('');
-  const [goalWatchdogDraft, setGoalWatchdogDraft] = useState(false);
-  const [goalSaving, setGoalSaving] = useState(false);
-  const goalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [goalConfiguratorOpen, setGoalConfiguratorOpen] = useState(false);
+  const [localDraftGoal, setLocalDraftGoal] = useState<DraftGoalState>(DEFAULT_DRAFT_GOAL_STATE);
+  const effectiveDraftGoal = draftGoalProp ?? localDraftGoal;
+  const setEffectiveDraftGoal = onChangeDraftGoal ?? setLocalDraftGoal;
+  const activeTaskGoal = composerMode === 'task' ? (activeTask?.goal ?? null) : null;
+  const isGoalModeHighlighted = Boolean(
+    (activeTaskGoal && (activeTaskGoal.status === 'active' || activeTaskGoal.status === 'verifying')) ||
+      effectiveDraftGoal.enabled,
+  );
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [quickPickerMode, setQuickPickerMode] = useState<'slash' | 'skill' | null>(null);
   const [quickPickerQuery, setQuickPickerQuery] = useState('');
@@ -1455,29 +1474,31 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   function openGoalEditorInternal(initialText?: string) {
     setOverflowOpen(false);
     setQuickPickerMode(null);
-    setGoalDraft(initialText !== undefined ? initialText : sessionGoal);
-    setGoalWatchdogDraft(Boolean(watchdogEnabled));
-    setGoalEditorOpen(true);
-    window.setTimeout(() => {
-      goalTextareaRef.current?.focus();
-    }, 0);
+    if (initialText && !activeTaskGoal) {
+      setEffectiveDraftGoal({
+        ...effectiveDraftGoal,
+        enabled: true,
+        objective: initialText,
+      });
+    }
+    setGoalConfiguratorOpen(true);
   }
 
-  async function commitGoalEditor(nextGoal: string, enableWatchdog: boolean) {
-    if (!onSaveGoal) {
-      setGoalEditorOpen(false);
-      onNotice('当前视图暂不支持设置会话目标');
+  function handleGoalToolbarPillClick() {
+    if (composerMode === 'task' && activeTaskGoal) {
+      setGoalConfiguratorOpen((v) => !v);
       return;
     }
-    setGoalSaving(true);
-    try {
-      await onSaveGoal(nextGoal.trim(), { enableWatchdog });
-      setGoalEditorOpen(false);
-      window.setTimeout(() => textareaRef.current?.focus(), 0);
-    } catch (err) {
-      onError(formatUiError(err, '保存会话目标失败'));
-    } finally {
-      setGoalSaving(false);
+    const nextEnabled = !effectiveDraftGoal.enabled;
+    setEffectiveDraftGoal({
+      ...effectiveDraftGoal,
+      enabled: nextEnabled,
+    });
+    if (nextEnabled) {
+      onNotice('已开启目标模式：发送下一条指令将立即进入自治推进（未达验收标准 0 延迟续跑）');
+    } else {
+      setGoalConfiguratorOpen(false);
+      onNotice('已关闭目标模式');
     }
   }
 
@@ -2114,20 +2135,30 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const submittedPrompt = rawLivePrompt.trim();
     const submittedChips = [...chips];
 
-    // Direct `/goal [目标描述]` slash invocation: set goal immediately or open goal editor
+    // Command-as-Launch `/goal <objective>`: arm Goal Mode AND immediately launch execution!
+    // Bare `/goal` (empty arguments) opens the Goal Contract Configurator HUD.
     const goalSlashMatch = submittedPrompt.match(/^[/／]goal(?:\s+([\s\S]*))?$/i);
-    if (goalSlashMatch && attachments.length === 0 && submittedChips.length === 0) {
+    let effectivePromptForSubmit = rawLivePrompt;
+    let effectiveGoalOverride: GoalConfigInput | undefined;
+    if (goalSlashMatch) {
       const inlineGoal = (goalSlashMatch[1] ?? '').trim();
-      syncPromptAndCaret('', 0);
-      if (inlineGoal && onSaveGoal) {
-        await commitGoalEditor(inlineGoal, Boolean(watchdogEnabled));
-      } else {
-        openGoalEditorInternal(inlineGoal || undefined);
+      if (!inlineGoal && attachments.length === 0 && submittedChips.length === 0) {
+        syncPromptAndCaret('', 0);
+        openGoalEditorInternal();
+        return;
       }
-      return;
+      if (inlineGoal) {
+        effectivePromptForSubmit = inlineGoal;
+        effectiveGoalOverride = {
+          ...buildGoalConfigFromDraft(effectiveDraftGoal, inlineGoal),
+          objective: inlineGoal,
+        };
+      }
+    } else if (effectiveDraftGoal.enabled && submittedPrompt) {
+      effectiveGoalOverride = buildGoalConfigFromDraft(effectiveDraftGoal, submittedPrompt);
     }
 
-    if (!submittedPrompt && attachments.length === 0 && submittedChips.length === 0) {
+    if (!effectivePromptForSubmit.trim() && attachments.length === 0 && submittedChips.length === 0) {
       onNotice('请先输入消息、添加 @ 引用或粘贴附件后再发送');
       textareaRef.current?.focus();
       return;
@@ -2149,7 +2180,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       const result = await onSubmit({
         dispatchMode,
         ...(backgroundLaunch ? { backgroundLaunch: true } : {}),
-        promptOverride: rawLivePrompt,
+        promptOverride: effectivePromptForSubmit,
+        ...(effectiveGoalOverride ? { goalOverride: effectiveGoalOverride } : {}),
         ...(pendingCrossHarness && pendingHarness
           ? {
               targetHarness: pendingHarness,
@@ -2570,6 +2602,30 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           {!isCompactBar && <span>计划</span>}
         </button>
       )}
+
+      <button
+        type="button"
+        className={`cc-mini-btn v3-goal-mode-btn cc-composer-goal-pill ${isGoalModeHighlighted ? 'active' : ''}`}
+        aria-pressed={isGoalModeHighlighted}
+        aria-label={isGoalModeHighlighted ? '目标模式已开启' : '开启目标模式'}
+        data-tip={
+          activeTaskGoal
+            ? `目标模式（${activeTaskGoal.status} · 第 ${activeTaskGoal.currentIteration}/${activeTaskGoal.maxIterations} 轮）— 点击展开验收清单`
+            : effectiveDraftGoal.enabled
+              ? '目标模式已开启：发送指令后自动持续推进直至验证通过（点击关闭）'
+              : '开启目标模式（Goal Mode 2.0：结构化验收清单 + 0 延迟续跑 + 硬验证门禁）'
+        }
+        onClick={handleGoalToolbarPillClick}
+      >
+        <span aria-hidden="true" style={{ fontSize: 11, lineHeight: 1 }}>🎯</span>
+        {!isCompactBar && (
+          <span>
+            {activeTaskGoal
+              ? `${activeTaskGoal.acceptanceCriteria.filter((c) => c.passes).length}/${activeTaskGoal.acceptanceCriteria.length}`
+              : '目标'}
+          </span>
+        )}
+      </button>
     </>
   );
 
@@ -3712,101 +3768,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         </div>
       )}
 
-      {/* Session Goal Active Indicator Strip & Inline Goal Editor (`/goal`) */}
-      {!goalEditorOpen && sessionGoal.trim() && (
-        <div className="v3-goal-strip" role="status">
-          <span className="v3-goal-strip-badge">目标</span>
-          <span className="v3-goal-strip-text" title={sessionGoal.trim()}>
-            {sessionGoal.trim().replace(/\s+/g, ' ')}
-          </span>
-          {onSaveGoal && (
-            <button
-              type="button"
-              className="cc-mini-btn"
-              onClick={() => openGoalEditorInternal()}
-            >
-              编辑目标
-            </button>
-          )}
-        </div>
-      )}
-
-      {goalEditorOpen && (
-        <div className="v3-goal-editor-panel" role="region" aria-label="设置会话目标">
-          <div className="v3-goal-editor-head">
-            <strong className="v3-goal-editor-title">设置会话目标与完成标准 (/goal)</strong>
-            <span className="v3-goal-editor-sub">
-              同步写入任务进度账本 (.agents/task/ledger.md) 与防停守护判定基准
-            </span>
-          </div>
-          <textarea
-            ref={goalTextareaRef}
-            className="cc-input v3-goal-textarea"
-            rows={3}
-            value={goalDraft}
-            disabled={goalSaving}
-            placeholder="例如：完成三项优化并通过全部 Go / Cloud / Web 自动化测试与类型检查…"
-            onChange={(e) => setGoalDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.preventDefault();
-                setGoalEditorOpen(false);
-                textareaRef.current?.focus();
-              } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                e.preventDefault();
-                void commitGoalEditor(goalDraft, goalWatchdogDraft);
-              }
-            }}
-          />
-          <div className="v3-goal-editor-footer">
-            <label className="v3-goal-watchdog-check">
-              <input
-                type="checkbox"
-                checked={goalWatchdogDraft}
-                disabled={goalSaving}
-                onChange={(e) => setGoalWatchdogDraft(e.target.checked)}
-              />
-              <span>同步开启 24h 防停守护（未达目标自动续跑）</span>
-            </label>
-            <div className="v3-goal-editor-actions">
-              {sessionGoal.trim() && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  disabled={goalSaving}
-                  onClick={() => void commitGoalEditor('', false)}
-                >
-                  清空目标
-                </Button>
-              )}
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                disabled={goalSaving}
-                onClick={() => {
-                  setGoalEditorOpen(false);
-                  textareaRef.current?.focus();
-                }}
-              >
-                取消
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="primary"
-                loading={goalSaving}
-                loadingLabel="保存中…"
-                disabled={goalSaving}
-                onClick={() => void commitGoalEditor(goalDraft, goalWatchdogDraft)}
-              >
-                保存目标
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Goal Mode 2.0 Live HUD & Interactive Acceptance Criteria Configurator */}
+      <GoalHudPanel
+        composerMode={composerMode}
+        taskId={activeTask?.id ?? null}
+        taskGoal={activeTaskGoal}
+        draftGoal={effectiveDraftGoal}
+        busy={effectiveBusy}
+        openConfigurator={goalConfiguratorOpen}
+        onCloseConfigurator={() => setGoalConfiguratorOpen(false)}
+        onChangeDraftGoal={setEffectiveDraftGoal}
+        onGoalAction={onGoalAction}
+      />
 
       {/* Long-Text Paste Indicator Bar (< 32 KiB inline drafts) */}
       {isLongPrompt && (
@@ -4124,22 +4097,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         </button>
                       </>
                     )}
-                    {onSaveGoal && (
-                      <button
-                        type="button"
-                        className={`cc-tools-menu-item ${sessionGoal.trim() ? 'active' : ''}`}
-                        onClick={() => openGoalEditorInternal()}
-                      >
-                        <span className="cc-tools-menu-item-left">
-                          <PlanChecksIcon size={14} />
-                          <span>{sessionGoal.trim() ? '编辑会话目标' : '设置会话目标'}</span>
-                        </span>
-                        <span className="cc-tools-menu-item-right">
-                          {sessionGoal.trim() && <span className="cc-tools-status-badge">已设</span>}
-                          <span className="v3-kbd">/goal</span>
-                        </span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className={`cc-tools-menu-item ${isGoalModeHighlighted ? 'active' : ''}`}
+                      onClick={() => openGoalEditorInternal()}
+                    >
+                      <span className="cc-tools-menu-item-left">
+                        <span aria-hidden="true" style={{ fontSize: 13 }}>🎯</span>
+                        <span>{activeTaskGoal ? '配置目标契约与验收清单' : '开启目标模式 (Goal Mode)'}</span>
+                      </span>
+                      <span className="cc-tools-menu-item-right">
+                        {isGoalModeHighlighted && <span className="cc-tools-status-badge">进行中</span>}
+                        <span className="v3-kbd">/goal</span>
+                      </span>
+                    </button>
                     <button
                       type="button"
                       className="cc-tools-menu-item"
@@ -4582,16 +4553,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   <MicIcon size={16} />
                   <span>{isDictating ? '录音中' : '语音'}</span>
                 </button>
-                {onSaveGoal && (
-                  <button
-                    type="button"
-                    className={`v5-cc-tile compact ${sessionGoal.trim() ? 'accent' : ''}`}
-                    onClick={() => openGoalEditorInternal()}
-                  >
-                    <PlanChecksIcon size={16} />
-                    <span>{sessionGoal.trim() ? '改目标' : '设目标'}</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className={`v5-cc-tile compact ${isGoalModeHighlighted ? 'accent' : ''}`}
+                  onClick={() => openGoalEditorInternal()}
+                >
+                  <span aria-hidden="true" style={{ fontSize: 15 }}>🎯</span>
+                  <span>{activeTaskGoal ? '目标清单' : '目标模式'}</span>
+                </button>
                 <button
                   type="button"
                   className={`v5-cc-tile compact ${stashes.length > 0 ? 'accent' : ''}`}

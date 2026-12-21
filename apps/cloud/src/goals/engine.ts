@@ -1,0 +1,1216 @@
+import crypto from 'node:crypto';
+import {
+  createWSFrame,
+  type ArtifactReadCommand,
+  type ArtifactWriteCommand,
+  type HarnessKind,
+  type WorktreeReadFileCommand,
+} from '@cc-agent/protocol';
+import { and, desc, eq, isNull } from 'drizzle-orm';
+import { recordAudit } from '../audit/service.js';
+import type { ContextService } from '../context/service.js';
+import type { AppDb } from '../db/index.js';
+import {
+  approvals,
+  automations,
+  hostEvents,
+  projects,
+  sessions,
+  tasks,
+  type TaskRow,
+} from '../db/schema.js';
+import type { HostHub } from '../hosts/hub.js';
+import type { PushService } from '../push/service.js';
+import type { SessionService, TaskTurnSettledInfo } from '../sessions/service.js';
+import type { TaskService } from '../tasks/service.js';
+import {
+  buildGoalContinuationPrompts,
+  clampMaxIterations,
+  clampRotatePercent,
+  createInitialGoalContract,
+  extractDefaultAcceptanceCriteria,
+  extractSessionContextPercent,
+  hasGoalCompletionSentinel,
+  mergeAgentGoalJsonWithRatchet,
+  type GoalAcceptanceCriterion,
+  type GoalIterationRecord,
+  type TaskGoalContract,
+} from './types.js';
+
+export const GOAL_ARTIFACT_REL_PATH = 'goal.json';
+
+export interface GoalEngineDeps {
+  db: AppDb;
+  hub: HostHub;
+  taskService: TaskService;
+  sessionService: SessionService;
+  contextService?: ContextService;
+  pushService?: PushService;
+  settleDelayMs?: number;
+  sweepIntervalMs?: number;
+}
+
+export interface ConfigureGoalInput {
+  action?: 'arm' | 'update' | 'pause' | 'resume' | 'stop' | 'verify_now';
+  objective?: string;
+  acceptanceCriteria?: Array<{
+    id?: string;
+    title: string;
+    passes?: boolean;
+    evidence?: string;
+    locked?: boolean;
+  }>;
+  verifyCommand?: string | null;
+  maxIterations?: number;
+  autoRotateContext?: boolean;
+  contextRotatePercent?: number;
+  completionPromise?: string;
+  reviveNow?: boolean;
+  actor: string;
+  ip?: string;
+  userAgent?: string;
+}
+
+function isSideChannelRole(role: string | null | undefined): boolean {
+  return role === 'supervisor' || role === 'cross_reviewer';
+}
+
+function shortHash(input: string): string {
+  return crypto.createHash('sha1').update(input).digest('hex').slice(0, 12);
+}
+
+function appendGoalHistory(
+  history: GoalIterationRecord[],
+  entry: GoalIterationRecord,
+): GoalIterationRecord[] {
+  return [...history.slice(-19), entry];
+}
+
+export class GoalEngine {
+  private readonly deps: GoalEngineDeps;
+  private readonly settleDelayMs: number;
+  private readonly sweepIntervalMs: number;
+  private readonly activeEvaluations = new Set<string>();
+  private readonly pendingTimers = new Map<string, NodeJS.Timeout>();
+  private sweepTimer: NodeJS.Timeout | null = null;
+  private stopped = false;
+
+  constructor(deps: GoalEngineDeps) {
+    this.deps = deps;
+    this.settleDelayMs = deps.settleDelayMs ?? 250;
+    this.sweepIntervalMs = deps.sweepIntervalMs ?? 60_000;
+
+    this.deps.sessionService.onTaskTurnSettled((info) => {
+      if (this.stopped) return;
+      if (isSideChannelRole(info.sessionRole)) return;
+      this.scheduleTurnEvaluation(info);
+    });
+  }
+
+  start(): void {
+    this.stopped = false;
+    if (this.sweepTimer) return;
+    this.sweepTimer = setInterval(() => {
+      void this.runSafetyNetSweep().catch(() => {});
+    }, this.sweepIntervalMs);
+    this.sweepTimer.unref?.();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+    for (const timer of this.pendingTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingTimers.clear();
+  }
+
+  private scheduleTurnEvaluation(info: TaskTurnSettledInfo): void {
+    const existing = this.pendingTimers.get(info.taskId);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      this.pendingTimers.delete(info.taskId);
+      if (this.stopped) return;
+      void this.evaluateSettledTurn(info).catch(() => {});
+    }, this.settleDelayMs);
+    timer.unref?.();
+    this.pendingTimers.set(info.taskId, timer);
+  }
+
+  /**
+   * Crash/reconnect recovery safety net: only picks up active goals stuck in `review`
+   * for >45s (e.g. if Cloud restarted or Host briefly disconnected right as a turn settled).
+   */
+  async runSafetyNetSweep(): Promise<void> {
+    if (this.stopped) return;
+    const rows = await this.deps.db
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.status, 'review'), isNull(tasks.archivedAt)));
+    const nowMs = Date.now();
+    for (const row of rows) {
+      const goal = row.goalJson as TaskGoalContract | null | undefined;
+      if (!goal || goal.status !== 'active') continue;
+      if (this.activeEvaluations.has(row.id) || this.pendingTimers.has(row.id)) continue;
+      const updatedMs = row.updatedAt instanceof Date ? row.updatedAt.getTime() : 0;
+      if (nowMs - updatedMs < 45_000) continue;
+      if (!this.deps.hub.isHostOnline(row.hostId)) continue;
+      await this.evaluateSettledTurn({
+        hostId: row.hostId,
+        taskId: row.id,
+        status: 'idle',
+      }).catch(() => {});
+    }
+  }
+
+  async syncGoalArtifactToWorktree(task: TaskRow, goal: TaskGoalContract | null): Promise<void> {
+    if (!task.worktreePath) return;
+    if (!this.deps.hub.isHostOnline(task.hostId)) return;
+    if (this.deps.hub.hasHostCapability(task.hostId, 'git.artifact.write')) {
+      const serialized = goal
+        ? JSON.stringify(
+            {
+              version: goal.version,
+              status: goal.status,
+              objective: goal.objective,
+              verifyCommand: goal.verifyCommand ?? null,
+              completionPromise: goal.completionPromise,
+              currentIteration: goal.currentIteration,
+              maxIterations: goal.maxIterations,
+              acceptanceCriteria: goal.acceptanceCriteria,
+              updatedAt: goal.updatedAt,
+            },
+            null,
+            2,
+          ) + '\n'
+        : JSON.stringify({ status: 'stopped', updatedAt: new Date().toISOString() }, null, 2) + '\n';
+      await this.deps.hub
+        .requestHost(
+          task.hostId,
+          createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+            worktreePath: task.worktreePath,
+            relPath: GOAL_ARTIFACT_REL_PATH,
+            content: serialized,
+          }),
+          15_000,
+        )
+        .catch(() => {});
+    }
+    if (this.deps.contextService) {
+      await this.deps.contextService
+        .refreshTaskLedger(task, { trigger: 'manual_refresh' })
+        .catch(() => {});
+    }
+  }
+
+  async readAndMergeWorktreeGoalJson(
+    task: TaskRow,
+    goal: TaskGoalContract,
+  ): Promise<{
+    contract: TaskGoalContract;
+    rejectedEmptyEvidenceIds: string[];
+    newlyPassedCount: number;
+  }> {
+    if (
+      !task.worktreePath ||
+      !this.deps.hub.isHostOnline(task.hostId) ||
+      !this.deps.hub.hasHostCapability(task.hostId, 'git.artifact.read')
+    ) {
+      return { contract: goal, rejectedEmptyEvidenceIds: [], newlyPassedCount: 0 };
+    }
+    try {
+      const readRes = await this.deps.hub.requestHost<{
+        exists?: boolean;
+        content?: string;
+      }>(
+        task.hostId,
+        createWSFrame<ArtifactReadCommand>('git.artifact.read', {
+          worktreePath: task.worktreePath,
+          relPath: GOAL_ARTIFACT_REL_PATH,
+          asBase64: false,
+        }),
+        10_000,
+      );
+      if (!readRes?.exists || !readRes.content?.trim()) {
+        return { contract: goal, rejectedEmptyEvidenceIds: [], newlyPassedCount: 0 };
+      }
+      const parsed = JSON.parse(readRes.content);
+      return mergeAgentGoalJsonWithRatchet(goal, parsed);
+    } catch {
+      return { contract: goal, rejectedEmptyEvidenceIds: [], newlyPassedCount: 0 };
+    }
+  }
+
+  private async persistAndBroadcastGoal(
+    task: TaskRow,
+    nextGoal: TaskGoalContract | null,
+    opts?: {
+      syncArtifact?: boolean;
+      timelineSummary?: string;
+      timelineStatus?: string;
+      disableWatchdog?: boolean;
+    },
+  ): Promise<TaskRow> {
+    const now = new Date();
+    const updates: Partial<typeof tasks.$inferInsert> = {
+      goalJson: nextGoal,
+      updatedAt: now,
+    };
+    if (opts?.disableWatchdog) {
+      updates.watchdogEnabled = false;
+    }
+    await this.deps.db.update(tasks).set(updates).where(eq(tasks.id, task.id));
+
+    if (opts?.disableWatchdog) {
+      await this.deps.db
+        .update(automations)
+        .set({ enabled: false })
+        .where(
+          and(eq(automations.mode, 'watchdog_task'), eq(automations.targetTaskId, task.id)),
+        )
+        .catch(() => {});
+    }
+
+    const updatedTask: TaskRow = {
+      ...task,
+      goalJson: nextGoal,
+      ...(opts?.disableWatchdog ? { watchdogEnabled: false } : {}),
+      updatedAt: now,
+    };
+
+    const wsPatch: Record<string, unknown> = {
+      taskId: task.id,
+      goal: nextGoal,
+    };
+    if (opts?.disableWatchdog) {
+      wsPatch.watchdogEnabled = false;
+    }
+    this.deps.hub.broadcastToClients(createWSFrame('task.updated', wsPatch));
+
+    if (opts?.timelineSummary) {
+      const virtualSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
+      const evId = `ev_goal_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const payload = {
+        kind: 'goal_status',
+        status: opts.timelineStatus ?? nextGoal?.status ?? 'stopped',
+        summary: opts.timelineSummary,
+        round: nextGoal?.currentIteration ?? 0,
+        maxIterations: nextGoal?.maxIterations ?? 0,
+        passedCount: nextGoal ? nextGoal.acceptanceCriteria.filter((c) => c.passes).length : 0,
+        totalCount: nextGoal ? nextGoal.acceptanceCriteria.length : 0,
+      };
+      await this.deps.db
+        .insert(hostEvents)
+        .values({
+          id: evId,
+          hostId: task.hostId,
+          seq: virtualSeq,
+          taskId: task.id,
+          sessionId: null,
+          eventType: 'status',
+          payloadJson: payload,
+          createdAt: now,
+        })
+        .catch(() => {});
+      this.deps.hub.broadcastToClients(
+        createWSFrame('host.event', {
+          seq: virtualSeq,
+          hostId: task.hostId,
+          taskId: task.id,
+          eventType: 'status',
+          ts: now.toISOString(),
+          payload,
+        }),
+      );
+    }
+
+    if (opts?.syncArtifact !== false) {
+      await this.syncGoalArtifactToWorktree(updatedTask, nextGoal).catch(() => {});
+    }
+
+    return updatedTask;
+  }
+
+  async applyAgentProgressUpdate(
+    taskId: string,
+    update: {
+      criteriaUpdates?: Array<{ id: string; passes: boolean; evidence?: string }>;
+      newCriteria?: Array<{ title: string; passes?: boolean; evidence?: string }>;
+      note?: string;
+    },
+  ): Promise<{
+    ok: true;
+    goal: TaskGoalContract | null;
+    rejectedEmptyEvidenceIds: string[];
+    newlyPassedCount: number;
+  }> {
+    const [task] = await this.deps.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!task) throw new Error('Task not found');
+    const existing = task.goalJson as TaskGoalContract | null | undefined;
+    if (!existing) {
+      throw new Error('Goal Mode is not armed on this task');
+    }
+
+    const merged = mergeAgentGoalJsonWithRatchet(existing, {
+      criteriaUpdates: update.criteriaUpdates ?? [],
+      newCriteria: update.newCriteria ?? [],
+    });
+
+    const nextGoal: TaskGoalContract = {
+      ...merged.contract,
+      ...(update.note?.trim()
+        ? { lastDecisionReason: `进展更新：${update.note.trim().slice(0, 200)}` }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+
+    await this.persistAndBroadcastGoal(task, nextGoal, { syncArtifact: true });
+    return {
+      ok: true,
+      goal: nextGoal,
+      rejectedEmptyEvidenceIds: merged.rejectedEmptyEvidenceIds,
+      newlyPassedCount: merged.newlyPassedCount,
+    };
+  }
+
+  async suggestVerifyCommands(task: TaskRow): Promise<string[]> {
+    const suggestions: string[] = [];
+    const seen = new Set<string>();
+    const add = (cmd: string) => {
+      const trimmed = cmd.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      // Avoid pipes/subshells rejected by Go VerifyWorktreeCommand
+      if (/[|`><\n\r]/.test(trimmed) || trimmed.includes('$(')) return;
+      seen.add(trimmed);
+      suggestions.push(trimmed);
+    };
+
+    const [project] = await this.deps.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, task.projectId))
+      .limit(1);
+    if (Array.isArray(project?.safeCommandsJson)) {
+      for (const sc of project.safeCommandsJson) {
+        if (typeof sc === 'string') add(sc);
+      }
+    }
+
+    const effectivePath = task.worktreePath || project?.repoPath;
+    if (
+      effectivePath &&
+      this.deps.hub.isHostOnline(task.hostId) &&
+      this.deps.hub.hasHostCapability(task.hostId, 'git.worktree.read_file')
+    ) {
+      const readProbe = async (relPath: string): Promise<string | null> => {
+        try {
+          const r = await this.deps.hub.requestHost<{ exists?: boolean; content?: string }>(
+            task.hostId,
+            createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+              worktreePath: effectivePath,
+              relPath,
+            }),
+            5_000,
+          );
+          return r?.exists && typeof r.content === 'string' ? r.content : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const [pkgRaw, goModRaw, cargoRaw, pyRaw] = await Promise.all([
+        readProbe('package.json'),
+        readProbe('go.mod'),
+        readProbe('Cargo.toml'),
+        readProbe('pyproject.toml'),
+      ]);
+
+      if (pkgRaw) {
+        try {
+          const pkg = JSON.parse(pkgRaw) as {
+            packageManager?: string;
+            scripts?: Record<string, string>;
+          };
+          const pm =
+            typeof pkg.packageManager === 'string' && pkg.packageManager.startsWith('pnpm')
+              ? 'pnpm'
+              : typeof pkg.packageManager === 'string' && pkg.packageManager.startsWith('yarn')
+                ? 'yarn'
+                : 'npm';
+          const runPrefix = pm === 'npm' ? 'npm run' : pm;
+          const scripts = pkg.scripts ?? {};
+          if (scripts.typecheck && scripts.test) {
+            add(`${runPrefix} typecheck && ${pm === 'npm' ? 'npm test' : `${pm} test`}`);
+          }
+          if (scripts.test) add(pm === 'npm' ? 'npm test' : `${pm} test`);
+          if (scripts.typecheck) add(`${runPrefix} typecheck`);
+          if (scripts.build) add(`${runPrefix} build`);
+        } catch {
+          // ignore invalid package.json
+        }
+      }
+      if (goModRaw) {
+        add('go test ./...');
+      }
+      if (cargoRaw) {
+        add('cargo test');
+      }
+      if (pyRaw) {
+        add('pytest');
+      }
+    }
+
+    if (suggestions.length === 0) {
+      add('pnpm test');
+      add('pnpm typecheck');
+      add('go test ./...');
+    }
+    return suggestions.slice(0, 8);
+  }
+
+  async configureGoal(
+    taskId: string,
+    input: ConfigureGoalInput,
+  ): Promise<{ ok: true; goal: TaskGoalContract | null; verifyResult?: Record<string, unknown> }> {
+    const [task] = await this.deps.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!task) throw new Error('Task not found');
+
+    const existing = (task.goalJson as TaskGoalContract | null | undefined) ?? null;
+    const action = input.action ?? (existing ? 'update' : 'arm');
+    const nowIso = new Date().toISOString();
+
+    if (action === 'stop') {
+      await this.persistAndBroadcastGoal(task, null, {
+        syncArtifact: true,
+        timelineStatus: 'stopped',
+        timelineSummary: '目标模式已退出',
+        disableWatchdog: true,
+      });
+      await recordAudit(this.deps.db, {
+        actor: input.actor,
+        action: 'task.goal.stopped',
+        targetType: 'task',
+        targetId: task.id,
+        ip: input.ip,
+        userAgent: input.userAgent,
+      });
+      return { ok: true, goal: null };
+    }
+
+    if (action === 'pause') {
+      if (!existing) return { ok: true, goal: null };
+      const paused: TaskGoalContract = {
+        ...existing,
+        status: 'paused',
+        lastDecisionReason: '目标模式已由用户手动暂停（可随时一键恢复推进）',
+        updatedAt: nowIso,
+      };
+      await this.persistAndBroadcastGoal(task, paused, {
+        syncArtifact: true,
+        timelineStatus: 'paused',
+        timelineSummary: '目标模式已暂停',
+      });
+      return { ok: true, goal: paused };
+    }
+
+    if (action === 'verify_now') {
+      const cmd = (input.verifyCommand ?? existing?.verifyCommand ?? '').trim();
+      if (!cmd) {
+        throw new Error('请先配置验证命令（如 pnpm test 或 go test ./...）');
+      }
+      const baseGoal: TaskGoalContract =
+        existing ??
+        createInitialGoalContract({
+          objective: input.objective?.trim() || task.description?.trim() || task.title,
+          verifyCommand: cmd,
+        });
+      const verifyingGoal: TaskGoalContract = {
+        ...baseGoal,
+        verifyCommand: cmd,
+        status: 'verifying',
+        lastDecisionReason: `正在宿主机执行验证命令：${cmd}`,
+        updatedAt: nowIso,
+      };
+      await this.persistAndBroadcastGoal(task, verifyingGoal, { syncArtifact: false });
+
+      let verifyRes: { ok: boolean; exitCode: number; timedOut?: boolean; durationMs?: number; output: string };
+      try {
+        verifyRes = await this.deps.taskService.verifyWorktreeCommand(task, cmd, 180);
+      } catch (err) {
+        verifyRes = {
+          ok: false,
+          exitCode: 1,
+          output: err instanceof Error ? err.message : String(err),
+        };
+      }
+      const passed = Boolean(verifyRes.ok && verifyRes.exitCode === 0);
+      const nextStatus = existing ? existing.status : 'active';
+      const afterGoal: TaskGoalContract = {
+        ...verifyingGoal,
+        status: nextStatus === 'verifying' ? 'active' : nextStatus,
+        lastVerifiedAt: new Date().toISOString(),
+        lastVerifyOk: passed,
+        lastVerifyOutput: (verifyRes.output ?? '').slice(-3000),
+        lastDecisionReason: passed
+          ? `验证命令通过（exit 0）：${cmd}`
+          : `验证命令失败（exit ${verifyRes.exitCode}）：${cmd}`,
+        updatedAt: new Date().toISOString(),
+      };
+      await this.persistAndBroadcastGoal(task, afterGoal, {
+        syncArtifact: true,
+        timelineStatus: passed ? 'verified' : 'verify_failed',
+        timelineSummary: afterGoal.lastDecisionReason ?? '',
+      });
+      return { ok: true, goal: afterGoal, verifyResult: verifyRes };
+    }
+
+    // arm / update / resume
+    let nextGoal: TaskGoalContract;
+    if (!existing || action === 'arm') {
+      const objective = (input.objective ?? existing?.objective ?? task.description ?? task.title).trim();
+      if (!objective) {
+        throw new Error('请填写目标内容');
+      }
+      nextGoal = createInitialGoalContract({
+        objective,
+        acceptanceCriteria: input.acceptanceCriteria,
+        verifyCommand:
+          input.verifyCommand !== undefined ? input.verifyCommand : (existing?.verifyCommand ?? null),
+        maxIterations: input.maxIterations ?? existing?.maxIterations ?? 15,
+        autoRotateContext: input.autoRotateContext ?? existing?.autoRotateContext ?? true,
+        contextRotatePercent: input.contextRotatePercent ?? existing?.contextRotatePercent ?? 75,
+        completionPromise: input.completionPromise ?? existing?.completionPromise ?? 'GOAL_COMPLETE',
+      });
+    } else {
+      const nextObjective =
+        input.objective !== undefined && input.objective.trim()
+          ? input.objective.trim().slice(0, 20_000)
+          : existing.objective;
+      let nextCriteria: GoalAcceptanceCriterion[] = existing.acceptanceCriteria;
+      if (Array.isArray(input.acceptanceCriteria)) {
+        nextCriteria = input.acceptanceCriteria
+          .map((item, idx) => {
+            const title = (item.title ?? '').trim().slice(0, 280);
+            if (!title) return null;
+            const evidence =
+              typeof item.evidence === 'string' && item.evidence.trim()
+                ? item.evidence.trim().slice(0, 500)
+                : item.passes
+                  ? '人工确认通过'
+                  : undefined;
+            return {
+              id: (item.id ?? '').trim() || `ac-${idx + 1}`,
+              title,
+              passes: Boolean(item.passes),
+              ...(evidence ? { evidence } : {}),
+              locked: item.locked !== false,
+              updatedAt: nowIso,
+            } satisfies GoalAcceptanceCriterion;
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null)
+          .slice(0, 24);
+        if (nextCriteria.length === 0) {
+          nextCriteria = extractDefaultAcceptanceCriteria(nextObjective);
+        }
+      }
+      let nextMaxIterations =
+        input.maxIterations !== undefined
+          ? clampMaxIterations(input.maxIterations, existing.maxIterations)
+          : existing.maxIterations;
+      let nextStatus = existing.status;
+      let nextNoProgress = existing.consecutiveNoProgress;
+      let nextReason = existing.lastDecisionReason ?? null;
+
+      if (action === 'resume') {
+        nextStatus = 'active';
+        nextNoProgress = 0;
+        if (existing.currentIteration >= nextMaxIterations) {
+          nextMaxIterations = clampMaxIterations(existing.currentIteration + 10, 25);
+        }
+        nextReason = '目标模式已恢复，将继续自主推进直至验收闭环';
+      }
+
+      nextGoal = {
+        ...existing,
+        status: nextStatus,
+        objective: nextObjective,
+        acceptanceCriteria: nextCriteria,
+        verifyCommand:
+          input.verifyCommand !== undefined
+            ? input.verifyCommand?.trim() || null
+            : existing.verifyCommand ?? null,
+        maxIterations: nextMaxIterations,
+        autoRotateContext:
+          input.autoRotateContext !== undefined
+            ? Boolean(input.autoRotateContext)
+            : existing.autoRotateContext,
+        contextRotatePercent:
+          input.contextRotatePercent !== undefined
+            ? clampRotatePercent(input.contextRotatePercent, existing.contextRotatePercent)
+            : existing.contextRotatePercent,
+        consecutiveNoProgress: nextNoProgress,
+        lastDecisionReason: nextReason,
+        updatedAt: nowIso,
+      };
+    }
+
+    const updatedTask = await this.persistAndBroadcastGoal(task, nextGoal, {
+      syncArtifact: true,
+      timelineStatus: nextGoal.status,
+      timelineSummary:
+        action === 'resume'
+          ? `目标模式已恢复（第 ${nextGoal.currentIteration}/${nextGoal.maxIterations} 轮）`
+          : action === 'arm'
+            ? `已启动目标模式（${nextGoal.acceptanceCriteria.length} 项验收标准${nextGoal.verifyCommand ? ` · 验证门禁：${nextGoal.verifyCommand}` : ''}）`
+            : undefined,
+    });
+
+    await recordAudit(this.deps.db, {
+      actor: input.actor,
+      action: `task.goal.${action}`,
+      targetType: 'task',
+      targetId: task.id,
+      detail: {
+        status: nextGoal.status,
+        criteriaCount: nextGoal.acceptanceCriteria.length,
+        verifyCommand: nextGoal.verifyCommand,
+        maxIterations: nextGoal.maxIterations,
+      },
+      ip: input.ip,
+      userAgent: input.userAgent,
+    });
+
+    if (
+      input.reviveNow &&
+      nextGoal.status === 'active' &&
+      updatedTask.status === 'review' &&
+      this.deps.hub.isHostOnline(updatedTask.hostId)
+    ) {
+      const built = buildGoalContinuationPrompts({
+        goal: nextGoal,
+        reasonCode: 'missing_sentinel',
+      });
+      await this.deps.sessionService
+        .sendMessage(
+          updatedTask,
+          built.visiblePrompt,
+          undefined,
+          'system:goal-engine',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { wirePromptOverride: built.wirePrompt },
+        )
+        .catch(() => {});
+    }
+
+    return { ok: true, goal: nextGoal };
+  }
+
+  private async collectLatestTurnAssistantText(
+    taskId: string,
+    sessionId: string | null,
+    goalArmedAtMs: number,
+  ): Promise<string> {
+    const whereClause = sessionId
+      ? and(
+          eq(hostEvents.taskId, taskId),
+          eq(hostEvents.sessionId, sessionId),
+          eq(hostEvents.eventType, 'message'),
+        )
+      : and(eq(hostEvents.taskId, taskId), eq(hostEvents.eventType, 'message'));
+
+    const recentMsgs = await this.deps.db
+      .select({ payloadJson: hostEvents.payloadJson, createdAt: hostEvents.createdAt })
+      .from(hostEvents)
+      .where(whereClause)
+      .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
+      .limit(80);
+
+    const turnAssistantChunks: string[] = [];
+    for (const row of recentMsgs) {
+      const p = (row.payloadJson ?? {}) as Record<string, unknown>;
+      const role = typeof p.role === 'string' ? p.role : '';
+      if (role === 'user') {
+        // Stop at the latest user/continuation prompt boundary so prior-turn sentinels never leak!
+        break;
+      }
+      const evMs = row.createdAt instanceof Date ? row.createdAt.getTime() : 0;
+      if (goalArmedAtMs > 0 && evMs > 0 && evMs + 1000 < goalArmedAtMs) {
+        break;
+      }
+      if (role === 'assistant' && typeof p.text === 'string') {
+        turnAssistantChunks.push(p.text);
+      }
+    }
+    return turnAssistantChunks.reverse().join('');
+  }
+
+  private async computeDiffFingerprint(
+    task: TaskRow,
+    passedCount: number,
+    verifyFailureSnippet?: string,
+  ): Promise<string> {
+    const diff = await this.deps.taskService
+      .getDiff(task)
+      .catch(() => ({ files: [], totalAdditions: 0, totalDeletions: 0 }));
+    const fileSig = Array.isArray(diff.files)
+      ? (diff.files as Array<{ path?: string; status?: string; additions?: number; deletions?: number }>)
+          .map((f) => `${f.path ?? ''}:${f.status ?? ''}:${f.additions ?? 0}:${f.deletions ?? 0}`)
+          .sort()
+          .join('|')
+      : '';
+    const raw = `diff:${fileSig}|add:${diff.totalAdditions}|del:${diff.totalDeletions}|ac:${passedCount}|vfail:${(verifyFailureSnippet ?? '').slice(0, 400)}`;
+    return shortHash(raw);
+  }
+
+  async evaluateSettledTurn(info: TaskTurnSettledInfo): Promise<void> {
+    if (this.stopped) return;
+    if (this.activeEvaluations.has(info.taskId)) return;
+    this.activeEvaluations.add(info.taskId);
+
+    try {
+      const [task] = await this.deps.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, info.taskId))
+        .limit(1);
+      if (!task) return;
+
+      const goal = task.goalJson as TaskGoalContract | null | undefined;
+      if (!goal || goal.status !== 'active') return;
+      if (
+        task.status === 'completed' ||
+        task.status === 'cancelled' ||
+        task.archivedAt != null
+      ) {
+        return;
+      }
+
+      // Guard 1: Pending queued user messages take priority
+      const remainingQueue = await this.deps.sessionService.listQueue(task.id).catch(() => []);
+      if (remainingQueue.some((q) => q.status === 'queued')) {
+        return;
+      }
+
+      // Guard 2: Human approval / plan review gate
+      const [[pendingApproval], taskSessions] = await Promise.all([
+        this.deps.db
+          .select({ id: approvals.id })
+          .from(approvals)
+          .where(and(eq(approvals.taskId, task.id), eq(approvals.status, 'pending')))
+          .limit(1),
+        this.deps.db
+          .select()
+          .from(sessions)
+          .where(eq(sessions.taskId, task.id))
+          .orderBy(desc(sessions.startedAt))
+          .limit(15),
+      ]);
+
+      const latestPrimary = taskSessions.find((s) => !isSideChannelRole(s.role)) ?? null;
+      // Avoid stale events from replaced/older sessions triggering evaluation while a newer session runs
+      if (info.sessionId && latestPrimary && info.sessionId !== latestPrimary.id) {
+        return;
+      }
+      if (
+        latestPrimary &&
+        ['starting', 'running'].includes(latestPrimary.status) &&
+        task.status === 'running'
+      ) {
+        return;
+      }
+
+      if (
+        pendingApproval ||
+        task.status === 'waiting_approval' ||
+        task.status === 'plan_review'
+      ) {
+        const pausedReason = '等待人工审批或计划确认，确认后自动继续推进';
+        if (goal.lastDecisionReason !== pausedReason) {
+          await this.persistAndBroadcastGoal(
+            task,
+            { ...goal, lastDecisionReason: pausedReason, updatedAt: new Date().toISOString() },
+            { syncArtifact: false },
+          );
+        }
+        return;
+      }
+
+      // Guard 3: Manual user interrupt auto-pauses Goal Mode instead of fighting the user
+      if (latestPrimary?.status === 'interrupted') {
+        const [latestStatusEv] = await this.deps.db
+          .select({ payloadJson: hostEvents.payloadJson })
+          .from(hostEvents)
+          .where(
+            and(
+              eq(hostEvents.taskId, task.id),
+              eq(hostEvents.sessionId, latestPrimary.id),
+              eq(hostEvents.eventType, 'status'),
+            ),
+          )
+          .orderBy(desc(hostEvents.createdAt))
+          .limit(1);
+        const statusPayload = (latestStatusEv?.payloadJson ?? {}) as Record<string, unknown>;
+        const isInfraInterrupt =
+          statusPayload.kind === 'host_interrupted' ||
+          statusPayload.reason === 'host_process_restarted' ||
+          statusPayload.reason === 'host_disconnected';
+        if (!isInfraInterrupt) {
+          const pausedGoal: TaskGoalContract = {
+            ...goal,
+            status: 'paused',
+            lastDecisionReason: '检测到用户手动中断，目标模式已自动暂停（可一键恢复）',
+            updatedAt: new Date().toISOString(),
+          };
+          await this.persistAndBroadcastGoal(task, pausedGoal, {
+            syncArtifact: true,
+            timelineStatus: 'paused',
+            timelineSummary: pausedGoal.lastDecisionReason ?? '',
+          });
+          return;
+        }
+      }
+
+      // Guard 4: Active child subtasks (helper awareness)
+      const childTasks = await this.deps.db
+        .select({ id: tasks.id, status: tasks.status })
+        .from(tasks)
+        .where(and(eq(tasks.parentTaskId, task.id), isNull(tasks.archivedAt)));
+      const activeChildren = childTasks.filter((c) =>
+        ['queued', 'running', 'waiting_approval', 'plan_review'].includes(c.status),
+      );
+      if (activeChildren.length > 0) {
+        return;
+      }
+
+      // Guard 5: Host must be online to evaluate/continue
+      if (!this.deps.hub.isHostOnline(task.hostId)) {
+        return;
+      }
+
+      // Sync `.agents/task/goal.json` from worktree with Anthropic Test-Ratchet
+      const ratchetMerged = await this.readAndMergeWorktreeGoalJson(task, goal);
+      let workingGoal = ratchetMerged.contract;
+      const rejectedEmptyEvidenceIds = ratchetMerged.rejectedEmptyEvidenceIds;
+
+      // Inspect ONLY the latest turn's assistant text for completion sentinel
+      const createdAtMs = Date.parse(workingGoal.createdAt);
+      const latestTurnAssistantText = await this.collectLatestTurnAssistantText(
+        task.id,
+        latestPrimary?.id ?? null,
+        Number.isFinite(createdAtMs) ? createdAtMs : 0,
+      );
+      const sentinelFound = hasGoalCompletionSentinel(
+        latestTurnAssistantText,
+        workingGoal.completionPromise,
+      );
+
+      let reasonCode: 'missing_sentinel' | 'unchecked_ac' | 'verify_failed' = 'missing_sentinel';
+      let verifyOutputForFollowup: string | undefined;
+      let verifyExitCodeForFollowup: number | null | undefined;
+
+      if (sentinelFound) {
+        // Free-chat single-criterion convenience when worktree/MCP isn't used
+        if (
+          !task.worktreePath &&
+          workingGoal.acceptanceCriteria.length === 1 &&
+          !workingGoal.acceptanceCriteria[0]!.passes &&
+          rejectedEmptyEvidenceIds.length === 0 &&
+          latestTurnAssistantText.trim().length > 20
+        ) {
+          workingGoal = {
+            ...workingGoal,
+            acceptanceCriteria: [
+              {
+                ...workingGoal.acceptanceCriteria[0]!,
+                passes: true,
+                evidence: latestTurnAssistantText.replace(/\s+/g, ' ').trim().slice(0, 180),
+                updatedAt: new Date().toISOString(),
+              },
+            ],
+          };
+        }
+
+        const unchecked = workingGoal.acceptanceCriteria.filter((c) => !c.passes);
+        if (unchecked.length > 0 || rejectedEmptyEvidenceIds.length > 0) {
+          reasonCode = 'unchecked_ac';
+        } else if (
+          workingGoal.verifyCommand?.trim() &&
+          this.deps.hub.hasHostCapability(task.hostId, 'git.worktree.verify')
+        ) {
+          // Deterministic Programmatic Verification Gate (Cursor / Symphony pattern)
+          const verifyCmd = workingGoal.verifyCommand.trim();
+          const verifyingState: TaskGoalContract = {
+            ...workingGoal,
+            status: 'verifying',
+            lastDecisionReason: `正在宿主机运行验证门禁：${verifyCmd}`,
+            updatedAt: new Date().toISOString(),
+          };
+          await this.persistAndBroadcastGoal(task, verifyingState, { syncArtifact: false });
+
+          let verifyRes: { ok: boolean; exitCode: number; output: string };
+          try {
+            verifyRes = await this.deps.taskService.verifyWorktreeCommand(task, verifyCmd, 180);
+          } catch (err) {
+            verifyRes = {
+              ok: false,
+              exitCode: 1,
+              output: err instanceof Error ? err.message : String(err),
+            };
+          }
+
+          const clippedOut = (verifyRes.output ?? '').slice(-3000);
+          const verifyOk = Boolean(verifyRes.ok && verifyRes.exitCode === 0);
+          workingGoal = {
+            ...workingGoal,
+            status: 'active',
+            lastVerifiedAt: new Date().toISOString(),
+            lastVerifyOk: verifyOk,
+            lastVerifyOutput: clippedOut,
+            lastVerifyFailureHash: verifyOk ? null : shortHash(clippedOut.slice(0, 500)),
+          };
+
+          if (!verifyOk) {
+            reasonCode = 'verify_failed';
+            verifyOutputForFollowup = clippedOut;
+            verifyExitCodeForFollowup = verifyRes.exitCode;
+          } else {
+            // All ACs passed + deterministic verifyCommand exited 0 => COMPLETED!
+            const completedAt = new Date().toISOString();
+            const completedGoal: TaskGoalContract = {
+              ...workingGoal,
+              status: 'completed',
+              completedAt,
+              updatedAt: completedAt,
+              lastDecisionReason: `全部 ${workingGoal.acceptanceCriteria.length} 项验收标准及验证门禁（${verifyCmd}）均已通过，目标达成`,
+              history: appendGoalHistory(workingGoal.history, {
+                round: workingGoal.currentIteration,
+                ts: completedAt,
+                sessionId: latestPrimary?.id ?? null,
+                outcome: 'completed',
+                reason: `验收全通过且 ${verifyCmd} 退出码 0`,
+                verifyExitCode: 0,
+              }),
+            };
+            await this.persistAndBroadcastGoal(task, completedGoal, {
+              syncArtifact: true,
+              disableWatchdog: true,
+              timelineStatus: 'completed',
+              timelineSummary: completedGoal.lastDecisionReason ?? '目标已达成',
+            });
+            await this.deps.pushService
+              ?.notifyOwner({
+                title: `🎯 目标达成：${task.title}`,
+                body: completedGoal.lastDecisionReason ?? '全部验收项与验证门禁均已通过',
+                tag: `goal-complete-${task.id}`,
+                url: `/?taskId=${task.id}`,
+              })
+              .catch(() => {});
+            return;
+          }
+        } else {
+          // No verifyCommand configured & all ACs passed with evidence + sentinel => COMPLETED!
+          const completedAt = new Date().toISOString();
+          const completedGoal: TaskGoalContract = {
+            ...workingGoal,
+            status: 'completed',
+            completedAt,
+            updatedAt: completedAt,
+            lastDecisionReason: `全部 ${workingGoal.acceptanceCriteria.length} 项验收标准已附证据通过，目标达成`,
+            history: appendGoalHistory(workingGoal.history, {
+              round: workingGoal.currentIteration,
+              ts: completedAt,
+              sessionId: latestPrimary?.id ?? null,
+              outcome: 'completed',
+              reason: '全部验收标准已附证据通过并输出完成信标',
+            }),
+          };
+          await this.persistAndBroadcastGoal(task, completedGoal, {
+            syncArtifact: true,
+            disableWatchdog: true,
+            timelineStatus: 'completed',
+            timelineSummary: completedGoal.lastDecisionReason ?? '目标已达成',
+          });
+          await this.deps.pushService
+            ?.notifyOwner({
+              title: `🎯 目标达成：${task.title}`,
+              body: completedGoal.lastDecisionReason ?? '全部验收项已通过',
+              tag: `goal-complete-${task.id}`,
+              url: `/?taskId=${task.id}`,
+            })
+            .catch(() => {});
+          return;
+        }
+      }
+
+      // Not completed yet -> Anti-Thrash & Max-Iterations checks
+      const passedCount = workingGoal.acceptanceCriteria.filter((c) => c.passes).length;
+      const diffFingerprint = await this.computeDiffFingerprint(
+        task,
+        passedCount,
+        verifyOutputForFollowup,
+      );
+      const madeProgress =
+        ratchetMerged.newlyPassedCount > 0 ||
+        (workingGoal.lastDiffFingerprint != null && diffFingerprint !== workingGoal.lastDiffFingerprint);
+      const nextConsecutiveNoProgress =
+        workingGoal.lastDiffFingerprint == null
+          ? 0
+          : madeProgress
+            ? 0
+            : workingGoal.consecutiveNoProgress + 1;
+
+      if (workingGoal.currentIteration >= workingGoal.maxIterations) {
+        const blockedAt = new Date().toISOString();
+        const blockedGoal: TaskGoalContract = {
+          ...workingGoal,
+          status: 'blocked',
+          consecutiveNoProgress: nextConsecutiveNoProgress,
+          lastDiffFingerprint: diffFingerprint,
+          lastDecisionReason: `已达到最大自治轮次上限 (${workingGoal.maxIterations}/${workingGoal.maxIterations})，已自动熔断等待人工确认`,
+          history: appendGoalHistory(workingGoal.history, {
+            round: workingGoal.currentIteration,
+            ts: blockedAt,
+            sessionId: latestPrimary?.id ?? null,
+            outcome: 'blocked_max_iterations',
+            reason: '达到最大自治轮次上限',
+            diffFingerprint,
+          }),
+          updatedAt: blockedAt,
+        };
+        await this.persistAndBroadcastGoal(task, blockedGoal, {
+          syncArtifact: true,
+          timelineStatus: 'blocked',
+          timelineSummary: blockedGoal.lastDecisionReason ?? '',
+        });
+        return;
+      }
+
+      if (nextConsecutiveNoProgress >= 3) {
+        const blockedAt = new Date().toISOString();
+        const blockedGoal: TaskGoalContract = {
+          ...workingGoal,
+          status: 'blocked',
+          consecutiveNoProgress: nextConsecutiveNoProgress,
+          lastDiffFingerprint: diffFingerprint,
+          lastDecisionReason: '连续 3 轮无代码变更或验收进展（疑似环境阻塞或死循环），已自动熔断暂停',
+          history: appendGoalHistory(workingGoal.history, {
+            round: workingGoal.currentIteration,
+            ts: blockedAt,
+            sessionId: latestPrimary?.id ?? null,
+            outcome: 'blocked_thrash',
+            reason: '连续 3 轮无进展，防死循环熔断',
+            diffFingerprint,
+          }),
+          updatedAt: blockedAt,
+        };
+        await this.persistAndBroadcastGoal(task, blockedGoal, {
+          syncArtifact: true,
+          timelineStatus: 'blocked',
+          timelineSummary: blockedGoal.lastDecisionReason ?? '',
+        });
+        return;
+      }
+
+      // Advance to next autonomous iteration immediately (0-cron wait!)
+      const nextRound = workingGoal.currentIteration + 1;
+      const nowIso = new Date().toISOString();
+      const outcome =
+        reasonCode === 'verify_failed'
+          ? 'continued_verify_failed'
+          : reasonCode === 'unchecked_ac'
+            ? 'continued_unchecked_ac'
+            : 'continued_missing_sentinel';
+
+      const ctxUsage = extractSessionContextPercent(
+        (latestPrimary?.tokenUsageJson ?? null) as Record<string, unknown> | null,
+        task.harness,
+      );
+      const shouldRotateContext = Boolean(
+        workingGoal.autoRotateContext &&
+          ctxUsage &&
+          ctxUsage.percent >= workingGoal.contextRotatePercent,
+      );
+
+      const provisionalGoal: TaskGoalContract = {
+        ...workingGoal,
+        currentIteration: nextRound,
+        consecutiveNoProgress: nextConsecutiveNoProgress,
+        lastDiffFingerprint: diffFingerprint,
+        updatedAt: nowIso,
+      };
+      const built = buildGoalContinuationPrompts({
+        goal: provisionalGoal,
+        reasonCode,
+        rejectedEmptyEvidenceIds,
+        verifyExitCode: verifyExitCodeForFollowup,
+        verifyOutput: verifyOutputForFollowup,
+      });
+
+      const finalReason = shouldRotateContext && ctxUsage
+        ? `上下文达 ${ctxUsage.percent}%（阈值 ${provisionalGoal.contextRotatePercent}%），已自动通过便携 Handoff 换新会话接力第 ${nextRound}/${provisionalGoal.maxIterations} 轮`
+        : built.decisionSummary;
+
+      const updatedGoal: TaskGoalContract = {
+        ...provisionalGoal,
+        lastDecisionReason: finalReason,
+        history: appendGoalHistory(workingGoal.history, {
+          round: nextRound,
+          ts: nowIso,
+          sessionId: latestPrimary?.id ?? null,
+          outcome: shouldRotateContext ? 'context_rotated' : outcome,
+          reason: finalReason,
+          ...(verifyExitCodeForFollowup !== undefined ? { verifyExitCode: verifyExitCodeForFollowup } : {}),
+          ...(verifyOutputForFollowup ? { verifyOutputSnippet: verifyOutputForFollowup.slice(-400) } : {}),
+          diffFingerprint,
+        }),
+      };
+
+      const persistedTask = await this.persistAndBroadcastGoal(task, updatedGoal, {
+        syncArtifact: true,
+        ...(shouldRotateContext
+          ? {
+              timelineStatus: 'context_rotated',
+              timelineSummary: finalReason,
+            }
+          : {}),
+      });
+
+      if (shouldRotateContext) {
+        await this.deps.sessionService.switchExecutor(persistedTask, this.deps.taskService, {
+          targetHarness: persistedTask.harness as HarnessKind,
+          targetChannelId: persistedTask.channelId ?? null,
+          targetModel: persistedTask.model,
+          targetEffort: persistedTask.effort,
+          forceFreshSession: true,
+          followUpPrompt: built.wirePrompt,
+          reason: `目标模式高水位自动换窗接力 (${ctxUsage?.percent ?? 0}%)`,
+          actor: 'system:goal-engine',
+        });
+      } else {
+        await this.deps.sessionService.sendMessage(
+          persistedTask,
+          built.visiblePrompt,
+          undefined,
+          'system:goal-engine',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { wirePromptOverride: built.wirePrompt },
+        );
+      }
+    } finally {
+      this.activeEvaluations.delete(info.taskId);
+    }
+  }
+}

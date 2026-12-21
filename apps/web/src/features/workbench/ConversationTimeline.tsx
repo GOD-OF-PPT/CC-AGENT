@@ -1056,6 +1056,14 @@ export function buildTimelineBlocks(params: {
           label,
           timestamp: ev.createdAt,
         });
+      } else if (ev.eventType === 'status' && p.kind === 'goal_status') {
+        const summary = typeof p.summary === 'string' && p.summary.trim() ? p.summary.trim() : '目标模式状态更新';
+        raw.push({
+          type: 'divider',
+          id: `goal-${ev.id}`,
+          label: `🎯 ${summary}`,
+          timestamp: ev.createdAt,
+        });
       } else if (ev.eventType === 'status' && p.kind === 'host_interrupted') {
         const label =
           typeof p.text === 'string' && p.text.trim()
@@ -2057,6 +2065,15 @@ export function isSupervisorWakeText(text: string): boolean {
   return /^\s*\[SUPERVISOR_WAKE\]/i.test(text);
 }
 
+export function isGoalContinueText(text: string): boolean {
+  return /^\s*\[GOAL_CONTINUE\b/i.test(text);
+}
+
+function summarizeGoalContinue(text: string): string {
+  const firstLine = text.split(/\r?\n/)[0]?.trim() ?? '';
+  return firstLine.replace(/^\[GOAL_CONTINUE[^\]]*\]\s*/i, '').trim() || '目标模式自动续跑';
+}
+
 function summarizeSupervisorWake(text: string): string {
   const noteMatch = text.match(/\bnote="([^"]+)"/);
   if (noteMatch?.[1]) return noteMatch[1];
@@ -2768,7 +2785,7 @@ export function ConversationTimeline({
     let lastUserTs: string | null = null;
     for (const b of blocks) {
       if (b.type === 'message' && b.role === 'user') {
-        if (b.timestamp && !isSupervisorWakeText(b.text)) {
+        if (b.timestamp && !isSupervisorWakeText(b.text) && !isGoalContinueText(b.text)) {
           lastUserTs = b.timestamp;
         } else if (!lastUserTs && b.timestamp) {
           lastUserTs = b.timestamp;
@@ -3165,8 +3182,9 @@ export function ConversationTimeline({
 
               if (block.role === 'user') {
                 const isWake = isSupervisorWakeText(block.text);
+                const isGoalCont = isGoalContinueText(block.text);
                 if (
-                  (block.isDelegated || isWake) &&
+                  (block.isDelegated || isWake || isGoalCont) &&
                   !block.crossSession &&
                   !block.chips?.length &&
                   !block.images?.length &&
@@ -3176,8 +3194,14 @@ export function ConversationTimeline({
                     <DelegatedUserBlock
                       blockId={block.id}
                       text={block.text}
-                      tagLabel={isWake ? '督导巡检唤醒' : '主控委托任务'}
-                      customSummary={isWake ? summarizeSupervisorWake(block.text) : undefined}
+                      tagLabel={isGoalCont ? '🎯 目标自治续跑' : isWake ? '督导巡检唤醒' : '主控委托任务'}
+                      customSummary={
+                        isGoalCont
+                          ? summarizeGoalContinue(block.text)
+                          : isWake
+                            ? summarizeSupervisorWake(block.text)
+                            : undefined
+                      }
                       forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
@@ -3512,7 +3536,7 @@ export function ConversationTimeline({
 
               const slotRole =
                 block.type === 'message' && block.role === 'user'
-                  ? (block.isDelegated || isSupervisorWakeText(block.text)) &&
+                  ? (block.isDelegated || isSupervisorWakeText(block.text) || isGoalContinueText(block.text)) &&
                     !block.chips?.length &&
                     !block.images?.length &&
                     !block.attachments?.length

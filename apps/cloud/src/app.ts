@@ -20,6 +20,7 @@ import type { DbHandle } from './db/index.js';
 import { createDharmaTtsRoutes, type DharmaTtsRouteOptions } from './dharma/tts.js';
 import { createExternalSessionRoutes, type ExternalSessionService } from './external/routes.js';
 import { createGithubRoutes, type GithubService } from './github/routes.js';
+import type { GoalEngine } from './goals/engine.js';
 import type { HostHub } from './hosts/hub.js';
 import { createHostRoutes, createPublicHostPairRoute } from './hosts/routes.js';
 import { createHostMcpRoute, createMcpRoutes } from './mcp/routes.js';
@@ -58,6 +59,7 @@ export interface CloudAppOptions {
   teamService: TeamService;
   mcpService: McpOrchestrationService;
   supervisorEngine: SupervisorEngine;
+  goalEngine?: GoalEngine;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
@@ -184,6 +186,7 @@ export function createApp(options: CloudAppOptions): Hono {
     options.supervisorEngine,
     options.externalService,
     options.automationScheduler,
+    options.goalEngine,
   );
   protectedApi.route('/tasks', taskRoutes);
   protectedApi.route('/threads', taskRoutes);

@@ -1059,8 +1059,16 @@ export function App() {
           title?: string;
           description?: string;
           watchdogEnabled?: boolean;
+          goal?: TaskItem['goal'];
         };
-        if (p.taskId && (typeof p.title === 'string' || typeof p.description === 'string' || typeof p.watchdogEnabled === 'boolean')) {
+        const hasGoalField = Object.prototype.hasOwnProperty.call(p, 'goal');
+        if (
+          p.taskId &&
+          (typeof p.title === 'string' ||
+            typeof p.description === 'string' ||
+            typeof p.watchdogEnabled === 'boolean' ||
+            hasGoalField)
+        ) {
           setTasks((prev) =>
             prev.map((t) =>
               t.id === p.taskId
@@ -1069,6 +1077,7 @@ export function App() {
                     ...(typeof p.title === 'string' ? { title: p.title } : {}),
                     ...(typeof p.description === 'string' ? { description: p.description } : {}),
                     ...(typeof p.watchdogEnabled === 'boolean' ? { watchdogEnabled: p.watchdogEnabled } : {}),
+                    ...(hasGoalField ? { goal: p.goal ?? null } : {}),
                   }
                 : t,
             ),
@@ -1082,6 +1091,7 @@ export function App() {
                     ...(typeof p.title === 'string' ? { title: p.title } : {}),
                     ...(typeof p.description === 'string' ? { description: p.description } : {}),
                     ...(typeof p.watchdogEnabled === 'boolean' ? { watchdogEnabled: p.watchdogEnabled } : {}),
+                    ...(hasGoalField ? { goal: p.goal ?? null } : {}),
                   },
                 }
               : prev,

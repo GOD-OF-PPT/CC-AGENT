@@ -138,9 +138,41 @@ describe('Thinking Readability, Goal Setting (/goal & Automations Picker) & Auth
       fileRefBtn!.click();
     });
     expect(openedFiles).toEqual([{ path: 'apps/web/src/App.tsx', line: 12 }]);
+
+    // Automated [GOAL_CONTINUE] continuation prompts fold cleanly as compact system rows
+    const goalBlocks = buildTimelineBlocks({
+      harness: 'codex',
+      liveEvents: [
+        {
+          id: 'gc-1',
+          seq: -2,
+          sessionId: 's1',
+          eventType: 'message',
+          payload: {
+            role: 'user',
+            text: '[GOAL_CONTINUE · 第 2/15 轮] 本轮未达成完工条件（当前验收 1/3），0 延迟自动续跑',
+          },
+          createdAt: '2026-12-21T08:05:00Z',
+        },
+      ],
+    });
+    await act(async () => {
+      root.render(
+        <ConversationTimeline
+          blocks={goalBlocks}
+          viewMode="showAll"
+          harness="codex"
+          emptyText="empty"
+          onOpenFilePath={() => {}}
+          onZoomImage={() => {}}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('🎯 目标自治续跑');
+    expect(container.textContent).toContain('本轮未达成完工条件');
   });
 
-  it('exposes /goal inline editor, /handoff authoritative skill with argumentHint, and /switch workbench action in Composer', async () => {
+  it('supports Goal Mode 2.0 command-as-launch (/goal <objective>), toolbar pill, live HUD controls, /handoff argumentHint, and /switch in Composer', async () => {
     vi.spyOn(skillsApi, 'list').mockResolvedValue({
       items: [
         {
@@ -153,14 +185,39 @@ describe('Thinking Readability, Goal Setting (/goal & Automations Picker) & Auth
         },
       ],
     });
+    vi.spyOn(tasksApi, 'getGoal').mockResolvedValue({
+      goal: null,
+      suggestedVerifyCommands: ['pnpm test', 'pnpm typecheck'],
+    });
 
-    const onSaveGoal = vi.fn().mockResolvedValue(undefined);
+    const onSubmit = vi.fn().mockResolvedValue(true);
+    const onGoalAction = vi.fn().mockResolvedValue(undefined);
     const onOpenSwitchStrip = vi.fn();
 
-    function TestComposerHost() {
+    const activeGoalContract = {
+      version: 2 as const,
+      status: 'active' as const,
+      objective: '完成 Goal Mode 2.0 重构并通过全部测试',
+      acceptanceCriteria: [
+        { id: 'ac-1', title: '重构 GoalEngine', passes: true, evidence: 'engine.ts passed' },
+        { id: 'ac-2', title: '补齐 Web HUD 测试', passes: false },
+      ],
+      verifyCommand: 'pnpm test',
+      completionPromise: 'GOAL_COMPLETE',
+      currentIteration: 2,
+      maxIterations: 15,
+      autoRotateContext: true,
+      contextRotatePercent: 75,
+      consecutiveNoProgress: 0,
+      lastDecisionReason: '本轮未达成完工条件，0 延迟自动续跑第 2/15 轮',
+      history: [],
+      createdAt: '2026-12-21T00:00:00Z',
+      updatedAt: '2026-12-21T00:05:00Z',
+    };
+
+    function TestComposerHost({ withActiveGoal }: { withActiveGoal?: boolean }) {
       const [prompt, setPrompt] = useState('/');
       const [chips, setChips] = useState<Array<{ id: string; kind: 'skill'; label: string; value: string }>>([]);
-      const [goal, setGoal] = useState('');
       return (
         <Composer
           composerMode="task"
@@ -170,7 +227,7 @@ describe('Thinking Readability, Goal Setting (/goal & Automations Picker) & Auth
             projectId: 'p-1',
             hostId: 'h-1',
             title: 'Demo Task',
-            description: goal,
+            description: '',
             status: 'review',
             mode: 'worktree',
             branchName: 'agent/t-1',
@@ -183,6 +240,7 @@ describe('Thinking Readability, Goal Setting (/goal & Automations Picker) & Auth
             queueOrder: 0,
             queuedOffline: false,
             watchdogEnabled: false,
+            goal: withActiveGoal ? activeGoalContract : null,
             createdAt: '2026-12-21T00:00:00Z',
             updatedAt: '2026-12-21T00:00:00Z',
           }}
@@ -198,7 +256,7 @@ describe('Thinking Readability, Goal Setting (/goal & Automations Picker) & Auth
             metrics: {},
             cloneRoot: null,
             createdAt: '2026-12-21T00:00:00Z',
-            version: '0.5.0',
+            version: '0.4.21',
             clis: [{ kind: 'codex', installed: true, credentialPresent: true }],
           }}
           activeProjectId="p-1"
@@ -230,12 +288,8 @@ describe('Thinking Readability, Goal Setting (/goal & Automations Picker) & Auth
           recentTasks={[]}
           busy={false}
           canCreateNew
-          sessionGoal={goal}
-          onSaveGoal={async (nextGoal, opts) => {
-            await onSaveGoal(nextGoal, opts);
-            setGoal(nextGoal);
-          }}
-          onSubmit={async () => true}
+          onGoalAction={onGoalAction}
+          onSubmit={onSubmit}
           onImmediateSwitchHarness={async () => {}}
           onInterrupt={async () => {}}
           onOpenDiff={() => {}}
@@ -251,14 +305,14 @@ describe('Thinking Readability, Goal Setting (/goal & Automations Picker) & Auth
       root.render(<TestComposerHost />);
     });
 
-    // `/` popover must list /goal, /switch, and global_skill /handoff (with argumentHint)
+    // `/` popover lists /goal, /switch, and /handoff with argumentHint
     const popoverText = container.querySelector('.cc-composer-popover')?.textContent ?? '';
     expect(popoverText).toContain('/goal');
     expect(popoverText).toContain('/switch');
     expect(popoverText).toContain('/handoff');
     expect(popoverText).toContain('What will the next session be used for?');
 
-    // Clicking /switch opens switch strip (not /handoff)
+    // Clicking /switch opens switch strip
     const switchBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('.cc-popover-row')).find((b) =>
       b.textContent?.includes('/switch'),
     );
@@ -268,46 +322,59 @@ describe('Thinking Readability, Goal Setting (/goal & Automations Picker) & Auth
     });
     expect(onOpenSwitchStrip).toHaveBeenCalledTimes(1);
 
-    // Typing `/` again reopens popover and clicking /goal opens inline goal editor panel
-    const composerTa = container.querySelector<HTMLTextAreaElement>('.cc-composer-input');
-    expect(composerTa).toBeTruthy();
+    // Command-as-launch: `/goal <objective>` + Enter dispatches onSubmit with promptOverride & goalOverride (NOT swallowed!)
+    const composerTa = container.querySelector<HTMLTextAreaElement>('.cc-composer-input')!;
     await act(async () => {
-      setNativeValue(composerTa!, '/');
+      setNativeValue(composerTa, '/goal 完成全部测试并通过构建');
     });
-    const goalBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('.cc-popover-row')).find((b) =>
-      b.textContent?.includes('/goal'),
+    await act(async () => {
+      composerTa.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        promptOverride: '完成全部测试并通过构建',
+        goalOverride: expect.objectContaining({
+          enabled: true,
+          objective: '完成全部测试并通过构建',
+        }),
+      }),
     );
-    expect(goalBtn).toBeTruthy();
-    await act(async () => {
-      goalBtn!.click();
-    });
 
-    const goalTextarea = container.querySelector<HTMLTextAreaElement>('.v3-goal-textarea');
-    expect(goalTextarea).toBeTruthy();
+    // Clicking `🎯 目标` toolbar pill toggles Goal Mode ready HUD
+    const goalPill = container.querySelector<HTMLButtonElement>('.cc-composer-goal-pill');
+    expect(goalPill).toBeTruthy();
     await act(async () => {
-      setNativeValue(goalTextarea!, '完成全部测试并通过构建');
+      goalPill!.click();
     });
-    const saveBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('.v3-goal-editor-actions button')).find(
-      (b) => b.textContent?.includes('保存目标'),
+    expect(container.querySelector('.v3-goal-hud')?.textContent).toContain('目标模式已就绪');
+
+    // Active TaskGoalContract renders live HUD (round, AC count, verify chip, pause & verify_now actions)
+    await act(async () => {
+      root.render(<TestComposerHost withActiveGoal />);
+    });
+    const hudText = container.querySelector('.v3-goal-hud')?.textContent ?? '';
+    expect(hudText).toContain('目标推进中');
+    expect(hudText).toContain('第 2/15 轮');
+    expect(hudText).toContain('验收 1/2');
+    expect(hudText).toContain('pnpm test');
+
+    const pauseBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('.v3-goal-hud-actions button')).find(
+      (b) => b.textContent?.includes('暂停'),
     );
-    expect(saveBtn).toBeTruthy();
+    expect(pauseBtn).toBeTruthy();
     await act(async () => {
-      saveBtn!.click();
+      pauseBtn!.click();
     });
-    expect(onSaveGoal).toHaveBeenCalledWith('完成全部测试并通过构建', { enableWatchdog: false });
+    expect(onGoalAction).toHaveBeenCalledWith({ action: 'pause' });
 
-    // Goal strip is immediately visible above composer after saving
-    expect(container.querySelector('.v3-goal-strip')?.textContent).toContain('完成全部测试并通过构建');
-
-    // Submitting `/goal <text>` directly via Enter persists goal without sending chat message
+    const verifyNowBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('.v3-goal-hud-actions button')).find(
+      (b) => b.textContent?.includes('立即验证'),
+    );
+    expect(verifyNowBtn).toBeTruthy();
     await act(async () => {
-      setNativeValue(composerTa!, '/goal 直接保存的新目标');
+      verifyNowBtn!.click();
     });
-    await act(async () => {
-      composerTa!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-    });
-    expect(onSaveGoal).toHaveBeenLastCalledWith('直接保存的新目标', { enableWatchdog: false });
-    expect(container.querySelector('.v3-goal-strip')?.textContent).toContain('直接保存的新目标');
+    expect(onGoalAction).toHaveBeenCalledWith({ action: 'verify_now' });
   });
 
   it('lets user pick an existing target session from dropdown in AutomationsUsagePage', async () => {

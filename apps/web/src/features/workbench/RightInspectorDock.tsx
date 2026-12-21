@@ -2794,6 +2794,55 @@ export function RightInspectorDock({
                         {ledgerNotesOpen ? '收起备忘' : '固定决策/备忘'}
                       </Button>
                     </div>
+                    {activeTask.goal && (
+                      <div
+                        className="v3-inspector-goal-summary"
+                        style={{
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          border: '1px solid var(--hair)',
+                          background: 'var(--well)',
+                          fontSize: 11.5,
+                          display: 'grid',
+                          gap: 4,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                          <strong>
+                            🎯 目标模式 ({activeTask.goal.status} · 第 {activeTask.goal.currentIteration}/
+                            {activeTask.goal.maxIterations} 轮 · 验收{' '}
+                            {activeTask.goal.acceptanceCriteria.filter((c) => c.passes).length}/
+                            {activeTask.goal.acceptanceCriteria.length})
+                          </strong>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={artBusy}
+                            onClick={async () => {
+                              setArtBusy(true);
+                              try {
+                                await tasksApi.updateGoal(activeTask.id, {
+                                  action: activeTask.goal?.status === 'active' ? 'pause' : 'resume',
+                                  reviveNow: activeTask.goal?.status !== 'active',
+                                });
+                                await onRefreshDetail?.();
+                              } finally {
+                                setArtBusy(false);
+                              }
+                            }}
+                          >
+                            {activeTask.goal.status === 'active' ? '暂停' : '恢复推进'}
+                          </Button>
+                        </div>
+                        <div style={{ color: 'var(--dim)' }}>{activeTask.goal.objective}</div>
+                        {activeTask.goal.verifyCommand && (
+                          <div className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                            验证门禁: {activeTask.goal.verifyCommand}
+                          </div>
+                        )}
+                      </div>
+                    )}
                     {ledgerGoalOpen && (
                       <div style={{ display: 'grid', gap: 6 }}>
                         <textarea

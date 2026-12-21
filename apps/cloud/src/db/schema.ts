@@ -10,6 +10,7 @@ import {
   timestamp,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
+import type { TaskGoalContract } from '../goals/types.js';
 
 // ================= M0 Tables =================
 
@@ -230,6 +231,7 @@ export const tasks = pgTable(
     autoSwitchEnabled: boolean('auto_switch_enabled').notNull().default(false),
     safeReturnEnabled: boolean('safe_return_enabled').notNull().default(false),
     watchdogEnabled: boolean('watchdog_enabled').notNull().default(false),
+    goalJson: jsonb('goal_json').$type<TaskGoalContract | null>(),
     originalHarness: text('original_harness'),
     originalChannelId: text('original_channel_id'),
     originalModel: text('original_model'),

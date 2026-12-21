@@ -646,7 +646,23 @@ export function buildDynamicPortableHandoff(
   }
 
   // Priority 3: Changed Files & Error Diagnostics (reference ledger.md without duplicating long diff lists when ledgerPath is set)
-  const diffSectionLines: string[] = ['## 变更文件与错误诊断'];
+  const goalSectionLines: string[] = [];
+  if (input.task.goalJson) {
+    const g = input.task.goalJson;
+    const passed = g.acceptanceCriteria.filter((c) => c.passes).length;
+    goalSectionLines.push(
+      `## 目标模式契约 (Goal Mode · ${g.status} · 第 ${g.currentIteration}/${g.maxIterations} 轮 · 验收 ${passed}/${g.acceptanceCriteria.length})`,
+      `- **锁定目标**: ${redactHandoffSensitive(g.objective.slice(0, 1200))}`,
+      ...(g.verifyCommand ? [`- **硬验证门禁**: \`${g.verifyCommand}\``] : []),
+      ...g.acceptanceCriteria.map(
+        (c) =>
+          `- [${c.passes ? 'x' : ' '}] \`${c.id}\` ${redactHandoffSensitive(c.title)}${c.evidence ? `（证据：${redactHandoffSensitive(c.evidence)}）` : ''}`,
+      ),
+      '',
+    );
+  }
+
+  const diffSectionLines: string[] = [...goalSectionLines, '## 变更文件与错误诊断'];
   const changed = Array.isArray(input.diffFiles) ? input.diffFiles : [];
   if (changed.length > 0) {
     if (hasLedgerRef) {

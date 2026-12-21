@@ -46,6 +46,7 @@ import {
 import type { ExternalSessionService } from '../external/routes.js';
 import { redactSecrets } from '../external/transcript.js';
 import type { GithubService } from '../github/routes.js';
+import type { GoalEngine } from '../goals/engine.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { PushService } from '../push/service.js';
 import { lookupHarnessAnchor, type SessionService } from '../sessions/service.js';
@@ -616,6 +617,44 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'update_goal_progress',
+    description:
+      '目标模式 (Goal Mode 2.0) 进度同步工具：按验收项 ID 更新 passes 状态并附上客观验证证据（evidence），或追加拆解后的子验收标准。禁止删除已有验收项；标记 passes=true 时必须填写非空 evidence。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: '可选目标任务 ID（省略时默认当前会话任务）。' },
+        criteriaUpdates: {
+          type: 'array',
+          description: '逐项更新验收标准的 passes 与客观 evidence（如测试结果、文件路径、命令退出码）。',
+          items: {
+            type: 'object',
+            required: ['id', 'passes'],
+            properties: {
+              id: { type: 'string' },
+              passes: { type: 'boolean' },
+              evidence: { type: 'string' },
+            },
+          },
+        },
+        newCriteria: {
+          type: 'array',
+          description: '可选追加细化后的子验收标准。',
+          items: {
+            type: 'object',
+            required: ['title'],
+            properties: {
+              title: { type: 'string' },
+              passes: { type: 'boolean' },
+              evidence: { type: 'string' },
+            },
+          },
+        },
+        note: { type: 'string', description: '可选当前阶段进展摘要。' },
+      },
+    },
+  },
 ];
 
 export interface McpOrchestrationDeps {
@@ -636,6 +675,7 @@ export interface McpOrchestrationDeps {
 export class McpOrchestrationService {
   private readonly deps: McpOrchestrationDeps;
   private supervisorHandler: SupervisorToolHandler | null = null;
+  private goalEngine: GoalEngine | null = null;
   private readonly settledSubtaskKeys = new Set<string>();
   private readonly settledHandoffKeys = new Set<string>();
   private readonly parentWakeChains = new Map<string, Promise<unknown>>();
@@ -654,6 +694,10 @@ export class McpOrchestrationService {
 
   setSupervisorHandler(handler: SupervisorToolHandler): void {
     this.supervisorHandler = handler;
+  }
+
+  setGoalEngine(engine: GoalEngine): void {
+    this.goalEngine = engine;
   }
 
   private async handleHostMcpCall(hostId: string, cmd: McpToolCallCommand): Promise<McpToolResultPayload> {
@@ -1655,6 +1699,29 @@ export class McpOrchestrationService {
               ? args.deployCommand.trim()
               : undefined,
           actor,
+        });
+      }
+
+      case 'update_goal_progress': {
+        if (!this.goalEngine) {
+          throw new Error('GoalEngine is not enabled on this server');
+        }
+        const targetTaskId =
+          (typeof args.taskId === 'string' && args.taskId.trim()) || effectiveTaskId;
+        if (!targetTaskId) {
+          throw new Error('update_goal_progress requires taskId');
+        }
+        const criteriaUpdates = Array.isArray(args.criteriaUpdates)
+          ? (args.criteriaUpdates as Array<{ id: string; passes: boolean; evidence?: string }>)
+          : [];
+        const newCriteria = Array.isArray(args.newCriteria)
+          ? (args.newCriteria as Array<{ title: string; passes?: boolean; evidence?: string }>)
+          : [];
+        const note = typeof args.note === 'string' ? args.note : undefined;
+        return this.goalEngine.applyAgentProgressUpdate(targetTaskId, {
+          criteriaUpdates,
+          newCriteria,
+          note,
         });
       }
 
