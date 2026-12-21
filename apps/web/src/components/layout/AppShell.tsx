@@ -27,6 +27,7 @@ import type {
   WorkbenchSelection,
 } from '../../features/workbench/sessionGrouping';
 import {
+  ActivityIcon,
   CheckIcon,
   ChevronDownIcon,
   ClockIcon,
@@ -96,7 +97,7 @@ interface AppShellProps {
   onOpenSettings: (tab?: 'hosts' | 'models' | 'quotas' | 'security' | 'appearance') => void;
   onOpenJumpPalette: () => void;
   onOpenShortcutsHelp?: () => void;
-  onOpenSecondaryView: (view: 'board' | 'automations' | 'workflows') => void;
+  onOpenSecondaryView: (view: 'board' | 'automations' | 'workflows' | 'usage') => void;
   onProbeWs?: () => void;
   onProbeOrReconnect: () => void;
   onJumpToPendingApproval?: () => void;
@@ -851,11 +852,21 @@ export function AppShell({
               type="button"
               className="cc-rail-view-btn"
               onClick={() => onOpenSecondaryView('automations')}
-              data-tip="自动化与用量"
+              data-tip="定时自动化"
               aria-label="自动化与用量"
             >
               <ClockIcon size={13} />
               <span>自动化</span>
+            </button>
+            <button
+              type="button"
+              className="cc-rail-view-btn"
+              onClick={() => onOpenSecondaryView('usage')}
+              data-tip="Token 多维用量统计"
+              aria-label="Token 用量统计"
+            >
+              <ActivityIcon size={13} />
+              <span>用量</span>
             </button>
           </div>
           <div className="cc-rail-sys-bar">
@@ -1085,6 +1096,15 @@ export function AppShell({
                 onClick={() => onOpenSecondaryView('automations')}
               >
                 <ClockIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className="v4-rail-icon-btn"
+                data-tip="Token 用量统计"
+                aria-label="Token 用量统计"
+                onClick={() => onOpenSecondaryView('usage')}
+              >
+                <ActivityIcon size={15} />
               </button>
               <button
                 type="button"

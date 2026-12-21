@@ -407,6 +407,7 @@ interface WorkbenchPageProps {
   onOpenDiffReview: () => void;
   onOpenPlanApproval?: () => void;
   onOpenTimeline?: () => void;
+  onOpenUsageAnalytics?: () => void;
   onOpenNewTask: (projectId?: string | null) => void;
   onOpenAddProject?: (hostId?: string | null) => void;
   onOpenJumpPalette?: () => void;
@@ -463,6 +464,7 @@ export function WorkbenchPage({
   onOpenDiffReview,
   onOpenPlanApproval,
   onOpenTimeline,
+  onOpenUsageAnalytics,
   onOpenNewTask,
   onOpenAddProject,
   onOpenJumpPalette,
@@ -5683,6 +5685,7 @@ export function WorkbenchPage({
           draftGoal={draftGoalState}
           onChangeDraftGoal={updateDraftGoalState}
           onGoalAction={handleGoalAction}
+          onOpenUsageAnalytics={onOpenUsageAnalytics}
           onChangeDraftHarness={(next, defaultModel, defaultEffort, channelId) => {
             setDraftHarness(next);
             setDraftChannelId(channelId ?? null);

@@ -96,6 +96,7 @@ import type { HostHub } from '../hosts/hub.js';
 import { serializeCatalog } from '../models/routes.js';
 import { searchHostWorkspaceFiles } from '../skills/routes.js';
 import type { TaskService } from '../tasks/service.js';
+import type { UsageService } from '../usage/service.js';
 
 const TEXT_ATTACHMENT_EXT_RE = /\.(?:txt|md|log|json|csv|ts|tsx|js|py|go)$/i;
 const MAX_SAVED_TEXT_ATTACHMENT_BYTES = 64 * 1024;
@@ -473,6 +474,7 @@ export class SessionService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
   private channelService: ModelChannelService | null = null;
+  private usageService: UsageService | null = null;
   private readonly turnSettledListeners: TaskTurnSettledListener[] = [];
   private beforeReattachReleasedTask: ((task: TaskRow) => Promise<void>) | null = null;
   private readonly softBudgetExceededListeners: Array<(info: { hostId: string; taskId: string; sessionId: string; channelId: string }) => Promise<void> | void> = [];
@@ -1440,6 +1442,10 @@ export class SessionService {
     this.channelService = channelService;
   }
 
+  setUsageService(usageService: UsageService): void {
+    this.usageService = usageService;
+  }
+
   onSoftBudgetExceeded(
     listener: (info: { hostId: string; taskId: string; sessionId: string; channelId: string }) => Promise<void> | void,
   ): void {
@@ -2105,6 +2111,7 @@ export class SessionService {
       .set({ status: 'review', updatedAt: now })
       .where(eq(tasks.id, task.id));
     await this.recordSessionWatermark(task.id, latest.id);
+    await this.usageService?.recordEstimatedTurnIfMissing(task.hostId, task.id, latest.id).catch(() => {});
     await this.pauseQueuedItems(task.id);
 
     await recordAudit(this.db, {
@@ -5842,6 +5849,7 @@ export class SessionService {
 
     if (env.sessionId) {
       await this.recordSessionWatermark(env.taskId, env.sessionId).catch(() => {});
+      await this.usageService?.recordEstimatedTurnIfMissing(hostId, env.taskId, env.sessionId).catch(() => {});
     }
 
     const sessionRole = sessionRow?.role ?? null;
@@ -6277,6 +6285,8 @@ export class SessionService {
           }
         }
 
+        await this.usageService?.recordEstimatedTurnIfMissing(hostId, env.taskId, env.sessionId).catch(() => {});
+
         for (const listener of this.turnSettledListeners) {
           void Promise.resolve(
             listener({
@@ -6315,10 +6325,19 @@ export class SessionService {
     }
 
     if (env.eventType === 'usage' && env.sessionId) {
-      await this.db
-        .update(sessions)
-        .set({ tokenUsageJson: payload })
-        .where(eq(sessions.id, env.sessionId));
+      if (this.usageService) {
+        await this.usageService.recordLiveUsageEvent(hostId, env).catch(async () => {
+          await this.db
+            .update(sessions)
+            .set({ tokenUsageJson: payload })
+            .where(eq(sessions.id, env.sessionId!));
+        });
+      } else {
+        await this.db
+          .update(sessions)
+          .set({ tokenUsageJson: payload })
+          .where(eq(sessions.id, env.sessionId));
+      }
 
       if (this.channelService) {
         const [ses] = await this.db

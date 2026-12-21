@@ -4,11 +4,13 @@ import {
   automationsApi,
   usageApi,
   type AutomationItem,
+  type HostItem,
   type ModelChannelItem,
   type ProjectItem,
   type TaskItem,
   type UsageSummaryResponse,
 } from '../../lib/api';
+import { UsageAnalyticsPage } from '../usage/UsageAnalyticsPage';
 import { formatUiError } from '../../lib/uiError';
 import { Badge, Banner, Button, Card, FieldHint, HarnessBadge, StatePanel, StudioSelect } from '../../components/ui/primitives';
 import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
@@ -16,6 +18,7 @@ import { resolveChannelModels } from '../../lib/modelCatalog';
 
 interface AutomationsUsagePageProps {
   projects: ProjectItem[];
+  hosts?: HostItem[];
   tasks?: TaskItem[];
   modelChannels?: ModelChannelItem[];
   onOpenTask: (taskId: string) => void;
@@ -50,6 +53,7 @@ function isValidFiveFieldCron(expr: string): boolean {
 
 export function AutomationsUsagePage({
   projects,
+  hosts = [],
   tasks = [],
   modelChannels = [],
   onOpenTask,
@@ -237,7 +241,7 @@ export function AutomationsUsagePage({
               className={activeTab === 'usage' ? 'active' : ''}
               onClick={() => setActiveTab('usage')}
             >
-              近 30 天用量
+              用量统计
             </button>
           </div>
           <Button
@@ -273,95 +277,13 @@ export function AutomationsUsagePage({
       )}
 
       {activeTab === 'usage' && (
-        usage ? (
-          <Card
-            title="近 30 天用量与运行统计"
-            subtitle={usage.disclaimer}
-            action={<Badge tone="blue">{usage.totals.sessions} 会话</Badge>}
-          >
-            <div className="cc-kpi-grid">
-              <div className="cc-kpi-tile">
-                <div className="cc-kpi-label">总输入 Token</div>
-                <strong className="cc-kpi-value mono">{usage.totals.inputTokens.toLocaleString()}</strong>
-              </div>
-              <div className="cc-kpi-tile">
-                <div className="cc-kpi-label">总输出 Token</div>
-                <strong className="cc-kpi-value mono">{usage.totals.outputTokens.toLocaleString()}</strong>
-              </div>
-              <div className="cc-kpi-tile">
-                <div className="cc-kpi-label">Codex 生图次数</div>
-                <strong className="cc-kpi-value mono" style={{ color: 'var(--blue)' }}>{usage.totals.imageCalls}</strong>
-              </div>
-              <div className="cc-kpi-tile">
-                <div className="cc-kpi-label">限流 / 额度错误</div>
-                <strong
-                  className="cc-kpi-value mono"
-                  style={{ color: usage.totals.rateLimits > 0 ? 'var(--amber)' : 'var(--green)' }}
-                >
-                  {usage.totals.rateLimits}
-                </strong>
-              </div>
-            </div>
-
-            {usage.byHarness.length > 0 ? (
-              <div style={{ display: 'grid', gap: 6 }}>
-                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--dim)' }}>按执行器 CLI 汇总</div>
-                {usage.byHarness.map((row) => (
-                  <div key={row.harness} className="cc-usage-table-row">
-                    <div>
-                      <HarnessBadge kind={(row.harness as HarnessKind) || 'codex'} />
-                    </div>
-                    <span className="mono">{row.sessions} 会话</span>
-                    <span className="mono">
-                      In {row.inputTokens.toLocaleString()} / Out {row.outputTokens.toLocaleString()}
-                    </span>
-                    <span className="mono" style={{ color: row.rateLimits > 0 ? 'var(--amber)' : 'var(--dim)' }}>
-                      限流 {row.rateLimits}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <FieldHint>近 30 天暂无按执行器维度汇总的调用记录</FieldHint>
-            )}
-
-            {usage.byChannel && usage.byChannel.length > 0 && (
-              <div style={{ display: 'grid', gap: 6, marginTop: 12 }}>
-                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--dim)' }}>
-                  自定义模型渠道用量明细
-                </div>
-                {usage.byChannel.map((row) => (
-                  <div key={row.channelId} className="cc-usage-table-row is-channel">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                      <Badge tone="purple">{row.channelName}</Badge>
-                      <HarnessBadge kind={(row.carrierHarness as HarnessKind) || 'claude'} />
-                    </div>
-                    <span className="mono">{row.sessions} 会话</span>
-                    <span className="mono">
-                      In {row.inputTokens.toLocaleString()} / Out {row.outputTokens.toLocaleString()}
-                    </span>
-                    <span className="mono" style={{ color: 'var(--blue)' }}>
-                      ${row.estimatedCostUsd.toFixed(4)}
-                    </span>
-                    <span className="mono" style={{ color: row.rateLimits > 0 ? 'var(--amber)' : 'var(--dim)' }}>
-                      限流 {row.rateLimits}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </Card>
-        ) : initialLoading ? (
-          <StatePanel variant="loading" title="正在加载近 30 天用量统计…" />
-        ) : (
-          <StatePanel
-            variant="error"
-            title="用量统计加载失败"
-            description={error || '无法连接服务端拉取用量统计，请重试。'}
-            actionLabel="重新加载"
-            onAction={() => void refresh(true)}
-          />
-        )
+        <UsageAnalyticsPage
+          embedded
+          projects={projects}
+          hosts={hosts}
+          modelChannels={modelChannels}
+          onOpenTask={onOpenTask}
+        />
       )}
 
       {activeTab === 'schedules' && (

@@ -43,7 +43,7 @@ export interface JumpPaletteModalProps {
   onOpenAddProject?: () => void;
   onNewThreadInContext?: () => void;
   onOpenSettings: () => void;
-  onOpenSecondaryView: (view: 'board' | 'automations' | 'workflows') => void;
+  onOpenSecondaryView: (view: 'board' | 'automations' | 'workflows' | 'usage') => void;
   onToggleSidebar?: () => void;
   onToggleInspector?: () => void;
   onOpenDiffInspector?: () => void;
@@ -290,6 +290,7 @@ export function JumpPaletteModal({
       { kind: 'action', key: 'act:board', label: '打开 7 列任务看板', hint: '二级视图', run: () => onOpenSecondaryView('board') },
       { kind: 'action', key: 'act:auto', label: '打开定时自动化与用量', hint: '二级视图', run: () => onOpenSecondaryView('automations') },
       { kind: 'action', key: 'act:wf', label: '打开多步骤工作流', hint: '二级视图', run: () => onOpenSecondaryView('workflows') },
+      { kind: 'action', key: 'act:usage', label: '打开 Token 多维用量统计看板', hint: '用量分析', run: () => onOpenSecondaryView('usage') },
       { kind: 'action', key: 'act:settings', label: '打开设置与宿主机弹窗', hint: '⌘,', run: onOpenSettings },
       { kind: 'action', key: 'act:theme', label: '切换深色 / 浅色明暗模式', hint: '外观', run: onToggleTheme },
       ...(onToggleThemePreset

@@ -158,3 +158,39 @@ func TestClaudeHandleLineIgnoresSubagentStreamEvents(t *testing.T) {
 		t.Fatalf("expected only top-level assistant thought, got %#v", thoughts)
 	}
 }
+
+func TestClaudeHandleLineResultEnrichesUsageWithCostAndModelUsage(t *testing.T) {
+	var events []emittedClaudeEvent
+	s := newTestClaudeSession(&events)
+
+	feedClaudeLine(s, `{"type":"result","session_id":"cl_cost_1","is_error":false,"duration_ms":3420,"total_cost_usd":0.1425,"usage":{"input_tokens":1800,"cache_creation_input_tokens":6400,"cache_read_input_tokens":42000,"output_tokens":950},"modelUsage":{"claude-opus-4-6":{"inputTokens":1800,"outputTokens":950}}}`)
+
+	var usageMap map[string]any
+	for _, ev := range events {
+		if ev.eventType == protocol.UnifiedEventTypeUsage {
+			m, ok := ev.payload.(map[string]any)
+			if !ok {
+				t.Fatalf("expected map[string]any usage payload, got %T", ev.payload)
+			}
+			usageMap = m
+		}
+	}
+	if usageMap == nil {
+		t.Fatalf("expected UnifiedEventTypeUsage to be emitted")
+	}
+	if usageMap["cache_read_input_tokens"] != float64(42000) {
+		t.Fatalf("expected cache_read_input_tokens=42000, got %#v", usageMap["cache_read_input_tokens"])
+	}
+	if usageMap["cache_creation_input_tokens"] != float64(6400) {
+		t.Fatalf("expected cache_creation_input_tokens=6400, got %#v", usageMap["cache_creation_input_tokens"])
+	}
+	if usageMap["total_cost_usd"] != float64(0.1425) {
+		t.Fatalf("expected total_cost_usd=0.1425, got %#v", usageMap["total_cost_usd"])
+	}
+	if usageMap["duration_ms"] != int64(3420) {
+		t.Fatalf("expected duration_ms=3420, got %#v", usageMap["duration_ms"])
+	}
+	if _, ok := usageMap["modelUsage"].(map[string]any); !ok {
+		t.Fatalf("expected modelUsage map to be preserved, got %#v", usageMap["modelUsage"])
+	}
+}

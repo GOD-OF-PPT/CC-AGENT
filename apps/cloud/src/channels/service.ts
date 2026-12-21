@@ -177,16 +177,40 @@ function slugifyChannelName(raw: string): string {
 }
 
 function extractSessionTokens(usage: Record<string, unknown>): { input: number; output: number } {
-  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  const norm = (usage.__normalizedTotals as Record<string, unknown> | undefined) ?? undefined;
+  if (norm && (num(norm.inputTokens) > 0 || num(norm.outputTokens) > 0)) {
+    return {
+      input: num(norm.inputTokens),
+      output: num(norm.outputTokens),
+    };
+  }
+  const tokenUsage = (usage.tokenUsage as Record<string, unknown> | undefined) ?? undefined;
+  const tokenUsageTotal = (tokenUsage?.total as Record<string, unknown> | undefined) ?? undefined;
+  if (tokenUsageTotal) {
+    const tuIn = num(tokenUsageTotal.inputTokens) || num(tokenUsageTotal.input_tokens);
+    const tuOut =
+      num(tokenUsageTotal.outputTokens) ||
+      num(tokenUsageTotal.output_tokens) ||
+      num(tokenUsageTotal.reasoningOutputTokens) ||
+      num(tokenUsageTotal.reasoning_output_tokens);
+    if (tuIn > 0 || tuOut > 0) {
+      return { input: tuIn, output: tuOut };
+    }
+  }
   const sub = (usage.usage as Record<string, unknown> | undefined) ?? {};
   const totalObj = (usage.total as Record<string, unknown> | undefined) ?? {};
   const input =
-    num(usage.inputTokens) ||
-    num(usage.input_tokens) ||
-    num(sub.inputTokens) ||
-    num(sub.input_tokens) ||
-    num(totalObj.inputTokens) ||
-    num(totalObj.input_tokens);
+    (num(usage.inputTokens) ||
+      num(usage.input_tokens) ||
+      num(sub.inputTokens) ||
+      num(sub.input_tokens) ||
+      num(totalObj.inputTokens) ||
+      num(totalObj.input_tokens)) +
+    num(usage.cache_creation_input_tokens) +
+    num(usage.cache_read_input_tokens) +
+    num(sub.cache_creation_input_tokens) +
+    num(sub.cache_read_input_tokens);
   const output =
     num(usage.outputTokens) ||
     num(usage.output_tokens) ||

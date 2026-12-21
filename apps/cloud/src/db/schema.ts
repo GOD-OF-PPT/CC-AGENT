@@ -836,6 +836,59 @@ export const taskHandoffContracts = pgTable(
   ],
 );
 
+// ================= Multi-Dimensional Token Usage Analytics Tables =================
+
+export const tokenUsageLedger = pgTable(
+  'token_usage_ledger',
+  {
+    id: text('id').primaryKey(),
+    sourceKey: text('source_key').notNull().unique(),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    taskId: text('task_id').references(() => tasks.id, { onDelete: 'cascade' }),
+    sessionId: text('session_id').references(() => sessions.id, { onDelete: 'cascade' }),
+    harness: text('harness').notNull(),
+    channelId: text('channel_id'),
+    billingKind: text('billing_kind').notNull().default('subscription'), // 'subscription' | 'byok_api'
+    model: text('model').notNull().default(''),
+    effort: text('effort').notNull().default(''),
+    sessionRole: text('session_role').notNull().default('primary'),
+    orchestrationSource: text('orchestration_source').notNull().default('manual'),
+    uncachedInputTokens: integer('uncached_input_tokens').notNull().default(0),
+    cacheWriteTokens: integer('cache_write_tokens').notNull().default(0),
+    cacheReadTokens: integer('cache_read_tokens').notNull().default(0),
+    outputTokens: integer('output_tokens').notNull().default(0),
+    reasoningTokens: integer('reasoning_tokens').notNull().default(0),
+    totalTokens: integer('total_tokens').notNull().default(0),
+    contextUsedTokens: integer('context_used_tokens'),
+    contextWindowTokens: integer('context_window_tokens'),
+    actualCostUsd: doublePrecision('actual_cost_usd').notNull().default(0),
+    equivalentCostUsd: doublePrecision('equivalent_cost_usd').notNull().default(0),
+    isEstimated: boolean('is_estimated').notNull().default(false),
+    recordedAt: timestamp('recorded_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_tul_recorded_at').on(table.recordedAt),
+    index('idx_tul_task_id').on(table.taskId),
+    index('idx_tul_session_id').on(table.sessionId),
+    index('idx_tul_project_id').on(table.projectId),
+    index('idx_tul_harness_model').on(table.harness, table.model),
+  ],
+);
+
+export const modelPricingOverrides = pgTable('model_pricing_overrides', {
+  id: text('id').primaryKey(),
+  modelPattern: text('model_pattern').notNull().unique(),
+  displayName: text('display_name').notNull().default(''),
+  inputPricePer1M: doublePrecision('input_price_per_1m').notNull().default(0),
+  cacheWritePricePer1M: doublePrecision('cache_write_price_per_1m').notNull().default(0),
+  cacheReadPricePer1M: doublePrecision('cache_read_price_per_1m').notNull().default(0),
+  outputPricePer1M: doublePrecision('output_price_per_1m').notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const schema = {
   users,
   credentials,
@@ -871,6 +924,8 @@ export const schema = {
   threadCheckpoints,
   sessionMessages,
   taskHandoffContracts,
+  tokenUsageLedger,
+  modelPricingOverrides,
 };
 
 export type Schema = typeof schema;
@@ -891,4 +946,6 @@ export type ThreadCheckpointRow = typeof threadCheckpoints.$inferSelect;
 export type ModelChannelRow = typeof modelChannels.$inferSelect;
 export type SessionMessageRow = typeof sessionMessages.$inferSelect;
 export type TaskHandoffContractRow = typeof taskHandoffContracts.$inferSelect;
+export type TokenUsageLedgerRow = typeof tokenUsageLedger.$inferSelect;
+export type ModelPricingOverrideRow = typeof modelPricingOverrides.$inferSelect;
 export { integer };

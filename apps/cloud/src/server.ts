@@ -23,6 +23,7 @@ import { SkillsCatalogService } from './skills/routes.js';
 import { SupervisorEngine } from './supervisor/engine.js';
 import { TaskService } from './tasks/service.js';
 import { TeamService } from './teams/routes.js';
+import { UsageService } from './usage/service.js';
 import { WorkflowEngine } from './workflows/engine.js';
 
 export interface CloudServerOptions {
@@ -93,6 +94,9 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     offlineTaskGraceMs: options.offlineTaskGraceMs ?? options.sessionServiceOptions?.offlineTaskGraceMs,
   });
   sessionService.setChannelService(channelService);
+  const usageService = new UsageService(dbHandle.db);
+  sessionService.setUsageService(usageService);
+  await usageService.backfillHistoricalUsage().catch(() => {});
   sessionService.onTaskTurnSettled(({ hostId }) => {
     void taskService.drainConcurrencyQueue(hostId).catch(() => {});
     quotaService.requestHostQuotaPoll(hostId, { minIntervalMs: 45_000 });
@@ -227,6 +231,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     mcpService,
     supervisorEngine,
     goalEngine,
+    usageService,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),

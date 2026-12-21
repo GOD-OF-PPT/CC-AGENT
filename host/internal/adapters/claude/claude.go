@@ -401,6 +401,9 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 		Message         json.RawMessage `json:"message"`
 		Event           json.RawMessage `json:"event"`
 		Usage           json.RawMessage `json:"usage"`
+		TotalCostUSD    *float64        `json:"total_cost_usd"`
+		DurationMS      *int64          `json:"duration_ms"`
+		ModelUsage      map[string]any  `json:"modelUsage"`
 		Result          string          `json:"result"`
 		IsError         bool            `json:"is_error"`
 	}
@@ -570,7 +573,21 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 		}
 		if s.cb.Emit != nil {
 			if len(env.Usage) > 0 {
-				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeUsage, json.RawMessage(env.Usage))
+				var usagePayload any = json.RawMessage(env.Usage)
+				var usageMap map[string]any
+				if json.Unmarshal(env.Usage, &usageMap) == nil && usageMap != nil {
+					if env.TotalCostUSD != nil {
+						usageMap["total_cost_usd"] = *env.TotalCostUSD
+					}
+					if env.DurationMS != nil {
+						usageMap["duration_ms"] = *env.DurationMS
+					}
+					if len(env.ModelUsage) > 0 {
+						usageMap["modelUsage"] = env.ModelUsage
+					}
+					usagePayload = usageMap
+				}
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeUsage, usagePayload)
 			}
 			if env.IsError {
 				redacted := redact.String(env.Result)

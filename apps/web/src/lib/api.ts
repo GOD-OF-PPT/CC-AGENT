@@ -2432,9 +2432,261 @@ export const automationsApi = {
   },
 };
 
+export interface UsageTokenMetrics {
+  uncachedInputTokens: number;
+  cacheWriteTokens: number;
+  cacheReadTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  cacheHitRate: number;
+  actualCostUsd: number;
+  subscriptionEquivalentUsd: number;
+  equivalentCostUsd: number;
+}
+
+export interface UsageAnalyticsSeriesPoint {
+  bucket: string;
+  label: string;
+  uncachedInputTokens: number;
+  cacheWriteTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  actualCostUsd: number;
+  subscriptionEquivalentUsd: number;
+  turns: number;
+  byHarness: Record<string, number>;
+  byOrchestration: Record<string, number>;
+}
+
+export interface UsageAnalyticsResponse {
+  disclaimer: string;
+  range: {
+    from: string;
+    to: string;
+    granularity: 'hour' | 'day' | 'week' | 'month';
+  };
+  totals: UsageTokenMetrics & {
+    tasks: number;
+    sessions: number;
+    turns: number;
+    exactTurns: number;
+    estimatedTurns: number;
+    avgTokensPerTurn: number;
+    rateLimits: number;
+    imageCalls: number;
+  };
+  series: UsageAnalyticsSeriesPoint[];
+  byHarness: Array<
+    UsageTokenMetrics & {
+      harness: string;
+      sessions: number;
+      turns: number;
+      rateLimits: number;
+      imageCalls: number;
+    }
+  >;
+  byChannel: Array<
+    UsageTokenMetrics & {
+      channelId: string;
+      channelName: string;
+      billingKind: 'subscription' | 'byok_api';
+      carrierHarness: string;
+      wireProtocol: string;
+      sessions: number;
+      turns: number;
+      rateLimits: number;
+    }
+  >;
+  byModel: Array<
+    UsageTokenMetrics & {
+      model: string;
+      harness: string;
+      effort: string;
+      sessions: number;
+      turns: number;
+      avgTokensPerTurn: number;
+      reasoningSharePercent: number;
+    }
+  >;
+  byProject: Array<
+    UsageTokenMetrics & {
+      projectId: string;
+      projectName: string;
+      hostId: string;
+      hostName: string;
+      tasks: number;
+      turns: number;
+    }
+  >;
+  byHost: Array<
+    UsageTokenMetrics & {
+      hostId: string;
+      hostName: string;
+      online: boolean;
+      tasks: number;
+      turns: number;
+    }
+  >;
+  byOrchestration: Array<
+    UsageTokenMetrics & {
+      source: string;
+      tasks: number;
+      sessions: number;
+      turns: number;
+    }
+  >;
+  byRole: Array<
+    UsageTokenMetrics & {
+      role: string;
+      sessions: number;
+      turns: number;
+    }
+  >;
+  topTasks: Array<
+    UsageTokenMetrics & {
+      taskId: string;
+      title: string;
+      projectId: string | null;
+      projectName: string;
+      harnesses: string[];
+      orchestrationSource: string;
+      turns: number;
+      lastActiveAt: string | null;
+    }
+  >;
+}
+
+export interface TaskUsageTurnItem {
+  id: string;
+  turnIndex: number;
+  sessionId: string | null;
+  harness: string;
+  model: string;
+  effort: string;
+  billingKind: 'subscription' | 'byok_api';
+  sessionRole: string;
+  uncachedInputTokens: number;
+  cacheWriteTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  contextUsedTokens: number | null;
+  contextWindowTokens: number | null;
+  actualCostUsd: number;
+  equivalentCostUsd: number;
+  isEstimated: boolean;
+  recordedAt: string;
+}
+
+export interface TaskUsageSummaryResponse {
+  taskId: string;
+  totals: UsageTokenMetrics & {
+    turns: number;
+    exactTurns: number;
+    estimatedTurns: number;
+  };
+  byHarness: Array<
+    UsageTokenMetrics & {
+      harness: string;
+      channelId: string | null;
+      channelName: string | null;
+      billingKind: 'subscription' | 'byok_api';
+      turns: number;
+      sharePercent: number;
+    }
+  >;
+  turns: TaskUsageTurnItem[];
+}
+
+export interface ModelPricingOverrideItem {
+  id: string;
+  modelPattern: string;
+  displayName: string;
+  inputPricePer1M: number;
+  cacheWritePricePer1M: number;
+  cacheReadPricePer1M: number;
+  outputPricePer1M: number;
+  updatedAt: string;
+}
+
+export interface ModelPricingCatalogResponse {
+  publicPresets: Array<{
+    pattern: string;
+    displayName: string;
+    provider: string;
+    matchers: string[];
+    inputPricePer1M: number;
+    cacheWritePricePer1M: number;
+    cacheReadPricePer1M: number;
+    outputPricePer1M: number;
+  }>;
+  overrides: ModelPricingOverrideItem[];
+}
+
 export const usageApi = {
   summary(days = 30) {
     return apiFetch<UsageSummaryResponse>(`/api/usage/summary?days=${days}`);
+  },
+  analytics(params: {
+    days?: number;
+    from?: string;
+    to?: string;
+    granularity?: 'hour' | 'day' | 'week' | 'month';
+    tzOffsetMinutes?: number;
+    projectId?: string;
+    hostId?: string;
+    harness?: string;
+    channelId?: string;
+    billingKind?: 'subscription' | 'byok_api';
+    model?: string;
+    orchestrationSource?: string;
+    sessionRole?: string;
+  } = {}) {
+    const q = new URLSearchParams();
+    if (params.days !== undefined) q.set('days', String(params.days));
+    if (params.from) q.set('from', params.from);
+    if (params.to) q.set('to', params.to);
+    if (params.granularity) q.set('granularity', params.granularity);
+    if (params.tzOffsetMinutes !== undefined) q.set('tzOffsetMinutes', String(params.tzOffsetMinutes));
+    if (params.projectId) q.set('projectId', params.projectId);
+    if (params.hostId) q.set('hostId', params.hostId);
+    if (params.harness) q.set('harness', params.harness);
+    if (params.channelId) q.set('channelId', params.channelId);
+    if (params.billingKind) q.set('billingKind', params.billingKind);
+    if (params.model) q.set('model', params.model);
+    if (params.orchestrationSource) q.set('orchestrationSource', params.orchestrationSource);
+    if (params.sessionRole) q.set('sessionRole', params.sessionRole);
+    const qs = q.toString();
+    return apiFetch<UsageAnalyticsResponse>(`/api/usage/analytics${qs ? `?${qs}` : ''}`);
+  },
+  taskSummary(taskId: string) {
+    return apiFetch<TaskUsageSummaryResponse>(`/api/usage/tasks/${encodeURIComponent(taskId)}`);
+  },
+  pricing() {
+    return apiFetch<ModelPricingCatalogResponse>('/api/usage/pricing');
+  },
+  upsertPricing(payload: {
+    modelPattern: string;
+    displayName?: string;
+    inputPricePer1M: number;
+    cacheWritePricePer1M?: number;
+    cacheReadPricePer1M?: number;
+    outputPricePer1M: number;
+  }) {
+    return apiFetch<{ ok: true; item: ModelPricingOverrideItem }>('/api/usage/pricing', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  deletePricing(id: string) {
+    return apiFetch<{ ok: true }>(`/api/usage/pricing/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
   },
 };
 

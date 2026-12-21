@@ -36,6 +36,7 @@ import { createTaskRoutes } from './tasks/routes.js';
 import type { TaskService } from './tasks/service.js';
 import { createTeamRoutes, type TeamService } from './teams/routes.js';
 import { createUsageRoutes } from './usage/routes.js';
+import type { UsageService } from './usage/service.js';
 import type { WorkflowEngine } from './workflows/engine.js';
 import { createWorkflowRoutes } from './workflows/routes.js';
 
@@ -60,6 +61,7 @@ export interface CloudAppOptions {
   mcpService: McpOrchestrationService;
   supervisorEngine: SupervisorEngine;
   goalEngine?: GoalEngine;
+  usageService?: UsageService;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
@@ -195,7 +197,7 @@ export function createApp(options: CloudAppOptions): Hono {
   protectedApi.route('/workflows', createWorkflowRoutes(options.dbHandle.db, options.workflowEngine));
   protectedApi.route('/team-templates', createTeamRoutes(options.dbHandle.db, options.teamService));
   protectedApi.route('/automations', createAutomationRoutes(options.dbHandle.db, options.automationScheduler));
-  protectedApi.route('/usage', createUsageRoutes(options.dbHandle.db));
+  protectedApi.route('/usage', createUsageRoutes(options.dbHandle.db, options.usageService));
   protectedApi.route('/approvals', createApprovalRoutes(options.dbHandle.db, options.approvalService));
   protectedApi.route('/push', createPushRoutes(options.dbHandle.db, options.pushService));
   protectedApi.route('/quotas', createQuotaRoutes(options.dbHandle.db, options.hub, options.quotaService));

@@ -720,9 +720,10 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
     expect(usageRes.status).toBe(200);
     const chAUsage = usageRes.data.byChannel.find((r) => r.channelId === channelA);
     expect(chAUsage).toBeDefined();
-    expect(chAUsage!.totalTokens).toBe(110_000);
-    // 85k input * $2/1M ($0.17) + 25k output * $8/1M ($0.20) = $0.37
-    expect(chAUsage!.estimatedCostUsd).toBeCloseTo(0.37, 4);
+    // Turn 1 (12k in + 3k out = 15k) + Turn 2 (85k in + 25k out = 110k) = 125k accumulated without overwrite loss
+    expect(chAUsage!.totalTokens).toBe(125_000);
+    // 97k input * $2/1M ($0.194) + 28k output * $8/1M ($0.224) = $0.418
+    expect(chAUsage!.estimatedCostUsd).toBeCloseTo(0.418, 4);
   });
 
   it('supports wireProtocol=auto (default) for multi-protocol gateways and resolves concrete protocol per model & carrier on session.start', async () => {

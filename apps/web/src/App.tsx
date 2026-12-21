@@ -23,6 +23,7 @@ import { CloseIcon } from './components/ui/icons';
 import { Banner, Button } from './components/ui/primitives';
 import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
 import { AutomationsUsagePage } from './features/automations/AutomationsUsagePage';
+import { UsageAnalyticsPage } from './features/usage/UsageAnalyticsPage';
 import { LoginPage } from './features/auth/LoginPage';
 import { KanbanBoardPage } from './features/board/KanbanBoardPage';
 import { JumpPaletteModal, type JumpPaletteMode } from './features/modals/JumpPaletteModal';
@@ -87,7 +88,7 @@ import {
   useVisualViewport,
 } from './lib/mobileTouch';
 
-type SecondaryModalView = 'board' | 'automations' | 'workflows' | 'plan' | 'timeline' | 'diff' | null;
+type SecondaryModalView = 'board' | 'automations' | 'workflows' | 'usage' | 'plan' | 'timeline' | 'diff' | null;
 
 /**
  * Inherit the currently active non-scratch project when creating a new thread
@@ -2221,6 +2222,7 @@ export function App() {
           onOpenDiffReview={() => setSecondaryView('diff')}
           onOpenPlanApproval={() => setSecondaryView('plan')}
           onOpenTimeline={() => setSecondaryView('timeline')}
+          onOpenUsageAnalytics={() => setSecondaryView('usage')}
           onOpenNewTask={(pid) => openNewTaskModal(pid)}
           onOpenAddProject={(hid) => openAddProjectModal(hid ?? selectedHostId, false)}
           onOpenJumpPalette={() => {
@@ -2293,7 +2295,8 @@ export function App() {
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: '1 1 0%', minWidth: 0, overflowX: 'auto' }}>
                 {secondaryView === 'board' ||
                 secondaryView === 'automations' ||
-                secondaryView === 'workflows' ? (
+                secondaryView === 'workflows' ||
+                secondaryView === 'usage' ? (
                   <div className="v3-segmented cc-secondary-tabs" role="tablist" aria-label="工作台视图">
                     <button
                       type="button"
@@ -2311,7 +2314,7 @@ export function App() {
                       className={secondaryView === 'automations' ? 'active' : ''}
                       onClick={() => setSecondaryView('automations')}
                     >
-                      自动化与用量
+                      定时自动化
                     </button>
                     <button
                       type="button"
@@ -2321,6 +2324,15 @@ export function App() {
                       onClick={() => setSecondaryView('workflows')}
                     >
                       工作流
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={secondaryView === 'usage'}
+                      className={secondaryView === 'usage' ? 'active' : ''}
+                      onClick={() => setSecondaryView('usage')}
+                    >
+                      用量统计
                     </button>
                   </div>
                 ) : (
@@ -2366,7 +2378,18 @@ export function App() {
               ) : secondaryView === 'automations' ? (
                 <AutomationsUsagePage
                   projects={projects}
+                  hosts={hosts}
                   tasks={tasks}
+                  modelChannels={modelChannels}
+                  onOpenTask={(tid) => {
+                    handleSelectSession({ kind: 'task', id: tid });
+                    setSecondaryView(null);
+                  }}
+                />
+              ) : secondaryView === 'usage' ? (
+                <UsageAnalyticsPage
+                  projects={projects}
+                  hosts={hosts}
                   modelChannels={modelChannels}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });

@@ -2,7 +2,11 @@ import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CloseIcon } from '../../../components/ui/icons';
-import type { TaskDetailResponse } from '../../../lib/api';
+import {
+  usageApi,
+  type TaskDetailResponse,
+  type TaskUsageSummaryResponse,
+} from '../../../lib/api';
 import { VISUAL_VIEWPORT_EVENT, useBackDismiss } from '../../../lib/mobileTouch';
 
 export interface ContextUsageSummary {
@@ -154,20 +158,50 @@ export function formatTokensShort(n: number): string {
 
 export function ContextUsageRing({
   usage,
+  taskId,
   onCompact,
+  onOpenUsageAnalytics,
   busy = false,
 }: {
   usage: ContextUsageSummary | null;
+  taskId?: string;
   onCompact?: () => void;
+  onOpenUsageAnalytics?: () => void;
   busy?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [taskUsage, setTaskUsage] = useState<TaskUsageSummaryResponse | null>(null);
+  const [taskUsageLoading, setTaskUsageLoading] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const [popPos, setPopPos] = useState<{ left: number; top: number; openBelow: boolean } | null>(null);
 
   useBackDismiss(open, () => setOpen(false), 'context-usage-popover');
+
+  useEffect(() => {
+    if (!open || !taskId) return;
+    let cancelled = false;
+    setTaskUsageLoading(true);
+    void usageApi
+      .taskSummary(taskId)
+      .then((res) => {
+        if (!cancelled) setTaskUsage(res);
+      })
+      .catch(() => {
+        // Non-blocking best-effort enrichment
+      })
+      .finally(() => {
+        if (!cancelled) setTaskUsageLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, taskId]);
+
+  useEffect(() => {
+    setTaskUsage(null);
+  }, [taskId]);
 
   useLayoutEffect(() => {
     if (!open || !wrapRef.current || typeof window === 'undefined') {
@@ -183,8 +217,8 @@ export function ContextUsageRing({
       const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
       const margin = 10;
       const popRect = popoverRef.current?.getBoundingClientRect();
-      const popW = Math.min(240, vw - margin * 2);
-      const popH = popRect && popRect.height > 20 ? Math.ceil(popRect.height) : 132;
+      const popW = Math.min(taskId ? 320 : 240, vw - margin * 2);
+      const popH = popRect && popRect.height > 20 ? Math.ceil(popRect.height) : taskId ? 240 : 132;
       const left = Math.max(margin, Math.min(vw - popW - margin, rect.right - popW));
       const spaceAbove = rect.top - (offsetTop + margin) - 6;
       const spaceBelow = offsetTop + vh - margin - rect.bottom - 6;
@@ -205,7 +239,7 @@ export function ContextUsageRing({
       window.removeEventListener(VISUAL_VIEWPORT_EVENT, update);
       window.removeEventListener('scroll', update, true);
     };
-  }, [open, usage?.isWarning, Boolean(onCompact)]);
+  }, [open, usage?.isWarning, Boolean(onCompact), taskId, taskUsage?.totals.turns]);
 
   useEffect(() => {
     if (!open) return;
@@ -311,6 +345,7 @@ export function ContextUsageRing({
                 ? {
                     left: popPos.left,
                     top: popPos.top,
+                    ...(taskId ? { width: 'min(320px, calc(100vw - 20px))' } : {}),
                     transform: popPos.openBelow ? undefined : 'translateY(-100%)',
                   }
                 : { visibility: 'hidden' }
@@ -339,20 +374,171 @@ export function ContextUsageRing({
             ) : usage.isWarning ? (
               <div className="v3-ctx-ring-warn">占用已达 80%+，建议执行压缩以防截断。</div>
             ) : null}
-            {onCompact && (
-              <button
-                type="button"
-                className="cc-mini-btn v3-ctx-compact-btn"
-                disabled={busy}
-                title={busy ? '当前回合运行中，请等待结束或先中断后再压缩' : '压缩当前对话上下文'}
-                onClick={() => {
-                  setOpen(false);
-                  onCompact();
+
+            {/* In-Thread Cumulative Token & Relay Breakdown (3.A) */}
+            {taskId && (
+              <div
+                style={{
+                  marginTop: 8,
+                  paddingTop: 8,
+                  borderTop: '1px solid var(--hair)',
+                  display: 'grid',
+                  gap: 6,
+                  fontSize: 11.5,
                 }}
               >
-                {busy ? '运行中不可压缩' : '执行 /compact'}
-              </button>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontWeight: 600, color: 'var(--ink)' }}>本会话累计 Token 账单</span>
+                  {taskUsage && (
+                    <span className="mono" style={{ color: 'var(--dim)', fontSize: 11 }}>
+                      {taskUsage.totals.turns} 轮 · 缓 {taskUsage.totals.cacheHitRate.toFixed(0)}%
+                    </span>
+                  )}
+                </div>
+
+                {taskUsageLoading && !taskUsage ? (
+                  <div style={{ color: 'var(--dim)', fontSize: 11 }}>正在加载本会话累计明细…</div>
+                ) : taskUsage && taskUsage.totals.totalTokens > 0 ? (
+                  <>
+                    <div
+                      className="mono"
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'baseline',
+                        gap: 6,
+                      }}
+                    >
+                      <strong style={{ fontSize: 13, color: 'var(--ink)' }}>
+                        {formatTokensShort(taskUsage.totals.totalTokens)} tok
+                      </strong>
+                      <span style={{ fontSize: 11, color: taskUsage.totals.actualCostUsd > 0 ? 'var(--blue)' : 'var(--purple)' }}>
+                        {taskUsage.totals.actualCostUsd > 0
+                          ? `实付 $${taskUsage.totals.actualCostUsd.toFixed(4)}`
+                          : `订阅等价 $${taskUsage.totals.subscriptionEquivalentUsd.toFixed(4)}`}
+                      </span>
+                    </div>
+
+                    <div
+                      className="mono"
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                        gap: '2px 8px',
+                        fontSize: 10.5,
+                        color: 'var(--dim)',
+                      }}
+                    >
+                      <span>未缓输入: {formatTokensShort(taskUsage.totals.uncachedInputTokens)}</span>
+                      <span>缓存命中: {formatTokensShort(taskUsage.totals.cacheReadTokens)}</span>
+                      <span>缓存写入: {formatTokensShort(taskUsage.totals.cacheWriteTokens)}</span>
+                      <span>
+                        输出: {formatTokensShort(taskUsage.totals.outputTokens)}
+                        {taskUsage.totals.reasoningTokens > 0
+                          ? ` (思 ${formatTokensShort(taskUsage.totals.reasoningTokens)})`
+                          : ''}
+                      </span>
+                    </div>
+
+                    {taskUsage.byHarness.length > 0 && (
+                      <div style={{ display: 'grid', gap: 3 }}>
+                        <div style={{ fontSize: 10.5, color: 'var(--dim)' }}>引擎接力分段</div>
+                        {taskUsage.byHarness.map((h) => (
+                          <div
+                            key={`${h.harness}-${h.channelId ?? 'native'}`}
+                            className="mono"
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              gap: 6,
+                              fontSize: 10.5,
+                            }}
+                          >
+                            <span>
+                              {h.harness}
+                              {h.channelName ? ` (${h.channelName})` : ''}
+                            </span>
+                            <span style={{ color: 'var(--dim)' }}>
+                              {formatTokensShort(h.totalTokens)} · {h.sharePercent.toFixed(0)}%
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {taskUsage.turns.length > 1 && (() => {
+                      const recent = taskUsage.turns.slice(-12);
+                      const maxT = Math.max(1, ...recent.map((t) => t.totalTokens));
+                      return (
+                        <div style={{ display: 'grid', gap: 3 }}>
+                          <div style={{ fontSize: 10.5, color: 'var(--dim)' }}>近 {recent.length} 轮消耗曲线</div>
+                          <div
+                            aria-label="单轮 Token 消耗趋势"
+                            style={{
+                              display: 'flex',
+                              alignItems: 'flex-end',
+                              gap: 2,
+                              height: 28,
+                              padding: '2px 3px',
+                              borderRadius: 4,
+                              background: 'var(--bg)',
+                              border: '1px solid var(--hair)',
+                            }}
+                          >
+                            {recent.map((t) => (
+                              <div
+                                key={t.id}
+                                title={`#${t.turnIndex} (${t.harness}): ${formatTokensShort(t.totalTokens)} tok`}
+                                style={{
+                                  flex: '1 1 0%',
+                                  height: `${Math.max(12, Math.round((t.totalTokens / maxT) * 100))}%`,
+                                  borderRadius: 2,
+                                  background: t.isEstimated ? 'var(--dim)' : 'var(--blue)',
+                                  opacity: 0.85,
+                                }}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </>
+                ) : (
+                  <div style={{ color: 'var(--dim)', fontSize: 11 }}>尚无累计账单记录</div>
+                )}
+              </div>
             )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+              {onCompact && (
+                <button
+                  type="button"
+                  className="cc-mini-btn v3-ctx-compact-btn"
+                  style={{ marginTop: 0 }}
+                  disabled={busy}
+                  title={busy ? '当前回合运行中，请等待结束或先中断后再压缩' : '压缩当前对话上下文'}
+                  onClick={() => {
+                    setOpen(false);
+                    onCompact();
+                  }}
+                >
+                  {busy ? '运行中不可压缩' : '执行 /compact'}
+                </button>
+              )}
+              {onOpenUsageAnalytics && (
+                <button
+                  type="button"
+                  className="cc-mini-btn"
+                  style={{ width: '100%', justifyContent: 'center' }}
+                  onClick={() => {
+                    setOpen(false);
+                    onOpenUsageAnalytics();
+                  }}
+                >
+                  查看全局多维用量看板 →
+                </button>
+              )}
+            </div>
           </div>,
           document.body,
         )}

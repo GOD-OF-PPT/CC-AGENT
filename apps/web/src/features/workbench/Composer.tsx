@@ -539,6 +539,7 @@ export interface ComposerProps {
   onInterrupt: () => Promise<void>;
   onOpenDiff: () => void;
   onOpenPlanApproval?: () => void;
+  onOpenUsageAnalytics?: () => void;
   onOpenSwitchStrip: () => void;
   onZoomImage: (src: string, alt?: string) => void;
   onError: (msg: string | null) => void;
@@ -626,6 +627,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onInterrupt,
     onOpenDiff,
     onOpenPlanApproval,
+    onOpenUsageAnalytics,
     onOpenSwitchStrip,
     onZoomImage,
     onError,
@@ -4054,7 +4056,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         <div style={{ marginTop: 6 }}>
                           <ContextUsageRing
                             usage={contextUsage}
+                            taskId={activeTask?.id}
                             busy={busy}
+                            onOpenUsageAnalytics={onOpenUsageAnalytics}
                             onCompact={
                               onResetContext
                                 ? () => {
@@ -4212,7 +4216,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           {composerMode === 'task' && contextUsage && !moveCtxRingToOverflow && (
             <ContextUsageRing
               usage={contextUsage}
+              taskId={activeTask?.id}
               busy={busy}
+              onOpenUsageAnalytics={onOpenUsageAnalytics}
               onCompact={onResetContext ? () => armContextConfirm('compact') : undefined}
             />
           )}
