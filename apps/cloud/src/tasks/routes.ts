@@ -17,6 +17,7 @@ import {
   projects,
   sessions,
   tasks,
+  type PreparedHandoffRecord,
   type StagedSwitchState,
   type TaskRow,
 } from '../db/schema.js';
@@ -43,6 +44,7 @@ import {
   extractGoalSlashCommand,
   type TaskGoalContract,
 } from '../goals/types.js';
+import { extractHandoffSkillInvocation } from '../skills/handoffSkill.js';
 import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engine.js';
 import type { TaskService } from './service.js';
 
@@ -341,6 +343,23 @@ function formatTask(t: TaskRow) {
         ? String((t.sourceRefJson as Record<string, unknown>).externalId)
         : null),
     stagedSwitch: t.stagedSwitchJson ?? null,
+    preparedHandoff: (() => {
+      const sr =
+        t.sourceRefJson && typeof t.sourceRefJson === 'object'
+          ? (t.sourceRefJson as Record<string, unknown>)
+          : null;
+      const raw = sr?.preparedHandoff as PreparedHandoffRecord | null | undefined;
+      if (!raw || typeof raw !== 'object' || typeof raw.source !== 'string') return null;
+      return {
+        source: raw.source,
+        path: raw.path,
+        tempPath: raw.tempPath,
+        focusArgs: raw.focusArgs,
+        fromHarness: raw.fromHarness,
+        atMessageEventId: raw.atMessageEventId ?? null,
+        capturedAt: raw.capturedAt,
+      };
+    })(),
     collaborationMode: (t.collaborationMode === 'plan' ? 'plan' : 'default') as 'plan' | 'default',
     anchoredHarnesses: (() => {
       const rawKeys = Object.keys(
@@ -1075,6 +1094,31 @@ export function createTaskRoutes(
         msgGoalSlash.invoked && msgGoalSlash.objective ? msgGoalSlash.objective : parsed.data.prompt;
       const effectiveRawPrompt = `${strippedPrompt}${contractPromptSuffix}`;
 
+      // Timing ①: explicit `/handoff [focus]` while running interrupts the active session & pauses Goal Mode first
+      const explicitHandoffInv = extractHandoffSkillInvocation(effectiveRawPrompt, parsed.data.chips);
+      let interruptedRunningForExplicitHandoff = false;
+      if (
+        explicitHandoffInv.invoked &&
+        parsed.data.dispatchMode !== 'queue' &&
+        activeTask.status === 'running'
+      ) {
+        const curGoal = activeTask.goalJson as TaskGoalContract | null | undefined;
+        if (goalEngine && curGoal && (curGoal.status === 'active' || curGoal.status === 'verifying')) {
+          await goalEngine
+            .configureGoal(activeTask.id, {
+              action: 'pause',
+              actor: auth.user.username,
+              ip: getClientIp(c),
+              userAgent: c.req.header('user-agent'),
+            })
+            .catch(() => {});
+        }
+        await sessionService.interruptTask(activeTask, auth.user.username);
+        const [reloadedAfterInterrupt] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+        if (reloadedAfterInterrupt) activeTask = reloadedAfterInterrupt;
+        interruptedRunningForExplicitHandoff = true;
+      }
+
       // Mid-thread cross-harness or cross-channel switch with 16k dynamic Portable Handoff + follow-up prompt
       const channelChanged =
         parsed.data.targetChannelId !== undefined &&
@@ -1109,7 +1153,7 @@ export function createTaskRoutes(
         return c.json(queued, 202);
       }
 
-      if (parsed.data.dispatchMode === 'steer') {
+      if (parsed.data.dispatchMode === 'steer' && !interruptedRunningForExplicitHandoff) {
         const steered = await sessionService.steerMessage(
           activeTask,
           effectiveRawPrompt,

@@ -8,7 +8,7 @@ import {
   parseLegacySyntheticHandoffUserText,
   stripMarkdownForPreview,
 } from './ConversationTimeline';
-import { StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
+import { PreparedHandoffBanner, StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
 
 describe('Cross-harness standby banner, pre-flight modal, and timeline switch dividers', () => {
   beforeEach(() => {
@@ -19,7 +19,7 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
     document.body.innerHTML = '';
   });
 
-  it('renders StagedSwitchBanner with bridged badges, breakpoint resume, and restore button', () => {
+  it('renders StagedSwitchBanner with bridged badges, Handoff standby copy, secondary continue action, and restore button', () => {
     const onResumeNow = vi.fn();
     const onCancel = vi.fn();
     const container = document.createElement('div');
@@ -34,6 +34,7 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
           targetModel="gemini-4-neon"
           bridgeMcpNames={['tuilan_db']}
           bridgeSkillSlugs={['tuilan-recall']}
+          handoffSource="auto_snapshot"
           willResumeNativeThread={false}
           onResumeNow={onResumeNow}
           onCancel={onCancel}
@@ -41,12 +42,12 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
       );
     });
 
-    expect(container.textContent).toContain('已切至 Antigravity · gemini-4-neon 待命');
+    expect(container.textContent).toContain('已携带 Worktree + Handoff 切至 Antigravity · gemini-4-neon 待命');
     expect(container.textContent).toContain('桥接 MCP: tuilan_db');
     expect(container.textContent).toContain('镜像 Skill: tuilan-recall');
 
     const resumeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('立即从断点继续执行'),
+      b.textContent?.includes('直接续跑未完任务'),
     );
     const restoreBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('恢复原引擎'),
@@ -59,6 +60,48 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
     });
     expect(onResumeNow).toHaveBeenCalledTimes(1);
     expect(onCancel).toHaveBeenCalledTimes(1);
+
+    // Paused-from-running + explicit /handoff variant
+    act(() => {
+      root.render(
+        <StagedSwitchBanner
+          fromHarness="codex"
+          targetHarness="claude"
+          targetModel="opus"
+          bridgeMcpNames={[]}
+          bridgeSkillSlugs={[]}
+          handoffSource="explicit_skill"
+          wasPausedFromRunning={true}
+          onResumeNow={onResumeNow}
+          onCancel={onCancel}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('已暂停 Codex 并携带 Handoff 切至 Claude Code · opus 待命');
+    expect(container.textContent).toContain('沿用 /handoff 技能交接单，开启干净新会话');
+
+    // PreparedHandoffBanner after explicit /handoff
+    const onOpenSwitcher = vi.fn();
+    act(() => {
+      root.render(
+        <PreparedHandoffBanner
+          fromHarness="codex"
+          focusArgs="补全鉴权单测"
+          tempPath="/tmp/cc-agent-handoffs/t-1-handoff.md"
+          onOpenSwitcher={onOpenSwitcher}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('/handoff 技能交接单已就绪');
+    expect(container.textContent).toContain('补全鉴权单测');
+    const switchBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('切换引擎接力'),
+    );
+    expect(switchBtn).toBeTruthy();
+    act(() => {
+      switchBtn!.click();
+    });
+    expect(onOpenSwitcher).toHaveBeenCalledTimes(1);
   });
 
   it('renders SwitchPreflightModal warnings, compatible alternative, and icon close button', () => {
@@ -509,22 +552,12 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
       neonOption2!.click();
     });
 
-    expect(onImmediateSwitchRunning).not.toHaveBeenCalled();
-    expect(container2.textContent).toContain('当前回合仍在运行');
-    const interruptResumeBtn = Array.from(container2.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('中断并从断点继续执行'),
-    );
-    const interruptStageBtn = Array.from(container2.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('中断并进入待命'),
-    );
-    expect(interruptResumeBtn).toBeTruthy();
-    expect(interruptStageBtn).toBeTruthy();
-
-    await act(async () => {
-      interruptResumeBtn!.click();
-    });
-    expect(onImmediateResumeRunning).toHaveBeenCalledTimes(1);
-    expect(onImmediateResumeRunning).toHaveBeenCalledWith('antigravity', 'gemini-4-neon', 'high', null);
+    // Unified Switch (1.A): selecting another harness while running immediately invokes
+    // server-side interrupt + handoff + standby instead of creating a local-only pendingHarness banner.
+    expect(onImmediateSwitchRunning).toHaveBeenCalledTimes(1);
+    expect(onImmediateSwitchRunning).toHaveBeenCalledWith('antigravity', 'gemini-4-neon', 'high', null);
+    expect(onImmediateResumeRunning).not.toHaveBeenCalled();
+    expect(container2.textContent).not.toContain('当前回合仍在运行');
 
     act(() => {
       root2.unmount();
@@ -610,11 +643,11 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
         />,
       );
     });
-    expect(container.textContent).toContain('正在唤醒 Codex 恢复断点…');
-    expect(container.textContent).toContain('正在连接宿主机恢复线程并同步增量账本');
+    expect(container.textContent).toContain('正在启动 Codex 续跑…');
+    expect(container.textContent).toContain('正在连接宿主机注入 Worktree 与 Handoff 交接上下文');
     expect(container.querySelector('.v3-spinner')).toBeTruthy();
     const busyBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('正在唤醒 Codex 恢复断点…'),
+      b.textContent?.includes('正在启动 Codex 续跑…'),
     );
     expect(busyBtn?.disabled).toBe(true);
 
@@ -635,7 +668,7 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
         />,
       );
     });
-    expect(container.textContent).toContain('断点唤醒失败：codex thread start/resume: timeout waiting for thread/fork');
+    expect(container.textContent).toContain('切换启动失败：codex thread start/resume: timeout waiting for thread/fork');
     const freshBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('新建清爽线程接力'),
     );

@@ -582,6 +582,16 @@ export interface TeamTemplateItem {
   updatedAt: string;
 }
 
+export interface PreparedHandoffItem {
+  source: 'explicit_skill' | 'auto_snapshot';
+  path?: string;
+  tempPath?: string;
+  focusArgs?: string;
+  fromHarness: string;
+  atMessageEventId: string | null;
+  capturedAt: string;
+}
+
 export interface StagedSwitchItem {
   fromHarness: string;
   fromChannelId?: string | null;
@@ -595,6 +605,11 @@ export interface StagedSwitchItem {
   bridgeMcpNames: string[];
   bridgeSkillSlugs: string[];
   ruleFilesToAnchor?: string[];
+  handoffSource?: 'explicit_skill' | 'auto_snapshot';
+  handoffPath?: string;
+  handoffTempPath?: string;
+  wasPausedFromRunning?: boolean;
+  forceFreshSession?: boolean;
   reason?: string;
   stagedAt: string;
 }
@@ -763,6 +778,7 @@ export interface TaskItem {
   originKind?: 'managed' | 'external_resumed';
   originExternalId?: string | null;
   stagedSwitch?: StagedSwitchItem | null;
+  preparedHandoff?: PreparedHandoffItem | null;
   collaborationMode?: 'plan' | 'default';
   anchoredHarnesses?: string[];
   createdAt: string;
@@ -1460,7 +1476,10 @@ export const tasksApi = {
       sessionId: string;
       staged?: boolean;
       handoffPath: string;
+      handoffTempPath?: string;
+      handoffSource?: 'explicit_skill' | 'auto_snapshot';
       handoffMode?: 'full_portable_handoff' | 'delta_since_target_last_seen';
+      wasPausedFromRunning?: boolean;
       bridgedMcps?: string[];
       bridgedSkills?: string[];
     }>(`/api/tasks/${encodeURIComponent(id)}/switch-executor`, {

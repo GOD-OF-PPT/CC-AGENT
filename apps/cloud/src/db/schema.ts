@@ -183,6 +183,17 @@ export interface HarnessThreadAnchor {
   updatedAt: string;
 }
 
+export interface PreparedHandoffRecord {
+  source: 'explicit_skill' | 'auto_snapshot';
+  markdown: string;
+  path?: string;
+  tempPath?: string;
+  focusArgs?: string;
+  fromHarness: string;
+  atMessageEventId: string | null;
+  capturedAt: string;
+}
+
 export interface StagedSwitchState {
   fromHarness: string;
   fromChannelId?: string | null;
@@ -196,6 +207,11 @@ export interface StagedSwitchState {
   bridgeMcpNames: string[];
   bridgeSkillSlugs: string[];
   ruleFilesToAnchor?: string[];
+  handoffSource?: 'explicit_skill' | 'auto_snapshot';
+  handoffPath?: string;
+  handoffTempPath?: string;
+  wasPausedFromRunning?: boolean;
+  forceFreshSession?: boolean;
   reason?: string;
   stagedAt: string;
 }

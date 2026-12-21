@@ -1058,41 +1058,54 @@ export function App() {
           projectsDiscovered?: number;
           title?: string;
           description?: string;
+          status?: TaskItem['status'];
+          harness?: TaskItem['harness'];
+          channelId?: string | null;
+          model?: string;
+          effort?: string;
           watchdogEnabled?: boolean;
           goal?: TaskItem['goal'];
+          stagedSwitch?: TaskItem['stagedSwitch'];
+          preparedHandoff?: TaskItem['preparedHandoff'];
         };
         const hasGoalField = Object.prototype.hasOwnProperty.call(p, 'goal');
+        const hasStagedSwitchField = Object.prototype.hasOwnProperty.call(p, 'stagedSwitch');
+        const hasPreparedHandoffField = Object.prototype.hasOwnProperty.call(p, 'preparedHandoff');
+        const hasChannelIdField = Object.prototype.hasOwnProperty.call(p, 'channelId');
         if (
           p.taskId &&
           (typeof p.title === 'string' ||
             typeof p.description === 'string' ||
+            typeof p.status === 'string' ||
+            typeof p.harness === 'string' ||
+            hasChannelIdField ||
+            typeof p.model === 'string' ||
+            typeof p.effort === 'string' ||
             typeof p.watchdogEnabled === 'boolean' ||
-            hasGoalField)
+            hasGoalField ||
+            hasStagedSwitchField ||
+            hasPreparedHandoffField)
         ) {
-          setTasks((prev) =>
-            prev.map((t) =>
-              t.id === p.taskId
-                ? {
-                    ...t,
-                    ...(typeof p.title === 'string' ? { title: p.title } : {}),
-                    ...(typeof p.description === 'string' ? { description: p.description } : {}),
-                    ...(typeof p.watchdogEnabled === 'boolean' ? { watchdogEnabled: p.watchdogEnabled } : {}),
-                    ...(hasGoalField ? { goal: p.goal ?? null } : {}),
-                  }
-                : t,
-            ),
-          );
+          const patchTask = (t: TaskItem): TaskItem => ({
+            ...t,
+            ...(typeof p.title === 'string' ? { title: p.title } : {}),
+            ...(typeof p.description === 'string' ? { description: p.description } : {}),
+            ...(typeof p.status === 'string' ? { status: p.status } : {}),
+            ...(typeof p.harness === 'string' ? { harness: p.harness } : {}),
+            ...(hasChannelIdField ? { channelId: p.channelId ?? null } : {}),
+            ...(typeof p.model === 'string' ? { model: p.model } : {}),
+            ...(typeof p.effort === 'string' ? { effort: p.effort } : {}),
+            ...(typeof p.watchdogEnabled === 'boolean' ? { watchdogEnabled: p.watchdogEnabled } : {}),
+            ...(hasGoalField ? { goal: p.goal ?? null } : {}),
+            ...(hasStagedSwitchField ? { stagedSwitch: p.stagedSwitch ?? null } : {}),
+            ...(hasPreparedHandoffField ? { preparedHandoff: p.preparedHandoff ?? null } : {}),
+          });
+          setTasks((prev) => prev.map((t) => (t.id === p.taskId ? patchTask(t) : t)));
           setTaskDetail((prev) =>
             prev && prev.task.id === p.taskId
               ? {
                   ...prev,
-                  task: {
-                    ...prev.task,
-                    ...(typeof p.title === 'string' ? { title: p.title } : {}),
-                    ...(typeof p.description === 'string' ? { description: p.description } : {}),
-                    ...(typeof p.watchdogEnabled === 'boolean' ? { watchdogEnabled: p.watchdogEnabled } : {}),
-                    ...(hasGoalField ? { goal: p.goal ?? null } : {}),
-                  },
+                  task: patchTask(prev.task),
                 }
               : prev,
           );

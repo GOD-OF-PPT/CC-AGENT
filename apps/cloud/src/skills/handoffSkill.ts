@@ -97,11 +97,14 @@ export function buildAuthoritativeHandoffSkillPrompt(opts: {
   focusArgs?: string;
   taskId?: string;
   ledgerPath?: string;
+  handoffMirrorPath?: string;
   activeSkills?: string[];
   now?: Date;
 }): string {
   const nowIso = (opts.now ?? new Date()).toISOString();
   const focus = opts.focusArgs?.trim() ?? '';
+  const mirrorPath =
+    opts.handoffMirrorPath ?? (opts.ledgerPath ? '.agents/task/handoff.md' : undefined);
   const lines: string[] = [
     `[SKILL:handoff · ${AUTHORITATIVE_HANDOFF_SKILL_SOURCE}]`,
     '',
@@ -117,6 +120,11 @@ export function buildAuthoritativeHandoffSkillPrompt(opts: {
   if (opts.ledgerPath) {
     lines.push(
       `- Existing structured progress ledger: \`${opts.ledgerPath}\` (reference this path instead of duplicating its content).`,
+    );
+  }
+  if (mirrorPath) {
+    lines.push(
+      `- Workspace handoff mirror path: \`${mirrorPath}\` (git-excluded). Save an identical copy of your handoff Markdown to BOTH the OS temporary directory AND \`${mirrorPath}\` so CC-AGENT can carry your exact handoff document automatically when switching harnesses.`,
     );
   }
   const cleanSkills = Array.from(

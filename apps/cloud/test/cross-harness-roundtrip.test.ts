@@ -461,6 +461,7 @@ describe('Cross-Harness Seamless Round-Trip Simulation (Local Codex -> Antigravi
         targetModel: 'gpt-6.2-sol',
         targetEffort: 'xhigh',
         executionMode: 'stage',
+        forceFreshSession: false,
       },
     });
     expect(stageRes.status).toBe(200);

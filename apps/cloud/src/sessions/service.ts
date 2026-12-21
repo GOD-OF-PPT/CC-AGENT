@@ -84,6 +84,7 @@ import {
   threadQueueItems,
   type CrossSessionMessageMeta,
   type HarnessThreadAnchor,
+  type PreparedHandoffRecord,
   type ProjectRow,
   type SessionRow,
   type StagedSwitchState,
@@ -1473,6 +1474,8 @@ export class SessionService {
       crossSession?: CrossSessionMessageMeta;
       /** Optional richer dialogue history (e.g. from external takeover transcript) for missing-session hydration fallback. */
       fallbackHistoryMessages?: Array<{ role: 'user' | 'assistant'; text: string }>;
+      /** Internal marker when an explicit `/handoff [focus]` turn is being launched on this session. */
+      explicitHandoffFocusArgs?: string | null;
     } = {},
   ): Promise<SessionRow> {
     if (!task.worktreePath) {
@@ -1703,6 +1706,18 @@ export class SessionService {
         90_000,
       );
 
+    if (
+      !isSideChannelSessionRole(role) &&
+      (handoffInv.invoked || opts.explicitHandoffFocusArgs !== undefined)
+    ) {
+      await this.markPendingExplicitHandoff(
+        task.id,
+        sessionId,
+        harness,
+        handoffInv.invoked ? handoffInv.focusArgs : (opts.explicitHandoffFocusArgs ?? undefined),
+      ).catch(() => {});
+    }
+
     try {
       let effectiveModel = model;
       let effectiveResumeThreadId = opts.resumeThreadId;
@@ -1923,6 +1938,7 @@ export class SessionService {
         targetModel: staged.targetModel || undefined,
         targetEffort: staged.targetEffort || undefined,
         executionMode: 'execute',
+        forceFreshSession: staged.forceFreshSession ?? true,
         followUpPrompt: prompt,
         attachments,
         chips,
@@ -1935,6 +1951,10 @@ export class SessionService {
         userAgent,
       });
       return { sessionId: switched.sessionId };
+    }
+
+    if (!handoffInv.invoked) {
+      await this.clearPreparedHandoffIfAny(task).catch(() => {});
     }
 
     const latest = await this.getLatestSession(task.id);
@@ -1957,6 +1977,7 @@ export class SessionService {
         chips,
         collaborationMode,
         crossSession,
+        explicitHandoffFocusArgs: handoffInv.invoked ? handoffInv.focusArgs : undefined,
       });
       return { sessionId: created.id };
     }
@@ -1973,6 +1994,9 @@ export class SessionService {
       worktreePath: task.worktreePath,
       crossSession,
     });
+    if (handoffInv.invoked) {
+      await this.markPendingExplicitHandoff(task.id, latest.id, task.harness, handoffInv.focusArgs).catch(() => {});
+    }
 
     try {
       await this.hub.requestHost(
@@ -1998,6 +2022,7 @@ export class SessionService {
         skipInitialUserEvent: true,
         collaborationMode,
         crossSession,
+        explicitHandoffFocusArgs: handoffInv.invoked ? handoffInv.focusArgs : undefined,
       });
       return { sessionId: resumed.id };
     }
@@ -2928,6 +2953,7 @@ export class SessionService {
         targetModel: staged.targetModel || undefined,
         targetEffort: staged.targetEffort || undefined,
         executionMode: 'execute',
+        forceFreshSession: staged.forceFreshSession ?? true,
         followUpPrompt: prompt,
         attachments,
         chips,
@@ -2953,6 +2979,9 @@ export class SessionService {
 
     const composedPrompt = formatPromptWithChips(prompt, chips, task.harness as HarnessKind);
     const steerHandoffInv = extractHandoffSkillInvocation(composedPrompt, chips);
+    if (!steerHandoffInv.invoked) {
+      await this.clearPreparedHandoffIfAny(task).catch(() => {});
+    }
     const steerGoalSlash = !steerHandoffInv.invoked
       ? extractGoalSlashCommand(composedPrompt)
       : { invoked: false, objective: '' };
@@ -2991,6 +3020,11 @@ export class SessionService {
         if (prevSteerAct) {
           prevSteerAct.idleSinceAt = undefined;
           prevSteerAct.postIdleLiveEvents = 0;
+        }
+        if (steerHandoffInv.invoked) {
+          await this.markPendingExplicitHandoff(task.id, latest.id, task.harness, steerHandoffInv.focusArgs).catch(
+            () => {},
+          );
         }
         await this.hub.requestHost(
           task.hostId,
@@ -3062,6 +3096,7 @@ export class SessionService {
       steer: true,
       chips,
       collaborationMode,
+      explicitHandoffFocusArgs: steerHandoffInv.invoked ? steerHandoffInv.focusArgs : undefined,
     });
 
     await recordAudit(this.db, {
@@ -3878,9 +3913,12 @@ export class SessionService {
     sessionId: string;
     staged?: boolean;
     handoffPath: string;
+    handoffTempPath?: string;
+    handoffSource?: 'explicit_skill' | 'auto_snapshot';
     handoffMarkdown: string;
     handoffMode: 'full_portable_handoff' | 'delta_since_target_last_seen';
     estimatedTokens: number;
+    wasPausedFromRunning?: boolean;
     bridgedMcps?: string[];
     bridgedSkills?: string[];
   }> {
@@ -3905,6 +3943,11 @@ export class SessionService {
       (task.collaborationMode === 'plan' ? 'plan' : 'default');
 
     const prevSession = await this.getLatestSession(task.id);
+    const wasPausedFromRunning =
+      task.status === 'running' ||
+      prevSession?.status === 'running' ||
+      prevSession?.status === 'starting' ||
+      prevSession?.status === 'waiting_approval';
     await this.teardownPriorTaskSessions(task, opts.actor, { reason: 'executor_switch' });
     await this.supersedePendingApprovals(task.id).catch(() => {});
 
@@ -3999,7 +4042,22 @@ export class SessionService {
       prevStaged?.fromChannelId !== undefined ? prevStaged.fromChannelId : prevChannelId;
     const fromModel = prevStaged?.fromModel || task.model;
     const fromEffort = prevStaged?.fromEffort || task.effort;
-    const effectiveForceFresh = Boolean(opts.forceFreshSession);
+    // Unified Handoff default (`2.是`): cross-harness switches always launch a clean fresh session
+    // carrying Worktree + Handoff + New Task unless a caller explicitly requests `forceFreshSession: false`.
+    const effectiveForceFresh = opts.forceFreshSession ?? true;
+
+    const rawPreparedHandoff =
+      sourceRef?.preparedHandoff && typeof sourceRef.preparedHandoff === 'object'
+        ? (sourceRef.preparedHandoff as PreparedHandoffRecord)
+        : null;
+    const latestMsgIdForHandoff = await this.getLatestTaskMessageEventId(task.id);
+    const hasFreshExplicitHandoff = Boolean(
+      rawPreparedHandoff &&
+        rawPreparedHandoff.source === 'explicit_skill' &&
+        typeof rawPreparedHandoff.markdown === 'string' &&
+        rawPreparedHandoff.markdown.trim().length > 0 &&
+        rawPreparedHandoff.atMessageEventId === latestMsgIdForHandoff,
+    );
 
     const factorySubChannelIds = await this.listFactorySubscriptionChannelIds();
     const targetChannelIsFactorySub = Boolean(
@@ -4111,7 +4169,8 @@ export class SessionService {
       }
     }
 
-    // Mode 1: Staged Switch (待命模式) — prepare target harness/model + bridge metadata without spawning a turn yet!
+    // Mode 1: Staged Switch (待命模式) — immediately pause running work & active Goal Mode,
+    // snapshot/preserve the portable Handoff + Ledger (<0.5s), and enter clean Standby waiting for next task!
     if (executionMode === 'stage') {
       let effectiveHarness: HarnessKind = resolvedTargetHarness;
       let effectiveModel = nextModel;
@@ -4135,39 +4194,6 @@ export class SessionService {
         Boolean(prevStaged) &&
         effectiveHarness === (fromHarnessLabel as HarnessKind) &&
         nextChannelId === (fromChannelId ?? null);
-      const stagedState: StagedSwitchState | null =
-        isBlankTask || isRevertingToSource
-          ? null
-          : {
-              fromHarness: fromHarnessLabel,
-              fromChannelId,
-              fromModel,
-              fromEffort,
-              targetHarness: effectiveHarness,
-              targetChannelId: nextChannelId,
-              targetModel: effectiveModel,
-              targetEffort: nextEffort,
-              collaborationMode: nextCollaborationMode,
-              bridgeMcpNames,
-              bridgeSkillSlugs,
-              ruleFilesToAnchor,
-              reason,
-              stagedAt: new Date().toISOString(),
-            };
-
-      await this.db
-        .update(tasks)
-        .set({
-          harness: effectiveHarness,
-          channelId: nextChannelId,
-          model: effectiveModel,
-          effort: nextEffort,
-          collaborationMode: nextCollaborationMode,
-          stagedSwitchJson: stagedState,
-          ...(task.status === 'running' ? { status: 'review' } : {}),
-          updatedAt: new Date(),
-        })
-        .where(eq(tasks.id, task.id));
 
       const stagedHasNativeAnchor = Boolean(
         !effectiveForceFresh &&
@@ -4185,6 +4211,174 @@ export class SessionService {
                 task.sourceRefJson,
               )?.externalThreadId),
       );
+
+      const currentGoal = task.goalJson as TaskGoalContract | null | undefined;
+      const pausedGoalContract: TaskGoalContract | null =
+        ((!isBlankTask && !isRevertingToSource) || wasPausedFromRunning) &&
+        currentGoal &&
+        (currentGoal.status === 'active' || currentGoal.status === 'verifying')
+          ? {
+              ...currentGoal,
+              status: 'paused',
+              updatedAt: new Date().toISOString(),
+            }
+          : null;
+
+      let stageHandoffSource: 'explicit_skill' | 'auto_snapshot' | undefined;
+      let stageHandoffMarkdown = '';
+      let stageHandoffPath = '';
+      let stageHandoffTempPath = '';
+      let stageEstimatedTokens = 0;
+
+      if (!isBlankTask && !isRevertingToSource) {
+        const diffFiles = Array.isArray(diffSummary.files)
+          ? (diffSummary.files as Array<{ path?: string; additions?: number; deletions?: number }>)
+          : [];
+        const [taskSwitches, existingLedgerArt, imageArtList] = await Promise.all([
+          this.db
+            .select()
+            .from(executorSwitches)
+            .where(eq(executorSwitches.taskId, task.id))
+            .orderBy(asc(executorSwitches.createdAt)),
+          this.db
+            .select()
+            .from(artifacts)
+            .where(and(eq(artifacts.taskId, task.id), eq(artifacts.kind, 'ledger')))
+            .orderBy(desc(artifacts.createdAt))
+            .limit(1),
+          this.db
+            .select({ filePath: artifacts.filePath, title: artifacts.title })
+            .from(artifacts)
+            .where(and(eq(artifacts.taskId, task.id), eq(artifacts.kind, 'image')))
+            .orderBy(desc(artifacts.createdAt))
+            .limit(12),
+        ]);
+
+        const ledger = buildTaskProgressLedger({
+          task,
+          events: normalizedLiveEvents,
+          importedEvents,
+          priorSessions,
+          switches: taskSwitches,
+          diffFiles,
+          existingLedgerMarkdown: existingLedgerArt[0]?.contentText ?? null,
+          trigger: 'executor_switch',
+        });
+
+        const bridgedSkillPaths = bridgeSkillSlugs.map((slug) => `.agents/task/skills/${slug}/SKILL.md`);
+        if (hasFreshExplicitHandoff && rawPreparedHandoff) {
+          stageHandoffSource = 'explicit_skill';
+          stageHandoffMarkdown = rawPreparedHandoff.markdown;
+          stageEstimatedTokens = Math.ceil(Buffer.byteLength(stageHandoffMarkdown, 'utf8') / 4);
+        } else {
+          stageHandoffSource = 'auto_snapshot';
+          const targetAnchorForStage = !effectiveForceFresh ? findTargetAnchor() : null;
+          const workspaceDeltaForStage = targetAnchorForStage
+            ? diffWorkspaceSnapshots(targetAnchorForStage.workspaceSnapshot, currentSnapshot)
+            : null;
+          const autoStageHandoff = buildDynamicPortableHandoff({
+            task,
+            fromHarness: fromHarnessLabel,
+            toHarness: effectiveHarness,
+            targetChannelId: nextChannelId,
+            targetModel: effectiveModel,
+            targetContextWindowTokens: opts.targetContextWindowTokens,
+            events: normalizedLiveEvents,
+            importedEvents,
+            priorSessions: effectiveForceFresh ? [] : priorSessions,
+            diffFiles,
+            ledgerPath: LEDGER_FILE_PATH,
+            targetAnchor: targetAnchorForStage,
+            workspaceDelta: workspaceDeltaForStage,
+            bridgedMcpNames: bridgeMcpNames,
+            bridgedSkillPaths,
+            ruleFilesToAnchor,
+            imageAssetPaths: imageArtList
+              .filter((a) => Boolean(a.filePath))
+              .map((a) => ({ path: a.filePath!, label: a.title })),
+            reason,
+          });
+          stageHandoffMarkdown = autoStageHandoff.markdown;
+          stageEstimatedTokens = autoStageHandoff.estimatedTokens;
+        }
+
+        const [stageWriteRes] = await Promise.all([
+          this.hub
+            .requestHost<{ path: string; tempPath?: string }>(
+              task.hostId,
+              createWSFrame<WriteHandoffCommand>('git.write_handoff', {
+                worktreePath,
+                content: stageHandoffMarkdown,
+                taskId: task.id,
+              }),
+              5_000,
+            )
+            .catch(() => null),
+          this.hub
+            .requestHost<{ path: string }>(
+              task.hostId,
+              createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+                worktreePath,
+                relPath: LEDGER_REL_PATH,
+                content: ledger.markdown,
+              }),
+              5_000,
+            )
+            .catch(() => null),
+          upsertTaskLedgerArtifact(this.db, task.id, prevSession?.id ?? null, ledger, 'executor_switch').catch(
+            () => {},
+          ),
+        ]);
+
+        stageHandoffPath =
+          stageWriteRes?.path ||
+          (hasFreshExplicitHandoff ? rawPreparedHandoff?.path ?? '' : '') ||
+          '.agents/task/handoff.md';
+        stageHandoffTempPath =
+          stageWriteRes?.tempPath ||
+          (hasFreshExplicitHandoff ? rawPreparedHandoff?.tempPath ?? '' : '');
+      }
+
+      const stagedState: StagedSwitchState | null =
+        isBlankTask || isRevertingToSource
+          ? null
+          : {
+              fromHarness: fromHarnessLabel,
+              fromChannelId,
+              fromModel,
+              fromEffort,
+              targetHarness: effectiveHarness,
+              targetChannelId: nextChannelId,
+              targetModel: effectiveModel,
+              targetEffort: nextEffort,
+              collaborationMode: nextCollaborationMode,
+              bridgeMcpNames,
+              bridgeSkillSlugs,
+              ruleFilesToAnchor,
+              handoffSource: stageHandoffSource,
+              handoffPath: stageHandoffPath || undefined,
+              handoffTempPath: stageHandoffTempPath || undefined,
+              wasPausedFromRunning,
+              forceFreshSession: effectiveForceFresh,
+              reason,
+              stagedAt: new Date().toISOString(),
+            };
+
+      const shouldSetReviewStatus = wasPausedFromRunning || task.status === 'running';
+      await this.db
+        .update(tasks)
+        .set({
+          harness: effectiveHarness,
+          channelId: nextChannelId,
+          model: effectiveModel,
+          effort: nextEffort,
+          collaborationMode: nextCollaborationMode,
+          stagedSwitchJson: stagedState,
+          ...(shouldSetReviewStatus ? { status: 'review' } : {}),
+          ...(pausedGoalContract ? { goalJson: pausedGoalContract } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(tasks.id, task.id));
 
       if (isRevertingToSource) {
         const recentTail = await this.db
@@ -4227,6 +4421,8 @@ export class SessionService {
             model: effectiveModel,
             bridgedMcps: bridgeMcpNames,
             bridgedSkills: bridgeSkillSlugs,
+            handoffSource: stageHandoffSource,
+            wasPausedFromRunning,
             willResumeNativeThread: stagedHasNativeAnchor,
           });
         }
@@ -4241,7 +4437,8 @@ export class SessionService {
             fromChannelId: prevChannelId,
             toChannelId: nextChannelId,
             reason,
-            handoffMarkdown: `# 待命切回 (${fromHarnessLabel} → ${effectiveHarness})\n\n${reason}`,
+            handoffMarkdown:
+              stageHandoffMarkdown || `# 待命切回 (${fromHarnessLabel} → ${effectiveHarness})\n\n${reason}`,
           });
         }
       }
@@ -4249,6 +4446,8 @@ export class SessionService {
       this.hub.broadcastToClients(
         createWSFrame('task.updated', {
           taskId: task.id,
+          ...(shouldSetReviewStatus ? { status: 'review' } : {}),
+          ...(pausedGoalContract ? { goal: pausedGoalContract } : {}),
           harness: effectiveHarness,
           channelId: nextChannelId,
           model: effectiveModel,
@@ -4261,12 +4460,15 @@ export class SessionService {
       return {
         sessionId: '',
         staged: !isRevertingToSource,
-        handoffPath: '',
-        handoffMarkdown: '',
+        handoffPath: stageHandoffPath,
+        ...(stageHandoffTempPath ? { handoffTempPath: stageHandoffTempPath } : {}),
+        ...(stageHandoffSource ? { handoffSource: stageHandoffSource } : {}),
+        handoffMarkdown: stageHandoffMarkdown,
         handoffMode: stagedHasNativeAnchor
           ? 'delta_since_target_last_seen'
           : 'full_portable_handoff',
-        estimatedTokens: 0,
+        estimatedTokens: stageEstimatedTokens,
+        wasPausedFromRunning,
         bridgedMcps: bridgeMcpNames,
         bridgedSkills: bridgeSkillSlugs,
       };
@@ -4429,7 +4631,7 @@ export class SessionService {
       : null;
     const bridgedSkillPaths = bridgeSkillSlugs.map((slug) => `.agents/task/skills/${slug}/SKILL.md`);
 
-    const handoff = buildDynamicPortableHandoff({
+    const autoHandoff = buildDynamicPortableHandoff({
       task,
       fromHarness: fromHarnessLabel,
       toHarness: resolvedTargetHarness,
@@ -4452,13 +4654,28 @@ export class SessionService {
       reason,
       followUpPrompt: followUp,
     });
-    const handoffMarkdown = handoff.markdown;
+    const handoffSource: 'explicit_skill' | 'auto_snapshot' = hasFreshExplicitHandoff
+      ? 'explicit_skill'
+      : 'auto_snapshot';
+    const handoffMarkdown =
+      hasFreshExplicitHandoff && rawPreparedHandoff ? rawPreparedHandoff.markdown : autoHandoff.markdown;
+    const handoff =
+      hasFreshExplicitHandoff && rawPreparedHandoff
+        ? {
+            mode: 'full_portable_handoff' as const,
+            markdown: handoffMarkdown,
+            estimatedTokens: Math.ceil(Buffer.byteLength(handoffMarkdown, 'utf8') / 4),
+            byteLength: Buffer.byteLength(handoffMarkdown, 'utf8'),
+            includedEventCount: autoHandoff.includedEventCount,
+            resumeExternalThreadId: undefined,
+          }
+        : autoHandoff;
 
     // Zero-Handoff Same-Thread Droid Account Swap:
-    // All Factory Droid subscription accounts on the same host share ~/.factory/sessions/*.jsonl.
-    // When swapping accounts directly without intervening other-harness turns or offline file edits,
-    // resume the exact local threadId under the new FACTORY_API_KEY with zero handoff prompt bloat!
+    // Only opted-in when caller explicitly requests `forceFreshSession: false` and no explicit `/handoff` overrides it.
     const isZeroHandoffDroidSwap =
+      !hasFreshExplicitHandoff &&
+      opts.forceFreshSession === false &&
       sourceIsSharedDroidSub &&
       targetIsSharedDroidSub &&
       !effectiveForceFresh &&
@@ -4513,9 +4730,11 @@ export class SessionService {
     const ledgerWritten = Boolean(ledgerWriteRes?.path);
 
     const modeHint =
-      handoff.mode === 'delta_since_target_last_seen'
-        ? `增量回切（原生线程热恢复，仅补发离开后的 ${handoff.includedEventCount} 条增量事件，约 ${handoff.estimatedTokens} tokens）`
-        : `结构化账本 + 权威便携交接（账本约 ${ledger.estimatedTokens} tokens）`;
+      handoffSource === 'explicit_skill'
+        ? '/handoff 权威技能交接单（已保留原稿，全新干净会话）'
+        : handoff.mode === 'delta_since_target_last_seen'
+          ? `增量回切（原生线程热恢复，仅补发离开后的 ${handoff.includedEventCount} 条增量事件，约 ${handoff.estimatedTokens} tokens）`
+          : `结构化账本 + 权威便携交接（账本约 ${ledger.estimatedTokens} tokens）`;
 
     const bridgeHints: string[] = [];
     if (bridgeMcpNames.length > 0) {
@@ -4688,6 +4907,7 @@ export class SessionService {
       toHarness: newSession.harness,
       model: newSession.model,
       handoffMode: handoff.mode,
+      handoffSource,
       executionMode,
       resumedNativeThread: Boolean(!effectiveForceFresh && handoff.resumeExternalThreadId),
       bridgedMcps: bridgeMcpNames,
@@ -4696,6 +4916,18 @@ export class SessionService {
         ? workspaceDelta.modified.length + workspaceDelta.added.length + workspaceDelta.deleted.length
         : 0,
     });
+
+    // Clear consumed preparedHandoff / pendingExplicitHandoff from sourceRefJson now that the new session owns it
+    if (sourceRef && ('preparedHandoff' in sourceRef || 'pendingExplicitHandoff' in sourceRef)) {
+      const cleanedRef = { ...sourceRef };
+      delete cleanedRef.preparedHandoff;
+      delete cleanedRef.pendingExplicitHandoff;
+      await this.db
+        .update(tasks)
+        .set({ sourceRefJson: cleanedRef, updatedAt: new Date() })
+        .where(eq(tasks.id, task.id))
+        .catch(() => {});
+    }
 
     await upsertTaskLedgerArtifact(this.db, task.id, newSession.id, ledger, 'executor_switch');
 
@@ -4718,12 +4950,14 @@ export class SessionService {
       taskId: task.id,
       sessionId: newSession.id,
       kind: 'handoff',
-      title: `交接摘要 (${fromHarnessLabel} → ${newSession.harness} · ${handoff.mode === 'delta_since_target_last_seen' ? '增量回切' : '动态交接'})`,
+      title: `交接摘要 (${fromHarnessLabel} → ${newSession.harness} · ${handoffSource === 'explicit_skill' ? '/handoff 技能原稿' : handoff.mode === 'delta_since_target_last_seen' ? '增量回切' : '自动快照'})`,
       filePath: handoffPath || '.agents/task/handoff.md',
       mimeType: 'text/markdown',
       contentText: handoffMarkdown,
       metaJson: {
         mode: handoff.mode,
+        source: handoffSource,
+        ...(handoffTempPath ? { tempPath: handoffTempPath } : {}),
         estimatedTokens: handoff.estimatedTokens,
         byteLength: handoff.byteLength,
         bridgedMcps: bridgeMcpNames,
@@ -4744,6 +4978,8 @@ export class SessionService {
         executionMode,
         reason,
         handoffPath,
+        ...(handoffTempPath ? { handoffTempPath } : {}),
+        handoffSource,
         handoffMode: handoff.mode,
         estimatedTokens: handoff.estimatedTokens,
         bridgedMcps: bridgeMcpNames,
@@ -4761,7 +4997,9 @@ export class SessionService {
         model: newSession.model,
         switchedFrom: fromHarnessLabel,
         handoffMode: handoff.mode,
+        handoffSource,
         stagedSwitch: null,
+        preparedHandoff: null,
       }),
     );
 
@@ -4769,6 +5007,8 @@ export class SessionService {
       sessionId: newSession.id,
       staged: false,
       handoffPath,
+      ...(handoffTempPath ? { handoffTempPath } : {}),
+      handoffSource,
       handoffMarkdown,
       handoffMode: handoff.mode,
       estimatedTokens: handoff.estimatedTokens,
@@ -5108,6 +5348,237 @@ export class SessionService {
       cleanRequest || '请基于上述上下文简述当前进度并准备继续执行。',
       '</current_user_request>',
     ].join('\n');
+  }
+
+  private async getLatestTaskMessageEventId(taskId: string): Promise<string | null> {
+    const [row] = await this.db
+      .select({ id: hostEvents.id })
+      .from(hostEvents)
+      .where(and(eq(hostEvents.taskId, taskId), eq(hostEvents.eventType, 'message')))
+      .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
+      .limit(1);
+    return row?.id ?? null;
+  }
+
+  private async markPendingExplicitHandoff(
+    taskId: string,
+    sessionId: string,
+    fromHarness: string,
+    focusArgs?: string,
+  ): Promise<void> {
+    const [row] = await this.db
+      .select({ sourceRefJson: tasks.sourceRefJson })
+      .from(tasks)
+      .where(eq(tasks.id, taskId))
+      .limit(1);
+    if (!row) return;
+    const ref =
+      row.sourceRefJson && typeof row.sourceRefJson === 'object'
+        ? { ...(row.sourceRefJson as Record<string, unknown>) }
+        : {};
+    ref.pendingExplicitHandoff = {
+      sessionId,
+      fromHarness,
+      ...(focusArgs?.trim() ? { focusArgs: focusArgs.trim() } : {}),
+      requestedAt: new Date().toISOString(),
+    };
+    await this.db
+      .update(tasks)
+      .set({ sourceRefJson: ref, updatedAt: new Date() })
+      .where(eq(tasks.id, taskId));
+  }
+
+  private async clearPreparedHandoffIfAny(task: TaskRow): Promise<void> {
+    const currentRef =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    if (!currentRef || (!('preparedHandoff' in currentRef) && !('pendingExplicitHandoff' in currentRef))) {
+      return;
+    }
+    const [fresh] = await this.db
+      .select({ sourceRefJson: tasks.sourceRefJson })
+      .from(tasks)
+      .where(eq(tasks.id, task.id))
+      .limit(1);
+    const ref =
+      fresh?.sourceRefJson && typeof fresh.sourceRefJson === 'object'
+        ? { ...(fresh.sourceRefJson as Record<string, unknown>) }
+        : {};
+    const hadPrepared = Boolean(ref.preparedHandoff);
+    delete ref.preparedHandoff;
+    delete ref.pendingExplicitHandoff;
+    await this.db
+      .update(tasks)
+      .set({ sourceRefJson: ref, updatedAt: new Date() })
+      .where(eq(tasks.id, task.id));
+    if (hadPrepared) {
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', {
+          taskId: task.id,
+          preparedHandoff: null,
+        }),
+      );
+    }
+  }
+
+  private async capturePendingExplicitHandoffIfAny(
+    hostId: string,
+    taskId: string,
+    sessionId?: string,
+  ): Promise<void> {
+    const [taskRow] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!taskRow) return;
+    const ref =
+      taskRow.sourceRefJson && typeof taskRow.sourceRefJson === 'object'
+        ? { ...(taskRow.sourceRefJson as Record<string, unknown>) }
+        : {};
+    const pending = ref.pendingExplicitHandoff as
+      | { sessionId?: string; fromHarness?: string; focusArgs?: string; requestedAt?: string }
+      | null
+      | undefined;
+    if (!pending || typeof pending !== 'object') return;
+    if (sessionId && pending.sessionId && pending.sessionId !== sessionId) return;
+
+    const targetSessionId = sessionId || pending.sessionId;
+    const msgEvents = await this.db
+      .select()
+      .from(hostEvents)
+      .where(
+        targetSessionId
+          ? and(
+              eq(hostEvents.taskId, taskId),
+              eq(hostEvents.sessionId, targetSessionId),
+              eq(hostEvents.eventType, 'message'),
+            )
+          : and(eq(hostEvents.taskId, taskId), eq(hostEvents.eventType, 'message')),
+      )
+      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+
+    let lastUserIdx = -1;
+    for (let i = msgEvents.length - 1; i >= 0; i -= 1) {
+      const p = (msgEvents[i]?.payloadJson ?? {}) as Record<string, unknown>;
+      if (p.role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const turnAssistantChunks: string[] = [];
+    for (const ev of msgEvents.slice(lastUserIdx + 1)) {
+      const p = (ev.payloadJson ?? {}) as Record<string, unknown>;
+      if (p.role === 'user') continue;
+      const text = typeof p.text === 'string' ? p.text : '';
+      if (!text) continue;
+      if (p.delta && turnAssistantChunks.length > 0) {
+        turnAssistantChunks[turnAssistantChunks.length - 1] += text;
+      } else {
+        turnAssistantChunks.push(text);
+      }
+    }
+    const assistantMarkdown = turnAssistantChunks.join('\n\n').trim();
+
+    let diskContent = '';
+    if (taskRow.worktreePath && this.hub.isHostOnline(hostId)) {
+      const diskRes = await this.hub
+        .requestHost<{ exists?: boolean; content?: string }>(
+          hostId,
+          createWSFrame<ArtifactReadCommand>('git.artifact.read', {
+            worktreePath: taskRow.worktreePath,
+            relPath: 'handoff.md',
+            asBase64: false,
+          }),
+          4_000,
+        )
+        .catch(() => null);
+      if (diskRes?.exists && typeof diskRes.content === 'string') {
+        diskContent = diskRes.content.trim();
+      }
+    }
+
+    const diskIsStaleAutoSnapshot =
+      diskContent.startsWith('# Cross-Harness Portable Handoff') && assistantMarkdown.length >= 40;
+    const capturedMarkdown = (
+      diskContent && !diskIsStaleAutoSnapshot ? diskContent : assistantMarkdown
+    ).trim();
+
+    delete ref.pendingExplicitHandoff;
+    if (!capturedMarkdown) {
+      await this.db
+        .update(tasks)
+        .set({ sourceRefJson: ref, updatedAt: new Date() })
+        .where(eq(tasks.id, taskId));
+      return;
+    }
+
+    let handoffPath = '.agents/task/handoff.md';
+    let handoffTempPath: string | undefined;
+    if (taskRow.worktreePath && this.hub.isHostOnline(hostId)) {
+      const writeRes = await this.hub
+        .requestHost<{ path: string; tempPath?: string }>(
+          hostId,
+          createWSFrame<WriteHandoffCommand>('git.write_handoff', {
+            worktreePath: taskRow.worktreePath,
+            content: capturedMarkdown,
+            taskId,
+          }),
+          5_000,
+        )
+        .catch(() => null);
+      if (writeRes?.path) handoffPath = writeRes.path;
+      if (writeRes?.tempPath) handoffTempPath = writeRes.tempPath;
+    }
+
+    const atMessageEventId = await this.getLatestTaskMessageEventId(taskId);
+    const prepared: PreparedHandoffRecord = {
+      source: 'explicit_skill',
+      markdown: capturedMarkdown,
+      path: handoffPath,
+      ...(handoffTempPath ? { tempPath: handoffTempPath } : {}),
+      ...(pending.focusArgs ? { focusArgs: pending.focusArgs } : {}),
+      fromHarness: pending.fromHarness || taskRow.harness,
+      atMessageEventId,
+      capturedAt: new Date().toISOString(),
+    };
+    ref.preparedHandoff = prepared;
+
+    await this.db
+      .update(tasks)
+      .set({ sourceRefJson: ref, updatedAt: new Date() })
+      .where(eq(tasks.id, taskId));
+
+    await this.db
+      .insert(artifacts)
+      .values({
+        id: `art_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        taskId,
+        sessionId: targetSessionId ?? null,
+        kind: 'handoff',
+        title: '/handoff 技能交接单',
+        filePath: handoffPath,
+        mimeType: 'text/markdown',
+        contentText: capturedMarkdown,
+        metaJson: {
+          source: 'explicit_skill',
+          ...(pending.focusArgs ? { focusArgs: pending.focusArgs } : {}),
+          ...(handoffTempPath ? { tempPath: handoffTempPath } : {}),
+        },
+      })
+      .catch(() => {});
+
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId,
+        preparedHandoff: {
+          source: prepared.source,
+          path: prepared.path,
+          ...(prepared.tempPath ? { tempPath: prepared.tempPath } : {}),
+          ...(prepared.focusArgs ? { focusArgs: prepared.focusArgs } : {}),
+          fromHarness: prepared.fromHarness,
+          atMessageEventId: prepared.atMessageEventId,
+          capturedAt: prepared.capturedAt,
+        },
+      }),
+    );
   }
 
   private async recordUserMessageEvent(
@@ -5800,6 +6271,7 @@ export class SessionService {
                 }).catch(() => null);
               }
             }
+            await this.capturePendingExplicitHandoffIfAny(hostId, env.taskId, env.sessionId).catch(() => {});
             await this.unpauseSubtaskEventQueueItems(env.taskId).catch(() => {});
             void this.drainNextQueuedItem(env.taskId).catch(() => {});
           }

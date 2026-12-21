@@ -2520,17 +2520,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         setPendingModel('');
         setPendingEffort('');
         onChangeModel(nextModel, nextEffort);
-      } else if (!isRunning) {
+      } else {
+        // Unified Harness Switch (1.A): whether idle or running, immediately interrupt/pause + handoff
+        // and enter clean Standby in the new harness waiting for the next task.
         setPendingHarness(null);
         setPendingChannelId(undefined);
         setPendingModel('');
         setPendingEffort('');
         void onImmediateSwitchHarness(nextHarness, nextModel, nextEffort, normChannelId);
-      } else {
-        setPendingHarness(nextHarness);
-        setPendingChannelId(normChannelId);
-        setPendingModel(nextModel);
-        setPendingEffort(nextEffort);
       }
       return;
     }
@@ -3876,6 +3873,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             if (hint) {
               return `${activeSkillChip.label} 参数：${hint}（直接按 ⏎ 执行）`;
             }
+          }
+          if (composerMode === 'task' && activeTask?.stagedSwitch) {
+            return `已切至 ${HARNESS_DISPLAY[activeTask.harness] ?? activeTask.harness}（携带当前 Worktree + Handoff），输入新任务回车继续…`;
           }
           if (isRunning && !pendingCrossHarness) {
             return `AI 运行中：输入后续指令（⏎ ${runningEnterMode === 'steer' ? '立即纠偏' : '加入排队'}）…`;

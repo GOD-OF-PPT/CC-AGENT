@@ -890,7 +890,7 @@ describe('M3 v3 Dynamic 16k/Delta Portable Handoff, Queue/Steer & @/Skills Disco
       clientWs.close();
     });
 
-    it('supports mid-thread cross-harness switch (Codex -> Claude -> Codex) with delta_since_target_last_seen return', async () => {
+    it('supports mid-thread cross-harness switch (Codex -> Claude -> Codex) with fresh clean session + full portable handoff by default', async () => {
       // Switch Codex -> Claude mid-thread via POST /api/threads/:id/messages
       const sw1 = await apiJson<{
         switched: boolean;
@@ -925,7 +925,7 @@ describe('M3 v3 Dynamic 16k/Delta Portable Handoff, Queue/Steer & @/Skills Disco
       );
       await new Promise((r) => setTimeout(r, 80));
 
-      // Switch back Claude -> Codex: must use delta_since_target_last_seen & resume codex_ext_1
+      // Switch back Claude -> Codex: by default starts a clean fresh session with full portable handoff
       const startsBeforeReturn = receivedStarts.length;
       const sw2 = await apiJson<{
         switched: boolean;
@@ -941,11 +941,11 @@ describe('M3 v3 Dynamic 16k/Delta Portable Handoff, Queue/Steer & @/Skills Disco
       });
       expect(sw2.status).toBe(200);
       expect(sw2.data.switched).toBe(true);
-      expect(sw2.data.handoffMode).toBe('delta_since_target_last_seen');
+      expect(sw2.data.handoffMode).toBe('full_portable_handoff');
       expect(sw2.data.handoffMarkdown).toContain('CLAUDE_SPECIFIC_UI_FIX_SUMMARY');
       const returnStart = receivedStarts[startsBeforeReturn];
       expect(returnStart?.harness).toBe('codex');
-      expect(returnStart?.resumeThreadId).toBe('codex_ext_1');
+      expect(returnStart?.resumeThreadId).toBeUndefined();
     });
 
     it('discovers / skills & @ files on both modern v0.3.0 hosts and legacy v0.1.0 hosts', async () => {

@@ -118,7 +118,7 @@ import {
 } from './composer/GoalHudPanel';
 import { Composer, type ComposerAttachment, type ComposerHandle } from './Composer';
 import { ModelTpsBadge } from './composer/ModelTpsBadge';
-import { StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
+import { PreparedHandoffBanner, StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
 import { formatPromptWithChips } from './composer/composerFormat';
 import { getHistoryForThread } from './composer/promptHistory';
 import { extractLatestContextUsage } from './composer/ContextUsageRing';
@@ -2200,7 +2200,7 @@ export function WorkbenchPage({
     }
     setError(null);
     try {
-      await tasksApi.switchExecutor(activeTask.id, {
+      const switchRes = await tasksApi.switchExecutor(activeTask.id, {
         targetHarness: params.targetHarness,
         ...(params.targetChannelId !== undefined ? { targetChannelId: params.targetChannelId } : {}),
         targetModel: params.targetModel || undefined,
@@ -2210,7 +2210,7 @@ export function WorkbenchPage({
         bridgeMcpNames: params.bridgeMcpNames,
         bridgeSkillSlugs: params.bridgeSkillSlugs,
         ...(params.interruptConflictingTasks ? { interruptConflictingTasks: true } : {}),
-        ...(params.forceFreshSession ? { forceFreshSession: true } : {}),
+        ...(params.forceFreshSession !== undefined ? { forceFreshSession: params.forceFreshSession } : {}),
         reason:
           params.intent === 'stage'
             ? '输入框切换执行器进入待命模式'
@@ -2219,8 +2219,10 @@ export function WorkbenchPage({
       setStagedResumeError(null);
       showTransientNotice(
         params.intent === 'stage'
-          ? `已切换至 ${switchLabel} 待命${bridgeNote}`
-          : `已切换至 ${switchLabel} 并从断点继续执行${bridgeNote}`,
+          ? switchRes.wasPausedFromRunning
+            ? `已暂停原引擎并携带 Handoff 切至 ${switchLabel} 待命${bridgeNote}`
+            : `已携带 Worktree + Handoff 切至 ${switchLabel} 待命${bridgeNote}`
+          : `已切换至 ${switchLabel} 并携带 Handoff 继续执行${bridgeNote}`,
       );
       await onRefreshDetail();
       await onRefreshWorkspace();
@@ -5472,9 +5474,11 @@ export function WorkbenchPage({
               const st = activeTask.stagedSwitch;
               const anchored = activeTask.anchoredHarnesses ?? [];
               const compKey = `${st.targetHarness}::${st.targetChannelId ? `ch_${st.targetChannelId}` : 'native'}`;
-              const willResumeNativeThread = Boolean(
-                anchored.includes(compKey) || (!st.targetChannelId && anchored.includes(st.targetHarness)),
-              );
+              const willResumeNativeThread =
+                st.forceFreshSession === false &&
+                Boolean(
+                  anchored.includes(compKey) || (!st.targetChannelId && anchored.includes(st.targetHarness)),
+                );
               return (
                 <StagedSwitchBanner
                   fromHarness={st.fromHarness}
@@ -5482,6 +5486,8 @@ export function WorkbenchPage({
                   targetModel={st.targetModel}
                   bridgeMcpNames={st.bridgeMcpNames}
                   bridgeSkillSlugs={st.bridgeSkillSlugs}
+                  handoffSource={st.handoffSource}
+                  wasPausedFromRunning={st.wasPausedFromRunning}
                   willResumeNativeThread={willResumeNativeThread}
                   busy={busy}
                   resuming={stagedResuming}
@@ -5496,6 +5502,7 @@ export function WorkbenchPage({
                       targetEffort: st.targetEffort,
                       bridgeMcpNames: st.bridgeMcpNames,
                       bridgeSkillSlugs: st.bridgeSkillSlugs,
+                      forceFreshSession: st.forceFreshSession ?? true,
                     });
                   }}
                   onForceFreshResume={() => {
@@ -5520,6 +5527,23 @@ export function WorkbenchPage({
                       st.fromChannelId ?? null,
                     );
                   }}
+                />
+              );
+            }
+            if (
+              composerMode === 'task' &&
+              activeTask?.preparedHandoff?.source === 'explicit_skill' &&
+              !activeTask.stagedSwitch
+            ) {
+              const ph = activeTask.preparedHandoff;
+              return (
+                <PreparedHandoffBanner
+                  fromHarness={ph.fromHarness}
+                  focusArgs={ph.focusArgs}
+                  tempPath={ph.tempPath}
+                  path={ph.path}
+                  busy={busy}
+                  onOpenSwitcher={() => composerApiRef.current?.openModelPicker()}
                 />
               );
             }
