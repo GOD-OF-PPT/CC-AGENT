@@ -2276,6 +2276,22 @@ export interface WorkflowItem {
   updatedAt: string;
 }
 
+export interface WorkflowStepRunSummary {
+  id: string;
+  stepIndex: number;
+  stepName: string;
+  harness: string;
+  channelId?: string | null;
+  role?: string | null;
+  model: string;
+  status: string;
+  iteration: number;
+  verdict?: string | null;
+  outputArtifactPath?: string | null;
+  startedAt: string;
+  endedAt: string | null;
+}
+
 export interface WorkflowRunItem {
   id: string;
   workflowId: string;
@@ -2286,6 +2302,12 @@ export interface WorkflowRunItem {
   autoSwitchEnabled: boolean;
   startedAt: string;
   endedAt: string | null;
+  workflowName?: string;
+  totalSteps?: number;
+  taskTitle?: string | null;
+  projectId?: string | null;
+  taskStatus?: string | null;
+  steps?: WorkflowStepRunSummary[];
 }
 
 export const workflowsApi = {
@@ -2298,6 +2320,17 @@ export const workflowsApi = {
       body: JSON.stringify(payload),
     });
   },
+  update(id: string, payload: { name?: string; description?: string; steps?: WorkflowStepDef[] }) {
+    return apiFetch<WorkflowItem>(`/api/workflows/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  delete(id: string) {
+    return apiFetch<{ ok: true }>(`/api/workflows/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
   run(
     workflowId: string,
     payload: {
@@ -2305,6 +2338,9 @@ export const workflowsApi = {
       title: string;
       description?: string;
       teamTemplateId?: string | null;
+      mode?: 'worktree' | 'main_dir';
+      maxLoops?: number | null;
+      stepsOverride?: WorkflowStepDef[];
       autoSwitchEnabled?: boolean;
       safeReturnEnabled?: boolean;
     },
@@ -2316,6 +2352,17 @@ export const workflowsApi = {
   },
   listRuns() {
     return apiFetch<{ items: WorkflowRunItem[] }>('/api/workflows/runs');
+  },
+  getRun(runId: string) {
+    return apiFetch<{ run: WorkflowRunItem; steps: WorkflowStepRunSummary[] }>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}`,
+    );
+  },
+  cancelRun(runId: string) {
+    return apiFetch<{ ok: true; id: string; status: string }>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: 'POST' },
+    );
   },
 };
 

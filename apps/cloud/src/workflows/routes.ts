@@ -1,14 +1,14 @@
 import crypto from 'node:crypto';
 import { HARNESS_KINDS, PERMISSION_LEVELS } from '@cc-agent/protocol';
-import { asc, desc, eq } from 'drizzle-orm';
+import { asc, desc, eq, inArray } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
-import { stepRuns, workflowRuns, workflows } from '../db/schema.js';
-import type { WorkflowEngine } from './engine.js';
+import { stepRuns, tasks, workflowRuns, workflows } from '../db/schema.js';
+import { validateWorkflowSteps, type WorkflowEngine, type WorkflowStepDef } from './engine.js';
 
 const stepDefSchema = z.object({
   name: z.string().min(1).max(80),
@@ -22,14 +22,20 @@ const stepDefSchema = z.object({
   outputArtifact: z.string().max(120).optional(),
   reviewGate: z.boolean().optional(),
   loopBackToStep: z.number().int().min(0).optional(),
-  maxLoops: z.number().int().min(1).nullable().optional(),
+  maxLoops: z.number().int().min(1).max(50).nullable().optional(),
 });
 
 const createWorkflowSchema = z.object({
   slug: z.string().min(1).max(100),
   name: z.string().min(1).max(160),
   description: z.string().max(1000).default(''),
-  steps: z.array(stepDefSchema).min(1),
+  steps: z.array(stepDefSchema).min(1).max(12),
+});
+
+const updateWorkflowSchema = z.object({
+  name: z.string().min(1).max(160).optional(),
+  description: z.string().max(1000).optional(),
+  steps: z.array(stepDefSchema).min(1).max(12).optional(),
 });
 
 const runWorkflowSchema = z.object({
@@ -37,26 +43,36 @@ const runWorkflowSchema = z.object({
   title: z.string().min(1).max(200),
   description: z.string().max(20_000).optional(),
   teamTemplateId: z.string().max(80).nullable().optional(),
+  mode: z.enum(['worktree', 'main_dir']).optional(),
+  maxLoops: z.number().int().min(1).max(50).nullable().optional(),
+  stepsOverride: z.array(stepDefSchema).min(1).max(12).optional(),
   autoSwitchEnabled: z.boolean().optional(),
   safeReturnEnabled: z.boolean().optional(),
 });
+
+function formatWorkflowRow(w: typeof workflows.$inferSelect) {
+  return {
+    id: w.id,
+    slug: w.slug,
+    name: w.name,
+    description: w.description,
+    steps: (w.stepsJson ?? []) as WorkflowStepDef[],
+    isBuiltin: w.isBuiltin,
+    updatedAt: w.updatedAt instanceof Date ? w.updatedAt.toISOString() : String(w.updatedAt),
+  };
+}
 
 export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
 
   router.get('/', async (c) => {
     await engine.seedBuiltins();
-    const items = await db.select().from(workflows).orderBy(desc(workflows.isBuiltin), desc(workflows.updatedAt));
+    const items = await db
+      .select()
+      .from(workflows)
+      .orderBy(desc(workflows.isBuiltin), asc(workflows.createdAt), desc(workflows.updatedAt));
     return c.json({
-      items: items.map((w) => ({
-        id: w.id,
-        slug: w.slug,
-        name: w.name,
-        description: w.description,
-        steps: w.stepsJson,
-        isBuiltin: w.isBuiltin,
-        updatedAt: w.updatedAt instanceof Date ? w.updatedAt.toISOString() : String(w.updatedAt),
-      })),
+      items: items.map(formatWorkflowRow),
     });
   });
 
@@ -66,15 +82,26 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
     if (!parsed.success) {
       return c.json({ error: 'Invalid workflow payload', details: parsed.error.flatten() }, 400);
     }
+    const topoErr = validateWorkflowSteps(parsed.data.steps as WorkflowStepDef[]);
+    if (topoErr) {
+      return c.json({ error: topoErr }, 400);
+    }
     const id = `wf_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    await db.insert(workflows).values({
-      id,
-      slug: parsed.data.slug,
-      name: parsed.data.name,
-      description: parsed.data.description,
-      stepsJson: parsed.data.steps,
-      isBuiltin: false,
-    });
+    const now = new Date();
+    try {
+      await db.insert(workflows).values({
+        id,
+        slug: parsed.data.slug,
+        name: parsed.data.name,
+        description: parsed.data.description,
+        stepsJson: parsed.data.steps,
+        isBuiltin: false,
+        createdAt: now,
+        updatedAt: now,
+      });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 409);
+    }
     await recordAudit(db, {
       actor: auth.user.username,
       action: 'workflow.created',
@@ -84,7 +111,69 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
       ip: getClientIp(c),
       userAgent: c.req.header('user-agent'),
     });
-    return c.json({ id, ...parsed.data }, 201);
+    const [created] = await db.select().from(workflows).where(eq(workflows.id, id)).limit(1);
+    return c.json(created ? formatWorkflowRow(created) : { id, ...parsed.data, isBuiltin: false, updatedAt: now.toISOString() }, 201);
+  });
+
+  router.put('/:id', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = updateWorkflowSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid workflow update payload', details: parsed.error.flatten() }, 400);
+    }
+    const [existing] = await db.select().from(workflows).where(eq(workflows.id, id)).limit(1);
+    if (!existing) {
+      return c.json({ error: 'Workflow not found' }, 404);
+    }
+    if (existing.isBuiltin) {
+      return c.json({ error: '内置工作流模板不可直接修改，请复制为自定义工作流' }, 400);
+    }
+    if (parsed.data.steps) {
+      const topoErr = validateWorkflowSteps(parsed.data.steps as WorkflowStepDef[]);
+      if (topoErr) {
+        return c.json({ error: topoErr }, 400);
+      }
+    }
+    const updates: Record<string, unknown> = { updatedAt: new Date() };
+    if (parsed.data.name !== undefined) updates.name = parsed.data.name;
+    if (parsed.data.description !== undefined) updates.description = parsed.data.description;
+    if (parsed.data.steps !== undefined) updates.stepsJson = parsed.data.steps;
+    await db.update(workflows).set(updates).where(eq(workflows.id, id));
+    await recordAudit(db, {
+      actor: auth.user.username,
+      action: 'workflow.updated',
+      targetType: 'workflow',
+      targetId: id,
+      detail: { name: parsed.data.name, stepsCount: parsed.data.steps?.length },
+      ip: getClientIp(c),
+      userAgent: c.req.header('user-agent'),
+    });
+    const [updated] = await db.select().from(workflows).where(eq(workflows.id, id)).limit(1);
+    return c.json(formatWorkflowRow(updated));
+  });
+
+  router.delete('/:id', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [existing] = await db.select().from(workflows).where(eq(workflows.id, id)).limit(1);
+    if (!existing) {
+      return c.json({ error: 'Workflow not found' }, 404);
+    }
+    if (existing.isBuiltin) {
+      return c.json({ error: '内置工作流模板不可删除' }, 400);
+    }
+    await db.delete(workflows).where(eq(workflows.id, id));
+    await recordAudit(db, {
+      actor: auth.user.username,
+      action: 'workflow.deleted',
+      targetType: 'workflow',
+      targetId: id,
+      detail: { slug: existing.slug, name: existing.name },
+      ip: getClientIp(c),
+      userAgent: c.req.header('user-agent'),
+    });
+    return c.json({ ok: true });
   });
 
   router.post('/:id/run', async (c) => {
@@ -98,6 +187,7 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
       const res = await engine.startWorkflowRun({
         workflowId,
         ...parsed.data,
+        stepsOverride: parsed.data.stepsOverride as WorkflowStepDef[] | undefined,
         actor: auth.user.username,
         ip: getClientIp(c),
         userAgent: c.req.header('user-agent'),
@@ -110,7 +200,86 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
 
   router.get('/runs', async (c) => {
     const runs = await db.select().from(workflowRuns).orderBy(desc(workflowRuns.startedAt)).limit(50);
-    return c.json({ items: runs });
+    if (runs.length === 0) {
+      return c.json({ items: [] });
+    }
+    const runIds = runs.map((r) => r.id);
+    const taskIds = Array.from(new Set(runs.map((r) => r.taskId)));
+    const wfIds = Array.from(new Set(runs.map((r) => r.workflowId)));
+
+    const [taskRows, wfRows, stepRows] = await Promise.all([
+      db
+        .select({
+          id: tasks.id,
+          title: tasks.title,
+          projectId: tasks.projectId,
+          status: tasks.status,
+          sourceRefJson: tasks.sourceRefJson,
+        })
+        .from(tasks)
+        .where(inArray(tasks.id, taskIds)),
+      db
+        .select({
+          id: workflows.id,
+          name: workflows.name,
+          stepsJson: workflows.stepsJson,
+        })
+        .from(workflows)
+        .where(inArray(workflows.id, wfIds)),
+      db
+        .select()
+        .from(stepRuns)
+        .where(inArray(stepRuns.workflowRunId, runIds))
+        .orderBy(asc(stepRuns.startedAt)),
+    ]);
+
+    const taskById = new Map(taskRows.map((t) => [t.id, t]));
+    const wfById = new Map(wfRows.map((w) => [w.id, w]));
+    const stepsByRunId = new Map<string, typeof stepRows>();
+    for (const s of stepRows) {
+      const list = stepsByRunId.get(s.workflowRunId);
+      if (list) list.push(s);
+      else stepsByRunId.set(s.workflowRunId, [s]);
+    }
+
+    return c.json({
+      items: runs.map((r) => {
+        const task = taskById.get(r.taskId);
+        const wf = wfById.get(r.workflowId);
+        const ref =
+          task?.sourceRefJson && typeof task.sourceRefJson === 'object'
+            ? (task.sourceRefJson as Record<string, unknown>)
+            : null;
+        const snapshotSteps = Array.isArray(ref?.stepsSnapshot) ? ref!.stepsSnapshot : null;
+        const totalSteps = snapshotSteps?.length ?? (Array.isArray(wf?.stepsJson) ? wf!.stepsJson.length : 0);
+        const steps = (stepsByRunId.get(r.id) ?? []).map((s) => ({
+          id: s.id,
+          stepIndex: s.stepIndex,
+          stepName: s.stepName,
+          harness: s.harness,
+          channelId: s.channelId ?? null,
+          role: s.role ?? null,
+          model: s.model,
+          status: s.status,
+          iteration: s.iteration,
+          verdict: s.verdict ?? null,
+          outputArtifactPath: s.outputArtifactPath ?? null,
+          startedAt: s.startedAt instanceof Date ? s.startedAt.toISOString() : String(s.startedAt),
+          endedAt: s.endedAt ? (s.endedAt instanceof Date ? s.endedAt.toISOString() : String(s.endedAt)) : null,
+        }));
+        return {
+          ...r,
+          startedAt: r.startedAt instanceof Date ? r.startedAt.toISOString() : String(r.startedAt),
+          endedAt: r.endedAt ? (r.endedAt instanceof Date ? r.endedAt.toISOString() : String(r.endedAt)) : null,
+          workflowName: wf?.name ?? '工作流',
+          totalSteps,
+          taskTitle: task?.title ?? null,
+          projectId: task?.projectId ?? null,
+          taskStatus: task?.status ?? null,
+          steps,
+        };
+      }),
+    });
   });
 
   router.get('/runs/:runId', async (c) => {
@@ -123,6 +292,22 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
       .where(eq(stepRuns.workflowRunId, runId))
       .orderBy(asc(stepRuns.startedAt));
     return c.json({ run, steps });
+  });
+
+  router.post('/runs/:runId/cancel', async (c) => {
+    const auth = c.get('auth');
+    const runId = c.req.param('runId');
+    try {
+      const res = await engine.cancelWorkflowRun(runId, {
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res);
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg === 'Workflow run not found' ? 404 : 400);
+    }
   });
 
   return router;

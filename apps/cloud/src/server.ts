@@ -179,6 +179,10 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
   mcpService.setGoalEngine(goalEngine);
   goalEngine.start();
   taskService.setOnTaskDispatched(async (task, project) => {
+    if (task.source === 'workflow') {
+      await workflowEngine.resumeQueuedWorkflowForTask(task);
+      return;
+    }
     if (task.description && task.description.trim() !== '') {
       const ref =
         task.sourceRefJson && typeof task.sourceRefJson === 'object'

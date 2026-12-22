@@ -140,6 +140,35 @@ export async function evaluateSharedQuotaProtection(
   };
 }
 
+export function validateWorkflowSteps(steps: WorkflowStepDef[]): string | null {
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return '工作流至少需要包含 1 个步骤';
+  }
+  if (steps.length > 12) {
+    return '工作流步骤数量不能超过 12 步';
+  }
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i];
+    if (!s || typeof s.name !== 'string' || !s.name.trim()) {
+      return `第 ${i + 1} 步缺少步骤名称`;
+    }
+    if (typeof s.promptTemplate !== 'string' || !s.promptTemplate.trim()) {
+      return `步骤「${s.name.trim()}」缺少 Prompt 模板`;
+    }
+    if (s.loopBackToStep !== undefined && s.loopBackToStep !== null) {
+      if (!Number.isInteger(s.loopBackToStep) || s.loopBackToStep < 0 || s.loopBackToStep >= i) {
+        return `步骤「${s.name.trim()}」的循环回跳目标必须指向更早的步骤（01 ~ ${String(i).padStart(2, '0')}）`;
+      }
+    }
+    if (s.maxLoops !== undefined && s.maxLoops !== null) {
+      if (!Number.isInteger(s.maxLoops) || s.maxLoops < 1 || s.maxLoops > 50) {
+        return `步骤「${s.name.trim()}」的最大循环次数必须为 1~50 的整数或不限`;
+      }
+    }
+  }
+  return null;
+}
+
 const BUILTIN_WORKFLOW_STEPS: WorkflowStepDef[] = [
   {
     name: '规划',
@@ -184,9 +213,169 @@ const BUILTIN_WORKFLOW_STEPS: WorkflowStepDef[] = [
     promptTemplate:
       '[WORKFLOW_FIX] 请根据审查报告逐条修复问题：\n\n{{review}}',
     loopBackToStep: 2,
-    maxLoops: null, // D34: unlimited by default until review passes
+    maxLoops: 3,
   },
 ];
+
+const BUILTIN_BUGFIX_STEPS: WorkflowStepDef[] = [
+  {
+    name: '根因诊断',
+    role: 'orchestrator',
+    harness: 'claude',
+    model: 'opus',
+    effort: 'high',
+    permissionLevel: 'read_only',
+    promptTemplate:
+      '[WORKFLOW_DIAGNOSE] 请针对缺陷「{{task_title}}」进行只读复现与根因排查，定位触发条件、影响范围并给出最小修复方案与回归测试点：\n\n{{task_goal}}',
+    outputArtifact: 'plan.md',
+  },
+  {
+    name: '最小修复与测试',
+    role: 'implementer',
+    harness: 'codex',
+    model: 'gpt-6.2-sol',
+    effort: 'xhigh',
+    permissionLevel: 'auto_in_worktree',
+    promptTemplate:
+      '[WORKFLOW_IMPL] 请依据以下根因诊断实施最小化修复，并补充可稳定复现与验证的回归测试：\n\n{{plan}}',
+  },
+  {
+    name: '独立回归审查',
+    role: 'reviewer',
+    harness: 'droid',
+    model: 'claude-opus-5-5',
+    effort: 'high',
+    permissionLevel: 'read_only',
+    promptTemplate:
+      '[WORKFLOW_REVIEW] 请严格审查以下缺陷修复的边界条件、副作用及回归测试覆盖，并在末尾输出 `VERDICT: PASS` 或 `VERDICT: NEEDS_CHANGES`：\n\n{{diff_summary}}',
+    outputArtifact: 'review.md',
+    reviewGate: true,
+  },
+  {
+    name: '补充修复',
+    role: 'implementer',
+    harness: 'codex',
+    model: 'gpt-6.2-sol',
+    effort: 'xhigh',
+    permissionLevel: 'auto_in_worktree',
+    promptTemplate:
+      '[WORKFLOW_FIX] 请根据审查意见补充修复与测试验证：\n\n{{review}}',
+    loopBackToStep: 2,
+    maxLoops: 3,
+  },
+];
+
+const BUILTIN_AUDIT_STEPS: WorkflowStepDef[] = [
+  {
+    name: '架构与实现审查',
+    role: 'reviewer',
+    harness: 'claude',
+    model: 'opus',
+    effort: 'high',
+    permissionLevel: 'read_only',
+    promptTemplate:
+      '[WORKFLOW_AUDIT_ARCH] 请在只读模式下审查任务「{{task_title}}」涉及的架构设计、代码规范、可维护性与潜在缺陷，不要修改仓库文件：\n\n{{task_goal}}',
+    outputArtifact: 'plan.md',
+  },
+  {
+    name: '边界与安全终审',
+    role: 'orchestrator',
+    harness: 'codex',
+    model: 'gpt-6.2-sol',
+    effort: 'high',
+    permissionLevel: 'read_only',
+    promptTemplate:
+      '[WORKFLOW_AUDIT_SECURITY] 请基于初审结论进一步交叉复核并发边界、异常兜底、安全风险与性能隐患，输出带优先级与文件路径的最终审查报告：\n\n{{plan}}\n\n原始审查目标：\n{{task_goal}}',
+    outputArtifact: 'review.md',
+  },
+];
+
+const BUILTIN_REFACTOR_STEPS: WorkflowStepDef[] = [
+  {
+    name: '重构方案与基线',
+    role: 'orchestrator',
+    harness: 'claude',
+    model: 'opus',
+    effort: 'high',
+    permissionLevel: 'read_only',
+    promptTemplate:
+      '[WORKFLOW_REFACTOR_PLAN] 请针对重构目标「{{task_title}}」梳理现有依赖、不变量与分步迁移方案，并列出必须通过的基线测试命令：\n\n{{task_goal}}',
+    outputArtifact: 'plan.md',
+  },
+  {
+    name: '小步重构与验证',
+    role: 'implementer',
+    harness: 'codex',
+    model: 'gpt-6.2-sol',
+    effort: 'xhigh',
+    permissionLevel: 'auto_in_worktree',
+    promptTemplate:
+      '[WORKFLOW_REFACTOR_IMPL] 请按方案小步实施重构，保持对外行为等价并运行类型检查与测试套件：\n\n{{plan}}',
+  },
+  {
+    name: '行为等价审查',
+    role: 'reviewer',
+    harness: 'droid',
+    model: 'claude-opus-5-5',
+    effort: 'high',
+    permissionLevel: 'read_only',
+    promptTemplate:
+      '[WORKFLOW_REVIEW] 请核对以下重构变更是否破坏兼容接口、引入隐蔽行为回归或遗漏测试，并在末尾输出 `VERDICT: PASS` 或 `VERDICT: NEEDS_CHANGES`：\n\n{{diff_summary}}',
+    outputArtifact: 'review.md',
+    reviewGate: true,
+  },
+  {
+    name: '回归修正',
+    role: 'implementer',
+    harness: 'codex',
+    model: 'gpt-6.2-sol',
+    effort: 'xhigh',
+    permissionLevel: 'auto_in_worktree',
+    promptTemplate:
+      '[WORKFLOW_FIX] 请根据行为等价审查报告逐项修正并重新验证测试：\n\n{{review}}',
+    loopBackToStep: 2,
+    maxLoops: 3,
+  },
+];
+
+const BUILTIN_WORKFLOW_TEMPLATES = [
+  {
+    id: 'wf_builtin_pirf',
+    slug: 'builtin-plan-impl-review-fix',
+    name: '规划 → 实现 → 审查 → 修复（循环）',
+    description:
+      '标准功能研发闭环：规划方案 → Worktree 编码实现 → 异构独立审查 → 打回自动修复（默认最多 3 轮防无限烧钱）。',
+    stepsJson: BUILTIN_WORKFLOW_STEPS,
+    isBuiltin: true,
+  },
+  {
+    id: 'wf_builtin_bugfix',
+    slug: 'builtin-bugfix-diagnose-verify',
+    name: '缺陷诊断 → 最小修复 → 独立审查',
+    description:
+      '疑难 Bug 修复闭环：只读复现定位根因 → 最小化改动并补齐回归测试 → 独立审查验证（默认最多 3 轮）。',
+    stepsJson: BUILTIN_BUGFIX_STEPS,
+    isBuiltin: true,
+  },
+  {
+    id: 'wf_builtin_audit',
+    slug: 'builtin-readonly-code-audit',
+    name: '只读代码审查（架构规范 + 边界安全）',
+    description:
+      '双模型只读审计流水线：不改写任何文件，默认当前目录原地运行，依次输出架构规范与边界安全终审报告。',
+    stepsJson: BUILTIN_AUDIT_STEPS,
+    isBuiltin: true,
+  },
+  {
+    id: 'wf_builtin_refactor',
+    slug: 'builtin-safe-refactor-loop',
+    name: '安全重构流水线（基线 → 重构 → 审查）',
+    description:
+      '可控增量重构：先定边界与基线测试 → Worktree 小步实施 → 独立审查行为等价性并循环收敛。',
+    stepsJson: BUILTIN_REFACTOR_STEPS,
+    isBuiltin: true,
+  },
+] as const;
 
 interface ActiveStepTracker {
   workflowRunId: string;
@@ -240,18 +429,19 @@ export class WorkflowEngine {
   }
 
   async seedBuiltins(): Promise<void> {
-    await this.db
-      .insert(workflows)
-      .values({
-        id: 'wf_builtin_pirf',
-        slug: 'builtin-plan-impl-review-fix',
-        name: '规划 → 实现 → 审查 → 修复（循环）',
-        description:
-          '标准多 Agent 确定性流水线：Claude 规划 → Codex 实现 → Factory Droid 审查 → Codex 修复，自动循环直至审查通过（默认不限循环次数，D34）。',
-        stepsJson: BUILTIN_WORKFLOW_STEPS,
-        isBuiltin: true,
-      })
-      .onConflictDoNothing({ target: workflows.slug });
+    for (const tpl of BUILTIN_WORKFLOW_TEMPLATES) {
+      await this.db
+        .insert(workflows)
+        .values({
+          id: tpl.id,
+          slug: tpl.slug,
+          name: tpl.name,
+          description: tpl.description,
+          stepsJson: [...tpl.stepsJson],
+          isBuiltin: tpl.isBuiltin,
+        })
+        .onConflictDoNothing({ target: workflows.slug });
+    }
   }
 
   /**
@@ -564,6 +754,9 @@ export class WorkflowEngine {
     title: string;
     description?: string;
     teamTemplateId?: string | null;
+    mode?: 'worktree' | 'main_dir';
+    maxLoops?: number | null;
+    stepsOverride?: WorkflowStepDef[];
     autoSwitchEnabled?: boolean;
     safeReturnEnabled?: boolean;
     actor: string;
@@ -571,17 +764,35 @@ export class WorkflowEngine {
     userAgent?: string;
   }) {
     await this.seedBuiltins();
+    if (input.projectId.startsWith('proj_chat_')) {
+      throw new Error('工作流需要绑定真实项目目录，不能在临时自由对话伪项目上运行');
+    }
     const [[wf], [proj]] = await Promise.all([
       this.db.select().from(workflows).where(eq(workflows.id, input.workflowId)).limit(1),
       this.db.select().from(projects).where(eq(projects.id, input.projectId)).limit(1),
     ]);
     if (!wf) throw new Error('Workflow not found');
     if (!proj) throw new Error('Project not found');
+    if (!this.hub.isHostOnline(proj.hostId)) {
+      throw new Error('目标项目所属宿主机当前离线，请待宿主机在线后再启动多步工作流');
+    }
 
-    const steps = (wf.stepsJson ?? []) as WorkflowStepDef[];
-    if (steps.length === 0) throw new Error('Workflow has no steps');
+    const stepsAuthoritative = Boolean(input.stepsOverride && input.stepsOverride.length > 0);
+    const rawSteps = stepsAuthoritative
+      ? input.stepsOverride!.map((s) => ({ ...s }))
+      : ((wf.stepsJson ?? []) as WorkflowStepDef[]).map((s) => ({ ...s }));
+    const effectiveSteps =
+      input.maxLoops !== undefined
+        ? rawSteps.map((s) => (typeof s.loopBackToStep === 'number' ? { ...s, maxLoops: input.maxLoops } : s))
+        : rawSteps;
+    const validationError = validateWorkflowSteps(effectiveSteps);
+    if (validationError) {
+      throw new Error(validationError);
+    }
 
-    const first = steps[0];
+    const effectiveMode: 'worktree' | 'main_dir' =
+      input.mode ?? (effectiveSteps.every((s) => s.permissionLevel === 'read_only') ? 'main_dir' : 'worktree');
+    const first = effectiveSteps[0];
     const effectiveTeamTemplateId = input.teamTemplateId?.trim() ? input.teamTemplateId.trim() : null;
     let firstHarness: HarnessKind = first.harness;
     let firstChannelId: string | null = first.channelId ?? null;
@@ -589,7 +800,7 @@ export class WorkflowEngine {
     let firstEffort = first.effort;
     let firstPerm: PermissionLevel = first.permissionLevel;
 
-    if (first.role && effectiveTeamTemplateId && !firstChannelId && this.teamService) {
+    if (!stepsAuthoritative && first.role && effectiveTeamTemplateId && !firstChannelId && this.teamService) {
       const resolved = await this.teamService.resolveRoleExecutor(
         proj.hostId,
         effectiveTeamTemplateId,
@@ -616,6 +827,7 @@ export class WorkflowEngine {
       projectId: input.projectId,
       title: input.title,
       description: input.description ?? input.title,
+      mode: effectiveMode,
       harness: firstHarness,
       channelId: firstChannelId,
       model: firstModel,
@@ -628,6 +840,8 @@ export class WorkflowEngine {
       sourceRefJson: {
         workflowId: wf.id,
         workflowSlug: wf.slug,
+        stepsSnapshot: effectiveSteps,
+        stepsAuthoritative,
         ...(effectiveTeamTemplateId ? { teamTemplateId: effectiveTeamTemplateId } : {}),
       },
       actor: input.actor,
@@ -644,12 +858,14 @@ export class WorkflowEngine {
       })
       .where(eq(tasks.id, task.id));
 
+    const [freshTask] = await this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+    const initialRunStatus = freshTask?.worktreePath ? 'running' : 'queued';
     const runId = `wfr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     await this.db.insert(workflowRuns).values({
       id: runId,
       workflowId: wf.id,
       taskId: task.id,
-      status: 'running',
+      status: initialRunStatus,
       currentStepIndex: 0,
       loopCount: 0,
       autoSwitchEnabled: Boolean(input.autoSwitchEnabled),
@@ -660,17 +876,95 @@ export class WorkflowEngine {
       action: 'workflow.run.started',
       targetType: 'workflow_run',
       targetId: runId,
-      detail: { workflowId: wf.id, taskId: task.id, stepsCount: steps.length },
+      detail: {
+        workflowId: wf.id,
+        taskId: task.id,
+        stepsCount: effectiveSteps.length,
+        mode: effectiveMode,
+        stepsAuthoritative,
+        status: initialRunStatus,
+      },
       ip: input.ip,
       userAgent: input.userAgent,
     });
 
-    const [freshTask] = await this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
-    if (freshTask.worktreePath) {
-      await this.launchStep(runId, freshTask, steps, 0, 1);
+    if (freshTask?.worktreePath) {
+      await this.launchStep(runId, freshTask, effectiveSteps, 0, 1);
     }
 
-    return { runId, taskId: task.id, workflowId: wf.id, status: 'running' };
+    return { runId, taskId: task.id, workflowId: wf.id, status: initialRunStatus };
+  }
+
+  async resumeQueuedWorkflowForTask(task: TaskRow): Promise<boolean> {
+    const [run] = await this.db
+      .select()
+      .from(workflowRuns)
+      .where(and(eq(workflowRuns.taskId, task.id), eq(workflowRuns.status, 'queued')))
+      .orderBy(desc(workflowRuns.startedAt))
+      .limit(1);
+    if (!run || !task.worktreePath) return false;
+
+    const ref =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    let steps: WorkflowStepDef[] = Array.isArray(ref?.stepsSnapshot)
+      ? (ref!.stepsSnapshot as WorkflowStepDef[])
+      : [];
+    if (steps.length === 0) {
+      const [wf] = await this.db.select().from(workflows).where(eq(workflows.id, run.workflowId)).limit(1);
+      steps = ((wf?.stepsJson ?? []) as WorkflowStepDef[]);
+    }
+    if (steps.length === 0) return false;
+
+    await this.db.update(workflowRuns).set({ status: 'running' }).where(eq(workflowRuns.id, run.id));
+    await this.launchStep(run.id, task, steps, 0, 1);
+    return true;
+  }
+
+  async cancelWorkflowRun(
+    runId: string,
+    opts: { actor: string; ip?: string; userAgent?: string },
+  ): Promise<{ ok: true; id: string; status: string }> {
+    const [run] = await this.db.select().from(workflowRuns).where(eq(workflowRuns.id, runId)).limit(1);
+    if (!run) {
+      throw new Error('Workflow run not found');
+    }
+    if (run.status !== 'running' && run.status !== 'queued') {
+      return { ok: true, id: runId, status: run.status };
+    }
+
+    // Detach active trackers first so trailing session stop events never advance to the next step
+    for (const [sid, tracker] of this.activeStepsBySession.entries()) {
+      if (tracker.workflowRunId === runId) {
+        this.activeStepsBySession.delete(sid);
+      }
+    }
+
+    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, run.taskId)).limit(1);
+    if (task) {
+      await this.sessionService.interruptTask(task, opts.actor).catch(() => {});
+    }
+
+    const now = new Date();
+    await this.db
+      .update(stepRuns)
+      .set({ status: 'cancelled', endedAt: now })
+      .where(and(eq(stepRuns.workflowRunId, runId), eq(stepRuns.status, 'running')));
+
+    await this.finishWorkflowRun(runId, run.taskId, 'cancelled');
+
+    await recordAudit(this.db, {
+      actor: opts.actor,
+      action: 'workflow.run.cancelled',
+      targetType: 'workflow_run',
+      targetId: runId,
+      detail: { taskId: run.taskId, workflowId: run.workflowId },
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+
+    return { ok: true, id: runId, status: 'cancelled' };
   }
 
   private async launchStep(
@@ -692,13 +986,20 @@ export class WorkflowEngine {
     const resolvedPrompt = await this.contextService.resolvePromptVariables(step.promptTemplate, task);
     const stepRunId = `sr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
-    // Resolve step executor from Team Template when task has teamTemplateId & step defines role (FR-ROLE-04)
+    const taskRef =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    const stepsAuthoritative = taskRef?.stepsAuthoritative === true;
+
+    // Resolve step executor from Team Template when task has teamTemplateId & step defines role (FR-ROLE-04),
+    // unless caller provided authoritative per-step overrides (`stepsOverride`) for WYSIWYG execution.
     let chosenHarness: HarnessKind = step.harness;
     let chosenChannelId: string | null = step.channelId ?? null;
     let chosenModel = step.model;
     let chosenEffort = step.effort;
     let chosenPerm: PermissionLevel = step.permissionLevel;
-    if (step.role && task.teamTemplateId && !chosenChannelId && this.teamService) {
+    if (!stepsAuthoritative && step.role && task.teamTemplateId && !chosenChannelId && this.teamService) {
       const resolved = await this.teamService.resolveRoleExecutor(task.hostId, task.teamTemplateId, step.role);
       chosenHarness = resolved.harness;
       chosenChannelId = resolved.channelId ?? null;
@@ -837,6 +1138,25 @@ export class WorkflowEngine {
     if (isQuotaTrigger && env.taskId) {
       await this.maybeAutoSwitch(env.taskId, env.sessionId);
       return;
+    }
+
+    // 1.5 Non-quota terminal step failures / cancellations must converge step_runs & workflow_runs (zero zombie runs)
+    if (
+      env.eventType === 'status' &&
+      (p.status === 'failed' || p.status === 'interrupted' || p.status === 'cancelled') &&
+      env.sessionId
+    ) {
+      const tracker = this.activeStepsBySession.get(env.sessionId);
+      if (tracker) {
+        this.activeStepsBySession.delete(env.sessionId);
+        const termStatus: 'failed' | 'cancelled' = p.status === 'failed' ? 'failed' : 'cancelled';
+        await this.db
+          .update(stepRuns)
+          .set({ status: termStatus, endedAt: new Date() })
+          .where(eq(stepRuns.id, tracker.stepRunId));
+        await this.finishWorkflowRun(tracker.workflowRunId, tracker.taskId, termStatus);
+        return;
+      }
     }
 
     // Track workflow step output messages
@@ -1125,6 +1445,32 @@ export class WorkflowEngine {
       return;
     }
 
+    // If review gate returned NEEDS_CHANGES and the following fix-loop step has already hit its maxLoops cap,
+    // stop cleanly here for human review instead of launching an extra repair round beyond maxLoops.
+    if (step.reviewGate && verdict === 'NEEDS_CHANGES') {
+      const nextStep = tracker.steps[tracker.stepIndex + 1];
+      if (
+        nextStep &&
+        typeof nextStep.loopBackToStep === 'number' &&
+        typeof nextStep.maxLoops === 'number' &&
+        nextStep.maxLoops >= 1
+      ) {
+        const [run] = await this.db
+          .select()
+          .from(workflowRuns)
+          .where(eq(workflowRuns.id, tracker.workflowRunId))
+          .limit(1);
+        if ((run?.loopCount ?? 0) >= nextStep.maxLoops) {
+          await this.db
+            .update(stepRuns)
+            .set({ verdict: 'MAX_LOOPS_REACHED' })
+            .where(eq(stepRuns.id, tracker.stepRunId));
+          await this.finishWorkflowRun(tracker.workflowRunId, task.id, 'completed');
+          return;
+        }
+      }
+    }
+
     // If step loops back (e.g., Fix -> Review)
     if (typeof step.loopBackToStep === 'number' && step.loopBackToStep >= 0 && step.loopBackToStep < tracker.steps.length) {
       const [run] = await this.db
@@ -1138,7 +1484,13 @@ export class WorkflowEngine {
         .set({ loopCount: nextLoops })
         .where(eq(workflowRuns.id, tracker.workflowRunId));
 
-      if (step.maxLoops === null || step.maxLoops === undefined || nextLoops < step.maxLoops) {
+      const targetHasGate = Boolean(tracker.steps[step.loopBackToStep]?.reviewGate);
+      const withinCap =
+        step.maxLoops === null ||
+        step.maxLoops === undefined ||
+        (targetHasGate ? nextLoops <= step.maxLoops : nextLoops < step.maxLoops);
+
+      if (withinCap) {
         await this.launchStep(tracker.workflowRunId, task, tracker.steps, step.loopBackToStep, nextLoops + 1);
         return;
       }
@@ -1154,22 +1506,27 @@ export class WorkflowEngine {
     }
   }
 
-  private async finishWorkflowRun(workflowRunId: string, taskId: string, status: 'completed' | 'failed'): Promise<void> {
+  private async finishWorkflowRun(
+    workflowRunId: string,
+    taskId: string,
+    status: 'completed' | 'failed' | 'cancelled',
+  ): Promise<void> {
     const now = new Date();
     await this.db
       .update(workflowRuns)
       .set({ status, endedAt: now })
       .where(eq(workflowRuns.id, workflowRunId));
+    const nextTaskStatus = status === 'failed' ? 'failed' : 'review';
     await this.db
       .update(tasks)
-      .set({ status: status === 'completed' ? 'review' : 'failed', updatedAt: now })
+      .set({ status: nextTaskStatus, updatedAt: now })
       .where(eq(tasks.id, taskId));
     this.hub.broadcastToClients(
       createWSFrame('task.updated', {
         taskId,
         workflowRunId,
         workflowStatus: status,
-        status: status === 'completed' ? 'review' : 'failed',
+        status: nextTaskStatus,
       }),
     );
   }

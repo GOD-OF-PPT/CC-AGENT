@@ -2402,6 +2402,17 @@ export function App() {
                   hosts={hosts}
                   modelCatalogs={modelCatalogs}
                   modelChannels={modelChannels}
+                  modelsRefreshing={modelsRefreshing}
+                  onRefreshModels={handleRefreshModels}
+                  defaultProjectId={activePaletteProjectId}
+                  onOpenAddProject={(hid) => openAddProjectModal(hid ?? selectedHostId, false)}
+                  onWorkflowStarted={(taskId, autoJump) => {
+                    void refreshWorkspace();
+                    if (autoJump) {
+                      handleSelectSession({ kind: 'task', id: taskId });
+                      setSecondaryView(null);
+                    }
+                  }}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
                     setSecondaryView(null);
