@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -144,6 +145,43 @@ func (c *Client) writeJSON(conn *websocket.Conn, frame protocol.WSFrame) error {
 	return conn.WriteJSON(frame)
 }
 
+// stripJSONNullEscapes removes raw NUL bytes and odd-backslash JSON `\u0000` escapes
+// from marshaled JSON payloads so PostgreSQL JSONB never rejects them with 22P05,
+// while preserving even-backslash literal text like `\\u0000`.
+func stripJSONNullEscapes(b []byte) []byte {
+	if !bytes.ContainsRune(b, 0) && !bytes.Contains(b, []byte(`\u0000`)) && !bytes.Contains(b, []byte(`\U0000`)) {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); {
+		if b[i] == 0 {
+			i++
+			continue
+		}
+		if b[i] == '\\' {
+			bsEnd := i
+			for bsEnd < len(b) && b[bsEnd] == '\\' {
+				bsEnd++
+			}
+			bsCount := bsEnd - i
+			if bsCount%2 == 1 && bsEnd+5 <= len(b) && (b[bsEnd] == 'u' || b[bsEnd] == 'U') &&
+				b[bsEnd+1] == '0' && b[bsEnd+2] == '0' && b[bsEnd+3] == '0' && b[bsEnd+4] == '0' {
+				if bsCount > 1 {
+					out = append(out, b[i:bsEnd-1]...)
+				}
+				i = bsEnd + 5
+				continue
+			}
+			out = append(out, b[i:bsEnd]...)
+			i = bsEnd
+			continue
+		}
+		out = append(out, b[i])
+		i++
+	}
+	return out
+}
+
 func makeFrame(frameType protocol.WSFrameType, payload any, seq int64) (protocol.WSFrame, error) {
 	var raw json.RawMessage
 	if payload != nil {
@@ -151,7 +189,7 @@ func makeFrame(frameType protocol.WSFrameType, payload any, seq int64) (protocol
 		if err != nil {
 			return protocol.WSFrame{}, err
 		}
-		raw = b
+		raw = stripJSONNullEscapes(b)
 	}
 	return protocol.WSFrame{
 		Type:    frameType,

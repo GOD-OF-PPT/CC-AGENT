@@ -21,6 +21,7 @@ import { resolveSessionFromToken, sha256Hex } from '../auth/session.js';
 import { isExhaustedRateLimitEventPayload } from '../context/ledger.js';
 import type { AppDb } from '../db/index.js';
 import { hostEvents, hosts } from '../db/schema.js';
+import { sanitizePgValue } from '../lib/pgSafeJson.js';
 import { projectEventPayloadForWire } from '../sessions/wireProjection.js';
 
 export const CLOSE_CODE_TOKEN_REVOKED = 4001;
@@ -313,7 +314,14 @@ export class HostHub {
 
   attach(server: http.Server): void {
     server.on('upgrade', (req, socket, head) => {
-      void this.handleUpgrade(req, socket, head);
+      void this.handleUpgrade(req, socket, head).catch((err) => {
+        console.error('[cc-cloud] WebSocket upgrade error:', err);
+        try {
+          socket.destroy();
+        } catch {
+          // ignore
+        }
+      });
     });
   }
 
@@ -558,7 +566,9 @@ export class HostHub {
         });
         ws.on('message', (data) => {
           this.clientLastAliveAt.set(id, Date.now());
-          void this.handleClientMessage(conn, data.toString());
+          void this.handleClientMessage(conn, data.toString()).catch((err) => {
+            console.error(`[cc-cloud] handleClientMessage error (${id}):`, err);
+          });
         });
         ws.on('error', () => {
           this.clients.delete(id);
@@ -611,7 +621,9 @@ export class HostHub {
       if (this.hostSockets.get(hostId) === ws) {
         this.hostLastAliveAt.set(hostId, Date.now());
       }
-      void this.handleHostMessage(hostId, ws, data.toString());
+      void this.handleHostMessage(hostId, ws, data.toString()).catch((err) => {
+        console.error(`[cc-cloud] handleHostMessage error (${hostId}):`, err);
+      });
     });
 
     ws.on('error', () => {
@@ -631,7 +643,7 @@ export class HostHub {
   private async handleHostMessage(hostId: string, ws: WebSocket, raw: string): Promise<void> {
     let frame: WSFrame;
     try {
-      frame = JSON.parse(raw) as WSFrame;
+      frame = sanitizePgValue(JSON.parse(raw) as WSFrame);
     } catch {
       return;
     }
@@ -784,18 +796,27 @@ export class HostHub {
           !isExhaustedRateLimitEventPayload((env.payload ?? {}) as Record<string, unknown>);
 
         if (!isBenignRateLimitTelemetry) {
-          await this.db
-            .insert(hostEvents)
-            .values({
-              id: `hev_${crypto.randomUUID().replace(/-/g, '')}`,
-              hostId,
-              seq,
-              sessionId: env.sessionId ?? null,
-              taskId: env.taskId ?? null,
-              eventType: env.eventType ?? 'status',
-              payloadJson: env.payload ?? {},
-            })
-            .onConflictDoNothing({ target: [hostEvents.hostId, hostEvents.seq] });
+          try {
+            await this.db
+              .insert(hostEvents)
+              .values({
+                id: `hev_${crypto.randomUUID().replace(/-/g, '')}`,
+                hostId,
+                seq,
+                sessionId: env.sessionId ?? null,
+                taskId: env.taskId ?? null,
+                eventType: env.eventType ?? 'status',
+                payloadJson: sanitizePgValue(env.payload ?? {}),
+              })
+              .onConflictDoNothing({ target: [hostEvents.hostId, hostEvents.seq] });
+          } catch (err) {
+            // Never let a single malformed host.event crash the server or block cloud.ack
+            // (which would wedge the host's ReplayBuffer into an infinite poison-pill loop).
+            console.error(
+              `[cc-cloud] failed to persist host.event host=${hostId} seq=${seq} type=${env.eventType ?? 'status'}:`,
+              err,
+            );
+          }
         }
 
         const [h] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
@@ -896,7 +917,14 @@ export class HostHub {
 
       default: {
         for (const handler of this.hostFrameHandlers) {
-          await handler(hostId, frame);
+          try {
+            await handler(hostId, frame);
+          } catch (err) {
+            console.error(
+              `[cc-cloud] hostFrameHandler error host=${hostId} type=${frame.type}:`,
+              err,
+            );
+          }
         }
       }
     }
@@ -905,7 +933,7 @@ export class HostHub {
   private async handleClientMessage(client: ClientConnection, raw: string): Promise<void> {
     let frame: WSFrame;
     try {
-      frame = JSON.parse(raw) as WSFrame;
+      frame = sanitizePgValue(JSON.parse(raw) as WSFrame);
     } catch {
       return;
     }
@@ -917,7 +945,14 @@ export class HostHub {
       );
     }
     for (const handler of this.clientFrameHandlers) {
-      await handler(client, frame);
+      try {
+        await handler(client, frame);
+      } catch (err) {
+        console.error(
+          `[cc-cloud] clientFrameHandler error client=${client.id} type=${frame.type}:`,
+          err,
+        );
+      }
     }
   }
 }

@@ -5,6 +5,7 @@ import { drizzle as drizzlePg } from 'drizzle-orm/node-postgres';
 import { drizzle as drizzlePglite } from 'drizzle-orm/pglite';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import pg from 'pg';
+import { sanitizePgQueryParams } from '../lib/pgSafeJson.js';
 import { schema, type Schema } from './schema.js';
 
 export type AppDb = PgDatabase<PgQueryResultHKT, Schema>;
@@ -595,11 +596,72 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   );`,
 ];
 
+const PG_SAFE_QUERY_PATCHED = Symbol.for('cc-agent.pgSafeQueryPatched');
+
+function patchPgQueryable<T extends { query: (...args: unknown[]) => unknown }>(target: T): T {
+  const rec = target as unknown as Record<PropertyKey, unknown>;
+  if (rec[PG_SAFE_QUERY_PATCHED]) {
+    return target;
+  }
+  const origQuery = target.query.bind(target);
+  rec.query = (...args: unknown[]) => {
+    if (args.length > 0 && args[0] && typeof args[0] === 'object') {
+      const cfg = args[0] as { values?: unknown[] };
+      if (Array.isArray(cfg.values)) {
+        const cleaned = sanitizePgQueryParams(cfg.values);
+        if (cleaned !== cfg.values) {
+          args[0] = { ...cfg, values: cleaned };
+        }
+      }
+    } else if (args.length > 1 && Array.isArray(args[1])) {
+      args[1] = sanitizePgQueryParams(args[1]);
+    }
+    return origQuery(...args);
+  };
+  rec[PG_SAFE_QUERY_PATCHED] = true;
+  return target;
+}
+
+function wrapPgPoolForSafeParams(pool: pg.Pool): pg.Pool {
+  patchPgQueryable(pool as unknown as { query: (...args: unknown[]) => unknown });
+  const origConnect = pool.connect.bind(pool) as (...args: unknown[]) => unknown;
+  (pool as unknown as Record<string, unknown>).connect = (...args: unknown[]) => {
+    if (typeof args[0] === 'function') {
+      const cb = args[0] as (
+        err: Error | undefined,
+        client: pg.PoolClient | undefined,
+        done: (release?: unknown) => void,
+      ) => void;
+      return origConnect(
+        (
+          err: Error | undefined,
+          client: pg.PoolClient | undefined,
+          done: (release?: unknown) => void,
+        ) => {
+          if (client) {
+            patchPgQueryable(client as unknown as { query: (...a: unknown[]) => unknown });
+          }
+          cb(err, client, done);
+        },
+      );
+    }
+    const res = origConnect(...args);
+    if (res && typeof (res as Promise<pg.PoolClient>).then === 'function') {
+      return (res as Promise<pg.PoolClient>).then((client) => {
+        patchPgQueryable(client as unknown as { query: (...a: unknown[]) => unknown });
+        return client;
+      });
+    }
+    return res;
+  };
+  return pool;
+}
+
 export async function createDb(databaseUrl = process.env.DATABASE_URL): Promise<DbHandle> {
   const url = (databaseUrl ?? '').trim();
 
   if (url.startsWith('postgres://') || url.startsWith('postgresql://')) {
-    const pool = new pg.Pool({ connectionString: url });
+    const pool = wrapPgPoolForSafeParams(new pg.Pool({ connectionString: url }));
     const db = drizzlePg(pool, { schema }) as unknown as AppDb;
 
     const executeRaw = async (sql: string): Promise<void> => {

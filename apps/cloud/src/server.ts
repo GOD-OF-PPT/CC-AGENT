@@ -300,6 +300,9 @@ const isMain =
   (process.argv[1].endsWith('/server.ts') || process.argv[1].endsWith('/server.js'));
 
 if (isMain) {
+  process.on('unhandledRejection', (reason) => {
+    console.error('[cc-cloud] unhandledRejection (isolated to preserve live WSS hub):', reason);
+  });
   startCloudServer()
     .then((running) => {
       console.log(`[cc-cloud] listening on ${running.url} (driver=${running.dbHandle.driver})`);
