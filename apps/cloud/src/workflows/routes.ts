@@ -10,6 +10,13 @@ import type { AppDb } from '../db/index.js';
 import { stepRuns, tasks, workflowRuns, workflows } from '../db/schema.js';
 import { validateWorkflowSteps, type WorkflowEngine, type WorkflowStepDef } from './engine.js';
 
+const stepFallbackSchema = z.object({
+  harness: z.enum(HARNESS_KINDS),
+  channelId: z.string().max(80).nullable().optional(),
+  model: z.string().min(1).max(120),
+  effort: z.string().max(40).optional(),
+});
+
 const stepDefSchema = z.object({
   name: z.string().min(1).max(80),
   role: z.string().max(60).optional(),
@@ -23,6 +30,7 @@ const stepDefSchema = z.object({
   reviewGate: z.boolean().optional(),
   loopBackToStep: z.number().int().min(0).optional(),
   maxLoops: z.number().int().min(1).max(50).nullable().optional(),
+  fallbacks: z.array(stepFallbackSchema).max(6).optional(),
 });
 
 const createWorkflowSchema = z.object({
@@ -48,6 +56,14 @@ const runWorkflowSchema = z.object({
   stepsOverride: z.array(stepDefSchema).min(1).max(12).optional(),
   autoSwitchEnabled: z.boolean().optional(),
   safeReturnEnabled: z.boolean().optional(),
+});
+
+const resumeWorkflowRunSchema = z.object({
+  overrideHarness: z.enum(HARNESS_KINDS).optional(),
+  overrideChannelId: z.string().max(80).nullable().optional(),
+  overrideModel: z.string().max(120).optional(),
+  overrideEffort: z.string().max(40).optional(),
+  autoSwitchEnabled: z.boolean().optional(),
 });
 
 function formatWorkflowRow(w: typeof workflows.$inferSelect) {
@@ -299,6 +315,28 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
     const runId = c.req.param('runId');
     try {
       const res = await engine.cancelWorkflowRun(runId, {
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res);
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg === 'Workflow run not found' ? 404 : 400);
+    }
+  });
+
+  router.post('/runs/:runId/resume', async (c) => {
+    const auth = c.get('auth');
+    const runId = c.req.param('runId');
+    const rawBody = await c.req.json().catch(() => ({}));
+    const parsed = resumeWorkflowRunSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid resume workflow payload', details: parsed.error.flatten() }, 400);
+    }
+    try {
+      const res = await engine.resumeWorkflowRun(runId, {
+        ...parsed.data,
         actor: auth.user.username,
         ip: getClientIp(c),
         userAgent: c.req.header('user-agent'),

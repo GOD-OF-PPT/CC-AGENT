@@ -43,6 +43,10 @@ export interface ResolveWorkspaceFileOptions {
   relativeRoots: Array<string | null | undefined>;
   /** Additional permitted workspace/project roots when resolving explicit absolute paths. */
   allowedAbsoluteRoots?: Array<string | null | undefined>;
+  /** Optional host user home directory (e.g. `C:\Users\KSG` or `/Users/gordon`) allowing non-sensitive agent/tool output files under `~` while strictly blocking credentials/secrets. */
+  userHomeDir?: string | null;
+  /** Whether to allow OS temp directories (`/tmp`, `/private/tmp`, `/var/folders`, `<home>/AppData/Local/Temp`, `C:/Temp`) for explicit absolute file paths. */
+  allowSafeTempRoots?: boolean;
   isWin: boolean;
 }
 
@@ -55,6 +59,224 @@ interface HostCliLike {
 const WIN_DRIVE_RE = /^[A-Za-z]:\//;
 const LINE_HASH_SUFFIX_RE = /#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i;
 const LINE_COLON_SUFFIX_RE = /:\d+(?::\d+)?$/;
+
+const PROTECTED_HOME_TOP_DIRS = new Set([
+  // CLI harness credential & conversation DB roots (safe media/worktree subdirs are whitelisted explicitly in allowedAbsoluteRoots)
+  '.codex',
+  '.factory',
+  '.claude',
+  '.gemini',
+  '.dsh',
+  '.cc-agent',
+  '.antigravity',
+  '.cursor',
+  '.windsurf',
+  '.continue',
+  '.aider',
+  // Security, cloud, browser, wallet, and system credential roots
+  '.ssh',
+  '.gnupg',
+  '.gnupg2',
+  '.aws',
+  '.azure',
+  '.kube',
+  '.docker',
+  '.password-store',
+  '.op',
+  '.1password',
+  '.vault',
+  '.pki',
+  '.cert',
+  '.certs',
+  '.mozilla',
+  '.thunderbird',
+  '.purple',
+  '.irssi',
+  '.electrum',
+  '.bitcoin',
+  '.ethereum',
+  '.solana',
+  '.wrangler',
+  '.cloudflare',
+  '.vercel',
+  '.netlify',
+  '.supabase',
+  '.railway',
+  '.fly',
+  '.heroku',
+  '.ngrok',
+  '.ngrok2',
+  '.tailscale',
+  // macOS Library (Keychains, Cookies, Safari, Mail, Application Support, etc.)
+  'library',
+]);
+
+const PROTECTED_CONFIG_SUBDIRS = new Set([
+  'gcloud',
+  'gh',
+  'hub',
+  'op',
+  '1password',
+  'cc-agent',
+  'antigravity',
+  'factory',
+  'claude',
+  'codex',
+  'gemini',
+  'google-chrome',
+  'chromium',
+  'bravesoftware',
+  'microsoft-edge',
+  'stripe',
+  'cloudflare',
+  'wrangler',
+  'vercel',
+  'netlify',
+  'supabase',
+  'doctl',
+  'helm',
+  'rclone',
+  'sops',
+  'age',
+  'bitwarden',
+  'aws',
+  'azure',
+  'kube',
+  'docker',
+]);
+
+const PROTECTED_LOCAL_SHARE_SUBDIRS = new Set([
+  'keyrings',
+  'keystore',
+  'kwalletd',
+  'op',
+  '1password',
+  'cc-agent',
+  'antigravity',
+]);
+
+const SENSITIVE_EXACT_FILENAMES = new Set([
+  '.npmrc',
+  '.pypirc',
+  '.netrc',
+  '.git-credentials',
+  '.vault-token',
+  '.dockercfg',
+  'ntuser.dat',
+  '.bash_history',
+  '.zsh_history',
+  '.sh_history',
+  '.python_history',
+  '.node_repl_history',
+  '.psql_history',
+  '.mysql_history',
+  '.rediscli_history',
+  'cookies',
+  'cookies.sqlite',
+  'login data',
+  'web data',
+  'key3.db',
+  'key4.db',
+  'logins.json',
+]);
+
+const SAFE_ENV_FILENAMES = new Set([
+  '.env.example',
+  '.env.sample',
+  '.env.template',
+  '.env.test.example',
+  '.env.dist',
+]);
+
+const SSH_PRIVATE_KEY_RE = /^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.[^.]+)?$/i;
+const SENSITIVE_EXT_RE = /\.(?:pem|key|p12|pfx|kdbx|jks|keystore|ovpn|kubeconfig)$/i;
+
+function isSensitiveFileName(baseName: string): boolean {
+  const lower = baseName.trim().toLowerCase();
+  if (!lower) return true;
+  if (SENSITIVE_EXACT_FILENAMES.has(lower)) return true;
+  if ((lower === '.env' || lower.startsWith('.env.')) && !SAFE_ENV_FILENAMES.has(lower)) {
+    return true;
+  }
+  if (SSH_PRIVATE_KEY_RE.test(lower) && !lower.endsWith('.pub')) {
+    return true;
+  }
+  if (SENSITIVE_EXT_RE.test(lower)) {
+    return true;
+  }
+  return false;
+}
+
+function isProtectedHomeSubpath(relSegs: string[]): boolean {
+  if (relSegs.length === 0) return true;
+  const seg0 = (relSegs[0] ?? '').toLowerCase();
+  const seg1 = (relSegs[1] ?? '').toLowerCase();
+  const seg2 = (relSegs[2] ?? '').toLowerCase();
+
+  // Block dotfiles directly under `~/` (e.g. ~/.gitconfig, ~/.zshrc, ~/.claude.json).
+  if (relSegs.length === 1 && seg0.startsWith('.')) {
+    return true;
+  }
+
+  if (PROTECTED_HOME_TOP_DIRS.has(seg0)) {
+    return true;
+  }
+
+  if (seg0 === '.config') {
+    if (relSegs.length <= 1 || PROTECTED_CONFIG_SUBDIRS.has(seg1)) {
+      return true;
+    }
+  }
+
+  if (seg0 === '.local' && seg1 === 'share') {
+    if (relSegs.length <= 2 || PROTECTED_LOCAL_SHARE_SUBDIRS.has(seg2)) {
+      return true;
+    }
+  }
+
+  // On Windows, block AppData entirely EXCEPT AppData/Local/Temp/<file...>.
+  if (seg0 === 'appdata') {
+    const isLocalTempFile = seg1 === 'local' && seg2 === 'temp' && relSegs.length >= 4;
+    if (!isLocalTempFile) {
+      return true;
+    }
+  }
+
+  return isSensitiveFileName(relSegs[relSegs.length - 1] ?? '');
+}
+
+function matchPrefixSegments(
+  reqSegs: string[],
+  rootSegs: string[],
+  caseInsensitive: boolean,
+): boolean {
+  if (reqSegs.length < rootSegs.length) return false;
+  for (let i = 0; i < rootSegs.length; i += 1) {
+    const a = reqSegs[i] ?? '';
+    const b = rootSegs[i] ?? '';
+    if (caseInsensitive ? a.toLowerCase() !== b.toLowerCase() : a !== b) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildDirectParentAttempt(
+  canonicalReq: string,
+  useWinSep: boolean,
+): WorkspaceFileAttempt | null {
+  const lastSlash = canonicalReq.lastIndexOf('/');
+  if (lastSlash <= 0) return null;
+  const parentSlash = canonicalReq.slice(0, lastSlash);
+  const baseName = canonicalReq.slice(lastSlash + 1);
+  if (!parentSlash || !baseName || parentSlash === '/' || /^[A-Za-z]:$/.test(parentSlash)) {
+    return null;
+  }
+  return {
+    rootPath: useWinSep ? parentSlash.replace(/\//g, '\\') : parentSlash,
+    relPath: baseName,
+  };
+}
 
 function safeDecodeUriComponent(raw: string): string {
   if (!/%[0-9A-Fa-f]{2}/.test(raw)) return raw;
@@ -223,6 +445,75 @@ export function resolveWorkspaceFileTargets(
     }
 
     if (matched.length === 0) {
+      const useWinSep = options.isWin || WIN_DRIVE_RE.test(canonicalReq);
+
+      // Safe fallback 1: OS temp directories (still subject to sensitive filename checks).
+      if (options.allowSafeTempRoots) {
+        const tempCandidates: string[] = [];
+        if (useWinSep) {
+          const canonHome = options.userHomeDir ? canonicalRootSlashPath(options.userHomeDir) : null;
+          if (canonHome) {
+            tempCandidates.push(`${canonHome}/AppData/Local/Temp`);
+          }
+          tempCandidates.push('C:/Temp', 'C:/tmp');
+        } else {
+          tempCandidates.push('/tmp', '/private/tmp', '/var/folders');
+        }
+        for (const tempRoot of tempCandidates) {
+          const canonicalTemp = canonicalRootSlashPath(tempRoot);
+          if (!canonicalTemp) continue;
+          const tempSegs = splitPathSegments(canonicalTemp);
+          if (!matchPrefixSegments(reqSegs, tempSegs, caseInsensitive)) continue;
+          if (reqSegs.length === tempSegs.length) {
+            throw new WorkspacePathForbiddenError('该路径为工作区目录而非文件，无法预览');
+          }
+          const relSegs = reqSegs.slice(tempSegs.length);
+          if (relSegs.length === 0 || relSegs.some((s) => !s || s === '.' || s === '..')) {
+            continue;
+          }
+          if (isSensitiveFileName(relSegs[relSegs.length - 1] ?? '')) {
+            throw new WorkspacePathForbiddenError('该文件属于敏感凭据或密钥，禁止预览');
+          }
+          const attempt = buildDirectParentAttempt(canonicalReq, useWinSep);
+          if (attempt) {
+            return {
+              isAbsolute: true,
+              normalizedPath: canonicalReq,
+              attempts: [attempt],
+            };
+          }
+        }
+      }
+
+      // Safe fallback 2: Non-sensitive runtime/tool artifacts under host user home dir
+      // (e.g. `C:/Users/KSG/.tuilan-qa/device-preview-.../pairing-code.txt`), while strictly
+      // blocking CLI credential/DB roots, SSH/cloud keys, browser profiles, AppData/Roaming, and ~/Library.
+      if (options.userHomeDir) {
+        const canonicalHome = canonicalRootSlashPath(options.userHomeDir);
+        if (canonicalHome) {
+          const homeSegs = splitPathSegments(canonicalHome);
+          if (matchPrefixSegments(reqSegs, homeSegs, caseInsensitive)) {
+            if (reqSegs.length === homeSegs.length) {
+              throw new WorkspacePathForbiddenError('该路径为工作区目录而非文件，无法预览');
+            }
+            const relSegs = reqSegs.slice(homeSegs.length);
+            if (relSegs.length > 0 && !relSegs.some((s) => !s || s === '.' || s === '..')) {
+              if (isProtectedHomeSubpath(relSegs)) {
+                throw new WorkspacePathForbiddenError('该路径属于受保护的系统或凭据目录，禁止预览');
+              }
+              const attempt = buildDirectParentAttempt(canonicalReq, useWinSep);
+              if (attempt) {
+                return {
+                  isAbsolute: true,
+                  normalizedPath: canonicalReq,
+                  attempts: [attempt],
+                };
+              }
+            }
+          }
+        }
+      }
+
       throw new WorkspacePathForbiddenError();
     }
 
@@ -258,6 +549,53 @@ export function resolveWorkspaceFileTargets(
 }
 
 /**
+ * Infers the host user's home directory (e.g. `C:\Users\KSG`, `/Users/gordon`, `/home/ubuntu`)
+ * from host CLI `credentialDir` metadata, with safe fallback to known OS user-home prefixes
+ * inside workspace/transcript paths when `clisJson` is empty.
+ */
+export function inferHostUserHomeDir(
+  clisJson: unknown[] | null | undefined,
+  fallbackPaths?: Array<string | null | undefined>,
+  isWin?: boolean,
+): string | null {
+  if (Array.isArray(clisJson)) {
+    for (const raw of clisJson) {
+      const cli = raw as HostCliLike | null;
+      if (!cli || typeof cli.credentialDir !== 'string' || !cli.credentialDir.trim()) continue;
+      const cleaned = cli.credentialDir.trim().replace(/[\\/]+$/, '');
+      const m = cleaned.match(/^(.*)[\\/]\.(?:claude|codex|factory|gemini|dsh|agents|cc-agent)$/i);
+      const base = m?.[1]?.trim();
+      if (base && canonicalRootSlashPath(base)) {
+        return base;
+      }
+    }
+  }
+
+  if (Array.isArray(fallbackPaths)) {
+    const winReserved = new Set(['public', 'default', 'default user', 'all users']);
+    const macReserved = new Set(['shared', 'guest']);
+    for (const raw of fallbackPaths) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const trimmed = raw.trim();
+      const winMatch = trimmed.match(/^([A-Za-z]:[\\/]Users[\\/]([^\\/]+))(?:[\\/]|$)/i);
+      if (winMatch?.[1] && winMatch[2] && !winReserved.has(winMatch[2].toLowerCase())) {
+        return isWin ? winMatch[1].replace(/\//g, '\\') : winMatch[1];
+      }
+      const macMatch = trimmed.match(/^(\/Users\/([^/]+))(?:\/|$)/);
+      if (macMatch?.[1] && macMatch[2] && !macReserved.has(macMatch[2].toLowerCase())) {
+        return macMatch[1];
+      }
+      const linuxMatch = trimmed.match(/^(\/home\/([^/]+))(?:\/|$)/);
+      if (linuxMatch?.[1] && linuxMatch[2]) {
+        return linuxMatch[1];
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
  * Derives `<codexCredentialDir>/worktrees` from host CLI metadata so Codex worktree
  * files remain previewable without exposing credentials inside `.codex` itself.
  */
@@ -279,7 +617,7 @@ export function resolveCodexWorktreesDir(
       break;
     }
     if (!inferredHome) {
-      const m = cleaned.match(/^(.*)[\\/]\.(?:claude|codex|factory|gemini)$/i);
+      const m = cleaned.match(/^(.*)[\\/]\.(?:claude|codex|factory|gemini|dsh)$/i);
       if (m?.[1]) {
         inferredHome = m[1];
       }
@@ -319,7 +657,7 @@ export function resolveCliGeneratedMediaDirs(
       byKind.set(kind, cleaned);
     }
     if (!inferredHome) {
-      const m = cleaned.match(/^(.*)[\\/]\.(?:claude|codex|factory|gemini)$/i);
+      const m = cleaned.match(/^(.*)[\\/]\.(?:claude|codex|factory|gemini|dsh)$/i);
       if (m?.[1]) {
         inferredHome = m[1];
       }

@@ -3,8 +3,11 @@ import {
   formatFileRangeChip,
   formatQuotaCountdown,
   inferHighlightLang,
+  isHostPathWithinRoot,
   isNoiseDiffFile,
+  joinHostFilePath,
   normalizeLineRange,
+  resolvePreviewFileLocation,
   splitHighlightedHtmlLines,
 } from './RightInspectorDock';
 
@@ -62,5 +65,69 @@ describe('M4 RightInspectorDock helpers: multi-line diff range & live quota coun
       '<span class="hljs-comment">line 2</span>',
       '<span class="hljs-comment">line 3 */</span>',
     ]);
+  });
+
+  it('resolves cross-drive external preview paths vs in-workspace paths accurately', () => {
+    const wsRoot = 'E:\\githome\\tuilan-code-recall-poc';
+
+    expect(
+      resolvePreviewFileLocation(
+        'C:/Users/KSG/.tuilan-qa/device-preview-QmNUOq/pairing-code.txt',
+        wsRoot,
+      ),
+    ).toEqual({
+      isAbsolute: true,
+      isExternal: true,
+      parentDir: 'C:\\Users\\KSG\\.tuilan-qa\\device-preview-QmNUOq',
+      baseName: 'pairing-code.txt',
+      fullPath: 'C:\\Users\\KSG\\.tuilan-qa\\device-preview-QmNUOq\\pairing-code.txt',
+    });
+
+    expect(
+      resolvePreviewFileLocation(
+        'E:/githome/tuilan-code-recall-poc/config/index.ts#L12',
+        wsRoot,
+      ),
+    ).toEqual({
+      isAbsolute: true,
+      isExternal: false,
+      parentDir: 'E:\\githome\\tuilan-code-recall-poc\\config',
+      baseName: 'index.ts',
+      fullPath: 'E:\\githome\\tuilan-code-recall-poc\\config\\index.ts',
+    });
+
+    expect(resolvePreviewFileLocation('config/index.ts', wsRoot)).toEqual({
+      isAbsolute: false,
+      isExternal: false,
+      parentDir: null,
+      baseName: 'index.ts',
+      fullPath: 'config/index.ts',
+    });
+
+    expect(
+      isHostPathWithinRoot(
+        'E:/githome/tuilan-code-recall-poc/src/host.tsx',
+        'E:\\githome\\tuilan-code-recall-poc',
+      ),
+    ).toBe(true);
+    expect(
+      isHostPathWithinRoot(
+        'E:/githome/tuilan-code-recall-poc-v2/src/host.tsx',
+        'E:\\githome\\tuilan-code-recall-poc',
+      ),
+    ).toBe(false);
+    expect(
+      joinHostFilePath('C:\\Users\\KSG\\.tuilan-qa\\device-preview-QmNUOq', 'pairing-code.txt'),
+    ).toBe('C:\\Users\\KSG\\.tuilan-qa\\device-preview-QmNUOq\\pairing-code.txt');
+    expect(
+      formatFileRangeChip(
+        'C:\\Users\\KSG\\.tuilan-qa\\device-preview-QmNUOq\\pairing-code.txt',
+        1,
+      ),
+    ).toEqual({
+      label: 'pairing-code.txt:L1',
+      rangeText: 'L1',
+      citation: '@C:\\Users\\KSG\\.tuilan-qa\\device-preview-QmNUOq\\pairing-code.txt:1',
+    });
   });
 });

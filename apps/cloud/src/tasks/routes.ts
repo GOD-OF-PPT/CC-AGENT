@@ -220,6 +220,16 @@ const createTaskSchema = z.object({
   collaborationMode: z.enum(['plan', 'default']).optional(),
   handoffContract: handoffContractInputSchema.optional(),
   goal: goalConfigInputSchema.optional(),
+  workflowBlueprint: z
+    .object({
+      id: z.string().max(80).optional(),
+      name: z.string().min(1).max(160),
+      steps: z
+        .array(z.object({ name: z.string().min(1).max(80), role: z.string().max(60).optional() }))
+        .max(12)
+        .optional(),
+    })
+    .optional(),
 });
 
 const patchWatchdogSchema = z.object({
@@ -484,6 +494,9 @@ export function createTaskRoutes(
       const task = await taskService.createTask({
         ...parsed.data,
         description: cleanDescription,
+        ...(parsed.data.workflowBlueprint
+          ? { sourceRefJson: { workflowBlueprint: parsed.data.workflowBlueprint } }
+          : {}),
         ...(initialGoalContract ? { goalJson: initialGoalContract } : {}),
         ...(shouldDeferAutoStart ? { autoStart: false } : {}),
         actor: auth.user.username,

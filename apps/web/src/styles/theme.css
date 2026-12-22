@@ -21100,6 +21100,48 @@ html[data-kb-open='1'] .v3-channel-form-footer {
   border-color: var(--line-strong);
   background: var(--surface);
 }
+.cc-wf-mode-switch {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+.cc-wf-mode-card {
+  text-align: left;
+  padding: 11px 13px;
+  border-radius: 11px;
+  background: var(--well);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 5px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+.cc-wf-mode-card:hover {
+  border-color: var(--line-strong);
+  background: var(--surface);
+}
+.cc-wf-mode-card.active {
+  border-color: var(--accent-border, var(--accent));
+  background: var(--accent-soft);
+  box-shadow: var(--shadow-xs);
+}
+.cc-wf-mode-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cc-wf-mode-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.cc-wf-mode-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dim);
+}
 .cc-wf-scenario-card.active {
   border-color: var(--accent-border, var(--accent));
   background: var(--accent-soft);
@@ -21193,6 +21235,11 @@ html[data-kb-open='1'] .v3-channel-form-footer {
   border-color: var(--redline, var(--amberline));
   background: color-mix(in srgb, var(--redwash) 45%, var(--well));
 }
+.cc-wf-step-editor-card.is-warn,
+.cc-wf-role-card.is-warn {
+  border-color: var(--amberline);
+  background: color-mix(in srgb, var(--amberwash) 35%, var(--well));
+}
 .cc-wf-step-card-top {
   display: flex;
   align-items: center;
@@ -21266,6 +21313,17 @@ html[data-kb-open='1'] .v3-channel-form-footer {
   border: 1px solid var(--amberline);
   font-size: 11.5px;
   color: var(--amber);
+}
+.cc-wf-step-alert.is-error {
+  background: var(--redwash);
+  border-color: var(--redline, var(--amberline));
+  color: var(--red);
+}
+.cc-wf-step-alert-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
 }
 .cc-wf-step-foot-note {
   font-size: 11px;
@@ -21411,7 +21469,8 @@ html[data-kb-open='1'] .v3-channel-form-footer {
   background: var(--redwash);
   color: var(--red);
 }
-.cc-wf-trace-pill.is-cancelled {
+.cc-wf-trace-pill.is-cancelled,
+.cc-wf-trace-pill.is-paused {
   border-color: var(--amberline);
   background: var(--amberwash);
   color: var(--amber);
@@ -21497,6 +21556,16 @@ html[data-kb-open='1'] .v3-channel-form-footer {
   font-size: 11px;
   color: var(--text);
   max-width: 100%;
+}
+.cc-wf-fallback-chip.is-unavailable {
+  border-color: var(--amberline);
+  background: var(--amberwash);
+  color: var(--amber);
+}
+.cc-wf-fallback-status {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--amber);
 }
 .cc-wf-fallback-del {
   border: 0;

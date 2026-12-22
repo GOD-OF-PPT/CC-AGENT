@@ -319,7 +319,7 @@ export function NewTaskModal({
   const enabledChannels = modelChannels.filter((c) => c.enabled);
   const selectedChannel = channelId ? modelChannels.find((c) => c.id === channelId) ?? null : null;
   const resolvedCatalog = selectedChannel
-    ? resolveChannelModels(selectedChannel, model)
+    ? resolveChannelModels(selectedChannel, model, modelCatalogs, hostId)
     : resolveHarnessModels(modelCatalogs, hostId, harness, model);
   const supportedEfforts = resolvedCatalog.effortsForModel(model);
 
@@ -365,7 +365,7 @@ export function NewTaskModal({
         : ch.carrierHarness;
     setChannelId(ch.id);
     setHarness(keepCarrier);
-    const nextCat = resolveChannelModels(ch);
+    const nextCat = resolveChannelModels(ch, undefined, modelCatalogs, hostId);
     setModel(nextCat.defaultModel);
     setEffort(nextCat.defaultEffort);
   }

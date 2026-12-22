@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildRawImageResponse,
+  inferHostUserHomeDir,
   resolveCliGeneratedMediaDirs,
   resolveCodexWorktreesDir,
   resolveWorkspaceFileTargets,
@@ -310,5 +311,157 @@ describe('resolveCliGeneratedMediaDirs & buildRawImageResponse', () => {
       isBase64: false,
     });
     expect(txtResp).toBeNull();
+  });
+});
+
+describe('inferHostUserHomeDir & safe user-home / OS temp preview fallback', () => {
+  it('infers Windows and POSIX home directories from clisJson or fallback paths', () => {
+    expect(
+      inferHostUserHomeDir([{ kind: 'codex', credentialDir: 'C:\\Users\\KSG\\.codex' }], [], true),
+    ).toBe('C:\\Users\\KSG');
+    expect(
+      inferHostUserHomeDir([{ kind: 'dsh', credentialDir: '/Users/gordon/.dsh' }], [], false),
+    ).toBe('/Users/gordon');
+    expect(
+      inferHostUserHomeDir([], ['C:/Users/KSG/.codex/sessions/abc.jsonl'], true),
+    ).toBe('C:\\Users\\KSG');
+    expect(
+      inferHostUserHomeDir([], ['/home/ubuntu/projects/demo'], false),
+    ).toBe('/home/ubuntu');
+    expect(
+      inferHostUserHomeDir([], ['C:/Users/Public/Documents/readme.txt'], true),
+    ).toBeNull();
+  });
+
+  it('allows cross-drive user-home runtime artifacts (e.g. ~/.tuilan-qa, ~/.agents) and OS temp files', () => {
+    const winOpts = {
+      relativeRoots: ['E:\\githome\\tuilan-code-recall-poc'],
+      allowedAbsoluteRoots: [
+        'E:\\githome',
+        'C:\\Users\\KSG\\.codex\\worktrees',
+        'C:\\Users\\KSG\\.factory\\generated-images',
+      ],
+      userHomeDir: 'C:\\Users\\KSG',
+      allowSafeTempRoots: true,
+      isWin: true,
+    };
+
+    const pairing = resolveWorkspaceFileTargets(
+      'C:/Users/KSG/.tuilan-qa/device-preview-QmNUOq/pairing-code.txt',
+      winOpts,
+    );
+    expect(pairing.isAbsolute).toBe(true);
+    expect(pairing.attempts).toEqual([
+      {
+        rootPath: 'C:\\Users\\KSG\\.tuilan-qa\\device-preview-QmNUOq',
+        relPath: 'pairing-code.txt',
+      },
+    ]);
+
+    const agentsSkill = resolveWorkspaceFileTargets(
+      'C:/Users/KSG/.agents/skills/tuilan-recall/SKILL.md',
+      winOpts,
+    );
+    expect(agentsSkill.attempts).toEqual([
+      {
+        rootPath: 'C:\\Users\\KSG\\.agents\\skills\\tuilan-recall',
+        relPath: 'SKILL.md',
+      },
+    ]);
+
+    const winTemp = resolveWorkspaceFileTargets(
+      'C:/Users/KSG/AppData/Local/Temp/qa-preview/qrcode.png',
+      winOpts,
+    );
+    expect(winTemp.attempts).toEqual([
+      {
+        rootPath: 'C:\\Users\\KSG\\AppData\\Local\\Temp\\qa-preview',
+        relPath: 'qrcode.png',
+      },
+    ]);
+
+    const posixOpts = {
+      relativeRoots: ['/Users/gordon/githome/CC-AGENT'],
+      allowedAbsoluteRoots: ['/Users/gordon/.gemini/antigravity/brain'],
+      userHomeDir: '/Users/gordon',
+      allowSafeTempRoots: true,
+      isWin: false,
+    };
+
+    expect(resolveWorkspaceFileTargets('/tmp/build-report.txt', posixOpts).attempts).toEqual([
+      { rootPath: '/tmp', relPath: 'build-report.txt' },
+    ]);
+    expect(
+      resolveWorkspaceFileTargets('/var/folders/ab/cd/T/preview-qr.png', posixOpts).attempts,
+    ).toEqual([{ rootPath: '/var/folders/ab/cd/T', relPath: 'preview-qr.png' }]);
+  });
+
+  it('strictly blocks CLI credentials, SSH/cloud keys, browser profiles, AppData/Roaming, ~/Library, dotfiles, .env, and OS system files even when userHomeDir & temp fallback are enabled', () => {
+    const winOpts = {
+      relativeRoots: ['E:\\githome\\tuilan-code-recall-poc'],
+      allowedAbsoluteRoots: [
+        'C:\\Users\\KSG\\.codex\\worktrees',
+        'C:\\Users\\KSG\\.factory\\generated-images',
+      ],
+      userHomeDir: 'C:\\Users\\KSG',
+      allowSafeTempRoots: true,
+      isWin: true,
+    };
+
+    const blockedWinPaths = [
+      'C:/Users/KSG/.codex/auth.json',
+      'C:/Users/KSG/.factory/settings.json',
+      'C:/Users/KSG/.claude/.credentials.json',
+      'C:/Users/KSG/.gemini/oauth_creds.json',
+      'C:/Users/KSG/.gemini/antigravity/conversations/151aac0f.db',
+      'C:/Users/KSG/.cc-agent/host.json',
+      'C:/Users/KSG/.ssh/id_rsa',
+      'C:/Users/KSG/.aws/credentials',
+      'C:/Users/KSG/.gitconfig',
+      'C:/Users/KSG/.claude.json',
+      'C:/Users/KSG/AppData/Roaming/cc-agent/host.json',
+      'C:/Users/KSG/AppData/Local/Google/Chrome/User Data/Default/Cookies',
+      'C:/Users/KSG/.tuilan-qa/device-preview/.env',
+      'C:/Users/KSG/.tuilan-qa/device-preview/.env.local',
+      'C:/Users/KSG/.tuilan-qa/device-preview/private.pem',
+      'C:/Users/KSG/AppData/Local/Temp/.env',
+      'C:/Users/KSG/AppData/Local/Temp/server.key',
+      'C:/Windows/System32/drivers/etc/hosts',
+      'C:/Users/KSG',
+      'E:/githome-other/secret.txt',
+    ];
+    for (const bad of blockedWinPaths) {
+      expect(() => resolveWorkspaceFileTargets(bad, winOpts), bad).toThrow(
+        WorkspacePathForbiddenError,
+      );
+    }
+
+    const posixOpts = {
+      relativeRoots: ['/Users/gordon/githome/CC-AGENT'],
+      allowedAbsoluteRoots: ['/Users/gordon/.gemini/antigravity/brain'],
+      userHomeDir: '/Users/gordon',
+      allowSafeTempRoots: true,
+      isWin: false,
+    };
+
+    const blockedPosixPaths = [
+      '/Users/gordon/.gemini/oauth_creds.json',
+      '/Users/gordon/.gemini/antigravity/conversations/abc.db',
+      '/Users/gordon/.ssh/id_ed25519',
+      '/Users/gordon/.aws/credentials',
+      '/Users/gordon/.config/gcloud/credentials.db',
+      '/Users/gordon/.config/gh/hosts.yml',
+      '/Users/gordon/Library/Keychains/login.keychain-db',
+      '/Users/gordon/Library/Application Support/Google/Chrome/Default/Cookies',
+      '/Users/gordon/.zshrc',
+      '/tmp/id_rsa',
+      '/tmp/.env.production',
+      '/etc/passwd',
+    ];
+    for (const bad of blockedPosixPaths) {
+      expect(() => resolveWorkspaceFileTargets(bad, posixOpts), bad).toThrow(
+        WorkspacePathForbiddenError,
+      );
+    }
   });
 });

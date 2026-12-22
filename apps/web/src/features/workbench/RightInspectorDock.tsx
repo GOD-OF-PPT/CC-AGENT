@@ -50,9 +50,103 @@ import { TerminalView } from '../terminal/TerminalView';
 export type InspectorTab = 'files' | 'diff' | 'artifacts' | 'subtasks' | 'details' | 'terminal';
 
 export type InspectorTarget =
-  | { kind: 'task'; task: TaskItem; detail: TaskDetailResponse; project: ProjectItem | null }
+  | { kind: 'task'; task: TaskItem; detail: TaskDetailResponse | null; project: ProjectItem | null }
   | { kind: 'external'; session: ExternalSessionItem; project: ProjectItem | null }
   | { kind: 'project'; project: ProjectItem | null };
+
+const WIN_ABS_DRIVE_RE = /^[A-Za-z]:\//;
+
+function normalizePreviewSlashPath(raw: string): string {
+  let cleaned = raw.trim();
+  if (/^file:\/\//i.test(cleaned)) {
+    if (/^file:\/\/localhost(?=\/|[A-Za-z]:)/i.test(cleaned)) {
+      cleaned = cleaned.replace(/^file:\/\/localhost/i, '');
+    } else if (/^file:\/\/(?=\/|[A-Za-z]:)/i.test(cleaned)) {
+      cleaned = cleaned.replace(/^file:\/\//i, '');
+    }
+  }
+  cleaned = cleaned.replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, '');
+  cleaned = cleaned.replace(/:\d+(?::\d+)?$/, '');
+  if (/%[0-9A-Fa-f]{2}/.test(cleaned)) {
+    try {
+      cleaned = decodeURIComponent(cleaned);
+    } catch {
+      // keep raw when URI escape is malformed
+    }
+  }
+  return cleaned.replace(/\\/g, '/').replace(/^\/+([A-Za-z]:\/)/, '$1');
+}
+
+export function isHostPathWithinRoot(filePath: string, rootPath?: string | null): boolean {
+  const normFile = normalizePreviewSlashPath(filePath).replace(/\/+$/, '');
+  const normRoot = normalizePreviewSlashPath(rootPath ?? '').replace(/\/+$/, '');
+  if (!normFile || !normRoot) return false;
+  const caseInsensitive = WIN_ABS_DRIVE_RE.test(normFile) || WIN_ABS_DRIVE_RE.test(normRoot);
+  const f = caseInsensitive ? normFile.toLowerCase() : normFile;
+  const r = caseInsensitive ? normRoot.toLowerCase() : normRoot;
+  return f === r || f.startsWith(`${r}/`);
+}
+
+export function joinHostFilePath(rootPath: string, relPath: string): string {
+  const cleanRoot = rootPath.trim().replace(/[\\/]+$/, '');
+  const cleanRel = relPath.trim().replace(/^[\\/]+/, '');
+  if (!cleanRoot) return cleanRel;
+  if (!cleanRel) return cleanRoot;
+  const useBackslash = cleanRoot.includes('\\') || /^[A-Za-z]:/.test(cleanRoot);
+  const sep = useBackslash ? '\\' : '/';
+  const formattedRoot = useBackslash ? cleanRoot.replace(/\//g, '\\') : cleanRoot.replace(/\\/g, '/');
+  const formattedRel = useBackslash ? cleanRel.replace(/\//g, '\\') : cleanRel.replace(/\\/g, '/');
+  return `${formattedRoot}${sep}${formattedRel}`;
+}
+
+export interface PreviewFileLocation {
+  isAbsolute: boolean;
+  isExternal: boolean;
+  parentDir: string | null;
+  baseName: string;
+  fullPath: string;
+}
+
+export function resolvePreviewFileLocation(
+  filePath: string,
+  workspaceRoot?: string | null,
+): PreviewFileLocation {
+  const slashPath = normalizePreviewSlashPath(filePath);
+  const abs = slashPath.startsWith('/') || WIN_ABS_DRIVE_RE.test(slashPath);
+  const parts = slashPath.split('/').filter(Boolean);
+  const baseName = parts[parts.length - 1] ?? filePath;
+
+  if (!abs) {
+    return {
+      isAbsolute: false,
+      isExternal: false,
+      parentDir: null,
+      baseName,
+      fullPath: slashPath,
+    };
+  }
+
+  const useWinSep = WIN_ABS_DRIVE_RE.test(slashPath);
+  const trimmedSlash = slashPath.replace(/\/+$/, '');
+  const lastSlash = trimmedSlash.lastIndexOf('/');
+  const parentSlash = lastSlash > 0 ? trimmedSlash.slice(0, lastSlash) : null;
+  const parentDir =
+    parentSlash && parentSlash !== '/' && !/^[A-Za-z]:$/.test(parentSlash)
+      ? useWinSep
+        ? parentSlash.replace(/\//g, '\\')
+        : parentSlash
+      : null;
+  const fullPath = useWinSep ? trimmedSlash.replace(/\//g, '\\') : trimmedSlash;
+  const inWorkspace = Boolean(workspaceRoot && isHostPathWithinRoot(trimmedSlash, workspaceRoot));
+
+  return {
+    isAbsolute: true,
+    isExternal: !inWorkspace,
+    parentDir,
+    baseName,
+    fullPath,
+  };
+}
 
 export function normalizeLineRange(
   anchorLine: number,
@@ -109,7 +203,7 @@ export function formatFileRangeChip(
     norm.endLine && norm.endLine > norm.startLine
       ? `L${norm.startLine}–L${norm.endLine}`
       : `L${norm.startLine}`;
-  const base = filePath.split('/').pop() || filePath;
+  const base = filePath.replace(/\\/g, '/').split('/').pop() || filePath;
   const citation =
     norm.endLine && norm.endLine > norm.startLine
       ? `@${filePath}:${norm.startLine}-${norm.endLine}`
@@ -326,6 +420,7 @@ export function RightInspectorDock({
   const isMobileTouch = useIsMobileTouch(920);
   const [subPath, setSubPath] = useState('');
   const [rootPathLabel, setRootPathLabel] = useState('');
+  const [fileRootPathLabel, setFileRootPathLabel] = useState<string | null>(null);
   const [entries, setEntries] = useState<ProjectFileEntry[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
@@ -436,6 +531,8 @@ export function RightInspectorDock({
       : target.kind === 'external'
         ? target.session.cwd || target.project?.repoPath || ''
         : target.project?.repoPath || '';
+  const workspaceRootRef = useRef(defaultRootLabel);
+  workspaceRootRef.current = rootPathLabel || defaultRootLabel;
 
   // Mount terminal once first opened or triggered by pending command, and keep alive across tab switches
   useEffect(() => {
@@ -557,43 +654,68 @@ export function RightInspectorDock({
   const loadFile = useCallback(
     async (relPath: string) => {
       const reqSeq = ++fileReqSeqRef.current;
-      setSelectedFile(relPath);
+      const workspaceRoot = workspaceRootRef.current;
+      const immediateLoc = resolvePreviewFileLocation(relPath, workspaceRoot);
+      setSelectedFile(immediateLoc.isExternal ? immediateLoc.fullPath : relPath);
+      setFileRootPathLabel(immediateLoc.isExternal ? immediateLoc.parentDir : null);
+      setFileContent(null);
       setFileLoading(true);
       setFileError(null);
       setCopied(false);
+
+      const applyLoadedFile = (res: {
+        rootPath?: string;
+        path: string;
+        content: string;
+        size: number;
+        truncated: boolean;
+        isBase64?: boolean;
+        mimeType?: string;
+      }) => {
+        const currentWorkspaceRoot = workspaceRootRef.current;
+        const returnedRoot = res.rootPath?.trim() || '';
+        const returnedPath = res.path || relPath;
+        const fullReturnedPath = returnedRoot
+          ? joinHostFilePath(returnedRoot, returnedPath)
+          : returnedPath;
+        const isExternalResult = returnedRoot
+          ? currentWorkspaceRoot
+            ? !isHostPathWithinRoot(fullReturnedPath, currentWorkspaceRoot)
+            : immediateLoc.isAbsolute
+          : immediateLoc.isExternal;
+
+        if (isExternalResult) {
+          setSelectedFile(fullReturnedPath);
+          setFileRootPathLabel(returnedRoot || immediateLoc.parentDir || null);
+        } else {
+          setSelectedFile(returnedPath);
+          setFileRootPathLabel(null);
+        }
+        setFileContent({
+          path: res.path,
+          content: res.content,
+          size: res.size,
+          truncated: res.truncated,
+          isBase64: res.isBase64,
+          mimeType: res.mimeType,
+        });
+      };
+
       try {
         if (target.kind === 'task') {
           const res = await tasksApi.readFile(target.task.id, relPath);
           if (fileReqSeqRef.current !== reqSeq) return;
-          if (res.path) setSelectedFile(res.path);
-          if (res.rootPath) setRootPathLabel(res.rootPath);
-          setFileContent(res);
+          applyLoadedFile(res);
         } else if (target.kind === 'external') {
           const res = await externalApi.readFile(target.session.id, relPath);
           if (fileReqSeqRef.current !== reqSeq) return;
-          if (res.path) setSelectedFile(res.path);
-          if (res.rootPath) setRootPathLabel(res.rootPath);
-          setFileContent({
-            path: res.path,
-            content: res.content,
-            size: res.size,
-            truncated: res.truncated,
-            isBase64: res.isBase64,
-            mimeType: res.mimeType,
-          });
+          applyLoadedFile(res);
         } else if (target.project) {
           const res = await projectsApi.readFile(target.project.id, relPath);
           if (fileReqSeqRef.current !== reqSeq) return;
-          if (res.path) setSelectedFile(res.path);
-          if (res.rootPath) setRootPathLabel(res.rootPath);
-          setFileContent({
-            path: res.path,
-            content: res.content,
-            size: res.size,
-            truncated: res.truncated,
-            isBase64: res.isBase64,
-            mimeType: res.mimeType,
-          });
+          applyLoadedFile(res);
+        } else {
+          setFileError('当前会话未绑定可读取的宿主机或项目，无法预览文件');
         }
       } catch (err) {
         if (fileReqSeqRef.current !== reqSeq) return;
@@ -647,7 +769,10 @@ export function RightInspectorDock({
     setSubPath('');
     setEntries([]);
     setSelectedFile(null);
+    setFileRootPathLabel(null);
     setFileContent(null);
+    setFileLoading(false);
+    setFilesLoading(false);
     setFileError(null);
     setFilesError(null);
     setFileFilter('');
@@ -1205,6 +1330,23 @@ export function RightInspectorDock({
     window.addEventListener('pointercancel', onUp);
   };
 
+  const workspaceRootDisplay = rootPathLabel || defaultRootLabel;
+  const selectedFileLoc = useMemo(
+    () => (selectedFile ? resolvePreviewFileLocation(selectedFile, workspaceRootDisplay) : null),
+    [selectedFile, workspaceRootDisplay],
+  );
+  const isExternalPreviewFile = Boolean(
+    selectedFile &&
+      (Boolean(fileRootPathLabel) || Boolean(selectedFileLoc?.isExternal)),
+  );
+  const showingFocusedFilePath = !treeOpen && Boolean(selectedFile) && Boolean(fileRootPathLabel || selectedFileLoc?.isExternal);
+  const topFilesBarPath = showingFocusedFilePath
+    ? fileRootPathLabel || selectedFileLoc?.parentDir || workspaceRootDisplay || '未绑定项目目录'
+    : workspaceRootDisplay || '未绑定项目目录';
+  const selectedFileBaseName = selectedFile
+    ? selectedFileLoc?.baseName || selectedFile.replace(/\\/g, '/').split('/').pop() || selectedFile
+    : '';
+
   const isMobileDrillDetail = isMobileTouch && activeTab === 'files' && mobileFileView === 'detail' && Boolean(selectedFile);
   useBackDismiss(
     !hidden && isMobileDrillDetail,
@@ -1418,25 +1560,37 @@ export function RightInspectorDock({
                   <ChevronRightIcon size={12} className={`v3-chev-svg ${treeOpen ? 'open' : ''}`} />
                 </button>
               )}
-              <span className="mono cc-dock-path" data-tip={rootPathLabel || defaultRootLabel}>
+              <span className="mono cc-dock-path" data-tip={topFilesBarPath}>
                 {(() => {
-                  const full = rootPathLabel || defaultRootLabel || '未绑定项目目录';
+                  const full = topFilesBarPath;
                   if (!isMobileTouch) return full;
                   const clean = full.replace(/[\\/]+$/, '');
                   const parts = clean.split(/[\\/]/).filter(Boolean);
                   return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : full;
                 })()}
               </span>
+              {showingFocusedFilePath && isExternalPreviewFile && (
+                <Badge tone="default">外部路径</Badge>
+              )}
               {!isMobileTouch && (
                 <button
                   type="button"
                   className="cc-mini-btn v5-icon-pill-btn"
-                  disabled={filesLoading}
-                  onClick={() => void loadDirectory(subPath)}
-                  aria-label="刷新目录"
-                  data-tip="刷新目录"
+                  disabled={showingFocusedFilePath ? fileLoading : filesLoading}
+                  onClick={() => {
+                    if (showingFocusedFilePath && selectedFile) {
+                      void loadFile(selectedFile);
+                    } else {
+                      void loadDirectory(subPath);
+                    }
+                  }}
+                  aria-label={showingFocusedFilePath ? '重新读取文件' : '刷新目录'}
+                  data-tip={showingFocusedFilePath ? '重新读取文件' : '刷新目录'}
                 >
-                  <RefreshIcon size={12} className={filesLoading ? 'v5-spin' : undefined} />
+                  <RefreshIcon
+                    size={12}
+                    className={(showingFocusedFilePath ? fileLoading : filesLoading) ? 'v5-spin' : undefined}
+                  />
                 </button>
               )}
             </div>
@@ -1569,10 +1723,11 @@ export function RightInspectorDock({
                       <button
                         type="button"
                         className="v5-mob-crumb-back mono"
+                        title={selectedFile}
                         onClick={() => setMobileFileView('list')}
                       >
                         <ChevronLeftIcon size={14} />
-                        <span>{selectedFile.split('/').pop() || selectedFile}</span>
+                        <span>{isExternalPreviewFile ? `外部 · ${selectedFileBaseName}` : selectedFileBaseName}</span>
                       </button>
                     ) : (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
@@ -1588,8 +1743,11 @@ export function RightInspectorDock({
                           </button>
                         )}
                         <span className="mono cc-dock-viewer-path" data-tip={selectedFile}>
-                          {selectedFile.split('/').pop() || selectedFile}
+                          {selectedFileBaseName}
                         </span>
+                        {treeOpen && isExternalPreviewFile && (
+                          <Badge tone="default">外部路径</Badge>
+                        )}
                       </div>
                     )}
                     <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
@@ -1670,21 +1828,30 @@ export function RightInspectorDock({
                       <div style={{ padding: 12, display: 'grid', gap: 8 }}>
                         <Banner tone="error">{fileError}</Banner>
                         {selectedFile && (
-                          <div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                             <button
                               type="button"
                               className="cc-mini-btn"
-                              style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
-                              onClick={() => {
-                                const clean = selectedFile.replace(/\\/g, '/');
-                                const base = clean.slice(clean.lastIndexOf('/') + 1);
-                                setTreeOpen(true);
-                                setMobileFileView('list');
-                                setFileFilter(base);
-                              }}
+                              onClick={() => void loadFile(selectedFile)}
                             >
-                              展开目录树搜索「{selectedFile.replace(/\\/g, '/').split('/').pop()}」
+                              重试读取文件
                             </button>
+                            {!isExternalPreviewFile && (
+                              <button
+                                type="button"
+                                className="cc-mini-btn"
+                                style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                                onClick={() => {
+                                  const clean = selectedFile.replace(/\\/g, '/');
+                                  const base = clean.slice(clean.lastIndexOf('/') + 1);
+                                  setTreeOpen(true);
+                                  setMobileFileView('list');
+                                  setFileFilter(base);
+                                }}
+                              >
+                                展开目录树搜索「{selectedFileBaseName}」
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>
@@ -1722,7 +1889,12 @@ export function RightInspectorDock({
                                   setRenderMd(false);
                                   setPendingScrollLine(ln);
                                 }
-                                void loadFile(p);
+                                const nextLoc = resolvePreviewFileLocation(p, workspaceRootDisplay);
+                                const nextTarget =
+                                  !nextLoc.isAbsolute && fileRootPathLabel
+                                    ? joinHostFilePath(fileRootPathLabel, p)
+                                    : p;
+                                void loadFile(nextTarget);
                               }}
                               onZoomImage={onZoomImage}
                             />

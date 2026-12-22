@@ -1438,7 +1438,7 @@ export function WorkbenchPage({
     : null;
 
   const inspectorTarget: InspectorTarget = useMemo(() => {
-    if (selection.kind === 'task' && matchedDetail && activeTask) {
+    if (selection.kind === 'task' && activeTask) {
       return { kind: 'task', task: activeTask, detail: matchedDetail, project: activeTaskProject };
     }
     if (selection.kind === 'external' && selectedExternal) {
@@ -1451,7 +1451,7 @@ export function WorkbenchPage({
     return { kind: 'project', project: draftProject };
   }, [
     selection.kind,
-    detail,
+    matchedDetail,
     activeTask,
     activeTaskProject,
     selectedExternal,
@@ -1485,6 +1485,10 @@ export function WorkbenchPage({
     setInspectorOpen(true);
     setInspectorTab('files');
     setRequestedPreview(line ? { path: filePath, line } : { path: filePath });
+  }, []);
+
+  const handleClearRequestedPreview = useCallback(() => {
+    setRequestedPreview(null);
   }, []);
 
   const handleOpenFileFromChat = useCallback(
@@ -5842,7 +5846,7 @@ export function WorkbenchPage({
         rewindDrawerRequestSeq={rewindRequestSeq}
         requestedTurnSeq={requestedTurnSeq}
         requestedPreview={requestedPreview}
-        onClearRequestedPreview={() => setRequestedPreview(null)}
+        onClearRequestedPreview={handleClearRequestedPreview}
         pendingTerminalCommand={pendingTerminalCommand}
         onConsumePendingTerminalCommand={() => setPendingTerminalCommand(null)}
         onCiteFileRange={handleCiteFileRange}

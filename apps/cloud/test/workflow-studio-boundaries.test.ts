@@ -1,7 +1,9 @@
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
+import { quotaStates } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -34,7 +36,12 @@ describe('Workflow Studio API & Engine Boundaries', () => {
   let projectId = '';
   let offlineProjectId = '';
 
-  let sessionBehavior: 'normal' | 'always_needs_changes' | 'fail_step' | 'hang_for_cancel' = 'normal';
+  let sessionBehavior:
+    | 'normal'
+    | 'always_needs_changes'
+    | 'fail_step'
+    | 'hang_for_cancel'
+    | 'rate_limit_step' = 'normal';
   const startedSessions: Array<{
     taskId: string;
     sessionId: string;
@@ -252,6 +259,26 @@ describe('Workflow Studio API & Engine Boundaries', () => {
           return;
         }
         setTimeout(() => {
+          if (behavior === 'rate_limit_step') {
+            hostWs?.send(
+              JSON.stringify(
+                createWSFrame('host.event', {
+                  seq: seq++,
+                  sessionId: entry.sessionId,
+                  taskId: entry.taskId,
+                  eventType: 'rate_limit',
+                  payload: {
+                    harness: entry.harness,
+                    model: entry.model,
+                    usedPercent: 100,
+                    message: 'HTTP 429 Too Many Requests: usage limit reached',
+                  },
+                  ts: new Date().toISOString(),
+                }),
+              ),
+            );
+            return;
+          }
           if (behavior === 'fail_step') {
             hostWs?.send(
               JSON.stringify(
@@ -316,6 +343,9 @@ describe('Workflow Studio API & Engine Boundaries', () => {
               clis: [
                 { kind: 'claude', installed: true, version: '2.0.0' },
                 { kind: 'codex', installed: true, version: '1.0.0' },
+                { kind: 'droid', installed: false, version: '' },
+                { kind: 'antigravity', installed: false, version: '' },
+                { kind: 'dsh', installed: false, version: '' },
               ],
             }),
           ),
@@ -568,5 +598,334 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     expect(cancelledState.data.steps[0]?.status).toBe('cancelled');
 
     sessionBehavior = 'normal';
+  });
+
+  it('infers per-model reasoning effort ladders when saving custom channel models instead of squashing to 3 tiers', async () => {
+    const chRes = await apiJson<{
+      id: string;
+      models: Array<{ id: string; efforts?: string[]; defaultEffort?: string }>;
+    }>('/api/model-channels', {
+      method: 'POST',
+      body: {
+        name: 'Effort Ladder Gateway',
+        wireProtocol: 'auto',
+        carrierHarness: 'claude',
+        authMode: 'bearer',
+        baseUrl: 'https://gateway.example.com/v1',
+        apiKey: 'tok_LADDER_TEST_1234',
+        models: [
+          { id: 'claude-opus-4-6', efforts: ['low', 'medium', 'high'], isDefault: true },
+          { id: 'gpt-5.4', efforts: ['low', 'medium', 'high'] },
+          { id: 'gpt-4o', efforts: ['low', 'medium', 'high'] },
+        ],
+      },
+    });
+    expect(chRes.status).toBe(201);
+    const byId = new Map(chRes.data.models.map((m) => [m.id, m]));
+    expect(byId.get('claude-opus-4-6')?.efforts).toEqual(['low', 'medium', 'high', 'max']);
+    expect(byId.get('gpt-5.4')?.efforts).toEqual(['low', 'medium', 'high', 'xhigh']);
+    expect(byId.get('gpt-4o')?.efforts).toEqual(['none']);
+    expect(byId.get('gpt-4o')?.defaultEffort).toBe('none');
+  });
+
+  it('enforces Step 0 quota block, inter-step Team Role fallback priority, mid-step pause on unswitchable 429, and resume to completion', async () => {
+    sessionBehavior = 'normal';
+    startedSessions.length = 0;
+
+    // Seed exhausted quota for built-in claude on onlineHostId
+    await server.dbHandle.db.insert(quotaStates).values({
+      id: 'quo_wf_claude_exhausted',
+      hostId: onlineHostId,
+      harness: 'claude',
+      modelKey: 'claude-account',
+      usedPercent: 100,
+      status: 'exhausted',
+      source: 'cli_rpc',
+      detailJson: {},
+    });
+
+    // 1. Step 0 exhausted + autoSwitchEnabled=false -> rejected upfront (400) with zero zombie runs
+    const runsBefore = await apiJson<{ items: unknown[] }>('/api/workflows/runs');
+    const blockedStart = await apiJson<{ error: string }>('/api/workflows/wf_builtin_audit/run', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Blocked Exhausted Start',
+        description: 'Claude is exhausted and autoSwitch is OFF',
+        autoSwitchEnabled: false,
+      },
+    });
+    expect(blockedStart.status).toBe(400);
+    expect(blockedStart.data.error).toContain('已耗尽');
+    const runsAfterBlocked = await apiJson<{ items: unknown[] }>('/api/workflows/runs');
+    expect(runsAfterBlocked.data.items.length).toBe(runsBefore.data.items.length);
+
+    // 2. Inter-step proactive failover honors Team Role fallbacks[0] even under stepsOverride
+    const teamRes = await apiJson<{ id: string }>('/api/team-templates', {
+      method: 'POST',
+      body: {
+        slug: 'quota-role-fallback-team',
+        name: '配额角色备选队',
+        roles: [
+          {
+            role: 'orchestrator',
+            label: '编排者',
+            harness: 'codex',
+            model: 'gpt-5.4',
+            effort: 'high',
+            permissionLevel: 'read_only',
+            fallbacks: [],
+          },
+          {
+            role: 'reviewer',
+            label: '审查者',
+            harness: 'claude',
+            model: 'opus',
+            effort: 'high',
+            permissionLevel: 'read_only',
+            fallbacks: [{ harness: 'codex', model: 'gpt-5.3-codex', effort: 'medium' }],
+          },
+        ],
+      },
+    });
+    expect(teamRes.status).toBe(201);
+
+    const failoverRun = await apiJson<{ runId: string }>('/api/workflows/wf_builtin_audit/run', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Inter-Step Team Fallback Test',
+        description: 'Step 0 codex -> Step 1 claude (exhausted) should proactively failover to gpt-5.3-codex',
+        teamTemplateId: teamRes.data.id,
+        mode: 'main_dir',
+        autoSwitchEnabled: true,
+        stepsOverride: [
+          {
+            name: '初审',
+            role: 'orchestrator',
+            harness: 'codex',
+            model: 'gpt-5.4',
+            effort: 'high',
+            permissionLevel: 'read_only',
+            promptTemplate: 'Step 0 {{task_goal}}',
+          },
+          {
+            name: '复核',
+            role: 'reviewer',
+            harness: 'claude',
+            model: 'opus',
+            effort: 'high',
+            permissionLevel: 'read_only',
+            promptTemplate: 'Step 1 {{task_goal}}',
+          },
+        ],
+      },
+    });
+    expect(failoverRun.status).toBe(201);
+
+    const failoverDone = await waitFor(async () => {
+      const r = await apiJson<{
+        run: { status: string };
+        steps: Array<{ stepName: string; harness: string; model: string }>;
+      }>(`/api/workflows/runs/${failoverRun.data.runId}`);
+      return r.data.run.status === 'completed' ? r.data : null;
+    });
+    expect(failoverDone.steps).toHaveLength(2);
+    expect(failoverDone.steps[0]!.harness).toBe('codex');
+    expect(failoverDone.steps[0]!.model).toBe('gpt-5.4');
+    // Step 1 proactively switched from exhausted claude/opus -> Team Role fallbacks[0] (codex/gpt-5.3-codex)!
+    expect(failoverDone.steps[1]!.harness).toBe('codex');
+    expect(failoverDone.steps[1]!.model).toBe('gpt-5.3-codex');
+
+    // Clear claude quota so we can trigger a mid-step passive 429 on Step 0
+    await server.dbHandle.db.delete(quotaStates).where(eq(quotaStates.hostId, onlineHostId));
+
+    // 3. Mid-step passive 429 with autoSwitchEnabled=false pauses cleanly to paused / QUOTA_EXHAUSTED (no zombie running)
+    sessionBehavior = 'rate_limit_step';
+    const pausedRunRes = await apiJson<{ runId: string }>('/api/workflows/wf_builtin_audit/run', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Mid-Step Quota Pause & Resume',
+        description: 'Step 0 hits 429 without auto-switch, then resumes onto healthy fallback',
+        mode: 'main_dir',
+        autoSwitchEnabled: false,
+      },
+    });
+    expect(pausedRunRes.status).toBe(201);
+
+    const pausedState = await waitFor(async () => {
+      const r = await apiJson<{
+        run: { status: string; currentStepIndex: number };
+        steps: Array<{ status: string; verdict: string | null; harness: string }>;
+      }>(`/api/workflows/runs/${pausedRunRes.data.runId}`);
+      return r.data.run.status === 'paused' ? r.data : null;
+    });
+    expect(pausedState.run.status).toBe('paused');
+    expect(pausedState.steps[0]?.status).toBe('paused');
+    expect(pausedState.steps[0]?.verdict).toBe('QUOTA_EXHAUSTED');
+
+    // Passive 429 persisted claude exhaustion to quotaStates
+    const qAfter429 = await server.dbHandle.db
+      .select()
+      .from(quotaStates)
+      .where(eq(quotaStates.hostId, onlineHostId));
+    expect(qAfter429.some((q) => q.harness === 'claude' && q.status === 'exhausted' && q.source === 'passive_event')).toBe(true);
+
+    // 4. POST /api/workflows/runs/:runId/resume with autoSwitchEnabled=true resumes onto healthy codex and completes
+    sessionBehavior = 'normal';
+    const resumeRes = await apiJson<{ ok: boolean; status: string; harness: string }>(
+      `/api/workflows/runs/${pausedRunRes.data.runId}/resume`,
+      {
+        method: 'POST',
+        body: { autoSwitchEnabled: true },
+      },
+    );
+    expect(resumeRes.status).toBe(200);
+    expect(resumeRes.data.ok).toBe(true);
+    expect(resumeRes.data.harness).toBe('codex');
+
+    const resumedDone = await waitFor(async () => {
+      const r = await apiJson<{
+        run: { status: string };
+        steps: Array<{ status: string; harness: string }>;
+      }>(`/api/workflows/runs/${pausedRunRes.data.runId}`);
+      return r.data.run.status === 'completed' ? r.data : null;
+    });
+    expect(resumedDone.run.status).toBe('completed');
+    expect(resumedDone.steps.some((s) => s.status === 'completed' && s.harness === 'codex')).toBe(true);
+
+    // Clean up quota state for hygiene
+    await server.dbHandle.db.delete(quotaStates).where(eq(quotaStates.hostId, onlineHostId));
+  });
+
+  it('prioritizes explicit per-step fallbacks (Tier -2 step_fallback) ahead of Team Role fallbacks when step primary is exhausted', async () => {
+    sessionBehavior = 'normal';
+    startedSessions.length = 0;
+
+    await server.dbHandle.db.delete(quotaStates).where(eq(quotaStates.hostId, onlineHostId));
+    await server.dbHandle.db.insert(quotaStates).values({
+      id: 'quo_wf_step_fb_claude_exh',
+      hostId: onlineHostId,
+      harness: 'claude',
+      modelKey: 'claude-account',
+      usedPercent: 100,
+      status: 'exhausted',
+      source: 'cli_rpc',
+      detailJson: {},
+    });
+
+    const teamRes = await apiJson<{ id: string }>('/api/team-templates', {
+      method: 'POST',
+      body: {
+        slug: 'step-fb-priority-team',
+        name: '单步备选优先级测试队',
+        roles: [
+          {
+            role: 'reviewer',
+            label: '审查者',
+            harness: 'claude',
+            model: 'opus',
+            effort: 'high',
+            permissionLevel: 'read_only',
+            fallbacks: [{ harness: 'codex', model: 'gpt-5.3-codex', effort: 'medium' }],
+          },
+        ],
+      },
+    });
+    expect(teamRes.status).toBe(201);
+
+    // Step 0 explicitly specifies codex/gpt-5.4 as its own per-step fallback (must win over role fallback gpt-5.3-codex)
+    const runRes = await apiJson<{ runId: string }>('/api/workflows/wf_builtin_audit/run', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Per-Step Fallback Precedence',
+        description: 'Verify step.fallbacks beats role.fallbacks',
+        teamTemplateId: teamRes.data.id,
+        mode: 'main_dir',
+        autoSwitchEnabled: true,
+        stepsOverride: [
+          {
+            name: '独立审查',
+            role: 'reviewer',
+            harness: 'claude',
+            model: 'opus',
+            effort: 'high',
+            permissionLevel: 'read_only',
+            promptTemplate: 'Audit {{task_goal}}',
+            fallbacks: [{ harness: 'codex', model: 'gpt-5.4', effort: 'high' }],
+          },
+        ],
+      },
+    });
+    expect(runRes.status).toBe(201);
+
+    const done = await waitFor(async () => {
+      const r = await apiJson<{
+        run: { status: string };
+        steps: Array<{ harness: string; model: string }>;
+      }>(`/api/workflows/runs/${runRes.data.runId}`);
+      return r.data.run.status === 'completed' ? r.data : null;
+    });
+    expect(done.steps).toHaveLength(1);
+    expect(done.steps[0]!.harness).toBe('codex');
+    expect(done.steps[0]!.model).toBe('gpt-5.4');
+
+    await server.dbHandle.db.delete(quotaStates).where(eq(quotaStates.hostId, onlineHostId));
+  });
+
+  it('supports blank-start interactive Team Orchestrator session: waits silently until Turn 1, injects [TEAM_ORCHESTRATOR] + workflowBlueprint, and auto-titles task', async () => {
+    sessionBehavior = 'normal';
+    startedSessions.length = 0;
+
+    const created = await apiJson<{ id: string; title: string; role: string; teamTemplateId: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: '总控编排会话',
+        description: '',
+        mode: 'main_dir',
+        harness: 'codex',
+        model: 'gpt-5.4',
+        effort: 'high',
+        teamTemplateId: 'tpl_default_coding_team',
+        role: 'orchestrator',
+        workflowBlueprint: {
+          id: 'wf_builtin_pirf',
+          name: '规划 → 实现 → 审查',
+          steps: [
+            { name: '规划', role: 'orchestrator' },
+            { name: '实现', role: 'implementer' },
+            { name: '审查', role: 'reviewer' },
+          ],
+        },
+      },
+    });
+    expect(created.status).toBe(201);
+    expect(created.data.role).toBe('orchestrator');
+
+    // Blank launch must NOT burn an LLM turn before the user sends Turn 1
+    await new Promise((r) => setTimeout(r, 120));
+    expect(startedSessions.filter((s) => s.taskId === created.data.id)).toHaveLength(0);
+
+    // User sends Turn 1 interactively in Workbench Composer
+    const msgRes = await apiJson<{ sessionId: string }>(`/api/tasks/${created.data.id}/messages`, {
+      method: 'POST',
+      body: { prompt: '我们先聊聊登录模块的重构边界' },
+    });
+    expect(msgRes.status).toBe(200);
+
+    const turn1 = await waitFor(async () =>
+      startedSessions.find((s) => s.taskId === created.data.id),
+    );
+    expect(turn1.initialPrompt).toContain('[TEAM_ORCHESTRATOR]');
+    expect(turn1.initialPrompt).toContain('submit_plan');
+    expect(turn1.initialPrompt).toContain('规划 → 实现 → 审查');
+    expect(turn1.initialPrompt).toContain('我们先聊聊登录模块的重构边界');
+
+    const detail = await apiJson<{ task: { title: string } }>(`/api/tasks/${created.data.id}`);
+    expect(detail.status).toBe(200);
+    expect(detail.data.task.title).toBe('我们先聊聊登录模块的重构边界');
   });
 });

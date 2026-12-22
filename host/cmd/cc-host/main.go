@@ -414,15 +414,16 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 				if err := json.Unmarshal(frame.Payload, &cmd); err == nil {
 					_ = ptyMgr.Close(cmd.PtyID)
 				}
-			case protocol.WSFrameTypeGitWorktreeCreate,
-				protocol.WSFrameTypeGitWorktreeDiff,
-				protocol.WSFrameTypeGitWorktreeFiles,
+			case protocol.WSFrameTypeGitWorktreeFiles,
 				protocol.WSFrameTypeGitWorktreeSearchFiles,
 				protocol.WSFrameTypeGitWorktreeReadFile,
+				protocol.WSFrameTypeGitArtifactRead:
+				go handleGitCommand(client, cfg.HostID, frame)
+			case protocol.WSFrameTypeGitWorktreeCreate,
+				protocol.WSFrameTypeGitWorktreeDiff,
 				protocol.WSFrameTypeGitWorktreeFinish,
 				protocol.WSFrameTypeGitWorktreeVerify,
 				protocol.WSFrameTypeGitWriteHandoff,
-				protocol.WSFrameTypeGitArtifactRead,
 				protocol.WSFrameTypeGitArtifactWrite,
 				protocol.WSFrameTypeGitAgentsMdPreviewSync,
 				protocol.WSFrameTypeGitAgentsMdApplySync,

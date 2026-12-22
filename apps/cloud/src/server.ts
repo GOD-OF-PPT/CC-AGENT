@@ -22,7 +22,11 @@ import { SessionService, type SessionServiceOptions } from './sessions/service.j
 import { SkillsCatalogService } from './skills/routes.js';
 import { SupervisorEngine } from './supervisor/engine.js';
 import { TaskService } from './tasks/service.js';
-import { TeamService } from './teams/routes.js';
+import {
+  buildTeamOrchestratorInitialPrompt,
+  TeamService,
+  type OrchestratorWorkflowBlueprint,
+} from './teams/routes.js';
 import { UsageService } from './usage/service.js';
 import { WorkflowEngine } from './workflows/engine.js';
 
@@ -94,6 +98,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     offlineTaskGraceMs: options.offlineTaskGraceMs ?? options.sessionServiceOptions?.offlineTaskGraceMs,
   });
   sessionService.setChannelService(channelService);
+  sessionService.setTeamService(teamService);
   const usageService = new UsageService(dbHandle.db);
   sessionService.setUsageService(usageService);
   await usageService
@@ -193,34 +198,23 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
           ? ref.collaborationMode
           : undefined;
       let initialPrompt: string | undefined;
+      let userVisiblePrompt: string | undefined;
       if (task.teamTemplateId && task.role === 'orchestrator' && !task.parentTaskId) {
-        const tpl = await teamService.getTemplate(task.teamTemplateId).catch(() => null);
-        const rosterLines = Array.isArray(tpl?.rolesJson)
-          ? (tpl.rolesJson as Array<{ role: string; label?: string; harness: string; channelId?: string | null; model: string }>)
-              .map((r) => `- ${r.role}${r.label ? ` (${r.label})` : ''}: ${r.harness}/${r.model}${r.channelId ? ` [channel:${r.channelId}]` : ''}`)
-              .join('\n')
-          : '';
-        initialPrompt = [
-          `[TEAM_ORCHESTRATOR] 你正在以「编排者 (orchestrator)」身份统筹任务 ${task.id}（团队模板：${tpl?.name ?? task.teamTemplateId}）。`,
-          '当前会话已自动注入 `cc_agent` MCP 编排工具（如当前 CLI 启用了延迟工具加载，请先通过 `ToolSearch` 搜索 `cc_agent` 或 `submit_plan`）：',
-          '- `list_agents`：查看可用订阅 CLI、自定义渠道与实时额度',
-          '- `submit_plan`：提交多步骤拆解计划（含 role 与 dependsOn）供用户确认后自动派发',
-          '- `dispatch` / `wait_result`：按角色派发独立 worktree 子任务并追踪进度',
-          '- `get_diff` / `get_artifact` / `ask_human`：检查子任务代码 Diff、读写 `.agents/task/` 产物或向用户发起确认',
-          '- `create_schedule` / `list_schedules` / `delete_schedule`：注册云端全局持久化定时器（周期 Cron、单次延时 `delaySeconds`、或 24h+ 防停守护 `watchdog_task`；跨回合与进程回收持续生效，切勿使用随子进程销毁的内存 timer）',
-          rosterLines ? `当前团队角色映射：\n${rosterLines}` : '',
-          '',
-          '请先分析需求，复杂多角色任务优先调用 `submit_plan` 提交拆解计划并等待确认；简单任务可直接推进。',
-          '',
-          '## 用户任务目标',
+        const bp =
+          ref?.workflowBlueprint && typeof ref.workflowBlueprint === 'object'
+            ? (ref.workflowBlueprint as OrchestratorWorkflowBlueprint)
+            : null;
+        initialPrompt = await buildTeamOrchestratorInitialPrompt(
+          teamService,
+          task,
           task.description.trim(),
-        ]
-          .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
-          .join('\n');
+          bp,
+        );
+        userVisiblePrompt = task.description.trim();
       }
       await sessionService.startSessionForTask(task, project, {
         ...(collaborationMode ? { collaborationMode } : {}),
-        ...(initialPrompt ? { initialPrompt } : {}),
+        ...(initialPrompt ? { initialPrompt, userVisiblePrompt } : {}),
       });
     }
   });

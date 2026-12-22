@@ -49,6 +49,62 @@ export interface ResolvedRoleExecutor {
   via: string;
 }
 
+export interface OrchestratorWorkflowBlueprint {
+  id?: string;
+  name: string;
+  steps?: Array<{ name: string; role?: string }>;
+}
+
+export async function buildTeamOrchestratorInitialPrompt(
+  teamService: TeamService | null | undefined,
+  task: { id: string; teamTemplateId?: string | null },
+  userPrompt: string,
+  workflowBlueprint?: OrchestratorWorkflowBlueprint | null,
+): Promise<string> {
+  const tpl = teamService ? await teamService.getTemplate(task.teamTemplateId).catch(() => null) : null;
+  const rosterLines = Array.isArray(tpl?.rolesJson)
+    ? (
+        tpl.rolesJson as Array<{
+          role: string;
+          label?: string;
+          harness: string;
+          channelId?: string | null;
+          model: string;
+        }>
+      )
+        .map(
+          (r) =>
+            `- ${r.role}${r.label ? ` (${r.label})` : ''}: ${r.harness}/${r.model}${r.channelId ? ` [channel:${r.channelId}]` : ''}`,
+        )
+        .join('\n')
+    : '';
+  const bpLine = workflowBlueprint?.name
+    ? `参考工序蓝图：${workflowBlueprint.name}${
+        workflowBlueprint.steps && workflowBlueprint.steps.length > 0
+          ? `（${workflowBlueprint.steps.map((s) => `${s.name}${s.role ? `[${s.role}]` : ''}`).join(' → ')}）`
+          : ''
+      } —— 请先与用户充分沟通澄清需求边界，再按需调用 \`submit_plan\` 提交计划或调用 \`dispatch\` 按角色推进。`
+    : '';
+  return [
+    `[TEAM_ORCHESTRATOR] 你正在以「编排者 (orchestrator)」身份统筹任务 ${task.id}（团队模板：${tpl?.name ?? task.teamTemplateId ?? '默认编码团队'}）。`,
+    '当前会话已自动注入 `cc_agent` MCP 编排工具（如当前 CLI 启用了延迟工具加载，请先通过 `ToolSearch` 搜索 `cc_agent` 或 `submit_plan`）：',
+    '- `list_agents`：查看可用订阅 CLI、自定义渠道与实时额度',
+    '- `submit_plan`：提交多步骤拆解计划（含 role 与 dependsOn）供用户确认后自动派发',
+    '- `dispatch` / `wait_result`：按角色派发独立 worktree 子任务并追踪进度',
+    '- `get_diff` / `get_artifact` / `ask_human`：检查子任务代码 Diff、读写 `.agents/task/` 产物或向用户发起确认',
+    '- `create_schedule` / `list_schedules` / `delete_schedule`：注册云端全局持久化定时器（周期 Cron、单次延时 `delaySeconds`、或 24h+ 防停守护 `watchdog_task`；跨回合与进程回收持续生效，切勿使用随子进程销毁的内存 timer）',
+    rosterLines ? `当前团队角色映射：\n${rosterLines}` : '',
+    bpLine,
+    '',
+    '请先分析需求，复杂多角色任务优先调用 `submit_plan` 提交拆解计划并等待确认；简单任务可直接推进。',
+    '',
+    '## 用户任务目标',
+    userPrompt.trim(),
+  ]
+    .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+    .join('\n');
+}
+
 export const DEFAULT_CODING_TEAM_ID = 'tpl_default_coding_team';
 
 export const DEFAULT_CODING_TEAM_ROLES: RoleBinding[] = [

@@ -560,6 +560,13 @@ export interface TaskHandoffOverview {
 
 export type StandardRole = 'orchestrator' | 'designer' | 'implementer' | 'reviewer' | 'supervisor';
 
+export interface ExecutorFallbackItem {
+  harness: HarnessKind;
+  channelId?: string | null;
+  model: string;
+  effort?: string;
+}
+
 export interface RoleBindingItem {
   role: StandardRole;
   label: string;
@@ -568,7 +575,7 @@ export interface RoleBindingItem {
   model: string;
   effort: string;
   permissionLevel: PermissionLevel;
-  fallbacks: Array<{ harness: HarnessKind; channelId?: string | null; model: string; effort?: string }>;
+  fallbacks: ExecutorFallbackItem[];
 }
 
 export interface TeamTemplateItem {
@@ -974,7 +981,9 @@ export const projectsApi = {
       truncated: boolean;
       isBase64?: boolean;
       mimeType?: string;
-    }>(`/api/projects/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`);
+    }>(`/api/projects/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`, {
+      timeoutMs: 15_000,
+    });
   },
   rawFileUrl(id: string, filePath: string) {
     return `/api/projects/${encodeURIComponent(id)}/file-raw?path=${encodeURIComponent(filePath)}`;
@@ -1067,9 +1076,16 @@ export const tasksApi = {
     skipSetupScript?: boolean;
     asyncStart?: boolean;
     collaborationMode?: 'plan' | 'default';
+    autoSwitchEnabled?: boolean;
+    safeReturnEnabled?: boolean;
     watchdogEnabled?: boolean;
     goal?: GoalConfigInput;
     handoffContract?: HandoffContractPayload;
+    workflowBlueprint?: {
+      id?: string;
+      name: string;
+      steps?: Array<{ name: string; role?: string }>;
+    };
   }) {
     return apiFetch<TaskItem>('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
   },
@@ -1251,7 +1267,9 @@ export const tasksApi = {
       truncated: boolean;
       isBase64?: boolean;
       mimeType?: string;
-    }>(`/api/tasks/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`);
+    }>(`/api/tasks/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`, {
+      timeoutMs: 15_000,
+    });
   },
   rawFileUrl(id: string, filePath: string) {
     return `/api/tasks/${encodeURIComponent(id)}/file-raw?path=${encodeURIComponent(filePath)}`;
@@ -2092,7 +2110,9 @@ export const externalApi = {
       truncated: boolean;
       isBase64?: boolean;
       mimeType?: string;
-    }>(`/api/external-sessions/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`);
+    }>(`/api/external-sessions/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`, {
+      timeoutMs: 15_000,
+    });
   },
   rawFileUrl(id: string, filePath: string) {
     return `/api/external-sessions/${encodeURIComponent(id)}/file-raw?path=${encodeURIComponent(filePath)}`;
@@ -2264,6 +2284,7 @@ export interface WorkflowStepDef {
   reviewGate?: boolean;
   loopBackToStep?: number;
   maxLoops?: number | null;
+  fallbacks?: ExecutorFallbackItem[];
 }
 
 export interface WorkflowItem {
@@ -2363,6 +2384,29 @@ export const workflowsApi = {
       `/api/workflows/runs/${encodeURIComponent(runId)}/cancel`,
       { method: 'POST' },
     );
+  },
+  resumeRun(
+    runId: string,
+    payload?: {
+      overrideHarness?: HarnessKind;
+      overrideChannelId?: string | null;
+      overrideModel?: string;
+      overrideEffort?: string;
+      autoSwitchEnabled?: boolean;
+    },
+  ) {
+    return apiFetch<{
+      ok: true;
+      id: string;
+      status: string;
+      stepIndex: number;
+      harness: HarnessKind;
+      channelId: string | null;
+      model: string;
+    }>(`/api/workflows/runs/${encodeURIComponent(runId)}/resume`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
   },
 };
 

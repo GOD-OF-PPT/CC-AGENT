@@ -2400,6 +2400,7 @@ export function App() {
                 <WorkflowPage
                   projects={projects}
                   hosts={hosts}
+                  quotas={quotas}
                   modelCatalogs={modelCatalogs}
                   modelChannels={modelChannels}
                   modelsRefreshing={modelsRefreshing}

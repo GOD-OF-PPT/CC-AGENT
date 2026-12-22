@@ -63,7 +63,12 @@ import {
   buildAuthoritativeHandoffSkillPrompt,
   extractHandoffSkillInvocation,
 } from '../skills/handoffSkill.js';
-import { resolveLiveHarnessModel } from '../teams/routes.js';
+import {
+  buildTeamOrchestratorInitialPrompt,
+  resolveLiveHarnessModel,
+  type OrchestratorWorkflowBlueprint,
+  type TeamService,
+} from '../teams/routes.js';
 import type { AppDb } from '../db/index.js';
 import { sliceUtf8Bytes } from './wireProjection.js';
 import {
@@ -475,6 +480,7 @@ export class SessionService {
   private readonly hub: HostHub;
   private channelService: ModelChannelService | null = null;
   private usageService: UsageService | null = null;
+  private teamService: TeamService | null = null;
   private readonly turnSettledListeners: TaskTurnSettledListener[] = [];
   private beforeReattachReleasedTask: ((task: TaskRow) => Promise<void>) | null = null;
   private readonly softBudgetExceededListeners: Array<(info: { hostId: string; taskId: string; sessionId: string; channelId: string }) => Promise<void> | void> = [];
@@ -1446,6 +1452,10 @@ export class SessionService {
     this.usageService = usageService;
   }
 
+  setTeamService(teamService: TeamService): void {
+    this.teamService = teamService;
+  }
+
   onSoftBudgetExceeded(
     listener: (info: { hostId: string; taskId: string; sessionId: string; channelId: string }) => Promise<void> | void,
   ): void {
@@ -1912,11 +1922,16 @@ export class SessionService {
     }
     const visiblePrompt = handoffInv.invoked ? handoffInv.displayPrompt : prompt;
 
-    // Auto-title placeholder free-chat sessions from the user's first message
+    // Auto-title placeholder free-chat & blank-started orchestrator sessions from the user's first message
     const trimmedPrompt = visiblePrompt.trim();
     if (
       trimmedPrompt &&
-      (task.title === '自由对话' || task.title === '新对话' || task.title === '新会话')
+      (task.title === '自由对话' ||
+        task.title === '新对话' ||
+        task.title === '新会话' ||
+        task.title === '团队协同编码任务' ||
+        task.title === '总控编排会话' ||
+        task.title.endsWith(' · 总控编排'))
     ) {
       const firstLine = trimmedPrompt
         .split(/\r?\n/)
@@ -1974,8 +1989,32 @@ export class SessionService {
       if (latest?.status === 'released' && this.beforeReattachReleasedTask) {
         await this.beforeReattachReleasedTask(task).catch(() => {});
       }
+      const isFirstEverOrchestratorTurn =
+        !latest &&
+        Boolean(task.teamTemplateId) &&
+        task.role === 'orchestrator' &&
+        !task.parentTaskId &&
+        !handoffInv.invoked &&
+        !internalOpts?.wirePromptOverride;
+      let effectiveInitialPrompt = wirePrompt;
+      if (isFirstEverOrchestratorTurn) {
+        const ref =
+          task.sourceRefJson && typeof task.sourceRefJson === 'object'
+            ? (task.sourceRefJson as Record<string, unknown>)
+            : null;
+        const bp =
+          ref?.workflowBlueprint && typeof ref.workflowBlueprint === 'object'
+            ? (ref.workflowBlueprint as OrchestratorWorkflowBlueprint)
+            : null;
+        effectiveInitialPrompt = await buildTeamOrchestratorInitialPrompt(
+          this.teamService,
+          task,
+          wirePrompt,
+          bp,
+        );
+      }
       const created = await this.startSessionForTask(task, project, {
-        initialPrompt: wirePrompt,
+        initialPrompt: effectiveInitialPrompt,
         userVisiblePrompt: visiblePrompt,
         attachments,
         resumeThreadId: latest?.externalThreadId ?? undefined,

@@ -386,13 +386,17 @@ export class ModelChannelService {
           });
         }
         if (mapped.length > 0) {
-          return normalizeChannelModels(mapped);
+          return normalizeChannelModels(mapped, 'droid', 'factory_subscription');
         }
       }
     } catch {
       // Fallback below
     }
-    return normalizeChannelModels(FALLBACK_FACTORY_DROID_MODELS.map((m) => ({ ...m })));
+    return normalizeChannelModels(
+      FALLBACK_FACTORY_DROID_MODELS.map((m) => ({ ...m })),
+      'droid',
+      'factory_subscription',
+    );
   }
 
   private async upsertFactorySubscriptionQuotaForHosts(
@@ -797,7 +801,7 @@ export class ModelChannelService {
     const normalizedBaseUrl = isFactorySub
       ? normalizeFactoryApiBaseUrl(input.baseUrl)
       : input.baseUrl.trim();
-    const rawCleanModels = normalizeChannelModels(input.models ?? []);
+    const rawCleanModels = normalizeChannelModels(input.models ?? [], carrierHarness, wireProtocol);
     const cleanModels =
       isFactorySub && rawCleanModels.length === 0
         ? await this.resolveDroidCatalogModels()
@@ -879,7 +883,10 @@ export class ModelChannelService {
       if (patch.baseUrl !== undefined) updates.baseUrl = patch.baseUrl.trim();
     }
     if (patch.models !== undefined) {
-      const normalized = normalizeChannelModels(patch.models);
+      const effectiveCarrier: CarrierHarnessKind = isFactorySub
+        ? 'droid'
+        : ((patch.carrierHarness ?? existing.carrierHarness) as CarrierHarnessKind);
+      const normalized = normalizeChannelModels(patch.models, effectiveCarrier, effectiveWire);
       updates.modelsJson =
         isFactorySub && normalized.length === 0
           ? await this.resolveDroidCatalogModels()
@@ -1168,13 +1175,33 @@ export class ModelChannelService {
         ...(input.verifyInference !== undefined ? { verifyInference: input.verifyInference } : {}),
       };
       if (targetHostId) {
-        return this.hub.requestHost<ChannelProbeReportPayload>(
+        const hostReport = await this.hub.requestHost<ChannelProbeReportPayload>(
           targetHostId,
           createWSFrame<ChannelProbeCommand>('channel.probe', cmd),
           25_000,
         );
+        if (Array.isArray(hostReport.discoveredModels) && hostReport.discoveredModels.length > 0) {
+          hostReport.discoveredModels = hostReport.discoveredModels.map((m) => {
+            if (!m.efforts || m.efforts.length === 0 || isLegacyGenericThreeTierEfforts(m.efforts)) {
+              const inferred = inferChannelModelEffortLadder(
+                m.id,
+                carrierHarness as CarrierHarnessKind,
+                concreteWire,
+              );
+              return {
+                ...m,
+                efforts: inferred.efforts,
+                defaultEffort: inferred.efforts.includes(m.defaultEffort || '')
+                  ? m.defaultEffort
+                  : inferred.defaultEffort,
+              };
+            }
+            return m;
+          });
+        }
+        return hostReport;
       }
-      return this.probeDirectlyFromCloud(cmd);
+      return this.probeDirectlyFromCloud(cmd, carrierHarness as CarrierHarnessKind);
     };
 
     let report: ChannelProbeReportPayload;
@@ -1256,7 +1283,10 @@ export class ModelChannelService {
     return { ...normalizedReport, executedVia };
   }
 
-  private async probeDirectlyFromCloud(cmd: ChannelProbeCommand): Promise<ChannelProbeReportPayload> {
+  private async probeDirectlyFromCloud(
+    cmd: ChannelProbeCommand,
+    carrierHarness?: CarrierHarnessKind,
+  ): Promise<ChannelProbeReportPayload> {
     const startMs = Date.now();
     await assertSafePublicEndpoint(cmd.baseUrl);
 
@@ -1303,7 +1333,7 @@ export class ModelChannelService {
         const text = await resp.text();
         if (resp.ok) {
           modelsReached = true;
-          discovered = parseDiscoveredModels(text, cmd.wireProtocol);
+          discovered = parseDiscoveredModels(text, cmd.wireProtocol, carrierHarness);
           if (discovered.length > 0) break;
         } else if (resp.status === 401 || resp.status === 403) {
           return {
@@ -1395,23 +1425,137 @@ export class ModelChannelService {
   }
 }
 
-function normalizeChannelModels(raw: ChannelModelDef[]): ChannelModelDef[] {
+function isLegacyGenericThreeTierEfforts(efforts?: readonly string[] | null): boolean {
+  if (!Array.isArray(efforts) || efforts.length !== 3) return false;
+  return (
+    efforts[0]?.trim().toLowerCase() === 'low' &&
+    efforts[1]?.trim().toLowerCase() === 'medium' &&
+    efforts[2]?.trim().toLowerCase() === 'high'
+  );
+}
+
+export function inferChannelModelEffortLadder(
+  modelId: string,
+  carrierHarness?: CarrierHarnessKind | null,
+  wireProtocol?: ChannelWireProtocol | null,
+): { efforts: string[]; defaultEffort: string } {
+  const norm = (modelId ?? '').trim().toLowerCase();
+  const slashIdx = norm.lastIndexOf('/');
+  const short = slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm;
+
+  if (
+    /(?:^|\/)(?:gpt-4o(?:$|[-.])|gpt-4\.1(?:$|[-.])|gpt-4-turbo|gpt-4(?:$|-(?:0|32k|preview|vision))|gpt-3\.5|claude-3(?:[-.]5|-(?:opus|sonnet|haiku))(?:$|[-.]))/.test(
+      short,
+    )
+  ) {
+    return { efforts: ['none'], defaultEffort: 'none' };
+  }
+
+  if (carrierHarness === 'dsh') {
+    return { efforts: ['low', 'high', 'max'], defaultEffort: 'high' };
+  }
+
+  if (/(?:claude-(?:opus|sonnet)-5|claude-5|fable)/.test(short)) {
+    const efforts =
+      carrierHarness === 'droid'
+        ? ['off', 'low', 'medium', 'high', 'xhigh', 'max']
+        : carrierHarness === 'codex'
+          ? ['low', 'medium', 'high', 'xhigh']
+          : ['low', 'medium', 'high', 'max'];
+    return { efforts, defaultEffort: 'high' };
+  }
+
+  if (short.includes('haiku')) {
+    const efforts =
+      carrierHarness === 'droid' ? ['off', 'low', 'medium', 'high'] : ['low', 'medium', 'high'];
+    return { efforts, defaultEffort: 'high' };
+  }
+
+  if (/(?:claude-(?:opus|sonnet)-4|claude-4|claude-3[.-]7|(?:^|[-/])(?:opus|sonnet)(?:$|[-.]))/.test(short)) {
+    const efforts =
+      carrierHarness === 'droid'
+        ? ['off', 'low', 'medium', 'high', 'max']
+        : carrierHarness === 'codex'
+          ? ['low', 'medium', 'high', 'xhigh']
+          : ['low', 'medium', 'high', 'max'];
+    return { efforts, defaultEffort: 'high' };
+  }
+
+  if (/(?:gpt-5\.[2-9]|gpt-5-[2-9]|gpt-6|codex)/.test(short)) {
+    const efforts =
+      carrierHarness === 'droid'
+        ? ['off', 'low', 'medium', 'high', 'xhigh']
+        : carrierHarness === 'codex' || wireProtocol === 'openai_responses'
+          ? ['none', 'low', 'medium', 'high', 'xhigh']
+          : ['low', 'medium', 'high', 'xhigh'];
+    return { efforts, defaultEffort: 'high' };
+  }
+
+  if (/(?:gpt-5(?:$|[.-][01]|-mini|-nano|-pro)|(?:^|\/)o[134](?:$|-))/.test(short)) {
+    if (/(?:^|-)pro(?:$|-)/.test(short)) {
+      return { efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'high' };
+    }
+    return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high' };
+  }
+
+  if (short.includes('gemini')) {
+    if (short.includes('flash-lite') || short.includes('flash_lite')) {
+      return { efforts: ['off', 'low', 'medium', 'high'], defaultEffort: 'high' };
+    }
+    if (/(?:neon|carbon|hydrogen|helium|2[.-]5-pro|3(?:\.[01])?-pro)/.test(short)) {
+      const efforts =
+        carrierHarness === 'droid'
+          ? ['low', 'medium', 'high']
+          : ['low', 'medium', 'high', 'xhigh'];
+      return { efforts, defaultEffort: 'high' };
+    }
+    return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high' };
+  }
+
+  if (/(?:deepseek|qwen-?[34]|qwq|glm-(?:4\.[6-9]|5)|kimi-k[2-9]|minimax-m[23])/.test(short)) {
+    const alwaysReasoning = /(?:reasoner|-r1(?:$|-)|qwq)/.test(short) || carrierHarness === 'claude';
+    const efforts = alwaysReasoning ? ['low', 'medium', 'high'] : ['off', 'low', 'medium', 'high'];
+    return { efforts, defaultEffort: 'high' };
+  }
+
+  if (carrierHarness === 'claude') {
+    return { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high' };
+  }
+  if (carrierHarness === 'codex') {
+    return { efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' };
+  }
+  return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high' };
+}
+
+function normalizeChannelModels(
+  raw: ChannelModelDef[],
+  carrierHarness?: CarrierHarnessKind,
+  wireProtocol?: ChannelWireProtocol,
+): ChannelModelDef[] {
   const seen = new Set<string>();
   const out: ChannelModelDef[] = [];
+  const isFactorySub = wireProtocol === 'factory_subscription';
   for (const item of raw) {
     const id = (item?.id ?? '').trim();
     if (!id) continue;
     const key = id.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
+    const providedEfforts = Array.isArray(item.efforts)
+      ? item.efforts.filter((e) => typeof e === 'string' && e.trim())
+      : [];
+    const inferred = inferChannelModelEffortLadder(id, carrierHarness, wireProtocol);
+    const efforts =
+      providedEfforts.length > 0 && (isFactorySub || !isLegacyGenericThreeTierEfforts(providedEfforts))
+        ? providedEfforts
+        : inferred.efforts;
+    const rawDefault = item.defaultEffort?.trim() || '';
+    const defaultEffort = efforts.includes(rawDefault) ? rawDefault : inferred.defaultEffort;
     out.push({
       id,
       displayName: item.displayName?.trim() || id,
-      efforts:
-        Array.isArray(item.efforts) && item.efforts.length > 0
-          ? item.efforts.filter((e) => typeof e === 'string' && e.trim())
-          : ['low', 'medium', 'high'],
-      defaultEffort: item.defaultEffort?.trim() || 'high',
+      efforts,
+      defaultEffort,
       supportsImageInput: item.supportsImageInput ?? true,
       ...(typeof item.contextWindowTokens === 'number' && item.contextWindowTokens > 0
         ? { contextWindowTokens: item.contextWindowTokens }
@@ -1431,7 +1575,11 @@ function normalizeChannelModels(raw: ChannelModelDef[]): ChannelModelDef[] {
   return out;
 }
 
-function parseDiscoveredModels(rawText: string, wireProtocol: ChannelWireProtocol): ModelCatalogEntry[] {
+function parseDiscoveredModels(
+  rawText: string,
+  wireProtocol: ChannelWireProtocol,
+  carrierHarness?: CarrierHarnessKind,
+): ModelCatalogEntry[] {
   let items: Array<Record<string, unknown>> = [];
   try {
     const parsed = JSON.parse(rawText) as unknown;
@@ -1461,13 +1609,14 @@ function parseDiscoveredModels(rawText: string, wireProtocol: ChannelWireProtoco
     if (!id || seen.has(id.toLowerCase())) continue;
     seen.add(id.toLowerCase());
     const displayName = String(item.display_name ?? item.displayName ?? item.name ?? id).trim() || id;
+    const inferred = inferChannelModelEffortLadder(id, carrierHarness, wireProtocol);
     out.push({
       id,
       displayName,
       provider,
       ...(typeof item.description === 'string' && item.description ? { description: item.description } : {}),
-      efforts: ['low', 'medium', 'high'],
-      defaultEffort: 'high',
+      efforts: inferred.efforts,
+      defaultEffort: inferred.defaultEffort,
       supportsImageInput: true,
     });
   }

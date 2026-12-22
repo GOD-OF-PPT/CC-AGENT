@@ -1,11 +1,14 @@
 import type { HarnessKind, PermissionLevel } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  tasksApi,
   teamsApi,
   workflowsApi,
+  type ExecutorFallbackItem,
   type HostItem,
   type ModelChannelItem,
   type ProjectItem,
+  type QuotaStateItem,
   type RoleBindingItem,
   type StandardRole,
   type StoredHarnessCatalogItem,
@@ -51,6 +54,15 @@ import {
   resolveChannelModels,
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
+import {
+  extractFactoryDualPools,
+  formatQuotaCountdown,
+  inferAntigravityPoolKeyForModel,
+  isDroidCoreModel,
+  selectAntigravityPoolQuotas,
+  selectChannelQuotaDisplay,
+  selectModelAwareHarnessQuota,
+} from '../../lib/quotaDisplay';
 import { formatUiError } from '../../lib/uiError';
 import { ROLE_META } from '../board/KanbanBoardPage';
 
@@ -75,7 +87,7 @@ const WORKFLOW_RUN_STATUS_LABELS: Record<string, string> = {
   completed: '已完成',
   failed: '失败',
   cancelled: '已终止',
-  paused: '已暂停',
+  paused: '已暂停（额度耗尽）',
   queued: '排队中',
 };
 
@@ -115,10 +127,31 @@ const PROMPT_VARIABLES = [
 
 const CUSTOM_MODEL_SENTINEL = '__custom__';
 
+interface RecommendedFallbackTarget {
+  harness: HarnessKind;
+  channelId: string | null;
+  model: string;
+  effort: string;
+  label: string;
+}
+
+interface StepQuotaState {
+  status: 'healthy' | 'warning' | 'exhausted';
+  exhausted: boolean;
+  warning: boolean;
+  autoSwitchAllowed: boolean;
+  badgeText: string | null;
+  reason: string | null;
+  resetText: string | null;
+}
+
 interface StepReadinessIssue {
   severity: 'error' | 'warn';
+  kind: 'config' | 'quota';
   message: string;
   fixable: boolean;
+  recommendedFallback?: RecommendedFallbackTarget | null;
+  canEnableAutoSwitch?: boolean;
 }
 
 function isHarnessInstalledOnHost(host: HostItem | null, harness: string): boolean {
@@ -128,7 +161,7 @@ function isHarnessInstalledOnHost(host: HostItem | null, harness: string): boole
   return hit.installed !== false;
 }
 
-function getStepReadinessIssue(
+function getStepConfigIssue(
   step: { harness: HarnessKind; channelId?: string | null; model?: string },
   targetHost: HostItem | null,
   channelById: Map<string, ModelChannelItem>,
@@ -137,13 +170,13 @@ function getStepReadinessIssue(
   if (cid) {
     const ch = channelById.get(cid);
     if (!ch) {
-      return { severity: 'error', message: `自定义渠道 (${cid.slice(0, 8)}) 已删除`, fixable: true };
+      return { severity: 'error', kind: 'config', message: `自定义渠道 (${cid.slice(0, 8)}) 已删除`, fixable: true };
     }
     if (!ch.enabled) {
-      return { severity: 'error', message: `自定义渠道「${ch.name}」已停用`, fixable: true };
+      return { severity: 'error', kind: 'config', message: `自定义渠道「${ch.name}」已停用`, fixable: true };
     }
     if (ch.wireProtocol !== 'factory_subscription' && !ch.hasApiKey) {
-      return { severity: 'error', message: `渠道「${ch.name}」未配置 API Key`, fixable: true };
+      return { severity: 'error', kind: 'config', message: `渠道「${ch.name}」未配置 API Key`, fixable: true };
     }
     if (
       targetHost?.online &&
@@ -152,6 +185,7 @@ function getStepReadinessIssue(
     ) {
       return {
         severity: 'error',
+        kind: 'config',
         message: `宿主机「${targetHost.name}」不支持自定义渠道（需升级 cc-host v0.4.0+）`,
         fixable: true,
       };
@@ -159,12 +193,13 @@ function getStepReadinessIssue(
     if (!isHarnessInstalledOnHost(targetHost, ch.carrierHarness)) {
       return {
         severity: 'error',
+        kind: 'config',
         message: `宿主机未安装承载 CLI (${ch.carrierHarness.toUpperCase()})`,
         fixable: true,
       };
     }
     if (!step.model?.trim()) {
-      return { severity: 'error', message: `渠道「${ch.name}」尚未选择模型`, fixable: false };
+      return { severity: 'error', kind: 'config', message: `渠道「${ch.name}」尚未选择模型`, fixable: false };
     }
     return null;
   }
@@ -172,6 +207,7 @@ function getStepReadinessIssue(
   if (!isHarnessInstalledOnHost(targetHost, step.harness)) {
     return {
       severity: 'error',
+      kind: 'config',
       message: `宿主机「${targetHost?.name ?? '目标主机'}」未安装 ${step.harness.toUpperCase()} CLI`,
       fixable: true,
     };
@@ -179,12 +215,377 @@ function getStepReadinessIssue(
   return null;
 }
 
+function evaluateStepQuotaState(
+  step: { harness: HarnessKind; channelId?: string | null; model?: string },
+  targetHost: HostItem | null,
+  quotas: readonly QuotaStateItem[],
+  channelById: Map<string, ModelChannelItem>,
+): StepQuotaState {
+  const hostId = targetHost?.id ?? null;
+  const cid = step.channelId?.trim() ? step.channelId.trim() : null;
+  if (cid) {
+    const ch = channelById.get(cid);
+    const chQuota = selectChannelQuotaDisplay(quotas, cid, hostId);
+    if (ch?.wireProtocol === 'factory_subscription') {
+      const fp = extractFactoryDualPools(chQuota?.quota ?? null, ch);
+      if (fp) {
+        const isCore = isDroidCoreModel(step.model);
+        const pool = isCore ? fp.core : fp.standard;
+        const poolLabel = isCore ? 'Droid Core 池' : 'Standard 池';
+        const resetText = formatQuotaCountdown(pool.primaryResetAt) || null;
+        if (pool.exhausted) {
+          return {
+            status: 'exhausted',
+            exhausted: true,
+            warning: false,
+            autoSwitchAllowed: true,
+            badgeText: `${poolLabel}已耗尽`,
+            reason: `渠道「${ch.name}」的 ${poolLabel}额度已耗尽${resetText ? `（预计 ${resetText} 后重置）` : ''}`,
+            resetText,
+          };
+        }
+        if (pool.warning) {
+          return {
+            status: 'warning',
+            exhausted: false,
+            warning: true,
+            autoSwitchAllowed: true,
+            badgeText: `${poolLabel} 剩余 ${pool.effectiveRemainingPct}%`,
+            reason: `渠道「${ch.name}」的 ${poolLabel}剩余 ${pool.effectiveRemainingPct}%`,
+            resetText,
+          };
+        }
+        return {
+          status: 'healthy',
+          exhausted: false,
+          warning: false,
+          autoSwitchAllowed: true,
+          badgeText: `剩余 ${pool.effectiveRemainingPct}%`,
+          reason: null,
+          resetText,
+        };
+      }
+    }
+
+    const budgetPct = ch?.usageSummary?.budgetUsedPercent ?? null;
+    const budgetExhausted =
+      ch?.usageSummary?.status === 'exhausted' || (budgetPct !== null && budgetPct >= 100);
+    const quotaExhausted = Boolean(chQuota?.exhausted);
+    if (quotaExhausted || budgetExhausted) {
+      const softOnly = !quotaExhausted || chQuota?.quota.source === 'soft_budget';
+      const autoSwitchAllowed = softOnly ? ch?.budget?.autoSwitchOnExceed !== false : true;
+      const resetText = chQuota?.resetText ?? null;
+      return {
+        status: 'exhausted',
+        exhausted: true,
+        warning: false,
+        autoSwitchAllowed,
+        badgeText: '已耗尽',
+        reason: `渠道「${ch?.name ?? cid}」${softOnly && budgetExhausted ? '已达到预算上限' : '额度已耗尽'}${resetText ? `（预计 ${resetText} 后重置）` : ''}`,
+        resetText,
+      };
+    }
+    if (chQuota?.warning || ch?.usageSummary?.status === 'warning') {
+      const remPct =
+        budgetPct !== null ? Math.max(0, Math.round(100 - budgetPct)) : chQuota?.effectiveRemainingPct;
+      return {
+        status: 'warning',
+        exhausted: false,
+        warning: true,
+        autoSwitchAllowed: true,
+        badgeText: remPct != null ? `剩余 ${remPct}%` : '余量偏紧',
+        reason: `渠道「${ch?.name ?? cid}」余量偏紧`,
+        resetText: chQuota?.resetText ?? null,
+      };
+    }
+    return {
+      status: 'healthy',
+      exhausted: false,
+      warning: false,
+      autoSwitchAllowed: true,
+      badgeText: budgetPct !== null ? `剩余 ${Math.max(0, Math.round(100 - budgetPct))}%` : null,
+      reason: null,
+      resetText: null,
+    };
+  }
+
+  const qDisp = selectModelAwareHarnessQuota(quotas, step.harness, step.model, hostId);
+  if (!qDisp) {
+    return {
+      status: 'healthy',
+      exhausted: false,
+      warning: false,
+      autoSwitchAllowed: true,
+      badgeText: null,
+      reason: null,
+      resetText: null,
+    };
+  }
+  const harnessLabel = BUILTIN_HARNESS_OPTIONS.find((b) => b.kind === step.harness)?.label ?? step.harness.toUpperCase();
+  const agyPool =
+    step.harness === 'antigravity' ? inferAntigravityPoolKeyForModel(step.model) : null;
+  const poolSuffix =
+    agyPool === 'claude-gpt-models'
+      ? ' (Claude/GPT 池)'
+      : agyPool === 'gemini-models'
+        ? ' (Gemini 池)'
+        : step.harness === 'droid'
+          ? isDroidCoreModel(step.model)
+            ? ' (Droid Core 池)'
+            : ' (Standard 池)'
+          : '';
+  if (qDisp.exhausted) {
+    return {
+      status: 'exhausted',
+      exhausted: true,
+      warning: false,
+      autoSwitchAllowed: true,
+      badgeText: '已耗尽',
+      reason: `${harnessLabel}${poolSuffix} 额度已耗尽${qDisp.resetText ? `（预计 ${qDisp.resetText} 后重置）` : ''}`,
+      resetText: qDisp.resetText,
+    };
+  }
+  if (qDisp.warning) {
+    return {
+      status: 'warning',
+      exhausted: false,
+      warning: true,
+      autoSwitchAllowed: true,
+      badgeText: qDisp.shortBadgeText || (qDisp.effectiveRemainingPct != null ? `剩余 ${qDisp.effectiveRemainingPct}%` : '偏紧'),
+      reason: `${harnessLabel}${poolSuffix} 余量偏紧`,
+      resetText: qDisp.resetText,
+    };
+  }
+  return {
+    status: 'healthy',
+    exhausted: false,
+    warning: false,
+    autoSwitchAllowed: true,
+    badgeText: qDisp.shortBadgeText || null,
+    reason: null,
+    resetText: qDisp.resetText,
+  };
+}
+
+function pickRecommendedFallbackForStep(
+  step: {
+    harness: HarnessKind;
+    channelId?: string | null;
+    model?: string;
+    role?: string;
+    fallbacks?: ExecutorFallbackItem[];
+  },
+  targetHost: HostItem | null,
+  modelCatalogs: StoredHarnessCatalogItem[],
+  enabledChannels: ModelChannelItem[],
+  channelById: Map<string, ModelChannelItem>,
+  quotas: readonly QuotaStateItem[],
+  rolesDraft: RoleBindingItem[],
+): RecommendedFallbackTarget | null {
+  const curCid = step.channelId?.trim() ? step.channelId.trim() : null;
+  const isSamePoolTarget = (h: HarnessKind, cid: string | null, m: string): boolean => {
+    if (h !== step.harness || cid !== curCid) return false;
+    if (h === 'antigravity' && !cid) {
+      return inferAntigravityPoolKeyForModel(m) === inferAntigravityPoolKeyForModel(step.model);
+    }
+    if (h === 'droid') {
+      return isDroidCoreModel(m) === isDroidCoreModel(step.model);
+    }
+    return true;
+  };
+  const isHealthyCandidate = (h: HarnessKind, cid: string | null, m: string): boolean => {
+    if (!m.trim()) return false;
+    if (isSamePoolTarget(h, cid, m)) return false;
+    if (getStepConfigIssue({ harness: h, channelId: cid, model: m }, targetHost, channelById)) {
+      return false;
+    }
+    return !evaluateStepQuotaState({ harness: h, channelId: cid, model: m }, targetHost, quotas, channelById).exhausted;
+  };
+  const formatTargetLabel = (h: HarnessKind, cid: string | null, m: string): string => {
+    const ch = cid ? channelById.get(cid) : null;
+    const src = ch ? ch.name : (BUILTIN_HARNESS_OPTIONS.find((b) => b.kind === h)?.label ?? h);
+    return `${src} / ${m}`;
+  };
+
+  const tryFallbackList = (list: readonly ExecutorFallbackItem[] | undefined): RecommendedFallbackTarget | null => {
+    for (const fb of list ?? []) {
+      const fbCid = fb.channelId?.trim() ? fb.channelId.trim() : null;
+      const fbCh = fbCid ? channelById.get(fbCid) : null;
+      const fbHarness = (fbCh?.carrierHarness ?? fb.harness) as HarnessKind;
+      const cat = fbCh
+        ? resolveChannelModels(fbCh, fb.model, modelCatalogs, targetHost?.id ?? null)
+        : resolveHarnessModels(modelCatalogs, targetHost?.id ?? null, fbHarness, fb.model);
+      const effs = cat.effortsForModel(fb.model);
+      const eff = fb.effort && effs.includes(fb.effort) ? fb.effort : (cat.defaultEffort || effs[0] || 'high');
+      if (isHealthyCandidate(fbHarness, fbCid, fb.model)) {
+        return {
+          harness: fbHarness,
+          channelId: fbCid,
+          model: fb.model,
+          effort: eff,
+          label: formatTargetLabel(fbHarness, fbCid, fb.model),
+        };
+      }
+    }
+    return null;
+  };
+
+  // 0. Explicit per-step configured fallbacks take highest priority
+  const stepFbHit = tryFallbackList(step.fallbacks);
+  if (stepFbHit) return stepFbHit;
+
+  // 1. Team Role configured fallbacks
+  if (step.role) {
+    const rb = rolesDraft.find((r) => r.role === step.role);
+    const roleFbHit = tryFallbackList(rb?.fallbacks);
+    if (roleFbHit) return roleFbHit;
+  }
+
+  // 2. Sibling healthy pool on same executor (Factory Standard <-> Core, Antigravity Gemini <-> Claude/GPT)
+  if (curCid) {
+    const ch = channelById.get(curCid);
+    if (ch?.wireProtocol === 'factory_subscription') {
+      const cat = resolveChannelModels(ch, undefined, modelCatalogs, targetHost?.id ?? null);
+      const sibling = cat.models.find((m) => isHealthyCandidate('droid', ch.id, m.id));
+      if (sibling) {
+        const effs = cat.effortsForModel(sibling.id);
+        return {
+          harness: 'droid',
+          channelId: ch.id,
+          model: sibling.id,
+          effort: sibling.defaultEffort || effs[0] || 'high',
+          label: formatTargetLabel('droid', ch.id, sibling.id),
+        };
+      }
+    }
+  } else if (step.harness === 'antigravity' || step.harness === 'droid') {
+    const cat = resolveHarnessModels(modelCatalogs, targetHost?.id ?? null, step.harness);
+    const sibling = cat.models.find((m) => isHealthyCandidate(step.harness, null, m.id));
+    if (sibling) {
+      const effs = cat.effortsForModel(sibling.id);
+      return {
+        harness: step.harness,
+        channelId: null,
+        model: sibling.id,
+        effort: sibling.defaultEffort || effs[0] || 'high',
+        label: formatTargetLabel(step.harness, null, sibling.id),
+      };
+    }
+  }
+
+  // 3. Healthy installed built-in CLIs
+  const preferredOrder: HarnessKind[] = ['claude', 'codex', 'droid', 'antigravity', 'dsh'];
+  for (const h of preferredOrder) {
+    const cat = resolveHarnessModels(modelCatalogs, targetHost?.id ?? null, h);
+    const m = cat.defaultModel;
+    if (m && isHealthyCandidate(h, null, m)) {
+      const effs = cat.effortsForModel(m);
+      return {
+        harness: h,
+        channelId: null,
+        model: m,
+        effort: cat.defaultEffort && effs.includes(cat.defaultEffort) ? cat.defaultEffort : (effs[0] || 'high'),
+        label: formatTargetLabel(h, null, m),
+      };
+    }
+  }
+
+  // 4. Healthy enabled custom channels
+  for (const ch of enabledChannels) {
+    const cat = resolveChannelModels(ch, undefined, modelCatalogs, targetHost?.id ?? null);
+    const m = cat.defaultModel;
+    if (m && isHealthyCandidate(ch.carrierHarness, ch.id, m)) {
+      const effs = cat.effortsForModel(m);
+      return {
+        harness: ch.carrierHarness,
+        channelId: ch.id,
+        model: m,
+        effort: cat.defaultEffort && effs.includes(cat.defaultEffort) ? cat.defaultEffort : (effs[0] || 'high'),
+        label: formatTargetLabel(ch.carrierHarness, ch.id, m),
+      };
+    }
+  }
+
+  return null;
+}
+
+function getStepReadinessIssue(
+  step: {
+    harness: HarnessKind;
+    channelId?: string | null;
+    model?: string;
+    role?: string;
+    fallbacks?: ExecutorFallbackItem[];
+  },
+  targetHost: HostItem | null,
+  channelById: Map<string, ModelChannelItem>,
+  opts?: {
+    quotas?: readonly QuotaStateItem[];
+    autoSwitch?: boolean;
+    modelCatalogs?: StoredHarnessCatalogItem[];
+    enabledChannels?: ModelChannelItem[];
+    rolesDraft?: RoleBindingItem[];
+  },
+): StepReadinessIssue | null {
+  const cfgIssue = getStepConfigIssue(step, targetHost, channelById);
+  if (cfgIssue) return cfgIssue;
+
+  const quotas = opts?.quotas ?? [];
+  const qState = evaluateStepQuotaState(step, targetHost, quotas, channelById);
+  if (!qState.exhausted) return null;
+
+  const recommendedFallback = pickRecommendedFallbackForStep(
+    step,
+    targetHost,
+    opts?.modelCatalogs ?? [],
+    opts?.enabledChannels ?? [],
+    channelById,
+    quotas,
+    opts?.rolesDraft ?? [],
+  );
+  const autoSwitch = opts?.autoSwitch ?? false;
+
+  if (!autoSwitch || !qState.autoSwitchAllowed) {
+    return {
+      severity: 'error',
+      kind: 'quota',
+      message: `${qState.reason}${!qState.autoSwitchAllowed ? '（该渠道已禁止超额自动切换）' : '（当前未开启自动切换）'}`,
+      fixable: Boolean(recommendedFallback),
+      recommendedFallback,
+      canEnableAutoSwitch: !autoSwitch && qState.autoSwitchAllowed && Boolean(recommendedFallback),
+    };
+  }
+  if (recommendedFallback) {
+    return {
+      severity: 'warn',
+      kind: 'quota',
+      message: `${qState.reason} · 执行到该步将自动降级至：${recommendedFallback.label}`,
+      fixable: true,
+      recommendedFallback,
+    };
+  }
+  return {
+    severity: 'error',
+    kind: 'quota',
+    message: `${qState.reason} · 首选与本机所有可用备选渠道额度均已耗尽`,
+    fixable: false,
+    recommendedFallback: null,
+  };
+}
+
 function pickAvailableBuiltinTarget(
   targetHost: HostItem | null,
   modelCatalogs: StoredHarnessCatalogItem[],
+  quotas: readonly QuotaStateItem[] = [],
+  channelById: Map<string, ModelChannelItem> = new Map(),
 ): { harness: HarnessKind; channelId: null; model: string; effort: string } | null {
   const preferredOrder: HarnessKind[] = ['claude', 'codex', 'droid', 'antigravity', 'dsh'];
-  const chosen = preferredOrder.find((h) => isHarnessInstalledOnHost(targetHost, h));
+  const healthy = preferredOrder.find((h) => {
+    if (!isHarnessInstalledOnHost(targetHost, h)) return false;
+    const cat = resolveHarnessModels(modelCatalogs, targetHost?.id ?? null, h);
+    return !evaluateStepQuotaState({ harness: h, channelId: null, model: cat.defaultModel }, targetHost, quotas, channelById).exhausted;
+  });
+  const chosen = healthy ?? preferredOrder.find((h) => isHarnessInstalledOnHost(targetHost, h));
   if (!chosen) return null;
   const cat = resolveHarnessModels(modelCatalogs, targetHost?.id ?? null, chosen);
   return {
@@ -215,7 +616,7 @@ function buildEffectiveLaunchSteps(
     const rawModel = roleBind?.model || step.model || '';
     const ch = channelId ? channelById.get(channelId) : undefined;
     const catalog = ch
-      ? resolveChannelModels(ch, rawModel)
+      ? resolveChannelModels(ch, rawModel, modelCatalogs, targetHostId)
       : resolveHarnessModels(modelCatalogs, targetHostId, harness, rawModel);
     const model = rawModel || catalog.defaultModel;
     const supportedEfforts = catalog.effortsForModel(model);
@@ -223,12 +624,19 @@ function buildEffectiveLaunchSteps(
     const effort = supportedEfforts.includes(rawEffort)
       ? rawEffort
       : (catalog.defaultEffort || supportedEfforts[0] || 'high');
+    const inheritedFallbacks: ExecutorFallbackItem[] =
+      Array.isArray(step.fallbacks) && step.fallbacks.length > 0
+        ? step.fallbacks.map((f) => ({ ...f }))
+        : roleBind?.fallbacks && roleBind.fallbacks.length > 0
+          ? roleBind.fallbacks.map((f) => ({ ...f }))
+          : [];
     return {
       ...step,
       harness,
       channelId,
       model,
       effort,
+      fallbacks: inheritedFallbacks,
       permissionLevel: step.permissionLevel ?? roleBind?.permissionLevel ?? 'auto_in_worktree',
     };
   });
@@ -276,6 +684,7 @@ interface ExecutorModelEffortPickerProps {
   model: string;
   effort: string;
   targetHost: HostItem | null;
+  quotas?: QuotaStateItem[];
   modelCatalogs: StoredHarnessCatalogItem[];
   enabledChannels: ModelChannelItem[];
   channelById: Map<string, ModelChannelItem>;
@@ -290,6 +699,7 @@ function ExecutorModelEffortPicker({
   model,
   effort,
   targetHost,
+  quotas = [],
   modelCatalogs,
   enabledChannels,
   channelById,
@@ -304,7 +714,7 @@ function ExecutorModelEffortPicker({
   const resolvedCatalog = useMemo(
     () =>
       selectedChannel
-        ? resolveChannelModels(selectedChannel, model)
+        ? resolveChannelModels(selectedChannel, model, modelCatalogs, targetHost?.id ?? null)
         : resolveHarnessModels(modelCatalogs, targetHost?.id ?? null, harness, model),
     [selectedChannel, modelCatalogs, targetHost?.id, harness, model],
   );
@@ -313,19 +723,79 @@ function ExecutorModelEffortPicker({
     [resolvedCatalog, model],
   );
 
+  const agyPools = useMemo(
+    () => selectAntigravityPoolQuotas(quotas, targetHost?.id ?? null),
+    [quotas, targetHost?.id],
+  );
+
   const sourceOptions = useMemo<StudioSelectOption[]>(() => {
     const opts: StudioSelectOption[] = BUILTIN_HARNESS_OPTIONS.map((item) => {
       const installed = isHarnessInstalledOnHost(targetHost, item.kind);
+      if (!installed) {
+        return {
+          value: `builtin:${item.kind}`,
+          label: `${item.label} · 未安装`,
+          group: '内置订阅 CLI',
+        };
+      }
+      let suffix = '';
+      if (item.kind === 'antigravity' && agyPools.pools.length > 0) {
+        const bothExhausted = agyPools.pools.every((p) => p.exhausted);
+        if (bothExhausted) {
+          suffix = ' · 已耗尽';
+        } else if (agyPools.gemini?.exhausted) {
+          suffix = ` · Gemini 已耗尽${agyPools.claudeGpt?.effectiveRemainingPct != null ? ` / C·G ${agyPools.claudeGpt.effectiveRemainingPct}%` : ''}`;
+        } else if (agyPools.claudeGpt?.exhausted) {
+          suffix = ` · Claude/GPT 已耗尽${agyPools.gemini?.effectiveRemainingPct != null ? ` / Gem ${agyPools.gemini.effectiveRemainingPct}%` : ''}`;
+        } else {
+          const parts: string[] = [];
+          if (agyPools.gemini?.effectiveRemainingPct != null) parts.push(`Gem ${agyPools.gemini.effectiveRemainingPct}%`);
+          if (agyPools.claudeGpt?.effectiveRemainingPct != null) parts.push(`C/G ${agyPools.claudeGpt.effectiveRemainingPct}%`);
+          if (parts.length > 0) suffix = ` · ${parts.join(' / ')}`;
+        }
+      } else {
+        const qDisp = selectModelAwareHarnessQuota(quotas, item.kind, undefined, targetHost?.id ?? null);
+        if (qDisp?.exhausted) {
+          suffix = ` · 已耗尽${qDisp.resetText ? ` (${qDisp.resetText}重置)` : ''}`;
+        } else if (qDisp?.shortBadgeText) {
+          suffix = ` · ${qDisp.shortBadgeText}`;
+        }
+      }
       return {
         value: `builtin:${item.kind}`,
-        label: installed ? item.label : `${item.label} · 未安装`,
+        label: `${item.label}${suffix}`,
         group: '内置订阅 CLI',
       };
     });
     for (const ch of enabledChannels) {
+      const chQuota = selectChannelQuotaDisplay(quotas, ch.id, targetHost?.id ?? null);
+      let label = `${ch.name} (${ch.carrierHarness})`;
+      if (ch.wireProtocol === 'factory_subscription') {
+        const fp = extractFactoryDualPools(chQuota?.quota ?? null, ch);
+        if (fp) {
+          if (fp.standard.exhausted && fp.core.exhausted) {
+            label = `${ch.name} · 已耗尽`;
+          } else if (fp.standard.exhausted) {
+            label = `${ch.name} · Std 已耗尽 / Core ${fp.core.effectiveRemainingPct}%`;
+          } else if (fp.core.exhausted) {
+            label = `${ch.name} · Std ${fp.standard.effectiveRemainingPct}% / Core 已耗尽`;
+          } else {
+            label = `${ch.name} · Std ${fp.standard.effectiveRemainingPct}% / Core ${fp.core.effectiveRemainingPct}%`;
+          }
+        } else if (chQuota?.exhausted) {
+          label = `${ch.name} · 已耗尽`;
+        }
+      } else {
+        const budgetPct = ch.usageSummary?.budgetUsedPercent ?? null;
+        if (chQuota?.exhausted || ch.usageSummary?.status === 'exhausted' || (budgetPct !== null && budgetPct >= 100)) {
+          label = `${ch.name} (${ch.carrierHarness}) · 已耗尽`;
+        } else if (budgetPct !== null) {
+          label = `${ch.name} (${ch.carrierHarness}) · 剩余 ${Math.max(0, Math.round(100 - budgetPct))}%`;
+        }
+      }
       opts.push({
         value: `channel:${ch.id}`,
-        label: `${ch.name} (${ch.carrierHarness})`,
+        label,
         group: '自定义模型渠道',
       });
     }
@@ -339,30 +809,72 @@ function ExecutorModelEffortPicker({
       });
     }
     return opts;
-  }, [targetHost, enabledChannels, channelId, selectedChannel]);
+  }, [targetHost, enabledChannels, channelId, selectedChannel, quotas, agyPools]);
 
   const modelOptions = useMemo<StudioSelectOption[]>(() => {
-    const opts: StudioSelectOption[] = resolvedCatalog.models.map((m) => ({
-      value: m.id,
-      label: formatModelOptionLabel(m),
-      mono: true,
-    }));
+    const chQuota = selectedChannel
+      ? selectChannelQuotaDisplay(quotas, selectedChannel.id, targetHost?.id ?? null)
+      : null;
+    const chFactoryPools =
+      selectedChannel?.wireProtocol === 'factory_subscription'
+        ? extractFactoryDualPools(chQuota?.quota ?? null, selectedChannel)
+        : null;
+
+    const opts: StudioSelectOption[] = resolvedCatalog.models.map((m) => {
+      let poolExhausted = false;
+      if (chFactoryPools) {
+        poolExhausted = isDroidCoreModel(m.id)
+          ? chFactoryPools.core.exhausted
+          : chFactoryPools.standard.exhausted;
+      } else if (!selectedChannel && harness === 'antigravity') {
+        const poolKey = inferAntigravityPoolKeyForModel(m.id);
+        poolExhausted =
+          poolKey === 'claude-gpt-models'
+            ? Boolean(agyPools.claudeGpt?.exhausted)
+            : poolKey === 'gemini-models'
+              ? Boolean(agyPools.gemini?.exhausted)
+              : false;
+      } else if (!selectedChannel && harness === 'droid') {
+        poolExhausted = Boolean(
+          selectModelAwareHarnessQuota(quotas, 'droid', m.id, targetHost?.id ?? null)?.exhausted,
+        );
+      }
+      const baseLabel = formatModelOptionLabel(m);
+      return {
+        value: m.id,
+        label: poolExhausted ? `${baseLabel} [该模型池已耗尽]` : baseLabel,
+        mono: true,
+      };
+    });
     opts.push({
       value: CUSTOM_MODEL_SENTINEL,
       label: '✎ 手动输入模型 ID…',
       group: '自定义',
     });
     return opts;
-  }, [resolvedCatalog.models]);
+  }, [resolvedCatalog.models, selectedChannel, quotas, targetHost?.id, harness, agyPools]);
+
+  const isSingleTierEffort = supportedEfforts.length === 1;
+  const singleEffortValue = isSingleTierEffort ? supportedEfforts[0]! : null;
+  const isNoReasoningModel = singleEffortValue === 'none' || singleEffortValue === 'off';
 
   const effortOptions = useMemo<StudioSelectOption[]>(() => {
-    const base = supportedEfforts.length > 0 ? supportedEfforts : ['low', 'medium', 'high', 'xhigh'];
+    if (isSingleTierEffort && singleEffortValue) {
+      const cleanLabel = (EFFORT_LABELS[singleEffortValue] ?? singleEffortValue).replace(/^推理 · /, '');
+      return [
+        {
+          value: singleEffortValue,
+          label: isNoReasoningModel ? '不支持推理调节' : `固定 · ${cleanLabel}`,
+        },
+      ];
+    }
+    const base = supportedEfforts.length > 0 ? supportedEfforts : ['low', 'medium', 'high'];
     const list = effort && !base.includes(effort) ? [effort, ...base] : base;
     return list.map((e) => ({
       value: e,
       label: EFFORT_LABELS[e] ?? e,
     }));
-  }, [supportedEfforts, effort]);
+  }, [supportedEfforts, effort, isSingleTierEffort, singleEffortValue, isNoReasoningModel]);
 
   function handleSourceChange(raw: string) {
     setCustomModelOpen(false);
@@ -370,7 +882,7 @@ function ExecutorModelEffortPicker({
       const cid = raw.slice('channel:'.length);
       const ch = channelById.get(cid);
       if (!ch) return;
-      const cat = resolveChannelModels(ch);
+      const cat = resolveChannelModels(ch, undefined, modelCatalogs, targetHost?.id ?? null);
       const nextModel = cat.defaultModel || '';
       const effs = cat.effortsForModel(nextModel);
       const nextEffort = effs.includes(cat.defaultEffort) ? cat.defaultEffort : (effs[0] || 'high');
@@ -412,7 +924,9 @@ function ExecutorModelEffortPicker({
   function commitCustomModel() {
     const trimmed = customModelDraft.trim();
     if (trimmed) {
-      onChange({ model: trimmed });
+      const effs = resolvedCatalog.effortsForModel(trimmed);
+      const nextEffort = effs.includes(effort) ? effort : (effs[0] || 'high');
+      onChange({ model: trimmed, effort: nextEffort });
     }
     setCustomModelOpen(false);
   }
@@ -463,7 +977,9 @@ function ExecutorModelEffortPicker({
       )}
       <StudioSelect
         ariaLabel={`${ariaPrefix}推理强度`}
-        value={effort || 'high'}
+        disabled={isSingleTierEffort}
+        title={isNoReasoningModel ? '当前模型为非推理模型，不支持推理档位调节' : undefined}
+        value={isSingleTierEffort && singleEffortValue ? singleEffortValue : (effort || 'high')}
         onChange={(nextEff) => onChange({ effort: nextEff })}
         options={effortOptions}
       />
@@ -471,9 +987,229 @@ function ExecutorModelEffortPicker({
   );
 }
 
+interface StepFallbackChainEditorProps {
+  primaryHarness: HarnessKind;
+  primaryChannelId?: string | null;
+  primaryModel: string;
+  fallbacks: ExecutorFallbackItem[];
+  targetHost: HostItem | null;
+  quotas?: QuotaStateItem[];
+  modelCatalogs: StoredHarnessCatalogItem[];
+  enabledChannels: ModelChannelItem[];
+  channelById: Map<string, ModelChannelItem>;
+  ariaPrefix: string;
+  onChange: (nextFallbacks: ExecutorFallbackItem[]) => void;
+  onError?: (msg: string) => void;
+}
+
+function StepFallbackChainEditor({
+  primaryHarness,
+  primaryChannelId = null,
+  primaryModel,
+  fallbacks,
+  targetHost,
+  quotas = [],
+  modelCatalogs,
+  enabledChannels,
+  channelById,
+  ariaPrefix,
+  onChange,
+  onError,
+}: StepFallbackChainEditorProps) {
+  const [addingOpen, setAddingOpen] = useState(false);
+  const [draft, setDraft] = useState<{
+    harness: HarnessKind;
+    channelId: string | null;
+    model: string;
+    effort: string;
+  }>({ harness: 'codex', channelId: null, model: '', effort: 'high' });
+
+  function pickInitialDraft(): {
+    harness: HarnessKind;
+    channelId: string | null;
+    model: string;
+    effort: string;
+  } {
+    const usedKeys = new Set<string>([
+      `${primaryHarness}::${primaryChannelId ?? ''}::${primaryModel.trim().toLowerCase()}`,
+      ...fallbacks.map((f) => `${f.harness}::${f.channelId ?? ''}::${f.model.trim().toLowerCase()}`),
+    ]);
+    const preferredOrder: HarnessKind[] = ['codex', 'claude', 'droid', 'antigravity', 'dsh'];
+    for (const h of preferredOrder) {
+      if (!isHarnessInstalledOnHost(targetHost, h)) continue;
+      const cat = resolveHarnessModels(modelCatalogs, targetHost?.id ?? null, h);
+      const m = cat.defaultModel;
+      const key = `${h}::::${m.trim().toLowerCase()}`;
+      if (
+        m &&
+        !usedKeys.has(key) &&
+        !evaluateStepQuotaState({ harness: h, channelId: null, model: m }, targetHost, quotas, channelById).exhausted
+      ) {
+        return { harness: h, channelId: null, model: m, effort: cat.defaultEffort || 'high' };
+      }
+    }
+    for (const ch of enabledChannels) {
+      const cat = resolveChannelModels(ch, undefined, modelCatalogs, targetHost?.id ?? null);
+      const m = cat.defaultModel;
+      const key = `${ch.carrierHarness}::${ch.id}::${m.trim().toLowerCase()}`;
+      if (
+        m &&
+        !usedKeys.has(key) &&
+        !getStepConfigIssue({ harness: ch.carrierHarness, channelId: ch.id, model: m }, targetHost, channelById) &&
+        !evaluateStepQuotaState({ harness: ch.carrierHarness, channelId: ch.id, model: m }, targetHost, quotas, channelById).exhausted
+      ) {
+        return {
+          harness: ch.carrierHarness,
+          channelId: ch.id,
+          model: m,
+          effort: cat.defaultEffort || 'high',
+        };
+      }
+    }
+    const fallbackH: HarnessKind = primaryHarness === 'codex' ? 'claude' : 'codex';
+    const cat = resolveHarnessModels(modelCatalogs, targetHost?.id ?? null, fallbackH);
+    return {
+      harness: fallbackH,
+      channelId: null,
+      model: cat.defaultModel,
+      effort: cat.defaultEffort || 'high',
+    };
+  }
+
+  function toggleAdder() {
+    if (addingOpen) {
+      setAddingOpen(false);
+      return;
+    }
+    setDraft(pickInitialDraft());
+    setAddingOpen(true);
+  }
+
+  function handleCommit() {
+    const trimmedModel = draft.model.trim();
+    if (!trimmedModel) {
+      onError?.('请先为备选模型选择一个具体模型');
+      return;
+    }
+    if (fallbacks.length >= 6) {
+      onError?.('单步最多配置 6 个备选模型');
+      return;
+    }
+    const targetKey = `${draft.harness}::${draft.channelId ?? ''}::${trimmedModel.toLowerCase()}`;
+    const primaryKey = `${primaryHarness}::${primaryChannelId ?? ''}::${primaryModel.trim().toLowerCase()}`;
+    if (targetKey === primaryKey) {
+      onError?.('备选模型不能与当前步骤主模型完全相同');
+      return;
+    }
+    if (
+      fallbacks.some(
+        (f) => `${f.harness}::${f.channelId ?? ''}::${f.model.trim().toLowerCase()}` === targetKey,
+      )
+    ) {
+      onError?.('该备选模型已存在于当前步骤降级链中');
+      return;
+    }
+    onChange([
+      ...fallbacks,
+      {
+        harness: draft.harness,
+        channelId: draft.channelId ?? null,
+        model: trimmedModel,
+        effort: draft.effort || 'high',
+      },
+    ]);
+    setAddingOpen(false);
+  }
+
+  return (
+    <div className="cc-wf-fallback-box">
+      <div className="cc-wf-fallback-head">
+        <span>
+          {fallbacks.length > 0 ? `备选降级链 (${fallbacks.length})` : '备选模型 · 默认全局兜底'}
+        </span>
+        <button
+          type="button"
+          className="cc-mini-btn"
+          aria-label={`${ariaPrefix}添加备选模型`}
+          onClick={toggleAdder}
+        >
+          {addingOpen ? '取消' : '+ 备选模型'}
+        </button>
+      </div>
+
+      {fallbacks.length > 0 && (
+        <div className="cc-wf-fallback-chips">
+          {fallbacks.map((fb, fbIdx) => {
+            const fbCh = fb.channelId ? channelById.get(fb.channelId) : null;
+            const cfgIssue = getStepConfigIssue(
+              { harness: fb.harness, channelId: fb.channelId ?? null, model: fb.model },
+              targetHost,
+              channelById,
+            );
+            const qState = !cfgIssue
+              ? evaluateStepQuotaState(
+                  { harness: fb.harness, channelId: fb.channelId ?? null, model: fb.model },
+                  targetHost,
+                  quotas,
+                  channelById,
+                )
+              : null;
+            const statusTag = cfgIssue ? '不可用' : qState?.exhausted ? '已耗尽' : null;
+            return (
+              <span
+                key={`${fb.harness}-${fb.channelId ?? ''}-${fb.model}-${fbIdx}`}
+                className={`cc-wf-fallback-chip${statusTag ? ' is-unavailable' : ''}`}
+                title={cfgIssue?.message ?? qState?.reason ?? `${fbCh ? fbCh.name : fb.harness} / ${fb.model}`}
+              >
+                <span className="mono">
+                  #{fbIdx + 1} {fbCh ? fbCh.name : fb.harness} / {fb.model}
+                </span>
+                {statusTag && <span className="cc-wf-fallback-status">· {statusTag}</span>}
+                <button
+                  type="button"
+                  className="cc-wf-fallback-del"
+                  aria-label={`移除步骤备选 ${fb.model}`}
+                  onClick={() => onChange(fallbacks.filter((_, j) => j !== fbIdx))}
+                >
+                  <CloseIcon size={10} />
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      {addingOpen && (
+        <div className="cc-wf-fallback-adder">
+          <ExecutorModelEffortPicker
+            harness={draft.harness}
+            channelId={draft.channelId}
+            model={draft.model}
+            effort={draft.effort}
+            targetHost={targetHost}
+            quotas={quotas}
+            modelCatalogs={modelCatalogs}
+            enabledChannels={enabledChannels}
+            channelById={channelById}
+            ariaPrefix={`${ariaPrefix}新增备选 `}
+            compact
+            onChange={(patch) => setDraft((prev) => ({ ...prev, ...patch }))}
+          />
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+            <Button type="button" size="sm" variant="primary" onClick={handleCommit}>
+              添加到此步备选
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface WorkflowPageProps {
   projects: ProjectItem[];
   hosts?: HostItem[];
+  quotas?: QuotaStateItem[];
   modelCatalogs?: StoredHarnessCatalogItem[];
   modelChannels?: ModelChannelItem[];
   modelsRefreshing?: boolean;
@@ -487,6 +1223,7 @@ interface WorkflowPageProps {
 export function WorkflowPage({
   projects,
   hosts = [],
+  quotas = [],
   modelCatalogs = [],
   modelChannels = [],
   modelsRefreshing = false,
@@ -525,6 +1262,8 @@ export function WorkflowPage({
   const [loadFailed, setLoadFailed] = useState(false);
 
   // Launchpad state
+  const [launchMode, setLaunchMode] = useState<'pipeline' | 'orchestrator'>('pipeline');
+  const [orchestratorBlueprintWfId, setOrchestratorBlueprintWfId] = useState<string>('__none__');
   const [selectedWfId, setSelectedWfId] = useState<string>('');
   const [selectedTeamId, setSelectedTeamId] = useState<string>('');
   const [useTeamBindings, setUseTeamBindings] = useState(true);
@@ -551,6 +1290,7 @@ export function WorkflowPage({
   const [runFilter, setRunFilter] = useState<'all' | 'active' | 'completed' | 'ended_error'>('all');
   const [showAllRuns, setShowAllRuns] = useState(false);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
+  const [resumingRunId, setResumingRunId] = useState<string | null>(null);
 
   // Team library editor state
   const [editingRoles, setEditingRoles] = useState<RoleBindingItem[] | null>(null);
@@ -705,9 +1445,22 @@ export function WorkflowPage({
     () => launchSteps.some((s) => typeof s.loopBackToStep === 'number'),
     [launchSteps],
   );
+  const stepQuotaStates = useMemo(
+    () => launchSteps.map((s) => evaluateStepQuotaState(s, targetHost, quotas, channelById)),
+    [launchSteps, targetHost, quotas, channelById],
+  );
   const stepIssues = useMemo(
-    () => launchSteps.map((s) => getStepReadinessIssue(s, targetHost, channelById)),
-    [launchSteps, targetHost, channelById],
+    () =>
+      launchSteps.map((s) =>
+        getStepReadinessIssue(s, targetHost, channelById, {
+          quotas,
+          autoSwitch,
+          modelCatalogs,
+          enabledChannels,
+          rolesDraft,
+        }),
+      ),
+    [launchSteps, targetHost, channelById, quotas, autoSwitch, modelCatalogs, enabledChannels, rolesDraft],
   );
   const blockingStepIssues = useMemo(
     () =>
@@ -716,8 +1469,30 @@ export function WorkflowPage({
         .filter((x): x is { idx: number; step: WorkflowStepDef; issue: StepReadinessIssue } => Boolean(x)),
     [stepIssues, launchSteps],
   );
+  const roleQuotaStates = useMemo(
+    () => rolesDraft.map((rb) => evaluateStepQuotaState(rb, targetHost, quotas, channelById)),
+    [rolesDraft, targetHost, quotas, channelById],
+  );
+  const roleIssues = useMemo(
+    () =>
+      rolesDraft.map((rb) =>
+        getStepReadinessIssue(rb, targetHost, channelById, {
+          quotas,
+          autoSwitch,
+          modelCatalogs,
+          enabledChannels,
+          rolesDraft,
+        }),
+      ),
+    [rolesDraft, targetHost, channelById, quotas, autoSwitch, modelCatalogs, enabledChannels],
+  );
+  const orchestratorRoleIdx = useMemo(() => {
+    const idx = rolesDraft.findIndex((r) => r.role === 'orchestrator');
+    return idx >= 0 ? idx : 0;
+  }, [rolesDraft]);
+  const orchestratorIssue = rolesDraft.length > 0 ? (roleIssues[orchestratorRoleIdx] ?? null) : null;
   const activeRuns = useMemo(
-    () => runs.filter((r) => r.status === 'running' || r.status === 'queued'),
+    () => runs.filter((r) => r.status === 'running' || r.status === 'queued' || r.status === 'paused'),
     [runs],
   );
 
@@ -754,12 +1529,143 @@ export function WorkflowPage({
   }
 
   function handleAutoFixStep(idx: number) {
-    const avail = pickAvailableBuiltinTarget(targetHost, modelCatalogs);
+    const issue = stepIssues[idx];
+    if (issue?.recommendedFallback) {
+      updateLaunchStep(idx, {
+        harness: issue.recommendedFallback.harness,
+        channelId: issue.recommendedFallback.channelId,
+        model: issue.recommendedFallback.model,
+        effort: issue.recommendedFallback.effort,
+      });
+      return;
+    }
+    const avail = pickAvailableBuiltinTarget(targetHost, modelCatalogs, quotas, channelById);
     if (!avail) {
       setFormError('当前宿主机未检测到已安装的可用 CLI，请切换目标项目或先在宿主机安装 CLI');
       return;
     }
     updateLaunchStep(idx, avail);
+  }
+
+  function handleAutoFixRole(roleIdx: number) {
+    const issue = roleIssues[roleIdx];
+    if (issue?.recommendedFallback) {
+      updateRoleField(roleIdx, {
+        harness: issue.recommendedFallback.harness,
+        channelId: issue.recommendedFallback.channelId,
+        model: issue.recommendedFallback.model,
+        effort: issue.recommendedFallback.effort,
+      });
+      return;
+    }
+    const avail = pickAvailableBuiltinTarget(targetHost, modelCatalogs, quotas, channelById);
+    if (!avail) {
+      setFormError('当前宿主机未检测到已安装的可用 CLI，请切换目标项目或先在宿主机安装 CLI');
+      return;
+    }
+    updateRoleField(roleIdx, avail);
+  }
+
+  async function handleLaunchOrchestratorSession() {
+    setFormError(null);
+    setError(null);
+    setNotice(null);
+    setLastStartedTaskId(null);
+
+    if (!selectedProject) {
+      setFormError('暂无已登记项目，请先点击「+ 新建项目」登记目标代码仓');
+      return;
+    }
+    if (hostOffline && targetHost) {
+      setFormError(`目标项目所属宿主机「${targetHost.name}」当前离线，请等待宿主机上线或切换在线项目`);
+      return;
+    }
+    if (orchestratorIssue?.severity === 'error') {
+      setFormError(`总控「编排者」角色当前不可用：${orchestratorIssue.message}`);
+      return;
+    }
+
+    const orchRole = rolesDraft[orchestratorRoleIdx] ?? null;
+    const effectiveOrch =
+      orchestratorIssue?.severity === 'warn' && orchestratorIssue.recommendedFallback
+        ? orchestratorIssue.recommendedFallback
+        : orchRole
+          ? {
+              harness: orchRole.harness,
+              channelId: orchRole.channelId ?? null,
+              model: orchRole.model,
+              effort: orchRole.effort || 'high',
+            }
+          : null;
+
+    const trimmedDesc = description.trim();
+    const hasInitialPrompt = trimmedDesc.length > 0;
+    const derivedTitle =
+      title.trim() ||
+      (hasInitialPrompt
+        ? trimmedDesc
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find((l) => l.length > 0)
+            ?.slice(0, 64)
+        : '') ||
+      '总控编排会话';
+    const blueprintWf =
+      orchestratorBlueprintWfId !== '__none__'
+        ? (items.find((w) => w.id === orchestratorBlueprintWfId) ?? null)
+        : null;
+
+    setRunningWf(true);
+    try {
+      if (isRolesDirty && activeTeam) {
+        await teamsApi.update(activeTeam.id, { roles: rolesDraft });
+      }
+      const created = await tasksApi.create({
+        projectId: selectedProject.id,
+        title: derivedTitle,
+        description: trimmedDesc,
+        mode: isolationMode,
+        ...(effectiveOrch
+          ? {
+              harness: effectiveOrch.harness,
+              channelId: effectiveOrch.channelId ?? null,
+              model: effectiveOrch.model,
+              effort: effectiveOrch.effort,
+            }
+          : {}),
+        permissionLevel: orchRole?.permissionLevel ?? 'auto_in_worktree',
+        teamTemplateId: activeTeam?.id ?? 'tpl_default_coding_team',
+        role: 'orchestrator',
+        autoSwitchEnabled: autoSwitch,
+        safeReturnEnabled: safeReturn,
+        asyncStart: true,
+        ...(blueprintWf
+          ? {
+              workflowBlueprint: {
+                id: blueprintWf.id,
+                name: blueprintWf.name,
+                steps: blueprintWf.steps.map((s) => ({ name: s.name, role: s.role })),
+              },
+            }
+          : {}),
+      });
+      setLastStartedTaskId(created.id);
+      setTitle('');
+      setDescription('');
+      setNotice(
+        hasInitialPrompt
+          ? `已启动总控沟通会话「${created.title}」（${created.id}），总控正在分析并准备方案`
+          : `已创建总控沟通会话「${created.title}」（${created.id}），可直接发送首条消息开始对齐方案`,
+      );
+      if (onWorkflowStarted) {
+        onWorkflowStarted(created.id, hasInitialPrompt ? autoJumpOnStart : true);
+      }
+      await refresh();
+    } catch (err) {
+      setError(formatUiError(err, '创建总控沟通会话失败'));
+    } finally {
+      setRunningWf(false);
+    }
   }
 
   async function handleSaveStepsAsNewTeam() {
@@ -782,6 +1688,10 @@ export function WorkflowPage({
         model: matchedStep.model,
         effort: matchedStep.effort || rb.effort || 'high',
         permissionLevel: matchedStep.permissionLevel || rb.permissionLevel,
+        fallbacks:
+          Array.isArray(matchedStep.fallbacks) && matchedStep.fallbacks.length > 0
+            ? matchedStep.fallbacks.map((f) => ({ ...f }))
+            : rb.fallbacks,
       };
     });
     setSavingAsTeam(true);
@@ -891,6 +1801,20 @@ export function WorkflowPage({
       setError(formatUiError(err, '终止工作流失败'));
     } finally {
       setCancellingRunId(null);
+    }
+  }
+
+  async function handleResumeRun(runId: string) {
+    setResumingRunId(runId);
+    setError(null);
+    try {
+      const res = await workflowsApi.resumeRun(runId, { autoSwitchEnabled: true });
+      setNotice(`已继续运行工作流 ${runId}（步骤 ${res.stepIndex + 1} · ${res.harness}/${res.model}）`);
+      await refresh();
+    } catch (err) {
+      setError(formatUiError(err, '继续运行工作流失败'));
+    } finally {
+      setResumingRunId(null);
     }
   }
 
@@ -1199,6 +2123,7 @@ export function WorkflowPage({
         ...(typeof s.loopBackToStep === 'number'
           ? { loopBackToStep: s.loopBackToStep, maxLoops: s.maxLoops ?? 3 }
           : {}),
+        ...(Array.isArray(s.fallbacks) && s.fallbacks.length > 0 ? { fallbacks: s.fallbacks } : {}),
       }));
 
       if (editingWfId) {
@@ -1246,7 +2171,9 @@ export function WorkflowPage({
   }
 
   const filteredRuns = useMemo(() => {
-    if (runFilter === 'active') return runs.filter((r) => r.status === 'running' || r.status === 'queued');
+    if (runFilter === 'active') {
+      return runs.filter((r) => r.status === 'running' || r.status === 'queued' || r.status === 'paused');
+    }
     if (runFilter === 'completed') return runs.filter((r) => r.status === 'completed');
     if (runFilter === 'ended_error') return runs.filter((r) => r.status === 'failed' || r.status === 'cancelled');
     return runs;
@@ -1258,9 +2185,9 @@ export function WorkflowPage({
       {/* Top Studio Header & 3-View Navigation */}
       <div className="cc-wf-topbar">
         <div className="cc-wf-heading">
-          <h1 className="cc-wf-title">多 Agent 确定性工作流</h1>
+          <h1 className="cc-wf-title">多 Agent 工作流与总控编排</h1>
           <p className="cc-wf-sub">
-            步骤卡直选模型与推理强度 · 共享 Worktree 审查修复闭环 · 宿主机与循环上限启动前预检
+            支持全自动按步流水线与 5 角色总控对话编排 · 步骤卡直选模型、推理阶梯与备选降级链 · 启动前额度预检
           </p>
         </div>
         <div className="cc-wf-top-actions">
@@ -1366,7 +2293,9 @@ export function WorkflowPage({
             return (
               <div key={r.id} className="cc-wf-active-strip-row">
                 <div className="cc-wf-active-strip-meta">
-                  <Badge tone="blue">{WORKFLOW_RUN_STATUS_LABELS[r.status] ?? r.status}</Badge>
+                  <Badge tone={r.status === 'paused' ? 'amber' : 'blue'}>
+                    {WORKFLOW_RUN_STATUS_LABELS[r.status] ?? r.status}
+                  </Badge>
                   <strong className="cc-wf-active-strip-title">{r.taskTitle || wfName}</strong>
                   <span className="cc-wf-active-strip-sub">
                     {wfName} · 步骤 {r.currentStepIndex + 1}
@@ -1375,6 +2304,19 @@ export function WorkflowPage({
                   </span>
                 </div>
                 <div className="cc-wf-active-strip-actions">
+                  {r.status === 'paused' && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      loading={resumingRunId === r.id}
+                      loadingLabel="恢复中…"
+                      onClick={() => void handleResumeRun(r.id)}
+                    >
+                      <PlayIcon size={11} />
+                      继续运行
+                    </Button>
+                  )}
                   <Button type="button" size="sm" variant="ghost" onClick={() => onOpenTask(r.taskId)}>
                     查看会话 →
                   </Button>
@@ -1432,8 +2374,426 @@ export function WorkflowPage({
       ) : activeView === 'launch' ? (
         /* ==================== VIEW 1: LAUNCH STUDIO ==================== */
         <div className="cc-wf-launch-stack">
-          {/* Layer 1: Scenario Pipeline Selector + Quick Team Preset */}
-          <Card
+          {/* Mode Switcher: Pipeline vs Interactive Orchestrator Chat */}
+          <div className="cc-wf-mode-switch" role="tablist" aria-label="选择多 Agent 协作模式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={launchMode === 'pipeline'}
+              className={`cc-wf-mode-card${launchMode === 'pipeline' ? ' active' : ''}`}
+              onClick={() => {
+                setLaunchMode('pipeline');
+                setFormError(null);
+              }}
+            >
+              <div className="cc-wf-mode-head">
+                <span className="cc-wf-mode-title">全自动按步流水线</span>
+                <Badge tone="purple">无人值守</Badge>
+              </div>
+              <span className="cc-wf-mode-desc">
+                一次性下达任务目标，按「规划 → 实现 → 独立盲审 → 修复」固定工序自动接力跑完
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={launchMode === 'orchestrator'}
+              className={`cc-wf-mode-card${launchMode === 'orchestrator' ? ' active' : ''}`}
+              onClick={() => {
+                setLaunchMode('orchestrator');
+                setFormError(null);
+              }}
+            >
+              <div className="cc-wf-mode-head">
+                <span className="cc-wf-mode-title">总控沟通会话（5 角色先聊再派单）</span>
+                <Badge tone="blue">对话统筹</Badge>
+              </div>
+              <span className="cc-wf-mode-desc">
+                生成「编排者」总控主会话，可留空直接进入对话框多轮沟通对齐方案，审批计划后再按 5 角色派单协同
+              </span>
+            </button>
+          </div>
+
+          {launchMode === 'orchestrator' ? (
+            <>
+              {/* Orchestrator Layer 1: Team Preset & Optional Workflow Blueprint */}
+              <Card
+                title="1. 选择 5 角色团队预设与参考工序"
+                subtitle="总控「编排者」将直接与你对话，并按下方 5 角色分工调用 submit_plan / dispatch 统筹派单。"
+                action={
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {isRolesDirty && (
+                      <>
+                        <Badge tone="amber">已微调分工</Badge>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="default"
+                          loading={savingTeam}
+                          loadingLabel="保存中…"
+                          onClick={() => void handleSaveTeamTemplate()}
+                        >
+                          保存回团队模板
+                        </Button>
+                      </>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        setLibrarySubtab('teams');
+                        setActiveView('library');
+                      }}
+                    >
+                      管理团队预设库 →
+                    </Button>
+                  </div>
+                }
+              >
+                <div className="cc-wf-context-grid">
+                  <div className="cc-field">
+                    <span className="cc-label">5 角色团队预设</span>
+                    <StudioSelect
+                      ariaLabel="选择总控团队预设"
+                      value={activeTeam?.id ?? ''}
+                      onChange={(val) => {
+                        const found = teamTemplates.find((t) => t.id === val);
+                        if (found) applyTeamSelection(found);
+                      }}
+                      options={teamTemplates.map((t) => ({
+                        value: t.id,
+                        label: `${t.name}${t.isDefault ? '（默认）' : ''}`,
+                      }))}
+                    />
+                  </div>
+                  <div className="cc-field">
+                    <span className="cc-label">参考流水线工序（选填）</span>
+                    <StudioSelect
+                      ariaLabel="选择参考流水线工序"
+                      value={orchestratorBlueprintWfId}
+                      onChange={setOrchestratorBlueprintWfId}
+                      options={[
+                        { value: '__none__', label: '不限定固定工序（由总控与你沟通后自由拆解）' },
+                        ...items.map((w) => ({
+                          value: w.id,
+                          label: `参考工序：${w.name} (${w.steps.length} 步)`,
+                        })),
+                      ]}
+                    />
+                  </div>
+                </div>
+              </Card>
+
+              {/* Orchestrator Layer 2: 5-Role Model & Fallback Assignment */}
+              <Card
+                title="2. 总控与 5 角色分工配置（所见即所用）"
+                subtitle="「编排者」即你将直接对话的总控主会话；其余角色供总控通过 MCP 按需派单，微调后启动时自动同步生效。"
+              >
+                <div className="cc-wf-team-grid">
+                  {rolesDraft
+                    .map((rb, origIdx) => ({ rb, origIdx }))
+                    .sort((a, b) => (a.rb.role === 'orchestrator' ? -1 : b.rb.role === 'orchestrator' ? 1 : a.origIdx - b.origIdx))
+                    .map(({ rb, origIdx }) => {
+                      const meta = ROLE_META[rb.role];
+                      const rIssue = roleIssues[origIdx];
+                      const rQuota = roleQuotaStates[origIdx];
+                      const isOrch = rb.role === 'orchestrator';
+                      return (
+                        <div
+                          key={rb.role}
+                          data-testid={`orchestrator-role-card-${rb.role}`}
+                          className={`cc-wf-role-card${
+                            rIssue?.severity === 'error'
+                              ? ' is-error'
+                              : rIssue?.severity === 'warn'
+                                ? ' is-warn'
+                                : ''
+                          }`}
+                        >
+                          <div className="cc-wf-role-card-head">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
+                              <span
+                                className={`cc-role-avatar ${meta.className}`}
+                                aria-label={meta.label}
+                                title={meta.label}
+                              >
+                                {meta.short}
+                              </span>
+                              <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{rb.label || meta.label}</strong>
+                              {isOrch && <Badge tone="blue">总控主会话</Badge>}
+                              {rQuota?.exhausted ? (
+                                <Badge tone="red">{rQuota.badgeText || '已耗尽'}</Badge>
+                              ) : rQuota?.warning ? (
+                                <Badge tone="amber">{rQuota.badgeText || '余量偏紧'}</Badge>
+                              ) : rQuota?.badgeText ? (
+                                <Badge tone="default">{rQuota.badgeText}</Badge>
+                              ) : null}
+                            </div>
+                            <div style={{ minWidth: 120 }}>
+                              <StudioSelect
+                                ariaLabel={`总控配置 ${rb.label || meta.label} 权限级别`}
+                                variant="inline"
+                                value={rb.permissionLevel}
+                                onChange={(v) => updateRoleField(origIdx, { permissionLevel: v as PermissionLevel })}
+                                options={WORKFLOW_PERMISSION_OPTIONS}
+                              />
+                            </div>
+                          </div>
+
+                          <ExecutorModelEffortPicker
+                            harness={rb.harness}
+                            channelId={rb.channelId ?? null}
+                            model={rb.model}
+                            effort={rb.effort}
+                            targetHost={targetHost}
+                            quotas={quotas}
+                            modelCatalogs={modelCatalogs}
+                            enabledChannels={enabledChannels}
+                            channelById={channelById}
+                            ariaPrefix={`总控角色 ${rb.label || meta.label} `}
+                            compact
+                            onChange={(patch) => updateRoleField(origIdx, patch)}
+                          />
+
+                          {rIssue && (
+                            <div
+                              className={`cc-wf-step-alert${rIssue.severity === 'error' ? ' is-error' : ''}`}
+                              role={rIssue.severity === 'error' ? 'alert' : 'status'}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 5 }}>
+                                <AlertCircleIcon size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                                <span>{rIssue.message}</span>
+                              </div>
+                              {(rIssue.fixable || rIssue.canEnableAutoSwitch) && (
+                                <div className="cc-wf-step-alert-actions">
+                                  {rIssue.kind === 'quota' && rIssue.recommendedFallback ? (
+                                    <button
+                                      type="button"
+                                      className="cc-mini-btn"
+                                      onClick={() => handleAutoFixRole(origIdx)}
+                                    >
+                                      {rIssue.severity === 'warn'
+                                        ? '直接改为该备选'
+                                        : `切换至备选 (${rIssue.recommendedFallback.label})`}
+                                    </button>
+                                  ) : rIssue.fixable ? (
+                                    <button
+                                      type="button"
+                                      className="cc-mini-btn"
+                                      onClick={() => handleAutoFixRole(origIdx)}
+                                    >
+                                      一键替换为可用 CLI
+                                    </button>
+                                  ) : null}
+                                  {rIssue.canEnableAutoSwitch && (
+                                    <button
+                                      type="button"
+                                      className="cc-mini-btn"
+                                      onClick={() => setAutoSwitch(true)}
+                                    >
+                                      开启自动切换
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <StepFallbackChainEditor
+                            primaryHarness={rb.harness}
+                            primaryChannelId={rb.channelId ?? null}
+                            primaryModel={rb.model}
+                            fallbacks={rb.fallbacks ?? []}
+                            targetHost={targetHost}
+                            quotas={quotas}
+                            modelCatalogs={modelCatalogs}
+                            enabledChannels={enabledChannels}
+                            channelById={channelById}
+                            ariaPrefix={`总控角色 ${rb.label || meta.label} `}
+                            onChange={(nextFallbacks) => updateRoleField(origIdx, { fallbacks: nextFallbacks })}
+                            onError={(msg) => setFormError(msg)}
+                          />
+                        </div>
+                      );
+                    })}
+                </div>
+              </Card>
+
+              {/* Orchestrator Layer 3: Target Project & Optional Initial Message */}
+              <Card title="3. 绑定项目与进入总控沟通会话">
+                <div style={{ display: 'grid', gap: 12 }}>
+                  <div className="cc-wf-context-grid">
+                    <div className="cc-field">
+                      <div className="cc-wf-label-row">
+                        <span className="cc-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <FolderIcon size={12} />
+                          <span>目标项目</span>
+                        </span>
+                        {onOpenAddProject && (
+                          <button
+                            type="button"
+                            className="cc-mini-btn"
+                            onClick={() => onOpenAddProject(targetHostId)}
+                          >
+                            <PlusIcon size={11} />
+                            <span>新建项目</span>
+                          </button>
+                        )}
+                      </div>
+                      <StudioSelect
+                        ariaLabel="选择目标项目"
+                        value={selectedProject?.id ?? ''}
+                        onChange={(pid) => {
+                          setProjectId(pid);
+                          setFormError(null);
+                        }}
+                        placeholder="暂无已登记项目（请先新建项目）"
+                        options={realProjects.map((p) => {
+                          const h = hostById.get(p.hostId);
+                          const statusSuffix = h ? ` · ${h.name} (${h.online ? '在线' : '离线'})` : '';
+                          return { value: p.id, label: `${p.name}${statusSuffix}` };
+                        })}
+                      />
+                    </div>
+
+                    <div className="cc-field">
+                      <span className="cc-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <GitForkIcon size={12} />
+                        <span>执行隔离模式</span>
+                      </span>
+                      <StudioSelect
+                        ariaLabel="选择执行隔离模式"
+                        value={isolationMode}
+                        onChange={(v) => {
+                          setIsolationTouched(true);
+                          setIsolationMode(v as 'worktree' | 'main_dir');
+                        }}
+                        options={[
+                          { value: 'worktree', label: 'Worktree 独立分支（推荐，不污染主目录）' },
+                          { value: 'main_dir', label: '当前目录原地执行（适合只读审查 / 非 Git 目录）' },
+                        ]}
+                      />
+                    </div>
+                  </div>
+
+                  {realProjects.length === 0 && (
+                    <Banner
+                      tone="amber"
+                      action={
+                        onOpenAddProject ? (
+                          <Button type="button" size="sm" variant="primary" onClick={() => onOpenAddProject(targetHostId)}>
+                            + 新建项目
+                          </Button>
+                        ) : undefined
+                      }
+                    >
+                      当前尚无已登记的真实项目目录，请先登记至少一个项目后再创建总控编排会话。
+                    </Banner>
+                  )}
+
+                  {hostOffline && targetHost && (
+                    <Banner tone="error">
+                      项目「{selectedProject?.name}」所属宿主机「{targetHost.name}」当前离线，请等待宿主机上线或切换在线宿主机上的项目。
+                    </Banner>
+                  )}
+
+                  <label className="cc-field">
+                    <span className="cc-label cc-wf-label-row">
+                      <span>首条沟通指令（选填 · 留空则直接进入空白总控会话开聊）</span>
+                      <span style={{ fontSize: 11, color: 'var(--quiet)' }}>⌘ / Ctrl + Enter 快捷进入</span>
+                    </span>
+                    <textarea
+                      ref={goalTextareaRef}
+                      className="cc-input"
+                      aria-label="总控会话首条指令"
+                      style={{ minHeight: 84, padding: 10, resize: 'vertical' }}
+                      value={description}
+                      onChange={(e) => {
+                        setDescription(e.target.value);
+                        if (formError) setFormError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !runningWf) {
+                          e.preventDefault();
+                          void handleLaunchOrchestratorSession();
+                        }
+                      }}
+                      placeholder="可直接留空点击下方按钮进入总控对话窗口边聊边定；也可先写下初步需求，进入会话后总控将立即开始分析并提交拆解计划…"
+                    />
+                  </label>
+
+                  <label className="cc-field">
+                    <span className="cc-label">会话标题（选填 · 留空将在发送首条消息时自动命名）</span>
+                    <input
+                      className="cc-input"
+                      aria-label="总控会话标题"
+                      value={title}
+                      onChange={(e) => {
+                        setTitle(e.target.value);
+                        if (formError) setFormError(null);
+                      }}
+                      placeholder="例如：支付模块架构升级总控"
+                    />
+                  </label>
+
+                  {formError && <FieldHint tone="error">{formError}</FieldHint>}
+
+                  <div className="cc-wf-launch-footer">
+                    <div className="cc-wf-policy-checks">
+                      <label className="cc-wf-check-label">
+                        <input type="checkbox" checked={autoSwitch} onChange={(e) => setAutoSwitch(e.target.checked)} />
+                        <span>限流/故障自动切换执行器</span>
+                      </label>
+                      <label className="cc-wf-check-label">
+                        <input type="checkbox" checked={safeReturn} onChange={(e) => setSafeReturn(e.target.checked)} />
+                        <span>额度恢复后安全点切回</span>
+                      </label>
+                      {description.trim().length > 0 && (
+                        <label className="cc-wf-check-label">
+                          <input
+                            type="checkbox"
+                            checked={autoJumpOnStart}
+                            onChange={(e) => setAutoJumpOnStart(e.target.checked)}
+                          />
+                          <span>启动后立即进入会话</span>
+                        </label>
+                      )}
+                    </div>
+
+                    <div className="cc-wf-launch-cta">
+                      {orchestratorIssue?.severity === 'error' && (
+                        <span className="cc-wf-blocker-hint">
+                          总控「编排者」当前不可用，请切换备选或开启自动切换
+                        </span>
+                      )}
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        loading={runningWf}
+                        loadingLabel="正在创建…"
+                        disabled={
+                          runningWf ||
+                          realProjects.length === 0 ||
+                          hostOffline ||
+                          orchestratorIssue?.severity === 'error'
+                        }
+                        onClick={() => void handleLaunchOrchestratorSession()}
+                      >
+                        <PlayIcon size={12} />
+                        {description.trim().length > 0 ? '启动总控沟通会话 →' : '创建并进入总控会话 →'}
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              </Card>
+            </>
+          ) : (
+            <>
+              {/* Layer 1: Scenario Pipeline Selector + Quick Team Preset */}
+              <Card
             title="1. 选择场景流水线与团队预设"
             subtitle={activeWf.description || '选择最契合当前研发任务的流水线，并在下方步骤卡中直接微调每一步模型。'}
             action={
@@ -1540,19 +2900,17 @@ export function WorkflowPage({
                     )}
                   </>
                 )}
-                {!stepsCustomized && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      setLibrarySubtab('teams');
-                      setActiveView('library');
-                    }}
-                  >
-                    管理 5 角色与降级链 →
-                  </Button>
-                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setLibrarySubtab('teams');
+                    setActiveView('library');
+                  }}
+                >
+                  管理 5 角色与降级链 →
+                </Button>
               </div>
             </div>
 
@@ -1585,11 +2943,12 @@ export function WorkflowPage({
           {/* Layer 2: Interactive Per-Step Model Selection Pipeline */}
           <Card
             title="2. 步骤模型编排（所见即所跑）"
-            subtitle="每一张步骤卡均可直接切换 CLI / 自定义渠道、实时模型与推理强度；点击「高级」可微调单步权限与 Prompt。"
+            subtitle="每一张步骤卡均可直接切换 CLI / 自定义渠道、实时模型、推理强度与备选降级链；点击「高级」可微调单步权限与 Prompt。"
           >
             <div className="cc-wf-steps-grid">
               {launchSteps.map((step, idx) => {
                 const issue = stepIssues[idx];
+                const qState = stepQuotaStates[idx];
                 const roleMeta = step.role ? ROLE_META[step.role as StandardRole] : null;
                 const effCh = step.channelId ? channelById.get(step.channelId) : null;
                 const isExpanded = expandedStepIdx === idx;
@@ -1597,7 +2956,13 @@ export function WorkflowPage({
                   <div
                     key={`${step.name}-${idx}`}
                     data-testid={`workflow-step-${idx}`}
-                    className={`cc-wf-step-editor-card${issue?.severity === 'error' ? ' is-error' : ''}`}
+                    className={`cc-wf-step-editor-card${
+                      issue?.severity === 'error'
+                        ? ' is-error'
+                        : issue?.severity === 'warn'
+                          ? ' is-warn'
+                          : ''
+                    }`}
                   >
                     <div className="cc-wf-step-card-top">
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
@@ -1623,6 +2988,13 @@ export function WorkflowPage({
                     <div className="cc-wf-step-badges">
                       <HarnessBadge kind={step.harness} />
                       {effCh && <Badge tone="purple">{effCh.name}</Badge>}
+                      {qState?.exhausted ? (
+                        <Badge tone="red">{qState.badgeText || '已耗尽'}</Badge>
+                      ) : qState?.warning ? (
+                        <Badge tone="amber">{qState.badgeText || '余量偏紧'}</Badge>
+                      ) : qState?.badgeText ? (
+                        <Badge tone="default">{qState.badgeText}</Badge>
+                      ) : null}
                       {roleMeta && <span className="cc-wf-role-chip">{roleMeta.label}</span>}
                       <span className="cc-wf-perm-chip">
                         {WORKFLOW_PERMISSION_LABELS[step.permissionLevel] ?? step.permissionLevel}
@@ -1635,6 +3007,7 @@ export function WorkflowPage({
                       model={step.model}
                       effort={step.effort}
                       targetHost={targetHost}
+                      quotas={quotas}
                       modelCatalogs={modelCatalogs}
                       enabledChannels={enabledChannels}
                       channelById={channelById}
@@ -1644,22 +3017,63 @@ export function WorkflowPage({
                     />
 
                     {issue && (
-                      <div className="cc-wf-step-alert" role="alert">
+                      <div
+                        className={`cc-wf-step-alert${issue.severity === 'error' ? ' is-error' : ''}`}
+                        role={issue.severity === 'error' ? 'alert' : 'status'}
+                      >
                         <div style={{ display: 'flex', alignItems: 'flex-start', gap: 5 }}>
                           <AlertCircleIcon size={13} style={{ flexShrink: 0, marginTop: 1 }} />
                           <span>{issue.message}</span>
                         </div>
-                        {issue.fixable && (
-                          <button
-                            type="button"
-                            className="cc-mini-btn"
-                            onClick={() => handleAutoFixStep(idx)}
-                          >
-                            一键替换为可用 CLI
-                          </button>
+                        {(issue.fixable || issue.canEnableAutoSwitch) && (
+                          <div className="cc-wf-step-alert-actions">
+                            {issue.kind === 'quota' && issue.recommendedFallback ? (
+                              <button
+                                type="button"
+                                className="cc-mini-btn"
+                                onClick={() => handleAutoFixStep(idx)}
+                              >
+                                {issue.severity === 'warn'
+                                  ? '直接改为该备选'
+                                  : `切换至备选 (${issue.recommendedFallback.label})`}
+                              </button>
+                            ) : issue.fixable ? (
+                              <button
+                                type="button"
+                                className="cc-mini-btn"
+                                onClick={() => handleAutoFixStep(idx)}
+                              >
+                                一键替换为可用 CLI
+                              </button>
+                            ) : null}
+                            {issue.canEnableAutoSwitch && (
+                              <button
+                                type="button"
+                                className="cc-mini-btn"
+                                onClick={() => setAutoSwitch(true)}
+                              >
+                                开启自动切换
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                     )}
+
+                    <StepFallbackChainEditor
+                      primaryHarness={step.harness}
+                      primaryChannelId={step.channelId ?? null}
+                      primaryModel={step.model}
+                      fallbacks={step.fallbacks ?? []}
+                      targetHost={targetHost}
+                      quotas={quotas}
+                      modelCatalogs={modelCatalogs}
+                      enabledChannels={enabledChannels}
+                      channelById={channelById}
+                      ariaPrefix={`步骤 ${idx + 1} ${step.name} `}
+                      onChange={(nextFallbacks) => updateLaunchStep(idx, { fallbacks: nextFallbacks })}
+                      onError={(msg) => setFormError(msg)}
+                    />
 
                     <div className="cc-wf-step-foot-note">
                       {step.outputArtifact
@@ -1858,7 +3272,7 @@ export function WorkflowPage({
                 <div className="cc-wf-launch-cta">
                   {blockingStepIssues.length > 0 && (
                     <span className="cc-wf-blocker-hint">
-                      有 {blockingStepIssues.length} 个步骤需要切换可用执行器/渠道
+                      有 {blockingStepIssues.length} 个步骤存在渠道不可用或额度耗尽，请切换备选或开启自动切换
                     </span>
                   )}
                   <Button
@@ -1877,6 +3291,8 @@ export function WorkflowPage({
               </div>
             </div>
           </Card>
+            </>
+          )}
         </div>
       ) : activeView === 'runs' ? (
         /* ==================== VIEW 2: EXECUTION HISTORY & LIVE MONITOR ==================== */
@@ -1888,7 +3304,7 @@ export function WorkflowPage({
               {(
                 [
                   ['all', `全部 (${runs.length})`],
-                  ['active', `运行中 (${activeRuns.length})`],
+                  ['active', `进行中/暂停 (${activeRuns.length})`],
                   ['completed', '已完成'],
                   ['ended_error', '失败/终止'],
                 ] as const
@@ -1926,7 +3342,7 @@ export function WorkflowPage({
                 const wfName = r.workflowName || items.find((w) => w.id === r.workflowId)?.name || '工作流';
                 const projName = r.projectId ? projects.find((p) => p.id === r.projectId)?.name : null;
                 const totalSteps = r.totalSteps || items.find((w) => w.id === r.workflowId)?.steps.length || 0;
-                const isActiveRun = r.status === 'running' || r.status === 'queued';
+                const isActiveRun = r.status === 'running' || r.status === 'queued' || r.status === 'paused';
                 const armed = cancelRunConfirm.armedKey === r.id;
                 const stepList = r.steps ?? [];
                 const statusTone =
@@ -1934,7 +3350,7 @@ export function WorkflowPage({
                     ? 'green'
                     : r.status === 'failed'
                       ? 'red'
-                      : r.status === 'cancelled'
+                      : r.status === 'cancelled' || r.status === 'paused'
                         ? 'amber'
                         : 'blue';
                 return (
@@ -1946,6 +3362,19 @@ export function WorkflowPage({
                         {projName && <Badge tone="default">{projName}</Badge>}
                       </div>
                       <div className="cc-wf-run-actions">
+                        {r.status === 'paused' && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="primary"
+                            loading={resumingRunId === r.id}
+                            loadingLabel="恢复中…"
+                            onClick={() => void handleResumeRun(r.id)}
+                          >
+                            <PlayIcon size={11} />
+                            继续运行
+                          </Button>
+                        )}
                         {isActiveRun && (
                           <Button
                             type="button"
@@ -2013,7 +3442,9 @@ export function WorkflowPage({
                                     ? 'PASS'
                                     : sr.verdict === 'MAX_LOOPS_REACHED'
                                       ? '达上限转复核'
-                                      : '打回修复'}
+                                      : sr.verdict === 'QUOTA_EXHAUSTED'
+                                        ? '额度耗尽已暂停'
+                                        : '打回修复'}
                                 </span>
                               )}
                             </span>
@@ -2172,7 +3603,13 @@ export function WorkflowPage({
                 <div className="cc-wf-team-grid">
                   {rolesDraft.map((rb, idx) => {
                     const meta = ROLE_META[rb.role];
-                    const roleIssue = getStepReadinessIssue(rb, targetHost, channelById);
+                    const roleIssue = getStepReadinessIssue(rb, targetHost, channelById, {
+                      quotas,
+                      autoSwitch: true,
+                      modelCatalogs,
+                      enabledChannels,
+                      rolesDraft,
+                    });
                     const fallbacks = rb.fallbacks ?? [];
                     return (
                       <div
@@ -2208,6 +3645,7 @@ export function WorkflowPage({
                           model={rb.model}
                           effort={rb.effort}
                           targetHost={targetHost}
+                          quotas={quotas}
                           modelCatalogs={modelCatalogs}
                           enabledChannels={enabledChannels}
                           channelById={channelById}
@@ -2274,6 +3712,7 @@ export function WorkflowPage({
                                 model={fallbackDraft.model}
                                 effort={fallbackDraft.effort}
                                 targetHost={targetHost}
+                                quotas={quotas}
                                 modelCatalogs={modelCatalogs}
                                 enabledChannels={enabledChannels}
                                 channelById={channelById}
@@ -2493,12 +3932,27 @@ export function WorkflowPage({
                                   model={s.model}
                                   effort={s.effort}
                                   targetHost={targetHost}
+                                  quotas={quotas}
                                   modelCatalogs={modelCatalogs}
                                   enabledChannels={enabledChannels}
                                   channelById={channelById}
                                   ariaPrefix={`模板步骤 ${idx + 1} `}
                                   compact
                                   onChange={(patch) => updateDraftStep(idx, patch)}
+                                />
+                                <StepFallbackChainEditor
+                                  primaryHarness={s.harness}
+                                  primaryChannelId={s.channelId ?? null}
+                                  primaryModel={s.model}
+                                  fallbacks={s.fallbacks ?? []}
+                                  targetHost={targetHost}
+                                  quotas={quotas}
+                                  modelCatalogs={modelCatalogs}
+                                  enabledChannels={enabledChannels}
+                                  channelById={channelById}
+                                  ariaPrefix={`模板步骤 ${idx + 1} `}
+                                  onChange={(nextFallbacks) => updateDraftStep(idx, { fallbacks: nextFallbacks })}
+                                  onError={(msg) => setError(msg)}
                                 />
                               </div>
                               <div className="cc-wf-builder-meta-grid">

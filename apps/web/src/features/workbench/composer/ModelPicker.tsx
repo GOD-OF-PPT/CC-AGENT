@@ -373,6 +373,8 @@ export function ModelPicker({
       return resolveChannelModels(
         browsedChannel,
         isCurrentContext ? effectiveModel : undefined,
+        modelCatalogs,
+        activeHost?.id,
       );
     }
     return resolveHarnessModels(
@@ -421,7 +423,7 @@ export function ModelPicker({
     }
     for (const ch of enabledChannels) {
       if (browsedTarget.kind === 'channel' && browsedTarget.channelId === ch.id) continue;
-      const cat = resolveChannelModels(ch);
+      const cat = resolveChannelModels(ch, undefined, modelCatalogs, activeHost?.id);
       const count = cat.models.filter(
         (m) =>
           m.id.toLowerCase().includes(q) ||

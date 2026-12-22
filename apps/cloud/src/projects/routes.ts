@@ -23,6 +23,7 @@ import type { ExternalSessionService } from '../external/routes.js';
 import type { HostHub } from '../hosts/hub.js';
 import {
   buildRawImageResponse,
+  inferHostUserHomeDir,
   resolveCliGeneratedMediaDirs,
   resolveCodexWorktreesDir,
   resolveWorkspaceFileTargets,
@@ -447,6 +448,12 @@ export function createProjectRoutes(
           resolveCodexWorktreesDir(hostRow?.clisJson, isWin),
           ...resolveCliGeneratedMediaDirs(hostRow?.clisJson, isWin),
         ],
+        userHomeDir: inferHostUserHomeDir(
+          hostRow?.clisJson,
+          [project.repoPath, hostRow?.cloneRoot],
+          isWin,
+        ),
+        allowSafeTempRoots: true,
         isWin,
       });
 
@@ -505,6 +512,12 @@ export function createProjectRoutes(
           resolveCodexWorktreesDir(hostRow?.clisJson, isWin),
           ...resolveCliGeneratedMediaDirs(hostRow?.clisJson, isWin),
         ],
+        userHomeDir: inferHostUserHomeDir(
+          hostRow?.clisJson,
+          [project.repoPath, hostRow?.cloneRoot],
+          isWin,
+        ),
+        allowSafeTempRoots: true,
         isWin,
       });
       const res = await readWorkspaceFileWithFallback({

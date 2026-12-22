@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -36,6 +37,73 @@ func applyProbeHeaders(req *http.Request, cmd protocol.ChannelProbeCommand) {
 			req.Header.Set(k, h.Value)
 		}
 	}
+}
+
+var (
+	reNonReasoningModel = regexp.MustCompile(`(?:^|/)(?:gpt-4o(?:$|[-.])|gpt-4\.1(?:$|[-.])|gpt-4-turbo|gpt-4(?:$|-(?:0|32k|preview|vision))|gpt-3\.5|claude-3(?:[-.]5|-(?:opus|sonnet|haiku))(?:$|[-.]))`)
+	reClaude5Model      = regexp.MustCompile(`(?:claude-(?:opus|sonnet)-5|claude-5|fable)`)
+	reClaude4Model      = regexp.MustCompile(`(?:claude-(?:opus|sonnet)-4|claude-4|claude-3[.-]7|(?:^|[-/])(?:opus|sonnet)(?:$|[-.]))`)
+	reGpt52PlusModel    = regexp.MustCompile(`(?:gpt-5\.[2-9]|gpt-5-[2-9]|gpt-6|codex)`)
+	reGpt50OSeriesModel = regexp.MustCompile(`(?:gpt-5(?:$|[.-][01]|-mini|-nano|-pro)|(?:^|/)o[134](?:$|-))`)
+	reProSuffix         = regexp.MustCompile(`(?:^|-)pro(?:$|-)`)
+	reGeminiProModel    = regexp.MustCompile(`(?:neon|carbon|hydrogen|helium|2[.-]5-pro|3(?:\.[01])?-pro)`)
+	reOpenWeightReason  = regexp.MustCompile(`(?:deepseek|qwen-?[34]|qwq|glm-(?:4\.[6-9]|5)|kimi-k[2-9]|minimax-m[23])`)
+	reAlwaysReasonModel = regexp.MustCompile(`(?:reasoner|-r1(?:$|-)|qwq)`)
+)
+
+func inferDiscoveredModelEfforts(modelID string, wire protocol.ChannelWireProtocol) ([]string, string) {
+	norm := strings.ToLower(strings.TrimSpace(modelID))
+	short := norm
+	if idx := strings.LastIndex(norm, "/"); idx >= 0 {
+		short = norm[idx+1:]
+	}
+
+	if reNonReasoningModel.MatchString(short) {
+		return []string{"none"}, "none"
+	}
+	if reClaude5Model.MatchString(short) {
+		return []string{"low", "medium", "high", "max"}, "high"
+	}
+	if strings.Contains(short, "haiku") {
+		return []string{"low", "medium", "high"}, "high"
+	}
+	if reClaude4Model.MatchString(short) {
+		return []string{"low", "medium", "high", "max"}, "high"
+	}
+	if reGpt52PlusModel.MatchString(short) {
+		if wire == protocol.ChannelWireProtocolOpenaiResponses {
+			return []string{"none", "low", "medium", "high", "xhigh"}, "high"
+		}
+		return []string{"low", "medium", "high", "xhigh"}, "high"
+	}
+	if reGpt50OSeriesModel.MatchString(short) {
+		if reProSuffix.MatchString(short) {
+			return []string{"medium", "high", "xhigh"}, "high"
+		}
+		return []string{"low", "medium", "high"}, "high"
+	}
+	if strings.Contains(short, "gemini") {
+		if strings.Contains(short, "flash-lite") || strings.Contains(short, "flash_lite") {
+			return []string{"off", "low", "medium", "high"}, "high"
+		}
+		if reGeminiProModel.MatchString(short) {
+			return []string{"low", "medium", "high", "xhigh"}, "high"
+		}
+		return []string{"low", "medium", "high"}, "high"
+	}
+	if reOpenWeightReason.MatchString(short) {
+		if reAlwaysReasonModel.MatchString(short) {
+			return []string{"low", "medium", "high"}, "high"
+		}
+		return []string{"off", "low", "medium", "high"}, "high"
+	}
+	if wire == protocol.ChannelWireProtocolAnthropicMessages {
+		return []string{"low", "medium", "high", "max"}, "high"
+	}
+	if wire == protocol.ChannelWireProtocolOpenaiResponses {
+		return []string{"low", "medium", "high", "xhigh"}, "high"
+	}
+	return []string{"low", "medium", "high"}, "high"
 }
 
 func parseModelsListResponse(raw []byte, wire protocol.ChannelWireProtocol) []protocol.ModelCatalogEntry {
@@ -97,13 +165,14 @@ func parseModelsListResponse(raw []byte, wire protocol.ChannelWireProtocol) []pr
 			disp = id
 		}
 		desc, _ := item["description"].(string)
+		efforts, defEffort := inferDiscoveredModelEfforts(id, wire)
 		out = append(out, protocol.ModelCatalogEntry{
 			ID:                 id,
 			DisplayName:        disp,
 			Provider:           provider,
 			Description:        desc,
-			Efforts:            []string{"low", "medium", "high"},
-			DefaultEffort:      "high",
+			Efforts:            efforts,
+			DefaultEffort:      defEffort,
 			SupportsImageInput: true,
 		})
 	}

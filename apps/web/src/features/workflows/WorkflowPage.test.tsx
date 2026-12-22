@@ -3,13 +3,17 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  tasksApi,
   teamsApi,
   workflowsApi,
   type HostItem,
   type ModelChannelItem,
   type ProjectItem,
+  type QuotaStateItem,
   type StoredHarnessCatalogItem,
+  type TaskItem,
 } from '../../lib/api';
+import { inferModelEffortLadder, resolveChannelModels } from '../../lib/modelCatalog';
 import { WorkflowPage } from './WorkflowPage';
 
 const NOW_ISO = '2026-12-22T03:00:00.000Z';
@@ -546,6 +550,545 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
         steps: expect.any(Array),
       }),
     );
+
+    act(() => root.unmount());
+  });
+
+  it('resolves model-specific reasoning ladders (upgrading legacy 3-tier custom channels) and disables effort picker for non-reasoning models', async () => {
+    expect(inferModelEffortLadder('claude-opus-4-6', 'claude').efforts).toEqual([
+      'low',
+      'medium',
+      'high',
+      'max',
+    ]);
+    expect(inferModelEffortLadder('gpt-5.4', 'codex', 'openai_responses').efforts).toEqual([
+      'none',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+    expect(inferModelEffortLadder('claude-opus-5-5', 'droid').efforts).toEqual([
+      'off',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    expect(inferModelEffortLadder('gpt-4o', 'codex').efforts).toEqual(['none']);
+
+    const legacyChannel: ModelChannelItem = {
+      ...MOCK_CHANNEL,
+      id: 'ch_legacy_3tier',
+      slug: 'legacy-3tier',
+      name: 'Legacy Gateway',
+      carrierHarness: 'claude',
+      models: [
+        { id: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['low', 'medium', 'high'], defaultEffort: 'high', isDefault: true },
+        { id: 'gpt-4o', displayName: 'GPT-4o', efforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+      ],
+    };
+    const resolved = resolveChannelModels(legacyChannel, undefined, MOCK_CATALOGS, MOCK_HOST.id);
+    expect(resolved.effortsForModel('claude-opus-4-6')).toEqual(['low', 'medium', 'high', 'max']);
+    expect(resolved.effortsForModel('gpt-4o')).toEqual(['none']);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <WorkflowPage
+          projects={[MOCK_PROJECT]}
+          hosts={[MOCK_HOST]}
+          modelCatalogs={MOCK_CATALOGS}
+          modelChannels={[MOCK_CHANNEL, legacyChannel]}
+          onOpenTask={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Switch Step 1 source to Legacy Gateway -> default claude-opus-4-6 should offer 推理 · Max
+    const srcTrigger = container.querySelector('button[aria-label="步骤 1 规划 执行器或渠道"]') as HTMLButtonElement;
+    await act(async () => {
+      srcTrigger.click();
+    });
+    const legacyOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('Legacy Gateway'),
+    ) as HTMLElement;
+    expect(legacyOpt).toBeTruthy();
+    await act(async () => {
+      legacyOpt.click();
+    });
+
+    const effortTrigger = container.querySelector('button[aria-label="步骤 1 规划 推理强度"]') as HTMLButtonElement;
+    expect(effortTrigger.disabled).toBe(false);
+    await act(async () => {
+      effortTrigger.click();
+    });
+    const effortLabels = Array.from(document.body.querySelectorAll('[role="option"]')).map((el) => el.textContent);
+    expect(effortLabels).toContain('推理 · Max');
+    await act(async () => {
+      effortTrigger.click();
+    });
+
+    // Switch Step 1 model to gpt-4o -> effort picker disables with 不支持推理调节
+    const modelTrigger = container.querySelector('button[aria-label="步骤 1 规划 模型"]') as HTMLButtonElement;
+    await act(async () => {
+      modelTrigger.click();
+    });
+    const gpt4oOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.toLowerCase().includes('gpt-4o'),
+    ) as HTMLElement;
+    expect(gpt4oOpt).toBeTruthy();
+    await act(async () => {
+      gpt4oOpt.click();
+    });
+
+    expect(effortTrigger.disabled).toBe(true);
+    expect(effortTrigger.textContent).toContain('不支持推理调节');
+
+    act(() => root.unmount());
+  });
+
+  it('surfaces selection-time quota exhaustion failover preview vs blocking guard with 1-click switch, and resumes paused runs', async () => {
+    const mockQuotas: QuotaStateItem[] = [
+      {
+        id: 'quo_ch_deepseek',
+        hostId: 'hst_win',
+        harness: 'claude',
+        modelKey: 'channel:ch_deepseek',
+        usedPercent: 100,
+        status: 'exhausted',
+        resetAt: null,
+        source: 'passive_event',
+        detail: {},
+        updatedAt: NOW_ISO,
+      },
+      {
+        id: 'quo_codex_ok',
+        hostId: 'hst_win',
+        harness: 'codex',
+        modelKey: 'codex-account',
+        usedPercent: 20,
+        status: 'normal',
+        resetAt: null,
+        source: 'cli_rpc',
+        detail: {},
+        updatedAt: NOW_ISO,
+      },
+    ];
+    vi.spyOn(workflowsApi, 'listRuns').mockResolvedValue({
+      items: [
+        {
+          id: 'wfr_paused_1',
+          workflowId: 'wf_builtin_pirf',
+          workflowName: '规划 → 实现 → 审查 → 修复（循环）',
+          taskId: 't-paused-1',
+          taskTitle: '因额度暂停的任务',
+          projectId: 'prj_1',
+          status: 'paused',
+          currentStepIndex: 1,
+          totalSteps: 4,
+          loopCount: 0,
+          autoSwitchEnabled: false,
+          startedAt: NOW_ISO,
+          endedAt: null,
+          steps: [
+            {
+              id: 'sr_1',
+              stepIndex: 1,
+              stepName: '实现',
+              harness: 'claude',
+              channelId: 'ch_deepseek',
+              role: 'implementer',
+              model: 'deepseek-reasoner',
+              status: 'paused',
+              iteration: 1,
+              verdict: 'QUOTA_EXHAUSTED',
+              outputArtifactPath: null,
+              startedAt: NOW_ISO,
+              endedAt: NOW_ISO,
+            },
+          ],
+        },
+      ],
+    });
+    const resumeSpy = vi.spyOn(workflowsApi, 'resumeRun').mockResolvedValue({
+      ok: true,
+      id: 'wfr_paused_1',
+      status: 'running',
+      stepIndex: 1,
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-5.4',
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <WorkflowPage
+          projects={[MOCK_PROJECT]}
+          hosts={[MOCK_HOST]}
+          quotas={mockQuotas}
+          modelCatalogs={MOCK_CATALOGS}
+          modelChannels={[MOCK_CHANNEL]}
+          onOpenTask={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Paused run appears in live strip with 已暂停（额度耗尽） badge & 继续运行 button
+    expect(container.textContent).toContain('已暂停（额度耗尽）');
+    const resumeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('继续运行'),
+    ) as HTMLButtonElement;
+    expect(resumeBtn).toBeTruthy();
+    await act(async () => {
+      resumeBtn.click();
+      await Promise.resolve();
+    });
+    expect(resumeSpy).toHaveBeenCalledWith('wfr_paused_1', { autoSwitchEnabled: true });
+
+    // 2. With autoSwitch ON (default), Step 2 (ch_deepseek exhausted) shows non-blocking failover preview
+    const implStep = container.querySelector('[data-testid="workflow-step-1"]')!;
+    expect(implStep.textContent).toContain('执行到该步将自动降级至');
+    const runBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('运行此工作流'),
+    ) as HTMLButtonElement;
+    expect(runBtn.disabled).toBe(false);
+
+    // 3. Turn autoSwitch OFF -> Step 2 becomes blocking error & Run button disables
+    const autoSwitchCheckbox = Array.from(container.querySelectorAll('label.cc-wf-check-label')).find((l) =>
+      l.textContent?.includes('限流/故障自动切换执行器'),
+    )?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(autoSwitchCheckbox).toBeTruthy();
+    await act(async () => {
+      autoSwitchCheckbox.click();
+    });
+    expect(implStep.textContent).toContain('未开启自动切换');
+    expect(runBtn.disabled).toBe(true);
+
+    // 4. Click 1-click 切换至备选 on Step 2 -> switches away from exhausted channel & unblocks launch
+    const switchBtn = Array.from(implStep.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('切换至备选'),
+    ) as HTMLButtonElement;
+    expect(switchBtn).toBeTruthy();
+    await act(async () => {
+      switchBtn.click();
+    });
+    expect(implStep.textContent).not.toContain('未开启自动切换');
+
+    // Step 4 (修复) also used ch_deepseek -> switch it too so launch button unblocks completely
+    const fixStep = container.querySelector('[data-testid="workflow-step-3"]')!;
+    const fixSwitchBtn = Array.from(fixStep.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('切换至备选'),
+    ) as HTMLButtonElement;
+    if (fixSwitchBtn) {
+      await act(async () => {
+        fixSwitchBtn.click();
+      });
+    }
+    expect(runBtn.disabled).toBe(false);
+
+    act(() => root.unmount());
+  });
+
+  it('allows adding per-step fallback models directly on Launch step cards, prioritizes them in quota failover preview, and sends fallbacks in stepsOverride', async () => {
+    const runSpy = vi.spyOn(workflowsApi, 'run').mockResolvedValue({
+      runId: 'wfr_step_fb',
+      taskId: 't-step-fb',
+      workflowId: 'wf_builtin_pirf',
+      status: 'running',
+    });
+    const mockQuotas: QuotaStateItem[] = [
+      {
+        id: 'quo_claude_exh',
+        hostId: 'hst_win',
+        harness: 'claude',
+        modelKey: 'claude-account',
+        usedPercent: 100,
+        status: 'exhausted',
+        resetAt: null,
+        source: 'cli_rpc',
+        detail: {},
+        updatedAt: NOW_ISO,
+      },
+      {
+        id: 'quo_codex_ok',
+        hostId: 'hst_win',
+        harness: 'codex',
+        modelKey: 'codex-account',
+        usedPercent: 15,
+        status: 'normal',
+        resetAt: null,
+        source: 'cli_rpc',
+        detail: {},
+        updatedAt: NOW_ISO,
+      },
+    ];
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <WorkflowPage
+          projects={[MOCK_PROJECT]}
+          hosts={[MOCK_HOST]}
+          quotas={mockQuotas}
+          modelCatalogs={MOCK_CATALOGS}
+          modelChannels={[MOCK_CHANNEL]}
+          onOpenTask={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const step0 = container.querySelector('[data-testid="workflow-step-0"]')!;
+    // Open inline fallback adder directly on Step 1 card (without leaving Launch tab)
+    const addStepFbBtn = step0.querySelector('button[aria-label="步骤 1 规划 添加备选模型"]') as HTMLButtonElement;
+    expect(addStepFbBtn).toBeTruthy();
+    await act(async () => {
+      addStepFbBtn.click();
+    });
+
+    // Pick custom channel DeepSeek 中转 as Step 1's explicit fallback
+    const fbSourceTrigger = step0.querySelector('button[aria-label="步骤 1 规划 新增备选 执行器或渠道"]') as HTMLButtonElement;
+    expect(fbSourceTrigger).toBeTruthy();
+    await act(async () => {
+      fbSourceTrigger.click();
+    });
+    const dsOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('DeepSeek 中转'),
+    ) as HTMLElement;
+    expect(dsOpt).toBeTruthy();
+    await act(async () => {
+      dsOpt.click();
+    });
+
+    const commitStepFbBtn = Array.from(step0.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('添加到此步备选'),
+    ) as HTMLButtonElement;
+    expect(commitStepFbBtn).toBeTruthy();
+    await act(async () => {
+      commitStepFbBtn.click();
+    });
+
+    // Step 1 card displays #1 DeepSeek 中转 / deepseek-reasoner and failover preview prioritizes it over Codex!
+    expect(step0.textContent).toContain('#1 DeepSeek 中转 / deepseek-reasoner');
+    expect(step0.textContent).toContain('执行到该步将自动降级至：DeepSeek 中转 / deepseek-reasoner');
+
+    // Preset bar keeps 管理 5 角色与降级链 → accessible even after customizing steps
+    expect(container.textContent).toContain('管理 5 角色与降级链');
+
+    const goalTextarea = container.querySelector('textarea[aria-label="工作流任务目标"]') as HTMLTextAreaElement;
+    await act(async () => {
+      setTextareaValue(goalTextarea, '验证单步内联备选模型透传');
+    });
+    const runBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('运行此工作流'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      runBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(runSpy).toHaveBeenCalledWith(
+      'wf_builtin_pirf',
+      expect.objectContaining({
+        stepsOverride: expect.arrayContaining([
+          expect.objectContaining({
+            name: '规划',
+            fallbacks: [
+              expect.objectContaining({
+                harness: 'claude',
+                channelId: 'ch_deepseek',
+                model: 'deepseek-reasoner',
+              }),
+            ],
+          }),
+        ]),
+      }),
+    );
+
+    act(() => root.unmount());
+  });
+
+  it('supports interactive Team Orchestrator mode: blocks exhausted orchestrator when autoSwitch is OFF, allows blank-prompt launch with workflowBlueprint, and jumps into chat', async () => {
+    const createTaskSpy = vi.spyOn(tasksApi, 'create').mockResolvedValue({
+      id: 't-orch-1',
+      projectId: 'prj_1',
+      hostId: 'hst_win',
+      title: '总控编排会话',
+      description: '',
+      status: 'running',
+      mode: 'worktree',
+      branchName: 'cc/orch-1',
+      worktreePath: 'E:/wt/t-orch-1',
+      baseBranch: 'main',
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-5.4',
+      effort: 'high',
+      permissionLevel: 'auto_in_worktree',
+      queueOrder: 0,
+      queuedOffline: false,
+      source: 'manual',
+      prUrl: null,
+      prNumber: null,
+      autoSwitchEnabled: false,
+      safeReturnEnabled: true,
+      watchdogEnabled: false,
+      originalHarness: null,
+      originalChannelId: null,
+      originalModel: null,
+      parentTaskId: null,
+      role: 'orchestrator',
+      teamTemplateId: 'tpl_default_coding_team',
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+    } as TaskItem);
+    const updateTeamSpy = vi.spyOn(teamsApi, 'update').mockResolvedValue({
+      id: 'tpl_default_coding_team',
+      slug: 'default-coding-team',
+      name: '默认编码团队',
+      description: '5 角色模板',
+      isDefault: true,
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+      roles: [],
+    });
+    const onWorkflowStarted = vi.fn();
+
+    const mockQuotas: QuotaStateItem[] = [
+      {
+        id: 'quo_orch_claude_exh',
+        hostId: 'hst_win',
+        harness: 'claude',
+        modelKey: 'claude-account',
+        usedPercent: 100,
+        status: 'exhausted',
+        resetAt: null,
+        source: 'cli_rpc',
+        detail: {},
+        updatedAt: NOW_ISO,
+      },
+      {
+        id: 'quo_orch_codex_ok',
+        hostId: 'hst_win',
+        harness: 'codex',
+        modelKey: 'codex-account',
+        usedPercent: 10,
+        status: 'normal',
+        resetAt: null,
+        source: 'cli_rpc',
+        detail: {},
+        updatedAt: NOW_ISO,
+      },
+    ];
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <WorkflowPage
+          projects={[MOCK_PROJECT]}
+          hosts={[MOCK_HOST]}
+          quotas={mockQuotas}
+          modelCatalogs={MOCK_CATALOGS}
+          modelChannels={[MOCK_CHANNEL]}
+          onWorkflowStarted={onWorkflowStarted}
+          onOpenTask={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Switch Launch Studio to interactive Team Orchestrator mode
+    const orchModeTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('总控沟通会话'),
+    ) as HTMLButtonElement;
+    expect(orchModeTab).toBeTruthy();
+    await act(async () => {
+      orchModeTab.click();
+    });
+
+    // Turn autoSwitch OFF -> exhausted orchestrator (claude/opus) blocks launch until fixed
+    const autoSwitchCb = Array.from(container.querySelectorAll('label.cc-wf-check-label')).find((l) =>
+      l.textContent?.includes('限流/故障自动切换执行器'),
+    )?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    await act(async () => {
+      autoSwitchCb.click();
+    });
+    const launchBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('创建并进入总控会话'),
+    ) as HTMLButtonElement;
+    expect(launchBtn).toBeTruthy();
+    expect(launchBtn.disabled).toBe(true);
+
+    // Click 1-click 切换至备选 on orchestrator card -> switches to healthy Codex & enables blank launch
+    const orchCard = container.querySelector('[data-testid="orchestrator-role-card-orchestrator"]')!;
+    const fixOrchBtn = Array.from(orchCard.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('切换至备选'),
+    ) as HTMLButtonElement;
+    expect(fixOrchBtn).toBeTruthy();
+    await act(async () => {
+      fixOrchBtn.click();
+    });
+    expect(launchBtn.disabled).toBe(false);
+
+    // Select optional workflow blueprint
+    const bpTrigger = container.querySelector('button[aria-label="选择参考流水线工序"]') as HTMLButtonElement;
+    await act(async () => {
+      bpTrigger.click();
+    });
+    const pirfBpOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('规划 → 实现 → 审查 → 修复'),
+    ) as HTMLElement;
+    expect(pirfBpOpt).toBeTruthy();
+    await act(async () => {
+      pirfBpOpt.click();
+    });
+
+    // Click 创建并进入总控会话 with empty description -> saves tweaked team, creates task, and jumps straight into chat
+    await act(async () => {
+      launchBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(updateTeamSpy).toHaveBeenCalled();
+    expect(createTaskSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: 'prj_1',
+        title: '总控编排会话',
+        description: '',
+        role: 'orchestrator',
+        teamTemplateId: 'tpl_default_coding_team',
+        harness: 'codex',
+        model: 'gpt-5.4',
+        workflowBlueprint: expect.objectContaining({
+          id: 'wf_builtin_pirf',
+          name: expect.stringContaining('规划 → 实现'),
+        }),
+      }),
+    );
+    expect(onWorkflowStarted).toHaveBeenCalledWith('t-orch-1', true);
 
     act(() => root.unmount());
   });

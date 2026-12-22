@@ -13,6 +13,7 @@ export const EMERGENCY_BASELINES: Record<HarnessKind, { model: string; effort: s
 export const EFFORT_LABELS: Record<string, string> = {
   none: '推理 · 关闭',
   off: '推理 · 关闭',
+  minimal: '推理 · 极低',
   low: '推理 · 低',
   medium: '推理 · 中',
   high: '推理 · 高',
@@ -20,6 +21,189 @@ export const EFFORT_LABELS: Record<string, string> = {
   max: '推理 · Max',
   ultra: '推理 · Ultra',
 };
+
+function stripModelOrgPrefix(modelId: string): string {
+  const norm = modelId.trim().toLowerCase();
+  const slashIdx = norm.lastIndexOf('/');
+  return slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm;
+}
+
+export function isLegacyGenericThreeTierEfforts(efforts?: readonly string[] | null): boolean {
+  if (!Array.isArray(efforts) || efforts.length !== 3) return false;
+  return (
+    efforts[0]?.trim().toLowerCase() === 'low' &&
+    efforts[1]?.trim().toLowerCase() === 'medium' &&
+    efforts[2]?.trim().toLowerCase() === 'high'
+  );
+}
+
+function pickPreferredEffort(efforts: string[], preferred = 'high'): string {
+  if (efforts.length === 0) return preferred;
+  if (efforts.includes(preferred)) return preferred;
+  if (efforts.includes('high')) return 'high';
+  if (efforts.includes('medium')) return 'medium';
+  return efforts[efforts.length - 1] ?? preferred;
+}
+
+function matchCatalogEntryById(
+  models: ModelCatalogEntry[],
+  modelId: string,
+  harness?: HarnessKind | null,
+): ModelCatalogEntry | undefined {
+  const norm = modelId.trim().toLowerCase();
+  if (!norm) return undefined;
+  const exact = models.find((m) => m.id.trim().toLowerCase() === norm);
+  if (exact) return exact;
+
+  const short = stripModelOrgPrefix(norm);
+  const byShort = models.find((m) => stripModelOrgPrefix(m.id) === short);
+  if (byShort) return byShort;
+
+  if (harness === 'claude' && (norm === 'opus' || norm === 'sonnet' || norm === 'haiku')) {
+    return models.find((m) => m.id.toLowerCase().includes(norm));
+  }
+  return undefined;
+}
+
+export function inferModelEffortLadder(
+  modelId: string,
+  carrierHarness?: HarnessKind | null,
+  wireProtocol?: string | null,
+  liveCatalogs?: StoredHarnessCatalogItem[],
+  hostId?: string | null,
+): { efforts: string[]; defaultEffort: string } {
+  const norm = (modelId ?? '').trim().toLowerCase();
+  const short = stripModelOrgPrefix(norm);
+
+  // 1. Live host catalog match takes precedence whenever non-generic efforts exist
+  if (norm && liveCatalogs && liveCatalogs.length > 0) {
+    const orderedCatalogs: StoredHarnessCatalogItem[] = [];
+    const seenCat = new Set<StoredHarnessCatalogItem>();
+    const pushCat = (c: StoredHarnessCatalogItem | undefined) => {
+      if (c && !seenCat.has(c)) {
+        seenCat.add(c);
+        orderedCatalogs.push(c);
+      }
+    };
+    if (hostId && carrierHarness) {
+      pushCat(liveCatalogs.find((c) => c.hostId === hostId && c.harness === carrierHarness));
+    }
+    if (carrierHarness) {
+      for (const c of liveCatalogs) {
+        if (c.harness === carrierHarness) pushCat(c);
+      }
+    }
+    if (hostId) {
+      for (const c of liveCatalogs) {
+        if (c.hostId === hostId) pushCat(c);
+      }
+    }
+    for (const c of liveCatalogs) pushCat(c);
+
+    for (const cat of orderedCatalogs) {
+      const hit = matchCatalogEntryById(cat.models ?? [], norm, cat.harness);
+      if (hit?.efforts && hit.efforts.length > 0 && !isLegacyGenericThreeTierEfforts(hit.efforts)) {
+        return {
+          efforts: [...hit.efforts],
+          defaultEffort: pickPreferredEffort(hit.efforts, hit.defaultEffort || 'high'),
+        };
+      }
+    }
+  }
+
+  // 2. Non-reasoning legacy families (GPT-4o / 4.1 / 4-turbo / 3.5, Claude 3.0 & 3.5)
+  if (
+    /(?:^|\/)(?:gpt-4o(?:$|[-.])|gpt-4\.1(?:$|[-.])|gpt-4-turbo|gpt-4(?:$|-(?:0|32k|preview|vision))|gpt-3\.5|claude-3(?:[-.]5|-(?:opus|sonnet|haiku))(?:$|[-.]))/.test(
+      short,
+    )
+  ) {
+    return { efforts: ['none'], defaultEffort: 'none' };
+  }
+
+  // 3. dsh CLI carrier ladder
+  if (carrierHarness === 'dsh') {
+    return { efforts: ['low', 'high', 'max'], defaultEffort: 'high' };
+  }
+
+  // 4. Claude 5.x / Fable
+  if (/(?:claude-(?:opus|sonnet)-5|claude-5|fable)/.test(short)) {
+    const efforts =
+      carrierHarness === 'droid'
+        ? ['off', 'low', 'medium', 'high', 'xhigh', 'max']
+        : carrierHarness === 'codex'
+          ? ['low', 'medium', 'high', 'xhigh']
+          : ['low', 'medium', 'high', 'max'];
+    return { efforts, defaultEffort: 'high' };
+  }
+
+  // 5. Claude Haiku
+  if (short.includes('haiku')) {
+    const efforts =
+      carrierHarness === 'droid' ? ['off', 'low', 'medium', 'high'] : ['low', 'medium', 'high'];
+    return { efforts, defaultEffort: 'high' };
+  }
+
+  // 6. Claude 4.x / Opus / Sonnet / Claude 3.7
+  if (/(?:claude-(?:opus|sonnet)-4|claude-4|claude-3[.-]7|(?:^|[-/])(?:opus|sonnet)(?:$|[-.]))/.test(short)) {
+    const efforts =
+      carrierHarness === 'droid'
+        ? ['off', 'low', 'medium', 'high', 'max']
+        : carrierHarness === 'codex'
+          ? ['low', 'medium', 'high', 'xhigh']
+          : ['low', 'medium', 'high', 'max'];
+    return { efforts, defaultEffort: 'high' };
+  }
+
+  // 7. GPT-5.2+ / 5.3 / 5.4 / 6.x / Codex
+  if (/(?:gpt-5\.[2-9]|gpt-5-[2-9]|gpt-6|codex)/.test(short)) {
+    const efforts =
+      carrierHarness === 'droid'
+        ? ['off', 'low', 'medium', 'high', 'xhigh']
+        : carrierHarness === 'codex' || wireProtocol === 'openai_responses'
+          ? ['none', 'low', 'medium', 'high', 'xhigh']
+          : ['low', 'medium', 'high', 'xhigh'];
+    return { efforts, defaultEffort: 'high' };
+  }
+
+  // 8. GPT-5.0 / 5.1 / o1 / o3 / o4
+  if (/(?:gpt-5(?:$|[.-][01]|-mini|-nano|-pro)|(?:^|\/)o[134](?:$|-))/.test(short)) {
+    if (/(?:^|-)pro(?:$|-)/.test(short)) {
+      return { efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'high' };
+    }
+    return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high' };
+  }
+
+  // 9. Gemini
+  if (short.includes('gemini')) {
+    if (short.includes('flash-lite') || short.includes('flash_lite')) {
+      return { efforts: ['off', 'low', 'medium', 'high'], defaultEffort: 'high' };
+    }
+    if (/(?:neon|carbon|hydrogen|helium|2[.-]5-pro|3(?:\.[01])?-pro)/.test(short)) {
+      const efforts =
+        carrierHarness === 'droid'
+          ? ['low', 'medium', 'high']
+          : ['low', 'medium', 'high', 'xhigh'];
+      return { efforts, defaultEffort: 'high' };
+    }
+    return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high' };
+  }
+
+  // 10. DeepSeek / Qwen3-4 / QwQ / GLM-4.6+ / GLM-5 / Kimi-K2+ / MiniMax-M2-3
+  if (/(?:deepseek|qwen-?[34]|qwq|glm-(?:4\.[6-9]|5)|kimi-k[2-9]|minimax-m[23])/.test(short)) {
+    const alwaysReasoning = /(?:reasoner|-r1(?:$|-)|qwq)/.test(short) || carrierHarness === 'claude';
+    const efforts = alwaysReasoning ? ['low', 'medium', 'high'] : ['off', 'low', 'medium', 'high'];
+    return { efforts, defaultEffort: 'high' };
+  }
+
+  // 11. Unknown fallback by carrier CLI
+  if (carrierHarness === 'claude') {
+    return { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high' };
+  }
+  if (carrierHarness === 'codex') {
+    return { efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' };
+  }
+  return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high' };
+}
 
 export const TOOL_CATEGORY_META: Record<string, { label: string; icon: string }> = {
   command: { label: '命令', icon: '' },
@@ -60,21 +244,23 @@ export function resolveHarnessModels(
   const source = fallbackAny?.source ?? 'pending';
 
   if (rawModels.length === 0 && installed && baseline.model) {
+    const inferred = inferModelEffortLadder(baseline.model, harness, undefined, catalogs, hostId);
     rawModels.push({
       id: baseline.model,
       displayName: `${baseline.model} (待拉取)`,
-      efforts: ['low', 'medium', 'high', 'xhigh'],
-      defaultEffort: baseline.effort,
+      efforts: inferred.efforts,
+      defaultEffort: pickPreferredEffort(inferred.efforts, baseline.effort || inferred.defaultEffort),
       isDefault: true,
     });
   }
 
   if (currentModel && currentModel.trim() && !rawModels.some((m) => m.id === currentModel)) {
+    const inferred = inferModelEffortLadder(currentModel, harness, undefined, catalogs, hostId);
     rawModels.unshift({
       id: currentModel,
       displayName: currentModel,
-      efforts: ['low', 'medium', 'high', 'xhigh'],
-      defaultEffort: baseline.effort,
+      efforts: inferred.efforts,
+      defaultEffort: pickPreferredEffort(inferred.efforts, baseline.effort || inferred.defaultEffort),
     });
   }
 
@@ -90,11 +276,11 @@ export function resolveHarnessModels(
     baseline.effort;
 
   const effortsForModel = (modelId: string): string[] => {
-    const hit = rawModels.find((m) => m.id === modelId);
+    const hit = matchCatalogEntryById(rawModels, modelId, harness);
     if (hit?.efforts && hit.efforts.length > 0) {
       return hit.efforts;
     }
-    return ['low', 'medium', 'high', 'xhigh'];
+    return inferModelEffortLadder(modelId, harness, undefined, catalogs, hostId).efforts;
   };
 
   return {
@@ -110,6 +296,8 @@ export function resolveHarnessModels(
 export function resolveChannelModels(
   channel: ModelChannelItem | null | undefined,
   currentModel?: string,
+  liveCatalogs?: StoredHarnessCatalogItem[],
+  hostId?: string | null,
 ): ResolvedHarnessModels {
   if (!channel) {
     return {
@@ -118,26 +306,48 @@ export function resolveChannelModels(
       models: [],
       defaultModel: '',
       defaultEffort: 'high',
-      effortsForModel: () => ['low', 'medium', 'high', 'xhigh'],
+      effortsForModel: () => ['low', 'medium', 'high'],
     };
   }
 
   const baseline = EMERGENCY_BASELINES[channel.carrierHarness] ?? EMERGENCY_BASELINES.claude;
-  const rawModels: ModelCatalogEntry[] = (channel.models ?? []).map((m) => ({
-    id: m.id,
-    displayName: m.displayName || m.id,
-    efforts: m.efforts && m.efforts.length > 0 ? m.efforts : ['low', 'medium', 'high', 'xhigh'],
-    defaultEffort: m.defaultEffort || baseline.effort,
-    supportsImageInput: m.supportsImageInput,
-    isDefault: m.isDefault,
-  }));
+  const isFactorySub = channel.wireProtocol === 'factory_subscription';
+  const rawModels: ModelCatalogEntry[] = (channel.models ?? []).map((m) => {
+    const hasCustomNonLegacy =
+      Array.isArray(m.efforts) &&
+      m.efforts.length > 0 &&
+      (isFactorySub || !isLegacyGenericThreeTierEfforts(m.efforts));
+    const inferred = hasCustomNonLegacy
+      ? null
+      : inferModelEffortLadder(m.id, channel.carrierHarness, channel.wireProtocol, liveCatalogs, hostId);
+    const efforts = hasCustomNonLegacy ? m.efforts! : inferred!.efforts;
+    const defaultEffort = pickPreferredEffort(
+      efforts,
+      m.defaultEffort || inferred?.defaultEffort || baseline.effort,
+    );
+    return {
+      id: m.id,
+      displayName: m.displayName || m.id,
+      efforts,
+      defaultEffort,
+      supportsImageInput: m.supportsImageInput,
+      isDefault: m.isDefault,
+    };
+  });
 
   if (currentModel && currentModel.trim() && !rawModels.some((m) => m.id === currentModel)) {
+    const inferred = inferModelEffortLadder(
+      currentModel,
+      channel.carrierHarness,
+      channel.wireProtocol,
+      liveCatalogs,
+      hostId,
+    );
     rawModels.unshift({
       id: currentModel,
       displayName: currentModel,
-      efforts: ['low', 'medium', 'high', 'xhigh'],
-      defaultEffort: baseline.effort,
+      efforts: inferred.efforts,
+      defaultEffort: pickPreferredEffort(inferred.efforts, baseline.effort || inferred.defaultEffort),
     });
   }
 
@@ -153,11 +363,17 @@ export function resolveChannelModels(
     rawModels.find((m) => m.id === defaultModel)?.defaultEffort || baseline.effort;
 
   const effortsForModel = (modelId: string): string[] => {
-    const hit = rawModels.find((m) => m.id === modelId);
+    const hit = matchCatalogEntryById(rawModels, modelId, channel.carrierHarness);
     if (hit?.efforts && hit.efforts.length > 0) {
       return hit.efforts;
     }
-    return ['low', 'medium', 'high', 'xhigh'];
+    return inferModelEffortLadder(
+      modelId,
+      channel.carrierHarness,
+      channel.wireProtocol,
+      liveCatalogs,
+      hostId,
+    ).efforts;
   };
 
   return {

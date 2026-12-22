@@ -65,6 +65,7 @@ import {
 } from '../sessions/service.js';
 import {
   buildRawImageResponse,
+  inferHostUserHomeDir,
   resolveCliGeneratedMediaDirs,
   resolveCodexWorktreesDir,
   resolveWorkspaceFileTargets,
@@ -3122,6 +3123,7 @@ export class ExternalSessionService {
   private async resolveFilePreviewRoots(ext: typeof externalSessions.$inferSelect): Promise<{
     relativeRoots: string[];
     allowedAbsoluteRoots: string[];
+    userHomeDir: string | null;
     matchedProjectRepoPath: string | null;
     isWin: boolean;
   }> {
@@ -3156,9 +3158,18 @@ export class ExternalSessionService {
       pushUnique(allowedAbsoluteRoots, absSeen, mediaDir);
     }
 
+    const summaryTranscriptPath =
+      typeof ext.summaryJson?.transcriptPath === 'string' ? ext.summaryJson.transcriptPath : null;
+    const userHomeDir = inferHostUserHomeDir(
+      hostRow?.clisJson,
+      [summaryTranscriptPath, ext.cwd, matchedProject?.repoPath, hostRow?.cloneRoot],
+      isWin,
+    );
+
     return {
       relativeRoots,
       allowedAbsoluteRoots,
+      userHomeDir,
       matchedProjectRepoPath: matchedProject?.repoPath ?? null,
       isWin,
     };
@@ -3235,11 +3246,13 @@ export class ExternalSessionService {
       throw Object.assign(new Error('宿主机当前离线，无法预览文件内容'), { status: 409 });
     }
 
-    const { relativeRoots, allowedAbsoluteRoots, matchedProjectRepoPath, isWin } =
+    const { relativeRoots, allowedAbsoluteRoots, userHomeDir, matchedProjectRepoPath, isWin } =
       await this.resolveFilePreviewRoots(ext);
     const resolved = resolveWorkspaceFileTargets(requestedPath, {
       relativeRoots,
       allowedAbsoluteRoots,
+      userHomeDir,
+      allowSafeTempRoots: true,
       isWin,
     });
 

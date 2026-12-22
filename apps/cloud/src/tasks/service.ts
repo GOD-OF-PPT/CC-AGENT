@@ -17,6 +17,7 @@ import type { AppDb } from '../db/index.js';
 import { hostEvents, hosts, projects, tasks, type ProjectRow, type TaskRow } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import {
+  inferHostUserHomeDir,
   resolveCliGeneratedMediaDirs,
   resolveCodexWorktreesDir,
   resolveWorkspaceFileTargets,
@@ -651,9 +652,17 @@ export class TaskService {
       ...resolveCliGeneratedMediaDirs(hostRow?.clisJson, isWin),
     ];
 
+    const userHomeDir = inferHostUserHomeDir(
+      hostRow?.clisJson,
+      [task.worktreePath, taskProject?.repoPath, hostRow?.cloneRoot],
+      isWin,
+    );
+
     const resolved = resolveWorkspaceFileTargets(requestedPath, {
       relativeRoots,
       allowedAbsoluteRoots,
+      userHomeDir,
+      allowSafeTempRoots: true,
       isWin,
     });
     if (resolved.attempts.length === 0) {
