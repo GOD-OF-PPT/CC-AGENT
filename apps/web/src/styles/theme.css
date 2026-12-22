@@ -3906,6 +3906,7 @@ pre,
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  scrollbar-gutter: auto;
 }
 
 .v3-modal-card.wide {
@@ -11957,6 +11958,12 @@ select.cc-input:hover {
   background: var(--surface);
 }
 
+@media (min-width: 769px) {
+  .v3-modal-head .v3-modal-close-btn:last-child {
+    margin-right: -4px;
+  }
+}
+
 /* Linear-grade Flex Kanban Board (Zero Grid Vertical Stretch, All 7 Columns Visible) */
 .v4-kanban-shell {
   display: flex;
@@ -12279,11 +12286,6 @@ select.cc-input.v4-kanban-select {
    ========================================================================== */
 
 /* ---------- A. Trackless Optical Scrollbar System ---------- */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
-}
-
 *::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -12309,11 +12311,6 @@ select.cc-input.v4-kanban-select {
   transition: background-color 160ms ease;
 }
 
-*:hover,
-*.is-scrolling {
-  scrollbar-color: var(--scroll-thumb-hover) transparent;
-}
-
 *:hover::-webkit-scrollbar-thumb,
 *.is-scrolling::-webkit-scrollbar-thumb {
   background-color: var(--scroll-thumb-hover);
@@ -12323,24 +12320,30 @@ select.cc-input.v4-kanban-select {
   background-color: var(--scroll-thumb-active);
 }
 
-/* Tier 1 — Primary Focal Canvas (6px optical capsule, stable gutter, zero layout jump) */
+/* Tier 1 — Primary Focal Canvas (6px optical capsule, stable gutter strictly on real scroll canvases) */
 .v3-timeline-scroll,
-.cc-main,
-.v3-modal-card {
+.cc-main:not(.cc-main-ide) {
   scrollbar-gutter: stable;
-  scrollbar-color: var(--scroll-thumb-rest) transparent;
 }
 
 .v3-timeline-scroll::-webkit-scrollbar,
-.cc-main::-webkit-scrollbar,
-.v3-modal-card::-webkit-scrollbar {
+.cc-main:not(.cc-main-ide)::-webkit-scrollbar,
+.v3-secondary-modal-body::-webkit-scrollbar,
+.v3-settings-content::-webkit-scrollbar,
+.cc-ap-body::-webkit-scrollbar,
+.v3-new-task-body::-webkit-scrollbar,
+.v3-shortcuts-body::-webkit-scrollbar {
   width: 10px;
   height: 10px;
 }
 
 .v3-timeline-scroll::-webkit-scrollbar-thumb,
-.cc-main::-webkit-scrollbar-thumb,
-.v3-modal-card::-webkit-scrollbar-thumb {
+.cc-main:not(.cc-main-ide)::-webkit-scrollbar-thumb,
+.v3-secondary-modal-body::-webkit-scrollbar-thumb,
+.v3-settings-content::-webkit-scrollbar-thumb,
+.cc-ap-body::-webkit-scrollbar-thumb,
+.v3-new-task-body::-webkit-scrollbar-thumb,
+.v3-shortcuts-body::-webkit-scrollbar-thumb {
   background-color: var(--scroll-thumb-rest);
   border: 2px solid transparent;
   background-clip: content-box;
@@ -12348,31 +12351,32 @@ select.cc-input.v4-kanban-select {
 
 .v3-timeline-scroll:hover::-webkit-scrollbar-thumb,
 .v3-timeline-scroll.is-scrolling::-webkit-scrollbar-thumb,
-.cc-main:hover::-webkit-scrollbar-thumb,
-.cc-main.is-scrolling::-webkit-scrollbar-thumb,
-.v3-modal-card:hover::-webkit-scrollbar-thumb,
-.v3-modal-card.is-scrolling::-webkit-scrollbar-thumb {
+.cc-main:not(.cc-main-ide):hover::-webkit-scrollbar-thumb,
+.cc-main:not(.cc-main-ide).is-scrolling::-webkit-scrollbar-thumb,
+.v3-secondary-modal-body:hover::-webkit-scrollbar-thumb,
+.v3-secondary-modal-body.is-scrolling::-webkit-scrollbar-thumb,
+.v3-settings-content:hover::-webkit-scrollbar-thumb,
+.v3-settings-content.is-scrolling::-webkit-scrollbar-thumb,
+.cc-ap-body:hover::-webkit-scrollbar-thumb,
+.cc-ap-body.is-scrolling::-webkit-scrollbar-thumb,
+.v3-new-task-body:hover::-webkit-scrollbar-thumb,
+.v3-new-task-body.is-scrolling::-webkit-scrollbar-thumb,
+.v3-shortcuts-body:hover::-webkit-scrollbar-thumb,
+.v3-shortcuts-body.is-scrolling::-webkit-scrollbar-thumb {
   background-color: var(--scroll-thumb-hover);
 }
 
 .v3-timeline-scroll::-webkit-scrollbar-thumb:hover,
-.cc-main::-webkit-scrollbar-thumb:hover,
-.v3-modal-card::-webkit-scrollbar-thumb:hover {
+.cc-main:not(.cc-main-ide)::-webkit-scrollbar-thumb:hover,
+.v3-secondary-modal-body::-webkit-scrollbar-thumb:hover,
+.v3-settings-content::-webkit-scrollbar-thumb:hover,
+.cc-ap-body::-webkit-scrollbar-thumb:hover,
+.v3-new-task-body::-webkit-scrollbar-thumb:hover,
+.v3-shortcuts-body::-webkit-scrollbar-thumb:hover {
   background-color: var(--scroll-thumb-active);
 }
 
 /* Tier 2 — Sidebars & Auxiliary Lists (3.5px ultra-fine filament, invisible at rest) */
-.v3-sidebar-scroll,
-.cc-dock-scroll,
-.v3-model-list,
-.v3-model-rail,
-.cc-kanban-col,
-.v3-header-popover-list,
-.v3-rewind-list,
-.v3-composer-plan-list {
-  scrollbar-color: transparent transparent;
-}
-
 .v3-sidebar-scroll::-webkit-scrollbar,
 .cc-dock-scroll::-webkit-scrollbar,
 .v3-model-list::-webkit-scrollbar,
@@ -12398,21 +12402,6 @@ select.cc-input.v4-kanban-select {
   background-clip: content-box;
 }
 
-.v3-sidebar-scroll:hover,
-.v3-sidebar-scroll.is-scrolling,
-.cc-dock-scroll:hover,
-.cc-dock-scroll.is-scrolling,
-.v3-model-list:hover,
-.v3-model-list.is-scrolling,
-.v3-model-rail:hover,
-.v3-model-rail.is-scrolling,
-.cc-kanban-col:hover,
-.cc-kanban-col.is-scrolling,
-.v3-header-popover-list:hover,
-.v3-header-popover-list.is-scrolling {
-  scrollbar-color: var(--scroll-thumb-hover) transparent;
-}
-
 .v3-sidebar-scroll:hover::-webkit-scrollbar-thumb,
 .v3-sidebar-scroll.is-scrolling::-webkit-scrollbar-thumb,
 .cc-dock-scroll:hover::-webkit-scrollbar-thumb,
@@ -12426,6 +12415,55 @@ select.cc-input.v4-kanban-select {
 .v3-header-popover-list:hover::-webkit-scrollbar-thumb,
 .v3-header-popover-list.is-scrolling::-webkit-scrollbar-thumb {
   background-color: var(--scroll-thumb-hover);
+}
+
+/* Firefox fallback: guard standard scrollbar-width/color so Chromium 121+ keeps custom buttonless ::-webkit-scrollbar */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+
+  *:hover,
+  *.is-scrolling {
+    scrollbar-color: var(--scroll-thumb-hover) transparent;
+  }
+
+  .v3-timeline-scroll,
+  .cc-main:not(.cc-main-ide),
+  .v3-secondary-modal-body,
+  .v3-settings-content,
+  .cc-ap-body,
+  .v3-new-task-body,
+  .v3-shortcuts-body {
+    scrollbar-color: var(--scroll-thumb-rest) transparent;
+  }
+
+  .v3-sidebar-scroll,
+  .cc-dock-scroll,
+  .v3-model-list,
+  .v3-model-rail,
+  .cc-kanban-col,
+  .v3-header-popover-list,
+  .v3-rewind-list,
+  .v3-composer-plan-list {
+    scrollbar-color: transparent transparent;
+  }
+
+  .v3-sidebar-scroll:hover,
+  .v3-sidebar-scroll.is-scrolling,
+  .cc-dock-scroll:hover,
+  .cc-dock-scroll.is-scrolling,
+  .v3-model-list:hover,
+  .v3-model-list.is-scrolling,
+  .v3-model-rail:hover,
+  .v3-model-rail.is-scrolling,
+  .cc-kanban-col:hover,
+  .cc-kanban-col.is-scrolling,
+  .v3-header-popover-list:hover,
+  .v3-header-popover-list.is-scrolling {
+    scrollbar-color: var(--scroll-thumb-hover) transparent;
+  }
 }
 
 /* Tier 3 — Code Blocks, Tables & Inline Diffs (micro-scrollbar, revealed only on block hover) */

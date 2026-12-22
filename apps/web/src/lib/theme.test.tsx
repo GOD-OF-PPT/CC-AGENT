@@ -262,4 +262,42 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
       root.unmount();
     });
   });
+
+  it('prevents right-edge dead scrollbar-gutter on .v3-modal-card and isolates Firefox scrollbar-width fallback for Chromium 121+', () => {
+    const css = fs.readFileSync(path.resolve(__dirname, '../styles/theme.css'), 'utf8');
+
+    // 1. .v3-modal-card (overflow: hidden outer shell) explicitly opts out of reserved gutter and never sets scrollbar-gutter: stable
+    expect(css).toMatch(/\.v3-modal-card\s*\{[^}]*scrollbar-gutter:\s*auto;/s);
+    const stableGutterRules = Array.from(css.matchAll(/([^{}]+)\{[^}]*scrollbar-gutter:\s*stable\b[^}]*\}/gs));
+    expect(stableGutterRules.length).toBeGreaterThan(0);
+    for (const match of stableGutterRules) {
+      const selectorList = match[1] ?? '';
+      expect(selectorList).not.toContain('.v3-modal-card');
+      expect(selectorList).not.toContain('.v3-secondary-modal-body');
+      expect(selectorList).not.toContain('.v3-settings-content');
+    }
+
+    // 2. Actual modal scroll bodies receive Tier 1 optical ::-webkit-scrollbar rules
+    const scrollbarStart = css.indexOf('/* ---------- A. Trackless Optical Scrollbar System ---------- */');
+    const tier0Start = css.indexOf('/* Tier 0 — Zero-Chrome Horizontal Chip & Tab Rails');
+    expect(scrollbarStart).toBeGreaterThan(-1);
+    expect(tier0Start).toBeGreaterThan(scrollbarStart);
+    const scrollbarSection = css.slice(scrollbarStart, tier0Start);
+
+    expect(scrollbarSection).toContain('.v3-secondary-modal-body::-webkit-scrollbar');
+    expect(scrollbarSection).toContain('.v3-settings-content::-webkit-scrollbar');
+    expect(scrollbarSection).toContain('.v3-secondary-modal-body::-webkit-scrollbar-thumb');
+    expect(scrollbarSection).toContain('.v3-settings-content::-webkit-scrollbar-thumb');
+    expect(scrollbarSection).toContain('*::-webkit-scrollbar-button');
+
+    // 3. scrollbar-width: thin and scrollbar-color are guarded inside @supports not selector(::-webkit-scrollbar)
+    const supportsGuardIdx = scrollbarSection.indexOf('@supports not selector(::-webkit-scrollbar)');
+    expect(supportsGuardIdx).toBeGreaterThan(-1);
+    const beforeGuard = scrollbarSection.slice(0, supportsGuardIdx);
+    const insideGuard = scrollbarSection.slice(supportsGuardIdx);
+    expect(beforeGuard).not.toContain('scrollbar-width: thin');
+    expect(beforeGuard).not.toContain('scrollbar-color:');
+    expect(insideGuard).toContain('scrollbar-width: thin;');
+    expect(insideGuard).toContain('scrollbar-color:');
+  });
 });
