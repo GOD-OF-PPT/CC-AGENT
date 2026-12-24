@@ -53,6 +53,7 @@ type Session struct {
 	reloadOnNextTurn  bool
 	configDirty      bool
 	configOptions    []ConfigOption
+	sessionModels    SessionModels
 	supportsImage    bool
 	mcpReadyCh       chan struct{}
 	mcpReadyPath     string
@@ -317,7 +318,7 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 	primaryOnlyMCPs := buildACPMCPServers(params.MCP, nil, readyFile)
 	mcpAttached := len(mcpServers) > 0
 	var sessionConfigOptions []ConfigOption
-	var sessionAvailableModels []string
+	var sessionModels SessionModels
 
 	resumeMethod := "session/load"
 	if cfg.UseSessionResume {
@@ -325,6 +326,9 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 	}
 
 	if params.ResumeThreadID != "" {
+		// Capture config_option_update notifications streamed during session/load or session/resume
+		// while still suppressing replayed history messages until the call completes.
+		getStreamedOpts := attachLoadConfigCollector(proc)
 		loadParams := map[string]any{
 			"sessionId":  params.ResumeThreadID,
 			"cwd":        params.WorktreePath,
@@ -357,7 +361,10 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		}
 		if len(resp.Result) > 0 {
 			sessionConfigOptions = ParseConfigOptions(resp.Result)
-			sessionAvailableModels = ParseAvailableModels(resp.Result)
+			sessionModels = ParseSessionModels(resp.Result)
+		}
+		if len(sessionConfigOptions) == 0 {
+			sessionConfigOptions = getStreamedOpts()
 		}
 		s.acpSessionID = params.ResumeThreadID
 	} else {
@@ -395,8 +402,9 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		_ = json.Unmarshal(resp.Result, &out)
 		s.acpSessionID = out.SessionID
 		sessionConfigOptions = ParseConfigOptions(resp.Result)
-		sessionAvailableModels = ParseAvailableModels(resp.Result)
+		sessionModels = ParseSessionModels(resp.Result)
 	}
+	s.sessionModels = sessionModels
 
 	if cfg.UseConfigOptions || len(sessionConfigOptions) > 0 {
 		updatedOpts, modelMatched, optErr := applyACPConfigOptions(
@@ -426,7 +434,8 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		// without configOptions or model only listed in `models.availableModels`), fall back
 		// to `session/set_model` instead of silently ignoring the selected model.
 		if !modelMatched && strings.TrimSpace(s.model) != "" {
-			if err := applyACPSessionModel(initCtx, proc, s.cfg.Harness, s.acpSessionID, s.model, s.effort, sessionAvailableModels, params.Channel != nil); err != nil {
+			appliedID, err := applyACPSessionModel(initCtx, proc, s.cfg.Harness, s.acpSessionID, s.model, s.effort, s.sessionModels, params.Channel != nil)
+			if err != nil {
 				if readyFile != "" {
 					_ = os.Remove(readyFile)
 				}
@@ -436,6 +445,9 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 				}
 				return nil, err
 			}
+			if appliedID != "" {
+				s.sessionModels.CurrentModelID = appliedID
+			}
 		}
 	} else {
 		// ACP servers (e.g. Factory Droid `droid exec --output-format acp`) ignore `model` in
@@ -443,7 +455,8 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		// built-in model (e.g. Claude Opus 5). Explicitly apply `session/set_model` right after
 		// session initialization, and fail loudly on custom channels so we never silently fall back
 		// to official subscription models.
-		if err := applyACPSessionModel(initCtx, proc, s.cfg.Harness, s.acpSessionID, s.model, s.effort, sessionAvailableModels, params.Channel != nil); err != nil {
+		appliedID, err := applyACPSessionModel(initCtx, proc, s.cfg.Harness, s.acpSessionID, s.model, s.effort, s.sessionModels, params.Channel != nil)
+		if err != nil {
 			if readyFile != "" {
 				_ = os.Remove(readyFile)
 			}
@@ -452,6 +465,9 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 				s.cleanup()
 			}
 			return nil, err
+		}
+		if appliedID != "" {
+			s.sessionModels.CurrentModelID = appliedID
 		}
 	}
 
@@ -737,9 +753,12 @@ func (s *Session) handleUpdate(msg rpc.RawMessage) {
 
 	if p.Update.SessionUpdate == "error" && isGenuineRateLimitError(string(msg.Params)) {
 		if s.cb.OnQuotaUpdate != nil {
+			s.mu.Lock()
+			modelKey := s.model
+			s.mu.Unlock()
 			s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
 				Harness:     s.cfg.Harness,
-				ModelKey:    s.model,
+				ModelKey:    modelKey,
 				UsedPercent: 100,
 				Status:      protocol.QuotaStatusExhausted,
 				Source:      "passive_event",
@@ -864,6 +883,7 @@ func (s *Session) reloadForModelLocked() error {
 	if s.cfg.UseSessionResume {
 		resumeMethod = "session/resume"
 	}
+	getReloadStreamedOpts := attachLoadConfigCollector(nextProc)
 	loadResp, err := nextProc.Call(initCtx, resumeMethod, loadParams)
 	if err != nil && resumeMethod == "session/load" && isACPMethodNotFoundErr(err) {
 		resumeMethod = "session/resume"
@@ -889,10 +909,13 @@ func (s *Session) reloadForModelLocked() error {
 		return err
 	}
 	var reloadedConfigOpts []ConfigOption
-	var reloadedAvailableModels []string
+	var reloadedModels SessionModels
 	if len(loadResp.Result) > 0 {
 		reloadedConfigOpts = ParseConfigOptions(loadResp.Result)
-		reloadedAvailableModels = ParseAvailableModels(loadResp.Result)
+		reloadedModels = ParseSessionModels(loadResp.Result)
+	}
+	if len(reloadedConfigOpts) == 0 {
+		reloadedConfigOpts = getReloadStreamedOpts()
 	}
 	if s.cfg.UseConfigOptions || len(reloadedConfigOpts) > 0 {
 		updatedOpts, modelMatched, optErr := applyACPConfigOptions(
@@ -919,7 +942,8 @@ func (s *Session) reloadForModelLocked() error {
 		}
 		s.configOptions = updatedOpts
 		if !modelMatched && strings.TrimSpace(s.model) != "" {
-			if err := applyACPSessionModel(initCtx, nextProc, s.cfg.Harness, s.acpSessionID, s.model, s.effort, reloadedAvailableModels, s.params.Channel != nil); err != nil {
+			appliedID, err := applyACPSessionModel(initCtx, nextProc, s.cfg.Harness, s.acpSessionID, s.model, s.effort, reloadedModels, s.params.Channel != nil)
+			if err != nil {
 				if reloadReadyFile != "" {
 					_ = os.Remove(reloadReadyFile)
 				}
@@ -929,17 +953,27 @@ func (s *Session) reloadForModelLocked() error {
 				}
 				return err
 			}
+			if appliedID != "" {
+				reloadedModels.CurrentModelID = appliedID
+			}
 		}
-	} else if err := applyACPSessionModel(initCtx, nextProc, s.cfg.Harness, s.acpSessionID, s.model, s.effort, reloadedAvailableModels, s.params.Channel != nil); err != nil {
-		if reloadReadyFile != "" {
-			_ = os.Remove(reloadReadyFile)
+	} else {
+		appliedID, err := applyACPSessionModel(initCtx, nextProc, s.cfg.Harness, s.acpSessionID, s.model, s.effort, reloadedModels, s.params.Channel != nil)
+		if err != nil {
+			if reloadReadyFile != "" {
+				_ = os.Remove(reloadReadyFile)
+			}
+			_ = nextProc.Close()
+			if nextCleanup != nil {
+				nextCleanup()
+			}
+			return err
 		}
-		_ = nextProc.Close()
-		if nextCleanup != nil {
-			nextCleanup()
+		if appliedID != "" {
+			reloadedModels.CurrentModelID = appliedID
 		}
-		return err
 	}
+	s.sessionModels = reloadedModels
 	s.supportsImage = nextSupportsImage
 	s.configDirty = false
 	nextProc.SetLineHandler(s.handleUpdate)
@@ -990,8 +1024,9 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 	proc := s.proc
 	readyCh := s.mcpReadyCh
 	supportsImage := s.supportsImage
-	needConfigApply := s.configDirty && len(s.configOptions) > 0
+	needConfigApply := s.configDirty && (len(s.configOptions) > 0 || len(s.sessionModels.Available) > 0)
 	curOpts := s.configOptions
+	curModels := s.sessionModels
 	curModel := s.model
 	curEffort := s.effort
 	curPerm := s.permLevel
@@ -1007,9 +1042,15 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 
 	if needConfigApply {
 		cfgCtx, cfgCancel := context.WithTimeout(s.ctx, 10*time.Second)
-		updatedOpts, modelMatched, optErr := applyACPConfigOptions(cfgCtx, proc, s.cfg.Harness, s.acpSessionID, curOpts, curModel, curEffort, curPerm, curCollab, strictChannel)
+		updatedOpts := curOpts
+		modelMatched := false
+		var optErr error
+		if len(curOpts) > 0 {
+			updatedOpts, modelMatched, optErr = applyACPConfigOptions(cfgCtx, proc, s.cfg.Harness, s.acpSessionID, curOpts, curModel, curEffort, curPerm, curCollab, strictChannel)
+		}
+		var appliedModelID string
 		if optErr == nil && !modelMatched && strings.TrimSpace(curModel) != "" {
-			optErr = applyACPSessionModel(cfgCtx, proc, s.cfg.Harness, s.acpSessionID, curModel, curEffort, nil, strictChannel)
+			appliedModelID, optErr = applyACPSessionModel(cfgCtx, proc, s.cfg.Harness, s.acpSessionID, curModel, curEffort, curModels, strictChannel)
 		}
 		cfgCancel()
 		if optErr != nil {
@@ -1017,6 +1058,9 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 		}
 		s.mu.Lock()
 		s.configOptions = updatedOpts
+		if appliedModelID != "" {
+			s.sessionModels.CurrentModelID = appliedModelID
+		}
 		s.configDirty = false
 		s.mu.Unlock()
 	}
@@ -1179,9 +1223,12 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 					"error": redactedErr,
 				})
 				if s.cb.OnQuotaUpdate != nil {
+					s.mu.Lock()
+					modelKey := s.model
+					s.mu.Unlock()
 					s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
 						Harness:     s.cfg.Harness,
-						ModelKey:    s.model,
+						ModelKey:    modelKey,
 						UsedPercent: 100,
 						Status:      protocol.QuotaStatusExhausted,
 						Source:      "passive_event",
@@ -1239,6 +1286,33 @@ func (s *Session) Interrupt(_ context.Context) error {
 	return nil
 }
 
+func attachLoadConfigCollector(proc *rpc.Process) func() []ConfigOption {
+	var mu sync.Mutex
+	var streamed []ConfigOption
+	proc.SetLineHandler(func(msg rpc.RawMessage) {
+		if msg.Method != "session/update" {
+			return
+		}
+		var upd struct {
+			Update struct {
+				SessionUpdate string `json:"sessionUpdate"`
+			} `json:"update"`
+		}
+		if json.Unmarshal(msg.Params, &upd) == nil && upd.Update.SessionUpdate == "config_option_update" {
+			if opts := ParseConfigOptions(msg.Params); len(opts) > 0 {
+				mu.Lock()
+				streamed = opts
+				mu.Unlock()
+			}
+		}
+	})
+	return func() []ConfigOption {
+		mu.Lock()
+		defer mu.Unlock()
+		return streamed
+	}
+}
+
 func isACPMethodNotFoundErr(err error) bool {
 	if err == nil {
 		return false
@@ -1247,12 +1321,49 @@ func isACPMethodNotFoundErr(err error) bool {
 	return strings.Contains(low, "method not found") || strings.Contains(low, "-32601")
 }
 
-func isACPUnknownModelErr(err error) bool {
+func isACPInvalidModelErr(err error) bool {
 	if err == nil {
 		return false
 	}
 	low := strings.ToLower(err.Error())
-	return strings.Contains(low, "unknown model") || strings.Contains(low, "-32602")
+	return strings.Contains(low, "unknown model") ||
+		strings.Contains(low, "invalid model") ||
+		strings.Contains(low, "unsupported model") ||
+		strings.Contains(low, "model not found") ||
+		strings.Contains(low, "model not recognized") ||
+		strings.Contains(low, "-32602")
+}
+
+func fallbackSetModelCandidates(model, effort string) []string {
+	m := strings.TrimSpace(model)
+	if m == "" || strings.HasPrefix(strings.ToLower(m), "custom:") || strings.Contains(m, "/") {
+		return nil
+	}
+	base, suf := SplitModelEffortSuffix(m)
+	if suf != "" {
+		if base != "" && !strings.EqualFold(base, m) {
+			return []string{base}
+		}
+		return nil
+	}
+	var effs []string
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "xhigh":
+		effs = []string{"xhigh", "high"}
+	case "max":
+		effs = []string{"max", "xhigh", "high"}
+	case "medium":
+		effs = []string{"medium", "high"}
+	case "low":
+		effs = []string{"low", "medium", "high"}
+	default:
+		effs = []string{"high", "medium"}
+	}
+	out := make([]string, 0, len(effs))
+	for _, e := range effs {
+		out = append(out, m+"-"+e)
+	}
+	return out
 }
 
 func applyACPSessionModel(
@@ -1262,66 +1373,52 @@ func applyACPSessionModel(
 	sessionID string,
 	model string,
 	effort string,
-	availableModels []string,
+	sessionModels SessionModels,
 	strictCustomChannel bool,
-) error {
+) (string, error) {
 	m := strings.TrimSpace(model)
 	sid := strings.TrimSpace(sessionID)
 	if m == "" || sid == "" {
-		return nil
+		return "", nil
 	}
-	target := m
-	if !strictCustomChannel && len(availableModels) > 0 {
-		if matched, ok := MatchAvailableModel(availableModels, m, effort); ok {
-			target = matched
+	if !strictCustomChannel && len(sessionModels.Available) > 0 {
+		if resolved, alreadyCurrent, ok := MatchAvailableModel(sessionModels, m, effort); ok {
+			if alreadyCurrent {
+				return resolved, nil
+			}
+			m = resolved
 		}
 	}
 	_, err := proc.Call(ctx, "session/set_model", map[string]any{
 		"sessionId": sid,
-		"modelId":   target,
+		"modelId":   m,
 	})
 	if err == nil {
-		return nil
+		return m, nil
 	}
 	if strictCustomChannel {
-		return fmt.Errorf("%s acp session/set_model (%s) failed (refusing silent fallback to official model): %w", harness, target, err)
+		return "", fmt.Errorf("%s acp session/set_model (%s) failed (refusing silent fallback to official model): %w", harness, m, err)
 	}
 	if isACPMethodNotFoundErr(err) {
-		return nil
+		return "", nil
 	}
-	// When an official ACP server (e.g. Antigravity `session/load` returning empty result)
-	// rejects a bare or effort-suffixed model ID with `-32602 Unknown model ID`, retry ONLY
-	// same-model effort-suffix formatting (never switching model families).
-	if isACPUnknownModelErr(err) && !strings.HasPrefix(strings.ToLower(target), "custom:") {
-		base, suf := SplitModelEffortSuffix(target)
-		var fallbacks []string
-		if suf == "" {
-			eff := strings.TrimSpace(strings.ToLower(effort))
-			switch eff {
-			case "", "default":
-				eff = "high"
-			case "max":
-				eff = "xhigh"
-			case "off", "none", "minimal":
-				eff = "low"
-			}
-			fallbacks = append(fallbacks, target+"-"+eff)
-			if eff != "high" {
-				fallbacks = append(fallbacks, target+"-high")
-			}
-		} else if base != "" && base != target {
-			fallbacks = append(fallbacks, base)
-		}
-		for _, fb := range fallbacks {
-			if _, fbErr := proc.Call(ctx, "session/set_model", map[string]any{
+	// When session/load returns `{}` without configOptions or availableModels, some ACP servers
+	// (e.g. Antigravity) still require effort-suffixed IDs (`gemini-4-neon-high`) for `session/set_model`
+	// while the catalog reports clean base IDs (`gemini-4-neon`). Retry bounded effort-suffixed
+	// candidates on unknown-model rejection before failing.
+	if len(sessionModels.Available) == 0 && isACPInvalidModelErr(err) {
+		for _, cand := range fallbackSetModelCandidates(m, effort) {
+			if _, retryErr := proc.Call(ctx, "session/set_model", map[string]any{
 				"sessionId": sid,
-				"modelId":   fb,
-			}); fbErr == nil {
-				return nil
+				"modelId":   cand,
+			}); retryErr == nil {
+				return cand, nil
+			} else if !isACPInvalidModelErr(retryErr) {
+				return "", fmt.Errorf("%s acp session/set_model (%s): %w", harness, cand, retryErr)
 			}
 		}
 	}
-	return fmt.Errorf("%s acp session/set_model (%s): %w", harness, target, err)
+	return "", fmt.Errorf("%s acp session/set_model (%s): %w", harness, m, err)
 }
 
 func (s *Session) SetModel(model, effort string) error {
@@ -1345,6 +1442,7 @@ func (s *Session) SetModelWithChannel(model, effort string, ch *protocol.Runtime
 	if eff == "" {
 		eff = s.effort
 	}
+	canLiveApply := len(s.configOptions) > 0 || len(s.sessionModels.Available) > 0
 	if model != "" {
 		next := strings.TrimSpace(model)
 		if (s.params.Channel == nil || s.params.Channel.WireProtocol == protocol.ChannelWireProtocolFactorySubscription) && s.cfg.ModelNormalizer != nil {
@@ -1353,7 +1451,7 @@ func (s *Session) SetModelWithChannel(model, effort string, ch *protocol.Runtime
 		if next != s.model || channelChanged {
 			s.model = next
 			if s.acpSessionID != "" {
-				if !channelChanged && len(s.configOptions) > 0 {
+				if !channelChanged && canLiveApply {
 					s.configDirty = true
 				} else {
 					s.reloadOnNextTurn = true
@@ -1366,7 +1464,7 @@ func (s *Session) SetModelWithChannel(model, effort string, ch *protocol.Runtime
 	if effort != "" && effort != s.effort {
 		s.effort = effort
 		if s.acpSessionID != "" {
-			if len(s.configOptions) > 0 {
+			if canLiveApply {
 				s.configDirty = true
 			} else if s.cfg.PrepareReload != nil {
 				s.reloadOnNextTurn = true

@@ -107,98 +107,138 @@ func ParseConfigOptions(raw json.RawMessage) []ConfigOption {
 	return nil
 }
 
-// ParseAvailableModels extracts advertised model IDs from an ACP `session/new` or `session/load`
-// `models.availableModels` array for servers that expose legacy `session/set_model`.
-func ParseAvailableModels(raw json.RawMessage) []string {
+// SessionModels captures the legacy/parallel ACP `models` object returned in
+// `session/new`, `session/load`, or `session/resume` responses.
+type SessionModels struct {
+	CurrentModelID string
+	Available      []string
+}
+
+// ParseSessionModels extracts `models.currentModelId` and `models.availableModels`
+// from an ACP `session/new`, `session/load`, or `session/resume` result payload.
+func ParseSessionModels(raw json.RawMessage) SessionModels {
 	if len(raw) == 0 {
-		return nil
+		return SessionModels{}
 	}
 	var env struct {
-		Models struct {
+		Models *struct {
+			CurrentModelID  string `json:"currentModelId"`
 			AvailableModels []struct {
 				ModelID string `json:"modelId"`
 				ID      string `json:"id"`
 			} `json:"availableModels"`
 		} `json:"models"`
 	}
-	if json.Unmarshal(raw, &env) != nil || len(env.Models.AvailableModels) == 0 {
-		return nil
+	if json.Unmarshal(raw, &env) != nil || env.Models == nil {
+		return SessionModels{}
 	}
-	out := make([]string, 0, len(env.Models.AvailableModels))
+	out := SessionModels{
+		CurrentModelID: strings.TrimSpace(env.Models.CurrentModelID),
+	}
+	seen := make(map[string]bool, len(env.Models.AvailableModels))
 	for _, m := range env.Models.AvailableModels {
 		id := strings.TrimSpace(m.ModelID)
 		if id == "" {
 			id = strings.TrimSpace(m.ID)
 		}
-		if id != "" {
-			out = append(out, id)
+		if id == "" {
+			continue
 		}
+		key := strings.ToLower(id)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out.Available = append(out.Available, id)
 	}
 	return out
 }
 
-// MatchAvailableModel matches a requested model (and optional effort) against an ACP server's
-// `models.availableModels` list, bridging bare IDs (`gemini-4-neon`) and effort-suffixed IDs
-// (`gemini-4-neon-high`, `gemini-4-neon-xhigh`) without ever switching model families.
-func MatchAvailableModel(available []string, requested, effort string) (string, bool) {
-	req := strings.TrimSpace(requested)
-	if req == "" || len(available) == 0 {
-		return "", false
-	}
-	for _, id := range available {
-		if strings.EqualFold(id, req) {
-			return id, true
-		}
-	}
-	base, reqSuf := SplitModelEffortSuffix(req)
-	eff := strings.TrimSpace(strings.ToLower(effort))
-	if eff == "" {
-		eff = reqSuf
-	}
-	tryEffs := make([]string, 0, 6)
-	addEff := func(e string) {
-		e = strings.TrimSpace(strings.ToLower(e))
-		if e == "" {
-			return
-		}
-		for _, prev := range tryEffs {
-			if prev == e {
-				return
-			}
-		}
-		tryEffs = append(tryEffs, e)
-	}
-	if eff != "" {
-		addEff(eff)
-		switch eff {
-		case "max":
-			addEff("xhigh")
-			addEff("high")
-		case "xhigh":
-			addEff("max")
-			addEff("high")
-		case "off", "none", "minimal":
-			addEff("low")
-		}
-	}
-	addEff("high")
-	addEff("medium")
-	addEff("low")
+func compactModelID(raw string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(raw)), "-", "")
+}
 
-	for _, candEff := range tryEffs {
-		cand := base + "-" + candEff
-		for _, id := range available {
-			if strings.EqualFold(id, cand) {
-				return id, true
+func preferredEffortSuffixOrder(effort string) []string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "xhigh":
+		return []string{"xhigh", "max", "high", "medium", "low"}
+	case "max":
+		return []string{"max", "xhigh", "high", "medium", "low"}
+	case "high":
+		return []string{"high", "medium", "low", "xhigh", "max"}
+	case "medium":
+		return []string{"medium", "high", "low", "xhigh", "max"}
+	case "low":
+		return []string{"low", "medium", "high", "xhigh", "max"}
+	case "minimal", "none", "off":
+		return []string{"minimal", "none", "off", "low", "medium", "high"}
+	default:
+		return []string{"high", "medium", "low", "xhigh", "max"}
+	}
+}
+
+// MatchAvailableModel resolves `(requestedModel, effort)` against an ACP server's
+// advertised `models.availableModels` list, bridging base model IDs (`gemini-4-neon` + `high`)
+// and effort-suffixed ACP model IDs (`gemini-4-neon-high`) in both directions.
+func MatchAvailableModel(sm SessionModels, requestedModel, effort string) (modelID string, alreadyCurrent bool, matched bool) {
+	req := strings.TrimSpace(requestedModel)
+	if req == "" || len(sm.Available) == 0 {
+		return "", false, false
+	}
+	returnMatch := func(id string) (string, bool, bool) {
+		return id, sm.CurrentModelID != "" && strings.EqualFold(id, sm.CurrentModelID), true
+	}
+
+	// 1. Exact case-insensitive match
+	for _, id := range sm.Available {
+		if strings.EqualFold(id, req) {
+			return returnMatch(id)
+		}
+	}
+
+	// 2. Compact hyphen-insensitive match (e.g. `gemini4-carbon-high` -> `gemini-4-carbon-high`)
+	compactReq := compactModelID(req)
+	for _, id := range sm.Available {
+		if compactModelID(id) == compactReq {
+			return returnMatch(id)
+		}
+	}
+
+	// 3. Effort-suffixed family match (e.g. `gemini-4-neon` + `xhigh` -> `gemini-4-neon-xhigh`,
+	//    or `claude-opus-5-5` + `xhigh` -> `claude-opus-5-5-high` when xhigh is unavailable)
+	baseReq, reqSuffix := SplitModelEffortSuffix(req)
+	compactBase := compactModelID(baseReq)
+	preferredEff := reqSuffix
+	if preferredEff == "" {
+		preferredEff = effort
+	}
+	for _, effCand := range preferredEffortSuffixOrder(preferredEff) {
+		for _, id := range sm.Available {
+			availBase, availSuffix := SplitModelEffortSuffix(id)
+			if availSuffix != "" && compactModelID(availBase) == compactBase && strings.EqualFold(availSuffix, effCand) {
+				return returnMatch(id)
 			}
 		}
 	}
-	for _, id := range available {
-		if strings.EqualFold(id, base) {
-			return id, true
+
+	// 4. Reverse direction: suffixed request (`gemini-4-neon-xhigh`) -> bare available ID (`gemini-4-neon`)
+	if reqSuffix != "" {
+		for _, id := range sm.Available {
+			if compactModelID(id) == compactBase {
+				return returnMatch(id)
+			}
 		}
 	}
-	return "", false
+
+	// 5. Fallback to any remaining effort-suffixed ID of the exact same model family
+	for _, id := range sm.Available {
+		availBase, availSuffix := SplitModelEffortSuffix(id)
+		if availSuffix != "" && compactModelID(availBase) == compactBase {
+			return returnMatch(id)
+		}
+	}
+
+	return "", false, false
 }
 
 // ParseModelRouteValue decodes opaque ACP tuple values like `["deepseek-official","deepseek-v4-flash"]`.
