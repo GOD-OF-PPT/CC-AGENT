@@ -3,8 +3,12 @@ import { hasActiveConfirmArm } from '../components/ui/ConfirmArm';
 
 export const CHILD_DISMISSIBLE_POPOVER_SELECTOR = [
   '.cc-studio-select-menu',
+  '.v4-quota-info-popover',
   '.v3-branch-popover',
   '.v3-ctx-ring-popover',
+  '.v3-tps-popover',
+  '.v3-model-popover',
+  '.v3-stash-popover',
   '.dharma-sutra-popover',
   '.v3-diff-git-popover',
   '.v3-rewind-confirm',
@@ -29,6 +33,8 @@ const OVERLAY_LAYER_SELECTOR = [
   '.v3-jump-backdrop',
   '.v3-shortcuts-backdrop',
   '.v3-text-modal-backdrop',
+  '.cc-lightbox-backdrop',
+  '.v4-quota-info-sheet-backdrop',
   '.v5-mobile-control-sheet',
   '.v3-mobile-sheet-backdrop',
   '.v3-model-sheet-backdrop',
@@ -159,6 +165,10 @@ export function useModalFocus({
       }
 
       if (trapTab && e.key === 'Tab') {
+        const active = document.activeElement;
+        if (active instanceof Element && active.closest(CHILD_DISMISSIBLE_POPOVER_SELECTOR)) {
+          return;
+        }
         const focusables = getVisibleFocusables(container);
         if (focusables.length === 0) {
           e.preventDefault();
@@ -167,7 +177,6 @@ export function useModalFocus({
         }
         const first = focusables[0]!;
         const last = focusables[focusables.length - 1]!;
-        const active = document.activeElement;
         if (!active || !container.contains(active)) {
           e.preventDefault();
           (e.shiftKey ? last : first).focus();

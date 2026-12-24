@@ -713,7 +713,9 @@ export function StudioSelect({
         (enabledIndices.length > 0 ? visibleOptions[enabledIndices[0]!] : undefined);
       commitOption(targetOpt);
     } else if (e.key === 'Tab') {
+      e.preventDefault();
       setOpen(false);
+      triggerRef.current?.focus();
     }
   };
 
