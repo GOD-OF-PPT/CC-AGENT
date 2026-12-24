@@ -729,6 +729,13 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 
 	case "discard":
 		if isMainDir {
+			status, statusErr := runGit(absWT, "status", "--porcelain")
+			if statusErr != nil {
+				return nil, fmt.Errorf("refusing discard of main_dir: inspect working tree: %w", statusErr)
+			}
+			if strings.TrimSpace(status) != "" {
+				return nil, errors.New("refusing discard of dirty main_dir to preserve uncommitted changes")
+			}
 			_, _ = runGit(absWT, "checkout", "--", ".")
 			_, _ = runGit(absWT, "clean", "-fd")
 		} else {
