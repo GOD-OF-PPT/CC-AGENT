@@ -949,11 +949,13 @@ function ExecutorModelEffortPicker({
             placeholder="输入完整模型 ID…"
             onChange={(e) => setCustomModelDraft(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'Enter') {
                 e.preventDefault();
                 commitCustomModel();
               } else if (e.key === 'Escape') {
                 e.preventDefault();
+                e.stopPropagation();
                 setCustomModelOpen(false);
               }
             }}

@@ -249,16 +249,19 @@ export function AppShell({
       }
     };
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setHostMenuOpen(false);
         setThemeMenuOpen(false);
       }
     };
-    document.addEventListener('pointerdown', onDown);
-    window.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKey, true);
     return () => {
-      document.removeEventListener('pointerdown', onDown);
-      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKey, true);
     };
   }, [hostMenuOpen, themeMenuOpen]);
 
@@ -655,12 +658,17 @@ export function AppShell({
     </div>
   );
 
-  const renderThemePickerTrigger = (iconSize = 15, extraCls = '', microLabel?: string) =>
+  const renderThemePickerTrigger = (
+    iconSize = 15,
+    extraCls = '',
+    microLabel?: string,
+    activeSurface = true,
+  ) =>
     (onSelectThemePreset || onToggleThemePreset) && (
-      <div className="v4-rail-theme-picker" ref={themeMenuRef}>
+      <div className="v4-rail-theme-picker" ref={activeSurface ? themeMenuRef : undefined}>
         <button
           type="button"
-          className={`v4-rail-icon-btn ${extraCls} ${themeMenuOpen ? 'active' : ''}`}
+          className={`v4-rail-icon-btn ${extraCls} ${activeSurface && themeMenuOpen ? 'active' : ''}`}
           onClick={() => {
             if (onSelectThemePreset) {
               setThemeMenuOpen((v) => !v);
@@ -669,14 +677,14 @@ export function AppShell({
             }
           }}
           aria-haspopup={onSelectThemePreset ? 'menu' : undefined}
-          aria-expanded={onSelectThemePreset ? themeMenuOpen : undefined}
+          aria-expanded={onSelectThemePreset ? activeSurface && themeMenuOpen : undefined}
           data-tip={`视觉风格：${themePresetDef.name}`}
           aria-label="切换视觉主题风格"
         >
           <ContrastIcon size={iconSize} />
           {microLabel && <span className="cc-dock-micro-label">{microLabel}</span>}
         </button>
-        {themeMenuOpen && onSelectThemePreset && (
+        {activeSurface && themeMenuOpen && onSelectThemePreset && (
           <div
             className="v4-theme-preset-popover"
             role="menu"
@@ -895,7 +903,7 @@ export function AppShell({
                   <CommandIcon size={14} />
                 </button>
               )}
-              {renderThemePickerTrigger(14)}
+              {renderThemePickerTrigger(14, '', undefined, isMobileViewport || !sidebarCollapsed)}
               <button
                 type="button"
                 className="v4-rail-icon-btn"
@@ -1116,7 +1124,7 @@ export function AppShell({
               >
                 <SettingsIcon size={15} />
               </button>
-              {renderThemePickerTrigger(15)}
+              {renderThemePickerTrigger(15, '', undefined, true)}
               <button
                 type="button"
                 className="v4-rail-icon-btn"
@@ -1216,11 +1224,7 @@ export function AppShell({
             closeMobileSidebarIfOpen();
             onOpenJumpPalette();
           }}
-          onCloseMobileDrawer={() => {
-            if (typeof window !== 'undefined' && window.innerWidth <= 860 && !sidebarCollapsed) {
-              toggleSidebar();
-            }
-          }}
+          onCloseMobileDrawer={closeMobileSidebarIfOpen}
         />
 
         <main ref={mainRef} className="v3-workspace-card">{children}</main>

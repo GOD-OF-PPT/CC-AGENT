@@ -18,6 +18,7 @@ const OVERLAY_LAYER_SELECTOR = [
   '.cc-ap-backdrop',
   '.v3-jump-backdrop',
   '.v3-shortcuts-backdrop',
+  '.v3-text-modal-backdrop',
   '.v5-mobile-control-sheet',
   '.v3-mobile-sheet-backdrop',
   '.v3-model-sheet-backdrop',

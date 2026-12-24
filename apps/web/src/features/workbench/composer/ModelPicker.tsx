@@ -330,7 +330,7 @@ export function ModelPicker({
     if (!popoverEl) return;
 
     const detachPopover = attachTouchScrollGuard(popoverEl, {
-      verticalScrollSelectors: ['.v3-model-list'],
+      verticalScrollSelectors: ['.v3-model-list', '.v3-model-rail'],
       horizontalScrollSelectors: ['.v3-model-rail', '.v3-model-effort-pills'],
     });
     const detachBackdrop = backdropEl ? attachBackdropTouchLock(backdropEl) : undefined;

@@ -441,6 +441,7 @@ export function GoalHudPanel({
                 placeholder="添加具体验收条件，按 Enter 加入清单…"
                 onChange={(e) => setNewAcText(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     handleAddCriterion();
