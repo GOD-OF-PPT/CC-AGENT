@@ -27,8 +27,16 @@ type windowsSession struct {
 }
 
 func pickWindowsShell(requested string) string {
-	if strings.TrimSpace(requested) != "" {
-		return strings.TrimSpace(requested)
+	req := strings.TrimSpace(requested)
+	if req != "" {
+		// Cross-platform clients or tests may request a POSIX shell path (e.g. "/bin/sh",
+		// "/bin/zsh") against a Windows host; fall back to COMSPEC/cmd.exe when absent.
+		if !strings.HasPrefix(req, "/") {
+			return req
+		}
+		if _, err := os.Stat(req); err == nil {
+			return req
+		}
 	}
 	if comspec := strings.TrimSpace(os.Getenv("COMSPEC")); comspec != "" {
 		return comspec

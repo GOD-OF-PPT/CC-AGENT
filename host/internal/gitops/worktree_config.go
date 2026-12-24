@@ -479,7 +479,81 @@ func isTransientNodeModulesCacheDir(name string) bool {
 	}
 }
 
-func mirrorNodeModulesEntries(srcDir, dstDir string, copyRegularFiles bool) error {
+func stripWindowsExtendedPathPrefix(p string) string {
+	if len(p) >= 8 && strings.EqualFold(p[:8], `\\?\UNC\`) {
+		return `\\` + p[8:]
+	}
+	if strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `\??\`) {
+		return p[4:]
+	}
+	return p
+}
+
+func hasNodeModulesSegment(relSlash string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(relSlash), "/") {
+		if strings.EqualFold(seg, "node_modules") {
+			return true
+		}
+	}
+	return false
+}
+
+func relWithinRoot(root, target string, caseInsensitive bool) (string, bool) {
+	cleanRoot := filepath.Clean(stripWindowsExtendedPathPrefix(strings.TrimSpace(root)))
+	cleanTarget := filepath.Clean(stripWindowsExtendedPathPrefix(strings.TrimSpace(target)))
+	if cleanRoot == "" || cleanRoot == "." || cleanTarget == "" || cleanTarget == "." {
+		return "", false
+	}
+	if caseInsensitive {
+		if strings.EqualFold(cleanTarget, cleanRoot) {
+			return ".", true
+		}
+		sep := string(filepath.Separator)
+		rootWithSep := cleanRoot
+		if !strings.HasSuffix(rootWithSep, sep) {
+			rootWithSep += sep
+		}
+		if len(cleanTarget) > len(rootWithSep) && strings.EqualFold(cleanTarget[:len(rootWithSep)], rootWithSep) {
+			return filepath.ToSlash(cleanTarget[len(rootWithSep):]), true
+		}
+		return "", false
+	}
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+// remapWorktreeLinkTarget resolves a mirrored node_modules link target and remaps
+// in-repository workspace package targets (e.g. Windows NTFS junctions pointing to
+// `E:\repo\packages\protocol\`) to the isolated worktree (`wtPath\packages\protocol`)
+// while keeping shared `.pnpm` store links inside `node_modules` intact.
+func remapWorktreeLinkTarget(
+	repoPath, wtPath, srcEntryDir, dstEntryDir, rawTarget string,
+	caseInsensitive bool,
+) (resolvedTarget string, remapped bool) {
+	cleanedRaw := stripWindowsExtendedPathPrefix(strings.TrimSpace(rawTarget))
+	var srcTargetAbs string
+	if filepath.IsAbs(cleanedRaw) {
+		srcTargetAbs = filepath.Clean(cleanedRaw)
+	} else {
+		srcTargetAbs = filepath.Clean(filepath.Join(srcEntryDir, cleanedRaw))
+	}
+	if relToRepo, insideRepo := relWithinRoot(repoPath, srcTargetAbs, caseInsensitive); insideRepo &&
+		relToRepo != "." &&
+		!hasNodeModulesSegment(relToRepo) &&
+		strings.TrimSpace(wtPath) != "" {
+		wtClean := filepath.Clean(stripWindowsExtendedPathPrefix(wtPath))
+		return filepath.Join(wtClean, filepath.FromSlash(relToRepo)), true
+	}
+	if !filepath.IsAbs(cleanedRaw) && strings.TrimSpace(dstEntryDir) != "" {
+		return filepath.Clean(filepath.Join(dstEntryDir, cleanedRaw)), false
+	}
+	return srcTargetAbs, false
+}
+
+func mirrorNodeModulesEntries(repoPath, wtPath, srcDir, dstDir string, copyRegularFiles bool) error {
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return err
 	}
@@ -502,14 +576,35 @@ func mirrorNodeModulesEntries(srcDir, dstDir string, copyRegularFiles bool) erro
 			if rerr != nil {
 				continue
 			}
+			resolvedTarget, remapped := remapWorktreeLinkTarget(
+				repoPath,
+				wtPath,
+				filepath.Dir(srcEntry),
+				filepath.Dir(dstEntry),
+				target,
+				runtime.GOOS == "windows",
+			)
 			if runtime.GOOS == "windows" {
-				resolvedTarget := target
-				if !filepath.IsAbs(resolvedTarget) {
-					resolvedTarget = filepath.Clean(filepath.Join(filepath.Dir(dstEntry), resolvedTarget))
+				linkTarget := resolvedTarget
+				if remapped {
+					if _, serr := os.Stat(linkTarget); serr != nil {
+						linkTarget = stripWindowsExtendedPathPrefix(target)
+						if !filepath.IsAbs(linkTarget) {
+							linkTarget = filepath.Join(filepath.Dir(srcEntry), linkTarget)
+						}
+						linkTarget = filepath.Clean(linkTarget)
+					}
 				}
-				if st, serr := os.Stat(resolvedTarget); serr == nil && st.IsDir() {
-					if lerr := linkSharedDirectoryOS(resolvedTarget, dstEntry); lerr != nil {
+				if st, serr := os.Stat(linkTarget); serr == nil && st.IsDir() {
+					if lerr := linkSharedDirectoryOS(linkTarget, dstEntry); lerr != nil {
 						return lerr
+					}
+					continue
+				}
+			} else if remapped && filepath.IsAbs(target) {
+				if _, serr := os.Stat(resolvedTarget); serr == nil {
+					if serr := os.Symlink(resolvedTarget, dstEntry); serr != nil {
+						return serr
 					}
 					continue
 				}
@@ -521,13 +616,13 @@ func mirrorNodeModulesEntries(srcDir, dstDir string, copyRegularFiles bool) erro
 		}
 		if d.IsDir() {
 			if name == ".bin" {
-				if berr := mirrorNodeModulesEntries(srcEntry, dstEntry, true); berr != nil {
+				if berr := mirrorNodeModulesEntries(repoPath, wtPath, srcEntry, dstEntry, true); berr != nil {
 					return berr
 				}
 				continue
 			}
 			if strings.HasPrefix(name, "@") {
-				if serr := mirrorNodeModulesEntries(srcEntry, dstEntry, false); serr != nil {
+				if serr := mirrorNodeModulesEntries(repoPath, wtPath, srcEntry, dstEntry, false); serr != nil {
 					return serr
 				}
 				continue
@@ -548,8 +643,8 @@ func mirrorNodeModulesEntries(srcDir, dstDir string, copyRegularFiles bool) erro
 	return nil
 }
 
-func mirrorPnpmSubpackageNodeModules(srcNM, dstNM string) error {
-	return mirrorNodeModulesEntries(srcNM, dstNM, false)
+func mirrorPnpmSubpackageNodeModules(repoPath, wtPath, srcNM, dstNM string) error {
+	return mirrorNodeModulesEntries(repoPath, wtPath, srcNM, dstNM, false)
 }
 
 func linkSharedDirectories(repoPath, wtPath string, dirs []string) (map[string]bool, error) {
@@ -598,7 +693,7 @@ func linkSharedDirectories(repoPath, wtPath string, dirs []string) (map[string]b
 					linked[subRel] = true
 					continue
 				}
-				if err := mirrorPnpmSubpackageNodeModules(subSrc, subDst); err != nil {
+				if err := mirrorPnpmSubpackageNodeModules(repoPath, wtPath, subSrc, subDst); err != nil {
 					return linked, fmt.Errorf("mirror workspace node_modules %s: %w", subRel, err)
 				}
 				linked[subRel] = true

@@ -3,6 +3,7 @@ package gitops
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -320,11 +321,28 @@ func TestPnpmWorkspaceSubpackageNodeModulesMirroredWithWorktreeIsolation(t *test
 	if err := os.MkdirAll(filepath.Join(repo, "apps", "cloud", "node_modules", ".vite-temp"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("../../../node_modules/.pnpm/hono@1/node_modules/hono", filepath.Join(repo, "apps", "cloud", "node_modules", "hono")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("../../../../packages/protocol", filepath.Join(repo, "apps", "cloud", "node_modules", "@cc-agent", "protocol")); err != nil {
-		t.Fatal(err)
+	if runtime.GOOS == "windows" {
+		// Real `pnpm install` on Windows creates NTFS directory junctions with absolute targets
+		// (and works without SeCreateSymbolicLinkPrivilege).
+		if err := linkSharedDirectoryOS(
+			filepath.Join(repo, "node_modules", ".pnpm", "hono@1", "node_modules", "hono"),
+			filepath.Join(repo, "apps", "cloud", "node_modules", "hono"),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if err := linkSharedDirectoryOS(
+			filepath.Join(repo, "packages", "protocol"),
+			filepath.Join(repo, "apps", "cloud", "node_modules", "@cc-agent", "protocol"),
+		); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := os.Symlink("../../../node_modules/.pnpm/hono@1/node_modules/hono", filepath.Join(repo, "apps", "cloud", "node_modules", "hono")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../../../../packages/protocol", filepath.Join(repo, "apps", "cloud", "node_modules", "@cc-agent", "protocol")); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	res, err := CreateWorktreeWithOptions(CreateWorktreeOptions{
@@ -349,6 +367,10 @@ func TestPnpmWorkspaceSubpackageNodeModulesMirroredWithWorktreeIsolation(t *test
 	if err != nil || string(protoBytes) != "wt-local-protocol" {
 		t.Fatalf("expected @cc-agent/protocol to resolve inside worktree, got %q err=%v", string(protoBytes), err)
 	}
+	mainProtoBytes, err := os.ReadFile(filepath.Join(repo, "packages", "protocol", "marker.txt"))
+	if err != nil || string(mainProtoBytes) != "base-protocol" {
+		t.Fatalf("expected main repo packages/protocol untouched, got %q err=%v", string(mainProtoBytes), err)
+	}
 
 	if _, err := os.Lstat(filepath.Join(res.WorktreePath, "apps", "cloud", "node_modules", ".vite-temp")); !os.IsNotExist(err) {
 		t.Fatalf("expected .vite-temp cache directory to be skipped")
@@ -359,5 +381,32 @@ func TestPnpmWorkspaceSubpackageNodeModulesMirroredWithWorktreeIsolation(t *test
 	}
 	if strings.Contains(status, "node_modules") {
 		t.Fatalf("expected node_modules excluded from git status, got: %q", status)
+	}
+}
+
+func TestRemapWorktreeLinkTargetHandlesExtendedPathsAndPnpmStore(t *testing.T) {
+	base := t.TempDir()
+	repo := filepath.Join(base, "cc-agent")
+	wt := filepath.Join(base, ".cc-worktrees", "cc-agent-t-1")
+	srcEntryDir := filepath.Join(repo, "apps", "cloud", "node_modules", "@cc-agent")
+	dstEntryDir := filepath.Join(wt, "apps", "cloud", "node_modules", "@cc-agent")
+
+	// 1. Absolute workspace package target (with Windows \\?\ prefix & mixed case) remaps to wtPath
+	absPkg := filepath.Join(repo, "packages", "protocol")
+	rawExtended := absPkg
+	if runtime.GOOS == "windows" {
+		rawExtended = `\\?\` + strings.ToLower(absPkg) + `\`
+	}
+	gotPkg, remappedPkg := remapWorktreeLinkTarget(repo, wt, srcEntryDir, dstEntryDir, rawExtended, runtime.GOOS == "windows")
+	wantPkg := filepath.Join(wt, "packages", "protocol")
+	if !remappedPkg || !strings.EqualFold(gotPkg, wantPkg) {
+		t.Fatalf("expected workspace package target remapped to %q, got %q (remapped=%v)", wantPkg, gotPkg, remappedPkg)
+	}
+
+	// 2. Shared .pnpm store target inside repo/node_modules MUST NOT remap away from node_modules
+	absStore := filepath.Join(repo, "node_modules", ".pnpm", "hono@1", "node_modules", "hono")
+	gotStore, remappedStore := remapWorktreeLinkTarget(repo, wt, srcEntryDir, dstEntryDir, absStore, runtime.GOOS == "windows")
+	if remappedStore || !strings.EqualFold(gotStore, absStore) {
+		t.Fatalf("expected .pnpm store target preserved at %q, got %q (remapped=%v)", absStore, gotStore, remappedStore)
 	}
 }

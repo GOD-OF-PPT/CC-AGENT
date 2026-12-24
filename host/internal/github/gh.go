@@ -48,7 +48,8 @@ type CreatePRResult struct {
 var prURLRe = regexp.MustCompile(`https?://[^\s]+/pull/(\d+)`)
 
 func runCmd(ctx context.Context, dir, bin string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, bin, args...)
+	launchBin, launchArgs := rpc.UnwrapCommand(bin, args)
+	cmd := exec.CommandContext(ctx, launchBin, launchArgs...)
 	if dir != "" {
 		cmd.Dir = dir
 	}

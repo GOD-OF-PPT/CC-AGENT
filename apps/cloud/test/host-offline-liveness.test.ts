@@ -309,14 +309,18 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
       return tRow?.status === 'review' && sRow?.status === 'interrupted' ? true : null;
     }, 5_000);
 
-    expect(
-      clientEvents.some(
-        (f) =>
-          f.type === 'task.updated' &&
-          (f.payload as { taskId?: string; status?: string })?.taskId === 't_running_disconnect_1' &&
-          (f.payload as { status?: string })?.status === 'review',
-      ),
-    ).toBe(true);
+    await waitFor(
+      async () =>
+        clientEvents.some(
+          (f) =>
+            f.type === 'task.updated' &&
+            (f.payload as { taskId?: string; status?: string })?.taskId === 't_running_disconnect_1' &&
+            (f.payload as { status?: string })?.status === 'review',
+        )
+          ? true
+          : null,
+      3_000,
+    );
 
     clientWs.close();
   });
