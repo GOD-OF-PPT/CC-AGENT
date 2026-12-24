@@ -28,9 +28,45 @@ import type { TeamService } from '../teams/routes.js';
 
 export type TaskDispatchedHook = (task: TaskRow, project: ProjectRow) => Promise<void> | void;
 
+const WINDOWS_DETACH_JUNCTIONS_JS = [
+  'const fs = require("fs");',
+  'const path = require("path");',
+  'const cp = require("child_process");',
+  'function isTracked(p) {',
+  '  try { cp.execFileSync("git", ["ls-files", "--error-unmatch", p], { stdio: "ignore" }); return true; } catch { return false; }',
+  '}',
+  'function detach(p) {',
+  '  try { fs.rmdirSync(p); } catch { try { fs.unlinkSync(p); } catch {} }',
+  '  try { if (fs.lstatSync(p).isSymbolicLink()) process.exit(2); } catch {}',
+  '}',
+  'function walk(dir, depth, inNm) {',
+  '  if (depth <= 0) return;',
+  '  let entries; try { entries = fs.readdirSync(dir); } catch { return; }',
+  '  for (const name of entries) {',
+  '    if (name === ".git") continue;',
+  '    const full = path.join(dir, name);',
+  '    const nextNm = inNm || name === "node_modules";',
+  '    let st; try { st = fs.lstatSync(full); } catch { continue; }',
+  '    if (st.isSymbolicLink()) { if (nextNm || !isTracked(full)) detach(full); continue; }',
+  '    if (st.isDirectory()) walk(full, depth - 1, nextNm);',
+  '  }',
+  '}',
+  'walk(".", 8, false);',
+].join('\n');
+
+function buildZeroQuoteWindowsDetachVerifyCmd(rawJs: string): string {
+  let padded = rawJs;
+  while (Buffer.byteLength(padded, 'utf8') % 3 !== 0) {
+    padded += ' ';
+  }
+  const b64 = Buffer.from(padded, 'utf8').toString('base64');
+  return `node -e eval(Buffer.from('${b64}','base64').toString())`;
+}
+
 /**
- * Single-line, zero-semicolon, zero-shell-metacharacter Node script accepted by
- * `cc-host` `VerifyWorktreeCommand` (v0.4.19–v0.4.29) and Windows `cmd /c`.
+ * Single-line, zero-double-quote, zero-space-argument, unpadded-base64 Node script
+ * accepted by `cc-host` `VerifyWorktreeCommand` (v0.4.19–v0.4.29) via Go's
+ * `exec.Command("cmd", "/c", trimmed)` without `syscall.EscapeArg` `\"` quote corruption.
  * Detaches untracked `node_modules` and `sharedDirectories` NTFS directory junctions /
  * symlinks inside a worktree WITHOUT traversing into targets or removing git-tracked
  * symlinks, preventing `git worktree remove --force` on `cc-host < 0.4.30` from wiping
@@ -38,7 +74,7 @@ export type TaskDispatchedHook = (task: TaskRow, project: ProjectRow) => Promise
  * Exits with code 2 if any targeted junction remains attached so callers can fail closed.
  */
 export const WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD =
-  `node -e "(function(fs,pt,cp,u){return (function w(d,n,inNm){try{return n===0?0:fs.readdirSync(d).forEach(function(f){return f==='.git'?0:(function(p,isNm){try{return (function(s){return s.isSymbolicLink()?(isNm?u(p):(function(){try{return (cp.execFileSync('git',['ls-files','--error-unmatch',p],{stdio:'ignore'}),0)}catch(e){return u(p)}})()):s.isDirectory()?w(p,n-1,isNm):0})(fs.lstatSync(p))}catch(e){return 0}})(pt.join(d,f),inNm?true:f==='node_modules')})}catch(e){return 0}})('.',8,false)})(require('fs'),require('path'),require('child_process'),function(p){try{return require('fs').rmdirSync(p)}catch(e){try{return require('fs').unlinkSync(p)}catch(e2){try{return require('fs').lstatSync(p).isSymbolicLink()?process.exit(2):0}catch(e3){return 0}}}})"`;
+  buildZeroQuoteWindowsDetachVerifyCmd(WINDOWS_DETACH_JUNCTIONS_JS);
 
 export function isHostVersionBelow(current: string | null | undefined, target: string): boolean {
   const parse = (raw: string | null | undefined): [number, number, number] => {

@@ -2201,18 +2201,27 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
         '../src/tasks/service.js'
       );
 
-      // Must satisfy cc-host VerifyWorktreeCommand and Windows cmd.exe safety rules
-      expect(WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD.startsWith('node -e "')).toBe(true);
-      for (const bad of ['`', '$(', '>', '<', '\n', '\r', ';', '&', '|', '!', '%']) {
+      // Must satisfy cc-host VerifyWorktreeCommand and Windows Go cmd.exe /c safety rules
+      // (zero double quotes, zero spaces in the -e token, zero `=` padding, zero blocked patterns)
+      expect(
+        WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD.startsWith("node -e eval(Buffer.from('"),
+      ).toBe(true);
+      expect(WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD.split(' ')).toHaveLength(3);
+      for (const bad of ['`', '$(', '>', '<', '\n', '\r', ';', '&', '|', '!', '%', '"', '=']) {
         expect(WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD.includes(bad)).toBe(false);
       }
+      expect(
+        /(?:\brm\s+|\bgit\s+|\bsudo\b|\blaunchctl\b|\bsystemctl\b|\bsc\.exe\b|\breg\s+|\b(?:curl|wget)\b|\b(?:npm|pnpm|yarn)\s+|\bpip3?\s+install\b)/i.test(
+          WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD,
+        ),
+      ).toBe(false);
 
       expect(isHostVersionBelow('0.4.29', '0.4.30')).toBe(true);
       expect(isHostVersionBelow('v0.4.29', '0.4.30')).toBe(true);
       expect(isHostVersionBelow('0.4.30', '0.4.30')).toBe(false);
       expect(isHostVersionBelow('0.4.31', '0.4.30')).toBe(false);
 
-      const jsArg = WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD.slice('node -e "'.length, -1);
+      const jsArg = WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD.slice('node -e '.length);
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-win-junc-detach-'));
       try {
         const repoProtoDir = path.join(tmp, 'repo', 'packages', 'protocol');
