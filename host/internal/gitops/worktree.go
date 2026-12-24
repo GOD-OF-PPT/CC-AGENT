@@ -615,6 +615,13 @@ func matchesVerifyPrefix(segment string, allowlist []string) bool {
 	if low == "" {
 		return false
 	}
+	if strings.HasPrefix(low, "git diff ") || strings.HasPrefix(low, "git diff\t") {
+		for _, f := range strings.Fields(low) {
+			if f == "--output" || strings.HasPrefix(f, "--output=") {
+				return false
+			}
+		}
+	}
 	for _, entry := range allowlist {
 		e := strings.ToLower(strings.TrimSpace(entry))
 		if e == "" {
@@ -666,6 +673,9 @@ func VerifyWorktreeCommand(worktreePath, command string, safeCommands []string, 
 	normalized := strings.ReplaceAll(trimmed, "&&", ";")
 	if strings.Contains(normalized, "||") || strings.Contains(normalized, "|") {
 		return nil, errors.New("verification command cannot contain pipes or || fallbacks")
+	}
+	if strings.Contains(normalized, "&") {
+		return nil, errors.New("verification command cannot contain background & operators")
 	}
 	segments := strings.Split(normalized, ";")
 	validSegs := 0

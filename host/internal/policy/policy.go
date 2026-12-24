@@ -137,17 +137,44 @@ func classifyHighRisk(worktreeRoot, toolName, cmd, targetPath string) (string, s
 }
 
 func matchesAllowlist(cmd string, allowlist []string) bool {
-	low := strings.ToLower(strings.TrimSpace(cmd))
-	for _, entry := range allowlist {
-		e := strings.ToLower(strings.TrimSpace(entry))
-		if e == "" {
-			continue
+	trimmed := strings.TrimSpace(cmd)
+	if trimmed == "" || len(allowlist) == 0 {
+		return false
+	}
+	if strings.Contains(trimmed, "`") ||
+		strings.Contains(trimmed, "$(") ||
+		strings.ContainsAny(trimmed, "|><\n\r") {
+		return false
+	}
+	normalized := strings.ReplaceAll(trimmed, "&&", ";")
+	if strings.Contains(normalized, "&") {
+		return false
+	}
+	segments := strings.Split(normalized, ";")
+	if len(segments) == 0 {
+		return false
+	}
+	for _, rawSeg := range segments {
+		seg := strings.ToLower(strings.TrimSpace(rawSeg))
+		if seg == "" {
+			return false
 		}
-		if low == e || strings.HasPrefix(low, e+" ") {
-			return true
+		matched := false
+		for _, entry := range allowlist {
+			e := strings.ToLower(strings.TrimSpace(entry))
+			if e == "" {
+				continue
+			}
+			if seg == e || strings.HasPrefix(seg, e+" ") || strings.HasPrefix(seg, e+"\t") {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func isInteractiveQuestionTool(toolName string) bool {
@@ -178,6 +205,15 @@ func isCCAgentControlTool(toolName string) bool {
 		strings.HasPrefix(low, "cc-agent/")
 }
 
+func hasGitDiffOutputFlag(lowCmd string) bool {
+	for _, f := range strings.Fields(lowCmd) {
+		if f == "--output" || strings.HasPrefix(f, "--output=") {
+			return true
+		}
+	}
+	return false
+}
+
 func isReadOnlyTool(toolName, cmd string) bool {
 	lowTool := strings.ToLower(strings.TrimSpace(toolName))
 	switch lowTool {
@@ -188,11 +224,21 @@ func isReadOnlyTool(toolName, cmd string) bool {
 		return false
 	}
 	lowCmd := strings.ToLower(strings.TrimSpace(cmd))
-	for _, prefix := range []string{"git status", "git diff", "git log", "ls", "pwd", "cat "} {
-		if lowCmd == prefix || strings.HasPrefix(lowCmd, prefix+" ") || strings.HasPrefix(lowCmd, prefix) {
-			if !strings.ContainsAny(lowCmd, "|&;><`$") {
+	if strings.ContainsAny(lowCmd, "|&;><`$\n\r") {
+		return false
+	}
+	for _, prefix := range []string{"git status", "git diff", "git log", "ls", "pwd", "cat"} {
+		if prefix == "cat" {
+			if strings.HasPrefix(lowCmd, "cat ") || strings.HasPrefix(lowCmd, "cat\t") {
 				return true
 			}
+			continue
+		}
+		if lowCmd == prefix || strings.HasPrefix(lowCmd, prefix+" ") || strings.HasPrefix(lowCmd, prefix+"\t") {
+			if prefix == "git diff" && hasGitDiffOutputFlag(lowCmd) {
+				return false
+			}
+			return true
 		}
 	}
 	return false
@@ -218,6 +264,29 @@ func isKnownReadOnlySkillOrConfigPath(targetPath string) bool {
 	return false
 }
 
+func resolvePathWithAncestors(p string) string {
+	cleaned := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return resolved
+	}
+	cur := cleaned
+	var suffix []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleaned
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved)
+		}
+	}
+}
+
 func isInsideDir(root, candidate string) bool {
 	absRoot, err1 := filepath.Abs(root)
 	if err1 != nil {
@@ -231,7 +300,9 @@ func isInsideDir(root, candidate string) bool {
 	if err2 != nil {
 		return false
 	}
-	rel, err := filepath.Rel(absRoot, absTarget)
+	realRoot := resolvePathWithAncestors(absRoot)
+	realTarget := resolvePathWithAncestors(absTarget)
+	rel, err := filepath.Rel(realRoot, realTarget)
 	if err != nil {
 		return false
 	}

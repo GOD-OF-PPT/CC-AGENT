@@ -188,6 +188,12 @@ func TestFinishWorktreeMergePushDeployAndVerify(t *testing.T) {
 	if _, err := VerifyWorktreeCommand(wt.WorktreePath, "git push origin main", nil, 30); err == nil {
 		t.Fatalf("expected git push inside verify command to be blocked")
 	}
+	if _, err := VerifyWorktreeCommand(wt.WorktreePath, "git status & echo pwned", nil, 30); err == nil {
+		t.Fatalf("expected background & operator inside verify command to be blocked")
+	}
+	if _, err := VerifyWorktreeCommand(wt.WorktreePath, "git diff --output=pwn.txt", nil, 30); err == nil {
+		t.Fatalf("expected git diff --output file write inside verify command to be blocked")
+	}
 
 	// 2. Power guard blocks shutdown inside deployCommand
 	if _, err := FinishWorktreeWithOptions(FinishWorktreeOptions{

@@ -73,17 +73,76 @@ func checkTokens(tokens []string, depth int) Decision {
 		}
 		base := normalizeBinary(tok)
 		switch base {
-		case "sudo", "doas", "nohup", "time", "command", "builtin", "exec", "start", "call":
+		case "sudo":
 			idx++
-			// skip wrapper flags like sudo -n / env -i
 			for idx < len(tokens) && strings.HasPrefix(tokens[idx], "-") {
+				flag := tokens[idx]
 				idx++
+				if flag == "--" {
+					break
+				}
+				if sudoFlagTakesArg(flag) && idx < len(tokens) {
+					idx++
+				}
+			}
+			continue
+		case "doas":
+			idx++
+			for idx < len(tokens) && strings.HasPrefix(tokens[idx], "-") {
+				flag := tokens[idx]
+				idx++
+				if flag == "--" {
+					break
+				}
+				if (flag == "-u" || flag == "-C") && idx < len(tokens) {
+					idx++
+				}
+			}
+			continue
+		case "nohup", "setsid", "time", "command", "builtin", "exec", "start", "call":
+			idx++
+			for idx < len(tokens) && strings.HasPrefix(tokens[idx], "-") {
+				flag := tokens[idx]
+				idx++
+				if flag == "--" {
+					break
+				}
 			}
 			continue
 		case "env":
 			idx++
-			for idx < len(tokens) && (strings.HasPrefix(tokens[idx], "-") || isEnvAssign(tokens[idx])) {
-				idx++
+			for idx < len(tokens) {
+				t := tokens[idx]
+				if t == "--" {
+					idx++
+					break
+				}
+				if strings.HasPrefix(t, "--split-string=") {
+					if d := checkCommandDepth(strings.TrimPrefix(t, "--split-string="), depth+1); !d.Allowed {
+						return d
+					}
+					idx++
+					continue
+				}
+				if t == "-S" || t == "--split-string" {
+					idx++
+					if idx < len(tokens) {
+						if d := checkCommandDepth(tokens[idx], depth+1); !d.Allowed {
+							return d
+						}
+						idx++
+					}
+					continue
+				}
+				if (t == "-u" || t == "-C" || t == "--unset" || t == "--chdir") && idx+1 < len(tokens) {
+					idx += 2
+					continue
+				}
+				if strings.HasPrefix(t, "-") || isEnvAssign(t) {
+					idx++
+					continue
+				}
+				break
 			}
 			continue
 		}
@@ -100,7 +159,10 @@ func checkTokens(tokens []string, depth int) Decision {
 	switch cmdName {
 	case "sh", "bash", "zsh", "dash", "ksh":
 		for i := 0; i < len(args); i++ {
-			if (args[i] == "-c" || args[i] == "-lc" || args[i] == "-ic") && i+1 < len(args) {
+			if args[i] == "--" {
+				break
+			}
+			if isShellCommandFlag(args[i]) && i+1 < len(args) {
 				if d := checkCommandDepth(args[i+1], depth+1); !d.Allowed {
 					return d
 				}
@@ -212,6 +274,32 @@ func checkTokens(tokens []string, depth int) Decision {
 	}
 
 	return Decision{Allowed: true}
+}
+
+func sudoFlagTakesArg(flag string) bool {
+	switch flag {
+	case "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U",
+		"--user", "--group", "--chdir", "--host", "--prompt", "--role",
+		"--type", "--command-timeout", "--other-user", "--close-from":
+		return true
+	default:
+		return false
+	}
+}
+
+func isShellCommandFlag(arg string) bool {
+	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 2 {
+		return false
+	}
+	hasC := false
+	for _, r := range arg[1:] {
+		if r == 'c' {
+			hasC = true
+		} else if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return false
+		}
+	}
+	return hasC
 }
 
 func isEncodedCommandFlag(flag string) bool {
