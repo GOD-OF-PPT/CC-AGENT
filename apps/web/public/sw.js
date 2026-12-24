@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cc-agent-shell-v30';
+const CACHE_NAME = 'cc-agent-shell-v31';
 const SHELL_URLS = [
   '/manifest.webmanifest',
   '/icon.svg?v=2',

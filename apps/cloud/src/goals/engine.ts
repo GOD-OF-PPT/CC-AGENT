@@ -973,22 +973,34 @@ export class GoalEngine {
                 reason: switchReason,
               }),
             };
-            const persistedTask = await this.persistAndBroadcastGoal(task, switchedGoal, {
-              syncArtifact: true,
-              timelineStatus: 'active',
-              timelineSummary: switchReason,
-            });
-            await this.deps.sessionService.switchExecutor(persistedTask, this.deps.taskService, {
-              targetHarness: fb.harness,
-              targetChannelId: fb.channelId,
-              targetModel: fb.model,
-              targetEffort: fb.effort,
-              executionMode: 'execute',
-              followUpPrompt: built.wirePrompt,
-              reason: `目标模式异常/限流自动轮转 (${fb.via})`,
-              actor: 'system:goal-engine',
-            });
-            return;
+            try {
+              await this.deps.sessionService.switchExecutor(task, this.deps.taskService, {
+                targetHarness: fb.harness,
+                targetChannelId: fb.channelId,
+                targetModel: fb.model,
+                targetEffort: fb.effort,
+                executionMode: 'execute',
+                followUpPrompt: built.wirePrompt,
+                reason: `目标模式异常/限流自动轮转 (${fb.via})`,
+                actor: 'system:goal-engine',
+              });
+              const [updatedAfterSwitch] = await this.deps.db
+                .select()
+                .from(tasks)
+                .where(eq(tasks.id, task.id))
+                .limit(1);
+              await this.persistAndBroadcastGoal(updatedAfterSwitch ?? task, switchedGoal, {
+                syncArtifact: true,
+                timelineStatus: 'active',
+                timelineSummary: switchReason,
+              });
+              return;
+            } catch (switchErr) {
+              const switchMsg = switchErr instanceof Error ? switchErr.message : String(switchErr);
+              errExcerpt = errExcerpt
+                ? `${errExcerpt}; 备选轮转失败: ${switchMsg}`
+                : `备选轮转失败: ${switchMsg}`;
+            }
           }
         }
 
