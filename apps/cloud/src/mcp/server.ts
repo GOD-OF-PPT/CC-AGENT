@@ -1234,6 +1234,19 @@ export class McpOrchestrationService {
       ctx.taskId ||
       (await this.resolveCallerTaskId(explicitTaskArg || undefined, ctx)) ||
       undefined;
+    if (ctx.hostId && effectiveTaskId) {
+      const [boundTask] = await db
+        .select({ hostId: tasks.hostId })
+        .from(tasks)
+        .where(eq(tasks.id, effectiveTaskId))
+        .limit(1);
+      if (!boundTask) {
+        throw new Error(`Task ${effectiveTaskId} not found`);
+      }
+      if (boundTask.hostId !== ctx.hostId) {
+        throw new Error('Task is not owned by the authenticated host');
+      }
+    }
     const actor = ctx.actor || 'mcp-orchestrator';
 
     switch (toolName) {
