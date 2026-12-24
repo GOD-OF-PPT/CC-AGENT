@@ -1090,7 +1090,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const resolvedModelCatalog = useMemo(() => {
     if (effectiveChannelId) {
       const ch = modelChannels.find((c) => c.id === effectiveChannelId);
-      return resolveChannelModels(ch, effectiveModel);
+      return resolveChannelModels(ch, effectiveModel, modelCatalogs, activeHost?.id);
     }
     return resolveHarnessModels(modelCatalogs, activeHost?.id, effectiveHarness, effectiveModel);
   }, [
@@ -2730,7 +2730,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               type="button"
               className="cc-mini-btn"
               disabled={skillsRefreshing}
-              onPointerDown={(e) => e.preventDefault()}
+              onPointerDown={handleSubmitCtaPointerDown}
               onClick={() => {
                 void handleRefreshSkills();
               }}
@@ -2746,7 +2746,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 type="button"
                 className="cc-mini-btn"
                 disabled={skillsRefreshing}
-                onPointerDown={(e) => e.preventDefault()}
+                onPointerDown={handleSubmitCtaPointerDown}
                 onClick={() => void handleRefreshSkills()}
               >
                 重新扫描 Skills
@@ -2778,7 +2778,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     onPointerEnter={(e) => {
                       if (e.pointerType === 'mouse') setPopoverIdx(idx);
                     }}
-                    onPointerDown={(e) => e.preventDefault()}
+                    onPointerDown={handleSubmitCtaPointerDown}
                     onClick={() => {
                       applySlashEntry(item);
                     }}
@@ -2822,7 +2822,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               type="button"
               className="cc-mini-btn"
               disabled={skillsRefreshing}
-              onPointerDown={(e) => e.preventDefault()}
+              onPointerDown={handleSubmitCtaPointerDown}
               onClick={() => {
                 void handleRefreshSkills();
               }}
@@ -2842,7 +2842,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 type="button"
                 className="cc-mini-btn"
                 disabled={skillsRefreshing}
-                onPointerDown={(e) => e.preventDefault()}
+                onPointerDown={handleSubmitCtaPointerDown}
                 onClick={() => void handleRefreshSkills()}
               >
                 立即扫描 Skills
@@ -2872,7 +2872,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     onPointerEnter={(e) => {
                       if (e.pointerType === 'mouse') setPopoverIdx(idx);
                     }}
-                    onPointerDown={(e) => e.preventDefault()}
+                    onPointerDown={handleSubmitCtaPointerDown}
                     onClick={() => {
                       applySkillChip(item);
                     }}
@@ -2945,7 +2945,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   onPointerEnter={(e) => {
                     if (e.pointerType === 'mouse') setPopoverIdx(idx);
                   }}
-                  onPointerDown={(e) => e.preventDefault()}
+                  onPointerDown={handleSubmitCtaPointerDown}
                   onClick={() => {
                     applyAtMention(item);
                   }}

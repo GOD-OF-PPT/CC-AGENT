@@ -22533,7 +22533,11 @@ html[data-kb-open='1'] .v3-channel-form-footer {
     min-height: 40px;
   }
 
-  /* UX-13: Comfortable QueueTray controls when expanded on mobile */
+  /* UX-13: Comfortable QueueTray controls when expanded on mobile (wrap cleanly at 320/375px) */
+  .v3-queue-head-actions,
+  .v3-queue-actions {
+    flex-wrap: wrap;
+  }
   .v3-queue-head-actions .cc-mini-btn,
   .v3-queue-actions .cc-mini-btn {
     min-height: 36px;
@@ -22555,6 +22559,9 @@ html[data-kb-open='1'] .v3-channel-form-footer {
     border-bottom: 1px solid var(--hair) !important;
     width: 100% !important;
   }
+  html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-rail {
+    max-height: 84px !important;
+  }
   .v3-model-popover.is-mobile-sheet .v3-model-rail-divider {
     flex-basis: 100% !important;
     border-left: 0 !important;
@@ -22570,9 +22577,11 @@ html[data-kb-open='1'] .v3-channel-form-footer {
     border: 1px solid var(--hair) !important;
     background: var(--surface) !important;
   }
+  .v3-model-popover.is-mobile-sheet .v3-model-effort-pill,
   .v3-model-popover.is-mobile-sheet .v3-effort-btn {
-    min-height: 38px !important;
-    padding: 0 12px !important;
+    min-height: 36px !important;
+    height: auto !important;
+    padding: 0 11px !important;
   }
 
   /* UX-20: NewTaskModal wrapping pill grid & comfortable touch height on mobile */

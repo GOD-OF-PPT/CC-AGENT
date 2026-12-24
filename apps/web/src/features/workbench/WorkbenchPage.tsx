@@ -514,6 +514,7 @@ export function WorkbenchPage({
     value: string;
     error: string | null;
   } | null>(null);
+  const mobileRenameBackdropRef = useRef<HTMLDivElement | null>(null);
   const mobileRenameCardRef = useRef<HTMLDivElement | null>(null);
   const cancelContractConfirm = useConfirmArm(3500);
   const quickPromptReplaceConfirm = useConfirmArm(3500);
@@ -526,6 +527,19 @@ export function WorkbenchPage({
     onClose: () => setMobileRenameModal(null),
   });
   useBackDismiss(Boolean(mobileRenameModal), () => setMobileRenameModal(null), 'mobile-rename-modal');
+  useEffect(() => {
+    if (!mobileRenameModal) return;
+    const detachBackdrop = mobileRenameBackdropRef.current
+      ? attachBackdropTouchLock(mobileRenameBackdropRef.current)
+      : undefined;
+    const detachCard = mobileRenameCardRef.current
+      ? attachTouchScrollGuard(mobileRenameCardRef.current)
+      : undefined;
+    return () => {
+      detachBackdrop?.();
+      detachCard?.();
+    };
+  }, [Boolean(mobileRenameModal)]);
   const [isMobileDockViewport, setIsMobileDockViewport] = useState<boolean>(
     () => typeof window !== 'undefined' && window.innerWidth <= 920,
   );
@@ -6372,6 +6386,7 @@ export function WorkbenchPage({
         typeof document !== 'undefined' &&
         createPortal(
           <div
+            ref={mobileRenameBackdropRef}
             role="dialog"
             aria-modal="true"
             aria-label="重命名会话"
