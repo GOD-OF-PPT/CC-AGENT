@@ -273,7 +273,8 @@ export function mountPlanRoutes(router: Hono<AuthEnv>, mcpService: McpOrchestrat
       const res = await mcpService.cancelHandoffContract(id, contractId, auth.user.username);
       return c.json(res);
     } catch (err) {
-      return c.json({ error: (err as Error).message }, 404);
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
     }
   });
 

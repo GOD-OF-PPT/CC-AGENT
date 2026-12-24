@@ -50,6 +50,7 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
   }> = [];
 
   const finishCalls: Array<Record<string, unknown>> = [];
+  let failNextFinishError: string | null = null;
   const verifyCalls: Array<Record<string, unknown>> = [];
   const artifactStore = new Map<string, string>();
   let hostSeq = 1;
@@ -422,6 +423,16 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
         if (frame.type === 'git.worktree.finish') {
           const p = frame.payload ?? {};
           finishCalls.push(p);
+          if (failNextFinishError) {
+            const errMsg = failNextFinishError;
+            failNextFinishError = null;
+            hostWs!.send(
+              JSON.stringify(
+                createWSFrame('git.response', { ok: false, error: errMsg }, { id: frame.id }),
+              ),
+            );
+            return;
+          }
           hostWs!.send(
             JSON.stringify(
               createWSFrame(
@@ -914,5 +925,74 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
     expect(
       srcDetail.data.approvals.some((a) => a.category === 'ask_human' && a.status === 'pending'),
     ).toBe(true);
+  });
+
+  it('enforces reviewer identity, disposal policy/deployCommand anti-escalation, approval rollback on failure, and safe contract cancellation', async () => {
+    const mkTask = (title: string, harness: string, model: string) =>
+      apiJson<{ id: string }>('/api/tasks', {
+        method: 'POST',
+        body: { projectId, title, description: title, harness, model },
+      }).then((r) => r.data.id);
+
+    const [srcId, revId, bystanderId] = await Promise.all([
+      mkTask('高敏权限边界验收源任务', 'codex', 'gpt-6.2-sol'),
+      mkTask('指定独立验收官', 'claude', 'claude-opus-4-6'),
+      mkTask('无关第三方会话', 'claude', 'claude-opus-4-6'),
+    ]);
+    for (const tid of [srcId, revId, bystanderId]) {
+      const ses = await waitFor(async () => startedSessions.find((s) => s.taskId === tid));
+      emitHostEvent(tid, ses.sessionId, 'status', { status: 'idle' });
+    }
+
+    const reqRes = await callHostMcp<{ ok: boolean; contract: { id: string } }>(
+      'request_task_acceptance',
+      { reviewerTaskId: revId, summary: '仅允许人工确认后处置', disposalPolicy: 'require_human_approval', triggerMode: 'immediate' },
+      { taskId: srcId },
+    );
+    expect(reqRes.ok).toBe(true);
+    const contractId = reqRes.contract.id;
+    emitHostEvent(revId, startedSessions.filter((s) => s.taskId === revId).pop()!.sessionId, 'status', { status: 'idle' });
+
+    // 1. Self-approval bypass (by sourceTaskId & contractId) and unassigned third-party caller MUST be rejected
+    await expect(callHostMcp('submit_acceptance_verdict', { sourceTaskId: srcId, verdict: 'approved', summary: 'self' }, { taskId: srcId })).rejects.toThrow(/cannot submit acceptance verdict for its own/i);
+    await expect(callHostMcp('submit_acceptance_verdict', { contractId, verdict: 'approved', summary: 'self-cid' }, { taskId: srcId })).rejects.toThrow(/cannot submit acceptance verdict for its own/i);
+    await expect(callHostMcp('submit_acceptance_verdict', { sourceTaskId: srcId, verdict: 'approved', summary: 'bystander' }, { taskId: bystanderId })).rejects.toThrow(/Only assigned reviewer task/i);
+
+    // 2. Escalating disposalAction above `require_human_approval` or overriding deployCommand MUST be rejected
+    await expect(callHostMcp('submit_acceptance_verdict', { contractId, verdict: 'approved', summary: 'escalate', disposalAction: 'merge_push_deploy' }, { taskId: revId })).rejects.toThrow(/Cannot escalate disposalAction/i);
+    await expect(callHostMcp('submit_acceptance_verdict', { contractId, verdict: 'approved', summary: 'inject', deployCommand: 'echo arbitrary_cmd' }, { taskId: revId })).rejects.toThrow(/cannot override contract deployCommand/i);
+
+    // 3. Assigned reviewer approval creates pending `acceptance_disposal` approval; duplicate verdict is rejected
+    const approvedRes = await callHostMcp<{ ok: boolean; status: string; approvalId: string }>(
+      'submit_acceptance_verdict',
+      { contractId, verdict: 'approved', summary: '核验通过，等待人工确认合入部署' },
+      { taskId: revId },
+    );
+    expect(approvedRes.status).toBe('waiting_human_disposal_approval');
+    const approvalId = approvedRes.approvalId;
+    await expect(callHostMcp('submit_acceptance_verdict', { contractId, verdict: 'approved', summary: 'dup' }, { taskId: revId })).rejects.toThrow(/not awaiting verdict/i);
+
+    // 4. Transient disposal failure rolls approval back to `pending` (never permanently wedged)
+    failNextFinishError = 'merge conflict in src/feature.ts';
+    const failDecide = await apiJson<{ error: string }>(`/api/approvals/${approvalId}/decide`, { method: 'POST', body: { decision: 'allow_once' } });
+    expect(failDecide.status).toBe(400);
+    expect(failDecide.data.error).toContain('merge conflict');
+    const pendingList = await apiJson<{ items: Array<{ id: string }> }>('/api/approvals?status=pending');
+    expect(pendingList.data.items.some((a) => a.id === approvalId)).toBe(true);
+
+    // 5. Cancelling the contract atomically denies its pending approval, restores sourceTask to `review`, and blocks late disposal
+    const cancelRes = await apiJson<{ ok: boolean; status: string }>(`/api/tasks/${srcId}/handoff-contracts/${contractId}`, { method: 'DELETE' });
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.data.status).toBe('cancelled');
+
+    const srcAfterCancel = await apiJson<{ task: { status: string }; approvals: Array<{ id: string; status: string }> }>(`/api/tasks/${srcId}`);
+    expect(srcAfterCancel.data.task.status).toBe('review');
+    expect(srcAfterCancel.data.approvals.find((a) => a.id === approvalId)?.status).toBe('denied');
+
+    const finishCountAfterCancel = finishCalls.length;
+    const lateApprove = await apiJson<{ error: string }>(`/api/approvals/${approvalId}/decide`, { method: 'POST', body: { decision: 'allow_once' } });
+    expect(lateApprove.status).toBe(400);
+    expect(lateApprove.data.error).toContain('already resolved');
+    expect(finishCalls.length).toBe(finishCountAfterCancel);
   });
 });

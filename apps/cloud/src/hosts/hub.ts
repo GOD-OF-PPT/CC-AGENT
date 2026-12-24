@@ -381,8 +381,12 @@ export class HostHub {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       return false;
     }
-    ws.send(JSON.stringify(frame));
-    return true;
+    try {
+      ws.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -621,6 +625,7 @@ export class HostHub {
   private bindHostSocket(hostId: string, hostName: string, ws: WebSocket): void {
     const prev = this.hostSockets.get(hostId);
     if (prev && prev !== ws) {
+      this.rejectPendingRpcsForHost(hostId, 'replaced');
       try {
         prev.close(1000, 'replaced');
       } catch {
@@ -690,7 +695,7 @@ export class HostHub {
       frame.id
     ) {
       const pending = this.pendingRpcs.get(frame.id);
-      if (pending) {
+      if (pending && pending.hostId === hostId) {
         this.pendingRpcs.delete(frame.id);
         pending.resolve(frame);
         return;
@@ -716,9 +721,21 @@ export class HostHub {
         const resolvedName = payload.name || existing.name;
         this.hostNames.set(hostId, resolvedName);
 
+        let persistedLastAckSeq = Number(existing.lastAckSeq ?? 0);
         const now = new Date();
         await this.enqueueHostDbWrite(hostId, async () => {
           if (!this.isCurrentHostSocket(hostId, ws)) return;
+          const [latestHost] = await this.db
+            .select({ lastAckSeq: hosts.lastAckSeq })
+            .from(hosts)
+            .where(eq(hosts.id, hostId))
+            .limit(1);
+          if (latestHost) {
+            persistedLastAckSeq = Math.max(
+              persistedLastAckSeq,
+              Number(latestHost.lastAckSeq ?? 0),
+            );
+          }
           await this.db
             .update(hosts)
             .set({
@@ -741,7 +758,7 @@ export class HostHub {
 
         const lastAckSeq = Math.max(
           this.hostLastAckSeq.get(hostId) ?? 0,
-          Number(existing.lastAckSeq ?? 0),
+          persistedLastAckSeq,
         );
         this.hostLastAckSeq.set(hostId, lastAckSeq);
         const reportedLastSeq = Number(payload.lastSeq ?? 0);
@@ -893,9 +910,10 @@ export class HostHub {
       env.eventType === 'rate_limit' &&
       !isExhaustedRateLimitEventPayload((env.payload ?? {}) as Record<string, unknown>);
 
+    let alreadyPersisted = false;
     if (!isBenignRateLimitTelemetry) {
       try {
-        await this.db
+        const inserted = await this.db
           .insert(hostEvents)
           .values({
             id: `hev_${crypto.randomUUID().replace(/-/g, '')}`,
@@ -906,7 +924,9 @@ export class HostHub {
             eventType: env.eventType ?? 'status',
             payloadJson: sanitizePgValue(env.payload ?? {}),
           })
-          .onConflictDoNothing({ target: [hostEvents.hostId, hostEvents.seq] });
+          .onConflictDoNothing({ target: [hostEvents.hostId, hostEvents.seq] })
+          .returning({ id: hostEvents.id });
+        alreadyPersisted = inserted.length === 0;
       } catch (err) {
         // Never let a single malformed host.event crash the server or block cloud.ack
         // (which would wedge the host's ReplayBuffer into an infinite poison-pill loop).
@@ -924,7 +944,8 @@ export class HostHub {
         .from(hosts)
         .where(eq(hosts.id, hostId))
         .limit(1);
-      nextAck = Math.max(Number(h?.lastAckSeq ?? 0), seq);
+      nextAck = Math.max(this.hostLastAckSeq.get(hostId) ?? 0, Number(h?.lastAckSeq ?? 0), seq);
+      this.hostLastAckSeq.set(hostId, nextAck);
       const stillOnline = this.isCurrentHostSocket(hostId, ws);
       await this.db
         .update(hosts)
@@ -946,7 +967,7 @@ export class HostHub {
       }
     }
 
-    if (isBenignRateLimitTelemetry) {
+    if (isBenignRateLimitTelemetry || alreadyPersisted) {
       return;
     }
 

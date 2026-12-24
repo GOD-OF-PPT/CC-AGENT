@@ -96,6 +96,16 @@ export type HandoffDisposalPolicy = (typeof HANDOFF_DISPOSAL_POLICIES)[number];
 export const DEFAULT_HANDOFF_DISPOSAL_POLICY: HandoffDisposalPolicy = 'merge_push_deploy';
 export const DEFAULT_HANDOFF_MAX_ROUNDS = 5;
 
+const DISPOSAL_POLICY_PRIVILEGE: Record<HandoffDisposalPolicy, number> = {
+  report_only: 0,
+  require_human_approval: 1,
+  commit: 2,
+  create_pr: 3,
+  merge: 4,
+  merge_and_push: 5,
+  merge_push_deploy: 6,
+};
+
 export interface AcceptanceFindingItem {
   file?: string;
   line?: number;
@@ -1070,6 +1080,7 @@ export class McpOrchestrationService {
   private learningService: LearningAndEvolutionService | null = null;
   private readonly settledSubtaskKeys = new Set<string>();
   private readonly settledHandoffKeys = new Set<string>();
+  private readonly activeVerdictContracts = new Set<string>();
   private readonly parentWakeChains = new Map<string, Promise<unknown>>();
 
   constructor(deps: McpOrchestrationDeps) {
@@ -5436,17 +5447,46 @@ export class McpOrchestrationService {
         .limit(1);
       contract = found;
     } else if (opts.sourceTaskId) {
+      if (opts.reviewerTaskId && opts.reviewerTaskId === opts.sourceTaskId) {
+        throw new Error(
+          'Source task cannot submit acceptance verdict for its own handoff contract',
+        );
+      }
       const candidates = await db
         .select()
         .from(taskHandoffContracts)
         .where(eq(taskHandoffContracts.sourceTaskId, opts.sourceTaskId))
         .orderBy(desc(taskHandoffContracts.updatedAt));
-      contract =
-        candidates.find(
-          (c) =>
-            (c.status === 'in_review' || c.status === 'armed') &&
-            (!opts.reviewerTaskId || c.reviewerTaskId === opts.reviewerTaskId),
-        ) ?? candidates[0];
+      contract = candidates.find(
+        (c) =>
+          c.status === 'in_review' &&
+          (!opts.reviewerTaskId || c.reviewerTaskId === opts.reviewerTaskId),
+      );
+      if (!contract && candidates.length > 0) {
+        const activeOtherReviewer = opts.reviewerTaskId
+          ? candidates.find(
+              (c) => c.status === 'in_review' && c.reviewerTaskId !== opts.reviewerTaskId,
+            )
+          : undefined;
+        if (activeOtherReviewer) {
+          throw new Error(
+            `Only assigned reviewer task ${activeOtherReviewer.reviewerTaskId} may submit acceptance verdicts for contract ${activeOtherReviewer.id}`,
+          );
+        }
+        const matchedLatest = opts.reviewerTaskId
+          ? candidates.find((c) => c.reviewerTaskId === opts.reviewerTaskId)
+          : candidates[0];
+        if (matchedLatest) {
+          throw new Error(
+            `Handoff contract ${matchedLatest.id} is not awaiting verdict (status=${matchedLatest.status})`,
+          );
+        }
+        if (opts.reviewerTaskId) {
+          throw new Error(
+            `Only assigned reviewer task ${candidates[0]!.reviewerTaskId} may submit acceptance verdicts for contract ${candidates[0]!.id}`,
+          );
+        }
+      }
     } else if (opts.reviewerTaskId) {
       const candidates = await db
         .select()
@@ -5467,6 +5507,56 @@ export class McpOrchestrationService {
         'No matching handoff acceptance contract found; specify sourceTaskId or contractId',
       );
     }
+
+    if (opts.reviewerTaskId) {
+      if (opts.reviewerTaskId === contract.sourceTaskId) {
+        throw new Error(
+          'Source task cannot submit acceptance verdict for its own handoff contract',
+        );
+      }
+      if (opts.reviewerTaskId !== contract.reviewerTaskId) {
+        throw new Error(
+          `Only assigned reviewer task ${contract.reviewerTaskId} may submit acceptance verdicts for contract ${contract.id}`,
+        );
+      }
+    }
+
+    if (contract.status !== 'in_review') {
+      throw new Error(
+        `Handoff contract ${contract.id} is not awaiting verdict (status=${contract.status})`,
+      );
+    }
+
+    if (this.activeVerdictContracts.has(contract.id)) {
+      throw new Error(`Handoff contract ${contract.id} verdict is already being processed`);
+    }
+    this.activeVerdictContracts.add(contract.id);
+    try {
+      return await this.submitAcceptanceVerdictInner(contract, opts);
+    } finally {
+      this.activeVerdictContracts.delete(contract.id);
+    }
+  }
+
+  private async submitAcceptanceVerdictInner(
+    contract: TaskHandoffContractRow,
+    opts: {
+      reviewerTaskId: string | null;
+      reviewerSessionId?: string | null;
+      sourceTaskId?: string;
+      contractId?: string;
+      verdict: 'approved' | 'changes_requested' | 'escalate';
+      summary: string;
+      findings: AcceptanceFindingItem[];
+      disposalAction?: HandoffDisposalPolicy;
+      commitMessage?: string;
+      prTitle?: string;
+      prBody?: string;
+      deployCommand?: string;
+      actor: string;
+    },
+  ): Promise<Record<string, unknown>> {
+    const { db } = this.deps;
 
     const [[sourceTask], [reviewerTask]] = await Promise.all([
       db.select().from(tasks).where(eq(tasks.id, contract.sourceTaskId)).limit(1),
@@ -5612,15 +5702,38 @@ export class McpOrchestrationService {
     }
 
     // Branch 3: APPROVED -> Execute disposal policy (default: merge_push_deploy!)
-    const effectiveDisposal: HandoffDisposalPolicy =
-      opts.disposalAction ??
-      ((HANDOFF_DISPOSAL_POLICIES as readonly string[]).includes(contract.disposalPolicy)
-        ? (contract.disposalPolicy as HandoffDisposalPolicy)
-        : DEFAULT_HANDOFF_DISPOSAL_POLICY);
+    const contractPolicy: HandoffDisposalPolicy = (
+      HANDOFF_DISPOSAL_POLICIES as readonly string[]
+    ).includes(contract.disposalPolicy)
+      ? (contract.disposalPolicy as HandoffDisposalPolicy)
+      : DEFAULT_HANDOFF_DISPOSAL_POLICY;
+    if (
+      opts.disposalAction &&
+      DISPOSAL_POLICY_PRIVILEGE[opts.disposalAction] > DISPOSAL_POLICY_PRIVILEGE[contractPolicy]
+    ) {
+      throw new Error(
+        `Cannot escalate disposalAction "${opts.disposalAction}" beyond contract policy "${contractPolicy}"`,
+      );
+    }
+    const isAgentCaller = Boolean(opts.reviewerTaskId) || opts.actor.startsWith('host:');
+    const trimmedDeployOverride = opts.deployCommand?.trim() || '';
+    const configuredDeployCommand = contract.deployCommand?.trim() || '';
+    if (
+      isAgentCaller &&
+      trimmedDeployOverride &&
+      trimmedDeployOverride !== configuredDeployCommand
+    ) {
+      throw new Error(
+        'Agent callers cannot override contract deployCommand; configure deployCommand on the project or handoff contract instead',
+      );
+    }
+    const effectiveDisposal: HandoffDisposalPolicy = opts.disposalAction ?? contractPolicy;
     const commitMessage =
       opts.commitMessage ||
       `feat(cc-agent): ${sourceTask.title.slice(0, 72)} (verified by ${contract.reviewerTaskId})`;
-    const deployCommand = opts.deployCommand ?? contract.deployCommand ?? null;
+    const deployCommand = isAgentCaller
+      ? (contract.deployCommand ?? null)
+      : (opts.deployCommand ?? contract.deployCommand ?? null);
 
     if (effectiveDisposal === 'require_human_approval') {
       const approvalId = `apr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -6069,6 +6182,33 @@ export class McpOrchestrationService {
       .limit(1);
     if (!contract) return true;
 
+    if (
+      contract.status !== 'approved' ||
+      (contract.pendingApprovalId && contract.pendingApprovalId !== info.approval.id)
+    ) {
+      if (info.decision === 'allow_once') {
+        const staleNote = `契约当前状态为 ${contract.status}，无法执行处置`;
+        await db
+          .update(approvals)
+          .set({ status: 'denied', decisionNote: staleNote, resolvedAt: new Date() })
+          .where(eq(approvals.id, info.approval.id))
+          .catch(() => {});
+        this.deps.hub.broadcastToClients(
+          createWSFrame('approval.updated', {
+            approvalId: info.approval.id,
+            taskId: info.approval.taskId,
+            status: 'denied',
+            decision: 'deny',
+            note: staleNote,
+          }),
+        );
+        throw new Error(
+          `Handoff contract ${contract.id} is not awaiting disposal approval (status=${contract.status})`,
+        );
+      }
+      return true;
+    }
+
     const [[sourceTask], [reviewerTask]] = await Promise.all([
       db.select().from(tasks).where(eq(tasks.id, contract.sourceTaskId)).limit(1),
       db.select().from(tasks).where(eq(tasks.id, contract.reviewerTaskId)).limit(1),
@@ -6088,7 +6228,7 @@ export class McpOrchestrationService {
       await db
         .update(tasks)
         .set({ status: 'review', updatedAt: new Date() })
-        .where(eq(tasks.id, sourceTask.id));
+        .where(and(eq(tasks.id, sourceTask.id), eq(tasks.status, 'waiting_approval')));
       this.deps.hub.broadcastToClients(
         createWSFrame('task.updated', {
           taskId: sourceTask.id,
@@ -6110,27 +6250,50 @@ export class McpOrchestrationService {
         ? rawAction
         : 'merge_push_deploy';
 
-    await this.executeAcceptanceDisposal({
-      contract,
-      sourceTask,
-      reviewerTask: reviewerTask ?? null,
-      disposalAction,
-      commitMessage:
-        typeof raw.commitMessage === 'string' && raw.commitMessage.trim()
-          ? raw.commitMessage
-          : `feat(cc-agent): ${sourceTask.title.slice(0, 72)}`,
-      prTitle: typeof raw.prTitle === 'string' ? raw.prTitle : undefined,
-      prBody: typeof raw.prBody === 'string' ? raw.prBody : undefined,
-      deployCommand: typeof raw.deployCommand === 'string' ? raw.deployCommand : contract.deployCommand,
-      verdictSummary:
-        typeof raw.verdictSummary === 'string'
-          ? raw.verdictSummary
-          : contract.verdictSummary || '人工确认验收通过并执行处置',
-      findings: Array.isArray(contract.findingsJson)
-        ? (contract.findingsJson as AcceptanceFindingItem[])
-        : [],
-      actor: info.actor,
-    });
+    try {
+      await this.executeAcceptanceDisposal({
+        contract,
+        sourceTask,
+        reviewerTask: reviewerTask ?? null,
+        disposalAction,
+        commitMessage:
+          typeof raw.commitMessage === 'string' && raw.commitMessage.trim()
+            ? raw.commitMessage
+            : `feat(cc-agent): ${sourceTask.title.slice(0, 72)}`,
+        prTitle: typeof raw.prTitle === 'string' ? raw.prTitle : undefined,
+        prBody: typeof raw.prBody === 'string' ? raw.prBody : undefined,
+        deployCommand:
+          typeof raw.deployCommand === 'string' ? raw.deployCommand : contract.deployCommand,
+        verdictSummary:
+          typeof raw.verdictSummary === 'string'
+            ? raw.verdictSummary
+            : contract.verdictSummary || '人工确认验收通过并执行处置',
+        findings: Array.isArray(contract.findingsJson)
+          ? (contract.findingsJson as AcceptanceFindingItem[])
+          : [],
+        actor: info.actor,
+      });
+    } catch (err) {
+      // Transient host disconnect / merge conflict must NOT consume the pending approval!
+      await db
+        .update(approvals)
+        .set({
+          status: 'pending',
+          decisionNote: null,
+          resolvedAt: null,
+        })
+        .where(eq(approvals.id, info.approval.id))
+        .catch(() => {});
+      this.deps.hub.broadcastToClients(
+        createWSFrame('approval.updated', {
+          approvalId: info.approval.id,
+          taskId: info.approval.taskId,
+          status: 'pending',
+          category: info.approval.category,
+        }),
+      );
+      throw err;
+    }
     return true;
   }
 
@@ -6244,10 +6407,57 @@ export class McpOrchestrationService {
     if (!contract || (contract.sourceTaskId !== taskId && contract.reviewerTaskId !== taskId)) {
       throw new Error('Handoff contract not found for task');
     }
+    if (contract.status === 'disposed') {
+      throw new Error('Cannot cancel an already disposed handoff contract');
+    }
+    const now = new Date();
     await db
       .update(taskHandoffContracts)
-      .set({ status: 'cancelled', updatedAt: new Date() })
+      .set({ status: 'cancelled', pendingApprovalId: null, updatedAt: now })
       .where(eq(taskHandoffContracts.id, contractId));
+
+    if (contract.pendingApprovalId) {
+      const cancelNote = '验收契约已取消';
+      const cancelledApprovals = await db
+        .update(approvals)
+        .set({ status: 'denied', decisionNote: cancelNote, resolvedAt: now })
+        .where(and(eq(approvals.id, contract.pendingApprovalId), eq(approvals.status, 'pending')))
+        .returning({ id: approvals.id });
+      if (cancelledApprovals.length > 0) {
+        this.deps.hub.broadcastToClients(
+          createWSFrame('approval.updated', {
+            approvalId: contract.pendingApprovalId,
+            taskId: contract.sourceTaskId,
+            status: 'denied',
+            decision: 'deny',
+            note: cancelNote,
+          }),
+        );
+        const remaining = await db
+          .select({ id: approvals.id })
+          .from(approvals)
+          .where(and(eq(approvals.taskId, contract.sourceTaskId), eq(approvals.status, 'pending')))
+          .limit(1);
+        if (remaining.length === 0) {
+          const restored = await db
+            .update(tasks)
+            .set({ status: 'review', updatedAt: now })
+            .where(and(eq(tasks.id, contract.sourceTaskId), eq(tasks.status, 'waiting_approval')))
+            .returning({ id: tasks.id });
+          if (restored.length > 0) {
+            this.deps.hub.broadcastToClients(
+              createWSFrame('task.updated', {
+                taskId: contract.sourceTaskId,
+                status: 'review',
+                handoffContractId: contractId,
+                handoffStatus: 'cancelled',
+              }),
+            );
+          }
+        }
+      }
+    }
+
     await recordAudit(db, {
       actor,
       action: 'task.handoff_contract.cancelled',
