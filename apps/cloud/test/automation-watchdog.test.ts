@@ -5,6 +5,7 @@ import {
   createAutomationRoutes,
   isValidCronExpr,
   isValidFiveFieldCronExpr,
+  isValidTimeZone,
   matchesCron,
 } from '../src/automations/routes.js';
 import type { AuthEnv } from '../src/auth/middleware.js';
@@ -1071,5 +1072,92 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
     expect(steps[0]?.status).toBe('running');
     expect(startedStepPrompts[0]).toContain('[WORKFLOW_AUDIT_ARCH]');
     expect(startedStepPrompts[0]).toContain('检查离线自愈链路');
+  });
+
+  it('validates IANA timezones, preserves sibling fields & watchdogEnabled invariants across PATCH /:id, resets cleared custom prompts, and prevents due-runAt spin on watchdog_task', async () => {
+    expect(isValidTimeZone('Asia/Shanghai')).toBe(true);
+    expect(isValidTimeZone('UTC')).toBe(true);
+    expect(isValidTimeZone('Invalid/No_Such_Zone')).toBe(false);
+    expect(isValidTimeZone('')).toBe(false);
+
+    await expect(
+      scheduler.createSchedule({ projectId: PROJECT_ID, name: 'typo-tz', cronExpr: '0 9 * * *', timezone: 'Asia/Shanghia', actor: 'tester' }),
+    ).rejects.toThrow(/Invalid IANA timezone/i);
+
+    await dbHandle.db.update(tasks).set({ description: '实现完整支付对账与幂等补偿闭环' }).where(eq(tasks.id, TASK_ID));
+
+    // syncTaskWatchdog custom prompt -> explicit empty string `prompt: "   "` resets back to auto-managed locked goal prompt
+    const wdCreated = await scheduler.syncTaskWatchdog(TASK_ID, { enabled: true, prompt: '自定义临时守护指令', actor: 'tester' });
+    const wdId = wdCreated.automationId!;
+    expect((await dbHandle.db.select().from(automations).where(eq(automations.id, wdId)))[0]?.prompt).toBe('自定义临时守护指令');
+
+    await scheduler.syncTaskWatchdog(TASK_ID, { enabled: true, prompt: '   ', actor: 'tester' });
+    const [afterClear] = await dbHandle.db.select().from(automations).where(eq(automations.id, wdId));
+    expect(afterClear?.prompt).toContain('【云端防停守护续跑】');
+    expect(afterClear?.prompt).toContain('实现完整支付对账与幂等补偿闭环');
+
+    const app = new Hono<AuthEnv>();
+    app.use('*', async (c, next) => {
+      c.set('auth', {
+        user: { id: 'u_test', username: 'tester', displayName: 'Tester', createdAt: new Date() },
+        sessionId: 'sess_test',
+        csrfToken: 'csrf_test',
+      } as AuthEnv['Variables']['auth']);
+      await next();
+    });
+    app.route('/automations', createAutomationRoutes(dbHandle.db, scheduler));
+    const patchAuto = (targetId: string, body: Record<string, unknown>) =>
+      app.request(`/automations/${targetId}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+    expect((await patchAuto(wdId, { timezone: 'Mars/Olympus_Mons' })).status).toBe(400);
+    expect((await patchAuto(wdId, { targetTaskId: null })).status).toBe(400);
+    expect((await patchAuto(wdId, { targetTaskId: 't-does-not-exist' })).status).toBe(404);
+
+    // Sibling fields + enabled update in a single PATCH request must NOT drop `name` / `timezone` / `maxRuns`
+    expect((await patchAuto(wdId, { enabled: true, name: '主控对账防停守护', timezone: 'UTC', maxRuns: 12, cronExpr: '*/5 * * * *' })).status).toBe(200);
+    const [afterRich] = await dbHandle.db.select().from(automations).where(eq(automations.id, wdId));
+    expect(afterRich?.name).toBe('主控对账防停守护');
+    expect(afterRich?.timezone).toBe('UTC');
+    expect(afterRich?.maxRuns).toBe(12);
+    expect(afterRich?.cronExpr).toBe('*/5 * * * *');
+
+    // Retargeting `targetTaskId` updates `wdId` in place (no orphan row), aligns projectId/hostId, and reconciles `watchdogEnabled`
+    expect((await patchAuto(wdId, { enabled: true, targetTaskId: SUP_TASK_ID })).status).toBe(200);
+    const allWatchdogs = await dbHandle.db.select().from(automations).where(eq(automations.mode, 'watchdog_task'));
+    expect(allWatchdogs).toHaveLength(1);
+    expect(allWatchdogs[0]).toMatchObject({ id: wdId, targetTaskId: SUP_TASK_ID, projectId: SUP_PROJECT_ID, hostId: SUP_HOST_ID });
+    expect((await dbHandle.db.select().from(tasks).where(eq(tasks.id, TASK_ID)))[0]?.watchdogEnabled).toBe(false);
+    expect((await dbHandle.db.select().from(tasks).where(eq(tasks.id, SUP_TASK_ID)))[0]?.watchdogEnabled).toBe(true);
+
+    // Switching mode away from `watchdog_task` -> `wake_task` clears `SUP_TASK_ID.watchdogEnabled`
+    expect((await patchAuto(wdId, { mode: 'wake_task', prompt: '定时巡检汇报' })).status).toBe(200);
+    expect((await dbHandle.db.select().from(tasks).where(eq(tasks.id, SUP_TASK_ID)))[0]?.watchdogEnabled).toBe(false);
+
+    // Switching a `@once` schedule to `watchdog_task` without a 5-field cronExpr is rejected with 400
+    const onceWake = await scheduler.createSchedule({ mode: 'wake_task', targetTaskId: TASK_ID, runAt: new Date(Date.now() + 60_000), prompt: 'once ping', actor: 'tester' });
+    expect((await patchAuto(onceWake.id, { mode: 'watchdog_task' })).status).toBe(400);
+
+    // A `watchdog_task` carrying a due `runAt` clears `runAt` after its first non-counted `healthy_running` check (no 10s spin)
+    await dbHandle.db.update(tasks).set({ status: 'running' }).where(eq(tasks.id, TASK_ID));
+    await dbHandle.db.insert(sessions).values({ id: 'ses_spin_guard', taskId: TASK_ID, hostId: HOST_ID, harness: 'droid', model: 'deepseek-v4.1-flash-1017', status: 'running' });
+    const tBase = new Date('2026-12-25T01:02:05Z'); // minute=2 (does NOT match */15)
+    await dbHandle.db.insert(hostEvents).values({ id: 'ev_spin_guard', hostId: HOST_ID, seq: 1, sessionId: 'ses_spin_guard', taskId: TASK_ID, eventType: 'tool_call', payloadJson: { toolName: 'Read' }, createdAt: new Date() });
+    await dbHandle.db.insert(automations).values({
+      id: 'auto_wd_due_runat',
+      projectId: PROJECT_ID,
+      hostId: HOST_ID,
+      name: 'delayed watchdog',
+      cronExpr: '*/15 * * * *',
+      timezone: 'UTC',
+      mode: 'watchdog_task',
+      targetTaskId: TASK_ID,
+      prompt: 'check',
+      runAt: new Date(tBase.getTime() - 1_000),
+      enabled: true,
+    });
+
+    expect(await scheduler.tick(tBase)).toBeGreaterThanOrEqual(1);
+    expect((await dbHandle.db.select().from(automations).where(eq(automations.id, 'auto_wd_due_runat')))[0]?.runAt).toBeNull();
+    expect(await scheduler.tick(new Date(tBase.getTime() + 10_000))).toBe(0);
   });
 });
