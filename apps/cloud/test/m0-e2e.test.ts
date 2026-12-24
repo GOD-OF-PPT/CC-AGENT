@@ -335,12 +335,13 @@ describe('M0 End-to-End Integration (Cloud + Real cc-host + PTY + Replay + Revok
     );
 
     await new Promise((r) => setTimeout(r, 300));
+    const ptyEol = process.platform === 'win32' ? '\r' : '\n';
     clientWs.send(
       JSON.stringify(
         createWSFrame('pty.input', {
           ptyId,
           hostId: pairedHostId,
-          dataBase64: Buffer.from('echo m0_e2e_pty_verified\n', 'utf8').toString('base64'),
+          dataBase64: Buffer.from(`echo m0_e2e_pty_verified${ptyEol}`, 'utf8').toString('base64'),
         }),
       ),
     );
@@ -353,7 +354,7 @@ describe('M0 End-to-End Integration (Cloud + Real cc-host + PTY + Replay + Revok
         createWSFrame('pty.input', {
           ptyId,
           hostId: pairedHostId,
-          dataBase64: Buffer.from('shutdown -h now\n', 'utf8').toString('base64'),
+          dataBase64: Buffer.from(`shutdown -h now${ptyEol}`, 'utf8').toString('base64'),
         }),
       ),
     );

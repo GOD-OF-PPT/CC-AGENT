@@ -1109,6 +1109,17 @@ export function createTaskRoutes(
     if (!task) return c.json({ error: 'Task not found' }, 404);
 
     try {
+      const disposesWorktree =
+        task.mode === 'worktree' &&
+        (parsed.data.action === 'merge' ||
+          parsed.data.action === 'merge_and_push' ||
+          parsed.data.action === 'merge_push_deploy' ||
+          parsed.data.action === 'discard');
+      if (sessionService && disposesWorktree) {
+        await sessionService
+          .closeAllSessionsForTask(task.id, task.hostId, 'task_finished')
+          .catch(() => {});
+      }
       const res = await taskService.finishTask(
         task,
         parsed.data.action,
@@ -1118,7 +1129,7 @@ export function createTaskRoutes(
         c.req.header('user-agent'),
         { deployCommand: parsed.data.deployCommand },
       );
-      if (sessionService) {
+      if (sessionService && !disposesWorktree) {
         void sessionService
           .releaseTaskSession(task, auth.user.username, 'task_finished', getClientIp(c), c.req.header('user-agent'))
           .catch(() => {});

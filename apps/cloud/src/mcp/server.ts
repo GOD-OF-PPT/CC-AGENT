@@ -5852,9 +5852,20 @@ export class McpOrchestrationService {
         .syncTaskWatchdog(sourceTask.id, { enabled: false, actor: opts.actor })
         .catch(() => {});
     }
-    await this.deps.sessionService
-      .releaseTaskSession(sourceTask, opts.actor, 'task_finished')
-      .catch(() => {});
+    const disposesWorktree =
+      sourceTask.mode === 'worktree' &&
+      (disposalAction === 'merge' ||
+        disposalAction === 'merge_and_push' ||
+        disposalAction === 'merge_push_deploy');
+    if (disposesWorktree) {
+      await this.deps.sessionService
+        .closeAllSessionsForTask(sourceTask.id, sourceTask.hostId, 'task_finished')
+        .catch(() => {});
+    } else {
+      await this.deps.sessionService
+        .releaseTaskSession(sourceTask, opts.actor, 'task_finished')
+        .catch(() => {});
+    }
 
     // 2. Execute Git / GitHub / Deploy disposal
     let disposalDetail: Record<string, unknown> = { action: disposalAction };

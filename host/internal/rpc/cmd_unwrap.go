@@ -2,8 +2,10 @@ package rpc
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 )
 
@@ -12,6 +14,17 @@ import (
 //   "%_prog%"  "%~dp0\node_modules\...\cli.js" %*
 //   node "%dp0%\..." %*
 var cmdNodeScriptRe = regexp.MustCompile(`(?i)(?:"%_prog%"|"%~dp0\\node\.exe"|"%dp0%\\node\.exe"|\bnode(?:\.exe)?)\s+"([^"]+\.(?:c?m?js))"\s+%\*`)
+
+// UnwrapCommand resolves Windows .cmd/.bat Node CLI shims directly to (node.exe, script, args...)
+// on Windows so callers outside rpc.StdioProcess (such as github/gh) also bypass cmd.exe %* mangling.
+func UnwrapCommand(bin string, args []string) (string, []string) {
+	if runtime.GOOS == "windows" {
+		if unwrappedBin, unwrappedArgs, ok := unwrapWindowsCmdShim(bin, args, exec.LookPath); ok {
+			return unwrappedBin, unwrappedArgs
+		}
+	}
+	return bin, args
+}
 
 // unwrapWindowsCmdShim detects Windows npm/pnpm .cmd/.bat wrappers around Node.js CLIs
 // (e.g. codex.cmd, claude.cmd, agy.cmd) and resolves them directly to (node.exe, script, args...).
