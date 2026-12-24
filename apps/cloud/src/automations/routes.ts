@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { createWSFrame, HARNESS_KINDS, type HarnessKind } from '@cc-agent/protocol';
-import { and, desc, eq, gt, inArray, isNull, notInArray } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, ne, notInArray } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -211,6 +211,23 @@ const COUNTED_EXECUTION_STATUSES = new Set([
   'completed_target',
 ]);
 
+function parseRunAtMs(runAt: Date | string | null | undefined): number | null {
+  if (runAt == null) return null;
+  const ms = runAt instanceof Date ? runAt.getTime() : new Date(runAt).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function isValidTimeZone(timezone: string): boolean {
+  const tz = timezone.trim();
+  if (!tz) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const WEEKDAY_MAP: Record<string, number> = {
   Sun: 0,
   Mon: 1,
@@ -404,9 +421,9 @@ export class AutomationScheduler {
     for (const auto of all) {
       if (this.activeTriggers.has(auto.id)) continue;
       // Case 1: One-shot / delayed runAt timer (checked every tick, not gated by lastTickMinute)
-      if (auto.runAt != null) {
-        const runAtMs = auto.runAt instanceof Date ? auto.runAt.getTime() : new Date(auto.runAt).getTime();
-        if (Number.isFinite(runAtMs) && now.getTime() >= runAtMs) {
+      const runAtMs = parseRunAtMs(auto.runAt);
+      if (runAtMs !== null) {
+        if (now.getTime() >= runAtMs) {
           await this.trigger(auto.id, 'system:cron', undefined, undefined, now).catch(() => {});
           triggered++;
         }
@@ -451,9 +468,8 @@ export class AutomationScheduler {
     now: Date,
     status: 'skipped_missing_target' | 'skipped_terminal' | 'skipped_offline' | 'failed',
   ): Promise<void> {
-    if (auto.runAt == null) return;
-    const runAtMs = auto.runAt instanceof Date ? auto.runAt.getTime() : new Date(auto.runAt).getTime();
-    if (!Number.isFinite(runAtMs) || now.getTime() < runAtMs) return;
+    const runAtMs = parseRunAtMs(auto.runAt);
+    if (runAtMs === null || now.getTime() < runAtMs) return;
 
     const isOneShot = isOneShotAutomation(auto);
     if (status === 'skipped_missing_target' || status === 'skipped_terminal') {
@@ -538,9 +554,12 @@ export class AutomationScheduler {
     if (existing.length > 0) {
       const updates: Partial<typeof automations.$inferInsert> = {
         enabled: opts.enabled,
+        runAt: null,
       };
-      if (opts.prompt !== undefined && opts.prompt.trim()) {
-        updates.prompt = opts.prompt.trim();
+      if (opts.prompt !== undefined) {
+        updates.prompt = opts.prompt.trim()
+          ? opts.prompt.trim()
+          : buildWatchdogPromptForTask(targetTask);
       } else if (isAutoManagedWatchdogPrompt(existing[0]?.prompt)) {
         updates.prompt = buildWatchdogPromptForTask(targetTask);
       }
@@ -609,6 +628,75 @@ export class AutomationScheduler {
     return { ok: true, taskId, watchdogEnabled: opts.enabled, automationId: watchdogAutoId };
   }
 
+  async reconcileTaskWatchdogFlag(
+    taskId: string,
+    opts?: {
+      preferredAutomationId?: string;
+      actor?: string;
+      ip?: string;
+      userAgent?: string;
+    },
+  ): Promise<boolean> {
+    const [targetTask] = await this.db
+      .select({ id: tasks.id, watchdogEnabled: tasks.watchdogEnabled })
+      .from(tasks)
+      .where(eq(tasks.id, taskId))
+      .limit(1);
+    if (!targetTask) return false;
+
+    const activeRows = await this.db
+      .select({ id: automations.id })
+      .from(automations)
+      .where(
+        and(
+          eq(automations.mode, 'watchdog_task'),
+          eq(automations.targetTaskId, taskId),
+          eq(automations.enabled, true),
+        ),
+      )
+      .orderBy(desc(automations.createdAt));
+
+    if (activeRows.length > 1) {
+      const keepId =
+        opts?.preferredAutomationId && activeRows.some((r) => r.id === opts.preferredAutomationId)
+          ? opts.preferredAutomationId
+          : activeRows[0]!.id;
+      const dupIds = activeRows.filter((r) => r.id !== keepId).map((r) => r.id);
+      if (dupIds.length > 0) {
+        await this.db
+          .update(automations)
+          .set({ enabled: false })
+          .where(inArray(automations.id, dupIds));
+      }
+    }
+
+    const nextEnabled = activeRows.length > 0;
+    if (Boolean(targetTask.watchdogEnabled) !== nextEnabled) {
+      await this.db
+        .update(tasks)
+        .set({ watchdogEnabled: nextEnabled, updatedAt: new Date() })
+        .where(eq(tasks.id, taskId));
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', { taskId, watchdogEnabled: nextEnabled }),
+      );
+      if (opts?.actor) {
+        await recordAudit(this.db, {
+          actor: opts.actor,
+          action: nextEnabled ? 'task.watchdog_enabled' : 'task.watchdog_disabled',
+          targetType: 'task',
+          targetId: taskId,
+          detail: {
+            automationId: opts?.preferredAutomationId ?? activeRows[0]?.id ?? null,
+            enabled: nextEnabled,
+          },
+          ip: opts.ip,
+          userAgent: opts.userAgent,
+        });
+      }
+    }
+    return nextEnabled;
+  }
+
   async ensureWorkflowExists(workflowId: string): Promise<void> {
     if (typeof this.workflowEngine?.seedBuiltins === 'function') {
       await this.workflowEngine.seedBuiltins();
@@ -673,6 +761,11 @@ export class AutomationScheduler {
     }
     if (effectiveCronExpr === '@once' && !effectiveRunAt) {
       throw new Error('One-shot schedule (@once) requires delaySeconds or runAt');
+    }
+
+    const effectiveTimezone = input.timezone?.trim() || 'Asia/Shanghai';
+    if (!isValidTimeZone(effectiveTimezone)) {
+      throw new Error(`Invalid IANA timezone: ${effectiveTimezone}`);
     }
 
     const effectiveMaxRuns =
@@ -747,7 +840,7 @@ export class AutomationScheduler {
       hostId,
       name: input.name?.trim() || defaultName,
       cronExpr: effectiveCronExpr,
-      timezone: input.timezone?.trim() || 'Asia/Shanghai',
+      timezone: effectiveTimezone,
       mode,
       workflowId: mode === 'workflow' ? resolvedWorkflowId : (resolvedWorkflowId ?? null),
       targetTaskId: resolvedTargetTaskId,
@@ -1118,6 +1211,15 @@ export class AutomationScheduler {
     const latestPrimary = taskSessions.find((s) => !isSideChannelRole(s.role)) ?? null;
 
     if (auto.mode === 'watchdog_task') {
+      const dueWatchdogRunAtMs = parseRunAtMs(auto.runAt);
+      if (dueWatchdogRunAtMs !== null && now.getTime() >= dueWatchdogRunAtMs) {
+        await this.db
+          .update(automations)
+          .set({ runAt: null })
+          .where(eq(automations.id, auto.id));
+        auto = { ...auto, runAt: null };
+      }
+
       // 1. Human gate safety
       if (
         pendingApproval ||
@@ -1412,7 +1514,8 @@ export class AutomationScheduler {
       (latestPrimary != null && ['starting', 'running'].includes(latestPrimary.status))
     ) {
       // Postpone due one-shot wake_task timer by 30s so it never gets lost mid-turn
-      if (auto.runAt != null && now.getTime() >= auto.runAt.getTime()) {
+      const dueWakeRunAtMs = parseRunAtMs(auto.runAt);
+      if (dueWakeRunAtMs !== null && now.getTime() >= dueWakeRunAtMs) {
         await this.db
           .update(automations)
           .set({ runAt: new Date(now.getTime() + 30_000), lastRunAt: now })
@@ -1708,23 +1811,29 @@ export function createAutomationRoutes(db: AppDb, scheduler: AutomationScheduler
     if (!existing) return c.json({ error: 'Automation not found' }, 404);
 
     const nextMode = parsed.data.mode ?? existing.mode;
-    if (parsed.data.cronExpr !== undefined) {
-      if (nextMode === 'watchdog_task' && !isValidFiveFieldCronExpr(parsed.data.cronExpr)) {
-        return c.json({ error: 'watchdog_task cronExpr must be a valid 5-field cron expression' }, 400);
-      }
-      if (!isValidCronExpr(parsed.data.cronExpr)) {
-        return c.json({ error: 'cronExpr must be a valid 5-field cron expression or @once' }, 400);
+    const nextCron = (parsed.data.cronExpr ?? existing.cronExpr).trim();
+    if (nextMode === 'watchdog_task' && !isValidFiveFieldCronExpr(nextCron)) {
+      return c.json({ error: 'watchdog_task cronExpr must be a valid 5-field cron expression' }, 400);
+    }
+    if (parsed.data.cronExpr !== undefined && !isValidCronExpr(parsed.data.cronExpr)) {
+      return c.json({ error: 'cronExpr must be a valid 5-field cron expression or @once' }, 400);
+    }
+    if (parsed.data.timezone !== undefined) {
+      const trimmedTz = parsed.data.timezone.trim();
+      if (!isValidTimeZone(trimmedTz)) {
+        return c.json({ error: `Invalid IANA timezone: ${parsed.data.timezone}` }, 400);
       }
     }
 
-    const nextCron = (parsed.data.cronExpr ?? existing.cronExpr).trim();
     const nextEnabled = parsed.data.enabled ?? existing.enabled;
     const nextRunAt =
-      parsed.data.runAt !== undefined
-        ? parsed.data.runAt
-          ? new Date(parsed.data.runAt)
-          : null
-        : existing.runAt;
+      nextMode === 'watchdog_task'
+        ? null
+        : parsed.data.runAt !== undefined
+          ? parsed.data.runAt
+            ? new Date(parsed.data.runAt)
+            : null
+          : existing.runAt;
     if (nextCron === '@once' && nextEnabled && nextRunAt == null) {
       return c.json(
         { error: 'One-shot schedule (@once) requires a valid runAt timestamp when enabled' },
@@ -1746,43 +1855,82 @@ export function createAutomationRoutes(db: AppDb, scheduler: AutomationScheduler
       }
     }
 
-    if (
-      parsed.data.enabled !== undefined &&
-      nextMode === 'watchdog_task' &&
-      (parsed.data.targetTaskId ?? existing.targetTaskId)
-    ) {
-      const targetId = (parsed.data.targetTaskId ?? existing.targetTaskId)!;
-      try {
-        await scheduler.syncTaskWatchdog(targetId, {
-          enabled: parsed.data.enabled,
-          prompt: parsed.data.prompt,
-          cronExpr: parsed.data.cronExpr,
-          reviveIfStopped: false,
-          actor: auth.user.username,
-          ip: getClientIp(c),
-          userAgent: c.req.header('user-agent'),
-        });
-      } catch (err) {
-        const msg = (err as Error).message;
-        return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    const nextTargetTaskId =
+      (parsed.data.targetTaskId !== undefined ? parsed.data.targetTaskId : existing.targetTaskId)?.trim() ||
+      null;
+    let resolvedTargetTask: typeof tasks.$inferSelect | null = null;
+    if (nextMode === 'watchdog_task' || nextMode === 'wake_task') {
+      if (!nextTargetTaskId) {
+        return c.json(
+          { error: 'targetTaskId is required for watchdog_task and wake_task modes' },
+          400,
+        );
       }
-      return c.json({ ok: true, id });
+      const [foundTarget] = await db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, nextTargetTaskId))
+        .limit(1);
+      if (!foundTarget) {
+        return c.json({ error: 'Target task not found' }, 404);
+      }
+      resolvedTargetTask = foundTarget;
+    }
+
+    let nextPrompt: string | undefined = parsed.data.prompt;
+    if (nextMode === 'watchdog_task' && resolvedTargetTask) {
+      if (parsed.data.prompt !== undefined) {
+        nextPrompt = parsed.data.prompt.trim()
+          ? parsed.data.prompt.trim()
+          : buildWatchdogPromptForTask(resolvedTargetTask);
+      } else if (
+        (existing.mode !== 'watchdog_task' && !existing.prompt.trim()) ||
+        isAutoManagedWatchdogPrompt(existing.prompt)
+      ) {
+        nextPrompt = buildWatchdogPromptForTask(resolvedTargetTask);
+      }
     }
 
     const updates: Partial<typeof automations.$inferInsert> = {
       ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
-      ...(parsed.data.cronExpr !== undefined ? { cronExpr: parsed.data.cronExpr.trim() } : {}),
-      ...(parsed.data.timezone !== undefined ? { timezone: parsed.data.timezone } : {}),
+      ...(parsed.data.cronExpr !== undefined ? { cronExpr: nextCron } : {}),
+      ...(parsed.data.timezone !== undefined ? { timezone: parsed.data.timezone.trim() } : {}),
       ...(parsed.data.mode !== undefined ? { mode: parsed.data.mode } : {}),
       ...(parsed.data.workflowId !== undefined ? { workflowId: nextWorkflowId } : {}),
-      ...(parsed.data.targetTaskId !== undefined ? { targetTaskId: parsed.data.targetTaskId } : {}),
-      ...(parsed.data.runAt !== undefined ? { runAt: parsed.data.runAt ? new Date(parsed.data.runAt) : null } : {}),
+      ...(parsed.data.targetTaskId !== undefined || nextMode === 'watchdog_task' || nextMode === 'wake_task'
+        ? { targetTaskId: nextTargetTaskId }
+        : {}),
+      ...(resolvedTargetTask
+        ? { projectId: resolvedTargetTask.projectId, hostId: resolvedTargetTask.hostId }
+        : {}),
+      ...(nextMode === 'watchdog_task'
+        ? { runAt: null }
+        : parsed.data.runAt !== undefined
+          ? { runAt: nextRunAt }
+          : {}),
       ...(parsed.data.maxRuns !== undefined ? { maxRuns: parsed.data.maxRuns } : {}),
       ...(parsed.data.offlinePolicy !== undefined ? { offlinePolicy: parsed.data.offlinePolicy } : {}),
       ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
-      ...(parsed.data.prompt !== undefined ? { prompt: parsed.data.prompt } : {}),
+      ...(nextPrompt !== undefined ? { prompt: nextPrompt } : {}),
     };
     await db.update(automations).set(updates).where(eq(automations.id, id));
+
+    const affectedWatchdogTaskIds = new Set<string>();
+    if (existing.mode === 'watchdog_task' && existing.targetTaskId) {
+      affectedWatchdogTaskIds.add(existing.targetTaskId);
+    }
+    if (nextMode === 'watchdog_task' && nextTargetTaskId) {
+      affectedWatchdogTaskIds.add(nextTargetTaskId);
+    }
+    for (const tid of affectedWatchdogTaskIds) {
+      await scheduler.reconcileTaskWatchdogFlag(tid, {
+        preferredAutomationId: nextMode === 'watchdog_task' && nextTargetTaskId === tid ? id : undefined,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+    }
+
     if (id === FOUNDATION_AUTOMATION_ID && typeof parsed.data.enabled === 'boolean') {
       await scheduler.syncFoundationAutoToggle(parsed.data.enabled).catch(() => {});
     }

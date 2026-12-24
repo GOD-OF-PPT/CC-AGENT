@@ -94,6 +94,7 @@ import {
   quotaStates,
   sessionMessages,
   sessions,
+  taskHandoffContracts,
   tasks,
   threadCheckpoints,
   threadQueueItems,
@@ -2003,7 +2004,7 @@ export class SessionService {
     chips?: ComposerChipPayload[],
     collaborationMode?: 'plan' | 'default',
     crossSession?: CrossSessionMessageMeta,
-    internalOpts?: { wirePromptOverride?: string },
+    internalOpts?: { wirePromptOverride?: string; fromApprovalDecision?: boolean },
   ): Promise<{ sessionId: string }> {
     const [project] = await this.db
       .select()
@@ -2012,6 +2013,11 @@ export class SessionService {
       .limit(1);
     if (!project) throw new Error('Project not found');
 
+    await this.resolvePendingMcpAskHumanOnDirectReply(task.id, actor, {
+      crossSession,
+      wirePromptOverride: internalOpts?.wirePromptOverride,
+      fromApprovalDecision: internalOpts?.fromApprovalDecision,
+    }).catch(() => {});
     await this.unpauseSubtaskEventQueueItems(task.id).catch(() => {});
 
     const handoffInv = extractHandoffSkillInvocation(prompt, chips);
@@ -2966,6 +2972,70 @@ export class SessionService {
     return filtered.map(formatQueueRow);
   }
 
+  async hasPendingBlockingApproval(taskId: string): Promise<boolean> {
+    const [row] = await this.db
+      .select({ id: approvals.id })
+      .from(approvals)
+      .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending'), ne(approvals.category, 'optimization_review')))
+      .limit(1);
+    return Boolean(row);
+  }
+
+  private async resolvePendingMcpAskHumanOnDirectReply(
+    taskId: string,
+    actor: string,
+    opts?: { crossSession?: CrossSessionMessageMeta; wirePromptOverride?: string; fromApprovalDecision?: boolean },
+  ): Promise<void> {
+    const cleanActor = (actor ?? '').trim();
+    if (
+      !cleanActor ||
+      cleanActor.startsWith('system') ||
+      cleanActor === 'queue-auto-drain' ||
+      cleanActor === 'mcp-orchestrator' ||
+      cleanActor.startsWith('host:') ||
+      opts?.crossSession ||
+      opts?.wirePromptOverride ||
+      opts?.fromApprovalDecision
+    ) {
+      return;
+    }
+
+    const pendingRows = await this.db
+      .select({ id: approvals.id, rpcRequestId: approvals.rpcRequestId, rawInputJson: approvals.rawInputJson })
+      .from(approvals)
+      .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending'), eq(approvals.category, 'ask_human')));
+    const mcpAskRows = pendingRows.filter((r) => r.rpcRequestId.startsWith('mcp_'));
+    if (mcpAskRows.length === 0) return;
+
+    const now = new Date();
+    const note = '用户已在对话中直接回复';
+    await this.db
+      .update(approvals)
+      .set({ status: 'allowed', decisionNote: note, resolvedAt: now })
+      .where(and(inArray(approvals.id, mcpAskRows.map((r) => r.id)), eq(approvals.status, 'pending')));
+
+    for (const row of mcpAskRows) {
+      const raw = row.rawInputJson && typeof row.rawInputJson === 'object' ? (row.rawInputJson as Record<string, unknown>) : null;
+      const contractId = typeof raw?.contractId === 'string' ? raw.contractId.trim() : '';
+      if (contractId) {
+        const [contract] = await this.db.select().from(taskHandoffContracts).where(eq(taskHandoffContracts.id, contractId)).limit(1);
+        if (contract && (contract.status === 'escalated' || contract.pendingApprovalId === row.id)) {
+          await this.db
+            .update(taskHandoffContracts)
+            .set({
+              ...(contract.status === 'escalated'
+                ? { status: 'armed', maxRounds: Math.max(contract.maxRounds, contract.currentRound + 1) }
+                : {}),
+              pendingApprovalId: null,
+              updatedAt: now,
+            })
+            .where(eq(taskHandoffContracts.id, contract.id));
+        }
+      }
+      this.hub.broadcastToClients(createWSFrame('approval.updated', { approvalId: row.id, taskId, status: 'allowed', decision: 'allow_once', note }));
+    }
+  }
+
   async isTaskActivelyBusy(taskId: string): Promise<boolean> {
     const [[task], taskSessions, [pendingApproval]] = await Promise.all([
       this.db.select({ status: tasks.status }).from(tasks).where(eq(tasks.id, taskId)).limit(1),
@@ -2978,7 +3048,13 @@ export class SessionService {
       this.db
         .select({ id: approvals.id })
         .from(approvals)
-        .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending')))
+        .where(
+          and(
+            eq(approvals.taskId, taskId),
+            eq(approvals.status, 'pending'),
+            ne(approvals.category, 'optimization_review'),
+          ),
+        )
         .limit(1),
     ]);
     if (pendingApproval) return true;
@@ -3218,6 +3294,9 @@ export class SessionService {
     ip?: string,
     userAgent?: string,
   ): Promise<boolean> {
+    if (await this.hasPendingBlockingApproval(taskId)) {
+      return false;
+    }
     const queuedRows = await this.db
       .select()
       .from(threadQueueItems)
@@ -3347,6 +3426,7 @@ export class SessionService {
       .limit(1);
     if (!project) throw new Error('Project not found');
 
+    await this.resolvePendingMcpAskHumanOnDirectReply(task.id, actor).catch(() => {});
     await this.unpauseSubtaskEventQueueItems(task.id).catch(() => {});
 
     // If a cross-harness switch was staged in standby mode (待命模式), consume it via Steer too!
@@ -6899,25 +6979,35 @@ export class SessionService {
         }
         // Never overwrite task status when an independent read-only supervisor/cross-reviewer session finishes,
         // or if the task has already transitioned to plan_review / completed / cancelled.
+        // Preserve `waiting_approval` and hold queued items when a stateless MCP human gate (`ask_human`) is pending.
         if (!isSideChannelSessionRole(sessionRole)) {
           const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
           if (isLatest) {
-            const [currentTask] = await this.db
-              .select({ status: tasks.status })
-              .from(tasks)
-              .where(eq(tasks.id, env.taskId))
-              .limit(1);
+            const [currentTaskRows, hasPendingApproval] = await Promise.all([
+              this.db
+                .select({ status: tasks.status })
+                .from(tasks)
+                .where(eq(tasks.id, env.taskId))
+                .limit(1),
+              this.hasPendingBlockingApproval(env.taskId),
+            ]);
+            const currentTask = currentTaskRows[0];
             if (
               currentTask &&
               currentTask.status !== 'plan_review' &&
               currentTask.status !== 'completed' &&
               currentTask.status !== 'cancelled'
             ) {
-              await this.db
-                .update(tasks)
-                .set({ status: 'review', updatedAt: new Date() })
-                .where(eq(tasks.id, env.taskId));
-              this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: env.taskId, status: 'review' }));
+              const nextStatus = hasPendingApproval ? 'waiting_approval' : 'review';
+              if (!hasPendingApproval || currentTask.status !== 'waiting_approval') {
+                await this.db
+                  .update(tasks)
+                  .set({ status: nextStatus, updatedAt: new Date() })
+                  .where(eq(tasks.id, env.taskId));
+                this.hub.broadcastToClients(
+                  createWSFrame('task.updated', { taskId: env.taskId, status: nextStatus }),
+                );
+              }
             }
 
             if (this.hub.hasHostCapability(hostId, 'git.checkpoints')) {
@@ -6934,7 +7024,9 @@ export class SessionService {
             }
             await this.capturePendingExplicitHandoffIfAny(hostId, env.taskId, env.sessionId).catch(() => {});
             await this.unpauseSubtaskEventQueueItems(env.taskId).catch(() => {});
-            void this.drainNextQueuedItem(env.taskId).catch(() => {});
+            if (!hasPendingApproval) {
+              void this.drainNextQueuedItem(env.taskId).catch(() => {});
+            }
           }
         }
 

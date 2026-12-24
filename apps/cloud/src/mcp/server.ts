@@ -1093,6 +1093,9 @@ export class McpOrchestrationService {
       this.deps.approvalService.onCustomApprovalDecided((info) =>
         this.handleAcceptanceDisposalApproval(info),
       );
+      this.deps.approvalService.onCustomApprovalDecided((info) =>
+        this.handleAskHumanApproval(info),
+      );
     }
   }
 
@@ -6304,6 +6307,166 @@ export class McpOrchestrationService {
         }),
       );
       throw err;
+    }
+    return true;
+  }
+
+  /**
+   * Closes the human-gate loop for stateless MCP `ask_human` & `mcp_escalate_` approvals:
+   * wakes/steers/queues the owner's decision onto the target task, rolls back to `pending`
+   * on transient host failure, and cancels or re-arms escalated `task_handoff_contracts`.
+   */
+  private async handleAskHumanApproval(info: {
+    approval: typeof approvals.$inferSelect;
+    decision: 'allow_once' | 'deny' | 'deny_with_note';
+    note?: string;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<boolean> {
+    if (info.approval.category !== 'ask_human' || !info.approval.rpcRequestId.startsWith('mcp_')) {
+      return false;
+    }
+    const { db } = this.deps;
+    const [targetTask] = await db.select().from(tasks).where(eq(tasks.id, info.approval.taskId)).limit(1);
+    if (!targetTask) return true;
+
+    const raw =
+      info.approval.rawInputJson && typeof info.approval.rawInputJson === 'object'
+        ? (info.approval.rawInputJson as Record<string, unknown>)
+        : {};
+    const contractId =
+      raw.source === 'mcp.acceptance_escalated' && typeof raw.contractId === 'string'
+        ? raw.contractId.trim()
+        : '';
+    const trimmedNote = info.note?.trim() ?? '';
+
+    const remainingPending = await db
+      .select({ id: approvals.id, category: approvals.category })
+      .from(approvals)
+      .where(and(eq(approvals.taskId, targetTask.id), eq(approvals.status, 'pending')));
+    const hasOtherBlockingApproval = remainingPending.some(
+      (a) => a.id !== info.approval.id && a.category !== 'optimization_review',
+    );
+    const [contract] = contractId
+      ? await db.select().from(taskHandoffContracts).where(eq(taskHandoffContracts.id, contractId)).limit(1)
+      : [];
+
+    if (contractId && info.decision === 'deny' && !trimmedNote) {
+      const now = new Date();
+      if (contract && (contract.status === 'escalated' || contract.pendingApprovalId === info.approval.id)) {
+        await db
+          .update(taskHandoffContracts)
+          .set({ status: 'cancelled', pendingApprovalId: null, disposalResultJson: { deniedByHuman: true, note: null }, updatedAt: now })
+          .where(eq(taskHandoffContracts.id, contract.id));
+      }
+      if (!hasOtherBlockingApproval) {
+        await db
+          .update(tasks)
+          .set({ status: 'review', updatedAt: now })
+          .where(and(eq(tasks.id, targetTask.id), eq(tasks.status, 'waiting_approval')));
+        this.deps.hub.broadcastToClients(
+          createWSFrame('task.updated', {
+            taskId: targetTask.id,
+            status: 'review',
+            ...(contract ? { handoffContractId: contract.id, handoffStatus: 'cancelled' } : {}),
+          }),
+        );
+      }
+      return true;
+    }
+
+    const questionOrSummary =
+      (typeof raw.question === 'string' && raw.question.trim() ? raw.question.trim() : info.approval.commandText?.trim()) ||
+      '人工确认请求';
+    const decisionPrompt = contractId
+      ? [
+          `[人工裁决回执 · 跨会话验收升级${contract ? ` contractId=${contract.id}` : ''}]`,
+          info.decision === 'allow_once'
+            ? `用户已批准继续推进${trimmedNote ? `，补充说明：${trimmedNote}` : ''}。`
+            : `用户给出返工与纠偏指示：${trimmedNote}`,
+          `此前验收升级摘要：\n${questionOrSummary}`,
+          '请严格结合上述人工裁决完成修复收敛与自测验证。',
+        ].join('\n')
+      : [
+          '[人工确认回执 · ask_human]',
+          `你此前发起的人工确认请求：「${questionOrSummary}」`,
+          info.decision === 'allow_once'
+            ? `用户裁决：已确认同意（允许继续）${trimmedNote ? `\n用户补充说明：${trimmedNote}` : ''}\n请继续执行后续任务步骤。`
+            : info.decision === 'deny_with_note'
+              ? `用户裁决：已拒绝，并附带指示：${trimmedNote}\n请严格遵循上述用户指示调整方案并继续。`
+              : '用户裁决：已拒绝该操作。\n严禁执行被拒绝的操作，请按拒绝结论调整方案或总结当前状态等待下一步指令。',
+        ].join('\n');
+
+    const latestPrimary = await this.deps.sessionService.getLatestSession(targetTask.id);
+    const hasActivePrimaryTurn = Boolean(
+      latestPrimary && latestPrimary.endedAt == null && (latestPrimary.status === 'running' || latestPrimary.status === 'starting'),
+    );
+    const rollbackPendingApproval = async () => {
+      await db
+        .update(approvals)
+        .set({ status: 'pending', decisionNote: null, resolvedAt: null })
+        .where(eq(approvals.id, info.approval.id))
+        .catch(() => {});
+      await db
+        .update(tasks)
+        .set({ status: 'waiting_approval', updatedAt: new Date() })
+        .where(and(eq(tasks.id, targetTask.id), inArray(tasks.status, ['review', 'running', 'waiting_approval', 'failed'])))
+        .catch(() => {});
+      this.deps.hub.broadcastToClients(
+        createWSFrame('approval.updated', { approvalId: info.approval.id, taskId: info.approval.taskId, status: 'pending', category: info.approval.category }),
+      );
+      this.deps.hub.broadcastToClients(createWSFrame('task.updated', { taskId: targetTask.id, status: 'waiting_approval' }));
+    };
+
+    if (hasOtherBlockingApproval) {
+      await this.deps.sessionService.enqueueMessage(targetTask.id, decisionPrompt, undefined, undefined, { forceQueued: true });
+    } else if (hasActivePrimaryTurn && latestPrimary) {
+      await db.update(tasks).set({ status: 'running', updatedAt: new Date() }).where(and(eq(tasks.id, targetTask.id), eq(tasks.status, 'waiting_approval')));
+      this.deps.hub.broadcastToClients(createWSFrame('task.updated', { taskId: targetTask.id, status: 'running' }));
+      const steered = await this.deps.sessionService.trySteerSystemEventInPlace(targetTask, latestPrimary.id, decisionPrompt).catch(() => false);
+      if (!steered) {
+        await this.deps.sessionService.enqueueMessage(targetTask.id, decisionPrompt, undefined, undefined, { forceQueued: true });
+      }
+    } else {
+      if (!this.deps.hub.isHostOnline(targetTask.hostId)) {
+        await rollbackPendingApproval();
+        throw new Error('宿主机当前离线，请确认 cc-host 在线后重试提交人工确认');
+      }
+      try {
+        await this.deps.sessionService.sendMessage(
+          targetTask,
+          decisionPrompt,
+          undefined,
+          info.actor,
+          info.ip,
+          info.userAgent,
+          undefined,
+          undefined,
+          undefined,
+          { fromApprovalDecision: true },
+        );
+      } catch (err) {
+        await rollbackPendingApproval();
+        throw err;
+      }
+    }
+
+    if (contract && (contract.status === 'escalated' || contract.pendingApprovalId === info.approval.id)) {
+      const rearmed = contract.status === 'escalated';
+      await db
+        .update(taskHandoffContracts)
+        .set({
+          ...(rearmed ? { status: 'armed', maxRounds: Math.max(contract.maxRounds, contract.currentRound + 1) } : {}),
+          pendingApprovalId: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(taskHandoffContracts.id, contract.id));
+      if (rearmed) {
+        this.deps.hub.broadcastToClients(
+          createWSFrame('task.updated', { taskId: targetTask.id, handoffContractId: contract.id, handoffStatus: 'armed' }),
+        );
+      }
     }
     return true;
   }

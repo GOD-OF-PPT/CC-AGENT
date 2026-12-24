@@ -51,6 +51,7 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
 
   const finishCalls: Array<Record<string, unknown>> = [];
   let failNextFinishError: string | null = null;
+  let failNextSessionRpcError: string | null = null;
   const verifyCalls: Array<Record<string, unknown>> = [];
   const artifactStore = new Map<string, string>();
   let hostSeq = 1;
@@ -456,6 +457,18 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
           return;
         }
         if (frame.type === 'session.start') {
+          if (failNextSessionRpcError) {
+            hostWs!.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  { ok: false, error: failNextSessionRpcError },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
           const p = frame.payload ?? {};
           const sid = String(p.sessionId);
           const tid = String(p.taskId);
@@ -487,6 +500,18 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
           return;
         }
         if (frame.type === 'session.send') {
+          if (failNextSessionRpcError) {
+            hostWs!.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  { ok: false, error: failNextSessionRpcError },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
           const p = frame.payload ?? {};
           sentPrompts.push({
             taskId: String(p.taskId),
@@ -994,5 +1019,136 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
     expect(lateApprove.status).toBe(400);
     expect(lateApprove.data.error).toContain('already resolved');
     expect(finishCalls.length).toBe(finishCountAfterCancel);
+  });
+
+  it('closes the ask_human & escalated-acceptance human-gate loop across turn settle, queued items, transient failure rollback, direct reply, and contract re-arm/abort', async () => {
+    const taskRes = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: { projectId, title: 'ask_human 人工确认闭环测试', description: '迁移前向用户确认', harness: 'codex', model: 'gpt-6.2-sol' },
+    });
+    const taskId = taskRes.data.id;
+    const ses = await waitFor(async () => startedSessions.find((s) => s.taskId === taskId));
+
+    const qRes = await apiJson<{ queued: boolean; item: { id: string } }>(`/api/tasks/${taskId}/messages`, {
+      method: 'POST',
+      body: { prompt: '确认完成后顺便输出迁移行数统计', dispatchMode: 'queue' },
+    });
+    expect(qRes.status).toBe(202);
+
+    const ask1 = await callHostMcp<{ approvalId: string; status: string }>(
+      'ask_human',
+      { question: '是否允许删除废弃的 legacy_v1 临时表？' },
+      { taskId, sessionId: ses.sessionId },
+    );
+    expect(ask1.status).toBe('pending');
+
+    // 1. Turn `status: idle` preserves `waiting_approval` and holds queued follow-up
+    const sentBeforeIdle = sentPrompts.filter((p) => p.taskId === taskId).length;
+    emitHostEvent(taskId, ses.sessionId, 'status', { status: 'idle' });
+    await new Promise((r) => setTimeout(r, 120));
+    const afterIdle = await apiJson<{ task: { status: string }; approvals: Array<{ id: string; status: string }> }>(`/api/tasks/${taskId}`);
+    expect(afterIdle.data.task.status).toBe('waiting_approval');
+    expect(sentPrompts.filter((p) => p.taskId === taskId).length).toBe(sentBeforeIdle);
+    const queueWhileWaiting = await apiJson<{ items: Array<{ id: string }> }>(`/api/tasks/${taskId}/queue`);
+    expect(queueWhileWaiting.data.items.some((i) => i.id === qRes.data.item.id)).toBe(true);
+
+    // 2. Transient host RPC failure rolls approval back to `pending` & preserves `waiting_approval`
+    failNextSessionRpcError = 'simulated transient host rpc failure';
+    const failedDecide = await apiJson<{ error: string }>(`/api/approvals/${ask1.approvalId}/decide`, { method: 'POST', body: { decision: 'allow_once' } });
+    failNextSessionRpcError = null;
+    expect(failedDecide.status).toBe(400);
+    const afterFailedDecide = await apiJson<{ task: { status: string }; approvals: Array<{ id: string; status: string }> }>(`/api/tasks/${taskId}`);
+    expect(afterFailedDecide.data.task.status).toBe('waiting_approval');
+    expect(afterFailedDecide.data.approvals.find((a) => a.id === ask1.approvalId)?.status).toBe('pending');
+
+    // 3. `deny_with_note` wakes session with receipt & user note; queued follow-up drains after woken turn settles
+    const latestSesId = () => startedSessions.filter((s) => s.taskId === taskId).pop()!.sessionId;
+    const findDeliveredPrompt = (needle: string) =>
+      sentPrompts.find((p) => p.taskId === taskId && p.prompt.includes(needle))?.prompt ??
+      startedSessions.find((s) => s.taskId === taskId && s.initialPrompt.includes(needle))?.initialPrompt ??
+      null;
+
+    const okDecide = await apiJson<{ ok: boolean; status: string }>(`/api/approvals/${ask1.approvalId}/decide`, {
+      method: 'POST',
+      body: { decision: 'deny_with_note', note: '先重命名归档到 legacy_v1_bak，暂不直接 DROP' },
+    });
+    expect(okDecide.status).toBe(200);
+    expect(okDecide.data.status).toBe('denied');
+    const wokenPrompt = await waitFor(async () => findDeliveredPrompt('legacy_v1_bak'));
+    expect(wokenPrompt).toContain('[人工确认回执 · ask_human]');
+    expect(wokenPrompt).toContain('是否允许删除废弃的 legacy_v1 临时表？');
+    expect((await apiJson<{ task: { status: string } }>(`/api/tasks/${taskId}`)).data.task.status).toBe('running');
+
+    emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
+    await waitFor(async () => findDeliveredPrompt('确认完成后顺便输出迁移行数统计'));
+    emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
+
+    // 4. Direct human reply in Composer auto-resolves pending `ask_human` card
+    const ask2 = await callHostMcp<{ approvalId: string }>('ask_human', { question: '采用增量索引还是全量重建？' }, { taskId, sessionId: latestSesId() });
+    emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
+    const directReply = await apiJson<{ sessionId: string }>(`/api/tasks/${taskId}/messages`, {
+      method: 'POST',
+      body: { prompt: '直接采用 CONCURRENTLY 增量索引' },
+    });
+    expect(directReply.status).toBe(200);
+    emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
+    await new Promise((r) => setTimeout(r, 80));
+    const afterDirectReply = await apiJson<{ task: { status: string }; approvals: Array<{ id: string; status: string; decisionNote: string | null }> }>(`/api/tasks/${taskId}`);
+    expect(afterDirectReply.data.task.status).toBe('review');
+    expect(afterDirectReply.data.approvals.find((a) => a.id === ask2.approvalId)?.status).toBe('allowed');
+
+    // 5. Escalated cross-session acceptance: `deny_with_note` re-arms & wakes; pure `deny` cancels & settles to `review`
+    const revRes = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: { projectId, title: '升级裁决验收会话', description: '验收升级测试', harness: 'claude', model: 'claude-opus-4-6' },
+    });
+    const revId = revRes.data.id;
+    const revSes = await waitFor(async () => startedSessions.find((s) => s.taskId === revId));
+    emitHostEvent(revId, revSes.sessionId, 'status', { status: 'idle' });
+
+    const accReq = await callHostMcp<{ contract: { id: string } }>(
+      'request_task_acceptance',
+      { reviewerTaskId: revId, summary: '请求架构升级裁决', maxRounds: 2, triggerMode: 'immediate' },
+      { taskId },
+    );
+    const escContractId = accReq.contract.id;
+    emitHostEvent(revId, startedSessions.filter((s) => s.taskId === revId).pop()!.sessionId, 'status', { status: 'idle' });
+    const esc1 = await callHostMcp<{ approvalId: string; status: string }>(
+      'submit_acceptance_verdict',
+      { contractId: escContractId, verdict: 'escalate', summary: 'V1/V2 兼容策略存在歧义，请人工裁决' },
+      { taskId: revId },
+    );
+    expect(esc1.status).toBe('escalated');
+
+    const rearmDecide = await apiJson<{ ok: boolean }>(`/api/approvals/${esc1.approvalId}/decide`, {
+      method: 'POST',
+      body: { decision: 'deny_with_note', note: '保留 V1 兼容层 1 个版本并补充弃用日志' },
+    });
+    expect(rearmDecide.status).toBe(200);
+    const rearmPrompt = await waitFor(async () => findDeliveredPrompt('保留 V1 兼容层'));
+    expect(rearmPrompt).toContain('[人工裁决回执 · 跨会话验收升级');
+    const overviewAfterRearm = await apiJson<{ asSource: Array<{ id: string; status: string; maxRounds: number }> }>(`/api/tasks/${taskId}/handoff-contracts`);
+    expect(overviewAfterRearm.data.asSource.find((c) => c.id === escContractId)?.status).toBe('armed');
+    emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
+
+    await callHostMcp('request_task_acceptance', { reviewerTaskId: revId, summary: '二次提交验收', maxRounds: 2, triggerMode: 'immediate' }, { taskId });
+    emitHostEvent(revId, startedSessions.filter((s) => s.taskId === revId).pop()!.sessionId, 'status', { status: 'idle' });
+    const esc2 = await callHostMcp<{ approvalId: string; status: string }>(
+      'submit_acceptance_verdict',
+      { contractId: escContractId, verdict: 'escalate', summary: '再次升级请求人工终止' },
+      { taskId: revId },
+    );
+    const deliveriesBeforeAbort =
+      sentPrompts.filter((p) => p.taskId === taskId).length +
+      startedSessions.filter((s) => s.taskId === taskId).length;
+    const abortDecide = await apiJson<{ ok: boolean }>(`/api/approvals/${esc2.approvalId}/decide`, { method: 'POST', body: { decision: 'deny' } });
+    expect(abortDecide.status).toBe(200);
+    expect((await apiJson<{ task: { status: string } }>(`/api/tasks/${taskId}`)).data.task.status).toBe('review');
+    expect(
+      sentPrompts.filter((p) => p.taskId === taskId).length +
+        startedSessions.filter((s) => s.taskId === taskId).length,
+    ).toBe(deliveriesBeforeAbort);
+    const overviewAfterAbort = await apiJson<{ asSource: Array<{ id: string; status: string }> }>(`/api/tasks/${taskId}/handoff-contracts`);
+    expect(overviewAfterAbort.data.asSource.find((c) => c.id === escContractId)?.status).toBe('cancelled');
   });
 });
