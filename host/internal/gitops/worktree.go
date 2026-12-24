@@ -403,8 +403,10 @@ type FinishWorktreeOptions struct {
 	DeployCommand string
 }
 
+const verifyGitGlobalFlagsRe = `(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--(?:git-dir|work-tree|namespace|super-prefix|config-env)(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\S+))|--(?:bare|no-pager|paginate)|-[pP]))*`
+
 var (
-	reVerifyBlocked = regexp.MustCompile(`(?i)(\brm\s+-[a-z]*[rf][a-z]*\b|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-z]*f|\bgit\s+push\b|\bgit\s+checkout\b|\bgit\s+merge\b|\bgit\s+rebase\b|\bsudo\b|\blaunchctl\b|\bsystemctl\b|\bsc\.exe\b|\breg\s+(add|delete)\b|\b(curl|wget)\b|\b(npm|pnpm|yarn)\s+(i|install|add)\b|\bpip3?\s+install\b)`)
+	reVerifyBlocked = regexp.MustCompile(`(?i)(\brm\s+(?:-\S+\s+)*(?:-[a-z]*[rf][a-z]*\b|--(?:recursive|force)\b)|\bgit` + verifyGitGlobalFlagsRe + `\s+(?:reset\s+--hard|clean\s+-[a-z]*f|push|checkout|merge|rebase)\b|\bsudo\b|\blaunchctl\b|\bsystemctl\b|\bsc\.exe\b|\breg\s+(add|delete)\b|\b(curl|wget)\b|\b(npm|pnpm|yarn)\s+(i|install|add)\b|\bpip3?\s+install\b)`)
 )
 
 var defaultSafeVerifyPrefixes = []string{
@@ -691,7 +693,8 @@ func matchesVerifyPrefix(segment string, allowlist []string) bool {
 	if low == "" {
 		return false
 	}
-	if strings.HasPrefix(low, "git diff ") || strings.HasPrefix(low, "git diff\t") {
+	if strings.HasPrefix(low, "git diff ") || strings.HasPrefix(low, "git diff\t") ||
+		strings.HasPrefix(low, "git log ") || strings.HasPrefix(low, "git log\t") {
 		for _, f := range strings.Fields(low) {
 			if f == "--output" || strings.HasPrefix(f, "--output=") {
 				return false

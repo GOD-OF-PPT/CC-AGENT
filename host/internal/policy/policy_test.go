@@ -32,7 +32,13 @@ func TestPolicyFourTierMatrixAndHardGuard(t *testing.T) {
 		cat  string
 	}{
 		{"git push origin agent/t-142", "", "git_push"},
+		{"git -C /tmp/repo push origin main", "", "git_push"},
+		{"git -c core.sshCommand=ssh push origin main", "", "git_push"},
 		{"rm -rf /tmp/foo", "", "destructive_delete"},
+		{"rm --recursive --force /tmp/foo", "", "destructive_delete"},
+		{"rm -v --force /tmp/foo", "", "destructive_delete"},
+		{"git -C /tmp/repo reset --hard HEAD~1", "", "destructive_delete"},
+		{"git --git-dir=.git clean -fd", "", "destructive_delete"},
 		{"pnpm exec playwright install chromium", "", "network_install"},
 		{"", outside, "out_of_worktree"},
 		{"sudo systemctl restart ssh", "", "system_config"},
@@ -184,6 +190,8 @@ func TestPolicySecurityBoundaryHardening(t *testing.T) {
 		"git status\npython3 -c 'pass'",
 		"git diff --output=pwn.txt",
 		"git diff --output pwn.txt",
+		"git log -n 1 --output=pwn.txt",
+		"git log --output pwn.txt",
 		"cat",
 	} {
 		res := Evaluate(protocol.PermissionLevelReadOnly, wt, nil, "Bash", badCmd, "")

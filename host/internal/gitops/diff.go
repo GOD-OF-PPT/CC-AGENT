@@ -454,8 +454,33 @@ func ReadFile(worktreePath, relPath string) (map[string]any, error) {
 	}, nil
 }
 
+func resolveGitOpsPath(p string) string {
+	cleaned := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return resolved
+	}
+	cur := cleaned
+	var suffix []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleaned
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved)
+		}
+	}
+}
+
 func isWithinRoot(root, target string) bool {
-	rel, err := filepath.Rel(root, target)
+	realRoot := resolveGitOpsPath(root)
+	realTarget := resolveGitOpsPath(target)
+	rel, err := filepath.Rel(realRoot, realTarget)
 	if err != nil {
 		return false
 	}

@@ -158,15 +158,38 @@ func checkTokens(tokens []string, depth int) Decision {
 	// Shell wrappers: inspect nested command string or PowerShell -EncodedCommand.
 	switch cmdName {
 	case "sh", "bash", "zsh", "dash", "ksh":
+		sawC := false
 		for i := 0; i < len(args); i++ {
-			if args[i] == "--" {
+			arg := args[i]
+			if arg == "--" {
+				if sawC && i+1 < len(args) {
+					if d := checkCommandDepth(args[i+1], depth+1); !d.Allowed {
+						return d
+					}
+				}
 				break
 			}
-			if isShellCommandFlag(args[i]) && i+1 < len(args) {
-				if d := checkCommandDepth(args[i+1], depth+1); !d.Allowed {
+			if strings.HasPrefix(arg, "--") {
+				if arg == "--rcfile" || arg == "--init-file" {
+					i++
+				}
+				continue
+			}
+			if len(arg) > 1 && (arg[0] == '-' || arg[0] == '+') {
+				if arg[0] == '-' && isShellCommandFlag(arg) {
+					sawC = true
+				}
+				if arg[len(arg)-1] == 'o' {
+					i++
+				}
+				continue
+			}
+			if sawC {
+				if d := checkCommandDepth(arg, depth+1); !d.Allowed {
 					return d
 				}
 			}
+			break
 		}
 	case "cmd":
 		for i := 0; i < len(args); i++ {
@@ -448,10 +471,35 @@ func extractSubshells(s string) []string {
 			depth := 1
 			start := i + 2
 			j := start
+			var subQuote byte
+			subEsc := false
 			for j < len(s) && depth > 0 {
-				if s[j] == '(' {
+				ch := s[j]
+				if subEsc {
+					subEsc = false
+					j++
+					continue
+				}
+				if ch == '\\' && subQuote != '\'' {
+					subEsc = true
+					j++
+					continue
+				}
+				if subQuote != 0 {
+					if ch == subQuote {
+						subQuote = 0
+					}
+					j++
+					continue
+				}
+				if ch == '\'' || ch == '"' {
+					subQuote = ch
+					j++
+					continue
+				}
+				if ch == '(' {
 					depth++
-				} else if s[j] == ')' {
+				} else if ch == ')' {
 					depth--
 				}
 				j++
@@ -462,10 +510,27 @@ func extractSubshells(s string) []string {
 			}
 		} else if c == '`' {
 			start := i + 1
-			end := strings.IndexByte(s[start:], '`')
-			if end >= 0 {
-				subs = append(subs, s[start:start+end])
-				i = start + end
+			j := start
+			btEsc := false
+			for j < len(s) {
+				if btEsc {
+					btEsc = false
+					j++
+					continue
+				}
+				if s[j] == '\\' {
+					btEsc = true
+					j++
+					continue
+				}
+				if s[j] == '`' {
+					break
+				}
+				j++
+			}
+			if j < len(s) && s[j] == '`' {
+				subs = append(subs, s[start:j])
+				i = j
 			}
 		}
 	}
