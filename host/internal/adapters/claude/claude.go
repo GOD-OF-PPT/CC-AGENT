@@ -908,6 +908,107 @@ type claudeSession struct {
 	reloadOnNextTurn bool
 	streamedText     bool
 	streamedThinking bool
+	inTurn           bool
+	interrupted      bool
+	closed           bool
+}
+
+func isClaudeRateLimitText(raw string) bool {
+	lowRaw := strings.ToLower(strings.TrimSpace(raw))
+	if lowRaw == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"rate_limit", "rate limit", "overloaded", "quota exceeded", "insufficient_quota",
+		"credit balance is too low", "insufficient balance", "payment required",
+		"status 402", "too many requests", "(429)",
+	} {
+		if strings.Contains(lowRaw, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractClaudeErrorMessage(raw json.RawMessage) string {
+	var parsed struct {
+		Message string          `json:"message"`
+		Result  string          `json:"result"`
+		Error   json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(raw, &parsed) == nil {
+		if msg := strings.TrimSpace(parsed.Message); msg != "" {
+			return redact.String(msg)
+		}
+		var errStr string
+		if len(parsed.Error) > 0 && json.Unmarshal(parsed.Error, &errStr) == nil && strings.TrimSpace(errStr) != "" {
+			return redact.String(strings.TrimSpace(errStr))
+		}
+		var errObj struct {
+			Message string `json:"message"`
+		}
+		if len(parsed.Error) > 0 && json.Unmarshal(parsed.Error, &errObj) == nil && strings.TrimSpace(errObj.Message) != "" {
+			return redact.String(strings.TrimSpace(errObj.Message))
+		}
+		if res := strings.TrimSpace(parsed.Result); res != "" {
+			return redact.String(res)
+		}
+	}
+	return redact.String(strings.TrimSpace(string(raw)))
+}
+
+func (s *claudeSession) watchProcessExit(proc *rpc.Process) {
+	if proc == nil {
+		return
+	}
+	<-proc.Done()
+
+	s.mu.Lock()
+	if s.closed || s.proc != proc || (s.ctx != nil && s.ctx.Err() != nil) || !s.inTurn {
+		s.mu.Unlock()
+		return
+	}
+	wasInterrupted, modelKey := s.interrupted, s.model
+	s.inTurn, s.interrupted, s.streamedText, s.streamedThinking = false, false, false, false
+	s.mu.Unlock()
+
+	if s.cb.OnTurnFinished != nil {
+		s.cb.OnTurnFinished()
+	}
+	if wasInterrupted {
+		if s.cb.Emit != nil {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{"status": "idle", "turn": "interrupted"})
+		}
+		return
+	}
+
+	stderrTail := strings.TrimSpace(proc.StderrTail(6))
+	msg := "claude process exited unexpectedly during turn"
+	if stderrTail != "" {
+		msg = fmt.Sprintf("claude process exited unexpectedly: %s", redact.String(stderrTail))
+	}
+	isRL := isClaudeRateLimitText(stderrTail)
+	reason := "process_exited"
+	if isRL {
+		reason = "rate_limit"
+		detailJSON, _ := json.Marshal(map[string]any{"error": msg})
+		if s.cb.OnQuotaUpdate != nil {
+			s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
+				Harness: protocol.HarnessKindClaude, ModelKey: modelKey,
+				UsedPercent: 100, Status: protocol.QuotaStatusExhausted, Source: "passive_event", Detail: detailJSON,
+			})
+		}
+		if s.cb.Emit != nil {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, map[string]any{"message": msg, "turnFailed": true})
+		}
+	} else if s.cb.Emit != nil {
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{"message": msg})
+	}
+	if s.cb.Emit != nil {
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+			"status": "failed", "turn": "failed", "reason": reason, "error": msg,
+		})
+	}
 }
 
 func prepareClaudeMCPConfig(mcp *adapters.SessionMCPConfig, extras []adapters.SessionMCPConfig) (string, func(), error) {
@@ -1056,14 +1157,11 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 	}
 
 	proc.SetLineHandler(s.handleLine)
+	go s.watchProcessExit(proc)
 
 	if strings.TrimSpace(params.InitialPrompt) != "" {
 		if err := s.Send(ctx, params.InitialPrompt, params.StagedFiles); err != nil {
-			_ = proc.Close()
-			if mcpCleanup != nil {
-				mcpCleanup()
-			}
-			_ = launch.Close()
+			_ = s.Close()
 			return nil, err
 		}
 	}
@@ -1109,32 +1207,20 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 	}
 
 	isErrorEnvelope := env.Type == "error" || env.Type == "rate_limit_event" || (env.Type == "result" && env.IsError)
-	if isErrorEnvelope {
-		lowRaw := strings.ToLower(string(msg.Raw))
-		if strings.Contains(lowRaw, "rate_limit") ||
-			strings.Contains(lowRaw, "rate limit") ||
-			strings.Contains(lowRaw, "overloaded") ||
-			strings.Contains(lowRaw, "quota exceeded") ||
-			strings.Contains(lowRaw, "insufficient_quota") ||
-			strings.Contains(lowRaw, "credit balance is too low") ||
-			strings.Contains(lowRaw, "insufficient balance") ||
-			strings.Contains(lowRaw, "payment required") ||
-			strings.Contains(lowRaw, "status 402") ||
-			strings.Contains(lowRaw, "too many requests") ||
-			strings.Contains(lowRaw, "(429)") {
-			if s.cb.OnQuotaUpdate != nil {
-				s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
-					Harness:     protocol.HarnessKindClaude,
-					ModelKey:    s.model,
-					UsedPercent: 100,
-					Status:      protocol.QuotaStatusExhausted,
-					Source:      "passive_event",
-					Detail:      msg.Raw,
-				})
-			}
-			if s.cb.Emit != nil {
-				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Raw))
-			}
+	isRateLimit := isErrorEnvelope && isClaudeRateLimitText(string(msg.Raw))
+	if isRateLimit {
+		if s.cb.OnQuotaUpdate != nil {
+			s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
+				Harness:     protocol.HarnessKindClaude,
+				ModelKey:    s.model,
+				UsedPercent: 100,
+				Status:      protocol.QuotaStatusExhausted,
+				Source:      "passive_event",
+				Detail:      msg.Raw,
+			})
+		}
+		if s.cb.Emit != nil {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Raw))
 		}
 	}
 
@@ -1244,10 +1330,41 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 			}
 		}
 
+	case "error":
+		s.mu.Lock()
+		s.streamedText = false
+		s.streamedThinking = false
+		s.inTurn = false
+		s.interrupted = false
+		s.mu.Unlock()
+		if s.cb.OnTurnFinished != nil {
+			s.cb.OnTurnFinished()
+		}
+		if s.cb.Emit != nil {
+			errMsg := extractClaudeErrorMessage(msg.Raw)
+			if !isRateLimit {
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
+					"message": errMsg,
+				})
+			}
+			reason := "error"
+			if isRateLimit {
+				reason = "rate_limit"
+			}
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+				"status": "failed",
+				"turn":   "failed",
+				"reason": reason,
+				"error":  errMsg,
+			})
+		}
+
 	case "result":
 		s.mu.Lock()
 		s.streamedText = false
 		s.streamedThinking = false
+		s.inTurn = false
+		s.interrupted = false
 		s.mu.Unlock()
 		if s.cb.OnTurnFinished != nil {
 			s.cb.OnTurnFinished()
@@ -1532,6 +1649,7 @@ func (s *claudeSession) respawnForModelLocked() error {
 	s.reloadOnNextTurn = false
 	s.streamedText = false
 	s.streamedThinking = false
+	go s.watchProcessExit(nextProc)
 	if oldProc != nil {
 		go func() {
 			_ = oldProc.Close()
@@ -1562,6 +1680,20 @@ func (s *claudeSession) Send(_ context.Context, prompt string, files []adapters.
 		}
 	}
 	proc := s.proc
+	if proc == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("claude process is not running")
+	}
+	select {
+	case <-proc.Done():
+		s.mu.Unlock()
+		return fmt.Errorf("claude process already exited")
+	default:
+	}
+	s.inTurn = true
+	s.interrupted = false
+	s.streamedText = false
+	s.streamedThinking = false
 	s.mu.Unlock()
 
 	if s.cb.OnTurnStarted != nil {
@@ -1570,7 +1702,7 @@ func (s *claudeSession) Send(_ context.Context, prompt string, files []adapters.
 	for _, f := range files {
 		prompt = fmt.Sprintf("%s\n\n[Attached file: %s]", prompt, f.Path)
 	}
-	return proc.SendRaw(map[string]any{
+	if err := proc.SendRaw(map[string]any{
 		"type": "user",
 		"message": map[string]any{
 			"role": "user",
@@ -1578,11 +1710,22 @@ func (s *claudeSession) Send(_ context.Context, prompt string, files []adapters.
 				{"type": "text", "text": prompt},
 			},
 		},
-	})
+	}); err != nil {
+		s.mu.Lock()
+		wasInTurn := s.inTurn
+		s.inTurn = false
+		s.mu.Unlock()
+		if wasInTurn && s.cb.OnTurnFinished != nil {
+			s.cb.OnTurnFinished()
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *claudeSession) Interrupt(_ context.Context) error {
 	s.mu.Lock()
+	s.interrupted = true
 	proc := s.proc
 	s.mu.Unlock()
 	if proc == nil {
@@ -1603,20 +1746,29 @@ func (s *claudeSession) SetModel(model, effort string) error {
 
 func (s *claudeSession) SetModelWithChannel(model, effort string, ch *protocol.RuntimeChannelConfig) error {
 	s.mu.Lock()
-	if ch != nil {
-		s.params.Channel = ch
+	prevChID := ""
+	if s.params.Channel != nil {
+		prevChID = s.params.Channel.ChannelId
 	}
+	nextChID := ""
+	if ch != nil {
+		nextChID = ch.ChannelId
+	}
+	channelChanged := prevChID != nextChID
+	s.params.Channel = ch
 	if model != "" {
 		norm := strings.TrimSpace(model)
 		if s.params.Channel == nil && strings.EqualFold(norm, "opus-5.5") {
 			norm = "opus"
 		}
-		if norm != s.model {
+		if norm != s.model || channelChanged {
 			s.model = norm
 			if s.sessionID != "" {
 				s.reloadOnNextTurn = true
 			}
 		}
+	} else if channelChanged && s.sessionID != "" {
+		s.reloadOnNextTurn = true
 	}
 	if effort != "" {
 		s.effort = effort
@@ -1627,7 +1779,12 @@ func (s *claudeSession) SetModelWithChannel(model, effort string, ch *protocol.R
 
 func (s *claudeSession) SetPermission(level protocol.PermissionLevel) error {
 	s.mu.Lock()
+	prevMode := mapPermissionMode(s.permLevel)
+	nextMode := mapPermissionMode(level)
 	s.permLevel = level
+	if prevMode != nextMode && s.sessionID != "" {
+		s.reloadOnNextTurn = true
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -1640,6 +1797,9 @@ func (s *claudeSession) ExternalThreadID() string {
 
 func (s *claudeSession) Close() error {
 	s.mu.Lock()
+	s.closed = true
+	s.inTurn = false
+	s.interrupted = false
 	proc := s.proc
 	launch := s.launch
 	mcpCleanup := s.mcpCleanup

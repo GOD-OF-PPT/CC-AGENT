@@ -3,6 +3,7 @@ package gitops
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -194,6 +195,12 @@ func TestFinishWorktreeMergePushDeployAndVerify(t *testing.T) {
 	if _, err := VerifyWorktreeCommand(wt.WorktreePath, "git diff --output=pwn.txt", nil, 30); err == nil {
 		t.Fatalf("expected git diff --output file write inside verify command to be blocked")
 	}
+	if _, err := VerifyWorktreeCommand(wt.WorktreePath, "git log -n 1 --output=pwn.txt", nil, 30); err == nil {
+		t.Fatalf("expected git log --output file write inside verify command to be blocked")
+	}
+	if _, err := VerifyWorktreeCommand(wt.WorktreePath, "git -C . push origin main", []string{"git -C"}, 30); err == nil {
+		t.Fatalf("expected git -C push inside verify command to be blocked even with allowlist")
+	}
 
 	// 2. Power guard blocks shutdown inside deployCommand
 	if _, err := FinishWorktreeWithOptions(FinishWorktreeOptions{
@@ -239,5 +246,36 @@ func TestFinishWorktreeMergePushDeployAndVerify(t *testing.T) {
 	}
 	if originHead != localHead {
 		t.Fatalf("expected origin main (%s) == local main (%s)", originHead, localHead)
+	}
+}
+
+func TestReadFileAndListFilesBlockSymlinkEscape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test runs on unix")
+	}
+	base := t.TempDir()
+	wt, outside := filepath.Join(base, "wt"), filepath.Join(base, "outside")
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("top-secret"), 0o600)
+	_ = os.WriteFile(filepath.Join(wt, "inside.txt"), []byte("allowed"), 0o644)
+	if err := os.Symlink(outside, filepath.Join(wt, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(wt, "inside.txt"), filepath.Join(wt, "internal-link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFile(wt, "escape-dir/secret.txt"); err == nil {
+		t.Fatal("expected ReadFile to reject symlink escaping worktree root")
+	}
+	if _, err := ListFiles(wt, "escape-dir"); err == nil {
+		t.Fatal("expected ListFiles to reject symlink subPath escaping worktree root")
+	}
+	if res, err := ReadFile(wt, "internal-link.txt"); err != nil || res["content"] != "allowed" {
+		t.Fatalf("expected internal symlink readable, got res=%+v err=%v", res, err)
 	}
 }

@@ -10,9 +10,11 @@ import (
 	"cc-agent/host/internal/protocol"
 )
 
+const gitGlobalFlagsRe = `(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--(?:git-dir|work-tree|namespace|super-prefix|config-env)(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\S+))|--(?:bare|no-pager|paginate|no-replace-objects|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs)|-[pP]))*`
+
 var (
-	reDestructiveDelete = regexp.MustCompile(`(?i)(\brm\s+-[a-z]*[rf][a-z]*\b|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-z]*f|\bremove-item\b.*(-recurse|-force)|\brmdir\s+/s\b|\bdel\s+/[sqf])`)
-	reGitPush           = regexp.MustCompile(`(?i)\bgit\s+push\b`)
+	reDestructiveDelete = regexp.MustCompile(`(?i)(\brm\s+(?:-\S+\s+)*(?:-[a-z]*[rf][a-z]*\b|--(?:recursive|force)\b)|\bgit` + gitGlobalFlagsRe + `\s+reset\s+--hard\b|\bgit` + gitGlobalFlagsRe + `\s+clean\s+-[a-z]*f|\bremove-item\b.*(-recurse|-force)|\brmdir\s+/s\b|\bdel\s+/[sqf])`)
+	reGitPush           = regexp.MustCompile(`(?i)\bgit` + gitGlobalFlagsRe + `\s+push\b`)
 	reNetworkInstall    = regexp.MustCompile(`(?i)((curl|wget)\b[^|]*\|\s*(sh|bash|zsh|pwsh|powershell)|\b(npm|pnpm|yarn)\s+(i|install|add)\s+(-g|--global)\b|\bpip3?\s+install\b|\bbrew\s+install\b|\bapt(-get)?\s+install\b|\bplaywright\s+install\b|\b(choco|winget)\s+install\b)`)
 	reSystemConfig      = regexp.MustCompile(`(?i)(\bsudo\b|\blaunchctl\b|\bsystemctl\b|\bsc\.exe\b|\breg\s+(add|delete)\b|/etc/|/Library/Launch|C:\\Windows\\System32)`)
 )
@@ -254,7 +256,7 @@ func isCCAgentControlTool(toolName string) bool {
 		strings.HasPrefix(low, "cc-agent/")
 }
 
-func hasGitDiffOutputFlag(lowCmd string) bool {
+func hasGitOutputFlag(lowCmd string) bool {
 	for _, f := range strings.Fields(lowCmd) {
 		if f == "--output" || strings.HasPrefix(f, "--output=") {
 			return true
@@ -284,7 +286,7 @@ func isReadOnlyTool(toolName, cmd string) bool {
 			continue
 		}
 		if lowCmd == prefix || strings.HasPrefix(lowCmd, prefix+" ") || strings.HasPrefix(lowCmd, prefix+"\t") {
-			if prefix == "git diff" && hasGitDiffOutputFlag(lowCmd) {
+			if (prefix == "git diff" || prefix == "git log") && hasGitOutputFlag(lowCmd) {
 				return false
 			}
 			return true

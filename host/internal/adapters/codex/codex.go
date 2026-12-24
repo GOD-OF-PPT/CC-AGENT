@@ -1306,6 +1306,82 @@ type codexSession struct {
 	permLevel             protocol.PermissionLevel
 	collaborationMode     string
 	collabModeUnsupported bool
+	turnActive            bool
+	turnStarting          bool
+	closed                bool
+}
+
+func isCodexRateLimitText(raw string) bool {
+	rawStr := strings.ToLower(strings.TrimSpace(raw))
+	if rawStr == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"rate_limit", "rate limit", "ratelimit", "quota", "insufficient_quota",
+		"credit balance", "insufficient balance", "payment required",
+		"status 402", "(402)", "usage_limit", "usagelimit",
+		"too many requests", "status 429", "http 429", "(429)",
+	} {
+		if strings.Contains(rawStr, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *codexSession) settleUnexpectedExit(proc *rpc.Process, modelKey string) {
+	if s.cb.OnTurnFinished != nil {
+		s.cb.OnTurnFinished()
+	}
+	stderrTail := ""
+	if proc != nil {
+		stderrTail = strings.TrimSpace(proc.StderrTail(6))
+	}
+	msg := "codex app-server exited unexpectedly during turn"
+	if stderrTail != "" {
+		msg = fmt.Sprintf("codex app-server exited unexpectedly: %s", redact.String(stderrTail))
+	}
+	isRL := isCodexRateLimitText(stderrTail)
+	reason := "process_exited"
+	if isRL {
+		reason = "rate_limit"
+		detailJSON, _ := json.Marshal(map[string]any{"error": msg})
+		if s.cb.OnQuotaUpdate != nil {
+			s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
+				Harness: protocol.HarnessKindCodex, ModelKey: modelKey,
+				UsedPercent: 100, Status: protocol.QuotaStatusExhausted, Source: "passive_event", Detail: detailJSON,
+			})
+		}
+		if s.cb.Emit != nil {
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, map[string]any{"message": msg, "turnFailed": true})
+		}
+	} else if s.cb.Emit != nil {
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{"message": msg})
+	}
+	if s.cb.Emit != nil {
+		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+			"status": "failed", "turn": "failed", "reason": reason, "error": msg,
+		})
+	}
+}
+
+func (s *codexSession) watchProcessExit(proc *rpc.Process) {
+	if proc == nil {
+		return
+	}
+	<-proc.Done()
+
+	s.mu.Lock()
+	if s.closed || (s.ctx != nil && s.ctx.Err() != nil) || !s.turnActive || s.turnStarting {
+		s.mu.Unlock()
+		return
+	}
+	s.turnActive = false
+	s.turnID = ""
+	modelKey := s.model
+	s.mu.Unlock()
+
+	s.settleUnexpectedExit(proc, modelKey)
 }
 
 const codexPlanModeFallbackPrefix = "[计划模式] 请先只读分析问题、给出清晰实施方案与步骤（必要时先向我提问确认），暂不要直接修改代码或运行破坏性命令：\n\n"
@@ -1606,6 +1682,8 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		s.threadID = params.ResumeThreadID
 	}
 
+	go s.watchProcessExit(proc)
+
 	if cb.Emit != nil {
 		statusPayload := map[string]any{
 			"status":           "ready",
@@ -1621,7 +1699,8 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 
 	if strings.TrimSpace(params.InitialPrompt) != "" {
 		if err := s.Send(ctx, params.InitialPrompt, params.StagedFiles); err != nil {
-			return s, err
+			_ = s.Close()
+			return nil, err
 		}
 	}
 	return s, nil
@@ -1922,7 +2001,16 @@ func buildCodexQuestionResponse(rawParams json.RawMessage, note string) map[stri
 }
 
 func (s *codexSession) handleNotification(msg rpc.RawMessage) {
-	if msg.Method == "" || s.cb.Emit == nil {
+	if msg.Method == "" {
+		return
+	}
+	if s.cb.Emit == nil &&
+		msg.Method != "turn/completed" &&
+		msg.Method != "error" &&
+		msg.Method != "account/rateLimits/updated" &&
+		msg.Method != "serverRequest/resolved" &&
+		msg.Method != "item/commandExecution/outputDelta" &&
+		msg.Method != "execCommandOutputDelta" {
 		return
 	}
 	switch msg.Method {
@@ -2083,6 +2171,10 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Params))
 		}
 	case "turn/completed":
+		s.mu.Lock()
+		s.turnActive = false
+		s.turnID = ""
+		s.mu.Unlock()
 		if s.cb.OnTurnFinished != nil {
 			s.cb.OnTurnFinished()
 		}
@@ -2095,20 +2187,22 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 			} `json:"turn"`
 		}
 		_ = json.Unmarshal(msg.Params, &tc)
-		if strings.EqualFold(strings.TrimSpace(tc.Turn.Status), "failed") {
-			payload := map[string]any{
-				"status": "failed",
-				"turn":   "failed",
+		if s.cb.Emit != nil {
+			if strings.EqualFold(strings.TrimSpace(tc.Turn.Status), "failed") {
+				payload := map[string]any{
+					"status": "failed",
+					"turn":   "failed",
+				}
+				if tc.Turn.Error != nil && strings.TrimSpace(tc.Turn.Error.Message) != "" {
+					payload["error"] = redact.String(tc.Turn.Error.Message)
+				}
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, payload)
+			} else {
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+					"status": "idle",
+					"turn":   "completed",
+				})
 			}
-			if tc.Turn.Error != nil && strings.TrimSpace(tc.Turn.Error.Message) != "" {
-				payload["error"] = redact.String(tc.Turn.Error.Message)
-			}
-			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, payload)
-		} else {
-			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
-				"status": "idle",
-				"turn":   "completed",
-			})
 		}
 	case "error":
 		var errMeta struct {
@@ -2119,23 +2213,7 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 		willRetryFalse := (errMeta.WillRetry != nil && !*errMeta.WillRetry) ||
 			(errMeta.WillRetrySnake != nil && !*errMeta.WillRetrySnake)
 
-		rawStr := strings.ToLower(string(msg.Params))
-		isRateLimit := strings.Contains(rawStr, "rate_limit") ||
-			strings.Contains(rawStr, "rate limit") ||
-			strings.Contains(rawStr, "ratelimit") ||
-			strings.Contains(rawStr, "quota") ||
-			strings.Contains(rawStr, "insufficient_quota") ||
-			strings.Contains(rawStr, "credit balance") ||
-			strings.Contains(rawStr, "insufficient balance") ||
-			strings.Contains(rawStr, "payment required") ||
-			strings.Contains(rawStr, "status 402") ||
-			strings.Contains(rawStr, "(402)") ||
-			strings.Contains(rawStr, "usage_limit") ||
-			strings.Contains(rawStr, "usagelimit") ||
-			strings.Contains(rawStr, "too many requests") ||
-			strings.Contains(rawStr, "status 429") ||
-			strings.Contains(rawStr, "http 429") ||
-			strings.Contains(rawStr, "(429)")
+		isRateLimit := isCodexRateLimitText(string(msg.Params))
 		if isRateLimit {
 			if s.cb.OnQuotaUpdate != nil {
 				s.cb.OnQuotaUpdate(protocol.QuotaSnapshotItem{
@@ -2146,23 +2224,31 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 					Detail:   msg.Params,
 				})
 			}
-			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Params))
-		} else {
+			if s.cb.Emit != nil {
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Params))
+			}
+		} else if s.cb.Emit != nil {
 			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, json.RawMessage(msg.Params))
 		}
 		if willRetryFalse {
+			s.mu.Lock()
+			s.turnActive = false
+			s.turnID = ""
+			s.mu.Unlock()
 			if s.cb.OnTurnFinished != nil {
 				s.cb.OnTurnFinished()
 			}
-			reason := "error"
-			if isRateLimit {
-				reason = "rate_limit"
+			if s.cb.Emit != nil {
+				reason := "error"
+				if isRateLimit {
+					reason = "rate_limit"
+				}
+				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
+					"status": "failed",
+					"turn":   "failed",
+					"reason": reason,
+				})
 			}
-			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
-				"status": "failed",
-				"turn":   "failed",
-				"reason": reason,
-			})
 		}
 	}
 }
@@ -2328,6 +2414,12 @@ func (s *codexSession) buildTurnStartParams(prompt string, files []adapters.Stag
 }
 
 func (s *codexSession) Send(ctx context.Context, prompt string, files []adapters.StagedFile) error {
+	s.mu.Lock()
+	s.turnStarting = true
+	s.turnActive = true
+	s.turnID = ""
+	s.mu.Unlock()
+
 	if s.cb.OnTurnStarted != nil {
 		s.cb.OnTurnStarted()
 	}
@@ -2346,7 +2438,13 @@ func (s *codexSession) Send(ctx context.Context, prompt string, files []adapters
 		resp, err = s.proc.Call(retryCtx, "turn/start", fallbackParams)
 	}
 	if err != nil {
-		if s.cb.OnTurnFinished != nil {
+		s.mu.Lock()
+		s.turnStarting = false
+		shouldFinish := s.turnActive
+		s.turnActive = false
+		s.turnID = ""
+		s.mu.Unlock()
+		if shouldFinish && s.cb.OnTurnFinished != nil {
 			s.cb.OnTurnFinished()
 		}
 		return err
@@ -2356,10 +2454,28 @@ func (s *codexSession) Send(ctx context.Context, prompt string, files []adapters
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
-	if json.Unmarshal(resp.Result, &out) == nil && out.Turn.ID != "" {
-		s.mu.Lock()
+	_ = json.Unmarshal(resp.Result, &out)
+
+	procDeadDuringStart := false
+	modelKey := ""
+	s.mu.Lock()
+	s.turnStarting = false
+	if out.Turn.ID != "" && s.turnActive {
 		s.turnID = out.Turn.ID
-		s.mu.Unlock()
+	}
+	if s.turnActive && !s.closed && (s.ctx == nil || s.ctx.Err() == nil) {
+		select {
+		case <-s.proc.Done():
+			procDeadDuringStart = true
+			s.turnActive = false
+			s.turnID = ""
+			modelKey = s.model
+		default:
+		}
+	}
+	s.mu.Unlock()
+	if procDeadDuringStart {
+		s.settleUnexpectedExit(s.proc, modelKey)
 	}
 	return nil
 }
@@ -2452,6 +2568,9 @@ func (s *codexSession) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
+		s.closed = true
+		s.turnActive = false
+		s.turnStarting = false
 		tid := s.threadID
 		proc := s.proc
 		launch := s.launch

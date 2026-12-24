@@ -269,3 +269,115 @@ func TestCloseSessionByCommandIdleOnlyAndSingleRelease(t *testing.T) {
 		t.Fatalf("expected thread/unsubscribe in manual close, log:\n%s", string(rawLog))
 	}
 }
+
+func TestCodexMidTurnCrashSettlesTurnAndReleasesInhibitor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mock script runs on unix")
+	}
+	scriptPath := filepath.Join(t.TempDir(), "mock-codex-crash.sh")
+	js := `#!/usr/bin/env node
+const readline = require('readline');
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', (line) => {
+  if (!line.trim()) return;
+  let msg; try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ id: msg.id, result: { codexHome: '/tmp' } }) + '\n');
+  else if (msg.method === 'thread/start') process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'thr-crash-1' } } }) + '\n');
+  else if (msg.method === 'turn/start') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-crash-1' } } }) + '\n');
+    process.stderr.write('panic: socket crash at http://10.0.0.42:8080/internal\n');
+    setTimeout(() => process.exit(1), 35);
+  }
+});`
+	if err := os.WriteFile(scriptPath, []byte(js), 0o755); err != nil {
+		t.Fatalf("write mock script: %v", err)
+	}
+	t.Setenv("CC_BIN_CODEX", scriptPath)
+
+	inh := power.NewInhibitorWithPlatform(10*time.Millisecond, &fakePlatformInhibitor{})
+	var evMu sync.Mutex
+	var failedStatus map[string]any
+	var errorMsg string
+	mgr := adapters.NewManager(inh, func(_, _ string, evType protocol.UnifiedEventType, payload any) {
+		evMu.Lock()
+		defer evMu.Unlock()
+		if evType == protocol.UnifiedEventTypeError {
+			if m, ok := payload.(map[string]any); ok {
+				errorMsg, _ = m["message"].(string)
+			}
+		} else if evType == protocol.UnifiedEventTypeStatus {
+			if m, ok := payload.(map[string]any); ok && m["status"] == "failed" && m["turn"] == "failed" {
+				failedStatus = m
+			}
+		}
+	}, nil)
+	mgr.SetCodexIdleReleaseDelay(120 * time.Millisecond)
+	mgr.Register(codex.New())
+	defer mgr.CloseAll()
+
+	if _, err := mgr.StartSession(protocol.SessionStartCommand{
+		SessionID: "ses-crash-1", TaskID: "t-crash-1", Harness: protocol.HarnessKindCodex,
+		WorktreePath: t.TempDir(), PermissionLevel: protocol.PermissionLevelFullAuto, InitialPrompt: "crash",
+	}); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		evMu.Lock()
+		got := failedStatus != nil
+		evMu.Unlock()
+		if got && !inh.Active() && mgr.ActiveCount() == 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if inh.Active() || mgr.ActiveCount() != 0 {
+		t.Fatalf("expected inhibitor released & active=0, inh=%v active=%d", inh.Active(), mgr.ActiveCount())
+	}
+	evMu.Lock()
+	defer evMu.Unlock()
+	if failedStatus == nil || failedStatus["reason"] != "process_exited" {
+		t.Fatalf("expected status=failed reason=process_exited, got %+v", failedStatus)
+	}
+	if !strings.Contains(errorMsg, "[REDACTED]") || strings.Contains(errorMsg, "10.0.0.42") {
+		t.Fatalf("expected redacted crash stderr, got %q", errorMsg)
+	}
+}
+
+func TestCodexStartSessionInitialPromptFailureClosesSubprocess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mock script runs on unix")
+	}
+	logPath := filepath.Join(t.TempDir(), "rpc-initfail.log")
+	scriptPath := filepath.Join(t.TempDir(), "mock-codex-initfail.sh")
+	js := fmt.Sprintf(`#!/usr/bin/env node
+const fs = require('fs'), readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let msg; try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method) fs.appendFileSync(%q, msg.method + '\n');
+  if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ id: msg.id, result: { codexHome: '/tmp' } }) + '\n');
+  else if (msg.method === 'thread/start') process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'thr-initfail-1' } } }) + '\n');
+  else if (msg.method === 'turn/start') process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32000, message: 'turn rejected' } }) + '\n');
+  else if (msg.method === 'thread/unsubscribe') process.stdout.write(JSON.stringify({ id: msg.id, result: { status: 'unsubscribed' } }) + '\n');
+});
+rl.on('close', () => process.exit(0));`, logPath)
+	if err := os.WriteFile(scriptPath, []byte(js), 0o755); err != nil {
+		t.Fatalf("write mock script: %v", err)
+	}
+	t.Setenv("CC_BIN_CODEX", scriptPath)
+	mgr := adapters.NewManager(nil, nil, nil)
+	mgr.Register(codex.New())
+	defer mgr.CloseAll()
+
+	if _, err := mgr.StartSession(protocol.SessionStartCommand{
+		SessionID: "ses-initfail-1", TaskID: "t-initfail-1", Harness: protocol.HarnessKindCodex,
+		WorktreePath: t.TempDir(), PermissionLevel: protocol.PermissionLevelFullAuto, InitialPrompt: "fail",
+	}); err == nil {
+		t.Fatal("expected StartSession to fail when initial turn/start fails")
+	}
+	rawLog, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(rawLog), "thread/unsubscribe") {
+		t.Fatalf("expected failed StartSession to unsubscribe & close thread, log:\n%s", string(rawLog))
+	}
+}
