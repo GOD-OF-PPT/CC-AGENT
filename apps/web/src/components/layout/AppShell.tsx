@@ -205,6 +205,7 @@ export function AppShell({
   // Global Cmd/Ctrl+B toggles left thread sidebar (works even while focused in Composer textarea, matching T3 Code / Codex Desktop)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
         if (document.querySelector('[role="dialog"]')) return;
         const active = document.activeElement instanceof Element ? document.activeElement : null;

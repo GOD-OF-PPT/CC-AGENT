@@ -83,6 +83,31 @@ describe('iPhone Safari & mobile responsive layout', () => {
     expect(sidebar.style.width).toBe('');
     expect(container.querySelector('.v4-mobile-drawer-scrim')).toBeNull();
 
+    // Android/Chromium IME key events must not toggle the drawer through the global Cmd/Ctrl+B shortcut.
+    const composingShortcut = new KeyboardEvent('keydown', {
+      key: 'b',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(composingShortcut, 'isComposing', { value: true });
+    act(() => {
+      window.dispatchEvent(composingShortcut);
+    });
+    expect(sidebar.className).toContain('collapsed');
+
+    const ime229Shortcut = new KeyboardEvent('keydown', {
+      key: 'b',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(ime229Shortcut, 'keyCode', { value: 229 });
+    act(() => {
+      window.dispatchEvent(ime229Shortcut);
+    });
+    expect(sidebar.className).toContain('collapsed');
+
     // Open mobile drawer via top-left expand button
     const expandBtn = container.querySelector('button[aria-label="展开左侧会话轨"]') as HTMLButtonElement;
     expect(expandBtn).toBeTruthy();
