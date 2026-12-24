@@ -627,11 +627,15 @@ model = "gpt-5.6-luna"
         stdio: 'pipe',
       });
 
+      const hostMainSrc = fs.readFileSync(path.join(repoRoot, 'host/cmd/cc-host/main.go'), 'utf8');
+      const expectedHostVersion = hostMainSrc.match(/const HostVersion = "([^"]+)"/)?.[1];
+      expect(expectedHostVersion).toMatch(/^\d+\.\d+\.\d+$/);
+
       const hostRow = await waitFor(async () => {
         const res = await apiJson<{ items: Array<{ id: string; name: string; version: string; online: boolean; capabilities?: string[] }> }>('/api/hosts');
         return res.data.items.find((h) => h.name === 'v02-Mock-Host' && h.online);
       }, 12_000);
-      expect(hostRow.version).toBe('0.4.29');
+      expect(hostRow.version).toBe(expectedHostVersion);
       expect(hostRow.capabilities).toContain('models.catalog');
       expect(hostRow.capabilities).toContain('host.stop');
       expect(hostRow.capabilities).toContain('capabilities.inspect');
