@@ -9,10 +9,15 @@ import {
   extractLearnSkillInvocation,
 } from '../src/skills/learnSkill.js';
 import {
+  ensureValidSkillDocument,
+  hasValidSkillFrontmatter,
   isFileNotFoundError,
   isFullAgentsMdDocument,
+  isPointerStubLearningContent,
   LEARNED_INVARIANTS_HEADING,
   mergeLearningFragmentIntoAgentsMd,
+  mergeLearningIntoSkillMd,
+  unescapeSingleLineMarkdown,
 } from '../src/learning/agentsMdMerge.js';
 import {
   RESIDENT_DEFAULT_CRON,
@@ -146,6 +151,70 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
     expect(isFileNotFoundError(new Error('stat /repo/AGENTS.md: no such file or directory'))).toBe(true);
     expect(isFileNotFoundError(new Error('CreateFile E:\\repo\\AGENTS.md: The system cannot find the file specified.'))).toBe(true);
     expect(isFileNotFoundError(new Error('Host RPC git.worktree.read_file timed out after 10000ms'))).toBe(false);
+
+    // Double-escaped single-line LLM markdown normalization & SKILL.md / pointer-stub write guards
+    const escapedRule =
+      '# Personal Style: Observable Orchestration\\n\\n- First bullet keeps `\\n` inside backticks.\\n- Second bullet.';
+    expect(unescapeSingleLineMarkdown(escapedRule)).toBe(
+      '# Personal Style: Observable Orchestration\n\n- First bullet keeps `\\n` inside backticks.\n- Second bullet.',
+    );
+    const singleLineInlineEscape = '- **Sanitize**: strip `\\n` and `\\r\\n` in parser.';
+    expect(unescapeSingleLineMarkdown(singleLineInlineEscape)).toBe(singleLineInlineEscape);
+
+    const escapedSkill =
+      '---\\nname: demo-audit\\ndescription: Audit demo. Use when testing.\\n---\\n\\n# Demo Audit\\n\\n1. Run check';
+    expect(hasValidSkillFrontmatter(escapedSkill)).toBe(true);
+    expect(unescapeSingleLineMarkdown(escapedSkill)).toContain('---\nname: demo-audit\n');
+
+    expect(
+      isPointerStubLearningContent(
+        '.agents/skills/pwa-dual-viewport-audit/SKILL.md',
+        'Use `.agents/skills/pwa-dual-viewport-audit/SKILL.md` to audit desktop and mobile layouts.',
+      ),
+    ).toBe(true);
+    expect(
+      isPointerStubLearningContent(
+        '.agents/rules/adapters-and-acp-lifecycle.md',
+        'See `.agents/rules/adapters-and-acp-lifecycle.md`: disable Codex built-in apps on custom channels.',
+      ),
+    ).toBe(true);
+    expect(
+      isPointerStubLearningContent(
+        '.agents/rules/adapters-and-acp-lifecycle.md',
+        '# Adapters & ACP Lifecycle\n\n- Disable Codex built-in apps on custom channels.',
+      ),
+    ).toBe(false);
+
+    const curatedSkill =
+      '---\nname: pwa-dual-viewport-audit\ndescription: Audit PWA UI. Use when editing apps/web.\n---\n\n# PWA Audit\n\n- Verify 320px and 375px.\n';
+    const stubMerge = mergeLearningIntoSkillMd(
+      curatedSkill,
+      'Use `.agents/skills/pwa-dual-viewport-audit/SKILL.md` to audit layouts.',
+      { slug: 'pwa-dual-viewport-audit', targetPath: '.agents/skills/pwa-dual-viewport-audit/SKILL.md' },
+    );
+    expect(stubMerge.changed).toBe(false);
+    expect(stubMerge.content).toBe(curatedSkill);
+
+    const skillFragMerge = mergeLearningIntoSkillMd(
+      curatedSkill,
+      '- Sweep all text-input Enter handlers for IME composition guards.',
+      { slug: 'pwa-dual-viewport-audit', targetPath: '.agents/skills/pwa-dual-viewport-audit/SKILL.md' },
+    );
+    expect(skillFragMerge.changed).toBe(true);
+    expect(skillFragMerge.content).toContain('name: pwa-dual-viewport-audit');
+    expect(skillFragMerge.content).toContain('- Verify 320px and 375px.');
+    expect(skillFragMerge.content).toContain(LEARNED_INVARIANTS_HEADING);
+    expect(skillFragMerge.content).toContain(
+      '- Sweep all text-input Enter handlers for IME composition guards.',
+    );
+
+    const synthesizedSkill = ensureValidSkillDocument('# Brand New Skill\n\n- Step 1', {
+      slug: 'brand-new-skill',
+      title: '全新跨项目检查技能',
+      fixSummary: '提交前执行边界自检',
+    });
+    expect(hasValidSkillFrontmatter(synthesizedSkill)).toBe(true);
+    expect(synthesizedSkill).toMatch(/^---\nname: brand-new-skill\ndescription: "[^\n]*Use when[^\n]*"\n---\n/);
   });
 
   describe('Live Cloud API & MCP: /learn wire expansion, Resident Provisioning, Archive Protection, Global Scan & Learning Persistence', () => {
@@ -823,6 +892,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       for (const prompt of [
         '[云端 Wave 5 零Jest 10 分钟巡检] 请调用 wait_result 核查子任务是否报错或卡住',
         '[SUBTASK_EVENT] child t-child failed',
+        '请在当前 Windows 仓库 `E:\\githome\\cc-agent` 仅执行以下同步命令（不要修改任何代码文件，不要调用 `record_learning`）： `git pull --ff-only origin main`',
         '375px 下设置弹窗被裁切，报错了请修复',
       ]) {
         const sent = await apiJson(`/api/tasks/${residentTaskId}/messages`, {
@@ -838,6 +908,9 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             projectId: string;
             auditDimension: { slug: string };
             userCorrectionSignals: Array<{ taskId: string | null; excerpt: string }>;
+            learningCounts: { applied: number };
+            projectLearningCounts: { applied: number; proposed: number };
+            globalCounts: { total: number };
           };
         };
       }>('/api/mcp/host', {
@@ -852,6 +925,10 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       });
       expect(sigRes.data.result.structuredContent.projectId).toBe(projectId);
       expect(sigRes.data.result.structuredContent.auditDimension.slug).toBeTruthy();
+      expect(sigRes.data.result.structuredContent.projectLearningCounts.applied).toBe(
+        sigRes.data.result.structuredContent.learningCounts.applied -
+          sigRes.data.result.structuredContent.globalCounts.total,
+      );
       const corrections = sigRes.data.result.structuredContent.userCorrectionSignals;
       expect(corrections.map((c) => c.excerpt)).toEqual(['375px 下设置弹窗被裁切，报错了请修复']);
       expect(corrections[0]?.taskId).toBe(residentTaskId);
@@ -914,6 +991,81 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       expect(diskSyncRes.data.result.structuredContent.sync.note).toBe('verified_on_disk');
       expect(diskSyncRes.data.result.structuredContent.item.contentMarkdown).toContain(
         'Fresh Disk Skill Content',
+      );
+
+      // 6b. Skill & rule write-safety via live MCP:
+      //     - Double-escaped single-line global rule (`\\n\\n`) unescapes to multi-line Markdown on disk;
+      //     - Frontmatter-less fragment targeting existing `.agents/skills/pwa-dual-viewport-audit/SKILL.md`
+      //       merges into the curated disk skill without stripping its YAML frontmatter.
+      const escapedGlobalRes = await apiJson<{
+        result: { structuredContent: { item: { contentMarkdown: string } } };
+      }>('/api/mcp/host', {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: {
+          jsonrpc: '2.0',
+          id: 15,
+          method: 'tools/call',
+          params: {
+            name: 'record_learning',
+            arguments: {
+              scope: 'global',
+              category: 'persona_style',
+              kind: 'rule',
+              slug: 'escaped-newline-regression-rule',
+              title: '单行转义换行自动还原回归校验',
+              contentMarkdown:
+                '# Personal Style: Escaped Newline Guard\\n\\n- Preserve `\\n` inside backticks.\\n- Render real line breaks on disk.',
+              apply: true,
+            },
+          },
+        },
+      });
+      expect(escapedGlobalRes.status).toBe(200);
+      expect(escapedGlobalRes.data.result.structuredContent.item.contentMarkdown).toBe(
+        '# Personal Style: Escaped Newline Guard\n\n- Preserve `\\n` inside backticks.\n- Render real line breaks on disk.',
+      );
+      const writtenEscapedGlobal = writtenLearningFiles.find(
+        (w) => w.relPath === '.agents/rules/escaped-newline-regression-rule.md',
+      );
+      expect(writtenEscapedGlobal?.content).toContain('\n\n- Preserve `\\n` inside backticks.\n');
+
+      const skillFragRes = await apiJson<{
+        result: {
+          structuredContent: {
+            item: { contentMarkdown: string };
+            sync: { writtenToHost: boolean };
+          };
+        };
+      }>('/api/mcp/host', {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: {
+          jsonrpc: '2.0',
+          id: 16,
+          method: 'tools/call',
+          params: {
+            name: 'record_learning',
+            arguments: {
+              scope: 'project',
+              kind: 'skill',
+              slug: 'pwa-dual-viewport-audit',
+              title: 'Web/Mobile PWA 双端视觉与交互边界审计技能',
+              contentMarkdown: '- Verify Escape capture inside nested StudioSelect dropdowns.',
+              apply: true,
+            },
+          },
+        },
+      });
+      expect(skillFragRes.status).toBe(200);
+      expect(skillFragRes.data.result.structuredContent.sync.writtenToHost).toBe(true);
+      const writtenSkillMerge = [...writtenLearningFiles]
+        .reverse()
+        .find((w) => w.relPath === '.agents/skills/pwa-dual-viewport-audit/SKILL.md');
+      expect(writtenSkillMerge?.content).toContain('---\nname: pwa-dual-viewport-audit\n');
+      expect(writtenSkillMerge?.content).toContain('# Fresh Disk Skill Content');
+      expect(writtenSkillMerge?.content).toContain(
+        '- Verify Escape capture inside nested StudioSelect dropdowns.',
       );
 
       // 7. Transient socket_close self-healing race: session marked `failed` during startup that

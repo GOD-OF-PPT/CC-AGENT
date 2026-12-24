@@ -49,6 +49,9 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       '<USER_REQUEST>[系统上下文承接：原会话无法原生恢复]<prior_conversation>历史</prior_conversation><current_user_request>【CC-AGENT 定时全局扫描与自我优化】执行本轮巡检</current_user_request></USER_REQUEST>',
       '<SYSTEM_MESSAGE>auto</SYSTEM_MESSAGE>',
       '渠道切换前连通性与推理探针：请不要调用任何工具，直接回复一行文本',
+      '请在当前 Windows 仓库 `E:\\githome\\cc-agent` 仅执行以下同步命令（不要修改任何代码文件，不要调用 `record_learning`）： `git pull --ff-only origin main`',
+      '【Windows 宿主机 E:\\githome\\cc-agent 同步与基准测试前检（请勿修改任何源码文件、请勿调用 record_learning）】 请按顺序执行只读检查',
+      'Read-only diagnostic check: do not call `cc_agent__record_learning` or edit tracked files.',
       '   ',
     ];
     for (const text of wakeups) {
@@ -57,6 +60,8 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
     const genuine = [
       '报错了请继续',
       '云端的弹窗在 375px 下被裁切了，请修复',
+      'record_learning 写入 SKILL.md 时报错了，请修复',
+      '为什么刚才修复完成后没有调用 record_learning 沉淀经验？',
       '<USER_REQUEST>待发送队列一直闪烁</USER_REQUEST>',
       '<USER_REQUEST>[系统上下文承接：原会话无法原生恢复]<prior_conversation>历史</prior_conversation><current_user_request>弹窗在 375px 下被裁切了，请修复</current_user_request></USER_REQUEST>',
     ];

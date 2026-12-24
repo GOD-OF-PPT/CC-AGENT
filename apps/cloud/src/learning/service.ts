@@ -54,9 +54,15 @@ import type { SkillsCatalogService } from '../skills/routes.js';
 import type { TaskService } from '../tasks/service.js';
 import { isHarnessInstalledOnHost, resolveLiveHarnessModel } from '../teams/routes.js';
 import {
+  ensureValidSkillDocument,
+  hasValidSkillFrontmatter,
   isFileNotFoundError,
   isFullAgentsMdDocument,
+  isPointerStubLearningContent,
+  isSkillMdTargetPath,
   mergeLearningFragmentIntoAgentsMd,
+  mergeLearningIntoSkillMd,
+  unescapeSingleLineMarkdown,
 } from './agentsMdMerge.js';
 import {
   getRoutingPriorsAndRecommendation,
@@ -531,7 +537,7 @@ export function serializeLearningItem(row: LearningItemRow): LearningItemView {
     problemSummary: row.problemSummary,
     rootCause: row.rootCause,
     fixSummary: row.fixSummary,
-    contentMarkdown: row.contentMarkdown,
+    contentMarkdown: unescapeSingleLineMarkdown(row.contentMarkdown),
     confidence: typeof row.confidence === 'number' ? row.confidence : 85,
     hitCount: typeof row.hitCount === 'number' ? row.hitCount : 1,
     evidence: Array.isArray(row.evidenceJson) ? (row.evidenceJson as LearningEvidenceItem[]) : [],
@@ -649,6 +655,12 @@ export interface LearningSignalsSummary {
     updatedAt: string;
   }>;
   learningCounts: {
+    applied: number;
+    proposed: number;
+    archived: number;
+    total: number;
+  };
+  projectLearningCounts: {
     applied: number;
     proposed: number;
     archived: number;
@@ -2981,11 +2993,24 @@ export class LearningAndEvolutionService {
             Boolean(row.contentMarkdown?.trim()) &&
             (ALLOWED_SKILL_REL_RE.test(row.targetPath) || ALLOWED_RULE_REL_RE.test(row.targetPath)),
         )
+        .map((row) => {
+          const unescaped = unescapeSingleLineMarkdown(row.contentMarkdown);
+          const normalizedContent =
+            isSkillMdTargetPath(row.targetPath) && !hasValidSkillFrontmatter(unescaped)
+              ? ensureValidSkillDocument(unescaped, {
+                  slug: row.slug,
+                  title: row.title,
+                  fixSummary: row.fixSummary,
+                  targetPath: row.targetPath,
+                }).trim()
+              : unescaped;
+          return { ...row, normalizedContent };
+        })
         .sort((a, b) => a.targetPath.localeCompare(b.targetPath));
 
       const digest = crypto
         .createHash('sha256')
-        .update(eligible.map((r) => `${r.id}:${r.targetPath}:${r.contentMarkdown}`).join('\n---\n'))
+        .update(eligible.map((r) => `${r.id}:${r.targetPath}:${r.normalizedContent}`).join('\n---\n'))
         .digest('hex');
 
       if (!opts?.force && this.hostGlobalSyncDigest.get(hostId) === digest) {
@@ -3004,7 +3029,7 @@ export class LearningAndEvolutionService {
               createWSFrame<GitLearningWriteCommand>('git.learning.write', {
                 scope: 'global',
                 relPath: row.targetPath,
-                content: row.contentMarkdown,
+                content: row.normalizedContent,
               }),
               15_000,
             );
@@ -6566,6 +6591,13 @@ export class LearningAndEvolutionService {
       archived: allLearnings.filter((l) => l.status === 'archived').length,
       total: allLearnings.length,
     };
+    const projectOnlyLearnings = allLearnings.filter((l) => l.scope === 'project');
+    const projectLearningCounts = {
+      applied: projectOnlyLearnings.filter((l) => l.status === 'applied').length,
+      proposed: projectOnlyLearnings.filter((l) => l.status === 'proposed').length,
+      archived: projectOnlyLearnings.filter((l) => l.status === 'archived').length,
+      total: projectOnlyLearnings.length,
+    };
     const proposedLearnings = allLearnings
       .filter((l) => l.status === 'proposed')
       .slice(0, 10)
@@ -6591,6 +6623,7 @@ export class LearningAndEvolutionService {
       boundaryOmissionSignals,
       acceptanceRejections,
       learningCounts,
+      projectLearningCounts,
       globalCounts,
       episodeCounts: episodeRes.counts,
       pendingEpisodes: episodeRes.items.map((e) => ({
@@ -6631,7 +6664,7 @@ export class LearningAndEvolutionService {
       `- **本轮轮换审计维度 [${signals.auditDimension.index + 1}/${totalDims}]**: ${neutralizeEmbeddedSlashCommands(signals.auditDimension.title)}`,
       `  - ${neutralizeEmbeddedSlashCommands(signals.auditDimension.focusHint)}`,
       `- **自进化底座统计 (System 1)**: 全局记忆 ${signals.globalCounts.total} 条（个人风格 ${signals.globalCounts.personaStyle} · 人类表达转译 ${signals.globalCounts.expressionDefect} · 工程盲区护栏 ${signals.globalCounts.defectGuardrail} · 跨项目技能 ${signals.globalCounts.portableSkill}）· 待洗炼物料 ${signals.episodeCounts.pending} 条`,
-      `- **CC-AGENT 项目自优化记忆 (System 2)**: 总生效 ${signals.learningCounts.applied} 条 · 待确认提案 ${signals.learningCounts.proposed} 条`,
+      `- **CC-AGENT 项目自优化记忆 (System 2)**: 项目专属生效 ${signals.projectLearningCounts.applied} 条（含全局底座共 ${signals.learningCounts.applied} 条） · 待确认提案 ${signals.projectLearningCounts.proposed} 条`,
       ...(foundationBrief ? ['', foundationBrief] : []),
     ];
 
@@ -6716,6 +6749,7 @@ export class LearningAndEvolutionService {
     targetPath: string,
     contentMarkdown: string,
     writeMode: 'auto' | 'verify_on_disk' | 'metadata_only',
+    skillMeta?: { slug: string; title?: string | null; fixSummary?: string | null },
   ): Promise<{
     writtenToHost: boolean;
     syncedFiles: string[];
@@ -6737,14 +6771,18 @@ export class LearningAndEvolutionService {
     const syncedFiles: string[] = [];
     let writtenToHost = false;
     let diskContentSnapshot: string | undefined;
+    const normalizedInput = unescapeSingleLineMarkdown(contentMarkdown);
 
     if (
       writeMode === 'auto' &&
-      contentMarkdown.trim() &&
+      normalizedInput.trim() &&
       this.hub.hasHostCapability(project.hostId, 'learning.write')
     ) {
-      let contentToWrite = contentMarkdown;
-      if (targetPath === 'AGENTS.md' && !isFullAgentsMdDocument(contentMarkdown)) {
+      let contentToWrite = normalizedInput;
+      const isSkillTarget = isSkillMdTargetPath(targetPath);
+      const isPointerStub = isPointerStubLearningContent(targetPath, normalizedInput);
+
+      if (targetPath === 'AGENTS.md' && !isFullAgentsMdDocument(normalizedInput)) {
         // A fragment must never replace the curated shared rules file; merge into what is on disk.
         let existingOnDisk = '';
         try {
@@ -6769,7 +6807,7 @@ export class LearningAndEvolutionService {
             };
           }
         }
-        const merged = mergeLearningFragmentIntoAgentsMd(existingOnDisk, contentMarkdown);
+        const merged = mergeLearningFragmentIntoAgentsMd(existingOnDisk, normalizedInput);
         if (!merged.changed) {
           return {
             writtenToHost: false,
@@ -6780,6 +6818,62 @@ export class LearningAndEvolutionService {
           };
         }
         contentToWrite = merged.content;
+      } else if (isPointerStub || (isSkillTarget && !hasValidSkillFrontmatter(normalizedInput))) {
+        // Never overwrite a curated `.agents/rules/*.md` or `.agents/skills/*/SKILL.md` file with
+        // a 1-line pointer stub or a frontmatter-less skill fragment.
+        let existingOnDisk = '';
+        try {
+          const current = await this.hub.requestHost<{ content?: string }>(
+            project.hostId,
+            createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+              worktreePath: project.repoPath,
+              relPath: targetPath,
+            }),
+            10_000,
+          );
+          existingOnDisk = typeof current?.content === 'string' ? current.content : '';
+        } catch (err) {
+          if (!isFileNotFoundError(err)) {
+            return {
+              writtenToHost: false,
+              syncedFiles: [],
+              skillsRefreshed: false,
+              note: `${targetPath} write aborted: could not read current file (${
+                err instanceof Error ? err.message : String(err)
+              })`,
+            };
+          }
+        }
+
+        if (isPointerStub && existingOnDisk.trim()) {
+          return {
+            writtenToHost: false,
+            syncedFiles: [],
+            skillsRefreshed: false,
+            diskContentSnapshot: existingOnDisk,
+            note: `${targetPath} preserved on disk; pointer stub hydrated from curated file`,
+          };
+        }
+
+        if (isSkillTarget) {
+          const mergedSkill = mergeLearningIntoSkillMd(existingOnDisk, normalizedInput, {
+            slug: skillMeta?.slug || 'custom-skill',
+            title: skillMeta?.title,
+            fixSummary: skillMeta?.fixSummary,
+            targetPath,
+          });
+          if (!mergedSkill.changed) {
+            return {
+              writtenToHost: false,
+              syncedFiles: [],
+              skillsRefreshed: false,
+              diskContentSnapshot: existingOnDisk || mergedSkill.content,
+              note: `${targetPath} already contains this fragment; no write performed`,
+            };
+          }
+          contentToWrite = mergedSkill.content;
+          diskContentSnapshot = mergedSkill.content;
+        }
       }
       const writeRes = await this.hub.requestHost<{
         path: string;
@@ -6924,9 +7018,11 @@ export class LearningAndEvolutionService {
     const safeProblem = redactLearningSecrets(input.problemSummary ?? '').text.trim();
     const safeRoot = redactLearningSecrets(input.rootCause ?? '').text.trim();
     const safeFix = redactLearningSecrets(input.fixSummary ?? '').text.trim();
-    const safeContent = redactLearningSecrets(input.contentMarkdown ?? '').text.trim();
+    const safeContent = unescapeSingleLineMarkdown(
+      redactLearningSecrets(input.contentMarkdown ?? '').text.trim(),
+    );
 
-    let effectiveContent = safeContent || existing?.contentMarkdown || '';
+    let effectiveContent = safeContent || unescapeSingleLineMarkdown(existing?.contentMarkdown || '');
     if (!effectiveContent && (safeProblem || safeRoot || safeFix)) {
       const cleanTitle = input.title.trim() || slug;
       if (kind === 'skill') {
@@ -6968,6 +7064,20 @@ export class LearningAndEvolutionService {
           note?: string;
         }
       | undefined;
+
+    if (
+      scope === 'global' &&
+      effectiveContent &&
+      isSkillMdTargetPath(targetPath) &&
+      !hasValidSkillFrontmatter(effectiveContent)
+    ) {
+      effectiveContent = ensureValidSkillDocument(effectiveContent, {
+        slug,
+        title: input.title.trim() || existing?.title,
+        fixSummary: safeFix || existing?.fixSummary,
+        targetPath,
+      }).trim();
+    }
 
     if (shouldApply) {
       if (scope === 'global') {
@@ -7026,9 +7136,19 @@ export class LearningAndEvolutionService {
           targetPath,
           effectiveWriteMode === 'verify_on_disk' ? '' : effectiveContent,
           effectiveWriteMode,
+          {
+            slug,
+            title: input.title.trim() || existing?.title,
+            fixSummary: safeFix || existing?.fixSummary,
+          },
         );
-        if (syncOutcome.diskContentSnapshot?.trim()) {
-          effectiveContent = redactLearningSecrets(syncOutcome.diskContentSnapshot).text.trim();
+        if (
+          syncOutcome.diskContentSnapshot?.trim() &&
+          (effectiveWriteMode === 'verify_on_disk' || targetPath !== 'AGENTS.md')
+        ) {
+          effectiveContent = unescapeSingleLineMarkdown(
+            redactLearningSecrets(syncOutcome.diskContentSnapshot).text.trim(),
+          );
           if (effectiveWriteMode === 'verify_on_disk') {
             syncOutcome.writtenToHost = true;
             syncOutcome.note = 'verified_on_disk';
@@ -7214,7 +7334,28 @@ export class LearningAndEvolutionService {
       note?: string;
     };
 
+    let nextContentMarkdown: string | undefined;
     if (existing.scope === 'global' || !existing.projectId) {
+      const unescapedExisting = unescapeSingleLineMarkdown(existing.contentMarkdown);
+      if (
+        isSkillMdTargetPath(existing.targetPath) &&
+        !hasValidSkillFrontmatter(unescapedExisting)
+      ) {
+        nextContentMarkdown = ensureValidSkillDocument(unescapedExisting, {
+          slug: existing.slug,
+          title: existing.title,
+          fixSummary: existing.fixSummary,
+          targetPath: existing.targetPath,
+        }).trim();
+      } else if (unescapedExisting !== existing.contentMarkdown) {
+        nextContentMarkdown = unescapedExisting;
+      }
+      if (nextContentMarkdown !== undefined) {
+        await this.db
+          .update(learningItems)
+          .set({ contentMarkdown: nextContentMarkdown, updatedAt: now })
+          .where(eq(learningItems.id, id));
+      }
       this.hostGlobalSyncDigest.clear();
       const res = await this.syncGlobalLearningsToAllOnlineHosts({ force: true });
       syncOutcome = {
@@ -7229,17 +7370,25 @@ export class LearningAndEvolutionService {
         .where(eq(projects.id, existing.projectId))
         .limit(1);
       if (!project) throw new Error('Project not found');
-      syncOutcome = await this.syncLearningToHost(
+      const res = await this.syncLearningToHost(
         project,
         existing.targetPath,
         existing.contentMarkdown,
         'auto',
+        { slug: existing.slug, title: existing.title, fixSummary: existing.fixSummary },
       );
+      syncOutcome = res;
+      if (res.diskContentSnapshot?.trim() && existing.targetPath !== 'AGENTS.md') {
+        nextContentMarkdown = unescapeSingleLineMarkdown(
+          redactLearningSecrets(res.diskContentSnapshot).text.trim(),
+        );
+      }
     }
 
     await this.db
       .update(learningItems)
       .set({
+        ...(nextContentMarkdown !== undefined ? { contentMarkdown: nextContentMarkdown } : {}),
         status: 'applied',
         appliedAt: now,
         updatedAt: now,

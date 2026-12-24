@@ -141,7 +141,7 @@ const SYSTEM_WAKE_PREFIX_RE =
   /^\s*(?:\[(?:SUBTASK_EVENT|SUBTASK_RESULT|SUPERVISOR_WAKE|SUPERVISOR_REQUEST_CHANGES|TEAM_ORCHESTRATOR|CROSS_SESSION|ACCEPTANCE_|SKILL:|GOAL_MODE_CONTRACT|CC-AGENT PERSONAL ASSISTANT|CC-AGENT SELF-EVOLUTION FOUNDATION|系统自动续接|云端|ROLE:[A-Z0-9_-]+)|【(?:CC-AGENT 定时|CC-AGENT 自优化管家|通用项目自优化|防技能误触发约束|云端全局定时|云端防停守护)|<SYSTEM_MESSAGE>)/i;
 
 const PROBE_NOISE_RE =
-  /(?:HUB_GPT62_VERIFIED_OK|渠道切换前连通性与推理探针|请不要调用任何工具，直接回复一行文本|Read Codex goal objective)/i;
+  /(?:HUB_GPT62_VERIFIED_OK|渠道切换前连通性与推理探针|请不要调用任何工具，直接回复一行文本|Read Codex goal objective|(?:不要|请勿|切勿|严禁|禁止|勿)\s*调用\s*[`'"“”‘’]?(?:mcp__[\w-]+__|cc_agent__)?record_learning\b|\bdo\s+not\s+call\s+[`'"]?(?:mcp__[\w-]+__|cc_agent__)?record_learning\b)/i;
 
 const PURE_ACK_OR_DEPLOY_RE =
   /^(?:好|好的|可以|行|是的|是|确认|认可|同意|确定|继续|需要|要|收到|明白|ok|yes|y|sure|continue|pls continue|1|2|a|b|签收|牵手|部署|提交|提交推送|提交推送部署|提交、推送并更新部署|提交并更新部署|提交推送并更新部署|全量提交推送部署|已经升级完成了|已经升级完成|更新完毕|已升级|已升级，请复测|升级完毕|配置完成|已经登录|1\.[是aA]|2\.[是aA])[。！!.,，\s]*$/i;
