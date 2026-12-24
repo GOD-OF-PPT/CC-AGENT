@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
+import { resolveOrBuildHostBinary, writeCrossPlatformCliWrapper } from './fixtures/mock-wrapper.js';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -14,11 +15,7 @@ const repoRoot = path.resolve(__dirname, '../../..');
 const mockCliScript = path.join(__dirname, 'fixtures', 'mock-clis.mjs');
 
 function resolveHostBinary(): string {
-  const fromEnv = process.env.CC_HOST_BIN?.trim();
-  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
-  const localBin = path.join(repoRoot, 'host', 'bin', process.platform === 'win32' ? 'cc-host.exe' : 'cc-host');
-  if (fs.existsSync(localBin)) return localBin;
-  throw new Error(`cc-host binary not found at ${localBin}`);
+  return resolveOrBuildHostBinary(repoRoot);
 }
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -48,10 +45,7 @@ async function waitFor<T>(
 }
 
 function writeWrapper(binDir: string, name: string, mode: string): string {
-  const wrapperPath = path.join(binDir, `mock-${name}.sh`);
-  const content = `#!/bin/sh\nexec "${process.execPath}" "${mockCliScript}" "${mode}" "$@"\n`;
-  fs.writeFileSync(wrapperPath, content, { mode: 0o755 });
-  return wrapperPath;
+  return writeCrossPlatformCliWrapper(binDir, `mock-${name}`, mockCliScript, [mode]);
 }
 
 describe('M3 End-to-End Integration (AGENTS.md Sync, Cross-Review, Loop Workflows, Auto-Switch/Safe-Return, Codex Image Tool, Cron & Usage)', () => {

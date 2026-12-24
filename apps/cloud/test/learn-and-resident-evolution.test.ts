@@ -19,6 +19,7 @@ import {
   RESIDENT_EVOLUTION_TITLE,
   RESIDENT_GLOBAL_SCAN_NAME,
 } from '../src/learning/service.js';
+import { deriveDiffTargetedTestCommands } from '../src/learning/projectOptimizer.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
   if (!setCookieHeader) return null;
@@ -31,6 +32,48 @@ function extractCookie(setCookieHeader: string | null, name: string): string | n
 }
 
 describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global Self-Optimization', () => {
+  it('derives cross-platform Gate-4 diff-targeted test commands for CC-AGENT repos including Windows paths', () => {
+    const ccWinProj = { name: 'cc-agent', repoPath: 'E:\\githome\\cc-agent' };
+    const cmds = deriveDiffTargetedTestCommands(
+      ccWinProj,
+      [
+        'apps\\cloud\\src\\learning\\projectOptimizer.ts',
+        'apps\\cloud\\test\\learn-and-resident-evolution.test.ts',
+        'apps\\web\\src\\lib\\useModalFocus.ts',
+        'apps\\web\\src\\features\\workbench\\WebMobilePwaBoundaries.test.tsx',
+        'host\\internal\\gitops\\worktree.go',
+        'packages\\protocol\\schemas\\protocol.schema.json',
+      ],
+      ['pnpm protocol:check', 'pnpm typecheck'],
+    );
+    expect(cmds).toEqual([
+      'pnpm --filter @cc-agent/protocol run test',
+      'pnpm --filter @cc-agent/web exec vitest run src/features/workbench/WebMobilePwaBoundaries.test.tsx',
+      'pnpm --filter @cc-agent/cloud exec vitest run test/learn-and-resident-evolution.test.ts',
+      'go -C host test ./...',
+    ]);
+
+    // When only Cloud src files changed without a touched test file, map to module's canonical suite
+    const mappedOnly = deriveDiffTargetedTestCommands(
+      ccWinProj,
+      ['apps/cloud/src/hosts/hub.ts', 'apps/web/src/styles/theme.css'],
+      ['pnpm protocol:check', 'pnpm typecheck'],
+    );
+    expect(mappedOnly).toEqual([
+      'pnpm --filter @cc-agent/web run test',
+      'pnpm --filter @cc-agent/cloud exec vitest run test/pg-safe-json-and-hub.test.ts',
+    ]);
+
+    // Non-CC-AGENT projects must keep only their own configured verifyCommands
+    expect(
+      deriveDiffTargetedTestCommands(
+        { name: 'billing-api', repoPath: '/repos/billing-api' },
+        ['host/internal/guard/command_guard.go'],
+        ['pnpm typecheck'],
+      ),
+    ).toEqual([]);
+  });
+
   it('detects /learn, $learn, and learn skill chip invocations and expands cross-harness prompt', () => {
     const viaSlash = extractLearnSkillInvocation('/learn 记住移动端 Dock 必须保持 5 项', []);
     expect(viaSlash).toEqual({
@@ -122,6 +165,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       delete?: boolean;
     }> = [];
     const finishedWorktreeActions: Array<{ action: string; branchName: string; commitMessage?: string }> = [];
+    const closedSessionsSeen: Array<{ sessionId?: string; taskId?: string; reason?: string; at: number }> = [];
     const verifyCommandsSeen: Array<{ command: string; safeCommands: string[] }> = [];
     let mockVerifyShouldPass = true;
     let mockDiffError: string | null = null;
@@ -225,6 +269,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
                   'learning.write',
                   'learning.write_global',
                   'session.steer',
+                  'session.release_lock',
                   'git.worktree.verify',
                 ],
                 clis: [
@@ -470,6 +515,22 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
                       },
                     ],
                   },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          } else if (frame.type === 'session.close') {
+            const p = (frame.payload ?? {}) as {
+              sessionId?: string;
+              taskId?: string;
+              reason?: string;
+            };
+            closedSessionsSeen.push({ ...p, at: Date.now() });
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  { ok: true, data: { released: true, releasedCount: 1 } },
                   { id: frame.id },
                 ),
               ),
@@ -1988,13 +2049,38 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
         // Reloading GET /api/learnings/self-optimization (without projectId) must remember Windows `cc-agent`!
         const reloadedSelfOpt = await apiJson<{
           project: { id: string; hostId: string; hostName?: string | null } | null;
-          projectConfig?: { disposalPolicy: string; enabled: boolean } | null;
+          task: { id: string; hostId: string } | null;
+          projectConfig?: { disposalPolicy: string; enabled: boolean; residentTaskId?: string | null } | null;
         }>('/api/learnings/self-optimization');
         expect(reloadedSelfOpt.status).toBe(200);
         expect(reloadedSelfOpt.data.project?.id).toBe(winProjectId);
         expect(reloadedSelfOpt.data.project?.hostId).toBe(winHostId);
         expect(reloadedSelfOpt.data.projectConfig?.disposalPolicy).toBe('review_card');
         expect(reloadedSelfOpt.data.projectConfig?.enabled).toBe(true);
+        expect(reloadedSelfOpt.data.projectConfig?.residentTaskId).toBe(reloadedSelfOpt.data.task?.id);
+
+        // Strict Selected-Host Pinning: after switching to Windows with NO Mac fallback slot,
+        // if Windows disconnects, optimize-run on Windows project MUST fail rather than silently jumping to Mac!
+        const clearFbRes = await apiJson('/api/learnings/resident/executor', {
+          method: 'POST',
+          body: {
+            projectId: winProjectId,
+            fallbackExecutors: [],
+            autoPoolFallbackEnabled: true,
+          },
+        });
+        expect(clearFbRes.status).toBe(200);
+
+        winHostWs?.close();
+        winHostWs = null;
+        await new Promise((r) => setTimeout(r, 150));
+
+        const offlinePinnedRes = await apiJson<{ error?: string }>(
+          `/api/learnings/projects/${winProjectId}/optimize-run`,
+          { method: 'POST', body: {} },
+        );
+        expect(offlinePinnedRes.status).toBe(400);
+        expect(offlinePinnedRes.data.error).toContain('offline');
       } finally {
         winHostWs?.close();
       }
@@ -2039,6 +2125,14 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
         expect(heldRun?.status).toBe('review_ready');
         expect(heldRun?.summary).toContain('获取沙箱 Diff 异常');
         expect((heldRun?.gateReport?.gate1Diff as { infraError?: boolean } | undefined)?.infraError).toBe(true);
+        // Verify candidate CLI session was proactively closed on turn settlement (releasing Windows NTFS worktree locks!)
+        expect(
+          closedSessionsSeen.some(
+            (c) =>
+              c.taskId === diffErrRunStart.data.run.candidateTaskId &&
+              c.sessionId === diffErrRunStart.data.run.sessionId,
+          ),
+        ).toBe(true);
         expect(
           finishedWorktreeActions
             .slice(actionsBeforeDiffErr)

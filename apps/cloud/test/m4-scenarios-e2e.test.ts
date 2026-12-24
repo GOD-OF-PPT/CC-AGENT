@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
+import { resolveOrBuildHostBinary, writeCrossPlatformCliWrapper } from './fixtures/mock-wrapper.js';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -15,11 +16,7 @@ const mockCliScript = path.join(__dirname, 'fixtures', 'mock-clis.mjs');
 const mockGhScript = path.join(__dirname, 'fixtures', 'mock-gh.mjs');
 
 function resolveHostBinary(): string {
-  const fromEnv = process.env.CC_HOST_BIN?.trim();
-  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
-  const localBin = path.join(repoRoot, 'host', 'bin', process.platform === 'win32' ? 'cc-host.exe' : 'cc-host');
-  if (fs.existsSync(localBin)) return localBin;
-  throw new Error(`cc-host binary not found at ${localBin}`);
+  return resolveOrBuildHostBinary(repoRoot);
 }
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -49,11 +46,7 @@ async function waitFor<T>(
 }
 
 function writeWrapper(binDir: string, name: string, scriptPath: string, modeArg?: string): string {
-  const wrapperPath = path.join(binDir, `mock-${name}.sh`);
-  const argsStr = modeArg ? `"${modeArg}" "$@"` : `"$@"`;
-  const content = `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" ${argsStr}\n`;
-  fs.writeFileSync(wrapperPath, content, { mode: 0o755 });
-  return wrapperPath;
+  return writeCrossPlatformCliWrapper(binDir, `mock-${name}`, scriptPath, modeArg ? [modeArg] : []);
 }
 
 describe('M4 End-to-End Integration: Section 14 Dual Core Scenarios, MCP Stdio, Plan Approval, Supervisor & Concurrency Slots', () => {

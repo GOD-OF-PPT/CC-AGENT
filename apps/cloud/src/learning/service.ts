@@ -3148,6 +3148,46 @@ export class LearningAndEvolutionService {
     return compiled.preamble;
   }
 
+  private async pickPreferredResidentTask(
+    candidates: ReadonlyArray<TaskRow>,
+  ): Promise<TaskRow | null> {
+    const active = candidates.filter((t) => t.status !== 'cancelled');
+    if (active.length <= 1) return active[0] ?? null;
+
+    const projIds = Array.from(new Set(active.map((t) => t.projectId).filter(Boolean)));
+    const cfgs =
+      projIds.length > 0
+        ? await this.db
+            .select({
+              projectId: projectOptimizationConfigs.projectId,
+              enabled: projectOptimizationConfigs.enabled,
+              updatedAt: projectOptimizationConfigs.updatedAt,
+            })
+            .from(projectOptimizationConfigs)
+            .where(inArray(projectOptimizationConfigs.projectId, projIds))
+        : [];
+    const cfgByProj = new Map(cfgs.map((c) => [c.projectId, c]));
+
+    const toMs = (val: unknown): number => {
+      if (val instanceof Date) return val.getTime();
+      const parsed = Date.parse(String(val ?? ''));
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+
+    const sorted = [...active].sort((a, b) => {
+      const aCfg = cfgByProj.get(a.projectId);
+      const bCfg = cfgByProj.get(b.projectId);
+      const aRank = aCfg?.enabled === true ? 2 : aCfg?.enabled === false ? 0 : 1;
+      const bRank = bCfg?.enabled === true ? 2 : bCfg?.enabled === false ? 0 : 1;
+      if (aRank !== bRank) return bRank - aRank;
+      const aMs = Math.max(toMs(a.updatedAt), aCfg?.enabled ? toMs(aCfg.updatedAt) : 0);
+      const bMs = Math.max(toMs(b.updatedAt), bCfg?.enabled ? toMs(bCfg.updatedAt) : 0);
+      if (aMs !== bMs) return bMs - aMs;
+      return toMs(b.createdAt) - toMs(a.createdAt);
+    });
+    return sorted[0] ?? null;
+  }
+
   async ensureResidentFeedbackSession(opts?: {
     projectId?: string | null;
     hostId?: string | null;
@@ -3186,8 +3226,8 @@ export class LearningAndEvolutionService {
           .select()
           .from(tasks)
           .where(eq(tasks.source, RESIDENT_EVOLUTION_SOURCE))
-          .orderBy(asc(tasks.createdAt));
-        residentTask = allResident.find((t) => t.status !== 'cancelled') ?? null;
+          .orderBy(desc(tasks.updatedAt));
+        residentTask = await this.pickPreferredResidentTask(allResident);
       }
 
       if (!residentTask) {
@@ -3348,6 +3388,17 @@ export class LearningAndEvolutionService {
           .where(eq(automations.id, autoId));
       }
 
+      // Keep existing project_optimization_configs linked to the active resident task & automation
+      await this.db
+        .update(projectOptimizationConfigs)
+        .set({
+          residentTaskId: residentTask.id,
+          automationId: autoId,
+          updatedAt: now,
+        })
+        .where(eq(projectOptimizationConfigs.projectId, residentTask.projectId))
+        .catch(() => {});
+
       // Seed/backfill CC-AGENT project foundation
       if (opts?.projectId?.trim()) {
         if (isCcAgentProjectRow(project)) {
@@ -3401,8 +3452,8 @@ export class LearningAndEvolutionService {
         .select()
         .from(tasks)
         .where(eq(tasks.source, RESIDENT_EVOLUTION_SOURCE))
-        .orderBy(asc(tasks.createdAt));
-      residentTask = allRes.find((t) => t.status !== 'cancelled') ?? null;
+        .orderBy(desc(tasks.updatedAt));
+      residentTask = await this.pickPreferredResidentTask(allRes);
     }
 
     const effectiveProject =
@@ -3783,8 +3834,8 @@ export class LearningAndEvolutionService {
         .select()
         .from(tasks)
         .where(eq(tasks.source, RESIDENT_EVOLUTION_SOURCE))
-        .orderBy(asc(tasks.createdAt));
-      residentTask = allRes.find((t) => t.status !== 'cancelled') ?? null;
+        .orderBy(desc(tasks.updatedAt));
+      residentTask = await this.pickPreferredResidentTask(allRes);
     }
 
     if (residentTask) {
@@ -4086,9 +4137,12 @@ export class LearningAndEvolutionService {
         const carryVerify = Array.isArray(inheritedOptCfg?.verifyCommandsJson)
           ? (inheritedOptCfg!.verifyCommandsJson as string[])
           : undefined;
+        const newAutoId = `auto_evo_${residentTask.projectId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
         await this.projectOptimizer
           .ensureConfig(residentTask.projectId, {
             enabled: carryEnabled,
+            residentTaskId: residentTask.id,
+            automationId: newAutoId,
             cronExpr: inheritedOptCfg?.cronExpr || undefined,
             executionMode: carryExecMode,
             disposalPolicy: carryPolicy,
@@ -4128,7 +4182,6 @@ export class LearningAndEvolutionService {
           .set({ enabled: false })
           .where(eq(automations.id, oldAutoId))
           .catch(() => {});
-        const newAutoId = `auto_evo_${residentTask.projectId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
         await this.db
           .update(automations)
           .set({ enabled: carryEnabled })
@@ -4141,9 +4194,12 @@ export class LearningAndEvolutionService {
           .where(eq(projectOptimizationConfigs.projectId, residentTask.projectId))
           .limit(1);
         if (projOptCfg) {
+          const activeAutoId = `auto_evo_${residentTask.projectId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
           await this.db
             .update(projectOptimizationConfigs)
             .set({
+              residentTaskId: residentTask.id,
+              automationId: activeAutoId,
               ...(primaryChanged
                 ? {
                     primaryExecutorJson: sanitizePgValue({

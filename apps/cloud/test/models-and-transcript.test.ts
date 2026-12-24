@@ -19,6 +19,7 @@ import {
   parseCodexModelsCacheText,
 } from '../src/models/routes.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
+import { writeCrossPlatformCliWrapper } from './fixtures/mock-wrapper.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
@@ -582,13 +583,13 @@ model = "gpt-5.6-luna"
       const mockCliScript = path.resolve(__dirname, 'fixtures/mock-clis.mjs');
       const binDir = path.join(tmpDir, 'mock-bins');
       fs.mkdirSync(binDir, { recursive: true });
+      const cliBins: Record<string, string> = {};
       for (const name of ['codex', 'claude', 'droid', 'agy']) {
-        const p = path.join(binDir, name);
-        fs.writeFileSync(p, `#!/bin/sh\nexec "${process.execPath}" "${mockCliScript}" "${name}" "$@"\n`, { mode: 0o755 });
+        cliBins[name] = writeCrossPlatformCliWrapper(binDir, name, mockCliScript, [name]);
       }
 
       // Build cc-host binary into tmpDir
-      const hostBin = path.join(tmpDir, 'cc-host');
+      const hostBin = path.join(tmpDir, process.platform === 'win32' ? 'cc-host.exe' : 'cc-host');
       await new Promise<void>((resolve, reject) => {
         const build = spawn('go', ['build', '-o', hostBin, './cmd/cc-host'], {
           cwd: path.join(repoRoot, 'host'),
@@ -616,10 +617,10 @@ model = "gpt-5.6-luna"
       hostProc = spawn(hostBin, ['run', '--config', cfgPath], {
         env: {
           ...process.env,
-          CC_BIN_CODEX: path.join(binDir, 'codex'),
-          CC_BIN_CLAUDE: path.join(binDir, 'claude'),
-          CC_BIN_DROID: path.join(binDir, 'droid'),
-          CC_BIN_AGY: path.join(binDir, 'agy'),
+          CC_BIN_CODEX: cliBins.codex!,
+          CC_BIN_CLAUDE: cliBins.claude!,
+          CC_BIN_DROID: cliBins.droid!,
+          CC_BIN_AGY: cliBins.agy!,
           CC_SCAN_HOME: tmpDir,
           CC_HOST_NO_SERVICE_CONTROL: '1',
         },

@@ -159,7 +159,7 @@ describe('Backward History Pagination (External Byte-Range, Managed Tasks & Resu
       const completeJson = (await completeRes.json()) as { csrfToken: string };
       csrfToken = completeJson.csrfToken;
 
-      const hostBin = path.join(tmpDir, 'cc-host');
+      const hostBin = path.join(tmpDir, process.platform === 'win32' ? 'cc-host.exe' : 'cc-host');
       await new Promise<void>((resolve, reject) => {
         const build = spawn('go', ['build', '-o', hostBin, './cmd/cc-host'], {
           cwd: path.join(repoRoot, 'host'),

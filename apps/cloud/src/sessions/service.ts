@@ -2431,6 +2431,85 @@ export class SessionService {
     };
   }
 
+  /**
+   * Closes EVERY open session for a task — including side-channel roles such as
+   * `project_optimizer` that `getLatestSession` filters out — before worktree
+   * verification or disposal. On Windows NTFS this is essential so live CLI
+   * processes (`agy.exe` / `codex` / `droid`) release their `cwd` handle on the
+   * worktree directory prior to `git worktree remove --force`.
+   */
+  async closeAllSessionsForTask(
+    taskId: string,
+    hostId: string,
+    reason = 'task_finished',
+  ): Promise<number> {
+    const openSessions = await this.db
+      .select()
+      .from(sessions)
+      .where(and(eq(sessions.taskId, taskId), isNull(sessions.endedAt)))
+      .orderBy(desc(sessions.startedAt));
+    if (openSessions.length === 0) return 0;
+
+    const hostOnline = this.hub.isHostOnline(hostId);
+    const supportsSessionClose =
+      hostOnline && this.hub.hasHostCapability(hostId, 'session.release_lock');
+    const now = new Date();
+    let closedCount = 0;
+
+    for (const s of openSessions) {
+      this.clearSessionTimers(s.id);
+      if (!isSideChannelSessionRole(s.role)) {
+        await this.recordSessionWatermark(taskId, s.id).catch(() => {});
+      }
+      const isAlreadyTerminal =
+        s.status === 'failed' ||
+        s.status === 'interrupted' ||
+        s.status === 'completed' ||
+        s.status === 'released';
+      if (supportsSessionClose) {
+        await this.hub
+          .requestHost(
+            hostId,
+            createWSFrame<SessionCloseCommand>('session.close', {
+              sessionId: s.id,
+              taskId,
+              reason,
+            }),
+            8_000,
+          )
+          .catch(() => {});
+        closedCount++;
+      } else if (hostOnline && !isAlreadyTerminal && s.status !== 'idle') {
+        await this.hub
+          .requestHost(
+            hostId,
+            createWSFrame<SessionInterruptCommand>('session.interrupt', {
+              sessionId: s.id,
+              taskId,
+            }),
+            4_000,
+          )
+          .catch(() => {});
+      }
+      const nextStatus = isAlreadyTerminal
+        ? s.status
+        : s.status === 'idle'
+          ? 'released'
+          : 'interrupted';
+      await this.db
+        .update(sessions)
+        .set({
+          status: nextStatus,
+          endedAt: now,
+        })
+        .where(eq(sessions.id, s.id));
+    }
+    if (closedCount > 0) {
+      await this.updateHostActiveSessionsHint(hostId, (prev) => Math.max(0, prev - closedCount));
+    }
+    return closedCount;
+  }
+
   private async updateHostActiveSessionsHint(
     hostId: string,
     computeNext: (prev: number) => number,
