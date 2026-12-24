@@ -657,6 +657,24 @@ function wrapPgPoolForSafeParams(pool: pg.Pool): pg.Pool {
   return pool;
 }
 
+function wrapPgliteForSafeParams(pglite: PGlite): PGlite {
+  patchPgQueryable(pglite as unknown as { query: (...args: unknown[]) => unknown });
+  const origTx = pglite.transaction.bind(pglite) as <T>(
+    callback: (tx: unknown) => Promise<T>,
+  ) => Promise<T>;
+  (pglite as unknown as Record<string, unknown>).transaction = <T>(
+    callback: (tx: unknown) => Promise<T>,
+  ): Promise<T> => {
+    return origTx((tx) => {
+      if (tx && typeof tx === 'object' && typeof (tx as { query?: unknown }).query === 'function') {
+        patchPgQueryable(tx as { query: (...args: unknown[]) => unknown });
+      }
+      return callback(tx);
+    });
+  };
+  return pglite;
+}
+
 export async function createDb(databaseUrl = process.env.DATABASE_URL): Promise<DbHandle> {
   const url = (databaseUrl ?? '').trim();
 
@@ -696,6 +714,7 @@ export async function createDb(databaseUrl = process.env.DATABASE_URL): Promise<
   }
 
   await pglite.waitReady;
+  wrapPgliteForSafeParams(pglite);
   const db = drizzlePglite(pglite, { schema }) as unknown as AppDb;
 
   const executeRaw = async (sql: string): Promise<void> => {

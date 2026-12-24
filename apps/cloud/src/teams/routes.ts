@@ -263,22 +263,64 @@ export async function resolveLiveHarnessModel(
   }
 
   const normReq = reqM.toLowerCase();
-  const matchedLive = liveModels.find((m) => {
-    const lid = m.id.trim().toLowerCase();
-    if (lid === normReq) return true;
-    // Antigravity effort-suffixed IDs (`gemini4-carbon` -> `gemini-4-carbon-high`)
-    if (harness === 'antigravity') {
-      const compactReq = normReq.replace(/-/g, '');
-      const compactLive = lid.replace(/-/g, '');
-      if (compactLive === compactReq || compactLive.startsWith(compactReq)) return true;
+  const normEff = reqE.toLowerCase();
+  const AGY_EFFORT_SUFFIX_RE = /-(xhigh|high|medium|low|max)$/;
+  const agyRequestedSuffix = harness === 'antigravity' ? normReq.match(AGY_EFFORT_SUFFIX_RE) : null;
+
+  let matchedLive: LiveCatalogEntry | undefined = liveModels.find(
+    (m) => m.id.trim().toLowerCase() === normReq,
+  );
+
+  // Antigravity effort-suffixed IDs (`gemini4-carbon` -> `gemini-4-carbon-high`,
+  // `gemini-4-neon` + `high`/`xhigh` -> `gemini-4-neon-high`/`gemini-4-neon-xhigh`,
+  // or legacy suffixed `gemini-4-neon-xhigh` -> modern base `gemini-4-neon`).
+  if (!matchedLive && reqM && harness === 'antigravity') {
+    const compactReq = normReq.replace(/-/g, '');
+    const strippedReq = normReq.replace(AGY_EFFORT_SUFFIX_RE, '');
+    const compactStripped = strippedReq.replace(/-/g, '');
+    const preferredEff = agyRequestedSuffix?.[1] || normEff;
+
+    // 1) Exact compact match (e.g. `gemini4-carbon` -> `gemini-4-carbon`)
+    matchedLive = liveModels.find(
+      (m) => m.id.trim().toLowerCase().replace(/-/g, '') === compactReq,
+    );
+
+    // 2) Prefer effort-suffixed live ID matching requested effort (e.g. `gemini-4-neon` + `high` -> `gemini-4-neon-high`)
+    if (!matchedLive && preferredEff) {
+      matchedLive = liveModels.find((m) => {
+        const compactLive = m.id.trim().toLowerCase().replace(/-/g, '');
+        return (
+          compactLive === `${compactReq}${preferredEff}` ||
+          compactLive === `${compactStripped}${preferredEff}`
+        );
+      });
     }
-    return false;
-  });
+
+    // 3) Reverse direction: suffixed request (`gemini-4-neon-xhigh`) -> modern base live model (`gemini-4-neon`)
+    if (!matchedLive && compactStripped !== compactReq) {
+      matchedLive = liveModels.find(
+        (m) => m.id.trim().toLowerCase().replace(/-/g, '') === compactStripped,
+      );
+    }
+
+    // 4) Fallback to any effort-suffixed live ID of the exact same Antigravity model family
+    if (!matchedLive) {
+      matchedLive = liveModels.find((m) => {
+        const liveBase = m.id
+          .trim()
+          .toLowerCase()
+          .replace(AGY_EFFORT_SUFFIX_RE, '')
+          .replace(/-/g, '');
+        return liveBase === compactReq || liveBase === compactStripped;
+      });
+    }
+  }
 
   if (reqM && matchedLive) {
+    const effectiveReqEffort = agyRequestedSuffix?.[1] || reqE;
     return {
-      model: reqM,
-      effort: clampEffortForModel(reqE, matchedLive.efforts, matchedLive.defaultEffort),
+      model: matchedLive.id.trim(),
+      effort: clampEffortForModel(effectiveReqEffort, matchedLive.efforts, matchedLive.defaultEffort),
     };
   }
   // Claude CLI always accepts its canonical aliases (`opus`, `sonnet`, `haiku`)

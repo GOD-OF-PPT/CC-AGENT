@@ -711,4 +711,129 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
     expect(settledRes.status).toBe('revived');
     expect(sendMessageSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('handles cron stepped ranges, Sunday=7, and rejects empty comma segments matching 0', () => {
+    const sun9 = new Date('2026-12-20T01:00:00Z'); // Sunday 09:00 Asia/Shanghai
+    const sun10 = new Date('2026-12-20T02:00:00Z');
+    const sun11 = new Date('2026-12-20T03:00:00Z');
+
+    expect(matchesCron('0 9-17/2 * * *', sun9, 'Asia/Shanghai')).toBe(true);
+    expect(matchesCron('0 9-17/2 * * *', sun10, 'Asia/Shanghai')).toBe(false);
+    expect(matchesCron('0 9-17/2 * * *', sun11, 'Asia/Shanghai')).toBe(true);
+    expect(matchesCron('0 9 * * 7', sun9, 'Asia/Shanghai')).toBe(true);
+    expect(matchesCron('0 9 * * 5-7', sun9, 'Asia/Shanghai')).toBe(true);
+    expect(matchesCron('1,,2 9 * * *', sun9, 'Asia/Shanghai')).toBe(false);
+    expect(matchesCron('1, 9 * * *', sun9, 'Asia/Shanghai')).toBe(false);
+  });
+
+  it('stops one-shot (@once) timers from spinning infinitely on terminal targets, offline hosts, or repeated sendMessage failures', async () => {
+    const baseMs = Date.now();
+    const getAuto = async (id: string) =>
+      (await dbHandle.db.select().from(automations).where(eq(automations.id, id)))[0]!;
+    const getRuns = (id: string) =>
+      dbHandle.db.select().from(automationRuns).where(eq(automationRuns.automationId, id));
+
+    // 1. Terminal target -> disables cleanly after 1 tick
+    await dbHandle.db.update(tasks).set({ status: 'completed' }).where(eq(tasks.id, SUP_TASK_ID));
+    const term = await scheduler.createSchedule({
+      mode: 'wake_task',
+      targetTaskId: SUP_TASK_ID,
+      name: 'once-terminal',
+      runAt: new Date(baseMs + 1_000),
+      prompt: 'ping terminal',
+      actor: 'tester',
+    });
+    await scheduler.tick(new Date(baseMs + 2_000));
+    expect((await getAuto(term.id)).enabled).toBe(false);
+    expect((await getAuto(term.id)).runAt).toBeNull();
+
+    await dbHandle.db.update(tasks).set({ status: 'review' }).where(eq(tasks.id, SUP_TASK_ID));
+
+    // 2a. Offline host + offlinePolicy='skip' -> disables after 1 skipped_offline run
+    hostOnline = false;
+    const offSkip = await scheduler.createSchedule({
+      mode: 'wake_task',
+      targetTaskId: SUP_TASK_ID,
+      name: 'once-offline-skip',
+      runAt: new Date(baseMs + 1_000),
+      offlinePolicy: 'skip',
+      prompt: 'ping offline skip',
+      actor: 'tester',
+    });
+    await scheduler.tick(new Date(baseMs + 2_000));
+    await scheduler.tick(new Date(baseMs + 12_000));
+    expect((await getAuto(offSkip.id)).enabled).toBe(false);
+    expect((await getRuns(offSkip.id)).map((r) => r.status)).toEqual(['skipped_offline']);
+
+    // 2b. Offline host + offlinePolicy='queue' -> postpones runAt by 60s instead of spinning every 10s
+    const offQueue = await scheduler.createSchedule({
+      mode: 'wake_task',
+      targetTaskId: SUP_TASK_ID,
+      name: 'once-offline-queue',
+      runAt: new Date(baseMs + 1_000),
+      offlinePolicy: 'queue',
+      prompt: 'ping offline queue',
+      actor: 'tester',
+    });
+    const t0 = new Date(baseMs + 2_000);
+    await scheduler.tick(t0);
+    await scheduler.tick(new Date(t0.getTime() + 10_000));
+    expect(await getRuns(offQueue.id)).toHaveLength(1);
+    expect((await getAuto(offQueue.id)).runAt!.getTime()).toBe(t0.getTime() + 60_000);
+
+    // 3. Repeated sendMessage failures -> backs off 60s on attempts 1-2, disables on 3rd failure
+    hostOnline = true;
+    sendMessageSpy.mockRejectedValue(new Error('transient host rpc error'));
+    const failAuto = await scheduler.createSchedule({
+      mode: 'wake_task',
+      targetTaskId: SUP_TASK_ID,
+      name: 'once-fail-backoff',
+      runAt: new Date(baseMs + 1_000),
+      prompt: 'will fail',
+      actor: 'tester',
+    });
+    const f1 = new Date(baseMs + 2_000);
+    await scheduler.tick(f1);
+    await scheduler.tick(new Date(f1.getTime() + 10_000));
+    expect((await getAuto(failAuto.id)).enabled).toBe(true);
+    expect((await getAuto(failAuto.id)).runAt!.getTime()).toBe(f1.getTime() + 60_000);
+    const f2 = new Date(f1.getTime() + 61_000);
+    await scheduler.tick(f2);
+    expect((await getAuto(failAuto.id)).enabled).toBe(true);
+    await scheduler.tick(new Date(f2.getTime() + 61_000));
+    expect((await getAuto(failAuto.id)).enabled).toBe(false);
+    expect((await getAuto(failAuto.id)).runAt).toBeNull();
+    expect(await getRuns(failAuto.id)).toHaveLength(3);
+  });
+
+  it('orders same-millisecond streaming chunks by seq DESC when detecting standalone [WATCHDOG_DONE]', async () => {
+    await dbHandle.db.insert(sessions).values({
+      id: 'ses_same_ms',
+      taskId: TASK_ID,
+      hostId: HOST_ID,
+      harness: 'droid',
+      model: 'deepseek-v4.1-flash-1017',
+      status: 'released',
+      endedAt: new Date(),
+    });
+    const sameTs = new Date();
+    await dbHandle.db.insert(hostEvents).values([
+      { id: 'ev_ms_2', hostId: HOST_ID, seq: 102, sessionId: 'ses_same_ms', taskId: TASK_ID, eventType: 'message', payloadJson: { role: 'assistant', text: 'DONE]\n', delta: true }, createdAt: sameTs },
+      { id: 'ev_ms_1', hostId: HOST_ID, seq: 101, sessionId: 'ses_same_ms', taskId: TASK_ID, eventType: 'message', payloadJson: { role: 'assistant', text: 'Completed!\n[WATCHDOG_', delta: true }, createdAt: sameTs },
+    ]);
+    await dbHandle.db.insert(automations).values({
+      id: 'auto_wd_same_ms',
+      projectId: PROJECT_ID,
+      hostId: HOST_ID,
+      name: 'watchdog same ms',
+      cronExpr: '*/3 * * * *',
+      mode: 'watchdog_task',
+      targetTaskId: TASK_ID,
+      prompt: 'continue',
+      enabled: true,
+    });
+    const res = await scheduler.trigger('auto_wd_same_ms', 'system:cron');
+    expect(res.status).toBe('completed_target');
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+  });
 });

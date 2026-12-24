@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { sha256Hex } from '../src/auth/session.js';
-import { hostEvents, hosts } from '../src/db/schema.js';
+import { authSessions, hostEvents, hosts, projects, tasks, users } from '../src/db/schema.js';
 import {
   sanitizePgJsonEscapeString,
   sanitizePgQueryParams,
@@ -57,6 +57,212 @@ describe('PostgreSQL NUL / surrogate sanitization & HostHub poison-pill resilien
     expect(params?.[1]).toBe('rawtext');
     expect(params?.[2]).toBe(42);
     expect(JSON.parse(String(params?.[0])).literalCode).toBe('replace(/\\u0000/g, "")');
+  });
+
+  it('preserves literal \\u0000/\\uD800 in plain TEXT params, sanitizes DAG shared references & tricky surrogate escapes, and enforces PGlite parity', async () => {
+    expect(sanitizePgString('\uD800\u0000\uDC00')).toBe('\uFFFD\uFFFD');
+
+    const trickyJson = JSON.stringify({ tricky: '\\uD800\uDC00', pair: '😀' });
+    expect(JSON.parse(sanitizePgJsonEscapeString(trickyJson))).toEqual({
+      tricky: '\\uD800\uFFFD',
+      pair: '😀',
+    });
+    expect(sanitizePgJsonEscapeString('frag \\\\uD800\\uDC00 end')).toBe('frag \\\\uD800\\uFFFD end');
+    expect(sanitizePgJsonEscapeString('frag \\uD800\\\\uDC00 end')).toBe('frag \\uFFFD\\\\uDC00 end');
+
+    const shared = { msg: 'hello\0world', lone: '\uD800' };
+    const dag = sanitizePgValue({ a: shared, b: shared });
+    expect(dag.a).toEqual({ msg: 'helloworld', lone: '\uFFFD' });
+    expect(dag.b).toEqual({ msg: 'helloworld', lone: '\uFFFD' });
+
+    const cyclic: Record<string, unknown> = { text: 'ok\0!' };
+    cyclic.self = cyclic;
+    expect(sanitizePgValue(cyclic).text).toBe('ok!');
+
+    const plainCode = 'const re = /\\u0000/g; const lone = "\\uD800";';
+    expect(sanitizePgQueryParams([plainCode, 'raw\0byte + literal \\u0000'])).toEqual([
+      plainCode,
+      'rawbyte + literal \\u0000',
+    ]);
+
+    // End-to-end real PGlite DB write: poison JSONB cleaned, literal TEXT `\u0000` preserved
+    const server = await startCloudServer({ port: 0, databaseUrl: 'pglite://memory' });
+    runningServers.push(server);
+
+    const hostId = 'hst_pglite_parity';
+    await server.dbHandle.db.insert(hosts).values({
+      id: hostId,
+      name: 'PGLITE-PARITY',
+      os: 'darwin',
+      arch: 'arm64',
+      version: '0.4.22',
+      tokenHash: sha256Hex('tok_pglite_parity'),
+      online: false,
+    });
+    await server.dbHandle.db.insert(projects).values({
+      id: 'prj_pglite_parity',
+      hostId,
+      name: 'parity-repo',
+      repoPath: '/tmp/parity-repo',
+    });
+    await server.dbHandle.db.insert(tasks).values({
+      id: 't_pglite_parity',
+      projectId: 'prj_pglite_parity',
+      hostId,
+      title: 'Keep literal \\u0000 in title',
+      description: plainCode,
+      sourceRefJson: {
+        poison: 'bad\u0000value',
+        tricky: '\\uD800\uDC00',
+        literal: 'replace(/\\u0000/g, "")',
+      },
+    });
+
+    const [saved] = await server.dbHandle.db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.id, 't_pglite_parity'))
+      .limit(1);
+    expect(saved?.description).toBe(plainCode);
+    expect(saved?.title).toBe('Keep literal \\u0000 in title');
+    expect(saved?.sourceRefJson).toEqual({
+      poison: 'badvalue',
+      tricky: '\\uD800\uFFFD',
+      literal: 'replace(/\\u0000/g, "")',
+    });
+  });
+
+  it('serializes burst host.event frames in strict FIFO order with monotonic lastAckSeq and isolates malformed cookies / broken client sockets', async () => {
+    const server = await startCloudServer({ port: 0, databaseUrl: 'pglite://memory' });
+    runningServers.push(server);
+
+    const hostId = 'hst_fifo_order';
+    const token = 'tok_fifo_order_123456';
+    await server.dbHandle.db.insert(hosts).values({
+      id: hostId,
+      name: 'FIFO-HOST',
+      os: 'darwin',
+      arch: 'arm64',
+      version: '0.4.22',
+      tokenHash: sha256Hex(token),
+      online: false,
+      lastAckSeq: 9,
+    });
+    await server.dbHandle.db.insert(users).values({
+      id: 'usr_fifo',
+      username: 'fifo_owner',
+      displayName: 'FIFO Owner',
+    });
+    const sessionToken = 'tok_client_session_fifo_test';
+    await server.dbHandle.db.insert(authSessions).values({
+      id: sha256Hex(sessionToken),
+      userId: 'usr_fifo',
+      csrfToken: 'csrf_fifo_test',
+      expiresAt: new Date(Date.now() + 3_600_000),
+    });
+
+    // Delay listener on seq=10 so unserialized concurrent dispatch would let seq=11 overtake seq=10
+    const listenerOrder: number[] = [];
+    server.hub.onHostEvent(async (_hid, env) => {
+      if (env.seq === 10) await new Promise((r) => setTimeout(r, 80));
+      listenerOrder.push(env.seq);
+    });
+
+    const openWs = (url: string, headers: Record<string, string>) =>
+      new Promise<WebSocket>((resolve, reject) => {
+        const sock = new WebSocket(url, { headers });
+        sock.once('open', () => resolve(sock));
+        sock.once('error', reject);
+      });
+
+    // Malformed `%E0%A4%A` unrelated cookie must NOT crash parseCookies during /ws/client upgrade
+    const clientWs = await openWs(`${server.wsUrl}/ws/client`, {
+      Cookie: `broken_cookie=%E0%A4%A; cc_session=${sessionToken}`,
+    });
+    // Inject a throwing client socket BEFORE healthyClientWs so Map iteration hits the throw first
+    const internalClients = (
+      server.hub as unknown as { clients: Map<string, { ws: { readyState: number; send: () => void } }> }
+    ).clients;
+    internalClients.set('cli_broken_thrower', {
+      ws: {
+        readyState: WebSocket.OPEN,
+        send: () => {
+          throw new Error('simulated EPIPE on broken client socket');
+        },
+      },
+    });
+    const healthyClientWs = await openWs(`${server.wsUrl}/ws/client`, {
+      Cookie: `cc_session=${sessionToken}`,
+    });
+    const hostWs = await openWs(`${server.wsUrl}/ws/host`, {
+      Authorization: `Bearer ${token}`,
+      'X-Host-ID': hostId,
+    });
+
+    const clientReceivedSeqs: number[] = [];
+    const healthyReceivedSeqs: number[] = [];
+    const ackSeqs: number[] = [];
+    const collectSeq = (target: number[], field: 'seq' | 'ackSeq', frameType: string) => (data: Buffer) => {
+      try {
+        const f = JSON.parse(data.toString()) as { type?: string; payload?: Record<string, unknown> };
+        if (f.type === frameType && typeof f.payload?.[field] === 'number') {
+          target.push(f.payload[field] as number);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    clientWs.on('message', collectSeq(clientReceivedSeqs, 'seq', 'host.event'));
+    healthyClientWs.on('message', collectSeq(healthyReceivedSeqs, 'seq', 'host.event'));
+    hostWs.on('message', collectSeq(ackSeqs, 'ackSeq', 'cloud.ack'));
+
+    hostWs.send(
+      JSON.stringify({
+        type: 'host.hello',
+        ts: new Date().toISOString(),
+        payload: { hostId, name: 'FIFO-HOST', os: 'darwin', arch: 'arm64', version: '0.4.22', lastSeq: 9 },
+      }),
+    );
+
+    for (const ev of [
+      { seq: 10, eventType: 'error', payload: { message: 'boom' } },
+      { seq: 11, eventType: 'status', payload: { status: 'idle' } },
+      { seq: 12, eventType: 'message', payload: { role: 'assistant', text: 'after' } },
+    ]) {
+      hostWs.send(
+        JSON.stringify({
+          type: 'host.event',
+          seq: ev.seq,
+          ts: new Date().toISOString(),
+          payload: { seq: ev.seq, hostId, eventType: ev.eventType, payload: ev.payload },
+        }),
+      );
+    }
+
+    const deadline = Date.now() + 4_000;
+    while (
+      Date.now() < deadline &&
+      (clientReceivedSeqs.length < 3 || healthyReceivedSeqs.length < 3)
+    ) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    expect(listenerOrder).toEqual([10, 11, 12]);
+    expect(ackSeqs).toEqual([10, 11, 12]);
+    expect(clientReceivedSeqs).toEqual([10, 11, 12]);
+    expect(healthyReceivedSeqs).toEqual([10, 11, 12]);
+    internalClients.delete('cli_broken_thrower');
+
+    const [updatedHost] = await server.dbHandle.db
+      .select()
+      .from(hosts)
+      .where(eq(hosts.id, hostId))
+      .limit(1);
+    expect(Number(updatedHost?.lastAckSeq)).toBe(12);
+
+    hostWs.close();
+    clientWs.close();
+    healthyClientWs.close();
   });
 
   it('persists sanitized host.event containing UTF-16LE \\u0000 payloads, sends cloud.ack, and isolates throwing hostFrameHandlers without disconnecting', async () => {

@@ -85,28 +85,75 @@ function summarizeEventPayload(payload: unknown): string {
   return parts.length > 0 ? parts.join(' ') : JSON.stringify(p).slice(0, 140);
 }
 
-function matchCronField(field: string, value: number): boolean {
+function matchCronPart(p: string, value: number, isDow: boolean): boolean {
+  if (!p) return false;
+  if (p === '*') return true;
+  const slashIdx = p.indexOf('/');
+  const rangePart = slashIdx >= 0 ? p.slice(0, slashIdx) : p;
+  const stepStr = slashIdx >= 0 ? p.slice(slashIdx + 1) : '';
+  let step = 1;
+  if (slashIdx >= 0) {
+    if (!stepStr) return false;
+    step = Number(stepStr);
+    if (!Number.isInteger(step) || step <= 0) return false;
+  }
+  if (rangePart === '*') {
+    return value % step === 0;
+  }
+  if (rangePart.includes('-')) {
+    const segs = rangePart.split('-');
+    if (segs.length !== 2 || !segs[0] || !segs[1]) return false;
+    const lo = Number(segs[0]);
+    const hi = Number(segs[1]);
+    if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo > hi) return false;
+    if (value >= lo && value <= hi && (value - lo) % step === 0) return true;
+    if (isDow && value === 0 && 7 >= lo && 7 <= hi && (7 - lo) % step === 0) return true;
+    return false;
+  }
+  if (slashIdx >= 0) {
+    if (!rangePart) return false;
+    const start = Number(rangePart);
+    if (!Number.isInteger(start)) return false;
+    return value >= start && (value - start) % step === 0;
+  }
+  const exact = Number(rangePart);
+  if (!Number.isInteger(exact)) return false;
+  if (exact === value) return true;
+  if (isDow && value === 0 && exact === 7) return true;
+  return false;
+}
+
+function matchCronField(field: string, value: number, isDow = false): boolean {
   const trimmed = field.trim();
   if (trimmed === '*') return true;
   for (const part of trimmed.split(',')) {
-    const p = part.trim();
-    if (p === '*') return true;
-    if (p.startsWith('*/')) {
-      const step = Number(p.slice(2));
-      if (Number.isInteger(step) && step > 0 && value % step === 0) return true;
-      continue;
-    }
-    if (p.includes('-')) {
-      const [loStr, hiStr] = p.split('-');
-      const lo = Number(loStr);
-      const hi = Number(hiStr);
-      if (Number.isInteger(lo) && Number.isInteger(hi) && value >= lo && value <= hi) return true;
-      continue;
-    }
-    const exact = Number(p);
-    if (Number.isInteger(exact) && exact === value) return true;
+    if (matchCronPart(part.trim(), value, isDow)) return true;
   }
   return false;
+}
+
+function isOneShotAutomation(
+  auto: Pick<typeof automations.$inferSelect, 'cronExpr' | 'runAt'>,
+): boolean {
+  const trimmed = auto.cronExpr.trim();
+  return trimmed === '@once' || (auto.runAt != null && !trimmed);
+}
+
+function isValidCronExpr(cronExpr: string): boolean {
+  const trimmed = cronExpr.trim();
+  if (trimmed === '@once') return true;
+  const parts = trimmed.split(/\s+/);
+  if (parts.length !== 5) return false;
+  return parts.every((field) =>
+    field
+      .split(',')
+      .every((part) => {
+        const p = part.trim();
+        if (!p) return false;
+        if (p === '*') return true;
+        return /^(?:\*|\d+(?:-\d+)?)(?:\/[1-9]\d*)?$/.test(p);
+      }),
+  );
 }
 
 const COUNTED_EXECUTION_STATUSES = new Set([
@@ -189,7 +236,7 @@ export function matchesCron(cronExpr: string, date: Date, timezone?: string | nu
     matchCronField(hour, z.hour) &&
     matchCronField(dom, z.day) &&
     matchCronField(mon, z.month) &&
-    matchCronField(dow, z.dow)
+    matchCronField(dow, z.dow, true)
   );
 }
 
@@ -326,16 +373,78 @@ export class AutomationScheduler {
   ): Promise<void> {
     if (!COUNTED_EXECUTION_STATUSES.has(status)) return;
     const nextRunCount = (auto.runCount ?? 0) + 1;
-    const isOneShot =
-      auto.cronExpr.trim() === '@once' || (auto.runAt != null && (!auto.cronExpr.trim() || auto.cronExpr.trim() === '@once'));
+    const isOneShot = isOneShotAutomation(auto);
     const reachedMax = isOneShot || (auto.maxRuns != null && nextRunCount >= auto.maxRuns);
     await this.db
       .update(automations)
       .set({
         runCount: nextRunCount,
         lastRunAt: now,
-        ...(reachedMax ? { enabled: false, runAt: null } : {}),
+        ...(reachedMax ? { enabled: false, runAt: null } : auto.runAt != null ? { runAt: null } : {}),
       })
+      .where(eq(automations.id, auto.id));
+  }
+
+  /**
+   * Prevents due `runAt` / `@once` automations from spinning every 10-second tick forever
+   * on terminal targets, offline hosts, or repeated execution errors.
+   */
+  private async settleDueRunAtOnNonCountedStatus(
+    auto: typeof automations.$inferSelect,
+    now: Date,
+    status: 'skipped_missing_target' | 'skipped_terminal' | 'skipped_offline' | 'failed',
+  ): Promise<void> {
+    if (auto.runAt == null) return;
+    const runAtMs = auto.runAt instanceof Date ? auto.runAt.getTime() : new Date(auto.runAt).getTime();
+    if (!Number.isFinite(runAtMs) || now.getTime() < runAtMs) return;
+
+    const isOneShot = isOneShotAutomation(auto);
+    if (status === 'skipped_missing_target' || status === 'skipped_terminal') {
+      await this.db
+        .update(automations)
+        .set(isOneShot ? { enabled: false, runAt: null, lastRunAt: now } : { runAt: null, lastRunAt: now })
+        .where(eq(automations.id, auto.id));
+      return;
+    }
+
+    if (status === 'skipped_offline') {
+      if (isOneShot && auto.offlinePolicy === 'skip') {
+        await this.db
+          .update(automations)
+          .set({ enabled: false, runAt: null, lastRunAt: now })
+          .where(eq(automations.id, auto.id));
+      } else {
+        await this.db
+          .update(automations)
+          .set({ runAt: new Date(now.getTime() + 60_000), lastRunAt: now })
+          .where(eq(automations.id, auto.id));
+      }
+      return;
+    }
+
+    // status === 'failed'
+    if (!isOneShot) {
+      await this.db
+        .update(automations)
+        .set({ runAt: null, lastRunAt: now })
+        .where(eq(automations.id, auto.id));
+      return;
+    }
+    const recentRuns = await this.db
+      .select({ status: automationRuns.status })
+      .from(automationRuns)
+      .where(eq(automationRuns.automationId, auto.id))
+      .orderBy(desc(automationRuns.triggeredAt))
+      .limit(3);
+    const exhaustedRetries =
+      recentRuns.length >= 3 && recentRuns.every((r) => r.status === 'failed');
+    await this.db
+      .update(automations)
+      .set(
+        exhaustedRetries
+          ? { enabled: false, runAt: null, lastRunAt: now }
+          : { runAt: new Date(now.getTime() + 60_000), lastRunAt: now },
+      )
       .where(eq(automations.id, auto.id));
   }
 
@@ -807,6 +916,7 @@ export class AutomationScheduler {
         'SessionService unavailable for existing-task automation',
         true,
       );
+      await this.settleDueRunAtOnNonCountedStatus(auto, now, 'failed');
       return { ok: false, runId, status: 'failed', taskId: auto.targetTaskId ?? null };
     }
 
@@ -820,6 +930,7 @@ export class AutomationScheduler {
         'Missing targetTaskId',
         true,
       );
+      await this.settleDueRunAtOnNonCountedStatus(auto, now, 'skipped_missing_target');
       return { ok: true, runId, status: 'skipped_missing_target', taskId: null };
     }
 
@@ -837,6 +948,7 @@ export class AutomationScheduler {
         `Target task ${targetTaskId} not found`,
         true,
       );
+      await this.settleDueRunAtOnNonCountedStatus(auto, now, 'skipped_missing_target');
       return { ok: true, runId, status: 'skipped_missing_target', taskId: targetTaskId };
     }
 
@@ -853,6 +965,7 @@ export class AutomationScheduler {
         `Target task is terminal (${targetTask.status})`,
         !isCron,
       );
+      await this.settleDueRunAtOnNonCountedStatus(auto, now, 'skipped_terminal');
       return { ok: true, runId, status: 'skipped_terminal', taskId: targetTask.id };
     }
 
@@ -933,7 +1046,7 @@ export class AutomationScheduler {
         .select({ payloadJson: hostEvents.payloadJson })
         .from(hostEvents)
         .where(msgWhere)
-        .orderBy(desc(hostEvents.createdAt))
+        .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
         .limit(25);
       const assistantText = recentMsgs
         .reverse()
@@ -1191,6 +1304,7 @@ export class AutomationScheduler {
         'Target host offline',
         true,
       );
+      await this.settleDueRunAtOnNonCountedStatus(auto, now, 'skipped_offline');
       return { ok: true, runId, status: 'skipped_offline', taskId: targetTask.id };
     }
 
@@ -1212,7 +1326,11 @@ export class AutomationScheduler {
     }
 
     const runId = await this.recordRunAndTouch(auto.id, now, status, targetTask.id, note, true);
-    await this.finalizeExecutionAccounting(auto, now, status);
+    if (status === 'failed') {
+      await this.settleDueRunAtOnNonCountedStatus(auto, now, 'failed');
+    } else {
+      await this.finalizeExecutionAccounting(auto, now, status);
+    }
     await recordAudit(this.db, {
       actor,
       action: 'automation.triggered',
@@ -1263,6 +1381,7 @@ export class AutomationScheduler {
           triggeredAt: now,
         });
         await this.db.update(automations).set({ lastRunAt: now }).where(eq(automations.id, auto.id));
+        await this.settleDueRunAtOnNonCountedStatus(auto, now, 'skipped_offline');
         return { ok: true, runId, status: 'skipped_offline', taskId: null };
       }
 
@@ -1315,7 +1434,11 @@ export class AutomationScheduler {
         triggeredAt: now,
       });
       await this.db.update(automations).set({ lastRunAt: now }).where(eq(automations.id, auto.id));
-      await this.finalizeExecutionAccounting(auto, now, status);
+      if (status === 'failed') {
+        await this.settleDueRunAtOnNonCountedStatus(auto, now, 'failed');
+      } else {
+        await this.finalizeExecutionAccounting(auto, now, status);
+      }
 
       await recordAudit(this.db, {
         actor,
@@ -1372,6 +1495,10 @@ export function createAutomationRoutes(db: AppDb, scheduler: AutomationScheduler
 
     const [existing] = await db.select().from(automations).where(eq(automations.id, id)).limit(1);
     if (!existing) return c.json({ error: 'Automation not found' }, 404);
+
+    if (parsed.data.cronExpr !== undefined && !isValidCronExpr(parsed.data.cronExpr)) {
+      return c.json({ error: 'cronExpr must be a valid 5-field cron expression or @once' }, 400);
+    }
 
     if (
       parsed.data.enabled !== undefined &&
