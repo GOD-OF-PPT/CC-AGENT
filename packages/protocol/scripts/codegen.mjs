@@ -184,8 +184,8 @@ if (checkMode) {
       ok = false;
       continue;
     }
-    const actual = fs.readFileSync(targetPath, 'utf8');
-    if (actual !== expected) {
+    const actual = fs.readFileSync(targetPath, 'utf8').replace(/\r\n/g, '\n');
+    if (actual !== expected.replace(/\r\n/g, '\n')) {
       console.error(`Out-of-date generated file: ${path.relative(repoRoot, targetPath)} (run pnpm protocol:gen)`);
       ok = false;
     }

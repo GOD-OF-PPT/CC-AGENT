@@ -61,7 +61,7 @@ func ComputeDiff(worktreePath, baseBranch string) (*DiffResult, error) {
 			continue
 		}
 		full := filepath.Join(absWT, filepath.FromSlash(rel))
-		if lst, lerr := os.Lstat(full); lerr == nil && lst.Mode()&os.ModeSymlink != 0 {
+		if lst, lerr := os.Lstat(full); lerr == nil && lst.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			if targetSt, terr := os.Stat(full); terr == nil && targetSt.IsDir() {
 				continue
 			}
@@ -228,7 +228,8 @@ func isSkippedDirEntry(fullPath string, d fs.DirEntry) bool {
 	if d.IsDir() {
 		return true
 	}
-	if d.Type()&fs.ModeSymlink != 0 {
+	// Handle both POSIX symlinks (ModeSymlink) and Windows NTFS directory junctions (ModeIrregular).
+	if d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
 		if st, err := os.Stat(fullPath); err == nil && st.IsDir() {
 			return true
 		}

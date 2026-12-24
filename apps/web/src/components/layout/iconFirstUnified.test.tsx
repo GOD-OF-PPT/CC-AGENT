@@ -274,7 +274,7 @@ describe('Unified Desktop Web x Mobile Icon-First Architecture', () => {
   });
 
   it('enforces V5 unified Icon-First CSS rules while preserving Authoritative Mobile ordering invariant', () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
     const authIdx = css.indexOf('Authoritative Mobile & iPhone Safari Responsive Overrides');
     expect(authIdx).toBeGreaterThan(0);
 
@@ -292,7 +292,7 @@ describe('Unified Desktop Web x Mobile Icon-First Architecture', () => {
   });
 
   it('prevents zero-contrast inverted text/icons across all themes including Monochrome Light and Dark', () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
 
     // Monochrome active harness chip must invert both count badge and icon via --on-primary
     expect(css).toContain("[data-theme-preset='monochrome'] .v4-harness-chip.active .v4-harness-count");

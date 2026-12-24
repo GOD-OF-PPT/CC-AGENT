@@ -108,7 +108,7 @@ describe('iPhone Safari & mobile responsive layout', () => {
   });
 
   it('keeps authoritative mobile drawer, slide-over dock, 100dvh, and 16px iOS zoom-prevention CSS at the end of theme.css', () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
     const mobileIdx = css.lastIndexOf('Authoritative Mobile & iPhone Safari Responsive Overrides');
     const desktopSidebarOverrideIdx = css.indexOf('.v3-sidebar {\n  padding: 6px 10px 6px 12px;');
     const desktopDockOverrideIdx = css.indexOf('.cc-dock {\n  position: relative;');
@@ -253,8 +253,8 @@ describe('iPhone Safari & mobile responsive layout', () => {
   });
 
   it('prevents iOS Safari double-tap hover traps on sidebar thread rows and enters session on first tap', () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
-    const dharmaCss = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
+    const dharmaCss = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8').replace(/\r\n/g, '\n');
 
     // Hover-reveal of .v3-thread-actions and monochrome .v3-thread-sub must be strictly gated behind fine hover
     expect(css).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.v3-thread-row:hover \.v3-thread-actions \{/);
@@ -479,8 +479,8 @@ describe('iPhone Safari & mobile responsive layout', () => {
   });
 
   it('enforces universal 16px anti-zoom, mobile theme-menu alignment, hidden MessageRail, hover-gated Dharma controls, and BaseBranchPicker mobile bottom sheet', async () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
-    const dharmaCss = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
+    const dharmaCss = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8').replace(/\r\n/g, '\n');
 
     // Universal 16px anti-zoom for all inputs, textareas, and native selects on <= 860px
     expect(css).toContain("input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']),");
@@ -542,7 +542,7 @@ describe('iPhone Safari & mobile responsive layout', () => {
   });
 
   it('keeps sidebar Restart chip compact on mobile with isolated touch handling and drawer auto-close', async () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
 
     // Restart chip must NOT be stretched to 44px tall inside the 16px sidebar sub-row;
     // instead it renders at 24px visually with an invisible ::after touch hit cushion
@@ -671,7 +671,7 @@ describe('iPhone Safari & mobile responsive layout', () => {
   });
 
   it('anchors mobile host status popover to full sidebar brand-row width without horizontal overflow', () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
 
     // Host inline wrapper must be position:static so .v4-rail-popover anchors to full-width .v4-brand-row
     expect(css).toMatch(/\.v3-header-popover-wrap\.v5-host-inline-wrap\s*\{[^}]*position:\s*static/);
@@ -781,11 +781,11 @@ describe('iPhone Safari & mobile responsive layout', () => {
   });
 
   it('prevents systemic mobile popover clipping, z-index inversion, scroll-lock traps, and narrow grid overflows', () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
-    const dharmaCss = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8');
-    const newTaskSrc = fs.readFileSync(path.resolve(__dirname, '../../features/tasks/NewTaskModal.tsx'), 'utf8');
-    const dockSrc = fs.readFileSync(path.resolve(__dirname, '../../features/workbench/RightInspectorDock.tsx'), 'utf8');
-    const qTraySrc = fs.readFileSync(path.resolve(__dirname, '../../features/workbench/composer/DockedQuestionTray.tsx'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
+    const dharmaCss = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8').replace(/\r\n/g, '\n');
+    const newTaskSrc = fs.readFileSync(path.resolve(__dirname, '../../features/tasks/NewTaskModal.tsx'), 'utf8').replace(/\r\n/g, '\n');
+    const dockSrc = fs.readFileSync(path.resolve(__dirname, '../../features/workbench/RightInspectorDock.tsx'), 'utf8').replace(/\r\n/g, '\n');
+    const qTraySrc = fs.readFileSync(path.resolve(__dirname, '../../features/workbench/composer/DockedQuestionTray.tsx'), 'utf8').replace(/\r\n/g, '\n');
 
     // Theme preset popover anchors cleanly inside sidebar footer / mobile dock (no off-screen overflow)
     expect(css).toMatch(/\.v4-rail-util-row,\s*\.v4-sidebar-footer-slot,\s*\.v5-mobile-icon-dock\s*\{[^}]*position:\s*relative/);

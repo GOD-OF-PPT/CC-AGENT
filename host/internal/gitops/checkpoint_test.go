@@ -179,7 +179,7 @@ func TestCheckpointDiffExternalNoiseAndAtomicRewind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(appContent) != "v2-turn1\n" {
+	if strings.ReplaceAll(string(appContent), "\r\n", "\n") != "v2-turn1\n" {
 		t.Fatalf("expected app.txt to revert to v2-turn1, got %q", string(appContent))
 	}
 	if _, err := os.Stat(filepath.Join(repo, "extra.txt")); !os.IsNotExist(err) {

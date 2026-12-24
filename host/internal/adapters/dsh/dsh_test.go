@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -145,6 +146,10 @@ rl.on('line', (line) => {
 
 	wrapper := filepath.Join(dir, "dsh-wrapper.sh")
 	wrapperBody := "#!/bin/sh\nexec \"" + nodeBin + "\" \"" + mockScript + "\" \"$@\"\n"
+	if runtime.GOOS == "windows" {
+		wrapper = filepath.Join(dir, "dsh-wrapper.cmd")
+		wrapperBody = "@echo off\r\n\"" + nodeBin + "\" \"" + mockScript + "\" %*\r\n"
+	}
 	if err := os.WriteFile(wrapper, []byte(wrapperBody), 0o755); err != nil {
 		t.Fatal(err)
 	}

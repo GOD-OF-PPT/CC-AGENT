@@ -3,6 +3,7 @@ package rpc
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -107,11 +108,21 @@ func TestUnwrapWindowsCmdShimSkipsDshDesktopWrapper(t *testing.T) {
 
 func TestFindBinaryInDirs(t *testing.T) {
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "dsh")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	binName := "dsh"
+	content := "#!/bin/sh\n"
+	if runtime.GOOS == "windows" {
+		binName = "dsh.cmd"
+		content = "@echo off\r\n"
+	}
+	bin := filepath.Join(dir, binName)
+	if err := os.WriteFile(bin, []byte(content), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got := findBinaryInDirs("dsh", []string{filepath.Join(dir, "missing"), dir}); got != bin {
-		t.Fatalf("expected %q, got %q", bin, got)
+	expectedBin, err := filepath.Abs(bin)
+	if err != nil {
+		expectedBin = bin
+	}
+	if got := findBinaryInDirs("dsh", []string{filepath.Join(dir, "missing"), dir}); got != expectedBin {
+		t.Fatalf("expected %q, got %q", expectedBin, got)
 	}
 }

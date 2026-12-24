@@ -37,7 +37,7 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
     expect(normalizeThemePreset('unknown')).toBe('song_zen');
     expect(normalizeThemePreset(null)).toBe('song_zen');
 
-    const indexHtml = fs.readFileSync(path.resolve(__dirname, '../../index.html'), 'utf8');
+    const indexHtml = fs.readFileSync(path.resolve(__dirname, '../../index.html'), 'utf8').replace(/\r\n/g, '\n');
     expect(indexHtml).toContain("var t = savedTheme === 'dark' ? 'dark' : 'light';");
     expect(indexHtml).toContain(": 'song_zen';");
     expect(indexHtml).toContain('<meta name="theme-color" content="#faf9f5" />');
@@ -68,7 +68,7 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
   });
 
   it('isolates Monochrome Precision CSS before Authoritative Mobile Overrides while keeping classic intact', () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../styles/theme.css'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
     const guofengIdx = css.indexOf('/* ---------- E. Guofeng');
     const monoIdx = css.indexOf("F. v6 Monochrome Precision Studio Theme Preset ([data-theme-preset='monochrome'])");
     const mobileIdx = css.lastIndexOf('Authoritative Mobile & iPhone Safari Responsive Overrides');
@@ -264,7 +264,7 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
   });
 
   it('prevents right-edge dead scrollbar-gutter on .v3-modal-card and isolates Firefox scrollbar-width fallback for Chromium 121+', () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../styles/theme.css'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
 
     // 1. .v3-modal-card (overflow: hidden outer shell) explicitly opts out of reserved gutter and never sets scrollbar-gutter: stable
     expect(css).toMatch(/\.v3-modal-card\s*\{[^}]*scrollbar-gutter:\s*auto;/s);

@@ -198,7 +198,7 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
   });
 
   it('scopes Dharma CSS strictly to classic & song_zen light modes while isolating Dark & Monochrome', () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8').replace(/\r\n/g, '\n');
     expect(css).toContain(":root[data-theme='light']:not([data-theme-preset='monochrome'])");
     expect(css).toContain(":root[data-theme='light'][data-theme-preset='song_zen']");
     expect(css).toContain('.cc-ide-workspace:has(.cc-composer-input:focus) .dharma-muyu-root');

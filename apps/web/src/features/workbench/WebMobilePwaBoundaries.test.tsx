@@ -643,9 +643,9 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
     act(() => root.unmount());
 
     // Static invariants for mobile CSS & backdrop/IME guards
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
-    const wbSrc = fs.readFileSync(path.resolve(__dirname, './WorkbenchPage.tsx'), 'utf8');
-    const wfSrc = fs.readFileSync(path.resolve(__dirname, '../workflows/WorkflowPage.tsx'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
+    const wbSrc = fs.readFileSync(path.resolve(__dirname, './WorkbenchPage.tsx'), 'utf8').replace(/\r\n/g, '\n');
+    const wfSrc = fs.readFileSync(path.resolve(__dirname, '../workflows/WorkflowPage.tsx'), 'utf8').replace(/\r\n/g, '\n');
 
     expect(css).toContain('.v3-queue-head-actions,\n  .v3-queue-actions {\n    flex-wrap: wrap;');
     expect(css).toContain("html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-rail");
@@ -907,7 +907,7 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
     expect(document.body.querySelector('.v3-stash-popover.is-mobile-sheet')).toBeNull();
 
     // Verify 320px/375px CSS grid safety on mobile control deck & 5-item mobile dock
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
     expect(css).toMatch(/\.v5-deck-top-strip\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/);
     expect(css).toMatch(/\.v5-mobile-icon-dock\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\);/);
 

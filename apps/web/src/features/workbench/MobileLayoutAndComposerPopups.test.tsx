@@ -293,7 +293,7 @@ describe('Mobile Layout Regression & Composer Skills / Built-in Commands Popups'
   });
 
   it('guards CSS fixes for settings/modal flex-basis mobile traps and desktop tools menu width', () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
     expect(css).toContain('.v3-overflow-popover.cc-tools-menu-popover');
     expect(css).toContain('width: 296px;');
     expect(css).toContain('.cc-settings-pane-copy {\n    flex: 0 0 auto !important;');

@@ -497,10 +497,22 @@ func mirrorNodeModulesEntries(srcDir, dstDir string, copyRegularFiles bool) erro
 		if _, err := os.Lstat(dstEntry); err == nil {
 			continue
 		}
-		if d.Type()&fs.ModeSymlink != 0 {
+		if d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
 			target, rerr := os.Readlink(srcEntry)
 			if rerr != nil {
 				continue
+			}
+			if runtime.GOOS == "windows" {
+				resolvedTarget := target
+				if !filepath.IsAbs(resolvedTarget) {
+					resolvedTarget = filepath.Clean(filepath.Join(filepath.Dir(dstEntry), resolvedTarget))
+				}
+				if st, serr := os.Stat(resolvedTarget); serr == nil && st.IsDir() {
+					if lerr := linkSharedDirectoryOS(resolvedTarget, dstEntry); lerr != nil {
+						return lerr
+					}
+					continue
+				}
 			}
 			if serr := os.Symlink(target, dstEntry); serr != nil {
 				return serr
@@ -520,7 +532,7 @@ func mirrorNodeModulesEntries(srcDir, dstDir string, copyRegularFiles bool) erro
 				}
 				continue
 			}
-			if serr := os.Symlink(srcEntry, dstEntry); serr != nil {
+			if serr := linkSharedDirectoryOS(srcEntry, dstEntry); serr != nil {
 				return serr
 			}
 			continue
@@ -537,9 +549,6 @@ func mirrorNodeModulesEntries(srcDir, dstDir string, copyRegularFiles bool) erro
 }
 
 func mirrorPnpmSubpackageNodeModules(srcNM, dstNM string) error {
-	if runtime.GOOS == "windows" {
-		return linkSharedDirectoryOS(srcNM, dstNM)
-	}
 	return mirrorNodeModulesEntries(srcNM, dstNM, false)
 }
 
