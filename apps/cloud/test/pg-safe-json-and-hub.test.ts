@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { sha256Hex } from '../src/auth/session.js';
 import { patchPgQueryable, wrapPgPoolForSafeParams } from '../src/db/index.js';
-import { authSessions, hostEvents, hosts, projects, tasks, users } from '../src/db/schema.js';
+import { authSessions, approvals, hostEvents, hosts, projects, tasks, users } from '../src/db/schema.js';
 import {
   sanitizePgJsonEscapeString,
   sanitizePgQueryParams,
@@ -85,6 +85,11 @@ describe('PostgreSQL NUL / surrogate sanitization & HostHub poison-pill resilien
       plainCode,
       'rawbyte + literal \\u0000',
     ]);
+
+    // Whitespace-padded JSON strings (e.g. pretty-printed or newline-terminated) must still sanitize JSON escapes
+    const paddedJson = '  {\n  "bad": "\\u0000hi\\uD800",\n  "literal": "\\\\u0000"\n}\n';
+    const cleanedPadded = sanitizePgQueryParams([paddedJson])?.[0] as string;
+    expect(JSON.parse(cleanedPadded)).toEqual({ bad: 'hi\uFFFD', literal: '\\u0000' });
 
     // End-to-end real PGlite DB write: poison JSONB cleaned, literal TEXT `\u0000` preserved
     const server = await startCloudServer({ port: 0, databaseUrl: 'pglite://memory' });
@@ -537,5 +542,122 @@ describe('PostgreSQL NUL / surrogate sanitization & HostHub poison-pill resilien
     });
     expect(ws.readyState).toBe(WebSocket.OPEN);
     ws.close();
+  });
+
+  it('deduplicates replayed host.event seqs, keeps host.hello lastAckSeq authoritative, rejects replaced-socket RPCs, and enforces cross-host RPC isolation', async () => {
+    const server = await startCloudServer({ port: 0, databaseUrl: 'pglite://memory' });
+    runningServers.push(server);
+
+    const [hostA, tokenA, hostB, tokenB] = [
+      'hst_replay_dedup_a',
+      'tok_replay_dedup_a_123456',
+      'hst_replay_dedup_b',
+      'tok_replay_dedup_b_123456',
+    ];
+    await server.dbHandle.db.insert(hosts).values([
+      { id: hostA, name: 'HOST-A', os: 'darwin', arch: 'arm64', version: '0.4.22', tokenHash: sha256Hex(tokenA), online: false, lastAckSeq: 199 },
+      { id: hostB, name: 'HOST-B', os: 'darwin', arch: 'arm64', version: '0.4.22', tokenHash: sha256Hex(tokenB), online: false, lastAckSeq: 0 },
+    ]);
+    await server.dbHandle.db.insert(projects).values({ id: 'prj_replay_a', hostId: hostA, name: 'replay-repo', repoPath: '/tmp/replay-repo' });
+    await server.dbHandle.db.insert(tasks).values({ id: 't_replay_a', projectId: 'prj_replay_a', hostId: hostA, title: 'Replay Task', status: 'running', harness: 'codex', model: 'gpt-6.2-sol' });
+    await server.dbHandle.db.insert(users).values({ id: 'usr_replay', username: 'replay_owner', displayName: 'Replay Owner' });
+    const clientTok = 'tok_client_replay_test';
+    await server.dbHandle.db.insert(authSessions).values({ id: sha256Hex(clientTok), userId: 'usr_replay', csrfToken: 'csrf_replay', expiresAt: new Date(Date.now() + 3_600_000) });
+
+    const listenerSeqs: number[] = [];
+    server.hub.onHostEvent((hid, env) => {
+      if (hid === hostA) listenerSeqs.push(env.seq);
+    });
+
+    const openWs = (url: string, headers: Record<string, string>) =>
+      new Promise<WebSocket>((resolve, reject) => {
+        const sock = new WebSocket(url, { headers });
+        sock.once('open', () => resolve(sock));
+        sock.once('error', reject);
+      });
+
+    const clientWs = await openWs(`${server.wsUrl}/ws/client`, { Cookie: `cc_session=${clientTok}` });
+    const hostWsA1 = await openWs(`${server.wsUrl}/ws/host`, { Authorization: `Bearer ${tokenA}` });
+    const hostWsB = await openWs(`${server.wsUrl}/ws/host`, { Authorization: `Bearer ${tokenB}` });
+
+    const clientEventSeqs: number[] = [];
+    const acksA1: number[] = [];
+    clientWs.on('message', (data) => {
+      const f = JSON.parse(data.toString()) as { type?: string; payload?: Record<string, unknown> };
+      if (f.type === 'host.event' && typeof f.payload?.seq === 'number') clientEventSeqs.push(f.payload.seq);
+    });
+    hostWsA1.on('message', (data) => {
+      const f = JSON.parse(data.toString()) as { type?: string; payload?: Record<string, unknown> };
+      if (f.type === 'cloud.ack' && typeof f.payload?.ackSeq === 'number') acksA1.push(f.payload.ackSeq);
+    });
+
+    const approvalFrame = JSON.stringify({
+      type: 'host.event',
+      seq: 200,
+      ts: new Date().toISOString(),
+      payload: {
+        seq: 200,
+        hostId: hostA,
+        taskId: 't_replay_a',
+        sessionId: 'ses_replay_a',
+        eventType: 'approval_request',
+        payload: { rpcRequestId: 'rpc_replay_1', harness: 'codex', category: 'tool_permission', title: 'Run shell command', commandText: 'echo hi' },
+      },
+    });
+
+    // 1. Replay duplicate seq=200: both receive cloud.ack(200), but listeners, approvals & broadcasts fire ONCE
+    hostWsA1.send(approvalFrame);
+    hostWsA1.send(approvalFrame);
+    const deadline = Date.now() + 4_000;
+    while (Date.now() < deadline && acksA1.length < 2) await new Promise((r) => setTimeout(r, 25));
+
+    expect(acksA1).toEqual([200, 200]);
+    expect(listenerSeqs).toEqual([200]);
+    expect(clientEventSeqs).toEqual([200]);
+    expect(await server.dbHandle.db.select().from(approvals).where(eq(approvals.taskId, 't_replay_a'))).toHaveLength(1);
+
+    // 2. Cross-host RPC isolation + immediate rejection when host socket is replaced
+    const rpcId = 'rpc_cross_host_iso_1';
+    const rpcOutcome = server.hub
+      .requestHost(hostA, { type: 'git.worktree.diff', id: rpcId, ts: new Date().toISOString(), payload: {} }, 5_000)
+      .then(() => 'resolved', (err: Error) => err.message);
+    hostWsB.send(JSON.stringify({ type: 'git.response', id: rpcId, ts: new Date().toISOString(), payload: { ok: true, data: { spoofed: true } } }));
+    await new Promise((r) => setTimeout(r, 60));
+
+    const tReplaceStart = Date.now();
+    const hostWsA2 = await openWs(`${server.wsUrl}/ws/host`, { Authorization: `Bearer ${tokenA}` });
+    expect(await rpcOutcome).toMatch(/disconnected \(replaced\)/);
+    expect(Date.now() - tReplaceStart).toBeLessThan(2_000);
+
+    // 3. cloud.welcome on replacement socket carries authoritative lastAckSeq=200 / replayFromSeq=201
+    const welcomePromise = new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('welcome timeout')), 3_000);
+      hostWsA2.on('message', (data) => {
+        const f = JSON.parse(data.toString()) as { type?: string; payload?: Record<string, unknown> };
+        if (f.type === 'cloud.welcome') {
+          clearTimeout(timer);
+          resolve(f.payload ?? {});
+        }
+      });
+    });
+    hostWsA2.send(JSON.stringify({ type: 'host.hello', ts: new Date().toISOString(), payload: { hostId: hostA, name: 'HOST-A', os: 'darwin', arch: 'arm64', version: '0.4.22', lastSeq: 200 } }));
+    const welcome = await welcomePromise;
+    expect(welcome.lastAckSeq).toBe(200);
+    expect(welcome.replayFromSeq).toBe(201);
+
+    // 4. Synchronous ws.send throw inside requestHost must reject cleanly and leak zero pendingRpcs entries
+    const hostSocketsMap = (server.hub as unknown as { hostSockets: Map<string, unknown> }).hostSockets;
+    const pendingRpcsMap = (server.hub as unknown as { pendingRpcs: Map<string, unknown> }).pendingRpcs;
+    hostSocketsMap.set('hst_throw_send', { readyState: WebSocket.OPEN, send: () => { throw new Error('simulated EPIPE'); } });
+    await expect(
+      server.hub.requestHost('hst_throw_send', { type: 'git.worktree.diff', id: 'rpc_throw_1', ts: new Date().toISOString(), payload: {} }, 5_000),
+    ).rejects.toThrow(/offline/i);
+    expect(pendingRpcsMap.has('rpc_throw_1')).toBe(false);
+    hostSocketsMap.delete('hst_throw_send');
+
+    hostWsA1.close();
+    hostWsA2.close();
+    hostWsB.close();
+    clientWs.close();
   });
 });

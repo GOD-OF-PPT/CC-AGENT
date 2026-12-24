@@ -35,9 +35,10 @@ export function sanitizePgString(str: string): string {
 }
 
 function trySanitizeSerializedJson(str: string): string | null {
-  if (str.length < 2) return null;
-  const first = str.charCodeAt(0);
-  const last = str.charCodeAt(str.length - 1);
+  const trimmed = str.trim();
+  if (trimmed.length < 2) return null;
+  const first = trimmed.charCodeAt(0);
+  const last = trimmed.charCodeAt(trimmed.length - 1);
   const looksLikeJson =
     (first === 123 && last === 125) || // { ... }
     (first === 91 && last === 93) || // [ ... ]
@@ -46,7 +47,7 @@ function trySanitizeSerializedJson(str: string): string | null {
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(str);
+    parsed = JSON.parse(trimmed);
   } catch {
     return null;
   }

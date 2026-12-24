@@ -402,4 +402,59 @@ describe('ApprovalService secret redaction and remote resolution', () => {
       await dbHandle.close();
     }
   });
+
+  it('claims pending approvals atomically under concurrent decide calls, preserves waiting_approval until last pending resolves, and never resurrects cancelled tasks', async () => {
+    const dbHandle = await createDb();
+    await dbHandle.ensureSchema();
+    const { db } = dbHandle;
+    try {
+      await db.insert(hosts).values({ id: 'host_atomic', name: 'Atomic Host', os: 'darwin', arch: 'arm64', version: '0.4.22', tokenHash: 'hash_atomic', online: true });
+      await db.insert(projects).values({ id: 'proj_atomic', hostId: 'host_atomic', name: 'Proj Atomic', repoPath: '/tmp/proj-atomic', defaultBranch: 'main' });
+      await db.insert(tasks).values([
+        { id: 'task_multi_apr', projectId: 'proj_atomic', hostId: 'host_atomic', title: 'Multi Approval Task', status: 'waiting_approval', harness: 'codex', model: 'gpt-6.2-sol' },
+        { id: 'task_cancelled_apr', projectId: 'proj_atomic', hostId: 'host_atomic', title: 'Cancelled Task', status: 'cancelled', harness: 'codex', model: 'gpt-6.2-sol' },
+      ]);
+
+      const sentToHost: WSFrame[] = [];
+      const broadcasts: WSFrame[] = [];
+      const fakeHub = {
+        onHostEvent() {},
+        broadcastToClients(frame: WSFrame) { broadcasts.push(frame); },
+        async requestHost(_hostId: string, frame: WSFrame) { sentToHost.push(frame); return { ok: true }; },
+      } as unknown as HostHub;
+      const svc = new ApprovalService(db, fakeHub, { async notifyOwner() {} } as unknown as PushService);
+
+      await db.insert(approvals).values([
+        { id: 'apr_atomic_1', taskId: 'task_multi_apr', sessionId: 'ses_atomic_1', hostId: 'host_atomic', harness: 'codex', rpcRequestId: 'rpc_atomic_1', category: 'tool_permission', title: 'Command 1', status: 'pending' },
+        { id: 'apr_atomic_2', taskId: 'task_multi_apr', sessionId: 'ses_atomic_1', hostId: 'host_atomic', harness: 'codex', rpcRequestId: 'rpc_atomic_2', category: 'tool_permission', title: 'Command 2', status: 'pending' },
+        { id: 'apr_cancelled_1', taskId: 'task_cancelled_apr', sessionId: 'ses_cancelled_1', hostId: 'host_atomic', harness: 'codex', rpcRequestId: 'rpc_cancelled_1', category: 'tool_permission', title: 'Orphaned Command', status: 'pending' },
+      ]);
+
+      // 1. Concurrent decide calls -> exactly ONE wins and forwards session.approve once
+      const results = await Promise.allSettled([
+        svc.decide('apr_atomic_1', 'allow_once', undefined, 'owner'),
+        svc.decide('apr_atomic_1', 'allow_once', undefined, 'owner'),
+      ]);
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      expect(results.filter((r) => r.status === 'rejected')).toHaveLength(1);
+      expect(sentToHost).toHaveLength(1);
+
+      // 2. While apr_atomic_2 is still pending, task MUST stay `waiting_approval`
+      let [multiTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_multi_apr'));
+      expect(multiTask?.status).toBe('waiting_approval');
+
+      // 3. Resolving final pending approval transitions task to `running` and broadcasts task.updated
+      await svc.decide('apr_atomic_2', 'allow_once', undefined, 'owner');
+      [multiTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_multi_apr'));
+      expect(multiTask?.status).toBe('running');
+      expect(broadcasts.some((f) => f.type === 'task.updated' && (f.payload as { taskId?: string; status?: string })?.taskId === 'task_multi_apr' && (f.payload as { status?: string })?.status === 'running')).toBe(true);
+
+      // 4. Resolving an orphaned approval on a `cancelled` task MUST NOT resurrect it to `running`
+      await svc.decide('apr_cancelled_1', 'allow_once', undefined, 'owner');
+      const [cancelledTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_cancelled_apr'));
+      expect(cancelledTask?.status).toBe('cancelled');
+    } finally {
+      await dbHandle.close();
+    }
+  });
 });

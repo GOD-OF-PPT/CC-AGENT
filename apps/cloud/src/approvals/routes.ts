@@ -220,14 +220,16 @@ export class ApprovalService {
         const remoteNote = '已在远端/桌面端处理';
         const touchedTaskIds = new Set<string>();
         for (const row of matched) {
-          await this.db
+          const claimed = await this.db
             .update(approvals)
             .set({
               status: 'denied',
               decisionNote: remoteNote,
               resolvedAt: now,
             })
-            .where(eq(approvals.id, row.id));
+            .where(and(eq(approvals.id, row.id), eq(approvals.status, 'pending')))
+            .returning({ id: approvals.id });
+          if (claimed.length === 0) continue;
           touchedTaskIds.add(row.taskId);
           this.hub.broadcastToClients(
             createWSFrame('approval.updated', {
@@ -330,31 +332,45 @@ export class ApprovalService {
     ip?: string,
     userAgent?: string,
   ) {
-    const [row] = await this.db
+    const [existing] = await this.db
       .select()
       .from(approvals)
       .where(eq(approvals.id, approvalId))
       .limit(1);
-    if (!row) throw new Error('Approval not found');
-    if (row.status !== 'pending') {
-      throw new Error(`Approval already resolved as ${row.status}`);
+    if (!existing) throw new Error('Approval not found');
+    if (existing.status !== 'pending') {
+      throw new Error(`Approval already resolved as ${existing.status}`);
     }
 
     const nextStatus = decision === 'allow_once' ? 'allowed' : 'denied';
     const now = new Date();
     const storedNote =
-      row.category === 'user_question'
-        ? redactSecretQuestionNote(note, row.rawInputJson)
+      existing.category === 'user_question'
+        ? redactSecretQuestionNote(note, existing.rawInputJson)
         : (note ?? null);
 
-    await this.db
+    const claimed = await this.db
       .update(approvals)
       .set({
         status: nextStatus,
         decisionNote: storedNote,
         resolvedAt: now,
       })
-      .where(eq(approvals.id, approvalId));
+      .where(and(eq(approvals.id, approvalId), eq(approvals.status, 'pending')))
+      .returning({ id: approvals.id });
+
+    if (claimed.length === 0) {
+      const [latest] = await this.db
+        .select({ status: approvals.status })
+        .from(approvals)
+        .where(eq(approvals.id, approvalId))
+        .limit(1);
+      throw new Error(
+        latest ? `Approval already resolved as ${latest.status}` : 'Approval not found',
+      );
+    }
+
+    const row = existing;
 
     let handledByCustom = false;
     for (const handler of this.customHandlers) {
@@ -372,10 +388,26 @@ export class ApprovalService {
     }
 
     if (!handledByCustom) {
-      await this.db
-        .update(tasks)
-        .set({ status: 'running', updatedAt: now })
-        .where(eq(tasks.id, row.taskId));
+      const remaining = await this.db
+        .select({ id: approvals.id })
+        .from(approvals)
+        .where(and(eq(approvals.taskId, row.taskId), eq(approvals.status, 'pending')))
+        .limit(1);
+      if (remaining.length === 0) {
+        const transitioned = await this.db
+          .update(tasks)
+          .set({ status: 'running', updatedAt: now })
+          .where(and(eq(tasks.id, row.taskId), eq(tasks.status, 'waiting_approval')))
+          .returning({ id: tasks.id });
+        if (transitioned.length > 0) {
+          this.hub.broadcastToClients(
+            createWSFrame('task.updated', {
+              taskId: row.taskId,
+              status: 'running',
+            }),
+          );
+        }
+      }
 
       // Forward resolution (with unredacted note for secret questions) to suspended Host adapter channel
       if (!row.rpcRequestId.startsWith('mcp_')) {
