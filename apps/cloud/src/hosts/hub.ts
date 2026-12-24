@@ -74,7 +74,11 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
     if (key) {
-      out[key] = decodeURIComponent(val);
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
     }
   }
   return out;
@@ -94,6 +98,7 @@ export class HostHub {
   private readonly hostCapabilities = new Map<string, Set<string>>();
   private readonly hostLastAliveAt = new Map<string, number>();
   private readonly hostStatusChains = new Map<string, Promise<void>>();
+  private readonly hostEventChains = new Map<string, Promise<void>>();
   private readonly clients = new Map<string, ClientConnection>();
   private readonly clientLastAliveAt = new Map<string, number>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
@@ -131,6 +136,23 @@ export class HostHub {
     void next.finally(() => {
       if (this.hostStatusChains.get(hostId) === next) {
         this.hostStatusChains.delete(hostId);
+      }
+    });
+    return next;
+  }
+
+  private enqueueHostEvent(hostId: string, fn: () => Promise<void>): Promise<void> {
+    const prev = this.hostEventChains.get(hostId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(fn)
+      .catch((err) => {
+        console.error(`[cc-cloud] host.event processing error (${hostId}):`, err);
+      });
+    this.hostEventChains.set(hostId, next);
+    void next.finally(() => {
+      if (this.hostEventChains.get(hostId) === next) {
+        this.hostEventChains.delete(hostId);
       }
     });
     return next;
@@ -415,7 +437,11 @@ export class HostHub {
     const raw = JSON.stringify(frame);
     for (const client of this.clients.values()) {
       if (client.ws.readyState === WebSocket.OPEN) {
-        client.ws.send(raw);
+        try {
+          client.ws.send(raw);
+        } catch {
+          // Isolate broken client socket so remaining clients still receive the broadcast
+        }
       }
     }
   }
@@ -790,89 +816,9 @@ export class HostHub {
         if (!Number.isFinite(seq) || seq <= 0) {
           return;
         }
-
-        const isBenignRateLimitTelemetry =
-          env.eventType === 'rate_limit' &&
-          !isExhaustedRateLimitEventPayload((env.payload ?? {}) as Record<string, unknown>);
-
-        if (!isBenignRateLimitTelemetry) {
-          try {
-            await this.db
-              .insert(hostEvents)
-              .values({
-                id: `hev_${crypto.randomUUID().replace(/-/g, '')}`,
-                hostId,
-                seq,
-                sessionId: env.sessionId ?? null,
-                taskId: env.taskId ?? null,
-                eventType: env.eventType ?? 'status',
-                payloadJson: sanitizePgValue(env.payload ?? {}),
-              })
-              .onConflictDoNothing({ target: [hostEvents.hostId, hostEvents.seq] });
-          } catch (err) {
-            // Never let a single malformed host.event crash the server or block cloud.ack
-            // (which would wedge the host's ReplayBuffer into an infinite poison-pill loop).
-            console.error(
-              `[cc-cloud] failed to persist host.event host=${hostId} seq=${seq} type=${env.eventType ?? 'status'}:`,
-              err,
-            );
-          }
-        }
-
-        const [h] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
-        const nextAck = Math.max(Number(h?.lastAckSeq ?? 0), seq);
-        await this.enqueueHostDbWrite(hostId, async () => {
-          const stillOnline = this.isCurrentHostSocket(hostId, ws);
-          await this.db
-            .update(hosts)
-            .set(
-              stillOnline
-                ? { lastAckSeq: nextAck, lastSeenAt: new Date(), online: true }
-                : { lastAckSeq: nextAck },
-            )
-            .where(eq(hosts.id, hostId));
-        });
-
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(createWSFrame<AckFrame>('cloud.ack', { ackSeq: nextAck }, { ackSeq: nextAck })));
-        }
-
-        if (isBenignRateLimitTelemetry) {
-          return;
-        }
-
-        const fullEnv: SequencedEventEnvelope = {
-          seq,
-          hostId,
-          sessionId: env.sessionId,
-          taskId: env.taskId,
-          eventType: env.eventType ?? 'status',
-          ts: env.ts ?? frame.ts,
-          payload: env.payload,
-        };
-        for (const listener of this.hostEventListeners) {
-          await Promise.resolve(listener(hostId, fullEnv)).catch(() => {});
-        }
-
-        if (
-          (fullEnv.payload as Record<string, unknown> | null | undefined)?.__suppressWireBroadcast ===
-          true
-        ) {
-          return;
-        }
-
-        const slimPayload = projectEventPayloadForWire(fullEnv.eventType, seq, fullEnv.payload);
-        const wireFrame: WSFrame =
-          slimPayload === fullEnv.payload
-            ? frame
-            : {
-                ...frame,
-                payload: {
-                  ...fullEnv,
-                  payload: slimPayload,
-                },
-              };
-        this.broadcastToClients(wireFrame);
+        await this.enqueueHostEvent(hostId, () =>
+          this.processHostEventFrame(hostId, ws, frame, env, seq),
+        );
         return;
       }
 
@@ -928,6 +874,108 @@ export class HostHub {
         }
       }
     }
+  }
+
+  private async processHostEventFrame(
+    hostId: string,
+    ws: WebSocket,
+    frame: WSFrame,
+    env: Partial<SequencedEventEnvelope>,
+    seq: number,
+  ): Promise<void> {
+    const isBenignRateLimitTelemetry =
+      env.eventType === 'rate_limit' &&
+      !isExhaustedRateLimitEventPayload((env.payload ?? {}) as Record<string, unknown>);
+
+    if (!isBenignRateLimitTelemetry) {
+      try {
+        await this.db
+          .insert(hostEvents)
+          .values({
+            id: `hev_${crypto.randomUUID().replace(/-/g, '')}`,
+            hostId,
+            seq,
+            sessionId: env.sessionId ?? null,
+            taskId: env.taskId ?? null,
+            eventType: env.eventType ?? 'status',
+            payloadJson: sanitizePgValue(env.payload ?? {}),
+          })
+          .onConflictDoNothing({ target: [hostEvents.hostId, hostEvents.seq] });
+      } catch (err) {
+        // Never let a single malformed host.event crash the server or block cloud.ack
+        // (which would wedge the host's ReplayBuffer into an infinite poison-pill loop).
+        console.error(
+          `[cc-cloud] failed to persist host.event host=${hostId} seq=${seq} type=${env.eventType ?? 'status'}:`,
+          err,
+        );
+      }
+    }
+
+    let nextAck = seq;
+    await this.enqueueHostDbWrite(hostId, async () => {
+      const [h] = await this.db
+        .select({ lastAckSeq: hosts.lastAckSeq })
+        .from(hosts)
+        .where(eq(hosts.id, hostId))
+        .limit(1);
+      nextAck = Math.max(Number(h?.lastAckSeq ?? 0), seq);
+      const stillOnline = this.isCurrentHostSocket(hostId, ws);
+      await this.db
+        .update(hosts)
+        .set(
+          stillOnline
+            ? { lastAckSeq: nextAck, lastSeenAt: new Date(), online: true }
+            : { lastAckSeq: nextAck },
+        )
+        .where(eq(hosts.id, hostId));
+    });
+
+    if (ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(
+          JSON.stringify(createWSFrame<AckFrame>('cloud.ack', { ackSeq: nextAck }, { ackSeq: nextAck })),
+        );
+      } catch {
+        // ignore closed socket
+      }
+    }
+
+    if (isBenignRateLimitTelemetry) {
+      return;
+    }
+
+    const fullEnv: SequencedEventEnvelope = {
+      seq,
+      hostId,
+      sessionId: env.sessionId,
+      taskId: env.taskId,
+      eventType: env.eventType ?? 'status',
+      ts: env.ts ?? frame.ts,
+      payload: env.payload,
+    };
+    for (const listener of this.hostEventListeners) {
+      await Promise.resolve(listener(hostId, fullEnv)).catch(() => {});
+    }
+
+    if (
+      (fullEnv.payload as Record<string, unknown> | null | undefined)?.__suppressWireBroadcast ===
+      true
+    ) {
+      return;
+    }
+
+    const slimPayload = projectEventPayloadForWire(fullEnv.eventType, seq, fullEnv.payload);
+    const wireFrame: WSFrame =
+      slimPayload === fullEnv.payload
+        ? frame
+        : {
+            ...frame,
+            payload: {
+              ...fullEnv,
+              payload: slimPayload,
+            },
+          };
+    this.broadcastToClients(wireFrame);
   }
 
   private async handleClientMessage(client: ClientConnection, raw: string): Promise<void> {

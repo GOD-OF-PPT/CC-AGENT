@@ -3,13 +3,12 @@ const LONE_SURROGATE_RE =
 const LONE_SURROGATE_GLOBAL_RE =
   /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
-// Odd-backslash JSON `\u0000` escape (actual NUL character serialized by JSON.stringify).
-// Even-backslash `\\u0000` represents literal user text `\u0000` and is preserved intact.
-const JSON_NULL_ESCAPE_RE = /(?<!\\)((?:\\\\)*)\\u0000/gi;
-const JSON_LONE_HIGH_SURROGATE_RE =
-  /(?<!\\)((?:\\\\)*)\\u[dD][89abAB][0-9a-fA-F]{2}(?!\\u[dD][c-fC-F][0-9a-fA-F]{2})/g;
-const JSON_LONE_LOW_SURROGATE_RE =
-  /(?<!\\u[dD][89abAB][0-9a-fA-F]{2})(?<!\\)((?:\\\\)*)\\u[dD][c-fC-F][0-9a-fA-F]{2}/g;
+// Single-pass matcher for odd-backslash JSON `\u0000` and surrogate escape sequences.
+// Even-backslash sequences (`\\u0000`, `\\uD800`) represent literal user text and are skipped,
+// valid surrogate pairs (`\uD83D\uDE00`) are preserved intact, and lone surrogates (including
+// `\\uD800\uDC00` where the preceding `\\uD800` is literal text) are replaced with `\uFFFD`.
+const JSON_ESCAPE_TOKEN_RE =
+  /(?<!\\)((?:\\\\)*)\\u(?:0000|([dD][89abAB][0-9a-fA-F]{2})(?:\\u([dD][c-fC-F][0-9a-fA-F]{2}))?|([dD][c-fC-F][0-9a-fA-F]{2}))/gi;
 
 /**
  * Strips raw NUL characters (`\u0000`) and replaces lone UTF-16 surrogates with U+FFFD
@@ -22,14 +21,37 @@ export function sanitizePgString(str: string): string {
   if (!hasNull && !hasLoneSurrogate) {
     return str;
   }
-  const noNull = hasNull ? str.replace(/\u0000/g, '') : str;
-  if (!hasLoneSurrogate) {
-    return noNull;
+  // Replace lone surrogates BEFORE stripping NUL so `\uD800\u0000\uDC00` becomes `\uFFFD\uFFFD`
+  // rather than fusing two unrelated lone surrogates into a bogus supplementary code point.
+  let out = str;
+  if (hasLoneSurrogate) {
+    const withWellFormed = out as string & { toWellFormed?: () => string };
+    out =
+      typeof withWellFormed.toWellFormed === 'function'
+        ? withWellFormed.toWellFormed()
+        : out.replace(LONE_SURROGATE_GLOBAL_RE, '\uFFFD');
   }
-  const withWellFormed = noNull as string & { toWellFormed?: () => string };
-  return typeof withWellFormed.toWellFormed === 'function'
-    ? withWellFormed.toWellFormed()
-    : noNull.replace(LONE_SURROGATE_GLOBAL_RE, '\uFFFD');
+  return hasNull ? out.replace(/\u0000/g, '') : out;
+}
+
+function trySanitizeSerializedJson(str: string): string | null {
+  if (str.length < 2) return null;
+  const first = str.charCodeAt(0);
+  const last = str.charCodeAt(str.length - 1);
+  const looksLikeJson =
+    (first === 123 && last === 125) || // { ... }
+    (first === 91 && last === 93) || // [ ... ]
+    (first === 34 && last === 34); // " ... "
+  if (!looksLikeJson) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(str);
+  } catch {
+    return null;
+  }
+  const cleaned = sanitizePgValue(parsed);
+  return cleaned === parsed ? str : JSON.stringify(cleaned);
 }
 
 /**
@@ -38,17 +60,33 @@ export function sanitizePgString(str: string): string {
  * `\u0000` JSON escapes, and lone surrogate escapes while preserving literal `\\u0000` text.
  */
 export function sanitizePgJsonEscapeString(str: string): string {
-  let out = sanitizePgString(str);
-  if (out.indexOf('\\u') === -1 && out.indexOf('\\U') === -1) {
-    return out;
+  const base = sanitizePgString(str);
+  if (base.indexOf('\\u') === -1 && base.indexOf('\\U') === -1) {
+    return base;
   }
-  out = out.replace(JSON_NULL_ESCAPE_RE, '$1');
-  out = out.replace(JSON_LONE_HIGH_SURROGATE_RE, '$1\\uFFFD');
-  out = out.replace(JSON_LONE_LOW_SURROGATE_RE, '$1\\uFFFD');
-  return out;
+  const jsonCleaned = trySanitizeSerializedJson(base);
+  if (jsonCleaned !== null) {
+    return jsonCleaned;
+  }
+  return base.replace(
+    JSON_ESCAPE_TOKEN_RE,
+    (match, evenSlashes: string, high?: string, lowPair?: string, loneLow?: string) => {
+      if (high) {
+        return lowPair ? match : `${evenSlashes}\\uFFFD`;
+      }
+      if (loneLow) {
+        return `${evenSlashes}\\uFFFD`;
+      }
+      return evenSlashes;
+    },
+  );
 }
 
-function sanitizePgValueInner(value: unknown, seen: WeakSet<object>): unknown {
+function sanitizePgValueInner(
+  value: unknown,
+  memo: WeakMap<object, unknown>,
+  inProgress: WeakSet<object>,
+): unknown {
   if (typeof value === 'string') {
     return sanitizePgString(value);
   }
@@ -61,42 +99,62 @@ function sanitizePgValueInner(value: unknown, seen: WeakSet<object>): unknown {
   ) {
     return value;
   }
-  if (seen.has(value)) {
+  if (memo.has(value)) {
+    return memo.get(value);
+  }
+  if (inProgress.has(value)) {
     return value;
   }
-  seen.add(value);
+  inProgress.add(value);
 
   if (Array.isArray(value)) {
     let changed = false;
     const next = new Array<unknown>(value.length);
     for (let i = 0; i < value.length; i += 1) {
       const orig = value[i];
-      const cleaned = sanitizePgValueInner(orig, seen);
+      const cleaned = sanitizePgValueInner(orig, memo, inProgress);
       if (cleaned !== orig) changed = true;
       next[i] = cleaned;
     }
-    return changed ? next : value;
+    inProgress.delete(value);
+    const result = changed ? next : value;
+    memo.set(value, result);
+    return result;
   }
 
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
+    inProgress.delete(value);
+    memo.set(value, value);
     return value;
   }
 
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj);
   let changed = false;
-  const next: Record<string, unknown> = {};
+  const next: Record<string, unknown> = proto === null ? Object.create(null) : {};
   for (const k of keys) {
     const cleanKey = sanitizePgString(k);
     const origVal = obj[k];
-    const cleanVal = sanitizePgValueInner(origVal, seen);
+    const cleanVal = sanitizePgValueInner(origVal, memo, inProgress);
     if (cleanKey !== k || cleanVal !== origVal) {
       changed = true;
     }
-    next[cleanKey] = cleanVal;
+    if (cleanKey === '__proto__') {
+      Object.defineProperty(next, cleanKey, {
+        value: cleanVal,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      next[cleanKey] = cleanVal;
+    }
   }
-  return changed ? next : value;
+  inProgress.delete(value);
+  const result = changed ? next : value;
+  memo.set(value, result);
+  return result;
 }
 
 /**
@@ -111,12 +169,14 @@ export function sanitizePgValue<T>(value: T): T {
   if (value === null || typeof value !== 'object') {
     return value;
   }
-  return sanitizePgValueInner(value, new WeakSet<object>()) as T;
+  return sanitizePgValueInner(value, new WeakMap<object, unknown>(), new WeakSet<object>()) as T;
 }
 
 /**
- * Sanitizes bound SQL query parameters right before `node-postgres` dispatches them
- * to PostgreSQL (covering both Drizzle JSONB stringified payloads and raw TEXT params).
+ * Sanitizes bound SQL query parameters right before `node-postgres` / `PGlite` dispatches them
+ * to PostgreSQL: strips raw NUL bytes and lone UTF-16 surrogates from all strings, and strips
+ * JSON `\u0000`/lone-surrogate escapes ONLY on serialized JSON payloads so plain TEXT columns
+ * containing literal `\u0000` or `\uD800` text are preserved intact.
  */
 export function sanitizePgQueryParams(
   values: unknown[] | undefined,
@@ -130,7 +190,13 @@ export function sanitizePgQueryParams(
     const v = values[i];
     let cleaned: unknown;
     if (typeof v === 'string') {
-      cleaned = sanitizePgJsonEscapeString(v);
+      const base = sanitizePgString(v);
+      if (base.indexOf('\\u') !== -1 || base.indexOf('\\U') !== -1) {
+        const jsonCleaned = trySanitizeSerializedJson(base);
+        cleaned = jsonCleaned !== null ? jsonCleaned : base;
+      } else {
+        cleaned = base;
+      }
     } else if (v !== null && typeof v === 'object') {
       cleaned = sanitizePgValue(v);
     } else {

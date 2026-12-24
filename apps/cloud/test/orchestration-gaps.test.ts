@@ -6,7 +6,10 @@ import {
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
+import { createDb } from '../src/db/index.js';
+import { hosts, modelCatalogs } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
+import { resolveLiveHarnessModel } from '../src/teams/routes.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
   if (!setCookieHeader) return null;
@@ -529,5 +532,86 @@ describe('Orchestration Gap Closures: Workflow+TeamTemplate+LiveCatalog+CustomCh
     expect(supStart.permissionLevel).toBe('read_only');
     expect(supStart.channel?.channelId).toBe(customChannelId);
     expect(supStart.initialPrompt).toContain('post_note');
+  });
+});
+
+describe('resolveLiveHarnessModel Antigravity live ID normalization', () => {
+  it('returns the exact live effort-suffixed catalog ID instead of discarding it as bare gemini-4-neon', async () => {
+    const dbHandle = await createDb('memory://');
+    await dbHandle.ensureSchema();
+    try {
+      await dbHandle.db.insert(hosts).values([
+        {
+          id: 'hst_agy_legacy',
+          name: 'AGY-LEGACY',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.22',
+          tokenHash: 'hash_legacy',
+        },
+        {
+          id: 'hst_agy_modern',
+          name: 'AGY-MODERN',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.22',
+          tokenHash: 'hash_modern',
+        },
+      ]);
+
+      // Legacy / fallback catalog with effort-suffixed ACP model IDs (no bare `gemini-4-neon`)
+      await dbHandle.db.insert(modelCatalogs).values([
+        {
+          id: 'mcat_agy_legacy',
+          hostId: 'hst_agy_legacy',
+          harness: 'antigravity',
+          modelsJson: [
+            { id: 'gemini-4-carbon-high', efforts: ['high'], defaultEffort: 'high', isDefault: true },
+            { id: 'gemini-4-neon-high', efforts: ['high'], defaultEffort: 'high' },
+            { id: 'gemini-4-neon-xhigh', efforts: ['xhigh'], defaultEffort: 'xhigh' },
+          ],
+        },
+        // Modern ACP v1 catalog exposing base model IDs + effort arrays
+        {
+          id: 'mcat_agy_modern',
+          hostId: 'hst_agy_modern',
+          harness: 'antigravity',
+          modelsJson: [
+            {
+              id: 'gemini-4-neon',
+              efforts: ['low', 'medium', 'high', 'xhigh'],
+              defaultEffort: 'high',
+              isDefault: true,
+            },
+          ],
+        },
+      ]);
+
+      // Bare `gemini-4-neon` maps to the exact effort-matching live ID (never returns invalid bare ID!)
+      expect(
+        await resolveLiveHarnessModel(dbHandle.db, 'hst_agy_legacy', 'antigravity', 'gemini-4-neon', 'high'),
+      ).toEqual({ model: 'gemini-4-neon-high', effort: 'high' });
+
+      expect(
+        await resolveLiveHarnessModel(dbHandle.db, 'hst_agy_legacy', 'antigravity', 'gemini-4-neon', 'xhigh'),
+      ).toEqual({ model: 'gemini-4-neon-xhigh', effort: 'xhigh' });
+
+      // Legacy un-hyphenated `gemini4-carbon` resolves to `gemini-4-carbon-high`
+      expect(
+        await resolveLiveHarnessModel(dbHandle.db, 'hst_agy_legacy', 'antigravity', 'gemini4-carbon', 'high'),
+      ).toEqual({ model: 'gemini-4-carbon-high', effort: 'high' });
+
+      // Non-family prefix `gemini-4` does NOT falsely match `gemini-4-neon-high`; falls back to default
+      expect(
+        await resolveLiveHarnessModel(dbHandle.db, 'hst_agy_legacy', 'antigravity', 'gemini-4', 'high'),
+      ).toEqual({ model: 'gemini-4-carbon-high', effort: 'high' });
+
+      // Reverse direction: suffixed `gemini-4-neon-xhigh` on a modern base-ID catalog resolves cleanly to `gemini-4-neon` with `xhigh`
+      expect(
+        await resolveLiveHarnessModel(dbHandle.db, 'hst_agy_modern', 'antigravity', 'gemini-4-neon-xhigh', 'high'),
+      ).toEqual({ model: 'gemini-4-neon', effort: 'xhigh' });
+    } finally {
+      await dbHandle.close();
+    }
   });
 });
