@@ -279,3 +279,32 @@ func TestReadFileAndListFilesBlockSymlinkEscape(t *testing.T) {
 		t.Fatalf("expected internal symlink readable, got res=%+v err=%v", res, err)
 	}
 }
+
+func TestFinishWorktreeDiscardRefusesDirtyMainDir(t *testing.T) {
+	repo := initTempRepo(t)
+	if err := EnsureAgentsExclude(repo); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("developer change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	untracked := filepath.Join(repo, "keep-me.txt")
+	if err := os.WriteFile(untracked, []byte("uncommitted\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := FinishWorktree(repo, repo, "main", "main", "discard", "")
+	if err == nil || !strings.Contains(err.Error(), "dirty main_dir") {
+		t.Fatalf("expected dirty main_dir discard to be refused, got %v", err)
+	}
+
+	tracked, err := os.ReadFile(filepath.Join(repo, "hello.txt"))
+	if err != nil || string(tracked) != "developer change\n" {
+		t.Fatalf("tracked change was modified after refused discard: err=%v content=%q", err, string(tracked))
+	}
+	untrackedBytes, err := os.ReadFile(untracked)
+	if err != nil || string(untrackedBytes) != "uncommitted\n" {
+		t.Fatalf("untracked change was removed after refused discard: err=%v content=%q", err, string(untrackedBytes))
+	}
+}
