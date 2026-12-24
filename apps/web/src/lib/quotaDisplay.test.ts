@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { QuotaStateItem } from './api';
 import {
+  isOriginalExecutorQuotaRecovered,
+  isTaskOnFallbackExecutor,
   resolveQuotaDisplay,
   selectHostQuotaOverviewRows,
   selectHostQuotasByHarness,
@@ -374,5 +376,113 @@ describe('quotaDisplay unified remaining-quota presentation', () => {
       ['agy · gemini', '剩余 10%'],
       ['agy · claude', '剩余 100%'],
     ]);
+  });
+
+  it('evaluates pool-isolated primary executor recovery across cross-harness, Factory dual-pool, and Antigravity dual-pool failovers', () => {
+    const futureReset = '2026-12-09T10:00:00Z';
+    const pastReset = '2026-12-09T04:00:00Z';
+    const makePool = (used: number, exhausted: boolean, primaryResetAt: string | null) => ({
+      fiveHourUsedPct: used,
+      fiveHourResetAt: primaryResetAt,
+      weeklyUsedPct: null,
+      weeklyResetAt: null,
+      monthlyUsedPct: null,
+      monthlyResetAt: null,
+      effectiveUsedPct: used,
+      effectiveRemainingPct: Math.max(0, 100 - used),
+      exhausted,
+      warning: !exhausted && used >= 80,
+      primaryResetAt,
+    });
+    const makeFactoryQuota = (
+      status: QuotaStateItem['status'],
+      standard: ReturnType<typeof makePool>,
+      core: ReturnType<typeof makePool>,
+    ): QuotaStateItem => ({
+      id: 'qst_f1',
+      hostId: 'h1',
+      harness: 'droid',
+      modelKey: 'channel:ch_f1',
+      usedPercent: status === 'exhausted' ? 100 : 5,
+      status,
+      resetAt: null,
+      source: 'active_rpc',
+      detail: {
+        wireProtocol: 'factory_subscription',
+        factoryPools: { standard, core, sampledAt: '2026-12-09T04:58:00Z' },
+      },
+      updatedAt: '2026-12-09T04:58:00Z',
+    });
+
+    // 1. Same-harness dual-pool failover detection
+    const droidTaskOnCore = {
+      hostId: 'h1',
+      harness: 'droid',
+      channelId: 'ch_f1',
+      model: 'deepseek-v4.1-flash-1017',
+      originalHarness: 'droid',
+      originalChannelId: 'ch_f1',
+      originalModel: 'claude-opus-5-5',
+    };
+    expect(isTaskOnFallbackExecutor(droidTaskOnCore)).toBe(true);
+    expect(isTaskOnFallbackExecutor({ ...droidTaskOnCore, model: 'claude-opus-5-5' })).toBe(false);
+
+    // 2. Factory dual-pool: Standard still exhausted (future reset) while Core is 95% left -> NOT recovered
+    const stdExhausted = makeFactoryQuota(
+      'normal',
+      makePool(100, true, futureReset),
+      makePool(5, false, null),
+    );
+    expect(isOriginalExecutorQuotaRecovered(droidTaskOnCore, [stdExhausted], nowMs)).toBe(false);
+
+    // 3. Factory dual-pool: Standard recovered (85% left) while Core exhausted (overall status='exhausted') -> recovered!
+    const stdRecovered = makeFactoryQuota(
+      'exhausted',
+      makePool(15, false, null),
+      makePool(100, true, futureReset),
+    );
+    expect(isOriginalExecutorQuotaRecovered(droidTaskOnCore, [stdRecovered], nowMs)).toBe(true);
+
+    // 4. Factory dual-pool: Standard exhausted flag with past primaryResetAt -> recovered!
+    const stdResetPassed = makeFactoryQuota(
+      'normal',
+      makePool(100, true, pastReset),
+      makePool(5, false, null),
+    );
+    expect(isOriginalExecutorQuotaRecovered(droidTaskOnCore, [stdResetPassed], nowMs)).toBe(true);
+
+    // 5. Antigravity dual-pool: gemini-models recovered while claude-gpt-models exhausted
+    const agyQuotas: QuotaStateItem[] = [
+      {
+        id: 'qst_agy_g', hostId: 'h1', harness: 'antigravity', modelKey: 'gemini-models',
+        usedPercent: 10, status: 'normal', resetAt: null, source: 'active_rpc',
+        detail: { primaryUsedPercent: 10 }, updatedAt: '2026-12-09T04:58:00Z',
+      },
+      {
+        id: 'qst_agy_c', hostId: 'h1', harness: 'antigravity', modelKey: 'claude-gpt-models',
+        usedPercent: 100, status: 'exhausted', resetAt: futureReset, source: 'active_rpc',
+        detail: { primaryUsedPercent: 100 }, updatedAt: '2026-12-09T04:58:00Z',
+      },
+    ];
+    expect(
+      isOriginalExecutorQuotaRecovered(
+        {
+          hostId: 'h1', harness: 'antigravity', channelId: null, model: 'claude-opus-5-5',
+          originalHarness: 'antigravity', originalChannelId: null, originalModel: 'gemini-4-neon',
+        },
+        agyQuotas,
+        nowMs,
+      ),
+    ).toBe(true);
+    expect(
+      isOriginalExecutorQuotaRecovered(
+        {
+          hostId: 'h1', harness: 'codex', channelId: null, model: 'gpt-6.2-sol',
+          originalHarness: 'antigravity', originalChannelId: null, originalModel: 'claude-opus-5-5',
+        },
+        agyQuotas,
+        nowMs,
+      ),
+    ).toBe(false);
   });
 });

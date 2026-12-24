@@ -384,6 +384,7 @@ export class ProjectSelfOptimizationEngine {
   private readonly bridge: ProjectOptimizerHostBridge;
   private readonly activeProjectLocks = new Set<string>();
   private readonly verifyingRunIds = new Set<string>();
+  private readonly disposingRunIds = new Set<string>();
 
   constructor(deps: {
     db: AppDb;
@@ -668,6 +669,11 @@ export class ProjectSelfOptimizationEngine {
 
       if (run.status === 'verifying') {
         if (ageMs < 5 * 60_000) continue;
+        // Wait for an offline host to reconnect within the 45m grace window before re-running
+        // Gate 1–4 verification so a transient disconnect does not force an infra error.
+        if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
+          continue;
+        }
         if (run.candidateTaskId) {
           await this.db
             .update(projectOptimizationRuns)
@@ -710,6 +716,9 @@ export class ProjectSelfOptimizationEngine {
           : [];
 
       if (ses?.status === 'idle' && run.candidateTaskId) {
+        if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
+          continue;
+        }
         void this.handleProjectOptimizerTurnSettled({
           taskId: run.candidateTaskId,
           sessionId: ses.id,
@@ -1132,6 +1141,8 @@ export class ProjectSelfOptimizationEngine {
     }
 
     this.activeProjectLocks.add(project.id);
+    let createdCandidateTask: TaskRow | null = null;
+    let createdRunRow = false;
     try {
       const cfg = await this.ensureConfig(project.id, { provisionResident: false });
       const dims = this.bridge.getAuditDimensions();
@@ -1243,6 +1254,7 @@ export class ProjectSelfOptimizationEngine {
         .from(tasks)
         .where(eq(tasks.id, candidateTaskId))
         .limit(1);
+      createdCandidateTask = candidateTask ?? null;
 
       const [foundationBrief, digestMd] = await Promise.all([
         this.bridge.buildFoundationBriefMarkdown().catch(() => ''),
@@ -1333,6 +1345,7 @@ export class ProjectSelfOptimizationEngine {
         summary: `隔离沙箱已启动（${resolvedExec.hostName && execProject.hostId !== project.hostId ? `[${resolvedExec.hostName}] ` : ''}${resolvedExec.harness}/${resolvedExec.model}${resolvedExec.usedFallback ? ' · 轮转备选' : ''}）`,
         createdAt: now,
       });
+      createdRunRow = true;
 
       const shouldAdvanceCursor =
         !opts.auditDimensionSlug || chosenDim.index === cfg.rotationCursor % dims.length;
@@ -1369,6 +1382,21 @@ export class ProjectSelfOptimizationEngine {
         .where(eq(projectOptimizationRuns.id, runId))
         .limit(1);
       return serializeProjectOptimizationRun(created!);
+    } catch (launchErr) {
+      // Never leak an orphaned physical worktree or zombie `running` task when session launch fails.
+      if (!createdRunRow && createdCandidateTask) {
+        if (this.taskService && createdCandidateTask.mode === 'worktree') {
+          await this.taskService
+            .finishTask(createdCandidateTask, 'discard', undefined, 'system:project-optimizer')
+            .catch(() => {});
+        }
+        await this.db
+          .update(tasks)
+          .set({ status: 'cancelled', updatedAt: new Date() })
+          .where(eq(tasks.id, createdCandidateTask.id))
+          .catch(() => {});
+      }
+      throw launchErr;
     } finally {
       this.activeProjectLocks.delete(project.id);
     }
@@ -1448,13 +1476,82 @@ export class ProjectSelfOptimizationEngine {
       .where(eq(projectOptimizationRuns.id, run.id));
 
     const cfg = await this.ensureConfig(run.projectId, { provisionResident: false });
-    const diff = this.taskService
-      ? await this.taskService.getDiff(candidateTask).catch(() => ({
-          files: [],
-          totalAdditions: 0,
-          totalDeletions: 0,
-        }))
-      : { files: [], totalAdditions: 0, totalDeletions: 0 };
+    let diff: { files: unknown[]; totalAdditions: number; totalDeletions: number };
+    let diffError: string | null = null;
+    if (!this.taskService) {
+      diff = { files: [], totalAdditions: 0, totalDeletions: 0 };
+      diffError = 'task_service_unavailable';
+    } else {
+      try {
+        diff = await this.taskService.getDiff(candidateTask);
+      } catch (err) {
+        diff = { files: [], totalAdditions: 0, totalDeletions: 0 };
+        diffError =
+          (err instanceof Error ? err.message : String(err)).slice(0, 300) || 'get_diff_failed';
+      }
+    }
+
+    if (diffError) {
+      const missingWorktree =
+        /no such file|does not exist|not a git repository|enoent|removed/i.test(diffError);
+      const aiSummary = await this.extractSessionAssistantExcerpt(
+        candidateTask.id,
+        run.sessionId,
+      ).catch(() => null);
+      if (missingWorktree) {
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'gate_failed',
+            touchedFilesCount: 0,
+            additions: 0,
+            deletions: 0,
+            gateReportJson: sanitizePgValue({
+              gate1Diff: { passed: false, error: diffError, missingWorktree: true },
+              ...(aiSummary ? { aiSummary } : {}),
+            }) as Record<string, unknown>,
+            summary: `隔离沙箱目录不可用，无法校验变更（${diffError.slice(0, 120)}）`,
+            completedAt: new Date(),
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        return;
+      }
+
+      // Transient host disconnect / WSS timeout / RPC error during diff fetch MUST NEVER
+      // call `cleanupDiscard()` or falsely mark the run as `clean_noop`. Preserve the sandbox
+      // in `review_ready` with an honest receipt so valid candidate edits are never destroyed.
+      const holdReason = `获取沙箱 Diff 异常（${diffError.slice(0, 120)}），未完成四重门禁校验，已保留隔离沙箱待人工审查或重试`;
+      const gateReport: Record<string, unknown> = {
+        gate1Diff: { passed: false, infraError: true, error: diffError },
+        ...(aiSummary ? { aiSummary } : {}),
+      };
+      const pendingApprovalId = await this.createOptimizationReviewApproval({
+        run,
+        candidateTask,
+        touchedPaths: [],
+        totalAdditions: 0,
+        totalDeletions: 0,
+        gateReport,
+        aiSummary,
+        holdReason,
+      }).catch(() => null);
+      await this.db
+        .update(projectOptimizationRuns)
+        .set({
+          status: 'review_ready',
+          touchedFilesCount: 0,
+          additions: 0,
+          deletions: 0,
+          gateReportJson: sanitizePgValue({
+            ...gateReport,
+            ...(pendingApprovalId ? { pendingApprovalId } : {}),
+          }) as Record<string, unknown>,
+          summary: holdReason,
+          completedAt: new Date(),
+        })
+        .where(eq(projectOptimizationRuns.id, run.id));
+      return;
+    }
 
     const diffFiles = (Array.isArray(diff.files) ? diff.files : []).map((f) => {
       const rec = f && typeof f === 'object' ? (f as Record<string, unknown>) : {};
@@ -1899,7 +1996,9 @@ export class ProjectSelfOptimizationEngine {
       : '';
     const commandLines = [
       `沙箱分支：${run.branchName || '(isolated worktree)'} · 改动 ${touchedPaths.length} 个文件 (+${totalAdditions}/-${totalDeletions})`,
-      `触及文件：${touchedPaths.slice(0, 8).join(', ')}${touchedPaths.length > 8 ? ` 等 ${touchedPaths.length} 个` : ''}`,
+      touchedPaths.length > 0
+        ? `触及文件：${touchedPaths.slice(0, 8).join(', ')}${touchedPaths.length > 8 ? ` 等 ${touchedPaths.length} 个` : ''}`
+        : '触及文件：待宿主机恢复后在 Diff 面板查看',
       verifiedCmds ? `门禁校验：${verifiedCmds}` : `门禁状态：${holdReason}`,
       ...(aiSummary ? [`修复摘要：${aiSummary}`] : []),
     ];
@@ -2163,6 +2262,25 @@ export class ProjectSelfOptimizationEngine {
     userAgent?: string,
     opts?: { note?: string; fromApprovalId?: string },
   ): Promise<ProjectOptimizationRunView> {
+    if (this.disposingRunIds.has(runId)) {
+      throw new Error('该优化提案正在处理中，请勿重复提交');
+    }
+    this.disposingRunIds.add(runId);
+    try {
+      return await this.disposeOptimizationRunInner(runId, action, actor, ip, userAgent, opts);
+    } finally {
+      this.disposingRunIds.delete(runId);
+    }
+  }
+
+  private async disposeOptimizationRunInner(
+    runId: string,
+    action: 'merge' | 'discard',
+    actor: string,
+    ip?: string,
+    userAgent?: string,
+    opts?: { note?: string; fromApprovalId?: string },
+  ): Promise<ProjectOptimizationRunView> {
     const [run] = await this.db
       .select()
       .from(projectOptimizationRuns)
@@ -2170,7 +2288,7 @@ export class ProjectSelfOptimizationEngine {
       .limit(1);
     if (!run) throw new Error('Optimization run not found');
 
-    // Terminal state idempotency / guard
+    // Terminal & in-flight state guards (single-flight + 4-Gate integrity)
     if (run.status === 'merged_manual' || run.status === 'auto_merged') {
       if (action === 'discard') {
         throw new Error('该优化提案已合入主分支，无法再丢弃');
@@ -2188,6 +2306,23 @@ export class ProjectSelfOptimizationEngine {
         await this.syncLinkedReviewApprovals(run, 'discard', opts?.note).catch(() => {});
       }
       return serializeProjectOptimizationRun(run);
+    }
+    if (run.status === 'gate_failed' || run.status === 'clean_noop') {
+      if (action === 'merge') {
+        throw new Error('该巡检沙箱未通过门禁或无代码变更，已自动回收，无法合入');
+      }
+      if (!opts?.fromApprovalId) {
+        await this.syncLinkedReviewApprovals(run, 'discard', opts?.note).catch(() => {});
+      }
+      return serializeProjectOptimizationRun(run);
+    }
+    if (run.status === 'running' || run.status === 'verifying') {
+      if (action === 'merge') {
+        throw new Error('隔离沙箱尚在执行或四重门禁验证中，禁止跳过门禁直接合入');
+      }
+      if (run.status === 'verifying' || this.verifyingRunIds.has(run.id)) {
+        throw new Error('该沙箱正在执行四重门禁验证，请稍候再操作');
+      }
     }
 
     if (!run.candidateTaskId || !this.taskService) {

@@ -18,9 +18,12 @@ import {
   externalSessions,
   hostEvents,
   modelCatalogs,
+  quotaStates,
   sessions,
   tasks,
   threadQueueItems,
+  workflowRuns,
+  workflows,
 } from '../src/db/schema.js';
 import { serializeCatalog } from '../src/models/routes.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
@@ -53,6 +56,7 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
   const writtenHandoffs: string[] = [];
   const writtenArtifacts: Array<{ relPath: string; content: string; isBase64?: boolean }> = [];
   let mockCapabilityOverride: Partial<CapabilitiesReportPayload> | null = null;
+  let mockFailNextSessionStartError: string | null = null;
 
   const mockSnapshot: WorkspaceSnapshotPayload = {
     headSha: '1111111111111111111111111111111111111111',
@@ -168,6 +172,7 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
                 'session.release_lock',
                 'session.steer',
                 'channels.custom',
+                'channels.factory_subscription',
                 'channels.bridge',
                 'git.checkpoints',
                 'capabilities.inspect',
@@ -330,6 +335,20 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
         } else if (frame.type === 'session.start') {
           const p = (frame.payload ?? {}) as SessionStartCommand;
           receivedStarts.push(p);
+          if (mockFailNextSessionStartError) {
+            const errMsg = mockFailNextSessionStartError;
+            mockFailNextSessionStartError = null;
+            hostWs!.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  { ok: false, error: errMsg },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
           const chSuffix = p.channel?.channelId ? `_ch_${p.channel.channelId}` : '_native';
           const extId = p.resumeThreadId || `ext_${p.harness}${chSuffix}_${receivedStarts.length}`;
           hostWs!.send(
@@ -1475,6 +1494,166 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
       mockCapabilityOverride = null;
       clearCapabilityInspectCache();
     }
+  });
+
+  it('FR-QUO-06 dual-pool safe-point return isolates Factory/Antigravity pools and preserves original executor on transient switch failure', async () => {
+    const futureReset = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const waitForTask = async (
+      taskId: string,
+      pred: (row: typeof tasks.$inferSelect) => boolean,
+    ): Promise<typeof tasks.$inferSelect | undefined> => {
+      const deadline = Date.now() + 4_000;
+      while (Date.now() < deadline) {
+        const [row] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+        if (row && pred(row)) return row;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return undefined;
+    };
+
+    // 1. Factory Droid dual-pool (Standard <-> Core on same harness & channelId)
+    const factoryChRes = await apiJson<{ id: string }>('/api/model-channels', {
+      method: 'POST',
+      body: {
+        name: 'Factory Safe Return',
+        wireProtocol: 'factory_subscription',
+        carrierHarness: 'droid',
+        baseUrl: 'https://api.factory.ai',
+        models: [
+          { id: 'claude-opus-5-5', displayName: 'Opus 5.5', efforts: ['high'], defaultEffort: 'high', isDefault: true },
+          { id: 'deepseek-v4.1-flash-1017', displayName: 'DeepSeek Core', efforts: ['high'], defaultEffort: 'high' },
+        ],
+      },
+    });
+    expect(factoryChRes.status).toBe(201);
+    const factoryChId = factoryChRes.data.id;
+
+    const droidTaskRes = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId, title: 'Droid Dual-Pool Safe Return', description: 'Failed over to Core',
+        mode: 'worktree', harness: 'droid', channelId: factoryChId, model: 'deepseek-v4.1-flash-1017',
+        safeReturnEnabled: true, autoStart: true,
+      },
+    });
+    expect(droidTaskRes.status).toBe(201);
+    const droidTaskId = droidTaskRes.data.id;
+    const droidSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+    await server.dbHandle.db
+      .update(tasks)
+      .set({ originalHarness: 'droid', originalChannelId: factoryChId, originalModel: 'claude-opus-5-5' })
+      .where(eq(tasks.id, droidTaskId));
+
+    // Standard STILL exhausted while Core healthy & row status='normal' -> MUST NOT bounce back!
+    await server.dbHandle.db.insert(quotaStates).values({
+      id: 'qst_factory_safe_ret',
+      hostId,
+      harness: 'droid',
+      modelKey: `channel:${factoryChId}`,
+      usedPercent: 5,
+      status: 'normal',
+      source: 'active_rpc',
+      detailJson: {
+        wireProtocol: 'factory_subscription',
+        factoryPools: {
+          standard: { exhausted: true, warning: false, effectiveRemainingPct: 0, primaryResetAt: futureReset },
+          core: { exhausted: false, warning: false, effectiveRemainingPct: 95, primaryResetAt: null },
+        },
+      },
+    });
+    sendHostEvent(droidTaskId, droidSesId, 'status', { status: 'idle', turn: 'completed' });
+    await new Promise((r) => setTimeout(r, 150));
+    const [stillOnCore] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, droidTaskId)).limit(1);
+    expect(stillOnCore?.model).toBe('deepseek-v4.1-flash-1017');
+    expect(stillOnCore?.originalModel).toBe('claude-opus-5-5');
+
+    // Standard recovers while Core exhausted (row status='exhausted') -> MUST return to claude-opus-5-5!
+    await server.dbHandle.db
+      .update(quotaStates)
+      .set({
+        usedPercent: 100,
+        status: 'exhausted',
+        detailJson: {
+          wireProtocol: 'factory_subscription',
+          factoryPools: {
+            standard: { exhausted: false, warning: false, effectiveRemainingPct: 90, primaryResetAt: null },
+            core: { exhausted: true, warning: false, effectiveRemainingPct: 0, primaryResetAt: futureReset },
+          },
+        },
+      })
+      .where(eq(quotaStates.id, 'qst_factory_safe_ret'));
+    sendHostEvent(droidTaskId, droidSesId, 'status', { status: 'idle', turn: 'completed' });
+    const droidReturned = await waitForTask(droidTaskId, (r) => r.model === 'claude-opus-5-5' && r.originalHarness === null);
+    expect(droidReturned).toMatchObject({ harness: 'droid', channelId: factoryChId, model: 'claude-opus-5-5', originalHarness: null, originalModel: null });
+
+    // 2. Antigravity dual-pool: gemini-models recovered while claude-gpt-models exhausted -> returns to gemini-4-neon!
+    await apiJson('/api/quotas/state', {
+      method: 'PUT',
+      body: { hostId, harness: 'antigravity', modelKey: 'gemini-models', usedPercent: 10, status: 'normal' },
+    });
+    await apiJson('/api/quotas/state', {
+      method: 'PUT',
+      body: { hostId, harness: 'antigravity', modelKey: 'claude-gpt-models', usedPercent: 100, status: 'exhausted', resetAt: futureReset },
+    });
+    const agyTaskRes = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId, title: 'Antigravity Dual-Pool Safe Return', description: 'Failed over to Claude pool',
+        mode: 'worktree', harness: 'antigravity', model: 'claude-opus-5-5', safeReturnEnabled: true, autoStart: true,
+      },
+    });
+    expect(agyTaskRes.status).toBe(201);
+    const agyTaskId = agyTaskRes.data.id;
+    const agySesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+    await server.dbHandle.db
+      .update(tasks)
+      .set({ originalHarness: 'antigravity', originalChannelId: null, originalModel: 'gemini-4-neon' })
+      .where(eq(tasks.id, agyTaskId));
+    sendHostEvent(agyTaskId, agySesId, 'status', { status: 'idle', turn: 'completed' });
+    const agyReturned = await waitForTask(agyTaskId, (r) => r.model === 'gemini-4-neon' && r.originalHarness === null);
+    expect(agyReturned).toMatchObject({ harness: 'antigravity', model: 'gemini-4-neon', originalHarness: null });
+
+    // 3. Transient failure during resume_interrupted safe-point return preserves originalHarness/originalModel for retry!
+    await apiJson('/api/quotas/state', {
+      method: 'PUT',
+      body: { hostId, harness: 'codex', modelKey: 'gpt-6.2-sol', usedPercent: 5, status: 'normal' },
+    });
+    const retryTaskRes = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId, title: 'Safe Return Transient Failure Preservation', description: 'Retain primary on error',
+        mode: 'worktree', harness: 'claude', model: 'claude-opus-4-6', safeReturnEnabled: true, autoStart: true,
+      },
+    });
+    expect(retryTaskRes.status).toBe(201);
+    const retryTaskId = retryTaskRes.data.id;
+    const retrySesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+    await server.dbHandle.db
+      .update(tasks)
+      .set({ originalHarness: 'codex', originalChannelId: null, originalModel: 'gpt-6.2-sol' })
+      .where(eq(tasks.id, retryTaskId));
+    const [wf] = await server.dbHandle.db.select({ id: workflows.id }).from(workflows).limit(1);
+    await server.dbHandle.db.insert(workflowRuns).values({
+      id: 'wfr_safe_ret_1', workflowId: wf!.id, taskId: retryTaskId, status: 'running',
+    });
+
+    mockFailNextSessionStartError = 'simulated transient host disconnect during safe return';
+    const startsBeforeFail = receivedStarts.length;
+    sendHostEvent(retryTaskId, retrySesId, 'status', { status: 'idle', turn: 'completed' });
+    const failDeadline = Date.now() + 3_000;
+    while (Date.now() < failDeadline && receivedStarts.length === startsBeforeFail) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    expect(receivedStarts.length).toBeGreaterThan(startsBeforeFail);
+    await new Promise((r) => setTimeout(r, 120));
+    const [afterFailedReturn] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, retryTaskId)).limit(1);
+    expect(afterFailedReturn).toMatchObject({ originalHarness: 'codex', originalModel: 'gpt-6.2-sol' });
+
+    // Retry on next settled turn now succeeds and clears originalHarness/originalModel!
+    const latestAfterFail = receivedStarts[receivedStarts.length - 1]!.sessionId;
+    sendHostEvent(retryTaskId, latestAfterFail, 'status', { status: 'idle', turn: 'completed' });
+    const afterRetrySuccess = await waitForTask(retryTaskId, (r) => r.harness === 'codex' && r.originalHarness === null);
+    expect(afterRetrySuccess).toMatchObject({ harness: 'codex', model: 'gpt-6.2-sol', originalHarness: null });
   });
 });
 

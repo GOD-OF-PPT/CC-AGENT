@@ -897,3 +897,94 @@ export function selectChannelQuotaDisplay(
   }
   return best;
 }
+
+/**
+ * Returns true when a task is currently running on a failover executor/channel/model
+ * different from its recorded primary executor (including same-harness dual-pool failover
+ * such as Factory Droid Standard -> Core or Antigravity Gemini -> Claude/GPT).
+ */
+export function isTaskOnFallbackExecutor(task: {
+  harness: string;
+  channelId?: string | null;
+  model?: string | null;
+  originalHarness?: string | null;
+  originalChannelId?: string | null;
+  originalModel?: string | null;
+}): boolean {
+  if (!task.originalHarness) return false;
+  if (task.originalHarness !== task.harness) return true;
+  if ((task.originalChannelId ?? null) !== (task.channelId ?? null)) return true;
+  const origModel = (task.originalModel ?? '').trim().toLowerCase();
+  const curModel = (task.model ?? '').trim().toLowerCase();
+  return Boolean(origModel && origModel !== curModel);
+}
+
+/**
+ * Pool-aware recovery check mirroring backend `maybeSafePointReturn` (FR-QUO-06):
+ * scopes recovery to the exact Factory dual-pool (`standard` vs `core`), Antigravity
+ * dual-pool (`gemini-models` vs `claude-gpt-models`), or native Droid pool so an
+ * unrelated pool never blocks recovery or falsely prompts bouncing back to an exhausted pool.
+ */
+export function isOriginalExecutorQuotaRecovered(
+  task: {
+    hostId: string;
+    harness: string;
+    channelId?: string | null;
+    model?: string | null;
+    originalHarness?: string | null;
+    originalChannelId?: string | null;
+    originalModel?: string | null;
+  },
+  quotas: readonly QuotaStateItem[],
+  nowMs: number = Date.now(),
+): boolean {
+  if (!isTaskOnFallbackExecutor(task) || !task.originalHarness) return false;
+  const origH = task.originalHarness;
+  const origCh = task.originalChannelId ?? null;
+  const origModel = (task.originalModel ?? '').trim();
+  const hostQuotas = quotas.filter((q) => q.hostId === task.hostId);
+
+  const isRowRecovered = (q: QuotaStateItem): boolean => {
+    const d = resolveQuotaDisplay(q, nowMs);
+    const resetMs = q.resetAt ? Date.parse(q.resetAt) : Number.NaN;
+    const resetPassed = Number.isFinite(resetMs) && resetMs <= nowMs;
+    return (
+      (!d.exhausted &&
+        !d.warning &&
+        d.effectiveRemainingPct !== null &&
+        d.effectiveRemainingPct >= 50) ||
+      resetPassed
+    );
+  };
+
+  if (origCh) {
+    const matching = hostQuotas.filter((q) => q.modelKey === `channel:${origCh}`);
+    const factoryRow = matching.find((q) => Boolean(extractFactoryDualPools(q)));
+    if (factoryRow) {
+      const fp = extractFactoryDualPools(factoryRow)!;
+      const pool = isDroidCoreModel(origModel) ? fp.core : fp.standard;
+      const resetIso = pool.primaryResetAt ?? factoryRow.resetAt ?? null;
+      const resetMs = resetIso ? Date.parse(resetIso) : Number.NaN;
+      const resetPassed = Number.isFinite(resetMs) && resetMs <= nowMs;
+      return (!pool.exhausted && !pool.warning && pool.effectiveRemainingPct >= 50) || resetPassed;
+    }
+    return matching.length > 0 && matching.every(isRowRecovered);
+  }
+
+  const harnessRows = hostQuotas.filter(
+    (q) => q.harness === origH && !q.modelKey.startsWith('channel:'),
+  );
+  let matching = harnessRows;
+  if (origH === 'antigravity') {
+    const poolKey = inferAntigravityPoolKeyForModel(origModel);
+    if (poolKey) {
+      const poolRow = harnessRows.find((q) => q.modelKey === poolKey);
+      if (poolRow) matching = [poolRow];
+    }
+  } else if (origH === 'droid' && origModel) {
+    const poolKey = isDroidCoreModel(origModel) ? 'core-models' : 'standard-models';
+    const poolRow = harnessRows.find((q) => q.modelKey === poolKey);
+    if (poolRow) matching = [poolRow];
+  }
+  return matching.length > 0 && matching.every(isRowRecovered);
+}
