@@ -391,6 +391,16 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
                   ),
                 ),
               );
+            } else if (cmd.startsWith('node -e ')) {
+              ws.send(
+                JSON.stringify(
+                  createWSFrame(
+                    'git.response',
+                    { ok: true, data: { ok: true, exitCode: 0, output: '' } },
+                    { id: frame.id },
+                  ),
+                ),
+              );
             } else {
               ws.send(
                 JSON.stringify(
@@ -2180,6 +2190,260 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
         mockSessionStartError = null;
         mockFinishDelayMs = 0;
       }
+    });
+
+    it('detaches untracked node_modules & nested @cc-agent/protocol symlinks while preserving git-tracked symlinks and main-repo files', async () => {
+      const fs = await import('node:fs');
+      const path = await import('node:path');
+      const { execFileSync } = await import('node:child_process');
+      const os = await import('node:os');
+      const { WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD, isHostVersionBelow } = await import(
+        '../src/tasks/service.js'
+      );
+
+      // Must satisfy cc-host VerifyWorktreeCommand and Windows cmd.exe safety rules
+      expect(WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD.startsWith('node -e "')).toBe(true);
+      for (const bad of ['`', '$(', '>', '<', '\n', '\r', ';', '&', '|', '!', '%']) {
+        expect(WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD.includes(bad)).toBe(false);
+      }
+
+      expect(isHostVersionBelow('0.4.29', '0.4.30')).toBe(true);
+      expect(isHostVersionBelow('v0.4.29', '0.4.30')).toBe(true);
+      expect(isHostVersionBelow('0.4.30', '0.4.30')).toBe(false);
+      expect(isHostVersionBelow('0.4.31', '0.4.30')).toBe(false);
+
+      const jsArg = WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD.slice('node -e "'.length, -1);
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-win-junc-detach-'));
+      try {
+        const repoProtoDir = path.join(tmp, 'repo', 'packages', 'protocol');
+        fs.mkdirSync(repoProtoDir, { recursive: true });
+        const protoPkg = path.join(repoProtoDir, 'package.json');
+        fs.writeFileSync(protoPkg, '{"name":"@cc-agent/protocol"}', 'utf8');
+
+        const repoCloudNm = path.join(tmp, 'repo', 'apps', 'cloud', 'node_modules', '@cc-agent');
+        fs.mkdirSync(repoCloudNm, { recursive: true });
+        fs.symlinkSync(repoProtoDir, path.join(repoCloudNm, 'protocol'));
+
+        const repoSharedCache = path.join(tmp, 'repo', '.shared_cache');
+        fs.mkdirSync(repoSharedCache, { recursive: true });
+        const cacheSentinel = path.join(repoSharedCache, 'data.bin');
+        fs.writeFileSync(cacheSentinel, 'ok', 'utf8');
+
+        // Case 1: v0.4.29 outer node_modules symlink + untracked shared symlink + git-tracked symlink
+        const wt1 = path.join(tmp, 'wt1');
+        fs.mkdirSync(path.join(wt1, 'apps', 'cloud'), { recursive: true });
+        execFileSync('git', ['init', '-q'], { cwd: wt1 });
+        fs.writeFileSync(path.join(wt1, 'target.txt'), 'hello', 'utf8');
+        fs.symlinkSync('target.txt', path.join(wt1, 'tracked_link.txt'));
+        execFileSync('git', ['add', 'target.txt', 'tracked_link.txt'], { cwd: wt1 });
+        fs.symlinkSync(
+          path.join(tmp, 'repo', 'apps', 'cloud', 'node_modules'),
+          path.join(wt1, 'apps', 'cloud', 'node_modules'),
+        );
+        fs.symlinkSync(repoSharedCache, path.join(wt1, '.shared_cache'));
+
+        execFileSync(process.execPath, ['-e', jsArg], { cwd: wt1 });
+        expect(fs.existsSync(path.join(wt1, 'tracked_link.txt'))).toBe(true);
+        expect(() => fs.lstatSync(path.join(wt1, 'apps', 'cloud', 'node_modules'))).toThrow();
+        expect(() => fs.lstatSync(path.join(wt1, '.shared_cache'))).toThrow();
+        expect(fs.lstatSync(path.join(repoCloudNm, 'protocol')).isSymbolicLink()).toBe(true);
+        expect(fs.existsSync(protoPkg)).toBe(true);
+        expect(fs.existsSync(cacheSentinel)).toBe(true);
+
+        // Case 2: v0.4.30 per-entry mirrored workspace symlink (wt2/apps/cloud/node_modules/@cc-agent/protocol)
+        const wt2 = path.join(tmp, 'wt2');
+        fs.mkdirSync(path.join(wt2, 'apps', 'cloud', 'node_modules', '@cc-agent'), { recursive: true });
+        execFileSync('git', ['init', '-q'], { cwd: wt2 });
+        fs.symlinkSync(repoProtoDir, path.join(wt2, 'apps', 'cloud', 'node_modules', '@cc-agent', 'protocol'));
+
+        execFileSync(process.execPath, ['-e', jsArg], { cwd: wt2 });
+        expect(() =>
+          fs.lstatSync(path.join(wt2, 'apps', 'cloud', 'node_modules', '@cc-agent', 'protocol')),
+        ).toThrow();
+        expect(fs.existsSync(protoPkg)).toBe(true);
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    });
+
+    it('runs commit -> git.worktree.verify -> merge on Windows worktrees, fails closed on cc-host < 0.4.30, and skips main_dir/POSIX', async () => {
+      const { TaskService, WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD } = await import(
+        '../src/tasks/service.js'
+      );
+      const { hosts: hostsTable, projects: projectsTable, tasks: tasksTable } = await import(
+        '../src/db/schema.js'
+      );
+
+      const calls: Array<{ type: string; payload: Record<string, unknown> }> = [];
+      let verifyResult: { ok: boolean; exitCode: number; output: string } = {
+        ok: true,
+        exitCode: 0,
+        output: '',
+      };
+
+      const fakeHub = {
+        onHostOnline: () => {},
+        isHostOnline: () => true,
+        hasHostCapability: (_hostId: string, cap: string) =>
+          cap === 'git.worktree.verify' || cap === 'git.worktree.push_deploy',
+        broadcastToClients: () => {},
+        requestHost: async (_hostId: string, frame: { type: string; payload: Record<string, unknown> }) => {
+          calls.push({ type: frame.type, payload: frame.payload });
+          if (frame.type === 'git.worktree.verify') {
+            return verifyResult;
+          }
+          if (frame.type === 'git.worktree.finish' && frame.payload.action === 'commit') {
+            return { action: 'commit', commitSha: 'pre1234' };
+          }
+          return { action: frame.payload.action, commitSha: '', mergedHead: 'mrg5678' };
+        },
+      };
+
+      const svc = new TaskService(server.dbHandle.db, fakeHub as never);
+      const winHostId = 'hst_win_junc_guard';
+      const macHostId = 'hst_mac_junc_guard';
+      const now = new Date();
+      await server.dbHandle.db.insert(hostsTable).values([
+        {
+          id: winHostId,
+          name: 'WIN-GUARD',
+          os: 'windows',
+          arch: 'amd64',
+          version: '0.4.29',
+          online: true,
+          tokenHash: 'hash_win_guard',
+          createdAt: now,
+        },
+        {
+          id: macHostId,
+          name: 'MAC-GUARD',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.29',
+          online: true,
+          tokenHash: 'hash_mac_guard',
+          createdAt: now,
+        },
+      ]);
+
+      const winProjId = 'prj_win_junc_guard';
+      const macProjId = 'prj_mac_junc_guard';
+      await server.dbHandle.db.insert(projectsTable).values([
+        {
+          id: winProjId,
+          hostId: winHostId,
+          name: 'cc-agent',
+          repoPath: 'E:\\githome\\cc-agent',
+          defaultBranch: 'main',
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: macProjId,
+          hostId: macHostId,
+          name: 'cc-agent',
+          repoPath: '/Users/gordon/githome/CC-AGENT',
+          defaultBranch: 'main',
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
+
+      const [winTask] = await server.dbHandle.db
+        .insert(tasksTable)
+        .values({
+          id: 'tsk_win_merge_guard',
+          projectId: winProjId,
+          hostId: winHostId,
+          title: 'win merge guard',
+          description: '',
+          mode: 'worktree',
+          baseBranch: 'main',
+          branchName: 'agent/tsk_win_merge_guard',
+          worktreePath: 'E:\\githome\\.cc-worktrees\\cc-agent-tsk_win_merge_guard',
+          status: 'running',
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+
+      // 1. Windows distinct worktree merge -> commit -> verify(detach) -> merge, preserving preCommitSha
+      calls.length = 0;
+      const mergeOut = await svc.finishTask(winTask!, 'merge', 'feat: guard', 'test');
+      expect(calls.map((c) => `${c.type}:${String(c.payload.action ?? 'verify')}`)).toEqual([
+        'git.worktree.finish:commit',
+        'git.worktree.verify:verify',
+        'git.worktree.finish:merge',
+      ]);
+      expect(calls[1]!.payload.command).toBe(WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD);
+      expect(calls[1]!.payload.safeCommands).toEqual(['node -e']);
+      expect(mergeOut.result.commitSha).toBe('pre1234');
+      expect(mergeOut.result.mergedHead).toBe('mrg5678');
+
+      // 2. Windows distinct worktree discard -> verify(detach) -> discard (no commit)
+      calls.length = 0;
+      await svc.finishTask(winTask!, 'discard', undefined, 'test');
+      expect(calls.map((c) => `${c.type}:${String(c.payload.action ?? 'verify')}`)).toEqual([
+        'git.worktree.verify:verify',
+        'git.worktree.finish:discard',
+      ]);
+
+      // 3. Fail-closed on cc-host < 0.4.30 when pre-detach returns non-zero exit code
+      calls.length = 0;
+      verifyResult = { ok: false, exitCode: 2, output: 'junction remained attached' };
+      await expect(svc.finishTask(winTask!, 'discard', undefined, 'test')).rejects.toThrow(
+        /Refusing to remove Windows worktree on cc-host < 0\.4\.30/,
+      );
+      expect(calls.map((c) => c.type)).toEqual(['git.worktree.verify']);
+      verifyResult = { ok: true, exitCode: 0, output: '' };
+
+      // 4. Skips pre-detach on main_dir even on Windows
+      const [winMainTask] = await server.dbHandle.db
+        .insert(tasksTable)
+        .values({
+          id: 'tsk_win_maindir_guard',
+          projectId: winProjId,
+          hostId: winHostId,
+          title: 'win maindir',
+          description: '',
+          mode: 'main_dir',
+          baseBranch: 'main',
+          branchName: 'main',
+          worktreePath: 'E:\\githome\\cc-agent',
+          status: 'running',
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+      calls.length = 0;
+      await svc.finishTask(winMainTask!, 'discard', undefined, 'test');
+      expect(calls.map((c) => `${c.type}:${String(c.payload.action ?? '')}`)).toEqual([
+        'git.worktree.finish:discard',
+      ]);
+
+      // 5. Skips pre-detach on POSIX macOS worktrees
+      const [macTask] = await server.dbHandle.db
+        .insert(tasksTable)
+        .values({
+          id: 'tsk_mac_merge_guard',
+          projectId: macProjId,
+          hostId: macHostId,
+          title: 'mac merge',
+          description: '',
+          mode: 'worktree',
+          baseBranch: 'main',
+          branchName: 'agent/tsk_mac_merge_guard',
+          worktreePath: '/Users/gordon/githome/.cc-worktrees/cc-agent-tsk_mac_merge_guard',
+          status: 'running',
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+      calls.length = 0;
+      await svc.finishTask(macTask!, 'merge', 'feat: mac', 'test');
+      expect(calls.map((c) => `${c.type}:${String(c.payload.action ?? '')}`)).toEqual([
+        'git.worktree.finish:merge',
+      ]);
     });
   });
 });

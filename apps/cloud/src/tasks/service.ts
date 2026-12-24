@@ -28,6 +28,44 @@ import type { TeamService } from '../teams/routes.js';
 
 export type TaskDispatchedHook = (task: TaskRow, project: ProjectRow) => Promise<void> | void;
 
+/**
+ * Single-line, zero-semicolon, zero-shell-metacharacter Node script accepted by
+ * `cc-host` `VerifyWorktreeCommand` (v0.4.19–v0.4.29) and Windows `cmd /c`.
+ * Detaches untracked `node_modules` and `sharedDirectories` NTFS directory junctions /
+ * symlinks inside a worktree WITHOUT traversing into targets or removing git-tracked
+ * symlinks, preventing `git worktree remove --force` on `cc-host < 0.4.30` from wiping
+ * main-repo `node_modules` or pnpm workspace packages (e.g. `packages/protocol`).
+ * Exits with code 2 if any targeted junction remains attached so callers can fail closed.
+ */
+export const WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD =
+  `node -e "(function(fs,pt,cp,u){return (function w(d,n,inNm){try{return n===0?0:fs.readdirSync(d).forEach(function(f){return f==='.git'?0:(function(p,isNm){try{return (function(s){return s.isSymbolicLink()?(isNm?u(p):(function(){try{return (cp.execFileSync('git',['ls-files','--error-unmatch',p],{stdio:'ignore'}),0)}catch(e){return u(p)}})()):s.isDirectory()?w(p,n-1,isNm):0})(fs.lstatSync(p))}catch(e){return 0}})(pt.join(d,f),inNm?true:f==='node_modules')})}catch(e){return 0}})('.',8,false)})(require('fs'),require('path'),require('child_process'),function(p){try{return require('fs').rmdirSync(p)}catch(e){try{return require('fs').unlinkSync(p)}catch(e2){try{return require('fs').lstatSync(p).isSymbolicLink()?process.exit(2):0}catch(e3){return 0}}}})"`;
+
+export function isHostVersionBelow(current: string | null | undefined, target: string): boolean {
+  const parse = (raw: string | null | undefined): [number, number, number] => {
+    const parts = String(raw ?? '')
+      .trim()
+      .replace(/^v/i, '')
+      .split('.')
+      .slice(0, 3)
+      .map((part) => {
+        const n = Number.parseInt(part, 10);
+        return Number.isFinite(n) && n >= 0 ? n : 0;
+      });
+    return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0];
+  };
+  const a = parse(current);
+  const b = parse(target);
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i]! !== b[i]!) return a[i]! < b[i]!;
+  }
+  return false;
+}
+
+function normalizeComparablePath(p: string): string {
+  const normalized = p.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[a-zA-Z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
+}
+
 export interface CreateTaskInput {
   projectId?: string | null;
   hostId?: string | null;
@@ -724,6 +762,91 @@ export class TaskService {
       wireAction = action.startsWith('commit') ? 'commit' : 'merge';
     }
 
+    let preCommitSha = '';
+    const isRemovingWorktree =
+      wireAction === 'merge' ||
+      wireAction === 'merge_and_push' ||
+      wireAction === 'merge_push_deploy' ||
+      wireAction === 'discard';
+    const isDistinctWorktree =
+      task.mode === 'worktree' &&
+      normalizeComparablePath(effectiveWorktreePath) !== normalizeComparablePath(project.repoPath);
+
+    if (isRemovingWorktree && isDistinctWorktree) {
+      const [hostRow] = await this.db
+        .select({ os: hosts.os, version: hosts.version })
+        .from(hosts)
+        .where(eq(hosts.id, task.hostId))
+        .limit(1);
+      const isWindowsTarget =
+        /^[a-zA-Z]:[\\/]/.test(effectiveWorktreePath) ||
+        /^win/i.test((hostRow?.os ?? '').trim());
+
+      if (isWindowsTarget && this.hub.isHostOnline(task.hostId)) {
+        const needsStrictPreDetach = isHostVersionBelow(hostRow?.version, '0.4.30');
+        const supportsVerify = this.hub.hasHostCapability(task.hostId, 'git.worktree.verify');
+
+        if (!supportsVerify) {
+          if (needsStrictPreDetach) {
+            throw new Error(
+              'Refusing to remove Windows worktree on cc-host < 0.4.30 without git.worktree.verify capability; please upgrade cc-host to >= 0.4.30 first',
+            );
+          }
+        } else {
+          // For merges, commit any dirty candidate edits FIRST while `node_modules` junctions
+          // remain mounted (preserving repos with pre-commit hooks and avoiding aborting mid-detach).
+          if (wireAction !== 'discard') {
+            const preCommitRes = await this.hub.requestHost<Record<string, unknown>>(
+              task.hostId,
+              createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
+                repoPath: project.repoPath,
+                worktreePath: effectiveWorktreePath,
+                branchName: effectiveBranchName,
+                baseBranch: effectiveBaseBranch,
+                action: 'commit',
+                commitMessage,
+              }),
+              60_000,
+            );
+            if (typeof preCommitRes?.commitSha === 'string' && preCommitRes.commitSha.trim()) {
+              preCommitSha = preCommitRes.commitSha.trim();
+            }
+          }
+
+          let detachRes: { ok?: boolean; exitCode?: number; output?: string } | null = null;
+          let detachErr: unknown = null;
+          try {
+            detachRes = await this.hub.requestHost<{
+              ok?: boolean;
+              exitCode?: number;
+              output?: string;
+            }>(
+              task.hostId,
+              createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
+                worktreePath: effectiveWorktreePath,
+                command: WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD,
+                safeCommands: ['node -e'],
+                timeoutSeconds: 25,
+              }),
+              35_000,
+            );
+          } catch (err) {
+            detachErr = err;
+          }
+
+          if (needsStrictPreDetach && (detachErr || !detachRes?.ok || detachRes.exitCode !== 0)) {
+            const detail =
+              detachErr instanceof Error
+                ? detachErr.message
+                : `exitCode=${detachRes?.exitCode ?? 'unknown'} ${String(detachRes?.output ?? '').slice(-200)}`.trim();
+            throw new Error(
+              `Refusing to remove Windows worktree on cc-host < 0.4.30 because NTFS junction pre-detach failed (${detail})`,
+            );
+          }
+        }
+      }
+    }
+
     const res = await this.hub.requestHost<Record<string, unknown>>(
       task.hostId,
       createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
@@ -738,6 +861,10 @@ export class TaskService {
       }),
       effectiveDeployCmd || action === 'merge_push_deploy' ? 320_000 : 60_000,
     );
+
+    if (preCommitSha && (typeof res.commitSha !== 'string' || !res.commitSha.trim())) {
+      res.commitSha = preCommitSha;
+    }
 
     if (downgradedPushDeploy) {
       res.pushed = false;
