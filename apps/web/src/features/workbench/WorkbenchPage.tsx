@@ -126,7 +126,11 @@ import { extractLatestContextUsage } from './composer/ContextUsageRing';
 import { findPrecedingCheckpoint } from './timeline/MessageActions';
 import type { DockedQuestionDescriptor } from './composer/DockedQuestionTray';
 import type { ParallelModelChoice } from './composer/ModelPicker';
-import { resolveQuotaDisplay, selectHostQuotasByHarness } from '../../lib/quotaDisplay';
+import {
+  isOriginalExecutorQuotaRecovered,
+  isTaskOnFallbackExecutor,
+  selectHostQuotasByHarness,
+} from '../../lib/quotaDisplay';
 import type {
   ErrorQuickFallbackOption,
   StructuredQuestionAnswerPayload,
@@ -5853,37 +5857,18 @@ export function WorkbenchPage({
               composerMode === 'task' &&
               activeTask &&
               !activeTask.stagedSwitch &&
-              activeTask.originalHarness &&
-              (activeTask.originalHarness !== activeTask.harness ||
-                (activeTask.originalChannelId ?? null) !== (activeTask.channelId ?? null))
+              isTaskOnFallbackExecutor(activeTask)
             ) {
-              const origH = activeTask.originalHarness;
+              if (!isOriginalExecutorQuotaRecovered(activeTask, quotas)) return null;
+              const origH = activeTask.originalHarness!;
               const origCh = activeTask.originalChannelId ?? null;
-              const hostQuotas = quotas.filter((q) => q.hostId === activeTask.hostId);
-              const matching = origCh
-                ? hostQuotas.filter((q) => q.modelKey === `channel:${origCh}`)
-                : hostQuotas.filter((q) => q.harness === origH && !q.modelKey.startsWith('channel:'));
-              const isRecovered =
-                matching.length > 0 &&
-                matching.every((q) => {
-                  const d = resolveQuotaDisplay(q);
-                  const resetPassed = q.resetAt ? Date.parse(q.resetAt) <= Date.now() : false;
-                  return (
-                    (!d.exhausted &&
-                      !d.warning &&
-                      d.effectiveRemainingPct !== null &&
-                      d.effectiveRemainingPct >= 50) ||
-                    resetPassed
-                  );
-                });
-              if (!isRecovered) return null;
               const rawOrigModel = activeTask.originalModel?.trim() || '';
               const origModelCompatible =
                 !rawOrigModel ||
                 Boolean(origCh) ||
                 !(
                   (origH === 'codex' && /^(gemini-|claude-|deepseek-)/i.test(rawOrigModel)) ||
-                  (origH === 'antigravity' && /^gpt-/i.test(rawOrigModel)) ||
+                  (origH === 'antigravity' && /^gpt-(?!oss)/i.test(rawOrigModel)) ||
                   (origH === 'claude' && /^(gpt-|gemini-)/i.test(rawOrigModel))
                 );
               const safeOrigModel = origModelCompatible ? rawOrigModel : '';

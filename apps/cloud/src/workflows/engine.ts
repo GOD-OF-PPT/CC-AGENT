@@ -2304,19 +2304,25 @@ export class WorkflowEngine {
 
   /**
    * Safe-Point Return (FR-QUO-06): only executes at turn completion (never mid-turn!)
-   * once the original preferred executor's quota recovers to `normal`.
+   * once the original preferred executor's specific quota pool recovers to `normal`.
+   * Supports cross-harness, cross-channel, and same-harness dual-pool failover
+   * (e.g. Droid Standard <-> Core, Antigravity Gemini <-> Claude/GPT), and preserves
+   * `originalHarness`/`originalChannelId`/`originalModel` if `switchExecutor` fails.
    */
   private async maybeSafePointReturn(taskId: string, settledSessionId?: string): Promise<void> {
     if (this.switchingTasks.has(taskId)) return;
     const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-    if (
-      !task ||
-      !task.safeReturnEnabled ||
-      !task.originalHarness ||
-      (task.originalHarness === task.harness &&
-        (task.originalChannelId ?? null) === (task.channelId ?? null)) ||
-      !task.worktreePath
-    ) {
+    if (!task || !task.safeReturnEnabled || !task.originalHarness || !task.worktreePath) {
+      return;
+    }
+    const origCh = task.originalChannelId ?? null;
+    const origModelNorm = (task.originalModel ?? '').trim().toLowerCase();
+    const curModelNorm = (task.model ?? '').trim().toLowerCase();
+    const stillOnFallback =
+      task.originalHarness !== task.harness ||
+      origCh !== (task.channelId ?? null) ||
+      Boolean(origModelNorm && origModelNorm !== curModelNorm);
+    if (!stillOnFallback) {
       return;
     }
 
@@ -2327,26 +2333,86 @@ export class WorkflowEngine {
       }
     }
 
-    const origCh = task.originalChannelId ?? null;
     const allHostQuotas = await this.db
       .select()
       .from(quotaStates)
       .where(eq(quotaStates.hostId, task.hostId));
-    const qRows = origCh
-      ? allHostQuotas.filter((q) => q.modelKey === `channel:${origCh}`)
-      : allHostQuotas.filter(
-          (q) => q.harness === task.originalHarness && !q.modelKey.startsWith('channel:'),
-        );
     const nowMs = Date.now();
-    const hasBlockingRow = qRows.some(
-      (q) =>
-        (q.status === 'exhausted' || q.status === 'warning') &&
-        !(q.resetAt && q.resetAt.getTime() <= nowMs),
-    );
-    const hasRecoveredSignal = qRows.some(
-      (q) => q.status === 'normal' || Boolean(q.resetAt && q.resetAt.getTime() <= nowMs),
-    );
-    const recovered = qRows.length > 0 && hasRecoveredSignal && !hasBlockingRow;
+
+    const evalStandardRows = (rows: Array<typeof quotaStates.$inferSelect>): boolean => {
+      if (rows.length === 0) return false;
+      const hasBlockingRow = rows.some(
+        (q) =>
+          (q.status === 'exhausted' || q.status === 'warning') &&
+          !(q.resetAt && q.resetAt.getTime() <= nowMs),
+      );
+      const hasRecoveredSignal = rows.some(
+        (q) => q.status === 'normal' || Boolean(q.resetAt && q.resetAt.getTime() <= nowMs),
+      );
+      return hasRecoveredSignal && !hasBlockingRow;
+    };
+
+    let recovered = false;
+    if (origCh) {
+      const qRows = allHostQuotas.filter((q) => q.modelKey === `channel:${origCh}`);
+      const factoryRow = qRows.find((q) => {
+        const fp = (q.detailJson as Record<string, unknown> | null | undefined)?.factoryPools as
+          | { standard?: unknown; core?: unknown }
+          | undefined;
+        return Boolean(fp?.standard && fp?.core);
+      });
+      if (factoryRow) {
+        const fp = (factoryRow.detailJson as Record<string, unknown>).factoryPools as {
+          standard: {
+            exhausted?: boolean;
+            warning?: boolean;
+            primaryResetAt?: string | null;
+            resetAt?: string | null;
+          };
+          core: {
+            exhausted?: boolean;
+            warning?: boolean;
+            primaryResetAt?: string | null;
+            resetAt?: string | null;
+          };
+        };
+        const pool = isDroidCoreModel(task.originalModel) ? fp.core : fp.standard;
+        const poolResetIso =
+          pool.primaryResetAt ??
+          pool.resetAt ??
+          (factoryRow.resetAt instanceof Date ? factoryRow.resetAt.toISOString() : null);
+        const poolResetTs = poolResetIso ? Date.parse(poolResetIso) : Number.NaN;
+        const poolResetPassed = Number.isFinite(poolResetTs) && poolResetTs <= nowMs;
+        recovered = !Boolean((pool.exhausted || pool.warning) && !poolResetPassed);
+      } else {
+        recovered = evalStandardRows(qRows);
+      }
+    } else {
+      const harnessRows = allHostQuotas.filter(
+        (q) => q.harness === task.originalHarness && !q.modelKey.startsWith('channel:'),
+      );
+      let qRows = harnessRows;
+      if (task.originalHarness === 'antigravity') {
+        const lowModel = origModelNorm;
+        const targetPool =
+          lowModel.includes('claude') ||
+          lowModel.includes('gpt') ||
+          /^(?:opus|sonnet|haiku|o[134](?:$|-))/.test(lowModel)
+            ? 'claude-gpt-models'
+            : lowModel.includes('gemini') || lowModel.includes('orchestrator')
+              ? 'gemini-models'
+              : '';
+        if (targetPool) {
+          const poolRow = harnessRows.find((q) => q.modelKey === targetPool);
+          if (poolRow) qRows = [poolRow];
+        }
+      } else if (task.originalHarness === 'droid' && origModelNorm) {
+        const targetPool = isDroidCoreModel(task.originalModel) ? 'core-models' : 'standard-models';
+        const poolRow = harnessRows.find((q) => q.modelKey === targetPool);
+        if (poolRow) qRows = [poolRow];
+      }
+      recovered = evalStandardRows(qRows);
+    }
     if (!recovered) return;
 
     this.switchingTasks.add(taskId);
@@ -2370,11 +2436,9 @@ export class WorkflowEngine {
           .limit(1),
       ]);
       const hasPendingWork = activeRuns.length > 0 || pendingQueue.length > 0;
-
-      await this.db
-        .update(tasks)
-        .set({ originalHarness: null, originalChannelId: null, originalModel: null, updatedAt: new Date() })
-        .where(eq(tasks.id, task.id));
+      if (hasPendingWork && !this.hub.isHostOnline(task.hostId)) {
+        return;
+      }
 
       await this.sessionService.switchExecutor(task, this.taskService, {
         targetHarness,
@@ -2388,6 +2452,18 @@ export class WorkflowEngine {
         actor: 'system:safe_return',
       });
 
+      // Clear primary return markers ONLY after switchExecutor succeeds so transient
+      // disconnect/startup/429 failures never wipe the user's original preferred executor.
+      await this.db
+        .update(tasks)
+        .set({
+          originalHarness: null,
+          originalChannelId: null,
+          originalModel: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(tasks.id, task.id));
+
       await recordAudit(this.db, {
         actor: 'system:safe_return',
         action: 'quota.safe_return.executed',
@@ -2395,7 +2471,9 @@ export class WorkflowEngine {
         targetId: task.id,
         detail: {
           fromHarness: task.harness,
+          fromModel: task.model,
           toHarness: targetHarness,
+          toChannelId: targetChannelId,
           toModel: targetModel,
           executionMode: hasPendingWork ? 'resume_interrupted' : 'stage',
         },

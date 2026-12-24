@@ -124,6 +124,9 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
     const finishedWorktreeActions: Array<{ action: string; branchName: string; commitMessage?: string }> = [];
     const verifyCommandsSeen: Array<{ command: string; safeCommands: string[] }> = [];
     let mockVerifyShouldPass = true;
+    let mockDiffError: string | null = null;
+    let mockSessionStartError: string | null = null;
+    let mockFinishDelayMs = 0;
     // Simulated repo AGENTS.md on the host: null = file does not exist yet.
     let mockAgentsMdOnDisk: string | null = null;
 
@@ -261,6 +264,19 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
               ),
             );
           } else if (frame.type === 'git.worktree.diff') {
+            if (mockDiffError) {
+              const errMsg = mockDiffError;
+              ws.send(
+                JSON.stringify(
+                  createWSFrame(
+                    'git.response',
+                    { ok: false, error: errMsg },
+                    { id: frame.id },
+                  ),
+                ),
+              );
+              return;
+            }
             ws.send(
               JSON.stringify(
                 createWSFrame(
@@ -349,21 +365,27 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
           } else if (frame.type === 'git.worktree.finish') {
             const p = (frame.payload ?? {}) as { action: string; branchName: string; commitMessage?: string };
             finishedWorktreeActions.push(p);
-            ws.send(
-              JSON.stringify(
-                createWSFrame(
-                  'git.response',
-                  {
-                    ok: true,
-                    data:
-                      p.action === 'merge'
-                        ? { merged: true, commitSha: 'cafe12345678' }
-                        : { discarded: true },
-                  },
-                  { id: frame.id },
+            const sendFinishResp = () =>
+              ws.send(
+                JSON.stringify(
+                  createWSFrame(
+                    'git.response',
+                    {
+                      ok: true,
+                      data:
+                        p.action === 'merge'
+                          ? { merged: true, commitSha: 'cafe12345678' }
+                          : { discarded: true },
+                    },
+                    { id: frame.id },
+                  ),
                 ),
-              ),
-            );
+              );
+            if (mockFinishDelayMs > 0) {
+              setTimeout(sendFinishResp, mockFinishDelayMs);
+            } else {
+              sendFinishResp();
+            }
           } else if (frame.type === 'git.worktree.read_file') {
             const p = (frame.payload ?? {}) as { relPath?: string };
             if (p.relPath === 'AGENTS.md' && mockAgentsMdOnDisk !== null) {
@@ -473,6 +495,19 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
                 harness: p.harness,
                 model: p.model,
               });
+            }
+            if (frame.type === 'session.start' && mockSessionStartError) {
+              const errMsg = mockSessionStartError;
+              ws.send(
+                JSON.stringify(
+                  createWSFrame(
+                    'session.response',
+                    { ok: false, error: errMsg },
+                    { id: frame.id },
+                  ),
+                ),
+              );
+              return;
             }
             ws.send(
               JSON.stringify(
@@ -1962,6 +1997,94 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
         expect(reloadedSelfOpt.data.projectConfig?.enabled).toBe(true);
       } finally {
         winHostWs?.close();
+      }
+
+      // 9h. Project Optimizer 6-Boundary Guards: transient getDiff error preserves sandbox,
+      //     dispose enforces 4-Gate + single-flight lock, and launch failure cleans leaked worktree.
+      try {
+        await server.dbHandle.executeRaw(
+          `UPDATE quota_states SET status = 'normal', used_percent = 5 WHERE host_id = '${hostId}';`,
+        );
+        mockVerifyShouldPass = true;
+        mockDiffError = 'Host RPC git.worktree.diff timed out after 15000ms';
+        const diffErrRunStart = await apiJson<{
+          run: { id: string; candidateTaskId: string; sessionId: string; branchName: string };
+        }>(`/api/learnings/projects/${secondProjectId}/optimize-run`, { method: 'POST', body: {} });
+        expect(diffErrRunStart.status).toBe(201);
+
+        const bypassMergeRes = await apiJson<{ error?: string }>(
+          `/api/learnings/optimization-runs/${diffErrRunStart.data.run.id}/dispose`,
+          { method: 'POST', body: { action: 'merge' } },
+        );
+        expect(bypassMergeRes.status).toBe(400);
+        expect(bypassMergeRes.data.error).toContain('禁止跳过门禁直接合入');
+
+        const actionsBeforeDiffErr = finishedWorktreeActions.length;
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              hostId,
+              taskId: diffErrRunStart.data.run.candidateTaskId,
+              sessionId: diffErrRunStart.data.run.sessionId,
+              seq: 9951,
+              eventType: 'status',
+              payload: { status: 'idle', turn: 'completed' },
+            }),
+          ),
+        );
+        const afterDiffErr = await waitForOptRunStatus(secondProjectId, diffErrRunStart.data.run.id, [
+          'review_ready', 'clean_noop', 'gate_failed',
+        ]);
+        const heldRun = afterDiffErr.data.runs.find((r) => r.id === diffErrRunStart.data.run.id);
+        expect(heldRun?.status).toBe('review_ready');
+        expect(heldRun?.summary).toContain('获取沙箱 Diff 异常');
+        expect((heldRun?.gateReport?.gate1Diff as { infraError?: boolean } | undefined)?.infraError).toBe(true);
+        expect(
+          finishedWorktreeActions
+            .slice(actionsBeforeDiffErr)
+            .filter((a) => a.branchName === diffErrRunStart.data.run.branchName),
+        ).toHaveLength(0);
+
+        mockDiffError = null;
+        mockFinishDelayMs = 120;
+        const mergeCountBefore = finishedWorktreeActions.filter(
+          (a) => a.action === 'merge' && a.branchName === diffErrRunStart.data.run.branchName,
+        ).length;
+        const [mergeA, mergeB] = await Promise.all([
+          apiJson<{ run?: { status: string }; error?: string }>(
+            `/api/learnings/optimization-runs/${diffErrRunStart.data.run.id}/dispose`,
+            { method: 'POST', body: { action: 'merge' } },
+          ),
+          apiJson<{ run?: { status: string }; error?: string }>(
+            `/api/learnings/optimization-runs/${diffErrRunStart.data.run.id}/dispose`,
+            { method: 'POST', body: { action: 'merge' } },
+          ),
+        ]);
+        mockFinishDelayMs = 0;
+        expect([mergeA.status, mergeB.status].sort((a, b) => a - b)).toEqual([200, 400]);
+        expect(mergeA.status === 400 ? mergeA.data.error : mergeB.data.error).toContain('正在处理中');
+        expect(
+          finishedWorktreeActions.filter(
+            (a) => a.action === 'merge' && a.branchName === diffErrRunStart.data.run.branchName,
+          ).length - mergeCountBefore,
+        ).toBe(1);
+
+        const discardsBeforeLaunchFail = finishedWorktreeActions.filter((a) => a.action === 'discard').length;
+        mockSessionStartError = 'simulated CLI launch crash after worktree creation';
+        const failedLaunch = await apiJson<{ error?: string }>(
+          `/api/learnings/projects/${secondProjectId}/optimize-run`,
+          { method: 'POST', body: {} },
+        );
+        mockSessionStartError = null;
+        expect(failedLaunch.status).toBe(400);
+        expect(failedLaunch.data.error).toContain('simulated CLI launch crash');
+        expect(finishedWorktreeActions.filter((a) => a.action === 'discard').length).toBe(
+          discardsBeforeLaunchFail + 1,
+        );
+      } finally {
+        mockDiffError = null;
+        mockSessionStartError = null;
+        mockFinishDelayMs = 0;
       }
     });
   });
