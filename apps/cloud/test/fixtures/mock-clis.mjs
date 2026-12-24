@@ -648,6 +648,9 @@ function runAcp(harness) {
           }
         }
         sessionId = `${harness}_acp_${crypto.randomBytes(4).toString('hex')}`;
+        if (harness === 'agy' && !selectedModel) {
+          selectedModel = 'gemini-4-carbon-high';
+        }
         send({
           jsonrpc: '2.0',
           id: msg.id,
@@ -656,7 +659,7 @@ function runAcp(harness) {
             ...(harness === 'agy'
               ? {
                   models: {
-                    currentModelId: selectedModel || 'gemini-4-carbon-high',
+                    currentModelId: selectedModel,
                     availableModels: [
                       { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
                       { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },

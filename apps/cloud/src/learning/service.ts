@@ -1038,7 +1038,9 @@ export class LearningAndEvolutionService {
         getAuditDimensions: () => this.getAuditDimensions(),
         buildFoundationBriefMarkdown: () => this.selfOptimization.buildFoundationBriefMarkdown(),
         buildSelfEvolutionDigestMarkdown: (o) =>
-          this.buildSelfEvolutionDigestMarkdown(o?.projectId ?? null, o?.auditCycleIndex),
+          this.buildSelfEvolutionDigestMarkdown(o?.projectId ?? null, o?.auditCycleIndex, {
+            includeFoundationBrief: o?.includeFoundationBrief,
+          }),
         resolveExecutorForProject: (o) =>
           this.resolveDistillationExecutor(o.hostId, o.primary, undefined, {
             fallbackChain: o.fallbackChain as DistillationExecutorSpec[],
@@ -6551,7 +6553,9 @@ export class LearningAndEvolutionService {
   async buildSelfEvolutionDigestMarkdown(
     projectId?: string | null,
     automationRunCount = 0,
+    opts?: { includeFoundationBrief?: boolean },
   ): Promise<string> {
+    const includeFoundationBrief = opts?.includeFoundationBrief !== false;
     const [signals, foundationBrief] = await Promise.all([
       this.inspectLearningSignals({
         projectId,
@@ -6559,7 +6563,9 @@ export class LearningAndEvolutionService {
         limit: 8,
         auditCycleIndex: automationRunCount,
       }),
-      this.selfOptimization.buildFoundationBriefMarkdown().catch(() => ''),
+      includeFoundationBrief
+        ? this.selfOptimization.buildFoundationBriefMarkdown().catch(() => '')
+        : Promise.resolve(''),
     ]);
 
     const totalDims = SELF_EVOLUTION_AUDIT_DIMENSIONS.length;

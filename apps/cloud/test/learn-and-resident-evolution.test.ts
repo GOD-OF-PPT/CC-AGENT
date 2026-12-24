@@ -1718,7 +1718,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       });
       const winHostId = winExchanged.data.hostId;
       let winHostWs: WebSocket | null = null;
-      const winStartedSessions: Array<{ harness?: string; model?: string }> = [];
+      const winStartedSessions: Array<{ harness?: string; model?: string; initialPrompt?: string }> = [];
       try {
         await new Promise<void>((resolve, reject) => {
           const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
@@ -1793,9 +1793,14 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
                 sessionId?: string;
                 harness?: string;
                 model?: string;
+                initialPrompt?: string;
               };
               if (frame.type === 'session.start') {
-                winStartedSessions.push({ harness: p.harness, model: p.model });
+                winStartedSessions.push({
+                  harness: p.harness,
+                  model: p.model,
+                  initialPrompt: p.initialPrompt,
+                });
               }
               ws.send(
                 JSON.stringify(
@@ -1901,15 +1906,27 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
         );
         const failoverRunRes = await apiJson<{
           run: { id: string; hostId: string | null; harness: string; model: string; usedFallback: boolean };
-        }>(`/api/learnings/projects/${projectId}/optimize-run`, { method: 'POST', body: {} });
+        }>(`/api/learnings/projects/${projectId}/optimize-run`, {
+          method: 'POST',
+          body: { auditDimensionSlug: 'tests-and-memory-hygiene' },
+        });
         expect(failoverRunRes.status).toBe(201);
         expect(failoverRunRes.data.run.hostId).toBe(winHostId);
         expect(failoverRunRes.data.run.harness).toBe('antigravity');
         expect(failoverRunRes.data.run.model).toBe('gemini-4-neon');
         expect(failoverRunRes.data.run.usedFallback).toBe(true);
-        expect(winStartedSessions.some((s) => s.harness === 'antigravity' && s.model === 'gemini-4-neon')).toBe(
-          true,
+        const failoverStart = winStartedSessions.find(
+          (s) => s.harness === 'antigravity' && s.model === 'gemini-4-neon',
         );
+        expect(failoverStart).toBeTruthy();
+        // Verify dimension-4 sandbox prompt neutralizes `/learn` in header (preventing slash-command hijack)
+        // and injects System-1 foundation context at most once (zero duplicate block).
+        const failoverPrompt = failoverStart?.initialPrompt ?? '';
+        expect(failoverPrompt).toContain('／learn');
+        expect(failoverPrompt).not.toMatch(/(?:^|[\s(（【「“"'`、])\/learn(?![/.\w])/);
+        expect(
+          failoverPrompt.match(/### 底座驱动上下文（来自 System 1「自进化记忆底座」）/g)?.length ?? 0,
+        ).toBe(1);
 
         // Switch Primary CC-AGENT optimizer directly to Windows DESKTOP-Q6CO5U9 Antigravity
         const switchWinPrimary = await apiJson<{
