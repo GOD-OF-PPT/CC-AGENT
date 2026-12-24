@@ -126,7 +126,26 @@ describe('Authoritative Handoff Skill, Task Goal Persistence & Reasoning Wire Pr
     expect(dyn.markdown).toContain('`review`');
     expect(dyn.markdown).toContain('## Referenced Artifacts');
     expect(dyn.markdown).toContain('.agents/task/ledger.md');
+    expect(dyn.markdown).toContain('`src/auth.ts`');
     expect(dyn.markdown).toContain('https://github.com/org/repo/pull/42');
+    // Compact diff preview caps long lists (> 8 files) while referencing ledger.md
+    const manyFilesHandoff = buildDynamicPortableHandoff({
+      task,
+      fromHarness: 'claude',
+      toHarness: 'codex',
+      ledgerPath: '.agents/task/ledger.md',
+      events: [],
+      priorSessions: [],
+      diffFiles: Array.from({ length: 12 }, (_, idx) => ({
+        path: `src/mod-${idx + 1}.ts`,
+        additions: 5,
+        deletions: 1,
+      })),
+    });
+    expect(manyFilesHandoff.markdown).toContain('`src/mod-1.ts`');
+    expect(manyFilesHandoff.markdown).toContain('`src/mod-8.ts`');
+    expect(manyFilesHandoff.markdown).not.toContain('`src/mod-9.ts`');
+    expect(manyFilesHandoff.markdown).toContain('等 12 项');
     // Secrets and PII must be redacted
     expect(dyn.markdown).not.toContain('SuperSecret99');
     expect(dyn.markdown).not.toContain('mySecretPassword123');

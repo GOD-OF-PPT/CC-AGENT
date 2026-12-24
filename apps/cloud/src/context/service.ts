@@ -666,8 +666,15 @@ export function buildDynamicPortableHandoff(
   const changed = Array.isArray(input.diffFiles) ? input.diffFiles : [];
   if (changed.length > 0) {
     if (hasLedgerRef) {
+      const previewPaths = changed
+        .slice(0, 8)
+        .map((f) => `\`${redactHandoffSensitive(f.path ?? 'unknown')}\``);
+      const previewSuffix =
+        previewPaths.length > 0
+          ? `含 ${previewPaths.join('、')}${changed.length > previewPaths.length ? ` 等 ${changed.length} 项` : ''}；`
+          : '';
       diffSectionLines.push(
-        `- 当前工作区有 ${changed.length} 个未提交变更文件（完整清单见 \`${input.ledgerPath}\` 或执行 \`git status --short\` 核验）。`,
+        `- 当前工作区有 ${changed.length} 个未提交变更文件（${previewSuffix}完整清单见 \`${input.ledgerPath}\` 或执行 \`git status --short\` 核验）。`,
       );
     } else {
       for (const f of changed.slice(0, 40)) {

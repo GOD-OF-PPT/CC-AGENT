@@ -1583,11 +1583,11 @@ function isLegacyGenericThreeTierEfforts(efforts?: readonly string[] | null): bo
   );
 }
 
-export function inferChannelModelEffortLadder(
+function inferChannelModelEffortLadderDetailed(
   modelId: string,
   carrierHarness?: CarrierHarnessKind | null,
   wireProtocol?: ChannelWireProtocol | null,
-): { efforts: string[]; defaultEffort: string } {
+): { efforts: string[]; defaultEffort: string; matchedModel: boolean } {
   const norm = (modelId ?? '').trim().toLowerCase();
   const slashIdx = norm.lastIndexOf('/');
   const short = slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm;
@@ -1597,11 +1597,11 @@ export function inferChannelModelEffortLadder(
       short,
     )
   ) {
-    return { efforts: ['none'], defaultEffort: 'none' };
+    return { efforts: ['none'], defaultEffort: 'none', matchedModel: true };
   }
 
   if (carrierHarness === 'dsh') {
-    return { efforts: ['low', 'high', 'max'], defaultEffort: 'high' };
+    return { efforts: ['low', 'high', 'max'], defaultEffort: 'high', matchedModel: true };
   }
 
   if (/(?:claude-(?:opus|sonnet)-5|claude-5|fable)/.test(short)) {
@@ -1611,13 +1611,13 @@ export function inferChannelModelEffortLadder(
         : carrierHarness === 'codex'
           ? ['low', 'medium', 'high', 'xhigh']
           : ['low', 'medium', 'high', 'max'];
-    return { efforts, defaultEffort: 'high' };
+    return { efforts, defaultEffort: 'high', matchedModel: true };
   }
 
   if (short.includes('haiku')) {
     const efforts =
       carrierHarness === 'droid' ? ['off', 'low', 'medium', 'high'] : ['low', 'medium', 'high'];
-    return { efforts, defaultEffort: 'high' };
+    return { efforts, defaultEffort: 'high', matchedModel: true };
   }
 
   if (/(?:claude-(?:opus|sonnet)-4|claude-4|claude-3[.-]7|(?:^|[-/])(?:opus|sonnet)(?:$|[-.]))/.test(short)) {
@@ -1627,7 +1627,7 @@ export function inferChannelModelEffortLadder(
         : carrierHarness === 'codex'
           ? ['low', 'medium', 'high', 'xhigh']
           : ['low', 'medium', 'high', 'max'];
-    return { efforts, defaultEffort: 'high' };
+    return { efforts, defaultEffort: 'high', matchedModel: true };
   }
 
   if (/(?:gpt-5\.[2-9]|gpt-5-[2-9]|gpt-6|codex)/.test(short)) {
@@ -1637,43 +1637,56 @@ export function inferChannelModelEffortLadder(
         : carrierHarness === 'codex' || wireProtocol === 'openai_responses'
           ? ['none', 'low', 'medium', 'high', 'xhigh']
           : ['low', 'medium', 'high', 'xhigh'];
-    return { efforts, defaultEffort: 'high' };
+    return { efforts, defaultEffort: 'high', matchedModel: true };
   }
 
   if (/(?:gpt-5(?:$|[.-][01]|-mini|-nano|-pro)|(?:^|\/)o[134](?:$|-))/.test(short)) {
     if (/(?:^|-)pro(?:$|-)/.test(short)) {
-      return { efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'high' };
+      return { efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'high', matchedModel: true };
     }
-    return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high' };
+    return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high', matchedModel: true };
   }
 
   if (short.includes('gemini')) {
     if (short.includes('flash-lite') || short.includes('flash_lite')) {
-      return { efforts: ['off', 'low', 'medium', 'high'], defaultEffort: 'high' };
+      return { efforts: ['off', 'low', 'medium', 'high'], defaultEffort: 'high', matchedModel: true };
     }
     if (/(?:neon|carbon|hydrogen|helium|2[.-]5-pro|3(?:\.[01])?-pro)/.test(short)) {
       const efforts =
         carrierHarness === 'droid'
           ? ['low', 'medium', 'high']
           : ['low', 'medium', 'high', 'xhigh'];
-      return { efforts, defaultEffort: 'high' };
+      return { efforts, defaultEffort: 'high', matchedModel: true };
     }
-    return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high' };
+    return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high', matchedModel: true };
   }
 
   if (/(?:deepseek|qwen-?[34]|qwq|glm-(?:4\.[6-9]|5)|kimi-k[2-9]|minimax-m[23])/.test(short)) {
     const alwaysReasoning = /(?:reasoner|-r1(?:$|-)|qwq)/.test(short) || carrierHarness === 'claude';
     const efforts = alwaysReasoning ? ['low', 'medium', 'high'] : ['off', 'low', 'medium', 'high'];
-    return { efforts, defaultEffort: 'high' };
+    return { efforts, defaultEffort: 'high', matchedModel: true };
   }
 
   if (carrierHarness === 'claude') {
-    return { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high' };
+    return { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', matchedModel: false };
   }
   if (carrierHarness === 'codex') {
-    return { efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' };
+    return { efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', matchedModel: false };
   }
-  return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high' };
+  return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high', matchedModel: false };
+}
+
+export function inferChannelModelEffortLadder(
+  modelId: string,
+  carrierHarness?: CarrierHarnessKind | null,
+  wireProtocol?: ChannelWireProtocol | null,
+): { efforts: string[]; defaultEffort: string } {
+  const { efforts, defaultEffort } = inferChannelModelEffortLadderDetailed(
+    modelId,
+    carrierHarness,
+    wireProtocol,
+  );
+  return { efforts, defaultEffort };
 }
 
 function mergeFactorySubscriptionModels(
@@ -1788,10 +1801,15 @@ function normalizeChannelModels(
     const providedEfforts = Array.isArray(item.efforts)
       ? item.efforts.filter((e) => typeof e === 'string' && e.trim())
       : [];
-    const inferred = inferChannelModelEffortLadder(id, carrierHarness, wireProtocol);
+    const inferred = inferChannelModelEffortLadderDetailed(id, carrierHarness, wireProtocol);
+    // Preserve explicit custom-model effort ladders (e.g. `alpha-gpt` configured with `['low','medium','high']`),
+    // while still upgrading legacy 3-tier placeholders for recognized model families (e.g. `gpt-5.4`, `claude-opus-4-6`).
+    const shouldUpgradeLegacyThreeTier =
+      !preserveAuthoritativeEfforts &&
+      inferred.matchedModel &&
+      isLegacyGenericThreeTierEfforts(providedEfforts);
     const efforts =
-      providedEfforts.length > 0 &&
-      (preserveAuthoritativeEfforts || !isLegacyGenericThreeTierEfforts(providedEfforts))
+      providedEfforts.length > 0 && !shouldUpgradeLegacyThreeTier
         ? providedEfforts
         : inferred.efforts;
     const rawDefault = item.defaultEffort?.trim() || '';

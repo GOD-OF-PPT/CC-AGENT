@@ -158,6 +158,7 @@ export interface ProjectOptimizerHostBridge {
   buildSelfEvolutionDigestMarkdown(opts?: {
     projectId?: string | null;
     auditCycleIndex?: number;
+    includeFoundationBrief?: boolean;
   }): Promise<string>;
   resolveExecutorForProject(opts: {
     hostId: string;
@@ -1249,6 +1250,7 @@ export class ProjectSelfOptimizationEngine {
           .buildSelfEvolutionDigestMarkdown({
             projectId: project.id,
             auditCycleIndex: chosenDim.index,
+            includeFoundationBrief: false,
           })
           .catch(() => ''),
       ]);
@@ -1266,8 +1268,10 @@ export class ProjectSelfOptimizationEngine {
       )[0]?.failureBlacklistJson;
       const blacklistEntries = Array.isArray(blacklistRows) ? blacklistRows.slice(-5) : [];
 
+      const safeProjectName = neutralizeEmbeddedSlashCommands(project.name);
+      const safeDimTitle = neutralizeEmbeddedSlashCommands(chosenDim.title);
       const prompt = [
-        `【通用项目自优化隔离沙箱 · ${project.name} · 维度 ${chosenDim.index + 1}/5：${chosenDim.title}】`,
+        `【通用项目自优化隔离沙箱 · ${safeProjectName} · 维度 ${chosenDim.index + 1}/5：${safeDimTitle}】`,
         `当前处于物理隔离的 Git Worktree（分支 \`${branchName}\`），不会干扰主目录开发。`,
         `目标处置策略：${cfg.disposalPolicy === 'auto_merge_low_risk' ? '全绿自动合入主分支（四重组合门禁全绿即自动合入）' : '四重门禁验证通过后生成待确认合入卡片'}。`,
         '',

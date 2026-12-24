@@ -1937,7 +1937,24 @@ describe('ACP v0.4.14 Extended Turn, Prior-Session Teardown, Reconnect Cleanup &
     const startsBeforeSettle = receivedStarts.length;
     sendHostEvent(child1Id, child1SesId, 'status', { status: 'idle', turn: 'completed' });
     sendHostEvent(child2Id, child2SesId, 'status', { status: 'idle', turn: 'completed' });
-    await new Promise((r) => setTimeout(r, 150));
+
+    // Wait deterministically for both serialized subtask-wakeup handlers to coalesce into thread_queue_items
+    let queued: Array<typeof threadQueueItems.$inferSelect> = [];
+    const deadline = Date.now() + 2_500;
+    while (Date.now() < deadline) {
+      queued = await server.dbHandle.db
+        .select()
+        .from(threadQueueItems)
+        .where(and(eq(threadQueueItems.taskId, parentId), eq(threadQueueItems.status, 'queued')));
+      if (
+        queued.length === 1 &&
+        queued[0]!.prompt.includes(child1Id) &&
+        queued[0]!.prompt.includes(child2Id)
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
 
     // Must NOT spawn duplicate parent sessions while parent is running!
     const dupParentStarts = receivedStarts
@@ -1946,10 +1963,6 @@ describe('ACP v0.4.14 Extended Turn, Prior-Session Teardown, Reconnect Cleanup &
     expect(dupParentStarts).toHaveLength(0);
 
     // Must coalesce both [SUBTASK_EVENT] messages into a single queued item!
-    const queued = await server.dbHandle.db
-      .select()
-      .from(threadQueueItems)
-      .where(and(eq(threadQueueItems.taskId, parentId), eq(threadQueueItems.status, 'queued')));
     expect(queued).toHaveLength(1);
     expect(queued[0]!.prompt.startsWith('[SUBTASK_EVENT]')).toBe(true);
     expect(queued[0]!.prompt).toContain(child1Id);
