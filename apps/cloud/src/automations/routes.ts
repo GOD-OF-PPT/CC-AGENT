@@ -15,6 +15,7 @@ import {
   projects,
   sessions,
   tasks,
+  workflows,
 } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import {
@@ -150,21 +151,56 @@ function isOneShotAutomation(
   return trimmed === '@once' || (auto.runAt != null && !trimmed);
 }
 
-function isValidCronExpr(cronExpr: string): boolean {
+const CRON_FIELD_BOUNDS: ReadonlyArray<readonly [number, number]> = [
+  [0, 59], // minute
+  [0, 23], // hour
+  [1, 31], // day of month
+  [1, 12], // month
+  [0, 7], // day of week (0 and 7 = Sunday)
+];
+
+function isValidCronFieldPart(rawPart: string, min: number, max: number): boolean {
+  const p = rawPart.trim();
+  if (!p) return false;
+  if (p === '*') return true;
+  const slashParts = p.split('/');
+  if (slashParts.length > 2) return false;
+  const rangePart = slashParts[0]!;
+  if (!rangePart) return false;
+  if (slashParts.length === 2) {
+    const stepStr = slashParts[1]!;
+    if (!/^[1-9]\d*$/.test(stepStr)) return false;
+    const step = Number(stepStr);
+    if (!Number.isInteger(step) || step <= 0) return false;
+  }
+  if (rangePart === '*') return true;
+  if (rangePart.includes('-')) {
+    const segs = rangePart.split('-');
+    if (segs.length !== 2 || !/^\d+$/.test(segs[0]!) || !/^\d+$/.test(segs[1]!)) return false;
+    const lo = Number(segs[0]);
+    const hi = Number(segs[1]);
+    return Number.isInteger(lo) && Number.isInteger(hi) && lo >= min && hi <= max && lo <= hi;
+  }
+  if (!/^\d+$/.test(rangePart)) return false;
+  const exact = Number(rangePart);
+  return Number.isInteger(exact) && exact >= min && exact <= max;
+}
+
+export function isValidFiveFieldCronExpr(cronExpr: string): boolean {
   const trimmed = cronExpr.trim();
-  if (trimmed === '@once') return true;
+  if (!trimmed || trimmed === '@once') return false;
   const parts = trimmed.split(/\s+/);
   if (parts.length !== 5) return false;
-  return parts.every((field) =>
-    field
-      .split(',')
-      .every((part) => {
-        const p = part.trim();
-        if (!p) return false;
-        if (p === '*') return true;
-        return /^(?:\*|\d+(?:-\d+)?)(?:\/[1-9]\d*)?$/.test(p);
-      }),
-  );
+  return parts.every((field, idx) => {
+    const [min, max] = CRON_FIELD_BOUNDS[idx]!;
+    return field.split(',').every((part) => isValidCronFieldPart(part, min, max));
+  });
+}
+
+export function isValidCronExpr(cronExpr: string): boolean {
+  const trimmed = cronExpr.trim();
+  if (trimmed === '@once') return true;
+  return isValidFiveFieldCronExpr(trimmed);
 }
 
 const COUNTED_EXECUTION_STATUSES = new Set([
@@ -299,6 +335,7 @@ const patchAutomationSchema = z.object({
   cronExpr: z.string().min(5).max(80).optional(),
   timezone: z.string().max(60).optional(),
   mode: z.enum(AUTOMATION_MODES).optional(),
+  workflowId: z.string().max(120).nullable().optional(),
   targetTaskId: z.string().max(120).nullable().optional(),
   runAt: z.string().datetime().nullable().optional(),
   maxRuns: z.number().int().min(1).nullable().optional(),
@@ -509,8 +546,8 @@ export class AutomationScheduler {
       }
       if (opts.cronExpr !== undefined && opts.cronExpr.trim()) {
         const trimmedCron = opts.cronExpr.trim();
-        if (trimmedCron.split(/\s+/).length !== 5) {
-          throw new Error('cronExpr must be a standard 5-field cron expression');
+        if (!isValidFiveFieldCronExpr(trimmedCron)) {
+          throw new Error('cronExpr must be a valid 5-field cron expression');
         }
         updates.cronExpr = trimmedCron;
       }
@@ -522,8 +559,8 @@ export class AutomationScheduler {
       }
     } else if (opts.enabled) {
       const cronExpr = opts.cronExpr?.trim() || '*/3 * * * *';
-      if (cronExpr.split(/\s+/).length !== 5) {
-        throw new Error('cronExpr must be a standard 5-field cron expression');
+      if (!isValidFiveFieldCronExpr(cronExpr)) {
+        throw new Error('cronExpr must be a valid 5-field cron expression');
       }
       const id = `auto_wd_${taskId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
       await this.db.insert(automations).values({
@@ -572,6 +609,20 @@ export class AutomationScheduler {
     return { ok: true, taskId, watchdogEnabled: opts.enabled, automationId: watchdogAutoId };
   }
 
+  async ensureWorkflowExists(workflowId: string): Promise<void> {
+    if (typeof this.workflowEngine?.seedBuiltins === 'function') {
+      await this.workflowEngine.seedBuiltins();
+    }
+    const [wf] = await this.db
+      .select({ id: workflows.id })
+      .from(workflows)
+      .where(eq(workflows.id, workflowId))
+      .limit(1);
+    if (!wf) {
+      throw new Error('Workflow not found');
+    }
+  }
+
   async createSchedule(input: CreateScheduleInput): Promise<typeof automations.$inferSelect> {
     const mode: AutomationMode = input.mode ?? 'task';
     const targetTaskId = input.targetTaskId?.trim() || null;
@@ -617,8 +668,8 @@ export class AutomationScheduler {
     if (!effectiveCronExpr) {
       throw new Error('Either cronExpr (5-field) or delaySeconds/runAt is required');
     }
-    if (effectiveCronExpr !== '@once' && effectiveCronExpr.split(/\s+/).length !== 5) {
-      throw new Error('cronExpr must be a standard 5-field cron expression or @once');
+    if (!isValidCronExpr(effectiveCronExpr)) {
+      throw new Error('cronExpr must be a valid 5-field cron expression or @once');
     }
     if (effectiveCronExpr === '@once' && !effectiveRunAt) {
       throw new Error('One-shot schedule (@once) requires delaySeconds or runAt');
@@ -638,6 +689,14 @@ export class AutomationScheduler {
     let model = input.model ?? 'gpt-6.2-sol';
     let effort = input.effort ?? 'high';
     let resolvedTargetTaskId: string | null = null;
+    const resolvedWorkflowId = input.workflowId?.trim() || null;
+
+    if (mode === 'workflow') {
+      if (!resolvedWorkflowId) {
+        throw new Error('workflowId is required for workflow mode');
+      }
+      await this.ensureWorkflowExists(resolvedWorkflowId);
+    }
 
     if (mode === 'wake_task' || mode === 'watchdog_task') {
       if (!targetTaskId) {
@@ -690,7 +749,7 @@ export class AutomationScheduler {
       cronExpr: effectiveCronExpr,
       timezone: input.timezone?.trim() || 'Asia/Shanghai',
       mode,
-      workflowId: input.workflowId ?? null,
+      workflowId: mode === 'workflow' ? resolvedWorkflowId : (resolvedWorkflowId ?? null),
       targetTaskId: resolvedTargetTaskId,
       prompt: input.prompt ?? '',
       harness,
@@ -1532,17 +1591,27 @@ export class AutomationScheduler {
       let note = hostOnline ? 'Dispatched immediately' : 'Queued offline pending host reconnect';
 
       try {
-        if (auto.mode === 'workflow' && auto.workflowId && hostOnline) {
+        if (auto.mode === 'workflow') {
+          const wfId = auto.workflowId?.trim() || '';
+          if (!wfId) {
+            throw new Error('Missing workflowId for workflow automation');
+          }
           const wfRun = await this.workflowEngine.startWorkflowRun({
-            workflowId: auto.workflowId,
+            workflowId: wfId,
             projectId: auto.projectId,
             title: `[定时] ${auto.name}`,
             description: auto.prompt || auto.name,
+            allowOfflineQueue: auto.offlinePolicy === 'queue',
             actor,
             ip,
             userAgent,
           });
           taskId = wfRun.taskId;
+          status = wfRun.status === 'queued' && !hostOnline ? 'queued_offline' : 'dispatched';
+          note =
+            status === 'queued_offline'
+              ? 'Queued workflow offline pending host reconnect'
+              : 'Dispatched workflow immediately';
         } else {
           const task = await this.taskService.createTask({
             projectId: auto.projectId,
@@ -1638,33 +1707,74 @@ export function createAutomationRoutes(db: AppDb, scheduler: AutomationScheduler
     const [existing] = await db.select().from(automations).where(eq(automations.id, id)).limit(1);
     if (!existing) return c.json({ error: 'Automation not found' }, 404);
 
-    if (parsed.data.cronExpr !== undefined && !isValidCronExpr(parsed.data.cronExpr)) {
-      return c.json({ error: 'cronExpr must be a valid 5-field cron expression or @once' }, 400);
+    const nextMode = parsed.data.mode ?? existing.mode;
+    if (parsed.data.cronExpr !== undefined) {
+      if (nextMode === 'watchdog_task' && !isValidFiveFieldCronExpr(parsed.data.cronExpr)) {
+        return c.json({ error: 'watchdog_task cronExpr must be a valid 5-field cron expression' }, 400);
+      }
+      if (!isValidCronExpr(parsed.data.cronExpr)) {
+        return c.json({ error: 'cronExpr must be a valid 5-field cron expression or @once' }, 400);
+      }
+    }
+
+    const nextCron = (parsed.data.cronExpr ?? existing.cronExpr).trim();
+    const nextEnabled = parsed.data.enabled ?? existing.enabled;
+    const nextRunAt =
+      parsed.data.runAt !== undefined
+        ? parsed.data.runAt
+          ? new Date(parsed.data.runAt)
+          : null
+        : existing.runAt;
+    if (nextCron === '@once' && nextEnabled && nextRunAt == null) {
+      return c.json(
+        { error: 'One-shot schedule (@once) requires a valid runAt timestamp when enabled' },
+        400,
+      );
+    }
+
+    const nextWorkflowId =
+      (parsed.data.workflowId !== undefined ? parsed.data.workflowId : existing.workflowId)?.trim() ||
+      null;
+    if (nextMode === 'workflow') {
+      if (!nextWorkflowId) {
+        return c.json({ error: 'workflowId is required for workflow mode' }, 400);
+      }
+      try {
+        await scheduler.ensureWorkflowExists(nextWorkflowId);
+      } catch (err) {
+        return c.json({ error: (err as Error).message }, 404);
+      }
     }
 
     if (
       parsed.data.enabled !== undefined &&
-      (parsed.data.mode ?? existing.mode) === 'watchdog_task' &&
+      nextMode === 'watchdog_task' &&
       (parsed.data.targetTaskId ?? existing.targetTaskId)
     ) {
       const targetId = (parsed.data.targetTaskId ?? existing.targetTaskId)!;
-      await scheduler.syncTaskWatchdog(targetId, {
-        enabled: parsed.data.enabled,
-        prompt: parsed.data.prompt,
-        cronExpr: parsed.data.cronExpr,
-        reviveIfStopped: false,
-        actor: auth.user.username,
-        ip: getClientIp(c),
-        userAgent: c.req.header('user-agent'),
-      });
+      try {
+        await scheduler.syncTaskWatchdog(targetId, {
+          enabled: parsed.data.enabled,
+          prompt: parsed.data.prompt,
+          cronExpr: parsed.data.cronExpr,
+          reviveIfStopped: false,
+          actor: auth.user.username,
+          ip: getClientIp(c),
+          userAgent: c.req.header('user-agent'),
+        });
+      } catch (err) {
+        const msg = (err as Error).message;
+        return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+      }
       return c.json({ ok: true, id });
     }
 
     const updates: Partial<typeof automations.$inferInsert> = {
       ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
-      ...(parsed.data.cronExpr !== undefined ? { cronExpr: parsed.data.cronExpr } : {}),
+      ...(parsed.data.cronExpr !== undefined ? { cronExpr: parsed.data.cronExpr.trim() } : {}),
       ...(parsed.data.timezone !== undefined ? { timezone: parsed.data.timezone } : {}),
       ...(parsed.data.mode !== undefined ? { mode: parsed.data.mode } : {}),
+      ...(parsed.data.workflowId !== undefined ? { workflowId: nextWorkflowId } : {}),
       ...(parsed.data.targetTaskId !== undefined ? { targetTaskId: parsed.data.targetTaskId } : {}),
       ...(parsed.data.runAt !== undefined ? { runAt: parsed.data.runAt ? new Date(parsed.data.runAt) : null } : {}),
       ...(parsed.data.maxRuns !== undefined ? { maxRuns: parsed.data.maxRuns } : {}),

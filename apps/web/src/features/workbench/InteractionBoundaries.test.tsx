@@ -2,6 +2,7 @@
 import { act, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DharmaWoodenFishWidget } from '../../components/dharma/DharmaWoodenFishWidget';
 import { MermaidBlock } from '../../components/ui/MermaidBlock';
 import { inferToastTone, ToastHost, type ToastItem } from '../../components/ui/ToastHost';
 import { ApiError, tasksApi, type QuotaStateItem, type TaskItem } from '../../lib/api';
@@ -10,9 +11,14 @@ import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
 import { useModalFocus } from '../../lib/useModalFocus';
 import { ApprovalCard, ApprovalSheet, type ApprovalItem } from '../approvals/ApprovalSheet';
+import {
+  formatAutomationRunStatus,
+  isValidFiveFieldCron,
+} from '../automations/AutomationsUsagePage';
 import { KanbanBoardPage } from '../board/KanbanBoardPage';
 import { PlanApprovalPage } from '../plans/PlanApprovalPage';
 import { TaskTimelinePage } from '../timeline/TaskTimelinePage';
+import { RightInspectorDock } from './RightInspectorDock';
 import { parseLeadingShellCommand } from './composer/composerTriggers';
 import { extractContextUsage } from './composer/ContextUsageRing';
 import { QuestionCard } from './timeline/StructuredCards';
@@ -547,5 +553,229 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     expect(document.activeElement).toBe(trigger);
 
     act(() => root.unmount());
+  });
+
+  it('WS5: AutomationsUsagePage validates 5-field cron ranges/steps identically to Cloud and localizes all automation run statuses', () => {
+    expect(isValidFiveFieldCron('0 9 * * *')).toBe(true);
+    expect(isValidFiveFieldCron('*/15 9-18 1,15 1-12 0-7')).toBe(true);
+    expect(isValidFiveFieldCron('5/15 * * * 7')).toBe(true);
+    expect(isValidFiveFieldCron('@once')).toBe(false);
+    expect(isValidFiveFieldCron('60 * * * *')).toBe(false);
+    expect(isValidFiveFieldCron('0 24 * * *')).toBe(false);
+    expect(isValidFiveFieldCron('0 9 32 * *')).toBe(false);
+    expect(isValidFiveFieldCron('0 9 * 13 *')).toBe(false);
+    expect(isValidFiveFieldCron('0 9 * * 8')).toBe(false);
+    expect(isValidFiveFieldCron('30-10 * * * *')).toBe(false);
+    expect(isValidFiveFieldCron('*/0 * * * *')).toBe(false);
+
+    const backendStatuses = [
+      'dispatched',
+      'revived',
+      'woken',
+      'completed_target',
+      'healthy_running',
+      'healthy_waiting_subtasks',
+      'skipped_busy',
+      'queued_offline',
+      'skipped_offline',
+      'skipped_backoff',
+      'skipped_waiting_human',
+      'skipped_user_interrupted',
+      'skipped_terminal',
+      'skipped_missing_target',
+      'failed',
+    ];
+    for (const st of backendStatuses) {
+      const label = formatAutomationRunStatus(st);
+      expect(label.startsWith('状态：')).toBe(false);
+    }
+  });
+
+  it('WS5: RightInspectorDock isolates child Git menu & busy Rewind confirm Escape in capture phase without dismissing parent mobile drawer', async () => {
+    const sampleCheckpoint = {
+      id: 'ck_1',
+      taskId: 'task_1',
+      sessionId: 'ses_1',
+      turnSeq: 1,
+      refName: 'refs/cc-agent/checkpoints/1',
+      baseCommit: 'abc1234',
+      label: '首轮快照',
+      authoredFiles: ['src/index.ts'],
+      additions: 4,
+      deletions: 1,
+      status: 'captured',
+      createdAt: NOW_ISO,
+    };
+    vi.spyOn(tasksApi, 'diff').mockResolvedValue({ files: [], totalAdditions: 0, totalDeletions: 0 });
+    vi.spyOn(tasksApi, 'listCheckpoints').mockResolvedValue({ items: [sampleCheckpoint] });
+    let resolveRewind!: () => void;
+    vi.spyOn(tasksApi, 'rewind').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRewind = () =>
+            resolve({
+              ok: true,
+              restoredFiles: false,
+              checkpointId: 'ck_1',
+              turnSeq: 1,
+              commitSha: 'abc1234',
+            } as unknown as Awaited<ReturnType<typeof tasksApi.rewind>>);
+        }),
+    );
+
+    const parentDrawerDismissSpy = vi.fn();
+    const onParentBubbleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
+        parentDrawerDismissSpy();
+      }
+    };
+    window.addEventListener('keydown', onParentBubbleEscape);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(
+          <RightInspectorDock
+            activeTab="diff"
+            onTabChange={vi.fn()}
+            onCollapse={vi.fn()}
+            checkpoints={[sampleCheckpoint]}
+            target={{
+              kind: 'task',
+              task: makeTask({ status: 'review', mode: 'worktree' }),
+              detail: null,
+              project: {
+                id: 'p1',
+                hostId: 'h1',
+                name: 'cc-agent',
+                repoPath: '/repo',
+                defaultBranch: 'main',
+                safeCommands: [],
+                createdAt: NOW_ISO,
+              },
+            }}
+            hosts={[]}
+            selectedHostId="h1"
+            tasks={[]}
+            ws={null}
+            theme="dark"
+            onSelectHost={vi.fn()}
+            onRefreshDetail={async () => {}}
+            onOpenFullDiff={vi.fn()}
+            onSelectTask={vi.fn()}
+          />,
+        );
+        await Promise.resolve();
+      });
+
+      const gitBtn = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-haspopup') === 'menu' && b.textContent?.includes('Git'),
+      ) as HTMLButtonElement;
+      expect(gitBtn).toBeTruthy();
+      act(() => {
+        gitBtn.focus();
+        gitBtn.click();
+      });
+      expect(container.querySelector('.v3-diff-git-popover')).toBeTruthy();
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(container.querySelector('.v3-diff-git-popover')).toBeNull();
+      expect(parentDrawerDismissSpy).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(gitBtn);
+
+      act(() => {
+        gitBtn.click();
+      });
+      const openRewindItem = Array.from(container.querySelectorAll('.v3-diff-git-popover button')).find((b) =>
+        b.textContent?.includes('检查点与回退'),
+      ) as HTMLButtonElement;
+      act(() => {
+        openRewindItem.click();
+      });
+      const armRewindBtn = container.querySelector('.v3-rewind-trigger-btn') as HTMLButtonElement;
+      act(() => {
+        armRewindBtn.click();
+      });
+      expect(container.querySelector('.v3-rewind-confirm')).toBeTruthy();
+
+      const confirmDangerBtn = Array.from(container.querySelectorAll('.v3-rewind-confirm button')).find(
+        (b) => b.className.includes('danger') || b.textContent?.includes('回退'),
+      ) as HTMLButtonElement;
+      act(() => {
+        confirmDangerBtn.click();
+      });
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(container.querySelector('.v3-rewind-confirm')).toBeTruthy();
+      expect(parentDrawerDismissSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveRewind();
+        await Promise.resolve();
+      });
+    } finally {
+      window.removeEventListener('keydown', onParentBubbleEscape);
+      act(() => root.unmount());
+    }
+  });
+
+  it('WS5: DharmaWoodenFishWidget Sutra Scroll Reader captures Escape without leaking to parent window handlers, guards IME composition, and restores trigger focus', () => {
+    vi.useFakeTimers();
+    localStorage.clear();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const parentEscapeSpy = vi.fn();
+    const onParentKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
+        parentEscapeSpy();
+      }
+    };
+    window.addEventListener('keydown', onParentKey);
+
+    try {
+      act(() => {
+        root.render(<DharmaWoodenFishWidget variant="dunhuang" beatIntervalMs={3200} />);
+      });
+
+      const sealBtn = container.querySelector('[data-testid="dharma-chapter-seal"]') as HTMLButtonElement;
+      act(() => {
+        sealBtn.focus();
+        sealBtn.click();
+      });
+      expect(container.querySelector('[data-testid="dharma-sutra-popover"]')).toBeTruthy();
+
+      const ch1Btn = container.querySelector('.dharma-sp-ch-btn') as HTMLButtonElement;
+      act(() => {
+        ch1Btn.focus();
+      });
+      expect(document.activeElement).toBe(ch1Btn);
+
+      act(() => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing: true }),
+        );
+      });
+      expect(container.querySelector('[data-testid="dharma-sutra-popover"]')).toBeTruthy();
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(container.querySelector('[data-testid="dharma-sutra-popover"]')).toBeNull();
+      expect(parentEscapeSpy).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(sealBtn);
+    } finally {
+      window.removeEventListener('keydown', onParentKey);
+      act(() => root.unmount());
+      localStorage.clear();
+      vi.useRealTimers();
+    }
   });
 });

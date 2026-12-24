@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -449,6 +450,63 @@ var defaultSafeVerifyPrefixes = []string{
 	"git log",
 }
 
+// detachWorktreeReparsePoints unlinks every symlink and Windows NTFS directory junction
+// inside root WITHOUT recursing into any reparse-point target.
+//
+// Git for Windows `git worktree remove --force` treats NTFS Directory Junctions
+// (`mklink /J`, `IO_REPARSE_TAG_MOUNT_POINT`) as ordinary directories during
+// `remove_subtree`, recursing through `<wt>/node_modules` (and mirrored workspace
+// junctions) and deleting files inside the main repository's shared directories.
+// Unlinking reparse points first removes only the link itself and leaves main-repo
+// shared directories completely intact.
+func detachWorktreeReparsePoints(root string) error {
+	cleanRoot := filepath.Clean(strings.TrimSpace(root))
+	if cleanRoot == "" || cleanRoot == "." {
+		return nil
+	}
+	info, err := os.Lstat(cleanRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+		return os.Remove(cleanRoot)
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	entries, err := os.ReadDir(cleanRoot)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == ".git" {
+			continue
+		}
+		full := filepath.Join(cleanRoot, name)
+		linfo, lerr := os.Lstat(full)
+		if lerr != nil {
+			continue
+		}
+		if linfo.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			if rerr := os.Remove(full); rerr != nil && runtime.GOOS == "windows" {
+				_ = os.Chmod(full, 0o755)
+				if rerr2 := os.Remove(full); rerr2 != nil {
+					_ = exec.Command("cmd", "/c", "rmdir", full).Run()
+				}
+			}
+			continue
+		}
+		if linfo.IsDir() {
+			_ = detachWorktreeReparsePoints(full)
+		}
+	}
+	return nil
+}
+
 // FinishWorktree executes commit, merge-to-base, or discard+cleanup (FR-GIT-06).
 func FinishWorktree(repoPath, worktreePath, branchName, baseBranch, action, commitMessage string) (map[string]any, error) {
 	return FinishWorktreeWithOptions(FinishWorktreeOptions{
@@ -649,6 +707,7 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 				_, _ = runGit(absRepo, "merge", "--abort")
 				return nil, err
 			}
+			_ = detachWorktreeReparsePoints(absWT)
 			_, _ = runGit(absRepo, "worktree", "remove", "--force", absWT)
 			if opts.BranchName != "" && opts.BranchName != opts.BaseBranch {
 				_, _ = runGit(absRepo, "branch", "-d", opts.BranchName)
@@ -673,6 +732,7 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 			_, _ = runGit(absWT, "checkout", "--", ".")
 			_, _ = runGit(absWT, "clean", "-fd")
 		} else {
+			_ = detachWorktreeReparsePoints(absWT)
 			if _, err := runGit(absRepo, "worktree", "remove", "--force", absWT); err != nil {
 				_ = os.RemoveAll(absWT)
 				_, _ = runGit(absRepo, "worktree", "prune")
