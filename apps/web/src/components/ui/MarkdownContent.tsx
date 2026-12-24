@@ -507,7 +507,7 @@ function renderInline(
                 title={`点击在右侧文件预览中打开 ${fileCandidate.path}${fileCandidate.line ? ` 第 ${fileCandidate.line} 行` : ''}`}
                 onClick={() => onOpenFilePath(fileCandidate.path, fileCandidate.line)}
               >
-                {isImgFile ? <ImageIcon size={12} /> : <FileCodeIcon size={12} />}
+                {isImgFile && <ImageIcon size={12} />}
                 <span>{inner}</span>
               </button>,
             );
@@ -592,7 +592,7 @@ function renderInline(
                 title={`点击在右侧预览：${fullPath}${openLine ? ` (第 ${openLine} 行)` : ''}`}
                 onClick={() => onOpenFilePath(openPath, openLine)}
               >
-                {isImgFile ? <ImageIcon size={12} /> : <FileCodeIcon size={12} />}
+                {isImgFile && <ImageIcon size={12} />}
                 <span>{display}</span>
               </button>,
             );

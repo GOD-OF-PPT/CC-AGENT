@@ -31,9 +31,17 @@ function normalizeTodoStatus(raw: unknown): string {
 }
 
 function parseTodosArray(raw: unknown): ToolTodoItem[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
+  let candidate: unknown = raw;
+  if (typeof candidate === 'string' && candidate.trim().startsWith('[')) {
+    try {
+      candidate = JSON.parse(candidate.trim());
+    } catch {
+      return undefined;
+    }
+  }
+  if (!Array.isArray(candidate)) return undefined;
   const items: ToolTodoItem[] = [];
-  for (const entry of raw) {
+  for (const entry of candidate) {
     if (!entry || typeof entry !== 'object') continue;
     const obj = entry as Record<string, unknown>;
     const content = String(obj.content ?? obj.step ?? obj.text ?? obj.title ?? '').trim();
@@ -587,13 +595,46 @@ function extractLegacyEditDiffStats(
   inp: Record<string, unknown>,
 ): { additions?: number; deletions?: number } {
   const lower = toolName.toLowerCase();
-  if (lower === 'edit' || lower === 'str_replace' || lower === 'replace_file_content') {
-    const oldStr = typeof inp.old_string === 'string' ? inp.old_string : '';
-    const newStr = typeof inp.new_string === 'string' ? inp.new_string : '';
+  if (
+    lower === 'edit' ||
+    lower === 'str_replace' ||
+    lower === 'replace_file_content' ||
+    lower === 'edit_file'
+  ) {
+    const editsArr = inp.Edits ?? inp.edits;
+    if (Array.isArray(editsArr) && editsArr.length > 0) {
+      let add = 0;
+      let del = 0;
+      for (const ed of editsArr) {
+        if (!ed || typeof ed !== 'object') continue;
+        const e = ed as Record<string, unknown>;
+        const rep = typeof e.Replacement === 'string' ? e.Replacement : typeof e.new_string === 'string' ? e.new_string : '';
+        const tgt = typeof e.Target === 'string' ? e.Target : typeof e.old_string === 'string' ? e.old_string : '';
+        if (rep) add += countNonEmptyLines(rep);
+        if (tgt) del += countNonEmptyLines(tgt);
+      }
+      if (add > 0 || del > 0) return { additions: add, deletions: del };
+    }
+    const oldStr =
+      typeof inp.old_string === 'string'
+        ? inp.old_string
+        : typeof inp.Target === 'string'
+          ? inp.Target
+          : typeof inp.TargetContent === 'string'
+            ? inp.TargetContent
+            : '';
+    const newStr =
+      typeof inp.new_string === 'string'
+        ? inp.new_string
+        : typeof inp.Replacement === 'string'
+          ? inp.Replacement
+          : typeof inp.ReplacementContent === 'string'
+            ? inp.ReplacementContent
+            : '';
     if (oldStr || newStr) {
       return {
-        additions: countNonEmptyLines(newStr),
-        deletions: countNonEmptyLines(oldStr),
+        additions: newStr ? countNonEmptyLines(newStr) : 0,
+        deletions: oldStr ? countNonEmptyLines(oldStr) : 0,
       };
     }
   }
@@ -608,8 +649,15 @@ function extractLegacyEditDiffStats(
     }
     if (add > 0 || del > 0) return { additions: add, deletions: del };
   }
-  if (lower === 'write' || lower === 'write_to_file') {
-    const content = typeof inp.content === 'string' ? inp.content : '';
+  if (lower === 'write' || lower === 'write_to_file' || lower === 'write_file') {
+    const content =
+      typeof inp.content === 'string'
+        ? inp.content
+        : typeof inp.Content === 'string'
+          ? inp.Content
+          : typeof inp.CodeContent === 'string'
+            ? inp.CodeContent
+            : '';
     if (content) return { additions: countNonEmptyLines(content), deletions: 0 };
   }
   return {};
@@ -653,11 +701,13 @@ export function extractStructuredTool(
     deletions = legacyStats.deletions;
   }
 
-  // 1. Todo list (`TodoWrite`, Codex `update_plan` / `turn/plan/updated`)
+  // 1. Todo list (`TodoWrite`, Codex `update_plan` / `turn/plan/updated`, Antigravity `update_steps`)
   const todos =
     parseTodosArray(norm?.todos) ??
     parseTodosArray(raw.todos) ??
+    parseTodosArray(raw.steps) ??
     parseTodosArray(rawInput.todos) ??
+    parseTodosArray(rawInput.steps) ??
     parseTodosArray(rawInput.plan) ??
     parseTodosArray(raw.plan);
 
@@ -695,13 +745,16 @@ export function extractStructuredTool(
     };
   }
 
-  // 3. Proposed Plan (`ExitPlanMode` / `planMarkdown`)
+  // 3. Proposed Plan (`ExitPlanMode` / `exit_plan_mode` / `planMarkdown`)
   const planMarkdownRaw =
     typeof norm?.planMarkdown === 'string' && norm.planMarkdown.trim()
       ? norm.planMarkdown.trim()
       : typeof raw.planMarkdown === 'string' && raw.planMarkdown.trim()
         ? raw.planMarkdown.trim()
-        : (toolLower === 'exitplanmode' || toolLower === 'proposedplan' || toolLower === 'submit_plan') &&
+        : (toolLower === 'exitplanmode' ||
+              toolLower === 'exit_plan_mode' ||
+              toolLower === 'proposedplan' ||
+              toolLower === 'submit_plan') &&
             typeof rawInput.plan === 'string' &&
             rawInput.plan.trim()
           ? rawInput.plan.trim()

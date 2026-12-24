@@ -460,15 +460,14 @@
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-file-chip {
-  background: var(--bluewash);
-  border-color: var(--blueborder);
-  color: var(--harness-co-fg);
+  background: color-mix(in srgb, var(--ink) 6.5%, transparent);
+  border: 0;
+  color: var(--ink);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-file-chip:hover {
-  background: var(--active);
-  border-color: var(--blue);
-  color: var(--ink);
+  background: var(--bluewash);
+  color: var(--harness-co-fg);
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-history-bar.is-done::before,

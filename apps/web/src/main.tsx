@@ -8,7 +8,7 @@ import { ErrorBoundary } from './components/ui/ErrorBoundary';
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   window.addEventListener('load', () => {
     navigator.serviceWorker
-      .register('/sw.js?v=4', { updateViaCache: 'none' })
+      .register('/sw.js?v=5', { updateViaCache: 'none' })
       .then((reg) => {
         void reg.update().catch(() => {});
         let lastCheckMs = Date.now();

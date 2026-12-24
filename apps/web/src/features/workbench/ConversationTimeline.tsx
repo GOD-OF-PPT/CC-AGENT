@@ -592,15 +592,38 @@ export function buildTimelineBlocks(params: {
           }
         }
         const nextIdx = raw.length;
+        const normalizedMeta = m.toolMeta
+          ? (() => {
+              const lowName = (m.toolMeta.toolName || '')
+                .trim()
+                .toLowerCase()
+                .replace(/^default_api:/, '');
+              if (lowName === 'update_focus' && m.toolMeta.category !== 'phase') {
+                return { ...m.toolMeta, category: 'phase' };
+              }
+              if (lowName === 'schedule' && m.toolMeta.category !== 'wait') {
+                return {
+                  ...m.toolMeta,
+                  category: 'wait',
+                  summary:
+                    m.toolMeta.summary && m.toolMeta.summary.toLowerCase() !== 'schedule'
+                      ? m.toolMeta.summary
+                      : '已设置定时唤醒',
+                };
+              }
+              return m.toolMeta;
+            })()
+          : undefined;
         raw.push({
           type: 'tool_raw',
           item: {
             id: `${prefix}-t-${stableKey}`,
             kind: 'tool',
-            text: m.toolMeta?.summary || m.text || '工具执行',
+            text: normalizedMeta?.summary || m.text || '工具执行',
             timestamp: m.timestamp,
-            toolMeta: m.toolMeta,
-            isError: Boolean(m.toolMeta?.isError),
+            endTimestamp: m.endTimestamp ?? m.timestamp,
+            toolMeta: normalizedMeta,
+            isError: Boolean(normalizedMeta?.isError),
           },
         });
         if (callId) extToolIndexByCallId.set(callId, nextIdx);
@@ -1625,6 +1648,7 @@ function ToolStepRow({
         ? `已思考 (${reasoningDuration})`
         : '已思考';
     const steps = reasoningSummary?.steps ?? [];
+    const showStructuredHeadline = Boolean(steps.length > 0 && reasoningHeadline);
     const showScrollToggle =
       displayedOutput.length > 600 || displayedOutput.split('\n').length > 12;
 
@@ -1644,10 +1668,10 @@ function ToolStepRow({
               {steps.length} 步
             </span>
           )}
-          {reasoningHeadline && (
+          {showStructuredHeadline && (
             <>
               <span className="v3-reasoning-dot" aria-hidden="true">·</span>
-              <span className="v3-reasoning-headline" title={reasoningHeadline}>
+              <span className="v3-reasoning-headline" title={reasoningHeadline!}>
                 {reasoningHeadline}
               </span>
             </>
@@ -1998,6 +2022,543 @@ function SemanticToolGroup({
               forceExpand={forceExpand}
             />
           ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export interface SyntheticTurnFileChange {
+  filePath: string;
+  additions: number;
+  deletions: number;
+}
+
+export type TimelineRenderUnit =
+  | {
+      kind: 'block';
+      id: string;
+      block: TimelineBlock;
+      deferFooter?: boolean;
+      sourceBlockIds: string[];
+    }
+  | {
+      kind: 'work_span';
+      id: string;
+      items: TimelineToolEntry[];
+      resolvedApprovals: Array<Extract<TimelineBlock, { type: 'approval' }>>;
+      todos?: ToolTodoItem[];
+      phaseTitle?: string;
+      phaseCompletedTitle?: string;
+      startTimestamp?: string;
+      endTimestamp?: string;
+      durationLabel: string | null;
+      errorCount: number;
+      hasError: boolean;
+      sourceBlockIds: string[];
+    }
+  | {
+      kind: 'synthetic_changes';
+      id: string;
+      files: SyntheticTurnFileChange[];
+      totalAdditions: number;
+      totalDeletions: number;
+      sourceBlockIds: string[];
+    }
+  | {
+      kind: 'turn_footer';
+      id: string;
+      assistantBlock: Extract<TimelineBlock, { type: 'message' }>;
+      sourceBlockIds: string[];
+    };
+
+function isInternalScratchArtifactPath(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, '/').toLowerCase();
+  return (
+    norm.includes('/.gemini/antigravity/brain/') ||
+    norm.includes('/.gemini/antigravity-cli/brain/') ||
+    norm.includes('/.agents/task/')
+  );
+}
+
+function isProcessBlockForWorkSpan(b: TimelineBlock): boolean {
+  if (b.type === 'tool_single' || b.type === 'tool_group' || b.type === 'todo') return true;
+  if (b.type === 'approval' && b.approval.status !== 'pending') return true;
+  return false;
+}
+
+function getBlockEarliestTimestamp(b: TimelineBlock): string | undefined {
+  if (b.type === 'tool_single') return b.item.timestamp;
+  if (b.type === 'tool_group') {
+    for (const it of b.items) {
+      if (it.timestamp) return it.timestamp;
+    }
+    return undefined;
+  }
+  if (b.type === 'approval') return b.approval.requestedAt || b.timestamp;
+  return 'timestamp' in b ? b.timestamp : undefined;
+}
+
+function getBlockLatestTimestamp(b: TimelineBlock): string | undefined {
+  if (b.type === 'tool_single') return b.item.endTimestamp || b.item.timestamp;
+  if (b.type === 'tool_group') {
+    for (let i = b.items.length - 1; i >= 0; i--) {
+      const it = b.items[i]!;
+      if (it.endTimestamp || it.timestamp) return it.endTimestamp || it.timestamp;
+    }
+    return undefined;
+  }
+  if (b.type === 'approval') return b.approval.resolvedAt || b.approval.requestedAt || b.timestamp;
+  return 'timestamp' in b ? b.timestamp : undefined;
+}
+
+function pickBoundedDuration(startTs?: string, endTs?: string): string | null {
+  if (!startTs || !endTs) return null;
+  const s = Date.parse(startTs);
+  const e = Date.parse(endTs);
+  if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return null;
+  // Guard against multi-day clock skew or stale anchor gaps > 12h
+  if (e - s > 12 * 3600 * 1000) return null;
+  return formatDurationBetween(startTs, endTs);
+}
+
+/**
+ * Pure presentation-layer grouping that collapses contiguous `reasoning + tool + todo + resolved approval`
+ * process stretches between dialogue messages into a single quiet Antigravity/Codex-style `WorkSpanGroup`
+ * (`已工作 Xm ›  ◔ 2/3 步`), synthesizes a turn-end file-change summary bar for external sessions without
+ * Git checkpoints, and defers the turn action footer to the true end of the turn when tools trail an
+ * interim status message.
+ */
+export function groupTimelineRenderUnits(
+  visibleBlocks: ReadonlyArray<TimelineBlock>,
+): TimelineRenderUnit[] {
+  const units: TimelineRenderUnit[] = [];
+  let turnStart = 0;
+
+  while (turnStart < visibleBlocks.length) {
+    let turnEnd = turnStart + 1;
+    while (turnEnd < visibleBlocks.length) {
+      const b = visibleBlocks[turnEnd]!;
+      if (b.type === 'message' && b.role === 'user') break;
+      turnEnd++;
+    }
+
+    const slice = visibleBlocks.slice(turnStart, turnEnd);
+    const turnUserMsg = slice.find(
+      (b): b is Extract<TimelineBlock, { type: 'message' }> =>
+        b.type === 'message' && b.role === 'user',
+    );
+    const turnHasNativeRollup = slice.some((b) => b.type === 'turn_rollup');
+
+    // Collect edited/written workspace files across the turn for synthetic change rollup
+    const editedFilesMap = new Map<string, { additions: number; deletions: number }>();
+    const collectEditedItem = (it: TimelineToolEntry) => {
+      if (it.kind !== 'tool' || !it.toolMeta) return;
+      const cat = (it.toolMeta.category || '').toLowerCase();
+      if (cat !== 'edit' && cat !== 'write') return;
+      const fp = it.toolMeta.filePath?.trim();
+      if (!fp || isInternalScratchArtifactPath(fp)) return;
+      const key = fp.replace(/\\/g, '/');
+      const prev = editedFilesMap.get(key) ?? { additions: 0, deletions: 0 };
+      editedFilesMap.set(key, {
+        additions: prev.additions + (typeof it.toolMeta.additions === 'number' ? it.toolMeta.additions : 0),
+        deletions: prev.deletions + (typeof it.toolMeta.deletions === 'number' ? it.toolMeta.deletions : 0),
+      });
+    };
+    for (const b of slice) {
+      if (b.type === 'tool_single') collectEditedItem(b.item);
+      else if (b.type === 'tool_group') {
+        for (const it of b.items) collectEditedItem(it);
+      }
+    }
+
+    const hasSyntheticChanges = !turnHasNativeRollup && editedFilesMap.size > 0;
+
+    let lastAsstIdx = -1;
+    for (let i = slice.length - 1; i >= 0; i--) {
+      const b = slice[i]!;
+      if (b.type === 'message' && b.role === 'assistant') {
+        lastAsstIdx = i;
+        break;
+      }
+    }
+    const lastAsstBlock =
+      lastAsstIdx >= 0 ? (slice[lastAsstIdx] as Extract<TimelineBlock, { type: 'message' }>) : null;
+    const hasTrailingWorkOrRollup =
+      lastAsstIdx >= 0 &&
+      (hasSyntheticChanges ||
+        slice.slice(lastAsstIdx + 1).some((b) => isProcessBlockForWorkSpan(b) || b.type === 'turn_rollup'));
+
+    // Compute latest timestamp in the entire turn for deferred turn footer duration
+    let latestTurnTs: string | undefined;
+    for (let i = slice.length - 1; i >= 0; i--) {
+      const candidate = getBlockLatestTimestamp(slice[i]!);
+      if (candidate) {
+        latestTurnTs = candidate;
+        break;
+      }
+    }
+
+    let i = 0;
+    let lastAnchorTs: string | undefined = turnUserMsg?.timestamp;
+    while (i < slice.length) {
+      const cur = slice[i]!;
+      if (!isProcessBlockForWorkSpan(cur)) {
+        const isLastAsst = i === lastAsstIdx;
+        units.push({
+          kind: 'block',
+          id: cur.id,
+          block: cur,
+          deferFooter: isLastAsst && hasTrailingWorkOrRollup,
+          sourceBlockIds: [cur.id],
+        });
+        const anchorCand = getBlockLatestTimestamp(cur);
+        if (anchorCand) lastAnchorTs = anchorCand;
+        i++;
+        continue;
+      }
+
+      // Collect contiguous process run
+      const runStart = i;
+      while (i < slice.length && isProcessBlockForWorkSpan(slice[i]!)) {
+        i++;
+      }
+      const run = slice.slice(runStart, i);
+      const nextBlock = i < slice.length ? slice[i] : undefined;
+      const nextMsgTs =
+        nextBlock && nextBlock.type === 'message' && nextBlock.role === 'assistant'
+          ? nextBlock.timestamp
+          : undefined;
+
+      // Single standalone reasoning or standalone todo with zero tools stays its native lightweight row/card
+      if (
+        run.length === 1 &&
+        ((run[0]!.type === 'tool_single' && run[0]!.item.kind === 'reasoning') ||
+          run[0]!.type === 'todo')
+      ) {
+        const single = run[0]!;
+        units.push({
+          kind: 'block',
+          id: single.id,
+          block: single,
+          sourceBlockIds: [single.id],
+        });
+        const endCand = getBlockLatestTimestamp(single);
+        if (endCand) lastAnchorTs = endCand;
+        continue;
+      }
+
+      const items: TimelineToolEntry[] = [];
+      const resolvedApprovals: Array<Extract<TimelineBlock, { type: 'approval' }>> = [];
+      let todos: ToolTodoItem[] | undefined;
+      let phaseTitle: string | undefined;
+      let phaseCompletedTitle: string | undefined;
+      let errorCount = 0;
+      let firstRunTs: string | undefined;
+      let lastRunTs: string | undefined;
+
+      for (const b of run) {
+        const bStart = getBlockEarliestTimestamp(b);
+        const bEnd = getBlockLatestTimestamp(b);
+        if (!firstRunTs && bStart) firstRunTs = bStart;
+        if (bEnd) lastRunTs = bEnd;
+
+        if (b.type === 'tool_single') {
+          items.push(b.item);
+          if (b.item.isError) errorCount++;
+        } else if (b.type === 'tool_group') {
+          for (const it of b.items) {
+            items.push(it);
+            if (it.isError) errorCount++;
+          }
+          if (b.phaseTitle) phaseTitle = b.phaseTitle;
+          if (b.phaseCompletedTitle) phaseCompletedTitle = b.phaseCompletedTitle;
+        } else if (b.type === 'todo') {
+          todos = b.todos;
+        } else if (b.type === 'approval') {
+          resolvedApprovals.push(b);
+        }
+      }
+
+      const spanStartTs = lastAnchorTs || firstRunTs;
+      const spanEndTs = nextMsgTs || lastRunTs || firstRunTs;
+      const durationLabel =
+        pickBoundedDuration(spanStartTs, spanEndTs) ??
+        pickBoundedDuration(firstRunTs, lastRunTs);
+
+      units.push({
+        kind: 'work_span',
+        id: `ws-${run[0]!.id}`,
+        items,
+        resolvedApprovals,
+        ...(todos ? { todos } : {}),
+        ...(phaseTitle ? { phaseTitle } : {}),
+        ...(phaseCompletedTitle ? { phaseCompletedTitle } : {}),
+        startTimestamp: spanStartTs,
+        endTimestamp: spanEndTs,
+        durationLabel,
+        errorCount,
+        hasError: errorCount > 0,
+        sourceBlockIds: run.map((b) => b.id),
+      });
+
+      if (lastRunTs) lastAnchorTs = lastRunTs;
+    }
+
+    if (hasSyntheticChanges) {
+      const files: SyntheticTurnFileChange[] = [];
+      let totalAdditions = 0;
+      let totalDeletions = 0;
+      for (const [filePath, stat] of editedFilesMap.entries()) {
+        files.push({ filePath, additions: stat.additions, deletions: stat.deletions });
+        totalAdditions += stat.additions;
+        totalDeletions += stat.deletions;
+      }
+      const turnAnchorId = turnUserMsg?.id || lastAsstBlock?.id || slice[0]?.id || String(turnStart);
+      units.push({
+        kind: 'synthetic_changes',
+        id: `syn-chg-${turnAnchorId}`,
+        files,
+        totalAdditions,
+        totalDeletions,
+        sourceBlockIds: [],
+      });
+    }
+
+    if (hasTrailingWorkOrRollup && lastAsstBlock && lastAsstBlock.phase !== 'commentary') {
+      const effectiveDur =
+        pickBoundedDuration(turnUserMsg?.timestamp, latestTurnTs) || lastAsstBlock.turnDuration;
+      units.push({
+        kind: 'turn_footer',
+        id: `turn-foot-${lastAsstBlock.id}`,
+        assistantBlock: {
+          ...lastAsstBlock,
+          ...(effectiveDur ? { turnDuration: effectiveDur } : {}),
+        },
+        sourceBlockIds: [],
+      });
+    }
+
+    turnStart = turnEnd;
+  }
+
+  return units;
+}
+
+function StepProgressRingIcon({ done, total }: { done: number; total: number }) {
+  if (total > 0 && done >= total) {
+    return <CheckIcon size={12} className="v3-work-span-step-done-icon" />;
+  }
+  const r = 5;
+  const circ = 2 * Math.PI * r;
+  const ratio = total > 0 ? Math.max(0.08, Math.min(1, done / total)) : 0.15;
+  const dash = `${(circ * ratio).toFixed(2)} ${circ.toFixed(2)}`;
+  return (
+    <svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true" className="v3-work-span-ring">
+      <circle cx="7" cy="7" r={r} fill="none" stroke="currentColor" strokeOpacity="0.22" strokeWidth="1.8" />
+      <circle
+        cx="7"
+        cy="7"
+        r={r}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeDasharray={dash}
+        strokeLinecap="round"
+        transform="rotate(-90 7 7)"
+      />
+    </svg>
+  );
+}
+
+function WorkSpanGroup({
+  unit,
+  taskId,
+  ws,
+  isRunning,
+  isLiveTrailing = false,
+  onOpenFilePath,
+  onToggleExpand,
+  forceExpand = false,
+}: {
+  unit: Extract<TimelineRenderUnit, { kind: 'work_span' }>;
+  taskId?: string | null;
+  ws?: CloudWSClient | null;
+  isRunning?: boolean;
+  isLiveTrailing?: boolean;
+  onOpenFilePath: (filePath: string, line?: number) => void;
+  onToggleExpand?: () => void;
+  forceExpand?: boolean;
+}) {
+  const [open, setOpen] = useState(unit.hasError);
+  const isOpen = forceExpand || open;
+
+  const toolItems = useMemo(
+    () => unit.items.filter((it) => it.kind === 'tool'),
+    [unit.items],
+  );
+  const nonWaitTools = useMemo(
+    () => toolItems.filter((it) => (it.toolMeta?.category || 'other') !== 'wait'),
+    [toolItems],
+  );
+  const fallbackSentence = useMemo(() => {
+    const candidates = nonWaitTools.length > 0 ? nonWaitTools : toolItems;
+    if (candidates.length === 0) {
+      return isLiveTrailing && isRunning ? '正在思考' : '已思考';
+    }
+    return buildNaturalToolGroupSentence(candidates, { live: isLiveTrailing && Boolean(isRunning) });
+  }, [nonWaitTools, toolItems, isLiveTrailing, isRunning]);
+
+  const primaryLabel = useMemo(() => {
+    if (isLiveTrailing && isRunning) {
+      if (unit.phaseTitle) return unit.phaseTitle;
+      return unit.durationLabel ? `正在执行 · ${unit.durationLabel}` : '正在执行';
+    }
+    if (unit.durationLabel) {
+      return `已工作 ${unit.durationLabel}`;
+    }
+    if (unit.phaseCompletedTitle || unit.phaseTitle) {
+      return unit.phaseCompletedTitle || unit.phaseTitle!;
+    }
+    return fallbackSentence;
+  }, [isLiveTrailing, isRunning, unit.phaseTitle, unit.phaseCompletedTitle, unit.durationLabel, fallbackSentence]);
+
+  const todoProgress = useMemo(() => {
+    if (!unit.todos || unit.todos.length === 0) return null;
+    const total = unit.todos.length;
+    const done = unit.todos.filter((t) => t.status === 'completed').length;
+    return { done, total };
+  }, [unit.todos]);
+
+  return (
+    <div className={`v3-work-span ${unit.hasError ? 'has-error' : ''} ${isOpen ? 'is-open' : ''}`}>
+      <button
+        type="button"
+        className="v3-work-span-head"
+        onClick={() => {
+          onToggleExpand?.();
+          setOpen((v) => !v);
+        }}
+        aria-expanded={isOpen}
+      >
+        <span className="v3-work-span-label">{primaryLabel}</span>
+        <ChevronRightIcon size={12} className={`v3-chev-svg v3-work-span-chev ${isOpen ? 'open' : ''}`} />
+        {todoProgress && (
+          <span
+            className={`v3-work-span-steps mono ${todoProgress.done >= todoProgress.total ? 'is-done' : ''}`}
+            title={`步骤进度：已完成 ${todoProgress.done} / ${todoProgress.total}`}
+          >
+            <StepProgressRingIcon done={todoProgress.done} total={todoProgress.total} />
+            <span>
+              {todoProgress.done}/{todoProgress.total} 步
+            </span>
+          </span>
+        )}
+        {unit.hasError && (
+          <span className="v3-tool-err-tag">{unit.errorCount} 项失败</span>
+        )}
+      </button>
+
+      {isOpen && (
+        <div className="v3-work-span-body v3-tool-rail">
+          {unit.todos && unit.todos.length > 0 && <TodoCard todos={unit.todos} />}
+          {unit.items.map((item) => (
+            <ToolStepRow
+              key={item.id}
+              item={item}
+              taskId={taskId}
+              ws={ws}
+              isRunning={isRunning}
+              onOpenFilePath={onOpenFilePath}
+              onToggleExpand={onToggleExpand}
+              forceExpand={forceExpand}
+            />
+          ))}
+          {unit.resolvedApprovals.map((apBlock) => (
+            <ResolvedApprovalReceipt
+              key={apBlock.id}
+              approval={apBlock.approval}
+              onToggleExpand={onToggleExpand}
+              forceExpand={forceExpand}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SyntheticTurnChangesCard({
+  unit,
+  onOpenFilePath,
+  onToggleExpand,
+}: {
+  unit: Extract<TimelineRenderUnit, { kind: 'synthetic_changes' }>;
+  onOpenFilePath: (filePath: string, line?: number) => void;
+  onToggleExpand?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="v3-turn-changes-card">
+      <div className="v3-turn-changes-head">
+        <button
+          type="button"
+          className="v3-turn-changes-toggle"
+          onClick={() => {
+            onToggleExpand?.();
+            setOpen((v) => !v);
+          }}
+          aria-expanded={open}
+        >
+          <span className="v3-turn-changes-count">{unit.files.length} 个文件已变更</span>
+          {(unit.totalAdditions > 0 || unit.totalDeletions > 0) && (
+            <span className="v3-diff-stat mono">
+              {unit.totalAdditions > 0 && <span className="add">+{unit.totalAdditions}</span>}
+              {unit.totalDeletions > 0 && <span className="del">−{unit.totalDeletions}</span>}
+            </span>
+          )}
+          <ChevronRightIcon size={12} className={`v3-chev-svg ${open ? 'open' : ''}`} />
+        </button>
+        <button
+          type="button"
+          className="cc-mini-btn v3-turn-changes-review-btn"
+          onClick={() => {
+            if (unit.files.length === 1) {
+              onOpenFilePath(unit.files[0]!.filePath);
+            } else {
+              onToggleExpand?.();
+              setOpen((v) => !v);
+            }
+          }}
+        >
+          <FileCodeIcon size={12} />
+          <span>查看变更</span>
+        </button>
+      </div>
+      {open && (
+        <div className="v3-turn-changes-list">
+          {unit.files.map((f) => {
+            const clean = f.filePath.replace(/\\/g, '/');
+            const base = clean.split('/').pop() || clean;
+            return (
+              <button
+                key={f.filePath}
+                type="button"
+                className="v3-turn-changes-file mono"
+                title={f.filePath}
+                onClick={() => onOpenFilePath(f.filePath)}
+              >
+                <span className="v3-turn-changes-file-name">{base}</span>
+                <span className="v3-turn-changes-file-path">{clean}</span>
+                {(f.additions > 0 || f.deletions > 0) && (
+                  <span className="v3-diff-stat">
+                    {f.additions > 0 && <span className="add">+{f.additions}</span>}
+                    {f.deletions > 0 && <span className="del">−{f.deletions}</span>}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
     </div>
@@ -2436,6 +2997,10 @@ export function ConversationTimeline({
   const visibleBlocks = useMemo(
     () => filterTimelineBlocks(blocks, effectiveViewMode),
     [blocks, effectiveViewMode],
+  );
+  const renderUnits = useMemo(
+    () => groupTimelineRenderUnits(visibleBlocks),
+    [visibleBlocks],
   );
   const visibleBlocksRef = useRef(visibleBlocks);
   visibleBlocksRef.current = visibleBlocks;
@@ -2909,14 +3474,86 @@ export function ConversationTimeline({
               <div className="cc-feed-empty">{emptyText}</div>
             )
           ) : (
-            visibleBlocks.map((block, blockIdx) => {
-              const showUnreadMarker = !isFollowing && firstUnreadBlockId === block.id;
+            renderUnits.map((unit, unitIdx) => {
+              const showUnreadMarker =
+                !isFollowing &&
+                firstUnreadBlockId !== null &&
+                unit.sourceBlockIds.includes(firstUnreadBlockId);
               const unreadSeparator = showUnreadMarker ? (
                 <div className="v3-unread-marker" role="separator" aria-label="以下为新消息">
                   <span>以下为新消息</span>
                 </div>
               ) : null;
-              const isLiveTrailing = isRunning && blockIdx === visibleBlocks.length - 1;
+              const isLiveTrailing = isRunning && unitIdx === renderUnits.length - 1;
+
+              if (unit.kind === 'work_span') {
+                return (
+                  <div key={unit.id} data-block-id={unit.sourceBlockIds[0] ?? unit.id} className="v3-block-slot slot-process">
+                    {unreadSeparator}
+                    <WorkSpanGroup
+                      unit={unit}
+                      taskId={taskId}
+                      ws={ws}
+                      isRunning={isRunning}
+                      isLiveTrailing={isLiveTrailing}
+                      onOpenFilePath={onOpenFilePath}
+                      onToggleExpand={detachFollow}
+                      forceExpand={findOpen}
+                    />
+                  </div>
+                );
+              }
+
+              if (unit.kind === 'synthetic_changes') {
+                return (
+                  <div key={unit.id} data-block-id={unit.id} className="v3-block-slot slot-focal">
+                    {unreadSeparator}
+                    <SyntheticTurnChangesCard
+                      unit={unit}
+                      onOpenFilePath={onOpenFilePath}
+                      onToggleExpand={detachFollow}
+                    />
+                  </div>
+                );
+              }
+
+              if (unit.kind === 'turn_footer') {
+                const asst = unit.assistantBlock;
+                const isStreamingTail = isRunning && asst.id === latestAssistantBlockId;
+                if (isStreamingTail) return null;
+                const dayTime = formatDayAwareTime(asst.timestamp);
+                return (
+                  <div key={unit.id} className="v3-block-slot slot-turn-footer">
+                    <div className="v3-turn-footer">
+                      <AssistantMessageActions
+                        blockId={asst.id}
+                        text={asst.text}
+                        isLatest={asst.id === latestAssistantBlockId}
+                        isTaskMode={isTaskMode}
+                        isRevealed={tappedActionBlockId === asst.id}
+                        isMobileTouch={isMobileTouch}
+                        dayTime={dayTime}
+                        turnDuration={asst.turnDuration}
+                        turnTps={
+                          asst.id === latestAssistantBlockId &&
+                          !isRunning &&
+                          sessionTps &&
+                          !sessionTps.isHistorical &&
+                          (sessionTps.averageTps ?? sessionTps.currentTps)
+                            ? `${formatTpsNumber(sessionTps.averageTps ?? sessionTps.currentTps)} tok/s`
+                            : asst.turnTps
+                        }
+                        onReply={onReplyMessage}
+                        onScrollToTop={() => scrollBlockToTop(asst.id)}
+                        onForkFromEvent={onForkFromEvent}
+                      />
+                    </div>
+                  </div>
+                );
+              }
+
+              const block = unit.block;
+              const blockIdx = visibleBlocks.indexOf(block);
 
               const renderBlock = () => {
               if (block.type === 'divider') {
@@ -3506,7 +4143,7 @@ export function ConversationTimeline({
                       })}
                     </div>
                   )}
-                  {!isCommentary && !isStreamingTail && (
+                  {!isCommentary && !isStreamingTail && !unit.deferFooter && (
                     <AssistantMessageActions
                       blockId={block.id}
                       text={block.text}
@@ -3542,11 +4179,12 @@ export function ConversationTimeline({
                     !block.attachments?.length
                     ? 'slot-process'
                     : 'slot-user'
-                  : block.type === 'tool_group' ||
-                      block.type === 'tool_single' ||
-                      (block.type === 'message' && block.phase === 'commentary') ||
-                      (block.type === 'approval' && block.approval.status !== 'pending')
-                    ? 'slot-process'
+                  : block.type === 'message' && block.phase === 'commentary'
+                    ? 'slot-commentary'
+                    : block.type === 'tool_group' ||
+                        block.type === 'tool_single' ||
+                        (block.type === 'approval' && block.approval.status !== 'pending')
+                      ? 'slot-process'
                     : block.type === 'plan' ||
                         block.type === 'question' ||
                         block.type === 'todo' ||

@@ -6,7 +6,7 @@ import type {
   ToolQuestionOption,
 } from '@cc-agent/protocol';
 
-export const TRANSCRIPT_PARSER_VERSION = 8;
+export const TRANSCRIPT_PARSER_VERSION = 9;
 
 export interface ExternalPreviewImage {
   mimeType: string;
@@ -18,6 +18,7 @@ export interface ExternalPreviewMessage {
   role: 'user' | 'assistant' | 'tool' | 'system' | 'reasoning';
   text: string;
   timestamp?: string;
+  endTimestamp?: string;
   images?: ExternalPreviewImage[];
   toolMeta?: CanonicalToolEventPayload;
 }
@@ -321,7 +322,9 @@ export function parseCodexQuestionItems(
         ? obj.multiSelect
         : typeof obj.multi_select === 'boolean'
           ? obj.multi_select
-          : undefined;
+          : typeof obj.is_multi_select === 'boolean'
+            ? obj.is_multi_select
+            : undefined;
     const isOther =
       typeof obj.isOther === 'boolean'
         ? obj.isOther
@@ -913,6 +916,144 @@ function pickShortReadableTarget(obj: Record<string, unknown>): string | undefin
   return undefined;
 }
 
+function unwrapJsonEncodedArgs(obj: Record<string, unknown>): Record<string, unknown> {
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      const looksJsonString =
+        (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+        (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+        (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+        trimmed === 'true' ||
+        trimmed === 'false' ||
+        /^-?\d+(?:\.\d+)?$/.test(trimmed);
+      if (looksJsonString) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          out[k] = parsed;
+          changed = true;
+          continue;
+        } catch {
+          // keep original string
+        }
+      }
+    }
+    out[k] = v;
+  }
+  return changed ? out : obj;
+}
+
+function parseAntigravityStepsToTodos(raw: unknown): CanonicalToolEventPayload['todos'] | undefined {
+  let arr: unknown = raw;
+  if (typeof arr === 'string' && arr.trim().startsWith('[')) {
+    try {
+      arr = JSON.parse(arr.trim());
+    } catch {
+      return undefined;
+    }
+  }
+  if (!Array.isArray(arr)) return undefined;
+  const out: NonNullable<CanonicalToolEventPayload['todos']> = [];
+  for (const item of arr) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const o = item as Record<string, unknown>;
+    const content = String(o.title ?? o.content ?? o.step ?? o.text ?? '').trim();
+    if (!content) continue;
+    const rawStatus = String(o.status ?? 'pending').trim().toLowerCase();
+    const status =
+      rawStatus === 'done' || rawStatus === 'completed' || rawStatus === 'finished'
+        ? 'completed'
+        : rawStatus === 'in_progress' || rawStatus === 'in-progress' || rawStatus === 'running'
+          ? 'in_progress'
+          : 'pending';
+    out.push({ content: redactSecrets(content), status });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function countLinesForDiff(text: string): number {
+  if (!text) return 0;
+  return text.replace(/\r\n/g, '\n').split('\n').length;
+}
+
+function computeToolEditLineStats(
+  shortName: string,
+  obj: Record<string, unknown>,
+  rawArgs?: string,
+): { additions?: number; deletions?: number } {
+  if (shortName === 'edit_file' || shortName === 'replace_file_content' || shortName === 'multi_replace_file_content') {
+    const edits = obj.Edits ?? obj.edits ?? obj.ReplacementChunks;
+    if (Array.isArray(edits) && edits.length > 0) {
+      let add = 0;
+      let del = 0;
+      for (const ed of edits) {
+        if (!ed || typeof ed !== 'object') continue;
+        const e = ed as Record<string, unknown>;
+        const rep = typeof e.Replacement === 'string' ? e.Replacement : typeof e.ReplacementContent === 'string' ? e.ReplacementContent : typeof e.new_string === 'string' ? e.new_string : '';
+        const tgt = typeof e.Target === 'string' ? e.Target : typeof e.TargetContent === 'string' ? e.TargetContent : typeof e.old_string === 'string' ? e.old_string : '';
+        if (rep) add += countLinesForDiff(rep);
+        if (tgt) del += countLinesForDiff(tgt);
+      }
+      if (add > 0 || del > 0) return { additions: add, deletions: del };
+    }
+    const rep =
+      typeof obj.Replacement === 'string'
+        ? obj.Replacement
+        : typeof obj.ReplacementContent === 'string'
+          ? obj.ReplacementContent
+          : typeof obj.new_string === 'string'
+            ? obj.new_string
+            : '';
+    const tgt =
+      typeof obj.Target === 'string'
+        ? obj.Target
+        : typeof obj.TargetContent === 'string'
+          ? obj.TargetContent
+          : typeof obj.old_string === 'string'
+            ? obj.old_string
+            : '';
+    if (rep || tgt) {
+      return {
+        additions: rep ? countLinesForDiff(rep) : 0,
+        deletions: tgt ? countLinesForDiff(tgt) : 0,
+      };
+    }
+  }
+  if (shortName === 'write_file' || shortName === 'write_to_file' || shortName === 'write') {
+    const content =
+      typeof obj.Content === 'string'
+        ? obj.Content
+        : typeof obj.CodeContent === 'string'
+          ? obj.CodeContent
+          : typeof obj.content === 'string'
+            ? obj.content
+            : '';
+    if (content) return { additions: countLinesForDiff(content), deletions: 0 };
+  }
+  if ((shortName === 'edit' || shortName === 'str_replace') && (typeof obj.new_string === 'string' || typeof obj.old_string === 'string')) {
+    const rep = typeof obj.new_string === 'string' ? obj.new_string : '';
+    const tgt = typeof obj.old_string === 'string' ? obj.old_string : '';
+    if (rep || tgt) {
+      return {
+        additions: rep ? countLinesForDiff(rep) : 0,
+        deletions: tgt ? countLinesForDiff(tgt) : 0,
+      };
+    }
+  }
+  if (typeof rawArgs === 'string' && (rawArgs.includes('*** Update File:') || rawArgs.includes('*** Add File:') || rawArgs.includes('*** Delete File:'))) {
+    let add = 0;
+    let del = 0;
+    for (const line of rawArgs.split(/\r?\n/)) {
+      if (line.startsWith('+') && !line.startsWith('+++')) add++;
+      else if (line.startsWith('-') && !line.startsWith('---')) del++;
+    }
+    if (add > 0 || del > 0) return { additions: add, deletions: del };
+  }
+  return {};
+}
+
 function humanizeCodexTool(
   rawName: string,
   obj: Record<string, unknown>,
@@ -922,7 +1063,8 @@ function humanizeCodexTool(
   const low = rawName.trim().toLowerCase();
   const shortName = low
     .replace(/^mcp__codex_app__/, '')
-    .replace(/^codex_app[.:/]/, '');
+    .replace(/^codex_app[.:/]/, '')
+    .replace(/^default_api:/, '');
 
   const withCallId = callId ? { callId } : {};
 
@@ -931,6 +1073,7 @@ function humanizeCodexTool(
     shortName === 'request_user_input_async' ||
     shortName === 'askuserquestion' ||
     shortName === 'ask_user_question' ||
+    shortName === 'ask_question' ||
     shortName === 'item/tool/requestuserinput'
   ) {
     const isAsync =
@@ -966,6 +1109,68 @@ function humanizeCodexTool(
       ...(completed && completed !== active ? { outputPreview: completed } : {}),
       ...withCallId,
     };
+  }
+
+  if (shortName === 'update_focus') {
+    const focus = typeof obj.focus === 'string' && obj.focus.trim() ? redactSecrets(obj.focus.trim().slice(0, 120)) : '';
+    return {
+      toolName: 'update_focus',
+      category: 'phase',
+      summary: focus,
+      ...withCallId,
+    };
+  }
+
+  if (shortName === 'update_steps' || shortName === 'todowrite' || shortName === 'update_plan') {
+    const todos = parseAntigravityStepsToTodos(obj.steps ?? obj.todos ?? obj.plan);
+    if (todos && todos.length > 0) {
+      const done = todos.filter((t) => t.status === 'completed').length;
+      return {
+        toolName: rawName,
+        category: 'plan',
+        summary: `步骤进度 (${done}/${todos.length})`,
+        todos,
+        ...withCallId,
+      };
+    }
+  }
+
+  if (shortName === 'exit_plan_mode' || shortName === 'exitplanmode') {
+    const planMd = typeof obj.plan === 'string' && obj.plan.trim() ? redactSecrets(obj.plan.trim()) : '';
+    if (planMd) {
+      return {
+        toolName: rawName,
+        category: 'plan',
+        summary: '已提交实施方案',
+        planMarkdown: planMd,
+        ...withCallId,
+      };
+    }
+  }
+
+  if (shortName === 'schedule') {
+    const durSec = typeof obj.DurationSeconds === 'number' && Number.isFinite(obj.DurationSeconds) && obj.DurationSeconds > 0
+      ? Math.round(obj.DurationSeconds)
+      : null;
+    const cronExpr = typeof obj.CronExpression === 'string' && obj.CronExpression.trim() ? obj.CronExpression.trim() : '';
+    return {
+      toolName: 'schedule',
+      category: 'wait',
+      summary: durSec ? `已等待定时唤醒 (${durSec}s)` : cronExpr ? `已设置定时任务 (${cronExpr})` : '已设置定时唤醒',
+      ...withCallId,
+    };
+  }
+
+  if (shortName === 'manage_task') {
+    const action = typeof obj.Action === 'string' ? obj.Action.trim().toLowerCase() : '';
+    if (action === 'status' || action === 'list' || !action) {
+      return {
+        toolName: 'manage_task',
+        category: 'wait',
+        summary: action === 'list' ? '已查看后台任务列表' : '已检查后台任务状态',
+        ...withCallId,
+      };
+    }
   }
 
   if (
@@ -1133,7 +1338,7 @@ function buildToolMeta(
       // e.g. apply_patch or JS exec raw text input
     }
   } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
-    obj = rawArgs as Record<string, unknown>;
+    obj = unwrapJsonEncodedArgs(rawArgs as Record<string, unknown>);
   }
 
   const humanized = humanizeCodexTool(
@@ -1217,6 +1422,16 @@ function buildToolMeta(
     }
   }
 
+  const shortNameForDiff = toolName
+    .trim()
+    .toLowerCase()
+    .replace(/^default_api:/, '');
+  const lineStats = computeToolEditLineStats(
+    shortNameForDiff,
+    obj,
+    typeof rawArgs === 'string' ? rawArgs : undefined,
+  );
+
   return {
     toolName,
     category,
@@ -1224,6 +1439,8 @@ function buildToolMeta(
     ...(callId ? { callId } : {}),
     ...(command ? { command: redactSecrets(command.slice(0, 600)) } : {}),
     ...(filePath ? { filePath } : {}),
+    ...(lineStats.additions !== undefined ? { additions: lineStats.additions } : {}),
+    ...(lineStats.deletions !== undefined ? { deletions: lineStats.deletions } : {}),
   };
 }
 
@@ -1539,11 +1756,19 @@ export function parseExternalTranscript(
     outputPreview: string,
     isError?: boolean,
     rawOutput?: string,
+    resultTs?: string,
   ) => {
     if (callId && toolIndexByCallId.has(callId)) {
       const idx = toolIndexByCallId.get(callId)!;
       const target = messages[idx];
       if (target?.toolMeta) {
+        if (resultTs) {
+          target.endTimestamp = resultTs;
+        }
+        // Parse exact edit_file summary delta like `(+54/-19 lines)` when reported by Antigravity
+        const diffDeltaMatch = (rawOutput ?? outputPreview).match(/\(\+(\d+)\/-(\d+)\s+lines?\)/i);
+        const parsedAdd = diffDeltaMatch ? Number(diffDeltaMatch[1]) : undefined;
+        const parsedDel = diffDeltaMatch ? Number(diffDeltaMatch[2]) : undefined;
         if (target.toolMeta.category === 'question') {
           const parsedRes = extractQuestionAnswersFromToolOutput(
             rawOutput ?? outputPreview,
@@ -1565,6 +1790,8 @@ export function parseExternalTranscript(
         target.toolMeta = {
           ...target.toolMeta,
           outputPreview: isQuietWait ? undefined : outputPreview || target.toolMeta.outputPreview,
+          ...(parsedAdd !== undefined && Number.isFinite(parsedAdd) ? { additions: parsedAdd } : {}),
+          ...(parsedDel !== undefined && Number.isFinite(parsedDel) ? { deletions: parsedDel } : {}),
           ...(isError ? { isError: true } : {}),
         };
       }
@@ -2075,7 +2302,9 @@ export function parseExternalTranscript(
           const rawOut = redactSecrets(obj.content.trim());
           const cleaned = cleanToolOutputPreview(rawOut);
           const preview = cleaned.length > 600 ? `${cleaned.slice(0, 600)}…` : cleaned;
-          attachToolResult(matchedCallId, preview, false, rawOut);
+          const completedAtMatch = rawOut.match(/^Completed At:\s*(\S+)/m);
+          const effectiveEndTs = completedAtMatch?.[1] || ts;
+          attachToolResult(matchedCallId, preview, false, rawOut, effectiveEndTs);
         }
         return;
       }

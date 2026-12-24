@@ -455,10 +455,22 @@ export function normalizeLiveToolEvent(
 ): CanonicalToolEventPayload | null {
   // Already normalized CanonicalToolEventPayload (cc-host v0.2.0+ / wire-projected v0.7.0)
   if (typeof rawPayload.toolName === 'string' && typeof rawPayload.summary === 'string') {
+    const lowName = rawPayload.toolName.trim().toLowerCase().replace(/^default_api:/, '');
+    const rawCat = typeof rawPayload.category === 'string' ? rawPayload.category : 'other';
+    const normalizedCat =
+      lowName === 'update_focus'
+        ? 'phase'
+        : lowName === 'schedule' || (lowName === 'manage_task' && rawCat === 'other')
+          ? 'wait'
+          : rawCat;
+    const normalizedSummary =
+      lowName === 'schedule' && rawPayload.summary.trim().toLowerCase() === 'schedule'
+        ? '已设置定时唤醒'
+        : rawPayload.summary;
     return {
       toolName: rawPayload.toolName,
-      category: typeof rawPayload.category === 'string' ? rawPayload.category : 'other',
-      summary: rawPayload.summary,
+      category: normalizedCat,
+      summary: normalizedSummary,
       callId: typeof rawPayload.callId === 'string' ? rawPayload.callId : undefined,
       command: typeof rawPayload.command === 'string' ? rawPayload.command : undefined,
       filePath: typeof rawPayload.filePath === 'string' ? rawPayload.filePath : undefined,

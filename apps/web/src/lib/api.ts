@@ -2018,9 +2018,10 @@ export interface ExternalContextMeta {
 
 export interface ExternalPreviewMessage {
   id?: string;
-  role: 'user' | 'assistant' | 'tool' | 'system';
+  role: 'user' | 'assistant' | 'tool' | 'system' | 'reasoning';
   text: string;
   timestamp?: string;
+  endTimestamp?: string;
   images?: ExternalPreviewImage[];
   toolMeta?: CanonicalToolEventPayload;
 }

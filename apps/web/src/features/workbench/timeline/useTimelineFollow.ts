@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { VISUAL_VIEWPORT_EVENT } from '../../../lib/mobileTouch';
 
-const FOLLOW_THRESHOLD_PX = 48;
+const FOLLOW_THRESHOLD_PX = 80;
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 const INNER_SCROLLABLE_SELECTOR =
   '.v3-tool-pre, .v3-inline-diff-lines, .cc-md-pre, .cc-md-table-wrap, .v3-text-modal-pre, .v3-mermaid-svg';
