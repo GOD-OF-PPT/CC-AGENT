@@ -45,6 +45,7 @@ import {
 } from '../../lib/mobileTouch';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
+import { useModalFocus } from '../../lib/useModalFocus';
 import {
   isScratchChatProject,
   projectsApi,
@@ -209,6 +210,7 @@ export function ThreadSidebar({
   const actionSheetBackdropRef = useRef<HTMLDivElement | null>(null);
   const actionSheetPanelRef = useRef<HTMLDivElement | null>(null);
   const pressureBackdropRef = useRef<HTMLDivElement | null>(null);
+  const pressureCardRef = useRef<HTMLDivElement | null>(null);
   const rowLongPressTimerRef = useRef<number | null>(null);
   const rowLongPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const rowLongPressFiredRef = useRef(false);
@@ -235,23 +237,19 @@ export function ThreadSidebar({
   }, []);
 
   useBackDismiss(Boolean(actionSheetItem), () => setActionSheetItem(null), 'thread-action-sheet');
-  useBackDismiss(pressureOpen, () => setPressureOpen(false), 'host-pressure-modal');
+
+  useModalFocus({
+    open: Boolean(actionSheetItem),
+    containerRef: actionSheetPanelRef,
+    onClose: () => setActionSheetItem(null),
+  });
 
   useEffect(() => {
     if (!pressureOpen) return;
     const detach = pressureBackdropRef.current
       ? attachBackdropTouchLock(pressureBackdropRef.current)
       : undefined;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setPressureOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
     return () => {
-      window.removeEventListener('keydown', onKey, true);
       detach?.();
     };
   }, [pressureOpen]);
@@ -267,15 +265,7 @@ export function ThreadSidebar({
         attachTouchScrollGuard(actionSheetPanelRef.current, { allowSelfVerticalScroll: true }),
       );
     }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setActionSheetItem(null);
-      }
-    };
-    window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('keydown', onKey);
       for (const fn of cleanups) fn();
     };
   }, [actionSheetItem]);
@@ -333,18 +323,24 @@ export function ThreadSidebar({
 
   useEffect(() => {
     if (!snoozeMenuKey) return;
-    const onDown = () => setSnoozeMenuKey(null);
+    const onDown = () => {
+      setSnoozeMenuKey(null);
+      setSnoozeMenuPos(null);
+    };
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         setSnoozeMenuKey(null);
+        setSnoozeMenuPos(null);
       }
     };
     window.addEventListener('pointerdown', onDown);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('pointerdown', onDown);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
     };
   }, [snoozeMenuKey]);
 
@@ -356,6 +352,7 @@ export function ThreadSidebar({
       setCtxMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -554,6 +551,13 @@ export function ThreadSidebar({
         : `${currentHost.name} 磁盘空间不足 (${freeGb} GB)`,
     };
   }, [currentHost, pressureDismissedUntil]);
+
+  useBackDismiss(Boolean(pressureOpen && hostPressure), () => setPressureOpen(false), 'host-pressure-modal');
+  useModalFocus({
+    open: Boolean(pressureOpen && hostPressure),
+    containerRef: pressureCardRef,
+    onClose: () => setPressureOpen(false),
+  });
 
   function toggleSection(key: string) {
     setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -1388,6 +1392,7 @@ export function ThreadSidebar({
             onSubmit={handleQuickAddProject}
             className="cc-rail-add-form"
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'Escape' && !addProjBusy) {
                 e.preventDefault();
                 e.stopPropagation();
@@ -2128,7 +2133,7 @@ export function ThreadSidebar({
               if (e.target === e.currentTarget) setActionSheetItem(null);
             }}
           >
-            <div ref={actionSheetPanelRef} className="v3-thread-action-sheet">
+            <div ref={actionSheetPanelRef} tabIndex={-1} className="v3-thread-action-sheet">
               <div className="v3-thread-action-sheet-head">
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div className="v3-thread-action-sheet-title">{actionSheetItem.title}</div>
@@ -2277,7 +2282,7 @@ export function ThreadSidebar({
               if (e.target === e.currentTarget) setPressureOpen(false);
             }}
           >
-            <div className="v3-modal-card" style={{ maxWidth: 460 }}>
+            <div ref={pressureCardRef} tabIndex={-1} className="v3-modal-card" style={{ maxWidth: 460 }}>
               <div className="v3-modal-head">
                 <strong style={{ fontSize: 13.5 }}>宿主机资源告警 · {hostPressure.hostName}</strong>
                 <button

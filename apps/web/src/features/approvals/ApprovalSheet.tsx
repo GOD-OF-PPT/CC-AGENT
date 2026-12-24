@@ -70,6 +70,7 @@ export function ApprovalCard({
   const [activeDecision, setActiveDecision] = useState<ApprovalDecisionKind | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [alreadyResolvedHint, setAlreadyResolvedHint] = useState(false);
+  const cardRef = useRef<HTMLElement | null>(null);
   const noteInputRef = useRef<HTMLInputElement | null>(null);
   const focusTimerRef = useRef<number | null>(null);
   const cmdCopy = useCopyFeedback(1600);
@@ -141,35 +142,57 @@ export function ApprovalCard({
     }
   }
 
-  // Keyboard accelerated security decision flow inside ApprovalSheet (⌘⏎ allow, E explain, Esc close)
+  const hasQuestions = Boolean(questions && questions.length > 0);
+  const shortcutStateRef = useRef({
+    busy,
+    showNote,
+    onDismiss,
+    act,
+  });
+  shortcutStateRef.current = {
+    busy,
+    showNote,
+    onDismiss,
+    act,
+  };
+
+  // Keyboard accelerated security decision flow inside ApprovalSheet (⌘⏎ allow, E explain, Esc close).
+  // Uses refs so toggling `showNote` or typing into `note` never re-registers after parent useModalFocus.
   useEffect(() => {
-    if (!enableKeyboardShortcuts || approval.status !== 'pending' || (questions && questions.length > 0)) {
+    if (!enableKeyboardShortcuts || approval.status !== 'pending' || hasQuestions) {
       return;
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (busy) return;
+      const state = shortcutStateRef.current;
+      if (state.busy) return;
       const target = e.target instanceof Element ? e.target : null;
       const inTextInput = Boolean(target?.closest('input, textarea, [contenteditable="true"], [contenteditable=""]'));
 
       if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        if (showNote) {
+        if (e.defaultPrevented) return;
+        if (state.showNote) {
+          e.preventDefault();
+          e.stopPropagation();
           setShowNote(false);
           setEmptyNoteHint(false);
-        } else {
-          onDismiss?.();
+          window.requestAnimationFrame(() =>
+            cardRef.current?.querySelector<HTMLButtonElement>('[data-approval-note-toggle]')?.focus(),
+          );
+          return;
         }
+        e.preventDefault();
+        e.stopPropagation();
+        state.onDismiss?.();
         return;
       }
 
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault();
-        if (showNote) {
-          void act('deny_with_note');
+        if (state.showNote) {
+          void state.act('deny_with_note');
         } else {
-          void act('allow_once');
+          void state.act('allow_once');
         }
         return;
       }
@@ -187,7 +210,7 @@ export function ApprovalCard({
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [enableKeyboardShortcuts, approval.status, approval.id, questions, busy, showNote, note, onDismiss]);
+  }, [enableKeyboardShortcuts, approval.status, approval.id, hasQuestions]);
 
   if (questions && questions.length > 0) {
     return (
@@ -216,6 +239,7 @@ export function ApprovalCard({
 
   return (
     <article
+      ref={cardRef}
       className={`v3-approval-card v3-security-surface status-${approval.status}`}
       data-security-surface="true"
     >
@@ -353,6 +377,7 @@ export function ApprovalCard({
                 {isOptimizationMergeReview ? '驳回丢弃' : '拒绝'}
               </Button>
               <Button
+                data-approval-note-toggle="true"
                 type="button"
                 size="sm"
                 aria-expanded={showNote}
@@ -386,7 +411,7 @@ export function ApprovalCard({
           </div>
           {showNote && (
             <>
-              <div className="v3-approval-note-row">
+              <div className="v3-approval-note-row" data-escape-trap="true">
                 <input
                   ref={noteInputRef}
                   className="cc-input"

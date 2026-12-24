@@ -18,7 +18,7 @@ import {
   isCoarsePointerDevice,
   useBackDismiss,
 } from '../../lib/mobileTouch';
-import { ConfirmModal } from '../ui/ConfirmArm';
+import { ConfirmModal, hasActiveConfirmArm } from '../ui/ConfirmArm';
 import type { ModelTpsSnapshot } from '../../lib/modelTps';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
 import { ThreadSidebar } from '../../features/workbench/ThreadSidebar';
@@ -294,13 +294,15 @@ export function AppShell({
     if (mainEl && 'inert' in mainEl) mainEl.inert = true;
 
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
       if (
         e.key === 'Escape' &&
         !hostMenuOpen &&
         !themeMenuOpen &&
+        !hasActiveConfirmArm() &&
         !document.documentElement.hasAttribute('data-overlay-open') &&
         !document.querySelector(
-          '.v3-mobile-sheet-backdrop, .v3-modal-backdrop, .v3-approval-sheet-backdrop, .v3-model-sheet-backdrop, .v3-terminal-shell.is-fullscreen',
+          '.v3-mobile-sheet-backdrop, .v3-modal-backdrop, .v3-approval-sheet-backdrop, .v3-model-sheet-backdrop, .v3-text-modal-backdrop, .v3-snooze-menu, .v3-thread-ctx-menu, .v3-terminal-shell.is-fullscreen',
         )
       ) {
         e.preventDefault();

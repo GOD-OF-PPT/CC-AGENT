@@ -1,4 +1,11 @@
 import { useEffect, useRef, type RefObject } from 'react';
+import { hasActiveConfirmArm } from '../components/ui/ConfirmArm';
+
+export const CHILD_DISMISSIBLE_POPOVER_SELECTOR = [
+  '.cc-studio-select-menu',
+  '.v3-branch-popover',
+  '.v3-ctx-ring-popover',
+].join(', ');
 
 const FOCUSABLE_SELECTOR = [
   'button:not([disabled])',
@@ -133,13 +140,18 @@ export function useModalFocus({
 
       if (handleEscape && e.key === 'Escape') {
         if (e.defaultPrevented) return;
-        // Let open StudioSelect / dropdown menus close first
-        if (document.querySelector('.cc-studio-select-menu')) return;
+        if (!canCloseRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        // Let inner popovers, armed inline confirmations, or child Escape traps consume Escape first
+        if (hasActiveConfirmArm()) return;
+        if (document.querySelector(CHILD_DISMISSIBLE_POPOVER_SELECTOR)) return;
+        if (container.querySelector('[data-escape-trap="true"]')) return;
         e.preventDefault();
         e.stopPropagation();
-        if (canCloseRef.current) {
-          onCloseRef.current?.();
-        }
+        onCloseRef.current?.();
         return;
       }
 

@@ -4,6 +4,17 @@ import { Button } from './primitives';
 import { CloseIcon } from './icons';
 import { attachBackdropTouchLock, attachTouchScrollGuard, useBackDismiss } from '../../lib/mobileTouch';
 
+let activeConfirmArmCount = 0;
+
+/**
+ * Returns true while any inline two-step `useConfirmArm` / `useKeyedConfirmArm`
+ * control is currently armed and waiting for Escape to disarm it.
+ * Parent modals and sheets use this to avoid closing before the armed control disarms.
+ */
+export function hasActiveConfirmArm(): boolean {
+  return activeConfirmArmCount > 0;
+}
+
 /**
  * Two-step arm-then-confirm hook for destructive actions.
  * First click arms the control for `timeoutMs` (default 3500ms);
@@ -34,6 +45,7 @@ export function useConfirmArm(timeoutMs = 3500) {
 
   useEffect(() => {
     if (!armed) return;
+    activeConfirmArmCount += 1;
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
@@ -43,7 +55,10 @@ export function useConfirmArm(timeoutMs = 3500) {
       }
     };
     window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
+    return () => {
+      activeConfirmArmCount = Math.max(0, activeConfirmArmCount - 1);
+      window.removeEventListener('keydown', onKey, true);
+    };
   }, [armed, disarm]);
 
   useEffect(() => {
@@ -106,6 +121,7 @@ export function useKeyedConfirmArm(timeoutMs = 3500) {
 
   useEffect(() => {
     if (armedKey === null) return;
+    activeConfirmArmCount += 1;
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
@@ -115,7 +131,10 @@ export function useKeyedConfirmArm(timeoutMs = 3500) {
       }
     };
     window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
+    return () => {
+      activeConfirmArmCount = Math.max(0, activeConfirmArmCount - 1);
+      window.removeEventListener('keydown', onKey, true);
+    };
   }, [armedKey, disarm]);
 
   useEffect(() => {

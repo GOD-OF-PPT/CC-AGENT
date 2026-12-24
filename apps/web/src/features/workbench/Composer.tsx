@@ -50,7 +50,8 @@ import {
 } from '../../components/ui/icons';
 import { getEffortSignalLevel } from '../../components/ui/IconFirst';
 import { Button, StudioSelect } from '../../components/ui/primitives';
-import { useConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { hasActiveConfirmArm, useConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { CHILD_DISMISSIBLE_POPOVER_SELECTOR } from '../../lib/useModalFocus';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import {
@@ -1097,6 +1098,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const onKeyCapture = (e: globalThis.KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || hasActiveConfirmArm()) return;
         e.preventDefault();
         e.stopPropagation();
         setStashMenuOpen(false);
@@ -1174,6 +1176,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const onKeyCapture = (e: globalThis.KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        if (
+          e.defaultPrevented ||
+          hasActiveConfirmArm() ||
+          document.querySelector(
+            `${CHILD_DISMISSIBLE_POPOVER_SELECTOR}, .v3-model-popover.is-mobile-sheet, .v3-stash-popover.is-mobile-sheet`,
+          )
+        ) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         setOverflowOpen(false);
@@ -4967,7 +4978,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 </button>
               </div>
 
-              {/* Top Row: 5 Non-Duplicated Quick-Insert Icon Tiles (File / Skill / Terminal / Voice / Stash) */}
+              {/* Top 3x2 Grid: 6 Non-Duplicated Quick-Insert Icon Tiles (File / Skill / Terminal / Voice / Goal / Stash) */}
               <div className="v5-deck-top-strip">
                 <button
                   type="button"

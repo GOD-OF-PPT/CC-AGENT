@@ -12,9 +12,11 @@ import {
   type StoredHarnessCatalogItem,
 } from '../../lib/api';
 import { isTopmostModalContainer } from '../../lib/useModalFocus';
+import { ApprovalSheet, type ApprovalItem } from '../approvals/ApprovalSheet';
 import { Composer } from './Composer';
 import { DEFAULT_DRAFT_GOAL_STATE, GoalHudPanel } from './composer/GoalHudPanel';
 import { ModelPicker } from './composer/ModelPicker';
+import { pushThreadStash } from './composer/stashStore';
 import { TextPreviewModal } from './timeline/TextPreviewModal';
 
 const NOW_ISO = '2026-12-24T12:00:00.000Z';
@@ -651,5 +653,386 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
     expect(wbSrc).toContain('mobileRenameBackdropRef');
     expect(wbSrc).toContain('attachBackdropTouchLock(mobileRenameBackdropRef.current)');
     expect(wfSrc).toMatch(/if \(e\.nativeEvent\.isComposing \|\| e\.keyCode === 229\) return;\s*if \(e\.key === 'Enter'\) \{\s*e\.preventDefault\(\);\s*(?:e\.stopPropagation\(\);\s*)?commitCustomModel\(\);/);
+  });
+
+  it('isolates Escape inside ApprovalSheet so closing rejection note or disarming QuestionCard skip confirm never closes the sheet', () => {
+    mockViewport(1280, 800, false);
+    const onClose = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const shellApproval: ApprovalItem = {
+      id: 'apr-note-esc',
+      taskId: 't1',
+      sessionId: 's1',
+      hostId: 'h1',
+      harness: 'codex',
+      category: 'shell',
+      title: '执行高危命令',
+      commandText: 'rm -rf build',
+      filePath: null,
+      status: 'pending',
+      decisionNote: null,
+      requestedAt: NOW_ISO,
+      resolvedAt: null,
+    };
+
+    act(() => {
+      root.render(
+        <ApprovalSheet approval={shellApproval} onDecide={vi.fn(async () => {})} onClose={onClose} />,
+      );
+    });
+
+    // Open rejection note input (re-renders ApprovalCard with showNote=true)
+    const noteToggle = container.querySelector<HTMLButtonElement>('[data-approval-note-toggle="true"]');
+    expect(noteToggle).toBeTruthy();
+    act(() => {
+      noteToggle!.click();
+    });
+    const noteInput = container.querySelector<HTMLInputElement>('.v3-approval-note-row input');
+    expect(noteInput).toBeTruthy();
+
+    // Type into note input to verify keystrokes never break listener priority
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    act(() => {
+      setter.call(noteInput!, '先补充测试');
+      noteInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // IME composing Escape must neither close note input nor close sheet
+    act(() => {
+      const imeEsc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      Object.defineProperty(imeEsc, 'isComposing', { value: true });
+      window.dispatchEvent(imeEsc);
+    });
+    expect(container.querySelector('.v3-approval-note-row')).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // First real Escape closes ONLY the note input, NOT ApprovalSheet
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('.v3-approval-note-row')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Second Escape dismisses ApprovalSheet exactly once (never double-fires)
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // QuestionCard inside ApprovalSheet: armed skipConfirm disarms on first Escape without dismissing sheet
+    onClose.mockClear();
+    const questionApproval: ApprovalItem = {
+      id: 'apr-q-esc',
+      taskId: 't1',
+      sessionId: 's1',
+      hostId: 'h1',
+      harness: 'codex',
+      category: 'user_question',
+      title: '需要确认方案',
+      commandText: null,
+      filePath: null,
+      rawInputJson: {
+        questions: [
+          {
+            id: 'q1',
+            header: '部署方式',
+            question: '选择发布策略',
+            options: [{ label: '灰度发布' }, { label: '全量发布' }],
+          },
+        ],
+      },
+      status: 'pending',
+      decisionNote: null,
+      requestedAt: NOW_ISO,
+      resolvedAt: null,
+    };
+
+    act(() => {
+      root.render(
+        <ApprovalSheet approval={questionApproval} onDecide={vi.fn(async () => {})} onClose={onClose} />,
+      );
+    });
+
+    // Select an option so clicking "跳过" arms two-step useConfirmArm
+    const radio = container.querySelector<HTMLInputElement>('input[type="radio"]');
+    expect(radio).toBeTruthy();
+    act(() => {
+      radio!.click();
+    });
+    const skipBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('跳过'),
+    );
+    expect(skipBtn).toBeTruthy();
+    act(() => {
+      skipBtn!.click();
+    });
+    expect(skipBtn!.textContent).toContain('确认');
+
+    // First Escape disarms skipConfirm ONLY -> ApprovalSheet stays open & answer preserved
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(skipBtn!.textContent).not.toContain('确认');
+    expect(radio!.checked).toBe(true);
+
+    // Second Escape closes ApprovalSheet
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    act(() => root.unmount());
+  });
+
+  it('isolates child Escape inside Composer mobile control deck & stash sheet and uses 3x2 grid at 320px', async () => {
+    mockViewport(320, 640, true);
+    vi.spyOn(skillsApi, 'list').mockResolvedValue({ items: [] });
+    pushThreadStash('new:deck-esc', { prompt: '已暂存的长草稿内容', chips: [] });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <Composer
+          composerMode="new"
+          threadKey="new:deck-esc"
+          activeTask={null}
+          activeTaskPriorHarnesses={[]}
+          activeHost={makeHost()}
+          activeProjectId={null}
+          modelCatalogs={[]}
+          modelChannels={[]}
+          currentHarness="codex"
+          currentModel="gpt-5.4"
+          currentEffort="high"
+          currentPerm="auto_in_worktree"
+          draftMode="worktree"
+          onChangeDraftHarness={vi.fn()}
+          onChangeModel={vi.fn()}
+          onChangeEffort={vi.fn()}
+          onChangePerm={vi.fn()}
+          onChangeDraftMode={vi.fn()}
+          prompt=""
+          onChangePrompt={vi.fn()}
+          chips={[]}
+          onChangeChips={vi.fn()}
+          attachments={[]}
+          onChangeAttachments={vi.fn()}
+          queueItems={[]}
+          onDeleteQueueItem={vi.fn(async () => {})}
+          onPromoteQueueItem={vi.fn(async () => {})}
+          onResumeQueue={vi.fn(async () => {})}
+          workspaceFiles={[]}
+          recentTasks={[]}
+          busy={false}
+          canCreateNew={true}
+          onSubmit={vi.fn(async () => {})}
+          onImmediateSwitchHarness={vi.fn(async () => {})}
+          onInterrupt={vi.fn(async () => {})}
+          onOpenDiff={vi.fn()}
+          onOpenSwitchStrip={vi.fn()}
+          onZoomImage={vi.fn()}
+          onError={vi.fn()}
+          onNotice={vi.fn()}
+        />,
+      );
+    });
+
+    // Open mobile '+' control deck -> 6 quick-insert tiles rendered cleanly
+    const moreBtn = container.querySelector<HTMLButtonElement>('button[aria-label="更多发送选项"]');
+    expect(moreBtn).toBeTruthy();
+    act(() => {
+      moreBtn!.click();
+    });
+    const deckSheet = document.body.querySelector('.v5-composer-deck-sheet');
+    expect(deckSheet).toBeTruthy();
+    expect(deckSheet!.querySelectorAll('.v5-deck-top-strip > button')).toHaveLength(6);
+
+    // Open child StudioSelect permission dropdown inside control deck
+    const permTrigger = deckSheet!.querySelector<HTMLButtonElement>('button[aria-label="切换权限档位"]');
+    expect(permTrigger).toBeTruthy();
+    act(() => {
+      permTrigger!.click();
+    });
+    expect(document.body.querySelector('.cc-studio-select-menu')).toBeTruthy();
+
+    // First Escape closes ONLY StudioSelect menu; control deck sheet remains open
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(document.body.querySelector('.cc-studio-select-menu')).toBeNull();
+    expect(document.body.querySelector('.v5-composer-deck-sheet')).toBeTruthy();
+
+    // Second Escape closes the control deck sheet
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(document.body.querySelector('.v5-composer-deck-sheet')).toBeNull();
+
+    // Open mobile Stash sheet -> arm "清空全部" -> first Escape only disarms without closing sheet
+    const viewStashBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('.v3-stash-pill button')).find((b) =>
+      b.textContent?.includes('查看全文') || b.textContent?.includes('全部'),
+    );
+    expect(viewStashBtn).toBeTruthy();
+    act(() => {
+      viewStashBtn!.click();
+    });
+    const stashSheet = document.body.querySelector('.v3-stash-popover.is-mobile-sheet');
+    expect(stashSheet).toBeTruthy();
+    const clearAllBtn = Array.from(stashSheet!.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('清空全部'),
+    );
+    expect(clearAllBtn).toBeTruthy();
+    act(() => {
+      clearAllBtn!.click();
+    });
+    expect(clearAllBtn!.textContent).toContain('确认清空');
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(document.body.querySelector('.v3-stash-popover.is-mobile-sheet')).toBeTruthy();
+    expect(clearAllBtn!.textContent).toBe('清空全部');
+
+    // Second Escape closes Stash sheet
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(document.body.querySelector('.v3-stash-popover.is-mobile-sheet')).toBeNull();
+
+    // Verify 320px/375px CSS grid safety on mobile control deck & 5-item mobile dock
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8');
+    expect(css).toMatch(/\.v5-deck-top-strip\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/);
+    expect(css).toMatch(/\.v5-mobile-icon-dock\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\);/);
+
+    await act(async () => root.unmount());
+  });
+
+  it('guards mobile sidebar drawer Escape against IME composition and restores focus from thread action sheet without closing drawer', () => {
+    mockViewport(375, 667, true);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <AppShell
+          user={{
+            id: 'u1',
+            username: 'gordon',
+            displayName: 'Gordon',
+            preferences: {
+              theme: 'light',
+              themePreset: 'song_zen',
+              defaultCloneRootWindows: 'E:/githome',
+              defaultCloneRootMac: '~/githome',
+              dndEnabled: false,
+              dndStart: '23:00',
+              dndEnd: '08:00',
+            },
+            createdAt: NOW_ISO,
+          }}
+          theme="light"
+          themePreset="song_zen"
+          wsSnapshot={{ connected: true, phase: 'connected', rttMs: 22, attempt: 0, degraded: false }}
+          hosts={[makeHost()]}
+          projects={[]}
+          unifiedSessions={[
+            {
+              key: 'ext:s-ime',
+              kind: 'external',
+              id: 's-ime',
+              hostId: 'h1',
+              harness: 'codex',
+              title: 'IME Drawer Thread',
+              subtitle: 'CC-AGENT',
+              projectId: null,
+              projectLabel: 'CC-AGENT',
+              status: 'completed',
+              activeWriting: false,
+              pinned: false,
+              pinOrder: 0,
+              unread: false,
+              lifecycleState: 'active',
+              snoozedUntil: null,
+              updatedAt: NOW_ISO,
+              originKind: 'external_local',
+            },
+          ]}
+          pendingApprovalCount={0}
+          selectedHostId="h1"
+          selection={{ kind: 'new', projectId: null }}
+          onSelectHost={vi.fn()}
+          onSelectSession={vi.fn()}
+          onTogglePin={vi.fn()}
+          onToggleSettle={vi.fn()}
+          onOpenNewTask={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenJumpPalette={vi.fn()}
+          onOpenSecondaryView={vi.fn()}
+          onProbeOrReconnect={vi.fn()}
+          onToggleTheme={vi.fn()}
+          onSelectThemePreset={vi.fn()}
+          onLogout={vi.fn()}
+        >
+          <div>workspace</div>
+        </AppShell>,
+      );
+    });
+
+    const expandBtn = container.querySelector<HTMLButtonElement>('button[aria-label="展开左侧会话轨"]');
+    expect(expandBtn).toBeTruthy();
+    act(() => {
+      expandBtn!.click();
+    });
+    const sidebar = container.querySelector('aside.v3-sidebar') as HTMLElement;
+    expect(sidebar.className).not.toContain('collapsed');
+
+    // IME composing Escape inside sidebar search input must NOT close mobile drawer
+    const searchInput = container.querySelector<HTMLInputElement>('.v3-search-box input');
+    expect(searchInput).toBeTruthy();
+    act(() => {
+      searchInput!.focus();
+      const imeEsc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      Object.defineProperty(imeEsc, 'isComposing', { value: true });
+      searchInput!.dispatchEvent(imeEsc);
+    });
+    expect(sidebar.className).not.toContain('collapsed');
+
+    act(() => {
+      const ime229 = new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229, bubbles: true, cancelable: true });
+      searchInput!.dispatchEvent(ime229);
+    });
+    expect(sidebar.className).not.toContain('collapsed');
+
+    // Open mobile thread action sheet via ⋯ button -> first Escape closes sheet & restores focus, keeping drawer open
+    const moreBtn = container.querySelector<HTMLButtonElement>('.v3-thread-touch-more-btn');
+    expect(moreBtn).toBeTruthy();
+    act(() => {
+      moreBtn!.focus();
+      moreBtn!.click();
+    });
+    expect(document.body.querySelector('.v3-thread-action-sheet')).toBeTruthy();
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(document.body.querySelector('.v3-thread-action-sheet')).toBeNull();
+    expect(sidebar.className).not.toContain('collapsed');
+    expect(document.activeElement).toBe(moreBtn);
+
+    // Second Escape closes the mobile drawer cleanly
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(sidebar.className).toContain('collapsed');
+
+    act(() => root.unmount());
   });
 });
