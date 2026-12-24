@@ -346,6 +346,7 @@ export function DharmaWoodenFishWidget({
     beatIntervalMs ?? (tempoMode === 'serene' ? SERENE_BEAT_INTERVAL_MS : DEFAULT_BEAT_INTERVAL_MS);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const restoreReaderFocusRef = useRef(true);
   const voicePlayerRef = useRef<DharmaChantVoicePlayer | null>(null);
   if (!voicePlayerRef.current) {
     voicePlayerRef.current = new DharmaChantVoicePlayer();
@@ -721,23 +722,40 @@ export function DharmaWoodenFishWidget({
     };
   }, [clearBeatTimer, clearStrikePoseTimer, collapsed, effectiveBeatMs, scheduleTimedAutoBeat, stopVoicePlayback]);
 
-  useBackDismiss(readerOpen, () => setReaderOpen(false), 'dharma-sutra-reader');
+  useBackDismiss(
+    readerOpen,
+    () => {
+      restoreReaderFocusRef.current = false;
+      setReaderOpen(false);
+    },
+    'dharma-sutra-reader',
+  );
 
-  // Close Sutra Scroll Reader popover on outside click or Escape
+  // Close Sutra Scroll Reader popover on outside click or capture-phase Escape (with IME guard & focus restoration)
   useEffect(() => {
     if (!readerOpen) return;
+    restoreReaderFocusRef.current = true;
+    const prevFocused =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
     const onPointerDown = (e: PointerEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        restoreReaderFocusRef.current = false;
         setReaderOpen(false);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        restoreReaderFocusRef.current = true;
         setReaderOpen(false);
       }
     };
     document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyCapture, true);
     const popoverEl = rootRef.current?.querySelector<HTMLElement>('.dharma-sutra-popover') ?? null;
     const detachTouch = popoverEl
       ? attachTouchScrollGuard(popoverEl, {
@@ -747,8 +765,11 @@ export function DharmaWoodenFishWidget({
       : undefined;
     return () => {
       document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyCapture, true);
       detachTouch?.();
+      if (restoreReaderFocusRef.current && prevFocused && prevFocused.isConnected) {
+        prevFocused.focus();
+      }
     };
   }, [readerOpen]);
 

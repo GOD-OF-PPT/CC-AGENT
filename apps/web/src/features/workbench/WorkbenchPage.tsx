@@ -822,18 +822,20 @@ export function WorkbenchPage({
         setViewFilterOpen(false);
       }
     };
-    const onKey = (e: globalThis.KeyboardEvent) => {
+    const onKeyCapture = (e: globalThis.KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         setHeaderMoreOpen(false);
         setViewFilterOpen(false);
       }
     };
     window.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKeyCapture, true);
     return () => {
       window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKeyCapture, true);
     };
   }, [headerMoreOpen, viewFilterOpen]);
 
@@ -860,10 +862,11 @@ export function WorkbenchPage({
     if (!inspectorOpen || !isMobileDockViewport || typeof document === 'undefined') return;
     document.body.classList.add('v3-mobile-dock-open');
     const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
       if (
         e.key === 'Escape' &&
         !document.querySelector(
-          '.v3-modal-backdrop, .v3-approval-sheet-backdrop, .v3-model-sheet-backdrop, .v3-mobile-sheet-backdrop, .v3-terminal-shell.is-fullscreen',
+          '.v3-modal-backdrop, .v3-approval-sheet-backdrop, .v3-model-sheet-backdrop, .v3-mobile-sheet-backdrop, .v3-terminal-shell.is-fullscreen, .dharma-sutra-popover, .v3-diff-git-popover, .v3-rewind-confirm',
         )
       ) {
         e.preventDefault();
@@ -3753,17 +3756,19 @@ export function WorkbenchPage({
     const detachCard = sessionSheetCardRef.current
       ? attachTouchScrollGuard(sessionSheetCardRef.current, { allowSelfVerticalScroll: true })
       : undefined;
-    const onKey = (e: KeyboardEvent) => {
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         setMobileSessionSheetOpen(false);
       }
     };
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKeyCapture, true);
     return () => {
       detachBg?.();
       detachCard?.();
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKeyCapture, true);
     };
   }, [mobileSessionSheetOpen]);
 

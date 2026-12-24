@@ -548,38 +548,57 @@ export function RightInspectorDock({
     }
   }, [rewindDrawerRequestSeq]);
 
+  const restoreGitMenuFocusRef = useRef(false);
+
   useEffect(() => {
     if (!gitMenuOpen) {
       mergeConfirm.disarm();
       return;
     }
+    restoreGitMenuFocusRef.current = false;
+    const prevFocused =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
     const onDown = (e: PointerEvent) => {
       if (gitMenuRef.current && gitMenuRef.current.contains(e.target as Node)) return;
+      restoreGitMenuFocusRef.current = false;
       setGitMenuOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => {
+    const onKeyCapture = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') setGitMenuOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        restoreGitMenuFocusRef.current = true;
+        setGitMenuOpen(false);
+      }
     };
     document.addEventListener('pointerdown', onDown, true);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKeyCapture, true);
     return () => {
       document.removeEventListener('pointerdown', onDown, true);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKeyCapture, true);
+      if (restoreGitMenuFocusRef.current && prevFocused && prevFocused.isConnected) {
+        prevFocused.focus();
+      }
     };
   }, [gitMenuOpen, mergeConfirm.disarm]);
 
   useEffect(() => {
     if (!confirmRewindTarget) return;
-    const onKey = (e: KeyboardEvent) => {
+    const onKeyCapture = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape' && !diffActionBusy) {
+      if (e.key === 'Escape') {
         e.preventDefault();
-        setConfirmRewindTarget(null);
+        e.stopPropagation();
+        if (!diffActionBusy) {
+          setConfirmRewindTarget(null);
+        }
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKeyCapture, true);
+    return () => window.removeEventListener('keydown', onKeyCapture, true);
   }, [confirmRewindTarget, diffActionBusy]);
 
   // Switch to specific turn checkpoint diff when requested from TurnRollupCard

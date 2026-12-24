@@ -5,6 +5,9 @@ export const CHILD_DISMISSIBLE_POPOVER_SELECTOR = [
   '.cc-studio-select-menu',
   '.v3-branch-popover',
   '.v3-ctx-ring-popover',
+  '.dharma-sutra-popover',
+  '.v3-diff-git-popover',
+  '.v3-rewind-confirm',
 ].join(', ');
 
 const FOCUSABLE_SELECTOR = [

@@ -277,6 +277,30 @@ func TestSharedDirectorySymlinkExcludedFromGitStatusDiffMergeAndListFiles(t *tes
 	if !strings.Contains(tracked, "feature.txt") {
 		t.Fatalf("expected feature.txt merged into main, got: %q", tracked)
 	}
+	// Regression guard (Windows NTFS Junction zero-loss): `git worktree remove --force`
+	// must NEVER recurse through `<wt>/node_modules` junction and wipe `repo/node_modules`!
+	pkgABytes, err := os.ReadFile(filepath.Join(repo, "node_modules", "pkg-a", "index.js"))
+	if err != nil || string(pkgABytes) != "module.exports = 1;\n" {
+		t.Fatalf("FinishWorktree merge destroyed main repo shared node_modules contents: err=%v body=%q", err, string(pkgABytes))
+	}
+
+	// Also verify FinishWorktree discard preserves main repo shared node_modules contents intact
+	resDiscard, err := CreateWorktreeWithOptions(CreateWorktreeOptions{
+		RepoPath:        repo,
+		TaskID:          "tsk_symlink_discard",
+		Mode:            "worktree",
+		SkipSetupScript: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("CreateWorktreeWithOptions for discard failed: %v", err)
+	}
+	if _, err := FinishWorktree(repo, resDiscard.WorktreePath, resDiscard.BranchName, resDiscard.BaseBranch, "discard", ""); err != nil {
+		t.Fatalf("FinishWorktree discard failed: %v", err)
+	}
+	pkgAAfterDiscard, err := os.ReadFile(filepath.Join(repo, "node_modules", "pkg-a", "index.js"))
+	if err != nil || string(pkgAAfterDiscard) != "module.exports = 1;\n" {
+		t.Fatalf("FinishWorktree discard destroyed main repo shared node_modules contents: err=%v body=%q", err, string(pkgAAfterDiscard))
+	}
 }
 
 func TestPnpmWorkspaceSubpackageNodeModulesMirroredWithWorktreeIsolation(t *testing.T) {
@@ -381,6 +405,19 @@ func TestPnpmWorkspaceSubpackageNodeModulesMirroredWithWorktreeIsolation(t *test
 	}
 	if strings.Contains(status, "node_modules") {
 		t.Fatalf("expected node_modules excluded from git status, got: %q", status)
+	}
+
+	// Disposing the pnpm worktree must leave the main repo's .pnpm store & workspace node_modules intact
+	if _, err := FinishWorktree(repo, res.WorktreePath, res.BranchName, res.BaseBranch, "discard", ""); err != nil {
+		t.Fatalf("FinishWorktree discard on pnpm workspace worktree failed: %v", err)
+	}
+	mainHonoAfter, err := os.ReadFile(filepath.Join(repo, "node_modules", ".pnpm", "hono@1", "node_modules", "hono", "index.js"))
+	if err != nil || string(mainHonoAfter) != "hono-ok" {
+		t.Fatalf("FinishWorktree discard wiped main repo .pnpm store contents: err=%v body=%q", err, string(mainHonoAfter))
+	}
+	mainLinkedHono, err := os.ReadFile(filepath.Join(repo, "apps", "cloud", "node_modules", "hono", "index.js"))
+	if err != nil || string(mainLinkedHono) != "hono-ok" {
+		t.Fatalf("FinishWorktree discard broke main repo apps/cloud/node_modules link: err=%v body=%q", err, string(mainLinkedHono))
 	}
 }
 

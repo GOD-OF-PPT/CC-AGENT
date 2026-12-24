@@ -1,6 +1,14 @@
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AutomationScheduler, matchesCron } from '../src/automations/routes.js';
+import {
+  AutomationScheduler,
+  createAutomationRoutes,
+  isValidCronExpr,
+  isValidFiveFieldCronExpr,
+  matchesCron,
+} from '../src/automations/routes.js';
+import type { AuthEnv } from '../src/auth/middleware.js';
+import type { ContextService } from '../src/context/service.js';
 import { createDb, type DbHandle } from '../src/db/index.js';
 import {
   automationRuns,
@@ -9,13 +17,18 @@ import {
   hosts,
   projects,
   sessions,
+  stepRuns,
   tasks,
+  workflowRuns,
+  workflows,
 } from '../src/db/schema.js';
 import type { HostHub } from '../src/hosts/hub.js';
 import { McpOrchestrationService } from '../src/mcp/server.js';
+import type { PushService } from '../src/push/service.js';
 import type { SessionService } from '../src/sessions/service.js';
-import type { TaskService } from '../src/tasks/service.js';
-import type { WorkflowEngine } from '../src/workflows/engine.js';
+import { TaskService } from '../src/tasks/service.js';
+import { WorkflowEngine } from '../src/workflows/engine.js';
+import { Hono } from 'hono';
 
 describe('AutomationScheduler existing-task watchdog & wakeup', () => {
   let dbHandle: DbHandle;
@@ -46,7 +59,7 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
     interruptTaskSpy = vi.fn(async () => {});
 
     await dbHandle.executeRaw(
-      'TRUNCATE TABLE automation_runs, automations, approvals, host_events, sessions, tasks, projects, hosts, audit_logs CASCADE;',
+      'TRUNCATE TABLE step_runs, workflow_runs, workflows, automation_runs, automations, approvals, host_events, sessions, tasks, projects, hosts, audit_logs CASCADE;',
     );
 
     await dbHandle.db.insert(hosts).values([
@@ -835,5 +848,228 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
     const res = await scheduler.trigger('auto_wd_same_ms', 'system:cron');
     expect(res.status).toBe('completed_target');
     expect(sendMessageSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects out-of-range, inverted-range, zero-step, and unfireable @once crons across createSchedule, syncTaskWatchdog, and PATCH /:id', async () => {
+    expect(isValidFiveFieldCronExpr('*/15 9-17 1,15 1-12 0-7')).toBe(true);
+    expect(isValidFiveFieldCronExpr('5/15 * * * 7')).toBe(true);
+    expect(isValidFiveFieldCronExpr('60 * * * *')).toBe(false);
+    expect(isValidFiveFieldCronExpr('0 24 * * *')).toBe(false);
+    expect(isValidFiveFieldCronExpr('0 9 0 * *')).toBe(false);
+    expect(isValidFiveFieldCronExpr('0 9 32 * *')).toBe(false);
+    expect(isValidFiveFieldCronExpr('0 9 * 13 *')).toBe(false);
+    expect(isValidFiveFieldCronExpr('0 9 * * 8')).toBe(false);
+    expect(isValidFiveFieldCronExpr('30-10 * * * *')).toBe(false);
+    expect(isValidFiveFieldCronExpr('*/0 * * * *')).toBe(false);
+    expect(isValidFiveFieldCronExpr('bad five word cron expr')).toBe(false);
+    expect(isValidFiveFieldCronExpr('@once')).toBe(false);
+    expect(isValidCronExpr('@once')).toBe(true);
+
+    // 1. createSchedule rejects 5-token garbage & out-of-range fields instead of storing silent zombies
+    await expect(
+      scheduler.createSchedule({
+        projectId: PROJECT_ID,
+        name: 'invalid-words',
+        cronExpr: 'foo bar baz qux quux',
+        actor: 'tester',
+      }),
+    ).rejects.toThrow(/valid 5-field cron/i);
+    await expect(
+      scheduler.createSchedule({
+        projectId: PROJECT_ID,
+        name: 'invalid-hour',
+        cronExpr: '0 25 * * *',
+        actor: 'tester',
+      }),
+    ).rejects.toThrow(/valid 5-field cron/i);
+
+    // 2. syncTaskWatchdog rejects @once and out-of-range fields
+    await expect(
+      scheduler.syncTaskWatchdog(TASK_ID, {
+        enabled: true,
+        cronExpr: '30-10 * * * *',
+        actor: 'tester',
+      }),
+    ).rejects.toThrow(/valid 5-field cron/i);
+
+    // 3. PATCH /:id blocks out-of-range crons, enabled @once without runAt, and workflow mode without workflowId
+    const valid = await scheduler.createSchedule({
+      projectId: PROJECT_ID,
+      name: 'valid-periodic',
+      cronExpr: '0 9 * * *',
+      actor: 'tester',
+    });
+
+    const app = new Hono<AuthEnv>();
+    app.use('*', async (c, next) => {
+      c.set('auth', {
+        user: {
+          id: 'u_test',
+          username: 'tester',
+          displayName: 'Tester',
+          createdAt: new Date(),
+        },
+        sessionId: 'sess_test',
+        csrfToken: 'csrf_test',
+      } as AuthEnv['Variables']['auth']);
+      await next();
+    });
+    app.route('/automations', createAutomationRoutes(dbHandle.db, scheduler));
+
+    const badRangePatch = await app.request(`/automations/${valid.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cronExpr: '0 24 * * *' }),
+    });
+    expect(badRangePatch.status).toBe(400);
+
+    const zombieOncePatch = await app.request(`/automations/${valid.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cronExpr: '@once' }),
+    });
+    expect(zombieOncePatch.status).toBe(400);
+
+    const missingWfPatch = await app.request(`/automations/${valid.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'workflow' }),
+    });
+    expect(missingWfPatch.status).toBe(400);
+  });
+
+  it('queues scheduled multi-step workflows offline without degrading to plain tasks and self-heals upon host reconnect', async () => {
+    let online = false;
+    const startedStepPrompts: string[] = [];
+    const realHub = {
+      isHostOnline: () => online,
+      hasHostCapability: () => true,
+      onHostOnline: vi.fn(),
+      onHostEvent: vi.fn(),
+      broadcastToClients: vi.fn(),
+      requestHost: vi.fn(async (_hostId: string, frame: { type: string; payload?: Record<string, unknown> }) => {
+        if (frame.type === 'git.worktree.create') {
+          return {
+            worktreePath: 'E:\\tuilan\\.wt\\wf',
+            branchName: 'cc/wf-auto',
+            baseBranch: 'main',
+            mode: String(frame.payload?.mode ?? 'main_dir'),
+          };
+        }
+        return { ok: true };
+      }),
+    } as unknown as HostHub;
+
+    const realTaskService = new TaskService(dbHandle.db, realHub);
+    const mockContextService = {
+      resolvePromptVariables: vi.fn(async (tpl: string, t: { title: string; description: string }) =>
+        tpl.replaceAll('{{task_title}}', t.title).replaceAll('{{task_goal}}', t.description),
+      ),
+      refreshTaskLedger: vi.fn(async () => {}),
+    } as unknown as ContextService;
+    const wfSessionService = {
+      onSoftBudgetExceeded: vi.fn(),
+      onTaskTurnSettled: vi.fn(),
+      sendMessage: sendMessageSpy,
+      interruptTask: interruptTaskSpy,
+      evaluateTaskSwitchPreflight: vi.fn(async () => null),
+      startSessionForTask: vi.fn(async (t: { id: string }, _p: unknown, opts: { sessionId?: string; initialPrompt?: string }) => {
+        startedStepPrompts.push(opts.initialPrompt ?? '');
+        return { id: opts.sessionId ?? `ses_${t.id}` };
+      }),
+    } as unknown as SessionService;
+    const mockPush = { notifyOwner: vi.fn(async () => {}) } as unknown as PushService;
+
+    const realWorkflowEngine = new WorkflowEngine(
+      dbHandle.db,
+      realHub,
+      realTaskService,
+      wfSessionService,
+      mockContextService,
+      mockPush,
+    );
+    realTaskService.setOnTaskDispatched(async (task) => {
+      if (task.source === 'workflow') {
+        await realWorkflowEngine.resumeQueuedWorkflowForTask(task);
+      }
+    });
+    const wfScheduler = new AutomationScheduler(
+      dbHandle.db,
+      realHub,
+      realTaskService,
+      realWorkflowEngine,
+      wfSessionService,
+    );
+
+    // Upfront validation: mode='workflow' requires an existing workflowId
+    await expect(
+      wfScheduler.createSchedule({
+        projectId: PROJECT_ID,
+        name: 'missing-wf-id',
+        cronExpr: '0 9 * * *',
+        mode: 'workflow',
+        actor: 'tester',
+      }),
+    ).rejects.toThrow(/workflowId is required/i);
+    await expect(
+      wfScheduler.createSchedule({
+        projectId: PROJECT_ID,
+        name: 'unknown-wf-id',
+        cronExpr: '0 9 * * *',
+        mode: 'workflow',
+        workflowId: 'wf_does_not_exist',
+        actor: 'tester',
+      }),
+    ).rejects.toThrow(/Workflow not found/i);
+
+    const wfAuto = await wfScheduler.createSchedule({
+      projectId: PROJECT_ID,
+      name: '每日边界审计流',
+      cronExpr: '0 9 * * *',
+      mode: 'workflow',
+      workflowId: 'wf_builtin_audit',
+      prompt: '检查离线自愈链路',
+      offlinePolicy: 'queue',
+      actor: 'tester',
+    });
+
+    // Trigger while host is OFFLINE -> must create a queued workflow_run (NOT degrade to source='cron' plain task!)
+    const trig = await wfScheduler.trigger(wfAuto.id, 'system:cron');
+    expect(trig.status).toBe('queued_offline');
+    expect(trig.taskId).toBeTruthy();
+    expect(startedStepPrompts).toHaveLength(0);
+
+    const [queuedTask] = await dbHandle.db.select().from(tasks).where(eq(tasks.id, trig.taskId!));
+    expect(queuedTask?.source).toBe('workflow');
+    expect(queuedTask?.queuedOffline).toBe(true);
+    expect(queuedTask?.status).toBe('queued');
+
+    const [queuedWfRun] = await dbHandle.db
+      .select()
+      .from(workflowRuns)
+      .where(eq(workflowRuns.taskId, trig.taskId!));
+    expect(queuedWfRun).toBeTruthy();
+    expect(queuedWfRun?.workflowId).toBe('wf_builtin_audit');
+    expect(queuedWfRun?.status).toBe('queued');
+
+    // Host reconnects -> drainConcurrencyQueue dispatches task and resumes multi-step workflow Step 0!
+    online = true;
+    await realTaskService.drainConcurrencyQueue(HOST_ID);
+
+    const [resumedWfRun] = await dbHandle.db
+      .select()
+      .from(workflowRuns)
+      .where(eq(workflowRuns.id, queuedWfRun!.id));
+    expect(resumedWfRun?.status).toBe('running');
+
+    const steps = await dbHandle.db
+      .select()
+      .from(stepRuns)
+      .where(eq(stepRuns.workflowRunId, queuedWfRun!.id));
+    expect(steps).toHaveLength(1);
+    expect(steps[0]?.stepIndex).toBe(0);
+    expect(steps[0]?.status).toBe('running');
+    expect(startedStepPrompts[0]).toContain('[WORKFLOW_AUDIT_ARCH]');
+    expect(startedStepPrompts[0]).toContain('检查离线自愈链路');
   });
 });

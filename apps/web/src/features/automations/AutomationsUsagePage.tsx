@@ -103,12 +103,64 @@ function formatDateTimeSafe(iso: string | null | undefined): string {
   });
 }
 
-function isValidFiveFieldCron(expr: string): boolean {
+const FIVE_FIELD_CRON_BOUNDS: ReadonlyArray<readonly [number, number]> = [
+  [0, 59],
+  [0, 23],
+  [1, 31],
+  [1, 12],
+  [0, 7],
+];
+
+export function isValidFiveFieldCron(expr: string): boolean {
   const trimmed = expr.trim();
-  if (!trimmed) return false;
-  if (trimmed === '@once') return true;
+  if (!trimmed || trimmed === '@once') return false;
   const parts = trimmed.split(/\s+/);
-  return parts.length === 5 && parts.every((p) => /^[\d*,/-]+$/.test(p));
+  if (parts.length !== 5) return false;
+  return parts.every((field, idx) => {
+    const [min, max] = FIVE_FIELD_CRON_BOUNDS[idx]!;
+    return field.split(',').every((rawPart) => {
+      const p = rawPart.trim();
+      if (!p) return false;
+      if (p === '*') return true;
+      const slashParts = p.split('/');
+      if (slashParts.length > 2 || !slashParts[0]) return false;
+      if (slashParts.length === 2) {
+        const stepStr = slashParts[1]!;
+        if (!/^[1-9]\d*$/.test(stepStr) || Number(stepStr) <= 0) return false;
+      }
+      const rangePart = slashParts[0]!;
+      if (rangePart === '*') return true;
+      if (rangePart.includes('-')) {
+        const segs = rangePart.split('-');
+        if (segs.length !== 2 || !/^\d+$/.test(segs[0]!) || !/^\d+$/.test(segs[1]!)) return false;
+        const lo = Number(segs[0]);
+        const hi = Number(segs[1]);
+        return lo >= min && hi <= max && lo <= hi;
+      }
+      if (!/^\d+$/.test(rangePart)) return false;
+      const exact = Number(rangePart);
+      return exact >= min && exact <= max;
+    });
+  });
+}
+
+export function formatAutomationRunStatus(status: string): string {
+  if (status === 'dispatched') return '已派发';
+  if (status === 'revived') return '已自动续跑';
+  if (status === 'woken') return '已唤醒';
+  if (status === 'completed_target') return '目标已完结停用';
+  if (status === 'healthy_running') return '健康运行中';
+  if (status === 'healthy_waiting_subtasks') return '等待子任务推进中';
+  if (status === 'skipped_busy') return '运行中已跳过';
+  if (status === 'queued_offline') return '离线排队';
+  if (status === 'skipped_offline') return '离线跳过';
+  if (status === 'skipped_backoff') return '连续无进展熔断退避';
+  if (status === 'skipped_waiting_human') return '等待人工审批跳过';
+  if (status === 'skipped_user_interrupted') return '人工中断保护跳过';
+  if (status === 'skipped_terminal') return '目标已终态跳过';
+  if (status === 'skipped_missing_target') return '目标不存在跳过';
+  if (status === 'failed' || status === 'error') return '执行失败';
+  return `状态：${status}`;
 }
 
 const HARNESS_SUBSCRIPTION_ORDER: HarnessKind[] = ['claude', 'codex', 'antigravity', 'droid', 'dsh'];
@@ -1022,15 +1074,7 @@ export function AutomationsUsagePage({
   }
 
   function formatRunStatus(status: string): string {
-    if (status === 'dispatched') return '已派发';
-    if (status === 'revived') return '已自动续跑';
-    if (status === 'woken') return '已唤醒';
-    if (status === 'healthy_running') return '健康运行中';
-    if (status === 'skipped_busy') return '运行中已跳过';
-    if (status === 'queued_offline') return '离线排队';
-    if (status === 'skipped_offline') return '离线跳过';
-    if (status === 'failed' || status === 'error') return '执行失败';
-    return `状态：${status}`;
+    return formatAutomationRunStatus(status);
   }
 
   function pickDefaultBackupSlot(

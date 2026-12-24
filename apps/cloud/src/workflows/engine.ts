@@ -1132,6 +1132,7 @@ export class WorkflowEngine {
     stepsOverride?: WorkflowStepDef[];
     autoSwitchEnabled?: boolean;
     safeReturnEnabled?: boolean;
+    allowOfflineQueue?: boolean;
     actor: string;
     ip?: string;
     userAgent?: string;
@@ -1146,7 +1147,8 @@ export class WorkflowEngine {
     ]);
     if (!wf) throw new Error('Workflow not found');
     if (!proj) throw new Error('Project not found');
-    if (!this.hub.isHostOnline(proj.hostId)) {
+    const hostOnline = this.hub.isHostOnline(proj.hostId);
+    if (!hostOnline && !input.allowOfflineQueue) {
       throw new Error('目标项目所属宿主机当前离线，请待宿主机在线后再启动多步工作流');
     }
 
@@ -1196,7 +1198,10 @@ export class WorkflowEngine {
       firstEffort = live.effort;
     }
 
-    // Step 0 proactive quota & availability boundary guard BEFORE creating task/workflow_run
+    // Step 0 proactive quota & availability boundary guard BEFORE creating task/workflow_run.
+    // When queueing offline (`allowOfflineQueue && !hostOnline`), still block impossible hard-config
+    // errors (disabled channel / uninstalled CLI), while deferring transient quota checks to live
+    // `launchStep` upon host reconnect so quota resets during offline downtime are honored cleanly.
     let proactiveOriginal: { harness: HarnessKind; channelId: string | null; model: string } | null = null;
     const firstAvail = await this.checkExecutorAvailability(
       proj.hostId,
@@ -1204,7 +1209,7 @@ export class WorkflowEngine {
       firstChannelId,
       firstModel,
     );
-    if (!firstAvail.available) {
+    if (!firstAvail.available && (hostOnline || !firstAvail.exhausted)) {
       if (Boolean(input.autoSwitchEnabled) && firstAvail.autoSwitchAllowed) {
         const candidates = await this.collectFallbackCandidates(
           proj.hostId,
