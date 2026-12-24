@@ -4,20 +4,29 @@ import path from 'node:path';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useRef } from 'react';
 import { AppShell } from '../../components/layout/AppShell';
+import { StudioSelect } from '../../components/ui/primitives';
 import {
+  projectsApi,
   skillsApi,
   type HostItem,
   type ModelChannelItem,
+  type QuotaStateItem,
   type StoredHarnessCatalogItem,
 } from '../../lib/api';
-import { isTopmostModalContainer } from '../../lib/useModalFocus';
+import { resolveQuotaDisplay } from '../../lib/quotaDisplay';
+import { isTopmostModalContainer, useModalFocus } from '../../lib/useModalFocus';
 import { ApprovalSheet, type ApprovalItem } from '../approvals/ApprovalSheet';
+import { JumpPaletteModal } from '../modals/JumpPaletteModal';
+import { ShortcutsHelpModal } from '../modals/ShortcutsHelpModal';
+import { CodexQuotaInfoButton } from '../quotas/CodexQuotaInfoPopover';
 import { Composer } from './Composer';
 import { DEFAULT_DRAFT_GOAL_STATE, GoalHudPanel } from './composer/GoalHudPanel';
 import { ModelPicker } from './composer/ModelPicker';
 import { pushThreadStash } from './composer/stashStore';
 import { TextPreviewModal } from './timeline/TextPreviewModal';
+import { TimelineFindBar } from './timeline/TimelineFindBar';
 
 const NOW_ISO = '2026-12-24T12:00:00.000Z';
 
@@ -1034,5 +1043,307 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
     expect(sidebar.className).toContain('collapsed');
 
     act(() => root.unmount());
+  });
+
+  it('preserves Tab focus inside portaled CodexQuotaInfoPopover and searchable StudioSelect within useModalFocus modals and yields to Lightbox/Quota sheets', () => {
+    mockViewport(1280, 820, false);
+    const onCloseModal = vi.fn();
+    const quotaItem: QuotaStateItem = {
+      id: 'qst_modal_tab',
+      hostId: 'h1',
+      harness: 'codex',
+      modelKey: 'codex-account',
+      usedPercent: 12,
+      status: 'normal',
+      resetAt: '2026-12-31T00:00:00Z',
+      source: 'active_rpc',
+      detail: {
+        planType: 'pro',
+        accountEmail: 'dev@example.com',
+        accountType: 'chatgpt',
+        primaryUsedPercent: 12,
+        windowDurationMins: 10080,
+      },
+      updatedAt: NOW_ISO,
+    };
+    const disp = resolveQuotaDisplay(quotaItem, Date.parse(NOW_ISO));
+
+    function ModalHarness() {
+      const cardRef = useRef<HTMLDivElement | null>(null);
+      useModalFocus({ open: true, containerRef: cardRef, onClose: onCloseModal });
+      return (
+        <div className="v3-modal-backdrop" role="dialog" aria-modal="true" style={{ zIndex: 120 }}>
+          <div ref={cardRef} className="v3-modal-card">
+            <button type="button" data-testid="modal-first-btn">
+              主按钮
+            </button>
+            <StudioSelect
+              value="codex"
+              searchable
+              ariaLabel="引擎筛选"
+              options={[
+                { value: 'codex', label: 'Codex' },
+                { value: 'claude', label: 'Claude Code' },
+              ]}
+              onChange={() => {}}
+            />
+            <CodexQuotaInfoButton disp={disp} hostName="MacStudio" onRefresh={vi.fn(async () => {})} />
+          </div>
+        </div>
+      );
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<ModalHarness />);
+    });
+
+    const firstModalBtn = container.querySelector<HTMLButtonElement>('[data-testid="modal-first-btn"]')!;
+    const quotaTrigger = container.querySelector<HTMLButtonElement>('.v4-quota-info-btn')!;
+    const selectTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="引擎筛选"]')!;
+
+    // 1. Open portaled CodexQuotaInfoPopover -> Tab must stay inside popover, never yanked back to modal-first-btn
+    act(() => {
+      quotaTrigger.click();
+    });
+    const quotaPopover = document.body.querySelector<HTMLElement>('.v4-quota-info-popover')!;
+    expect(quotaPopover).toBeTruthy();
+    act(() => {
+      quotaPopover.focus();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(quotaPopover.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(firstModalBtn);
+
+    // First Escape closes only CodexQuotaInfoPopover without dismissing parent useModalFocus modal
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(document.body.querySelector('.v4-quota-info-popover')).toBeNull();
+    expect(onCloseModal).not.toHaveBeenCalled();
+
+    // 2. Open searchable StudioSelect -> Tab closes menu and restores focus to selectTrigger inside modal
+    act(() => {
+      selectTrigger.click();
+    });
+    const searchInput = document.body.querySelector<HTMLInputElement>('.cc-studio-select-search-input')!;
+    expect(searchInput).toBeTruthy();
+    act(() => {
+      searchInput.focus();
+      const tabEv = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      searchInput.dispatchEvent(tabEv);
+    });
+    expect(document.body.querySelector('.cc-studio-select-menu')).toBeNull();
+    expect(document.activeElement).toBe(selectTrigger);
+
+    // 3. Lightbox & mobile quota sheet layers take topmost stacking precedence over lower modal cards
+    const modalCard = container.querySelector<HTMLElement>('.v3-modal-card')!;
+    const lightbox = document.createElement('div');
+    lightbox.className = 'cc-lightbox-backdrop';
+    lightbox.style.zIndex = '140';
+    document.body.appendChild(lightbox);
+    expect(isTopmostModalContainer(modalCard)).toBe(false);
+    expect(isTopmostModalContainer(lightbox)).toBe(true);
+    lightbox.remove();
+
+    const quotaSheet = document.createElement('div');
+    quotaSheet.className = 'v4-quota-info-sheet-backdrop';
+    quotaSheet.style.zIndex = '140';
+    document.body.appendChild(quotaSheet);
+    expect(isTopmostModalContainer(modalCard)).toBe(false);
+    expect(isTopmostModalContainer(quotaSheet)).toBe(true);
+    quotaSheet.remove();
+
+    act(() => root.unmount());
+  });
+
+  it('prevents JumpPaletteModal from hijacking Tab/Enter when ShortcutsHelpModal is stacked on top and enforces <=1 badge on file rows', async () => {
+    vi.spyOn(projectsApi, 'searchFiles').mockResolvedValue({
+      items: [
+        { path: 'apps/web/src/App.tsx', score: 100 },
+        { path: 'apps/web/src/styles/theme.css', score: 95 },
+        { path: 'apps/web/src/lib/useModalFocus.ts', score: 90 },
+        { path: 'apps/web/src/features/modals/JumpPaletteModal.tsx', score: 88 },
+        { path: 'apps/web/src/features/modals/SettingsModal.tsx', score: 86 },
+        { path: 'apps/web/src/features/workbench/WorkbenchPage.tsx', score: 84 },
+        { path: 'apps/web/src/features/workbench/Composer.tsx', score: 82 },
+      ],
+    });
+    const onOpenWorkspaceFile = vi.fn();
+    const onCloseJump = vi.fn();
+    const onCloseHelp = vi.fn();
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(
+          <>
+            <JumpPaletteModal
+              open={true}
+              initialMode="files"
+              unifiedSessions={[]}
+              activeTaskId={null}
+              activeProjectId="p1"
+              onClose={onCloseJump}
+              onSelectSession={vi.fn()}
+              onOpenWorkspaceFile={onOpenWorkspaceFile}
+              onOpenNewTask={vi.fn()}
+              onOpenSettings={vi.fn()}
+              onOpenSecondaryView={vi.fn()}
+              onToggleTheme={vi.fn()}
+            />
+            <ShortcutsHelpModal open={true} onClose={onCloseHelp} />
+          </>,
+        );
+      });
+
+      // Wait for 160ms debounced file search
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 200));
+      });
+
+      const jumpBackdrop = container.querySelector<HTMLElement>('.v3-jump-backdrop')!;
+      const helpBackdrop = container.querySelector<HTMLElement>('.v3-shortcuts-backdrop')!;
+      jumpBackdrop.style.zIndex = '122';
+      helpBackdrop.style.zIndex = '132';
+
+      // Plain file rows (both idx < 6 quick-shortcut rows and idx >= 6 "文件" rows) must enforce V6 <= 1 badge per row
+      let fileRows = Array.from(jumpBackdrop.querySelectorAll('.v3-jump-row'));
+      expect(fileRows).toHaveLength(7);
+      for (const row of fileRows) {
+        expect(row.querySelectorAll('.v3-kbd, .v3-meta-tag').length).toBeLessThanOrEqual(1);
+      }
+
+      // Type path:line query to test L42 line-jump badge exclusivity as well
+      const jumpInput = jumpBackdrop.querySelector<HTMLInputElement>('input[role="combobox"]')!;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      await act(async () => {
+        setter.call(jumpInput, 'App.tsx:42');
+        jumpInput.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 200));
+      });
+      fileRows = Array.from(jumpBackdrop.querySelectorAll('.v3-jump-row'));
+      expect(fileRows.length).toBeGreaterThan(0);
+      for (const row of fileRows) {
+        expect(row.querySelectorAll('.v3-kbd, .v3-meta-tag').length).toBeLessThanOrEqual(1);
+      }
+      expect(fileRows[0]!.textContent).toContain('L42');
+
+      // While ShortcutsHelpModal is stacked on top, Tab and Enter must NOT be hijacked by JumpPaletteModal
+      const filesModeChip = jumpBackdrop.querySelector<HTMLButtonElement>('.v3-jump-mode-chip.active')!;
+      expect(filesModeChip.textContent).toContain('文件');
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+        const enterEv = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+        window.dispatchEvent(enterEv);
+        expect(enterEv.defaultPrevented).toBe(false);
+      });
+      expect(onOpenWorkspaceFile).not.toHaveBeenCalled();
+      expect(jumpBackdrop.querySelector('.v3-jump-mode-chip.active')?.textContent).toContain('文件');
+
+      // Escape closes topmost ShortcutsHelpModal only
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(onCloseHelp).toHaveBeenCalledTimes(1);
+      expect(onCloseJump).not.toHaveBeenCalled();
+
+      // Close ShortcutsHelpModal while preserving JumpPaletteModal instance -> Enter now executes top file entry with line 42
+      await act(async () => {
+        root.render(
+          <>
+            <JumpPaletteModal
+              open={true}
+              initialMode="files"
+              unifiedSessions={[]}
+              activeTaskId={null}
+              activeProjectId="p1"
+              onClose={onCloseJump}
+              onSelectSession={vi.fn()}
+              onOpenWorkspaceFile={onOpenWorkspaceFile}
+              onOpenNewTask={vi.fn()}
+              onOpenSettings={vi.fn()}
+              onOpenSecondaryView={vi.fn()}
+              onToggleTheme={vi.fn()}
+            />
+            <ShortcutsHelpModal open={false} onClose={onCloseHelp} />
+          </>,
+        );
+      });
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      });
+      expect(onOpenWorkspaceFile).toHaveBeenCalledWith('apps/web/src/App.tsx', 42);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('blocks TimelineFindBar Cmd/Ctrl+F hijack while a modal dialog is open and preserves 320px/375px 5-tab secondary responsive CSS', () => {
+    const onOpenFind = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    function FindHarness({ showDialog }: { showDialog: boolean }) {
+      const paneRef = useRef<HTMLDivElement | null>(null);
+      return (
+        <div className="cc-center-pane" ref={paneRef}>
+          <TimelineFindBar open={false} onOpenChange={onOpenFind} containerRef={paneRef} contentVersion={1} />
+          {showDialog && <div role="dialog" aria-modal="true">活跃弹窗</div>}
+        </div>
+      );
+    }
+
+    act(() => {
+      root.render(<FindHarness showDialog={true} />);
+    });
+
+    const blockedFind = new KeyboardEvent('keydown', {
+      key: 'f',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(blockedFind);
+    });
+    expect(onOpenFind).not.toHaveBeenCalled();
+    expect(blockedFind.defaultPrevented).toBe(false);
+
+    act(() => {
+      root.render(<FindHarness showDialog={false} />);
+    });
+    const allowedFind = new KeyboardEvent('keydown', {
+      key: 'f',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(allowedFind);
+    });
+    expect(onOpenFind).toHaveBeenCalledWith(true);
+    expect(allowedFind.defaultPrevented).toBe(true);
+
+    act(() => root.unmount());
+
+    // Verify 320px/375px responsive invariants for 5-tab secondary modal header & segmented bars
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
+    const autoSrc = fs
+      .readFileSync(path.resolve(__dirname, '../automations/AutomationsUsagePage.tsx'), 'utf8')
+      .replace(/\r\n/g, '\n');
+
+    expect(css).not.toMatch(/\.cc-secondary-tabs\s*\{\s*display:\s*grid\s*!important;\s*grid-template-columns:\s*repeat\(4,/);
+    expect(css).toContain('.cc-secondary-tabs {\n    display: inline-flex !important;');
+    expect(css).toContain('.v3-secondary-modal-body .v3-segmented {\n  max-width: 100%;\n  flex-wrap: wrap;');
+    expect(autoSrc).toContain('className="v3-segmented cc-auto-section-tabs"');
   });
 });

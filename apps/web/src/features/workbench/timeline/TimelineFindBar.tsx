@@ -66,10 +66,12 @@ export function TimelineFindBar({
     }
   }, []);
 
-  // Intercept Cmd+F / Ctrl+F when focus is inside center pane or body
+  // Intercept Cmd+F / Ctrl+F when focus is inside center pane or body (yielding to active modal dialogs)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
+        if (document.querySelector('[role="dialog"]')) return;
         const active = document.activeElement;
         if (active?.closest('.cc-composer-input') && (active as HTMLTextAreaElement).value?.length > 160) {
           return;

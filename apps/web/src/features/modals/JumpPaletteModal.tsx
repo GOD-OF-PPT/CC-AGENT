@@ -15,6 +15,7 @@ import {
 } from '../../lib/mobileTouch';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
+import { isTopmostModalContainer } from '../../lib/useModalFocus';
 import {
   getNextThemePreset,
   getThemePresetDefinition,
@@ -425,6 +426,7 @@ export function JumpPaletteModal({
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
+      if (e.defaultPrevented || !isTopmostModalContainer(cardRef.current)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -719,13 +721,13 @@ export function JumpPaletteModal({
                     >
                       {entry.path}
                     </span>
-                    {entry.line && (
+                    {entry.line ? (
                       <span className="v3-meta-tag" style={{ color: 'var(--blue)' }}>
                         L{entry.line}
                       </span>
+                    ) : (
+                      quickBadge ?? <span className="v3-meta-tag">文件</span>
                     )}
-                    <span className="v3-meta-tag">文件</span>
-                    {quickBadge}
                   </button>
                 );
               } else if (entry.kind === 'create') {

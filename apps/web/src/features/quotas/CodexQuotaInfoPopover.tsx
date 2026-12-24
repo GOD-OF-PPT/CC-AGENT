@@ -208,7 +208,7 @@ export function CodexQuotaInfoButton({
         closePopover(true);
         return;
       }
-      if (e.key === 'Tab' && isMobile && popoverRef.current) {
+      if (e.key === 'Tab' && popoverRef.current) {
         const focusables = Array.from(
           popoverRef.current.querySelectorAll<HTMLElement>(
             'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
@@ -222,7 +222,7 @@ export function CodexQuotaInfoButton({
         const first = focusables[0]!;
         const last = focusables[focusables.length - 1]!;
         const active = document.activeElement;
-        if (!active || !popoverRef.current.contains(active)) {
+        if (!active || !popoverRef.current.contains(active) || active === popoverRef.current) {
           e.preventDefault();
           (e.shiftKey ? last : first).focus();
         } else if (e.shiftKey && active === first) {

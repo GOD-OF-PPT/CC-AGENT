@@ -3746,31 +3746,29 @@ export function WorkbenchPage({
     }
   }, [composerMode, resolvedModelCatalog.defaultModel, resolvedModelCatalog.defaultEffort, resolvedModelCatalog.models.length]);
 
-  useBackDismiss(mobileSessionSheetOpen, () => setMobileSessionSheetOpen(false), 'mobile-session-sheet');
+  const mobileSessionSheetVisible = mobileSessionSheetOpen && Boolean(activeTask || selectedExternal);
+
+  useBackDismiss(mobileSessionSheetVisible, () => setMobileSessionSheetOpen(false), 'mobile-session-sheet');
+
+  useModalFocus({
+    open: mobileSessionSheetVisible,
+    containerRef: sessionSheetCardRef,
+    onClose: () => setMobileSessionSheetOpen(false),
+  });
 
   useEffect(() => {
-    if (!mobileSessionSheetOpen) return;
+    if (!mobileSessionSheetVisible) return;
     const detachBg = sessionSheetBackdropRef.current
       ? attachBackdropTouchLock(sessionSheetBackdropRef.current)
       : undefined;
     const detachCard = sessionSheetCardRef.current
       ? attachTouchScrollGuard(sessionSheetCardRef.current, { allowSelfVerticalScroll: true })
       : undefined;
-    const onKeyCapture = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setMobileSessionSheetOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyCapture, true);
     return () => {
       detachBg?.();
       detachCard?.();
-      window.removeEventListener('keydown', onKeyCapture, true);
     };
-  }, [mobileSessionSheetOpen]);
+  }, [mobileSessionSheetVisible]);
 
   // Close mobile session sheet when switching threads
   useEffect(() => {

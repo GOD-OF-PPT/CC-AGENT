@@ -1568,7 +1568,12 @@ export function AutomationsUsagePage({
           </p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <div className="v3-segmented" role="tablist" aria-label="自动化与用量分区">
+          <div
+            className="v3-segmented cc-auto-section-tabs"
+            role="tablist"
+            aria-label="自动化与用量分区"
+            style={{ flexWrap: 'wrap', maxWidth: '100%' }}
+          >
             <button
               type="button"
               role="tab"

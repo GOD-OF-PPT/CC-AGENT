@@ -20,6 +20,7 @@ import {
   type ToastItem,
 } from './components/ui/ToastHost';
 import { CloseIcon } from './components/ui/icons';
+import { hasActiveConfirmArm } from './components/ui/ConfirmArm';
 import { Banner, Button } from './components/ui/primitives';
 import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
 import { AutomationsUsagePage } from './features/automations/AutomationsUsagePage';
@@ -84,7 +85,7 @@ import {
 import { WsSupervisor, type WsPhaseSnapshot } from './lib/wsSupervisor';
 import { useLiveModelTps } from './lib/useLiveModelTps';
 import { formatUiError } from './lib/uiError';
-import { useModalFocus } from './lib/useModalFocus';
+import { CHILD_DISMISSIBLE_POPOVER_SELECTOR, useModalFocus } from './lib/useModalFocus';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
@@ -687,10 +688,11 @@ export function App() {
           fn();
         }
       } else if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
-        // Never dismiss underlying modals when a higher-priority overlay (ConfirmModal, ApprovalSheet, Takeover, PR draft, AddProject, NewTask, Fullscreen Terminal) is active
+        // Never dismiss underlying modals when an inline two-step confirm, child popover, or higher-priority overlay is active
         if (
+          hasActiveConfirmArm() ||
           document.querySelector(
-            '.v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v3-takeover-backdrop, .cc-ap-backdrop, .v3-pr-modal-card, .v3-new-task-card, .v3-terminal-shell.is-fullscreen, .v3-switch-preflight-backdrop',
+            `${CHILD_DISMISSIBLE_POPOVER_SELECTOR}, .v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v3-takeover-backdrop, .cc-ap-backdrop, .v3-pr-modal-card, .v3-new-task-card, .v3-terminal-shell.is-fullscreen, .v3-switch-preflight-backdrop, .v3-text-modal-backdrop, .cc-lightbox-backdrop, .v4-quota-info-sheet-backdrop`,
           )
         ) {
           return;
@@ -1491,7 +1493,7 @@ export function App() {
     const d2 = secondaryCardRef.current
       ? attachTouchScrollGuard(secondaryCardRef.current, {
           verticalScrollSelectors: ['.v3-secondary-modal-body', '.cc-kanban-col', '.cc-review-tree'],
-          horizontalScrollSelectors: ['.cc-kanban-grid', '.cc-diff-table', '.cc-secondary-tabs'],
+          horizontalScrollSelectors: ['.cc-kanban-grid', '.cc-diff-table', '.cc-secondary-tabs', 'pre'],
         })
       : undefined;
     return () => {
