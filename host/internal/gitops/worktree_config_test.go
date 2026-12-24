@@ -184,3 +184,180 @@ func TestWorktreeSetupScriptHashApprovalAndSingleByteInvalidation(t *testing.T) 
 		t.Fatalf("modified setup script MUST NOT execute without fresh approval")
 	}
 }
+
+func TestVerifyWorktreeCommandAllowsProtocolCheckAndSafeCommands(t *testing.T) {
+	if !matchesVerifyPrefix("pnpm protocol:check", nil) {
+		t.Fatalf("expected pnpm protocol:check in defaultSafeVerifyPrefixes")
+	}
+	if !matchesVerifyPrefix("pnpm run protocol:check", nil) {
+		t.Fatalf("expected pnpm run protocol:check in defaultSafeVerifyPrefixes")
+	}
+	if !matchesVerifyPrefix("pnpm check", nil) {
+		t.Fatalf("expected pnpm check in defaultSafeVerifyPrefixes")
+	}
+	if !matchesVerifyPrefix("custom-verify --strict", []string{"custom-verify"}) {
+		t.Fatalf("expected custom-verify matched via safeCommands")
+	}
+	if matchesVerifyPrefix("rm -rf /", []string{"custom-verify"}) {
+		t.Fatalf("unexpected match for unrelated dangerous command")
+	}
+}
+
+func TestSharedDirectorySymlinkExcludedFromGitStatusDiffMergeAndListFiles(t *testing.T) {
+	repo := initTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("node_modules/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "cc-agent.yaml"), []byte("sharedDirectories:\n  - node_modules\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "add", ".gitignore", "cc-agent.yaml"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "commit", "-m", "add gitignore and cc-agent.yaml"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "node_modules", "pkg-a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "node_modules", "pkg-a", "index.js"), []byte("module.exports = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := CreateWorktreeWithOptions(CreateWorktreeOptions{
+		RepoPath:        repo,
+		TaskID:          "tsk_symlink_exclude",
+		Mode:            "worktree",
+		SkipSetupScript: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("CreateWorktreeWithOptions failed: %v", err)
+	}
+
+	status, err := runGit(res.WorktreePath, "status", "--porcelain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(status) != "" {
+		t.Fatalf("expected clean git status without ?? node_modules, got: %q", status)
+	}
+
+	diffRes, err := ComputeDiff(res.WorktreePath, res.BaseBranch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diffRes.Files) != 0 {
+		t.Fatalf("expected 0 diff files in untouched worktree, got: %+v", diffRes.Files)
+	}
+
+	files, err := ListFiles(res.WorktreePath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if f.Path == "node_modules" || strings.HasPrefix(f.Path, "node_modules/") {
+			t.Fatalf("node_modules symlink leaked into ListFiles: %+v", f)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(res.WorktreePath, "feature.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FinishWorktree(repo, res.WorktreePath, res.BranchName, res.BaseBranch, "merge", "feat: real change"); err != nil {
+		t.Fatalf("FinishWorktree merge failed: %v", err)
+	}
+	tracked, err := runGit(repo, "ls-files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(tracked, "node_modules") {
+		t.Fatalf("node_modules symlink must NEVER be committed into git: %q", tracked)
+	}
+	if !strings.Contains(tracked, "feature.txt") {
+		t.Fatalf("expected feature.txt merged into main, got: %q", tracked)
+	}
+}
+
+func TestPnpmWorkspaceSubpackageNodeModulesMirroredWithWorktreeIsolation(t *testing.T) {
+	repo := initTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "pnpm-workspace.yaml"), []byte("packages:\n  - 'packages/*'\n  - 'apps/*'\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "cc-agent.yaml"), []byte("sharedDirectories:\n  - node_modules\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "packages", "protocol"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "packages", "protocol", "package.json"), []byte(`{"name":"@cc-agent/protocol"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "packages", "protocol", "marker.txt"), []byte("base-protocol"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "cloud"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "apps", "cloud", "package.json"), []byte(`{"name":"@cc-agent/cloud"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "add", "."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "commit", "-m", "init pnpm workspace"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(repo, "node_modules", ".pnpm", "hono@1", "node_modules", "hono"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "node_modules", ".pnpm", "hono@1", "node_modules", "hono", "index.js"), []byte("hono-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "cloud", "node_modules", "@cc-agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "cloud", "node_modules", ".vite-temp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../../node_modules/.pnpm/hono@1/node_modules/hono", filepath.Join(repo, "apps", "cloud", "node_modules", "hono")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../../../packages/protocol", filepath.Join(repo, "apps", "cloud", "node_modules", "@cc-agent", "protocol")); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := CreateWorktreeWithOptions(CreateWorktreeOptions{
+		RepoPath:        repo,
+		TaskID:          "tsk_pnpm_mirror",
+		Mode:            "worktree",
+		SkipSetupScript: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("CreateWorktreeWithOptions failed: %v", err)
+	}
+
+	honoBytes, err := os.ReadFile(filepath.Join(res.WorktreePath, "apps", "cloud", "node_modules", "hono", "index.js"))
+	if err != nil || string(honoBytes) != "hono-ok" {
+		t.Fatalf("expected hono accessible in mirrored workspace node_modules, got %q err=%v", string(honoBytes), err)
+	}
+
+	if err := os.WriteFile(filepath.Join(res.WorktreePath, "packages", "protocol", "marker.txt"), []byte("wt-local-protocol"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	protoBytes, err := os.ReadFile(filepath.Join(res.WorktreePath, "apps", "cloud", "node_modules", "@cc-agent", "protocol", "marker.txt"))
+	if err != nil || string(protoBytes) != "wt-local-protocol" {
+		t.Fatalf("expected @cc-agent/protocol to resolve inside worktree, got %q err=%v", string(protoBytes), err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(res.WorktreePath, "apps", "cloud", "node_modules", ".vite-temp")); !os.IsNotExist(err) {
+		t.Fatalf("expected .vite-temp cache directory to be skipped")
+	}
+	status, err := runGit(res.WorktreePath, "status", "--porcelain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(status, "node_modules") {
+		t.Fatalf("expected node_modules excluded from git status, got: %q", status)
+	}
+}

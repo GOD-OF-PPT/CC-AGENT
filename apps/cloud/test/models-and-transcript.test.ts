@@ -621,6 +621,7 @@ model = "gpt-5.6-luna"
           CC_BIN_DROID: path.join(binDir, 'droid'),
           CC_BIN_AGY: path.join(binDir, 'agy'),
           CC_SCAN_HOME: tmpDir,
+          CC_HOST_NO_SERVICE_CONTROL: '1',
         },
         stdio: 'pipe',
       });
@@ -629,7 +630,7 @@ model = "gpt-5.6-luna"
         const res = await apiJson<{ items: Array<{ id: string; name: string; version: string; online: boolean; capabilities?: string[] }> }>('/api/hosts');
         return res.data.items.find((h) => h.name === 'v02-Mock-Host' && h.online);
       }, 12_000);
-      expect(hostRow.version).toBe('0.4.14');
+      expect(hostRow.version).toBe('0.4.29');
       expect(hostRow.capabilities).toContain('models.catalog');
       expect(hostRow.capabilities).toContain('host.stop');
       expect(hostRow.capabilities).toContain('capabilities.inspect');
@@ -811,7 +812,7 @@ model = "gpt-5.6-luna"
       expect(previewRes.data.messages[0]).toMatchObject({ role: 'user', text: '请复查 R3 测试结果' });
       expect(previewRes.data.messages[1]).toMatchObject({ role: 'assistant', text: 'R3 核查通过。' });
       expect(previewRes.data.contextMeta?.hasAgentsMd).toBe(true);
-      expect(TRANSCRIPT_PARSER_VERSION).toBe(7);
+      expect(TRANSCRIPT_PARSER_VERSION).toBe(9);
     }, 20_000);
 
     it('detects empty 0-step Antigravity SQLite probe sessions without false positives on real chats', () => {

@@ -794,8 +794,10 @@ export class GoalEngine {
         return;
       }
 
-      // Guard 1: Pending queued user messages take priority
-      const remainingQueue = await this.deps.sessionService.listQueue(task.id).catch(() => []);
+      // Guard 1: Pending queued user/system messages take priority
+      const remainingQueue = await this.deps.sessionService
+        .listQueue(task.id, { includeSystem: true })
+        .catch(() => []);
       if (remainingQueue.some((q) => q.status === 'queued')) {
         return;
       }

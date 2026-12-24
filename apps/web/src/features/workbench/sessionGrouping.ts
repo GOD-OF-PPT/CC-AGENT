@@ -27,6 +27,7 @@ export interface UnifiedSessionItem {
   updatedAt: string;
   status: TaskStatus | 'external';
   lifecycleState: 'active' | 'settled';
+  isResident?: boolean;
   pinned: boolean;
   pinOrder: number | null;
   unread: boolean;
@@ -256,6 +257,11 @@ export function buildUnifiedSessions(
       updatedAt: updatedIso,
       status: t.status,
       lifecycleState: t.lifecycleState === 'settled' ? 'settled' : 'active',
+      isResident: Boolean(
+        t.isResident ||
+          t.source === 'resident_evolution' ||
+          (t.sourceRef as Record<string, unknown> | undefined)?.residentKind,
+      ),
       pinned: Boolean(t.pinnedAt) || pinnedLocalSet.has(key),
       pinOrder: t.pinOrder ?? null,
       unread,

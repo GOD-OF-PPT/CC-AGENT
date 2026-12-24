@@ -40,10 +40,11 @@ export interface JumpPaletteModalProps {
   onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   onStartSessionWithPrompt?: (initialPrompt: string) => void;
   onOpenNewTask: () => void;
+  onOpenResidentFeedback?: () => void;
   onOpenAddProject?: () => void;
   onNewThreadInContext?: () => void;
   onOpenSettings: () => void;
-  onOpenSecondaryView: (view: 'board' | 'automations' | 'workflows' | 'usage') => void;
+  onOpenSecondaryView: (view: 'board' | 'automations' | 'workflows' | 'subscriptions' | 'usage') => void;
   onToggleSidebar?: () => void;
   onToggleInspector?: () => void;
   onOpenDiffInspector?: () => void;
@@ -115,6 +116,7 @@ export function JumpPaletteModal({
   onOpenWorkspaceFile,
   onStartSessionWithPrompt,
   onOpenNewTask,
+  onOpenResidentFeedback,
   onOpenAddProject,
   onNewThreadInContext,
   onOpenSettings,
@@ -263,6 +265,9 @@ export function JumpPaletteModal({
       ...(onOpenAddProject
         ? [{ kind: 'action' as const, key: 'act:new-project', label: '+ 新建项目（浏览目录 / 扫描 / GitHub 克隆）', hint: '新建项目', run: onOpenAddProject }]
         : []),
+      ...(onOpenResidentFeedback
+        ? [{ kind: 'action' as const, key: 'act:resident-feedback', label: '问题反馈 · 打开常驻自进化会话（修复 + /learn）', hint: '/feedback', run: onOpenResidentFeedback }]
+        : []),
       ...(onToggleSidebar
         ? [{ kind: 'action' as const, key: 'act:sidebar', label: '展开 / 收起左侧会话栏', hint: '⌘B', run: onToggleSidebar }]
         : []),
@@ -290,6 +295,7 @@ export function JumpPaletteModal({
       { kind: 'action', key: 'act:board', label: '打开 7 列任务看板', hint: '二级视图', run: () => onOpenSecondaryView('board') },
       { kind: 'action', key: 'act:auto', label: '打开定时自动化与用量', hint: '二级视图', run: () => onOpenSecondaryView('automations') },
       { kind: 'action', key: 'act:wf', label: '打开多步骤工作流', hint: '二级视图', run: () => onOpenSecondaryView('workflows') },
+      { kind: 'action', key: 'act:subscriptions', label: '打开 5h / 周订阅额度与 TPS 看板', hint: '额度看板', run: () => onOpenSecondaryView('subscriptions') },
       { kind: 'action', key: 'act:usage', label: '打开 Token 多维用量统计看板', hint: '用量分析', run: () => onOpenSecondaryView('usage') },
       { kind: 'action', key: 'act:settings', label: '打开设置与宿主机弹窗', hint: '⌘,', run: onOpenSettings },
       { kind: 'action', key: 'act:theme', label: '切换深色 / 浅色明暗模式', hint: '外观', run: onToggleTheme },

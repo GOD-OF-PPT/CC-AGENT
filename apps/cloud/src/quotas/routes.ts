@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { createWSFrame, type QuotaSnapshotItem, type WSFrame } from '@cc-agent/protocol';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lte, or } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -474,18 +474,27 @@ export class QuotaService {
       } else {
         const metaDetail = { ...rawDetail };
         delete metaDetail.sampledAt;
-        await this.db.insert(quotaStates).values({
-          id: `qst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
-          hostId,
-          harness: item.harness,
-          modelKey,
-          usedPercent: null,
-          status: 'unknown',
-          resetAt: null,
-          source: 'provider_meta',
-          detailJson: metaDetail,
-          updatedAt: now,
-        });
+        await this.db
+          .insert(quotaStates)
+          .values({
+            id: `qst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            hostId,
+            harness: item.harness,
+            modelKey,
+            usedPercent: null,
+            status: 'unknown',
+            resetAt: null,
+            source: 'provider_meta',
+            detailJson: metaDetail,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: [quotaStates.hostId, quotaStates.harness, quotaStates.modelKey],
+            set: {
+              detailJson: metaDetail,
+              updatedAt: now,
+            },
+          });
         this.hub.broadcastToClients(
           createWSFrame('quota.report', {
             hostId,
@@ -501,9 +510,9 @@ export class QuotaService {
       return;
     }
 
-    // Guard: local `passive_stats` fallback (e.g. Claude stats-cache.json reporting hardcoded 0%/normal)
-    // must NOT clobber a fresh active `exhausted` state (e.g. from a real 429 passive_event) before reset/cooldown.
-    if (existing.length > 0 && item.source === 'passive_stats') {
+    // Guard: local `passive_stats` / heuristic `local_transcript_est` fallback (e.g. Claude stats-cache.json
+    // or local JSONL estimate) must NOT clobber a fresh active `exhausted` state (e.g. from a real 429 passive_event) before reset/cooldown.
+    if (existing.length > 0 && (item.source === 'passive_stats' || item.source === 'local_transcript_est')) {
       const cur = existing[0];
       if (cur.status === 'exhausted') {
         const resetMs = cur.resetAt instanceof Date ? cur.resetAt.getTime() : Number.NaN;
@@ -636,18 +645,60 @@ export class QuotaService {
         })
         .where(eq(quotaStates.id, existing[0].id));
     } else {
-      await this.db.insert(quotaStates).values({
-        id: `qst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
-        hostId,
-        harness: item.harness,
-        modelKey,
-        usedPercent: item.usedPercent ?? null,
-        status: item.status,
-        resetAt: validResetAt,
-        source: item.source,
-        detailJson: mergedDetail,
-        updatedAt: now,
-      });
+      await this.db
+        .insert(quotaStates)
+        .values({
+          id: `qst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          hostId,
+          harness: item.harness,
+          modelKey,
+          usedPercent: item.usedPercent ?? null,
+          status: item.status,
+          resetAt: validResetAt,
+          source: item.source,
+          detailJson: mergedDetail,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: [quotaStates.hostId, quotaStates.harness, quotaStates.modelKey],
+          set: {
+            usedPercent: item.usedPercent ?? null,
+            status: item.status,
+            resetAt: validResetAt,
+            source: item.source,
+            detailJson: mergedDetail,
+            updatedAt: now,
+          },
+        });
+    }
+
+    // Reconcile official Claude single-pool quota aliases (`claude-account` written by passive 429
+    // vs `opus` reported by local `PollQuota` / manual reset) when recovering to `normal`.
+    if (
+      item.harness === 'claude' &&
+      !modelKey.startsWith('channel:') &&
+      item.status === 'normal' &&
+      (modelKey === 'opus' || modelKey === 'claude-account')
+    ) {
+      const siblingKeys = ['claude-account', 'opus'].filter((k) => k !== modelKey);
+      if (siblingKeys.length > 0) {
+        await this.db
+          .update(quotaStates)
+          .set({
+            status: 'normal',
+            usedPercent: item.usedPercent ?? null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(quotaStates.hostId, hostId),
+              eq(quotaStates.harness, 'claude'),
+              inArray(quotaStates.modelKey, siblingKeys),
+              eq(quotaStates.status, 'exhausted'),
+              or(isNull(quotaStates.resetAt), lte(quotaStates.resetAt, now)),
+            ),
+          );
+      }
     }
 
     if ((item.status === 'warning' || item.status === 'exhausted') && prevStatus !== item.status) {

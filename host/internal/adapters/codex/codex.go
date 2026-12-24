@@ -237,38 +237,60 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 	}
 	cfgCancel()
 
-	resp, err := proc.Call(pCtx, "model/list", map[string]any{"limit": 100})
-	if err != nil {
-		if cached, cerr := readCodexModelsCache(cfgModel, cfgEffort); cerr == nil && len(cached) > 0 {
-			return cached, nil
+	type rawModelItem struct {
+		ID                       string   `json:"id"`
+		Model                    string   `json:"model"`
+		DisplayName              string   `json:"displayName"`
+		Description              string   `json:"description"`
+		DefaultReasoningEffort   string   `json:"defaultReasoningEffort"`
+		InputModalities          []string `json:"inputModalities"`
+		SupportedReasoningEffort []struct {
+			ReasoningEffort string `json:"reasoningEffort"`
+			Effort          string `json:"effort"`
+		} `json:"supportedReasoningEfforts"`
+	}
+	var allRaw []rawModelItem
+	cursor := ""
+	for page := 0; page < 3; page++ {
+		reqParams := map[string]any{"limit": 100}
+		if cursor != "" {
+			reqParams["cursor"] = cursor
 		}
-		return nil, err
+		resp, err := proc.Call(pCtx, "model/list", reqParams)
+		if err != nil {
+			if page == 0 {
+				if cached, cerr := readCodexModelsCache(cfgModel, cfgEffort); cerr == nil && len(cached) > 0 {
+					return cached, nil
+				}
+				return nil, err
+			}
+			break
+		}
+		var parsed struct {
+			Data       []rawModelItem `json:"data"`
+			NextCursor string         `json:"nextCursor"`
+		}
+		_ = json.Unmarshal(resp.Result, &parsed)
+		allRaw = append(allRaw, parsed.Data...)
+		nextCur := strings.TrimSpace(parsed.NextCursor)
+		if nextCur == "" || nextCur == cursor {
+			break
+		}
+		cursor = nextCur
 	}
-	var parsed struct {
-		Data []struct {
-			ID                       string   `json:"id"`
-			Model                    string   `json:"model"`
-			DisplayName              string   `json:"displayName"`
-			Description              string   `json:"description"`
-			DefaultReasoningEffort   string   `json:"defaultReasoningEffort"`
-			InputModalities          []string `json:"inputModalities"`
-			SupportedReasoningEffort []struct {
-				ReasoningEffort string `json:"reasoningEffort"`
-				Effort          string `json:"effort"`
-			} `json:"supportedReasoningEfforts"`
-		} `json:"data"`
-	}
-	_ = json.Unmarshal(resp.Result, &parsed)
-	out := make([]adapters.ModelInfo, 0, len(parsed.Data))
+	out := make([]adapters.ModelInfo, 0, len(allRaw))
+	seen := make(map[string]bool, len(allRaw))
 	hasDefault := false
-	for _, m := range parsed.Data {
+	for _, m := range allRaw {
 		id := strings.TrimSpace(m.ID)
 		if id == "" {
 			id = strings.TrimSpace(m.Model)
 		}
-		if id == "" || strings.HasPrefix(id, "custom:") {
+		key := strings.ToLower(id)
+		if id == "" || strings.HasPrefix(key, "custom:") || seen[key] {
 			continue
 		}
+		seen[key] = true
 		var efforts []string
 		for _, e := range m.SupportedReasoningEffort {
 			if e.ReasoningEffort != "" {
@@ -305,6 +327,23 @@ func (a *Adapter) ListModels(ctx context.Context, cwd string) ([]adapters.ModelI
 			SupportsImageInput: supportsImg,
 			IsDefault:          isDef,
 		})
+	}
+	// Merge any additional non-hidden models from local ~/.codex/models_cache.json so hosts
+	// whose `model/list` returns a smaller curated subset still expose the complete catalog.
+	if cached, cerr := readCodexModelsCache(cfgModel, cfgEffort); cerr == nil && len(cached) > 0 {
+		for _, cm := range cached {
+			key := strings.ToLower(strings.TrimSpace(cm.ID))
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			if cm.IsDefault && hasDefault {
+				cm.IsDefault = false
+			} else if cm.IsDefault {
+				hasDefault = true
+			}
+			out = append(out, cm)
+		}
 	}
 	if !hasDefault && len(out) > 0 {
 		out[0].IsDefault = true
@@ -772,7 +811,21 @@ func (a *Adapter) PollQuota(ctx context.Context, cwd string) ([]protocol.QuotaSn
 	acctCancel()
 	acctMeta := mergeCodexAccountMeta(rpcAcct, readLocalCodexAuthMeta(resolvedCodexHome))
 
+	scanHome := resolvedCodexHome
+	if scanHome == "" {
+		if envHome := strings.TrimSpace(os.Getenv("CC_SCAN_HOME")); envHome != "" {
+			scanHome = filepath.Join(envHome, ".codex")
+		}
+	}
+	nowUTC := time.Now().UTC()
+	localSteps, latestLocalRL, localScanned := scanCodexLocalSessions(scanHome, nowUTC)
+
 	if customProv != nil {
+		if latestLocalRL != nil && nowUTC.Sub(latestLocalRL.SampledAt) <= 7*24*time.Hour {
+			if items := buildCodexCustomProviderTranscriptSnapshot(latestLocalRL.Raw, latestLocalRL.SampledAt, customProv, acctMeta); len(items) > 0 {
+				return enrichCodexQuotasWithLocalUsage(items, localSteps, localScanned, nowUTC), nil
+			}
+		}
 		return buildCodexCustomProviderMetaSnapshot(customProv, acctMeta), nil
 	}
 
@@ -785,7 +838,8 @@ func (a *Adapter) PollQuota(ctx context.Context, cwd string) ([]protocol.QuotaSn
 			return nil, err
 		}
 	}
-	return parseCodexRateLimitsWithAccount(resp.Result, "active_rpc", acctMeta), nil
+	items := parseCodexRateLimitsWithAccount(resp.Result, "active_rpc", acctMeta)
+	return enrichCodexQuotasWithLocalUsage(items, localSteps, localScanned, nowUTC), nil
 }
 
 func parseCodexRateLimits(raw json.RawMessage, source string) []protocol.QuotaSnapshotItem {

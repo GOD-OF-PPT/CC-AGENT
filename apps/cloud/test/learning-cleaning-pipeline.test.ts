@@ -1,0 +1,1314 @@
+import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
+import { generateTotpCode } from '../src/auth/totp.js';
+import {
+  buildPersonalAssistantWirePreamble,
+  GLOBAL_FOUNDATIONAL_LEARNINGS,
+  neutralizeEmbeddedSlashCommands,
+  PERSONAL_ASSISTANT_PREAMBLE_MARKER,
+  redactLearningSecrets,
+} from '../src/learning/persona.js';
+import {
+  cleanDialogueTurns,
+  correlateInteractionArcs,
+  isSystemWakeupOrProbeNoise,
+  runDialogueCleaningAndDistillation,
+} from '../src/learning/pipeline.js';
+import { canonicalProjectRepoKey } from '../src/learning/projectOptimizer.js';
+import { startCloudServer, type RunningCloudServer } from '../src/server.js';
+
+function extractCookie(setCookieHeader: string | null, name: string): string | null {
+  if (!setCookieHeader) return null;
+  const parts = setCookieHeader.split(/,\s*(?=[^;]+=)/);
+  for (const part of parts) {
+    const first = part.split(';')[0]?.trim();
+    if (first?.startsWith(`${name}=`)) return first;
+  }
+  return null;
+}
+
+describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn Engine', () => {
+  it('shares one system-wakeup detector between the cleaning pipeline and live signal inspection', () => {
+    const wakeups = [
+      '[云端 Wave 5 零Jest 10 分钟巡检] 请调用 wait_result(...) 核查是否报错或卡住',
+      '[SUBTASK_EVENT] child t-1 failed',
+      '[SUPERVISOR_WAKE] 请继续',
+      '[SUPERVISOR_REQUEST_CHANGES] 监督者纠偏意见：请补测',
+      '[TEAM_ORCHESTRATOR] 你正在以「编排者 (orchestrator)」身份统筹任务 t-1',
+      '[ROLE:IMPLEMENTER] 请在当前目录（C:/Users/KSG/.codex/worktrees/sub-1）中完成以下子任务：Wave 9',
+      '[ROLE:QA] 请在当前隔离 worktree 中完成验收',
+      '【CC-AGENT 定时全局扫描与自我优化】请按照 SKILL.md 执行',
+      '【CC-AGENT 自优化管家 · 额度耗尽自动轮转续接】自动切换至 codex',
+      '【云端防停守护续跑】检测到会话 idle',
+      '[CC-AGENT SELF-EVOLUTION FOUNDATION — AI REFINEMENT (SYSTEM 1)]',
+      '[系统自动续接：检测到后台异步任务回执处理中途触发宿主机空闲锁释放]',
+      '<USER_REQUEST>[系统上下文承接：原会话无法原生恢复]<prior_conversation>历史</prior_conversation><current_user_request>【CC-AGENT 定时全局扫描与自我优化】执行本轮巡检</current_user_request></USER_REQUEST>',
+      '<SYSTEM_MESSAGE>auto</SYSTEM_MESSAGE>',
+      '渠道切换前连通性与推理探针：请不要调用任何工具，直接回复一行文本',
+      '   ',
+    ];
+    for (const text of wakeups) {
+      expect(isSystemWakeupOrProbeNoise(text), text).toBe(true);
+    }
+    const genuine = [
+      '报错了请继续',
+      '云端的弹窗在 375px 下被裁切了，请修复',
+      '<USER_REQUEST>待发送队列一直闪烁</USER_REQUEST>',
+      '<USER_REQUEST>[系统上下文承接：原会话无法原生恢复]<prior_conversation>历史</prior_conversation><current_user_request>弹窗在 375px 下被裁切了，请修复</current_user_request></USER_REQUEST>',
+    ];
+    for (const text of genuine) {
+      expect(isSystemWakeupOrProbeNoise(text), text).toBe(false);
+    }
+  });
+
+  it('canonicalizes multi-host copies of the same repository into one key so cross-project promotion never self-promotes', () => {
+    expect(
+      canonicalProjectRepoKey({ id: 'prj_mac', name: 'CC-AGENT', repoPath: '/Users/gordon/githome/CC-AGENT' }),
+    ).toBe(
+      canonicalProjectRepoKey({ id: 'prj_win', name: 'cc-agent', repoPath: 'E:\\githome\\cc-agent' }),
+    );
+    expect(
+      canonicalProjectRepoKey({ id: 'prj_a', name: 'RepoA', githubRepo: 'https://github.com/Acme/App.git' }),
+    ).toBe(
+      canonicalProjectRepoKey({ id: 'prj_b', name: 'different-folder', githubRepo: 'acme/app' }),
+    );
+    expect(
+      canonicalProjectRepoKey({ id: 'prj_cc', name: 'CC-AGENT', repoPath: '/tmp/CC-AGENT' }),
+    ).not.toBe(
+      canonicalProjectRepoKey({ id: 'prj_other', name: 'BrandNewSaaS', repoPath: '/tmp/BrandNewSaaS' }),
+    );
+  });
+
+  it('Stage 1-3 unit: strips wakeups/logs, redacts secrets, correlates multi-turn arcs + git commits, and promotes cross-project clusters', () => {
+    const rawTurns = [
+      // Noise & system wakeups must be dropped
+      { role: 'user' as const, text: '[SUBTASK_EVENT] child completed', taskId: 't1', projectName: 'CC-AGENT' },
+      { role: 'user' as const, text: '【云端全局定时巡检唤醒】 核查状态', taskId: 't1', projectName: 'CC-AGENT' },
+      { role: 'system' as const, text: 'internal system prompt', taskId: 't1', projectName: 'CC-AGENT' },
+      // Multi-turn causal arc on CC-AGENT: Queue flicker + commit correlation
+      {
+        role: 'user' as const,
+        text: '待发送队列一直闪烁无法操作，而且子任务的反馈也被阻塞在消息队列里，请参考 t3code 和 orca 的设计优化',
+        timestamp: '2026-12-23T09:00:00Z',
+        taskId: 't_queue',
+        projectName: 'CC-AGENT',
+        harness: 'codex',
+        model: 'gpt-5.4',
+      },
+      {
+        role: 'assistant' as const,
+        text: '我先排查 apps/web/src/features/workbench/composer/QueueTray.tsx 中的队列轮询逻辑。',
+        timestamp: '2026-12-23T09:01:00Z',
+        taskId: 't_queue',
+        projectName: 'CC-AGENT',
+      },
+      {
+        role: 'user' as const,
+        text: '还是不行，继续打磨功能交互，别出现很多冲突的使用方式',
+        timestamp: '2026-12-23T09:05:00Z',
+        taskId: 't_queue',
+        projectName: 'CC-AGENT',
+        signalTypeOverride: 'mid_turn_steer' as const,
+      },
+      {
+        role: 'user' as const,
+        text: '确认',
+        timestamp: '2026-12-23T09:10:00Z',
+        taskId: 't_queue',
+        projectName: 'CC-AGENT',
+      },
+      // Cross-project arc with plaintext secret + pasted log -> must redact secret & flag secret guardrail
+      {
+        role: 'user' as const,
+        text: '请看日志诊断修复：\nclient_secret: 3fe3b26f6eaff7790e866cbc1757b053\nAPI key sk-testsecret1234567890abcdef\n=== 1. 日志 ===\n{"ts":"2026-12-22","error":"503 timeout"}',
+        timestamp: '2026-12-22T10:00:00Z',
+        sessionId: 'ext_brain_1',
+        projectName: 'brain-gateway',
+        harness: 'antigravity',
+      },
+      // Aesthetic & mobile critique arc on another project -> reinforces global dual-viewport craft
+      {
+        role: 'user' as const,
+        text: '目前整体界面的塑料感严重，移动端 iPhone Safari 排版全乱了，善用图标而不是堆砌文字',
+        timestamp: '2026-12-21T10:00:00Z',
+        sessionId: 'ext_other_2',
+        projectName: 'new-saas-app',
+        harness: 'claude',
+      },
+    ];
+
+    const commits = [
+      {
+        sha: 'abc12345def67890',
+        subject: 'fix(web): stabilize QueueTray anti-flicker and isolate subtask wakeups',
+        dateIso: '2026-12-23T09:30:00Z',
+        files: ['apps/web/src/features/workbench/composer/QueueTray.tsx'],
+      },
+    ];
+
+    const cleaned = cleanDialogueTurns(rawTurns);
+    expect(cleaned.droppedNoiseCount).toBe(3);
+    expect(cleaned.secretsRedactedCount).toBe(1);
+    expect(cleaned.turns.some((t) => t.humanIntentText.includes('3fe3b26f6eaff779'))).toBe(false);
+    expect(cleaned.turns.some((t) => t.humanIntentText.includes('sk-testsecret'))).toBe(false);
+
+    const arcs = correlateInteractionArcs(cleaned.turns, {
+      sourceKind: 'local_corpus',
+      commits,
+    });
+    expect(arcs.length).toBe(3);
+
+    const queueArc = arcs.find((a) => a.taskId === 't_queue')!;
+    expect(queueArc.iterationDepth).toBe(2);
+    expect(queueArc.signalType).toBe('mid_turn_steer');
+    expect(queueArc.resolutionSummary).toBe('确认');
+    expect(queueArc.correlatedCommits.some((c) => c.sha === 'abc12345')).toBe(true);
+
+    const secretArc = arcs.find((a) => a.projectName === 'brain-gateway')!;
+    expect(secretArc.hadSecret).toBe(true);
+    expect(secretArc.clusterKey).toBe('guardrail-secret-hygiene-and-loop-budget');
+    expect(secretArc.userExcerpt).not.toContain('3fe3b26f6eaff779');
+
+    const full = runDialogueCleaningAndDistillation(rawTurns, {
+      sourceKind: 'local_corpus',
+      commits,
+    });
+    expect(full.stats.matchedCommitCount).toBeGreaterThanOrEqual(1);
+    expect(
+      full.clusterUpdates.some(
+        (u) => u.scope === 'project' && u.slug === 'composer-queue-and-streaming-stability',
+      ),
+    ).toBe(true);
+    expect(
+      full.clusterUpdates.some(
+        (u) => u.scope === 'global' && u.slug === 'gordon-anti-plastic-dual-viewport-craft',
+      ),
+    ).toBe(true);
+
+    // Verify wire preamble stays compact, embeds 6-Boundary Gate, and neutralizes slash commands
+    const preamble = buildPersonalAssistantWirePreamble(
+      GLOBAL_FOUNDATIONAL_LEARNINGS.map((g) => ({ ...g, status: 'applied', hitCount: 3 })),
+      { projectName: 'MyNewApp' },
+    );
+    expect(preamble).toContain(PERSONAL_ASSISTANT_PREAMBLE_MARKER);
+    expect(preamble).toContain('MyNewApp');
+    expect(preamble).toContain('6-Boundary Gate');
+    expect(preamble).toContain('单点功能诉求隐含异常轮转兜底');
+    expect(preamble.length).toBeLessThanOrEqual(3200);
+    expect(preamble).not.toMatch(/(?:^|[\s(`])\/(?:handoff|learn|plan|clear|compact)\b/i);
+
+    // Embedded slash command neutralization must preserve Unix paths & URLs while neutralizing bare slash commands
+    expect(neutralizeEmbeddedSlashCommands('先跑 /handoff 再触发 `/learn` 和“/plan”')).toBe(
+      '先跑 ／handoff 再触发 `／learn` 和“／plan”',
+    );
+    expect(
+      neutralizeEmbeddedSlashCommands(
+        '路径 /Users/gordon/githome/CC-AGENT/apps/web/src/App.tsx 以及 https://cc.seasun-ai.com/api/health 保持原样',
+      ),
+    ).toBe(
+      '路径 /Users/gordon/githome/CC-AGENT/apps/web/src/App.tsx 以及 https://cc.seasun-ai.com/api/health 保持原样',
+    );
+
+    // Direct secret redaction check
+    const red = redactLearningSecrets('Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9 配对码：AB12-CD34 ?code=abcdef1234567890');
+    expect(red.hadSecret).toBe(true);
+    expect(red.text).not.toContain('eyJhbGci');
+    expect(red.text).not.toContain('AB12-CD34');
+    expect(red.text).not.toContain('abcdef1234567890');
+  });
+
+  describe('Live Cloud Integration: Corpus Ingestion, Global Skill Sync, New-Project Preamble Injection & Bottom-Layer Live Hooks', () => {
+    let server: RunningCloudServer;
+    let hostWs: WebSocket | null = null;
+    let sessionCookie = '';
+    let csrfToken = '';
+    let hostId = '';
+    let deviceToken = '';
+    let ccProjectId = '';
+    let newProjectId = '';
+    const sentPrompts: Array<{
+      taskId?: string;
+      prompt: string;
+      kind: string;
+      harness?: string;
+      model?: string;
+      effort?: string;
+      permissionLevel?: string;
+    }> = [];
+    const writtenFiles: Array<{ scope?: string; repoPath?: string; relPath: string; content: string }> = [];
+
+    async function apiJson<T>(
+      pathname: string,
+      opts: { method?: string; body?: unknown; headers?: Record<string, string> } = {},
+    ): Promise<{ status: number; data: T; setCookie: string | null }> {
+      const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+      if (opts.body !== undefined) headers['content-type'] = 'application/json';
+      if (sessionCookie && !headers.authorization) headers.cookie = sessionCookie;
+      if (csrfToken && opts.method && !['GET', 'HEAD'].includes(opts.method) && !headers.authorization) {
+        headers['x-csrf-token'] = csrfToken;
+      }
+      const res = await fetch(`${server.url}${pathname}`, {
+        method: opts.method ?? 'GET',
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const text = await res.text();
+      return {
+        status: res.status,
+        data: (text ? JSON.parse(text) : null) as T,
+        setCookie: res.headers.get('set-cookie'),
+      };
+    }
+
+    beforeAll(async () => {
+      server = await startCloudServer({
+        port: 0,
+        databaseUrl: 'pglite://memory',
+        sessionSecret: 'test-cleaning-pipeline-secret-32-chars!',
+        bootstrapToken: 'test-cleaning-pipeline-bootstrap',
+        publicOrigin: 'http://localhost:5173',
+        enableAutoResidentBootstrap: false,
+      });
+
+      const startRes = await apiJson<{ userId: string; totpSecret: string }>(
+        '/api/auth/bootstrap/start',
+        {
+          method: 'POST',
+          body: {
+            bootstrapToken: 'test-cleaning-pipeline-bootstrap',
+            username: 'gordon',
+            displayName: 'Gordon',
+          },
+        },
+      );
+      const comp = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+        method: 'POST',
+        body: {
+          bootstrapToken: 'test-cleaning-pipeline-bootstrap',
+          userId: startRes.data.userId,
+          username: 'gordon',
+          displayName: 'Gordon',
+          totpSecret: startRes.data.totpSecret,
+          totpCode: generateTotpCode(startRes.data.totpSecret),
+        },
+      });
+      sessionCookie = extractCookie(comp.setCookie, 'cc_session') ?? '';
+      csrfToken = comp.data.csrfToken;
+
+      const pair = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'MAC-DEV' },
+      });
+      const exchanged = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: pair.data.code,
+          name: 'MAC-DEV',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.24',
+          defaultCloneRoot: '/Users/gordon/githome',
+        },
+      });
+      hostId = exchanged.data.hostId;
+      deviceToken = exchanged.data.deviceToken;
+
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+          headers: { authorization: `Bearer ${deviceToken}` },
+        });
+        hostWs = ws;
+        ws.on('open', () => {
+          ws.send(
+            JSON.stringify(
+              createWSFrame('host.hello', {
+                hostId,
+                name: 'MAC-DEV',
+                os: 'darwin',
+                arch: 'arm64',
+                version: '0.4.24',
+                capabilities: ['skills.catalog', 'learning.write', 'learning.write_global', 'session.steer'],
+                clis: [
+                  { kind: 'codex', installed: true, credentialPresent: true },
+                  { kind: 'droid', installed: true, credentialPresent: true },
+                  { kind: 'claude', installed: true, credentialPresent: true },
+                ],
+              }),
+            ),
+          );
+        });
+        ws.on('message', (raw) => {
+          const frame = JSON.parse(raw.toString()) as WSFrame;
+          if (frame.type === 'cloud.welcome') {
+            resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.create') {
+            const p = (frame.payload ?? {}) as { repoPath?: string };
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      worktreePath: p.repoPath || '/Users/gordon/githome/new-saas',
+                      branchName: 'main',
+                      baseBranch: 'main',
+                      mode: 'main_dir',
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          } else if (frame.type === 'git.worktree.read_file') {
+            const p = (frame.payload ?? {}) as { worktreePath?: string; relPath?: string };
+            const isCustomExisting =
+              p.relPath === 'AGENTS.md' && String(p.worktreePath || '').includes('custom-existing-repo');
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: isCustomExisting
+                      ? { exists: true, content: '# Existing Custom Repo Rules\nDo not overwrite me.' }
+                      : { exists: false, content: '' },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          } else if (frame.type === 'git.learning.write') {
+            const p = (frame.payload ?? {}) as {
+              scope?: string;
+              repoPath?: string;
+              relPath: string;
+              content: string;
+            };
+            writtenFiles.push(p);
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      path: p.scope === 'global' ? `/Users/gordon/${p.relPath}` : `${p.repoPath}/${p.relPath}`,
+                      relPath: p.relPath,
+                      size: p.content.length,
+                      syncedFiles: p.relPath === 'AGENTS.md' ? ['CLAUDE.md', 'GEMINI.md'] : [],
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          } else if (frame.type === 'skills.poll') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'skills.report',
+                  { hostId, items: [] },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          } else if (
+            frame.type === 'session.start' ||
+            frame.type === 'session.send' ||
+            frame.type === 'session.steer'
+          ) {
+            const p = (frame.payload ?? {}) as {
+              taskId?: string;
+              initialPrompt?: string;
+              prompt?: string;
+              sessionId?: string;
+              harness?: string;
+              model?: string;
+              effort?: string;
+              permissionLevel?: string;
+            };
+            const txt = p.initialPrompt ?? p.prompt ?? '';
+            if (txt) {
+              sentPrompts.push({
+                taskId: p.taskId,
+                prompt: txt,
+                kind: frame.type,
+                harness: p.harness,
+                model: p.model,
+                effort: p.effort,
+                permissionLevel: p.permissionLevel,
+              });
+            }
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  { ok: true, data: { sessionId: p.sessionId ?? 'ses_mock', externalThreadId: 'ext_1' } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          }
+        });
+        ws.on('error', reject);
+      });
+
+      const ccProj = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: {
+          hostId,
+          name: 'CC-AGENT',
+          repoPath: '/Users/gordon/githome/CC-AGENT',
+          defaultBranch: 'main',
+        },
+      });
+      ccProjectId = ccProj.data.id;
+
+      const newProj = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: {
+          hostId,
+          name: 'MyBrandNewSaaS',
+          repoPath: '/Users/gordon/githome/MyBrandNewSaaS',
+          defaultBranch: 'main',
+        },
+      });
+      newProjectId = newProj.data.id;
+    });
+
+    afterAll(async () => {
+      hostWs?.close();
+      await server?.close();
+    });
+
+    it('ingests historical corpus, syncs global portable skills to host ~/.agents/, injects personal profile into brand-new project Turn 1, captures live steers/redacts secrets, and supports MCP consume_learning_episodes', async () => {
+      // 1. Ingest historical dialogue corpus + git commits via REST pipeline
+      const ingest = await apiJson<{
+        stats: { cleanedTurnCount: number; droppedNoiseCount: number; correlatedArcCount: number; matchedCommitCount: number };
+        persistedEpisodes: number;
+        updatedLearningCount: number;
+        globalHostsSynced: string[];
+      }>('/api/learnings/pipeline/ingest-corpus', {
+        method: 'POST',
+        body: {
+          sourceKind: 'local_corpus',
+          projectId: ccProjectId,
+          projectName: 'CC-AGENT',
+          turns: [
+            { role: 'user', text: '[SUBTASK_EVENT] noise', sessionId: 's1', projectName: 'CC-AGENT' },
+            {
+              role: 'user',
+              text: '整体界面塑料感太严重，应该善用图标而不是堆砌文字，请先出设计稿并兼容移动端 Safari',
+              sessionId: 's1',
+              projectName: 'CC-AGENT',
+              timestamp: '2026-12-20T10:00:00Z',
+            },
+            {
+              role: 'user',
+              text: '待发送队列一直闪烁无法操作，子任务通知阻塞在队列里',
+              sessionId: 's2',
+              projectName: 'CC-AGENT',
+              timestamp: '2026-12-23T08:00:00Z',
+            },
+          ],
+          commits: [
+            {
+              sha: 'deadbeef1234',
+              subject: 'fix(web): stabilize QueueTray flicker and isolate subtask wakeups',
+              dateIso: '2026-12-23T09:00:00Z',
+              files: ['apps/web/src/features/workbench/composer/QueueTray.tsx'],
+            },
+          ],
+        },
+      });
+      expect(ingest.status).toBe(200);
+      expect(ingest.data.stats.droppedNoiseCount).toBe(1);
+      expect(ingest.data.stats.correlatedArcCount).toBe(2);
+      expect(ingest.data.stats.matchedCommitCount).toBeGreaterThanOrEqual(1);
+      expect(ingest.data.persistedEpisodes).toBe(2);
+      expect(ingest.data.updatedLearningCount).toBeGreaterThanOrEqual(2);
+      expect(ingest.data.globalHostsSynced).toContain(hostId);
+
+      // Verify host received global portable skills writes (`scope: 'global'`)
+      expect(
+        writtenFiles.some(
+          (w) => w.scope === 'global' && w.relPath === '.agents/skills/personal-preflight-coach/SKILL.md',
+        ),
+      ).toBe(true);
+      expect(
+        writtenFiles.some(
+          (w) => w.scope === 'global' && w.relPath === '.agents/skills/dual-viewport-ui-craft/SKILL.md',
+        ),
+      ).toBe(true);
+
+      // Verify idempotency: re-ingesting identical corpus adds 0 duplicate episodes
+      const reIngest = await apiJson<{ persistedEpisodes: number }>(
+        '/api/learnings/pipeline/ingest-corpus',
+        {
+          method: 'POST',
+          body: {
+            sourceKind: 'local_corpus',
+            projectId: ccProjectId,
+            projectName: 'CC-AGENT',
+            turns: [
+              {
+                role: 'user',
+                text: '待发送队列一直闪烁无法操作，子任务通知阻塞在队列里',
+                sessionId: 's2',
+                projectName: 'CC-AGENT',
+                timestamp: '2026-12-23T08:00:00Z',
+              },
+            ],
+          },
+        },
+      );
+      expect(reIngest.status).toBe(200);
+      expect(reIngest.data.persistedEpisodes).toBe(0);
+
+      // 2. Start a task on a BRAND-NEW unrelated project -> Turn 1 wire prompt MUST include Personal Assistant Profile & Guardrails, while visible bubble stays clean!
+      const newTask = await apiJson<{ id: string }>('/api/tasks', {
+        method: 'POST',
+        body: {
+          projectId: newProjectId,
+          hostId,
+          title: '搭建新 SaaS 计费系统',
+          description: '帮我新建一个 SaaS 账单与订阅管理页面',
+          mode: 'main_dir',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          autoStart: true,
+        },
+      });
+      expect(newTask.status).toBe(201);
+      const startPrompt = sentPrompts.find(
+        (p) => p.taskId === newTask.data.id && p.kind === 'session.start',
+      );
+      expect(startPrompt?.prompt).toContain(PERSONAL_ASSISTANT_PREAMBLE_MARKER);
+      expect(startPrompt?.prompt).toContain('MyBrandNewSaaS');
+      expect(startPrompt?.prompt).toContain('帮我新建一个 SaaS 账单与订阅管理页面');
+
+      const detail = await apiJson<{
+        events: Array<{ eventType: string; payload: { role?: string; text?: string } }>;
+      }>(`/api/tasks/${newTask.data.id}`);
+      const firstUserBubble = detail.data.events.find(
+        (e) => e.eventType === 'message' && e.payload?.role === 'user',
+      );
+      expect(firstUserBubble?.payload?.text).toBe('帮我新建一个 SaaS 账单与订阅管理页面');
+
+      // 3. Mid-turn Steer with a secret -> captured automatically in learning_episodes with secret redacted!
+      const steerRes = await apiJson<{ steered: boolean }>(`/api/tasks/${newTask.data.id}/messages`, {
+        method: 'POST',
+        body: {
+          dispatchMode: 'steer',
+          prompt: '不对，这里按钮太挤了而且 client_secret: supersecretvalue999 报错，请改用图标',
+        },
+      });
+      expect(steerRes.status).toBe(200);
+
+      // Give async non-blocking capture a tick
+      await new Promise((r) => setTimeout(r, 80));
+
+      const eps = await apiJson<{
+        items: Array<{ id: string; signalType: string; userExcerpt: string; status: string }>;
+        counts: { pending: number; distilled: number; total: number };
+      }>(`/api/learnings/episodes?taskId=${encodeURIComponent(newTask.data.id)}`);
+      expect(eps.status).toBe(200);
+      expect(eps.data.items.some((e) => e.signalType === 'mid_turn_steer')).toBe(true);
+      expect(
+        eps.data.items.every((e) => !e.userExcerpt.includes('supersecretvalue999')),
+      ).toBe(true);
+
+      // 4. Bootstrap brand-new project with personal AGENTS.md -> auto-syncs CLAUDE.md + GEMINI.md
+      const boot = await apiJson<{ writtenToHost: boolean; syncedFiles: string[] }>(
+        `/api/learnings/projects/${newProjectId}/bootstrap`,
+        { method: 'POST', body: {} },
+      );
+      expect(boot.status).toBe(200);
+      expect(boot.data.writtenToHost).toBe(true);
+      expect(boot.data.syncedFiles).toEqual(['CLAUDE.md', 'GEMINI.md']);
+
+      // 5. MCP consume_learning_episodes + record_learning(scope: 'global')
+      const mcpHeaders = {
+        authorization: `Bearer ${deviceToken}`,
+        'x-cc-task-id': newTask.data.id,
+      };
+      const pendingEpId = eps.data.items[0]!.id;
+      const markRes = await apiJson<{
+        result: { structuredContent: { ok: boolean; updatedCount: number } };
+      }>('/api/mcp/host', {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: {
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'tools/call',
+          params: {
+            name: 'consume_learning_episodes',
+            arguments: { action: 'mark', episodeIds: [pendingEpId], status: 'distilled' },
+          },
+        },
+      });
+      expect(markRes.status).toBe(200);
+      expect(markRes.data.result.structuredContent.ok).toBe(true);
+      expect(markRes.data.result.structuredContent.updatedCount).toBe(1);
+
+      const globalRec = await apiJson<{
+        result: { structuredContent: { item: { scope: string; category: string; status: string } } };
+      }>('/api/mcp/host', {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: {
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: {
+            name: 'record_learning',
+            arguments: {
+              scope: 'global',
+              category: 'defect_guardrail',
+              kind: 'rule',
+              slug: 'guardrail-test-custom',
+              title: '测试自定义全局护栏',
+              contentMarkdown: '# Custom Guardrail\n- Always verify.',
+              apply: true,
+            },
+          },
+        },
+      });
+      expect(globalRec.status).toBe(200);
+      expect(globalRec.data.result.structuredContent.item.scope).toBe('global');
+      expect(globalRec.data.result.structuredContent.item.category).toBe('defect_guardrail');
+      expect(globalRec.data.result.structuredContent.item.status).toBe('applied');
+
+      // 6. Decoupled Two-System Architecture: System 1 (Self-Evolution Foundation) vs System 2 (CC-AGENT Self-Optimization)
+      // Bind System 2 (CC-AGENT Resident Optimizer) to claude/opus, while binding System 1 (Foundation Refiner) to codex/gpt-5.4
+      const sys2Bind = await apiJson<{
+        task: { id: string; effectiveHarness: string; effectiveModel: string };
+      }>('/api/learnings/resident/executor', {
+        method: 'POST',
+        body: {
+          harness: 'claude',
+          channelId: null,
+          model: 'opus',
+          effort: 'high',
+        },
+      });
+      expect(sys2Bind.status).toBe(200);
+      expect(sys2Bind.data.task.effectiveHarness).toBe('claude');
+      expect(sys2Bind.data.task.effectiveModel).toBe('opus');
+
+      const sys1Bind = await apiJson<{
+        config: {
+          harness: string;
+          model: string;
+          effort: string;
+          fallbackExecutors: Array<{ harness: string; model: string }>;
+          autoPoolFallbackEnabled: boolean;
+        };
+        rotationChain: {
+          fallbackExecutors: Array<{ harness: string; model: string }>;
+          slots: Array<{ slotIndex: number; harness: string; healthy: boolean }>;
+        };
+        globalCounts: { personaStyle: number; expressionDefect: number; defectGuardrail: number; portableSkill: number; total: number };
+      }>('/api/learnings/foundation/executor', {
+        method: 'POST',
+        body: {
+          harness: 'codex',
+          channelId: null,
+          model: 'gpt-5.4',
+          effort: 'high',
+          fallbackExecutors: [
+            { harness: 'droid', channelId: null, model: 'deepseek-v4.1-flash', effort: 'high' },
+            { harness: 'claude', channelId: null, model: 'opus', effort: 'high' },
+          ],
+          autoPoolFallbackEnabled: true,
+        },
+      });
+      expect(sys1Bind.status).toBe(200);
+      expect(sys1Bind.data.config.harness).toBe('codex');
+      expect(sys1Bind.data.config.model).toBe('gpt-5.4');
+      expect(sys1Bind.data.config.fallbackExecutors.map((f) => f.harness)).toEqual(['droid', 'claude']);
+      expect(sys1Bind.data.rotationChain.slots.length).toBe(3);
+      // 4 empirically grounded expression_defect items (incl. 6-boundary completeness) must be seeded in System 1 Foundation!
+      expect(sys1Bind.data.globalCounts.expressionDefect).toBeGreaterThanOrEqual(4);
+
+      // Verify System 1 update did NOT mutate System 2's independent model binding!
+      const sys2Status = await apiJson<{
+        task: { effectiveHarness: string; effectiveModel: string; status: string };
+        foundationDependency: { active: boolean; expressionDefectCount: number; personaStyleCount: number };
+        auditDimensions: Array<{ slug: string; isNext: boolean }>;
+      }>('/api/learnings/self-optimization');
+      expect(sys2Status.status).toBe(200);
+      expect(sys2Status.data.task.effectiveHarness).toBe('claude');
+      expect(sys2Status.data.task.effectiveModel).toBe('opus');
+      expect(sys2Status.data.foundationDependency.active).toBe(true);
+      expect(sys2Status.data.foundationDependency.expressionDefectCount).toBeGreaterThanOrEqual(4);
+      expect(sys2Status.data.auditDimensions.length).toBe(5);
+      expect(
+        sys2Status.data.auditDimensions.some((d) => d.slug === 'detail-and-boundary-completeness'),
+      ).toBe(true);
+
+      // Insert a high-signal unclustered episode (regex cannot match it -> remains pending for System 1 AI refinement!)
+      const unclusteredIngest = await apiJson<{ persistedEpisodes: number }>(
+        '/api/learnings/pipeline/ingest-corpus',
+        {
+          method: 'POST',
+          body: {
+            sourceKind: 'local_corpus',
+            projectId: newProjectId,
+            projectName: 'BrandNewSaaS',
+            hostId,
+            syncGlobalSkills: false,
+            turns: [
+              {
+                role: 'user',
+                sessionId: 'ext_ai_novel',
+                text: '以后所有财务导出报表都必须默认带千分位与导出时间戳，不要每次漏掉。',
+              },
+              {
+                role: 'assistant',
+                sessionId: 'ext_ai_novel',
+                text: '好的，已补充导出格式化函数。',
+              },
+              {
+                role: 'user',
+                sessionId: 'ext_ai_novel',
+                text: '不对，CSV 和 Excel 两个入口里你还是漏改了千分位格式化，请重新统一核对！',
+              },
+            ],
+          },
+        },
+      );
+      expect(unclusteredIngest.status).toBe(200);
+      expect(unclusteredIngest.data.persistedEpisodes).toBeGreaterThanOrEqual(1);
+
+      // Mark BOTH Primary (codex) AND Fallback #1 (droid) exhausted in quota_states ->
+      // System 1 AI must follow the ordered rotation chain onto Fallback #2 (claude, fallbackSlotIndex=2)
+      // WITHOUT mutating System 1's saved Primary + fallback chain or System 2's task!
+      const { quotaStates: quotaStatesTable } = await import('../src/db/schema.js');
+      await server.dbHandle.db.insert(quotaStatesTable).values([
+        {
+          id: 'qs_test_codex_exhausted',
+          hostId,
+          harness: 'codex',
+          modelKey: 'codex-account',
+          status: 'exhausted',
+          usedPercent: 100,
+          source: 'active_rpc',
+        },
+        {
+          id: 'qs_test_droid_exhausted',
+          hostId,
+          harness: 'droid',
+          modelKey: 'droid-account',
+          status: 'exhausted',
+          usedPercent: 100,
+          source: 'active_rpc',
+        },
+      ]);
+
+      const refineAiRes = await apiJson<{
+        triggered: boolean;
+        reason: string;
+        sessionId?: string;
+        candidateCount: number;
+        executor?: {
+          harness: string;
+          model: string;
+          usedFallback: boolean;
+          fallbackSlotIndex?: number | null;
+          fallbackReason: string | null;
+        };
+        foundation: {
+          config: {
+            harness: string;
+            model: string;
+            fallbackExecutors: Array<{ harness: string; model: string }>;
+          };
+          aiRefinement: { running: boolean; sessionId: string | null };
+        };
+      }>('/api/learnings/foundation/refine-ai', {
+        method: 'POST',
+        body: { maxBatches: 1 },
+      });
+      expect(refineAiRes.status).toBe(202);
+      expect(refineAiRes.data.triggered).toBe(true);
+      expect(refineAiRes.data.candidateCount).toBeGreaterThanOrEqual(1);
+      expect(refineAiRes.data.executor?.usedFallback).toBe(true);
+      expect(refineAiRes.data.executor?.fallbackSlotIndex).toBe(2);
+      expect(refineAiRes.data.executor?.harness).toBe('claude');
+      expect(refineAiRes.data.foundation.aiRefinement.running).toBe(true);
+      // Saved System 1 primary binding & rotation chain stay intact even when backup #2 ran
+      expect(refineAiRes.data.foundation.config.harness).toBe('codex');
+      expect(refineAiRes.data.foundation.config.model).toBe('gpt-5.4');
+      expect(refineAiRes.data.foundation.config.fallbackExecutors.length).toBe(2);
+
+      // System 1's invisible carrier task (`t-foundation-*`) MUST NEVER appear in GET /api/tasks!
+      const allVisibleTasks = await apiJson<{ items: Array<{ id: string }> }>('/api/tasks');
+      expect(allVisibleTasks.status).toBe(200);
+      expect(allVisibleTasks.data.items.some((t) => t.id.startsWith('t-foundation-'))).toBe(false);
+
+      const aiDistillStart = sentPrompts.find((p) =>
+        p.prompt.includes('[CC-AGENT SELF-EVOLUTION FOUNDATION — AI REFINEMENT (SYSTEM 1)]'),
+      );
+      expect(aiDistillStart).toBeTruthy();
+      expect(aiDistillStart!.harness).toBe('claude');
+      expect(aiDistillStart!.permissionLevel).toBe('read_only');
+      expect(aiDistillStart!.prompt).toContain('千分位');
+      expect(aiDistillStart!.prompt).toContain('expression_defect');
+      expect(aiDistillStart!.prompt).toContain('(id=lrn_');
+      expect(aiDistillStart!.prompt).not.toMatch(/(?:^|[\s(`])\/handoff\b/i);
+
+      // 6a-noop. Zero-Loss No-Op Protection: if the distiller session settles to idle with 0 MCP calls
+      //          (e.g., hijacked or interrupted), pending episodes MUST remain `pending` (NEVER falsely marked `skipped`)!
+      const foundationTaskId = aiDistillStart!.taskId!;
+      expect(foundationTaskId.startsWith('t-foundation-')).toBe(true);
+      hostWs!.send(
+        JSON.stringify(
+          createWSFrame('host.event', {
+            hostId,
+            taskId: foundationTaskId,
+            sessionId: refineAiRes.data.sessionId!,
+            seq: 5001,
+            eventType: 'status',
+            payload: { status: 'idle', turn: 'completed' },
+          }),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 140));
+      const pendingAfterNoOp = await apiJson<{
+        items: Array<{ id: string; userExcerpt: string; status: string }>;
+      }>('/api/learnings/episodes?status=pending');
+      expect(pendingAfterNoOp.status).toBe(200);
+      expect(pendingAfterNoOp.data.items.some((e) => e.userExcerpt.includes('千分位'))).toBe(true);
+      const foundationAfterNoOp = await apiJson<{
+        config: { lastRefineStatus: string | null; lastRefineNote: string | null };
+        aiRefinement: { running: boolean };
+      }>('/api/learnings/foundation');
+      expect(foundationAfterNoOp.data.aiRefinement.running).toBe(false);
+      expect(foundationAfterNoOp.data.config.lastRefineStatus).toBe('failed');
+      expect(foundationAfterNoOp.data.config.lastRefineNote ?? '').toContain('未调用');
+
+      // 6a-cron. Cloud-persisted `auto_foundation_default` schedule: toggling autoRefineEnabled provisions it
+      //          and manual trigger executes `runScheduledFoundationAutomation` & writes `automation_runs`.
+      const toggleAuto = await apiJson<{
+        automation: { id: string; cronExpr: string; enabled: boolean } | null;
+      }>('/api/learnings/foundation/executor', {
+        method: 'POST',
+        body: { autoRefineEnabled: true },
+      });
+      expect(toggleAuto.status).toBe(200);
+      expect(toggleAuto.data.automation?.id).toBe('auto_foundation_default');
+      expect(toggleAuto.data.automation?.enabled).toBe(true);
+
+      const triggerAuto = await apiJson<{ status: string; runId: string }>(
+        '/api/automations/auto_foundation_default/trigger',
+        { method: 'POST', body: {} },
+      );
+      expect(triggerAuto.status).toBe(201);
+      expect(triggerAuto.data.status).toBe('woken');
+
+      const foundationWithRuns = await apiJson<{
+        recentRuns: Array<{ id: string; status: string }>;
+      }>('/api/learnings/foundation');
+      expect(foundationWithRuns.data.recentRuns.length).toBeGreaterThanOrEqual(1);
+
+      // 6b. Calling MCP record_learning from invisible `t-foundation-*` carrier with category='expression_defect',
+      //     OMITTING scope and contentMarkdown, MUST infer scope='global', synthesize markdown to ~/.agents/rules/,
+      //     and consume_learning_episodes(learningItemIds: [slug]) MUST resolve slug -> lrn_* and merge evidence!
+      const foundationMcpHeaders = {
+        authorization: `Bearer ${deviceToken}`,
+        'x-cc-task-id': foundationTaskId,
+      };
+      const exprRec = await apiJson<{
+        result: {
+          structuredContent: {
+            item: { id: string; scope: string; category: string; slug: string; contentMarkdown: string };
+            sync: { writtenToHost: boolean };
+          };
+        };
+      }>('/api/mcp/host', {
+        method: 'POST',
+        headers: foundationMcpHeaders,
+        body: {
+          jsonrpc: '2.0',
+          id: 21,
+          method: 'tools/call',
+          params: {
+            name: 'record_learning',
+            arguments: {
+              category: 'expression_defect',
+              kind: 'rule',
+              slug: 'expr-finance-export-defaults',
+              title: '财务导出默认千分位与时间戳隐含要求',
+              problemSummary: '用户只说“导出报表”，隐含千分位和导出时间戳标准',
+              rootCause: '人类口语省略重复性业务输出规范',
+              fixSummary: '凡涉及 CSV/Excel 财务导出，默认带千分位与时间戳并统一排查全部导出入口',
+              apply: true,
+            },
+          },
+        },
+      });
+      expect(exprRec.status).toBe(200);
+      expect(exprRec.data.result.structuredContent.item.scope).toBe('global');
+      expect(exprRec.data.result.structuredContent.item.category).toBe('expression_defect');
+      expect(exprRec.data.result.structuredContent.item.contentMarkdown).toContain(
+        '财务导出默认千分位与时间戳隐含要求',
+      );
+      expect(exprRec.data.result.structuredContent.sync.writtenToHost).toBe(true);
+      expect(
+        writtenFiles.some(
+          (w) => w.scope === 'global' && w.relPath === '.agents/rules/expr-finance-export-defaults.md',
+        ),
+      ).toBe(true);
+
+      const pendingBeforeMark = await apiJson<{
+        items: Array<{ id: string; userExcerpt: string }>;
+      }>('/api/learnings/episodes?status=pending');
+      const novelEp = pendingBeforeMark.data.items.find((e) => e.userExcerpt.includes('千分位'));
+      expect(novelEp).toBeTruthy();
+
+      const markBySlug = await apiJson<{
+        result: { structuredContent: { ok: boolean; updatedCount: number } };
+      }>('/api/mcp/host', {
+        method: 'POST',
+        headers: foundationMcpHeaders,
+        body: {
+          jsonrpc: '2.0',
+          id: 22,
+          method: 'tools/call',
+          params: {
+            name: 'consume_learning_episodes',
+            arguments: {
+              action: 'mark',
+              episodeIds: [novelEp!.id],
+              status: 'distilled',
+              learningItemIds: ['expr-finance-export-defaults'],
+            },
+          },
+        },
+      });
+      expect(markBySlug.status).toBe(200);
+      expect(markBySlug.data.result.structuredContent.ok).toBe(true);
+
+      const learningsAfterMark = await apiJson<{
+        items: Array<{ slug: string; evidence: Array<{ excerpt: string }> }>;
+      }>('/api/learnings?scope=global&category=expression_defect');
+      const updatedExpr = learningsAfterMark.data.items.find(
+        (i) => i.slug === 'expr-finance-export-defaults',
+      );
+      expect(updatedExpr?.evidence?.some((ev) => ev.excerpt.includes('千分位'))).toBe(true);
+
+      // 6c. Verify pendingCcAgentFrictionCount counts ONLY status='pending' episodes for CC-AGENT (not distilled ones)
+      const selfOptAfter = await apiJson<{
+        foundationDependency: { pendingCcAgentFrictionCount: number };
+      }>('/api/learnings/self-optimization');
+      expect(selfOptAfter.status).toBe(200);
+      expect(selfOptAfter.data.foundationDependency.pendingCcAgentFrictionCount).toBe(0);
+
+      // 7. Automatic non-destructive project injection on POST /api/projects (no manual picker needed!)
+      const beforeAutoCount = writtenFiles.length;
+      const autoNewProj = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: {
+          hostId,
+          name: 'AutoInjectedFreshApp',
+          repoPath: '/Users/gordon/githome/auto-fresh-app',
+          defaultBranch: 'main',
+        },
+      });
+      expect(autoNewProj.status).toBe(201);
+      // Wait briefly for async non-blocking auto-bootstrap to complete
+      await new Promise((r) => setTimeout(r, 80));
+      const freshAutoWrite = writtenFiles
+        .slice(beforeAutoCount)
+        .find((f) => f.repoPath === '/Users/gordon/githome/auto-fresh-app' && f.relPath === 'AGENTS.md');
+      expect(freshAutoWrite).toBeTruthy();
+      expect(freshAutoWrite!.content).toContain('Auto-bootstrapped by CC-AGENT Personal Assistant');
+
+      // Repo with existing custom AGENTS.md MUST be preserved untouched!
+      const beforeCustomCount = writtenFiles.length;
+      const customExistingProj = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: {
+          hostId,
+          name: 'CustomExistingRepo',
+          repoPath: '/Users/gordon/githome/custom-existing-repo',
+          defaultBranch: 'main',
+        },
+      });
+      expect(customExistingProj.status).toBe(201);
+      await new Promise((r) => setTimeout(r, 80));
+      const customOverwrite = writtenFiles
+        .slice(beforeCustomCount)
+        .find((f) => f.repoPath === '/Users/gordon/githome/custom-existing-repo' && f.relPath === 'AGENTS.md');
+      expect(customOverwrite).toBeUndefined();
+
+      // 8. RSI Version Tree (`learning_revisions`) & 1-Click Rollback + Semantic Anti-Fragmentation Merge
+      const revCreate = await apiJson<{ item: { id: string; slug: string; currentRevisionId: string | null } }>(
+        '/api/learnings',
+        {
+          method: 'POST',
+          body: {
+            scope: 'global',
+            category: 'defect_guardrail',
+            kind: 'rule',
+            slug: 'guardrail-versioned-test',
+            title: '支付幂等重试防重扣护栏',
+            fixSummary: '所有支付提交接口必须携带幂等键并校验防重复扣款',
+            contentMarkdown: '# v1\n- Use idempotency key on payment submit.',
+            apply: true,
+          },
+        },
+      );
+      expect(revCreate.status).toBe(201);
+      const revItemId = revCreate.data.item.id;
+      expect(revCreate.data.item.currentRevisionId).toBeTruthy();
+
+      // Revise same slug -> creates v2 revision
+      const revUpdate = await apiJson<{ item: { id: string; contentMarkdown: string } }>(
+        '/api/learnings',
+        {
+          method: 'POST',
+          body: {
+            scope: 'global',
+            category: 'defect_guardrail',
+            kind: 'rule',
+            slug: 'guardrail-versioned-test',
+            title: '支付幂等重试防重扣护栏',
+            fixSummary: '所有支付提交接口必须携带幂等键并校验防重复扣款（v2 扩展）',
+            contentMarkdown: '# v2\n- Broken overly strict draft.',
+            apply: true,
+          },
+        },
+      );
+      expect(revUpdate.status).toBe(201);
+
+      // Semantically overlapping different slug -> SkillFlow anti-fragmentation MUST merge into existing item!
+      const overlapCreate = await apiJson<{ item: { id: string; slug: string } }>(
+        '/api/learnings',
+        {
+          method: 'POST',
+          body: {
+            scope: 'global',
+            category: 'defect_guardrail',
+            kind: 'rule',
+            slug: 'guardrail-payment-duplicate-retry',
+            title: '支付幂等重试防重扣护栏补充',
+            fixSummary: '所有支付提交接口必须携带幂等键并校验防重复扣款',
+            contentMarkdown: '# v3 merged\n- Merged overlap.',
+            apply: true,
+          },
+        },
+      );
+      expect(overlapCreate.status).toBe(201);
+      expect(overlapCreate.data.item.id).toBe(revItemId);
+      expect(overlapCreate.data.item.slug).toBe('guardrail-versioned-test');
+
+      const revList = await apiJson<{ items: Array<{ id: string; versionNo: number; mutationKind: string }> }>(
+        `/api/learnings/${revItemId}/revisions`,
+      );
+      expect(revList.status).toBe(200);
+      expect(revList.data.items.length).toBeGreaterThanOrEqual(3);
+      expect(revList.data.items.some((r) => r.mutationKind === 'semantic_merge')).toBe(true);
+      const v1Rev = revList.data.items.find((r) => r.versionNo === 1)!;
+      expect(v1Rev).toBeTruthy();
+
+      const rbRes = await apiJson<{ item: { contentMarkdown: string }; revision: { mutationKind: string } }>(
+        `/api/learnings/${revItemId}/rollback`,
+        { method: 'POST', body: { revisionId: v1Rev.id } },
+      );
+      expect(rbRes.status).toBe(200);
+      expect(rbRes.data.item.contentMarkdown).toContain('# v1');
+      expect(rbRes.data.revision.mutationKind).toBe('rollback');
+
+      // 9. Recuris Session Attribution + MGM Cross-Harness Rescue & Routing Priors
+      const {
+        executorSwitches: executorSwitchesTable,
+        sessionLearningAttributions: attrTable,
+        sessions: sessionsTable,
+      } = await import('../src/db/schema.js');
+      const attrRows = await server.dbHandle.db.select().from(attrTable);
+      expect(attrRows.length).toBeGreaterThanOrEqual(1);
+
+      // Simulate a cross-harness switch rescue (droid -> codex) on a settled task and recompute routing priors
+      await server.dbHandle.executeRaw(
+        `UPDATE tasks SET status = 'completed' WHERE id = '${newTask.data.id}';`,
+      );
+      const taskSessions = await server.dbHandle.db.select().from(sessionsTable);
+      const targetSes = taskSessions.find((s) => s.taskId === newTask.data.id);
+      if (targetSes) {
+        await server.dbHandle.executeRaw(
+          `UPDATE sessions SET status = 'idle' WHERE id = '${targetSes.id}';`,
+        );
+      }
+      await server.dbHandle.db.insert(executorSwitchesTable).values({
+        id: 'sw_mgm_test_1',
+        taskId: newTask.data.id,
+        fromSessionId: 'ses_old_droid',
+        toSessionId: targetSes?.id ?? 'ses_mock',
+        fromHarness: 'droid',
+        toHarness: 'codex',
+        fromChannelId: null,
+        toChannelId: null,
+        reason: 'Droid 卡在弹窗焦点边界，切换至 Codex 一次性修好',
+        handoffMarkdown: 'Portable handoff summary',
+      });
+
+      const recomputeRes = await apiJson<{
+        harvested: { rescueHarvested: number; goldenHarvested: number };
+        priors: Array<{ harness: string; rescueWinCount: number }>;
+      }>('/api/learnings/routing-priors/recompute', { method: 'POST', body: { hostId } });
+      expect(recomputeRes.status).toBe(200);
+      expect(recomputeRes.data.harvested.rescueHarvested).toBeGreaterThanOrEqual(1);
+      expect(recomputeRes.data.priors.some((p) => p.harness === 'codex')).toBe(true);
+
+      const priorsRes = await apiJson<{
+        items: Array<{ harness: string }>;
+      }>(`/api/learnings/routing-priors?hostId=${encodeURIComponent(hostId)}`);
+      expect(priorsRes.status).toBe(200);
+      expect(priorsRes.data.items.some((p) => p.harness === 'codex')).toBe(true);
+
+      // 10. Cross-Project Promotion (`Specialized -> General` across >= 2 distinct canonical repos)
+      // 10a. Register a multi-host mirror of CC-AGENT (`cc-agent`) — identical rules across `CC-AGENT`
+      //      and `cc-agent` MUST NOT self-promote into System 1 global memory!
+      const ccMirrorProj = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'cc-agent', repoPath: '/tmp/win-mirror/cc-agent' },
+      });
+      expect(ccMirrorProj.status).toBe(201);
+      const selfPromoRuleA = await apiJson('/api/learnings', {
+        method: 'POST',
+        body: {
+          scope: 'project',
+          projectId: ccProjectId,
+          kind: 'rule',
+          slug: 'cc-host-internal-only-guard',
+          title: '仅限单仓内部 HostHub 帧校验规则',
+          fixSummary: '仅在 CC-AGENT 内部 HostHub 帧转发层生效，不得跨仓晋升',
+          contentMarkdown: '# Internal HostHub rule',
+          apply: true,
+        },
+      });
+      expect(selfPromoRuleA.status).toBe(201);
+      const selfPromoRuleB = await apiJson('/api/learnings', {
+        method: 'POST',
+        body: {
+          scope: 'project',
+          projectId: ccMirrorProj.data.id,
+          kind: 'rule',
+          slug: 'cc-host-internal-only-guard',
+          title: '仅限单仓内部 HostHub 帧校验规则',
+          fixSummary: '仅在 CC-AGENT 内部 HostHub 帧转发层生效，不得跨仓晋升',
+          contentMarkdown: '# Internal HostHub rule mirror',
+          apply: true,
+        },
+      });
+      expect(selfPromoRuleB.status).toBe(201);
+
+      // 10b. Genuine cross-project rule & skill across 2 distinct repos (`CC-AGENT` + `BrandNewSaaS`)
+      const projRuleA = await apiJson('/api/learnings', {
+        method: 'POST',
+        body: {
+          scope: 'project',
+          projectId: ccProjectId,
+          kind: 'rule',
+          slug: 'modal-escape-focus-restore',
+          title: '弹窗关闭恢复焦点与异步锁 Esc 规范',
+          fixSummary: '弹窗关闭必须恢复触发按钮焦点且异步提交中禁用 Esc 关闭',
+          contentMarkdown: '# Modal focus restore',
+          apply: true,
+        },
+      });
+      expect(projRuleA.status).toBe(201);
+      const projRuleB = await apiJson('/api/learnings', {
+        method: 'POST',
+        body: {
+          scope: 'project',
+          projectId: newProjectId,
+          kind: 'rule',
+          slug: 'modal-escape-focus-restore',
+          title: '弹窗关闭恢复焦点与异步锁 Esc 规范',
+          fixSummary: '弹窗关闭必须恢复触发按钮焦点且异步提交中禁用 Esc 关闭',
+          contentMarkdown: '# Modal focus restore B',
+          apply: true,
+        },
+      });
+      expect(projRuleB.status).toBe(201);
+
+      const projSkillA = await apiJson('/api/learnings', {
+        method: 'POST',
+        body: {
+          scope: 'project',
+          projectId: ccProjectId,
+          kind: 'skill',
+          slug: 'release-smoke-checklist',
+          title: '发布前健康检查与冒烟回执技能',
+          fixSummary: '上线前执行健康端点检查与关键接口冒烟并输出回执',
+          contentMarkdown: '---\nname: release-smoke-checklist\ndescription: Run smoke checks before shipping. Use when deploying.\n---\n\n# Smoke Checklist',
+          apply: true,
+        },
+      });
+      expect(projSkillA.status).toBe(201);
+      const projSkillB = await apiJson('/api/learnings', {
+        method: 'POST',
+        body: {
+          scope: 'project',
+          projectId: newProjectId,
+          kind: 'skill',
+          slug: 'release-smoke-checklist',
+          title: '发布前健康检查与冒烟回执技能',
+          fixSummary: '上线前执行健康端点检查与关键接口冒烟并输出回执',
+          contentMarkdown: '---\nname: release-smoke-checklist\ndescription: Run smoke checks before shipping. Use when deploying.\n---\n\n# Smoke Checklist B',
+          apply: true,
+        },
+      });
+      expect(projSkillB.status).toBe(201);
+
+      const promoRes = await apiJson<{
+        promotedCount: number;
+        promotedItems: Array<{ slug: string; sourceProjects: string[] }>;
+      }>('/api/learnings/foundation/promote-cross-project', { method: 'POST', body: {} });
+      expect(promoRes.status).toBe(200);
+      expect(promoRes.data.promotedCount).toBeGreaterThanOrEqual(2);
+      expect(
+        promoRes.data.promotedItems.some((p) => p.slug === 'promoted-cc-host-internal-only-guard'),
+      ).toBe(false);
+      expect(
+        promoRes.data.promotedItems.some(
+          (p) => p.slug === 'promoted-modal-escape-focus-restore' && p.sourceProjects.length >= 2,
+        ),
+      ).toBe(true);
+      expect(
+        promoRes.data.promotedItems.some(
+          (p) => p.slug === 'promoted-release-smoke-checklist' && p.sourceProjects.length >= 2,
+        ),
+      ).toBe(true);
+
+      const globalListAfterPromo = await apiJson<{
+        items: Array<{ slug: string; kind: string; contentMarkdown: string }>;
+      }>('/api/learnings?scope=global');
+      expect(globalListAfterPromo.status).toBe(200);
+      expect(
+        globalListAfterPromo.data.items.some((it) => it.slug === 'promoted-cc-host-internal-only-guard'),
+      ).toBe(false);
+      const promotedSkill = globalListAfterPromo.data.items.find(
+        (it) => it.slug === 'promoted-release-smoke-checklist',
+      );
+      expect(promotedSkill).toBeTruthy();
+      expect(promotedSkill!.contentMarkdown).toMatch(/^---\nname: promoted-release-smoke-checklist\ndescription: [^\n]+Use when[^\n]*\n---\n/);
+
+      // Verify foundation status exposes slotBudget & routingPriors
+      const finalFound = await apiJson<{
+        slotBudget: { turn1CoreUsed: number; turn1CoreMax: number; domainTriggeredCount: number };
+      }>('/api/learnings/foundation');
+      expect(finalFound.status).toBe(200);
+      expect(finalFound.data.slotBudget.turn1CoreMax).toBe(14);
+      expect(finalFound.data.slotBudget.turn1CoreUsed).toBeLessThanOrEqual(14);
+    });
+  });
+});

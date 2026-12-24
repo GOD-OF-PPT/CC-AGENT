@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -37,6 +38,18 @@ type AgentsMdSyncResult struct {
 	Applied    bool           `json:"applied"`
 	Files      []SyncFileDiff `json:"files"`
 }
+
+type LearningWriteResult struct {
+	Path        string   `json:"path"`
+	RelPath     string   `json:"relPath"`
+	Size        int      `json:"size"`
+	SyncedFiles []string `json:"syncedFiles,omitempty"`
+}
+
+var (
+	learningRuleRelRe  = regexp.MustCompile(`^\.agents/rules/[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.md$`)
+	learningSkillRelRe = regexp.MustCompile(`^\.agents/skills/[A-Za-z0-9][A-Za-z0-9._-]{0,79}/(?:SKILL|REFERENCE)\.md$`)
+)
 
 func resolveSafeArtifactPath(worktreePath, relPath string) (string, string, error) {
 	if strings.TrimSpace(worktreePath) == "" {
@@ -203,5 +216,220 @@ func SyncAgentsMd(repoPath string, targetFiles []string, apply bool) (*AgentsMdS
 		SourceFile: "AGENTS.md",
 		Applied:    apply,
 		Files:      diffs,
+	}, nil
+}
+
+func isAllowedLearningRelPath(rel string) bool {
+	switch rel {
+	case "AGENTS.md", "CLAUDE.md", "GEMINI.md":
+		return true
+	}
+	return learningRuleRelRe.MatchString(rel) || learningSkillRelRe.MatchString(rel)
+}
+
+func resolveSafeLearningPath(repoPath, relPath string) (absRepo, target, canonicalRel string, err error) {
+	trimmedRepo := strings.TrimSpace(repoPath)
+	if trimmedRepo == "" {
+		return "", "", "", errors.New("repoPath is required")
+	}
+	absRepo, err = filepath.Abs(trimmedRepo)
+	if err != nil {
+		return "", "", "", err
+	}
+	if realRepo, rerr := filepath.EvalSymlinks(absRepo); rerr == nil {
+		absRepo = realRepo
+	}
+
+	rawRel := strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/")
+	rawRel = strings.TrimPrefix(rawRel, "./")
+	rawRel = strings.TrimPrefix(rawRel, "/")
+	cleanRel := filepath.ToSlash(filepath.Clean(rawRel))
+	if cleanRel == "" || cleanRel == "." || cleanRel == ".." ||
+		strings.HasPrefix(cleanRel, "../") || strings.Contains(cleanRel, "/../") ||
+		!isAllowedLearningRelPath(cleanRel) {
+		return "", "", "", fmt.Errorf("disallowed learning path: %q", relPath)
+	}
+
+	target = filepath.Join(absRepo, filepath.FromSlash(cleanRel))
+	relCheck, err := filepath.Rel(absRepo, target)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		return "", "", "", errors.New("learning path escapes repository root")
+	}
+
+	// Verify existing ancestor directories and target (if present) do not symlink outside absRepo
+	probe := target
+	for {
+		if _, serr := os.Lstat(probe); serr == nil {
+			resolved, rerr := filepath.EvalSymlinks(probe)
+			if rerr != nil {
+				return "", "", "", fmt.Errorf("resolve learning path symlink: %w", rerr)
+			}
+			check, rerr := filepath.Rel(absRepo, resolved)
+			if rerr != nil || check == ".." || strings.HasPrefix(check, ".."+string(filepath.Separator)) {
+				return "", "", "", errors.New("learning path resolves outside repository root via symlink")
+			}
+			break
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe || parent == absRepo {
+			break
+		}
+		probe = parent
+	}
+
+	return absRepo, target, cleanRel, nil
+}
+
+// WriteLearningFile safely writes a repository learning file (AGENTS.md, CLAUDE.md, GEMINI.md,
+// `.agents/rules/<slug>.md`, or `.agents/skills/<slug>/(SKILL|REFERENCE).md`) and optionally
+// synchronizes AGENTS.md to cross-harness rule files such as CLAUDE.md and GEMINI.md.
+func WriteLearningFile(repoPath, relPath, content string, syncRuleTargets []string) (*LearningWriteResult, error) {
+	absRepo, target, canonicalRel, err := resolveSafeLearningPath(repoPath, relPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return nil, err
+	}
+	data := []byte(content)
+	if err := os.WriteFile(target, data, 0o644); err != nil {
+		return nil, err
+	}
+
+	var syncedFiles []string
+	targets := syncRuleTargets
+	if canonicalRel == "AGENTS.md" && len(targets) == 0 {
+		targets = []string{"CLAUDE.md", "GEMINI.md"}
+	}
+	if len(targets) > 0 {
+		if _, statErr := os.Stat(filepath.Join(absRepo, "AGENTS.md")); statErr == nil {
+			syncRes, syncErr := SyncAgentsMd(absRepo, targets, true)
+			if syncErr != nil {
+				return nil, fmt.Errorf("sync AGENTS.md targets: %w", syncErr)
+			}
+			for _, f := range syncRes.Files {
+				syncedFiles = append(syncedFiles, f.TargetFile)
+			}
+		}
+	}
+
+	return &LearningWriteResult{
+		Path:        target,
+		RelPath:     canonicalRel,
+		Size:        len(data),
+		SyncedFiles: syncedFiles,
+	}, nil
+}
+
+func isAllowedGlobalLearningRelPath(rel string) bool {
+	return learningRuleRelRe.MatchString(rel) || learningSkillRelRe.MatchString(rel)
+}
+
+func resolveSafeGlobalLearningPath(homeDirOverride, relPath string) (agentsRoot, target, cleanRel string, err error) {
+	home := strings.TrimSpace(homeDirOverride)
+	if home == "" {
+		home, err = os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", "", "", fmt.Errorf("resolve user home dir: %w", err)
+		}
+	}
+	absHome, err := filepath.Abs(home)
+	if err != nil {
+		return "", "", "", err
+	}
+	if realHome, rerr := filepath.EvalSymlinks(absHome); rerr == nil {
+		absHome = realHome
+	}
+
+	rawRel := strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/")
+	rawRel = strings.TrimPrefix(rawRel, "./")
+	rawRel = strings.TrimPrefix(rawRel, "/")
+	cleanRel = filepath.ToSlash(filepath.Clean(rawRel))
+	if cleanRel == "" || cleanRel == "." || cleanRel == ".." ||
+		strings.HasPrefix(cleanRel, "../") || strings.Contains(cleanRel, "/../") ||
+		!isAllowedGlobalLearningRelPath(cleanRel) {
+		return "", "", "", fmt.Errorf("disallowed global learning path: %q", relPath)
+	}
+
+	agentsRoot = filepath.Join(absHome, ".agents")
+	target = filepath.Join(absHome, filepath.FromSlash(cleanRel))
+	relCheck, err := filepath.Rel(agentsRoot, target)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		return "", "", "", errors.New("global learning path escapes ~/.agents/")
+	}
+
+	// Verify existing ancestor directories and target do not symlink outside absHome/.agents
+	probe := target
+	for {
+		if _, serr := os.Lstat(probe); serr == nil {
+			resolved, rerr := filepath.EvalSymlinks(probe)
+			if rerr != nil {
+				return "", "", "", fmt.Errorf("resolve global learning path symlink: %w", rerr)
+			}
+			// If probe is absHome itself, allow; otherwise must stay under absHome/.agents
+			if resolved != absHome {
+				check, rerr := filepath.Rel(agentsRoot, resolved)
+				if rerr != nil || check == ".." || strings.HasPrefix(check, ".."+string(filepath.Separator)) {
+					return "", "", "", errors.New("global learning path resolves outside ~/.agents/ via symlink")
+				}
+			}
+			break
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe || parent == absHome {
+			break
+		}
+		probe = parent
+	}
+
+	return agentsRoot, target, cleanRel, nil
+}
+
+// WriteGlobalLearningFile safely writes a user-global portable rule or skill file
+// strictly under `<homeDir>/.agents/rules/<slug>.md` or
+// `<homeDir>/.agents/skills/<slug>/(SKILL|REFERENCE).md` so all 5 CLI harnesses
+// discover cross-project skills & rules automatically on every project.
+func WriteGlobalLearningFile(homeDirOverride, relPath, content string) (*LearningWriteResult, error) {
+	_, target, cleanRel, err := resolveSafeGlobalLearningPath(homeDirOverride, relPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return nil, err
+	}
+	data := []byte(content)
+	if err := os.WriteFile(target, data, 0o644); err != nil {
+		return nil, err
+	}
+	return &LearningWriteResult{
+		Path:    target,
+		RelPath: cleanRel,
+		Size:    len(data),
+	}, nil
+}
+
+// DeleteGlobalLearningFile safely deletes an archived user-global rule or skill file
+// strictly under `<homeDir>/.agents/rules/<slug>.md` or
+// `<homeDir>/.agents/skills/<slug>/(SKILL|REFERENCE).md` (and prunes an empty skill dir).
+func DeleteGlobalLearningFile(homeDirOverride, relPath string) (*LearningWriteResult, error) {
+	agentsRoot, target, cleanRel, err := resolveSafeGlobalLearningPath(homeDirOverride, relPath)
+	if err != nil {
+		return nil, err
+	}
+	if rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {
+		return nil, rmErr
+	}
+	// If we removed `<homeDir>/.agents/skills/<slug>/SKILL.md` and the `<slug>` folder is now empty, prune it.
+	if learningSkillRelRe.MatchString(cleanRel) {
+		parent := filepath.Dir(target)
+		skillsRoot := filepath.Join(agentsRoot, "skills")
+		if filepath.Dir(parent) == skillsRoot {
+			_ = os.Remove(parent)
+		}
+	}
+	return &LearningWriteResult{
+		Path:    target,
+		RelPath: cleanRel,
+		Size:    0,
 	}, nil
 }

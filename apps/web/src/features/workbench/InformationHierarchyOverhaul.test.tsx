@@ -559,10 +559,12 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     expect(menuPopover.textContent).toContain('插入本地 Skill');
     expect(menuPopover.textContent).toContain('宿主机终端命令模式');
     expect(menuPopover.textContent).toContain('AI 运行时按 ⏎');
-    expect(menuPopover.textContent).toContain('立即纠偏');
+    // Codex host with native session.steer -> honest verb is 插队 (non-steer harnesses render 中断发送)
+    expect(menuPopover.textContent).toContain('插队');
+    expect(menuPopover.textContent).not.toContain('中断发送');
 
     const steerBtn = Array.from(menuPopover.querySelectorAll('.cc-enter-mode-seg button')).find((b) =>
-      b.textContent?.includes('立即纠偏'),
+      b.textContent?.includes('插队'),
     ) as HTMLButtonElement;
     act(() => {
       steerBtn.click();

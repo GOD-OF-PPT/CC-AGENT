@@ -1,6 +1,7 @@
 package antigravity
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,7 +11,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"cc-agent/host/internal/adapters"
@@ -25,30 +28,61 @@ func New() *Adapter { return &Adapter{} }
 
 func (a *Adapter) Kind() protocol.HarnessKind { return protocol.HarnessKindAntigravity }
 
-// NormalizeModel normalizes legacy model aliases per D38 because older `agy` builds
-// reject un-hyphenated `gemini4-carbon` and expect effort-suffixed ACP model IDs
-// (e.g. `gemini-4-carbon-high`, `claude-opus-5-5-high`). Newer `agy` builds exposing ACP
-// `configOptions` automatically split effort suffixes in `acp.MatchModelConfigOption`.
+// NormalizeModel normalizes legacy model aliases and effort-tiered Antigravity model IDs
+// per D38 because `agy` ACP `session/set_model` expects effort-suffixed IDs
+// (e.g. `gemini-4-neon-high`, `gemini-4-neon-xhigh`, `gemini-4-carbon-high`, `claude-opus-5-5-high`).
+// Newer `agy` builds exposing ACP `configOptions` automatically split effort suffixes in
+// `acp.MatchModelConfigOption` and apply the effort via `thought_level`.
 func NormalizeModel(model, effort string) string {
 	m := strings.TrimSpace(strings.ToLower(model))
 	if m == "" {
 		return ""
 	}
 	eff := strings.TrimSpace(strings.ToLower(effort))
-	if eff == "" || eff == "xhigh" {
+	switch eff {
+	case "", "default":
 		eff = "high"
+	case "off", "none", "minimal":
+		eff = "low"
+	}
+	effHighCap := eff
+	if effHighCap == "xhigh" || effHighCap == "max" {
+		effHighCap = "high"
+	}
+	effXHighCap := eff
+	if effXHighCap == "max" {
+		effXHighCap = "xhigh"
 	}
 
 	switch m {
+	case "gemini4-neon", "gemini-4-neon":
+		return "gemini-4-neon-" + effXHighCap
 	case "gemini4-carbon", "gemini-4-carbon":
-		return "gemini-4-carbon-" + eff
+		return "gemini-4-carbon-" + effHighCap
+	case "gemini-helium", "gemini-4-helium", "gemini4-helium":
+		return "gemini-helium-" + effXHighCap
+	case "gemini4-hydrogen", "gemini-4-hydrogen":
+		return "gemini-4-hydrogen-" + effXHighCap
 	case "opus-5.5", "opus", "claude-opus-5-5":
-		return "claude-opus-5-5-" + eff
+		return "claude-opus-5-5-" + effHighCap
+	case "sonnet-5.5", "sonnet", "claude-sonnet-5-5":
+		return "claude-sonnet-5-5-" + effHighCap
 	}
 
-	// Handle prefix with missing hyphen: gemini4-carbon-high -> gemini-4-carbon-high
-	if strings.HasPrefix(m, "gemini4-carbon-") {
-		return "gemini-4-carbon-" + strings.TrimPrefix(m, "gemini4-carbon-")
+	// Handle prefixes with missing hyphen or legacy alias: gemini4-carbon-high -> gemini-4-carbon-high
+	for _, alias := range []struct {
+		prefix string
+		target string
+	}{
+		{"gemini4-neon-", "gemini-4-neon-"},
+		{"gemini4-carbon-", "gemini-4-carbon-"},
+		{"gemini4-hydrogen-", "gemini-4-hydrogen-"},
+		{"gemini4-helium-", "gemini-helium-"},
+		{"gemini-4-helium-", "gemini-helium-"},
+	} {
+		if strings.HasPrefix(m, alias.prefix) {
+			return alias.target + strings.TrimPrefix(m, alias.prefix)
+		}
 	}
 	return strings.TrimSpace(model)
 }
@@ -724,6 +758,433 @@ func parseAGYUsageJSON(raw []byte, now time.Time) []protocol.QuotaSnapshotItem {
 	return items
 }
 
+type agyBrainStepUsage struct {
+	Timestamp     time.Time
+	ConvID        string
+	PoolKey       string
+	BaseModel     string
+	UncachedInput int64
+	CacheWrite    int64
+	CacheRead     int64
+	Output        int64
+	CostUSD       float64
+}
+
+type cachedAGYBrainFile struct {
+	Size    int64
+	ModNano int64
+	Steps   []agyBrainStepUsage
+}
+
+var (
+	agyBrainCacheMu   sync.Mutex
+	agyBrainFileCache = make(map[string]cachedAGYBrainFile)
+)
+
+const maxAGYBrainCacheEntries = 1024
+
+func resolveAGYScanHome() string {
+	if env := strings.TrimSpace(os.Getenv("CC_SCAN_HOME")); env != "" {
+		return env
+	}
+	home, _ := os.UserHomeDir()
+	return strings.TrimSpace(home)
+}
+
+func normalizeAGYBrainBaseModel(rawModel string) string {
+	m := strings.ToLower(strings.TrimSpace(rawModel))
+	if m == "" {
+		return "gemini-4-hydrogen"
+	}
+	for _, suf := range []string{
+		"-tiered-xhigh", "-tiered-high", "-tiered-medium", "-tiered-low",
+		"-xhigh", "-high", "-medium", "-low", "-max",
+	} {
+		if strings.HasSuffix(m, suf) {
+			m = strings.TrimSuffix(m, suf)
+			break
+		}
+	}
+	if m == "gemini4-carbon" {
+		return "gemini-4-carbon"
+	}
+	if m == "gemini4-neon" {
+		return "gemini-4-neon"
+	}
+	return m
+}
+
+func computeAGYStepCostAndPool(rawModel string, uncachedIn, cacheWrite, cacheRead, output int64) (poolKey, baseModel string, costUSD float64) {
+	baseModel = normalizeAGYBrainBaseModel(rawModel)
+	var inP, cwP, crP, outP float64
+	switch {
+	case strings.Contains(baseModel, "opus"):
+		poolKey = "claude-gpt-models"
+		inP, cwP, crP, outP = 5.0, 6.25, 0.5, 25.0
+	case strings.Contains(baseModel, "sonnet"):
+		poolKey = "claude-gpt-models"
+		inP, cwP, crP, outP = 3.0, 3.75, 0.3, 15.0
+	case strings.Contains(baseModel, "haiku"):
+		poolKey = "claude-gpt-models"
+		inP, cwP, crP, outP = 1.0, 1.25, 0.1, 5.0
+	case strings.Contains(baseModel, "claude") || strings.Contains(baseModel, "gpt"):
+		poolKey = "claude-gpt-models"
+		inP, cwP, crP, outP = 3.0, 3.75, 0.3, 15.0
+	case strings.Contains(baseModel, "carbon") || strings.Contains(baseModel, "argon"):
+		poolKey = "gemini-models"
+		inP, cwP, crP, outP = 4.0, 4.0, 0.2, 20.0
+	case strings.Contains(baseModel, "neon"):
+		poolKey = "gemini-models"
+		inP, cwP, crP, outP = 3.0, 3.0, 0.15, 15.0
+	case strings.Contains(baseModel, "orchestrator"):
+		poolKey = "gemini-models"
+		inP, cwP, crP, outP = 2.4, 2.4, 0.12, 12.0
+	default:
+		// Gemini Helium, Gemini 4 Hydrogen, and CHECKPOINT summarization calls
+		poolKey = "gemini-models"
+		inP, cwP, crP, outP = 1.5, 1.5, 0.075, 7.5
+	}
+	if uncachedIn < 0 {
+		uncachedIn = 0
+	}
+	if cacheWrite < 0 {
+		cacheWrite = 0
+	}
+	if cacheRead < 0 {
+		cacheRead = 0
+	}
+	if output < 0 {
+		output = 0
+	}
+	costUSD = (float64(uncachedIn)*inP +
+		float64(cacheWrite)*cwP +
+		float64(cacheRead)*crP +
+		float64(output)*outP) / 1_000_000.0
+	return poolKey, baseModel, costUSD
+}
+
+func parseAGYBrainTranscriptFile(path, convID string) []agyBrainStepUsage {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	type rawBrainLine struct {
+		StepIndex        *int   `json:"step_index"`
+		CreatedAt        string `json:"created_at"`
+		Model            string `json:"model"`
+		InputTokens      int64  `json:"input_tokens"`
+		CacheWriteTokens int64  `json:"cache_write_tokens"`
+		CacheReadTokens  int64  `json:"cache_read_tokens"`
+		OutputTokens     int64  `json:"output_tokens"`
+	}
+
+	br := bufio.NewReaderSize(f, 256*1024)
+	byKey := make(map[string]agyBrainStepUsage)
+	lineNo := 0
+
+	for {
+		line, rerr := br.ReadBytes('\n')
+		if len(line) > 0 {
+			lineNo++
+			if bytes.Contains(line, []byte("input_tokens")) || bytes.Contains(line, []byte("output_tokens")) {
+				trimmed := bytes.TrimSpace(line)
+				if len(trimmed) > 2 && trimmed[0] == '{' {
+					var row rawBrainLine
+					if json.Unmarshal(trimmed, &row) == nil {
+						total := row.InputTokens + row.CacheWriteTokens + row.CacheReadTokens + row.OutputTokens
+						if total > 0 && strings.TrimSpace(row.CreatedAt) != "" {
+							ts, perr := time.Parse(time.RFC3339Nano, strings.TrimSpace(row.CreatedAt))
+							if perr != nil {
+								ts, perr = time.Parse(time.RFC3339, strings.TrimSpace(row.CreatedAt))
+							}
+							if perr == nil {
+								poolKey, baseModel, cost := computeAGYStepCostAndPool(
+									row.Model,
+									row.InputTokens,
+									row.CacheWriteTokens,
+									row.CacheReadTokens,
+									row.OutputTokens,
+								)
+								step := agyBrainStepUsage{
+									Timestamp:     ts.UTC(),
+									ConvID:        convID,
+									PoolKey:       poolKey,
+									BaseModel:     baseModel,
+									UncachedInput: row.InputTokens,
+									CacheWrite:    row.CacheWriteTokens,
+									CacheRead:     row.CacheReadTokens,
+									Output:        row.OutputTokens,
+									CostUSD:       cost,
+								}
+								key := fmt.Sprintf("line:%d", lineNo)
+								if row.StepIndex != nil {
+									key = fmt.Sprintf("step:%d", *row.StepIndex)
+								}
+								prev, exists := byKey[key]
+								prevTot := prev.UncachedInput + prev.CacheWrite + prev.CacheRead + prev.Output
+								if !exists || total >= prevTot {
+									byKey[key] = step
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+
+	steps := make([]agyBrainStepUsage, 0, len(byKey))
+	for _, s := range byKey {
+		steps = append(steps, s)
+	}
+	return steps
+}
+
+func scanAGYLocalBrainSteps(home string, now time.Time) ([]agyBrainStepUsage, bool) {
+	if strings.TrimSpace(home) == "" {
+		return nil, false
+	}
+	brainRoot := filepath.Join(home, ".gemini", "antigravity", "brain")
+	entries, err := os.ReadDir(brainRoot)
+	if err != nil {
+		return nil, false
+	}
+
+	cutoffWalk := now.UTC().Add(-8 * 24 * time.Hour)
+	var allSteps []agyBrainStepUsage
+
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		convID := strings.TrimSpace(ent.Name())
+		if convID == "" || strings.HasPrefix(convID, ".") || convID == "tempmediaStorage" {
+			continue
+		}
+		tf := filepath.Join(brainRoot, convID, ".system_generated", "logs", "transcript.jsonl")
+		info, serr := os.Stat(tf)
+		if serr != nil || info.IsDir() || info.ModTime().UTC().Before(cutoffWalk) {
+			continue
+		}
+		sz := info.Size()
+		modNano := info.ModTime().UnixNano()
+
+		agyBrainCacheMu.Lock()
+		cached, hit := agyBrainFileCache[tf]
+		agyBrainCacheMu.Unlock()
+
+		if !hit || cached.Size != sz || cached.ModNano != modNano {
+			parsed := parseAGYBrainTranscriptFile(tf, convID)
+			cached = cachedAGYBrainFile{
+				Size:    sz,
+				ModNano: modNano,
+				Steps:   parsed,
+			}
+			agyBrainCacheMu.Lock()
+			if len(agyBrainFileCache) > maxAGYBrainCacheEntries {
+				clear(agyBrainFileCache)
+			}
+			agyBrainFileCache[tf] = cached
+			agyBrainCacheMu.Unlock()
+		}
+		if len(cached.Steps) > 0 {
+			allSteps = append(allSteps, cached.Steps...)
+		}
+	}
+	return allSteps, true
+}
+
+func round4AGY(v float64) float64 {
+	return math.Round(v*10000) / 10000
+}
+
+func aggregateAGYLocalWindow(steps []agyBrainStepUsage, poolKey string, startUTC, endUTC time.Time, includeModels bool) map[string]any {
+	type convAgg struct {
+		ID            string
+		Turns         int
+		UncachedInput int64
+		CacheWrite    int64
+		CacheRead     int64
+		Output        int64
+		CostUSD       float64
+	}
+	type modelAgg struct {
+		Turns   int
+		Output  int64
+		Total   int64
+		CostUSD float64
+	}
+
+	var (
+		turns      int
+		uncachedIn int64
+		cacheWrite int64
+		cacheRead  int64
+		output     int64
+		costUSD    float64
+	)
+	byConv := make(map[string]*convAgg)
+	byModel := make(map[string]*modelAgg)
+
+	for _, s := range steps {
+		if s.PoolKey != poolKey {
+			continue
+		}
+		if s.Timestamp.Before(startUTC) || s.Timestamp.After(endUTC) {
+			continue
+		}
+		turns++
+		uncachedIn += s.UncachedInput
+		cacheWrite += s.CacheWrite
+		cacheRead += s.CacheRead
+		output += s.Output
+		costUSD += s.CostUSD
+
+		ca, ok := byConv[s.ConvID]
+		if !ok {
+			ca = &convAgg{ID: s.ConvID}
+			byConv[s.ConvID] = ca
+		}
+		ca.Turns++
+		ca.UncachedInput += s.UncachedInput
+		ca.CacheWrite += s.CacheWrite
+		ca.CacheRead += s.CacheRead
+		ca.Output += s.Output
+		ca.CostUSD += s.CostUSD
+
+		if includeModels {
+			ma, mok := byModel[s.BaseModel]
+			if !mok {
+				ma = &modelAgg{}
+				byModel[s.BaseModel] = ma
+			}
+			ma.Turns++
+			ma.Output += s.Output
+			ma.Total += s.UncachedInput + s.CacheWrite + s.CacheRead + s.Output
+			ma.CostUSD += s.CostUSD
+		}
+	}
+
+	// Cap byConv to top 120 conversations by cost + aggregate overflow into "__rest__"
+	convList := make([]*convAgg, 0, len(byConv))
+	for _, c := range byConv {
+		convList = append(convList, c)
+	}
+	sort.Slice(convList, func(i, j int) bool {
+		if convList[i].CostUSD != convList[j].CostUSD {
+			return convList[i].CostUSD > convList[j].CostUSD
+		}
+		return convList[i].ID < convList[j].ID
+	})
+
+	convMap := make(map[string]any, min(len(convList), 121))
+	var rest convAgg
+	for i, c := range convList {
+		if i < 120 {
+			convMap[c.ID] = map[string]any{
+				"turns":               c.Turns,
+				"uncachedInputTokens": c.UncachedInput,
+				"cacheWriteTokens":    c.CacheWrite,
+				"cacheReadTokens":     c.CacheRead,
+				"outputTokens":        c.Output,
+				"totalTokens":         c.UncachedInput + c.CacheWrite + c.CacheRead + c.Output,
+				"equivalentCostUsd":   round4AGY(c.CostUSD),
+			}
+		} else {
+			rest.Turns += c.Turns
+			rest.UncachedInput += c.UncachedInput
+			rest.CacheWrite += c.CacheWrite
+			rest.CacheRead += c.CacheRead
+			rest.Output += c.Output
+			rest.CostUSD += c.CostUSD
+		}
+	}
+	if rest.Turns > 0 {
+		convMap["__rest__"] = map[string]any{
+			"turns":               rest.Turns,
+			"uncachedInputTokens": rest.UncachedInput,
+			"cacheWriteTokens":    rest.CacheWrite,
+			"cacheReadTokens":     rest.CacheRead,
+			"outputTokens":        rest.Output,
+			"totalTokens":         rest.UncachedInput + rest.CacheWrite + rest.CacheRead + rest.Output,
+			"equivalentCostUsd":   round4AGY(rest.CostUSD),
+		}
+	}
+
+	out := map[string]any{
+		"turns":               turns,
+		"uncachedInputTokens": uncachedIn,
+		"cacheWriteTokens":    cacheWrite,
+		"cacheReadTokens":     cacheRead,
+		"outputTokens":        output,
+		"totalTokens":         uncachedIn + cacheWrite + cacheRead + output,
+		"equivalentCostUsd":   round4AGY(costUSD),
+		"byConv":              convMap,
+	}
+	if includeModels && len(byModel) > 0 {
+		mOut := make(map[string]any, len(byModel))
+		for mName, ma := range byModel {
+			mOut[mName] = map[string]any{
+				"turns":             ma.Turns,
+				"outputTokens":      ma.Output,
+				"totalTokens":       ma.Total,
+				"equivalentCostUsd": round4AGY(ma.CostUSD),
+			}
+		}
+		out["byModel"] = mOut
+	}
+	return out
+}
+
+func enrichAGYQuotasWithLocalUsage(items []protocol.QuotaSnapshotItem, home string, now time.Time) []protocol.QuotaSnapshotItem {
+	if len(items) == 0 {
+		return items
+	}
+	steps, scanned := scanAGYLocalBrainSteps(home, now)
+	if !scanned {
+		return items
+	}
+	nowUTC := now.UTC()
+	endUTC := nowUTC.Add(60 * time.Second)
+
+	for i := range items {
+		var detail map[string]any
+		if len(items[i].Detail) > 0 {
+			_ = json.Unmarshal(items[i].Detail, &detail)
+		}
+		if detail == nil {
+			detail = make(map[string]any)
+		}
+
+		start5h := nowUTC.Add(-5 * time.Hour)
+		if rawR, ok := detail["primaryResetAt"].(string); ok && strings.TrimSpace(rawR) != "" {
+			if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(rawR)); err == nil && ts.After(nowUTC) {
+				start5h = ts.UTC().Add(-5 * time.Hour)
+			}
+		}
+		start7d := nowUTC.Add(-7 * 24 * time.Hour)
+		if rawW, ok := detail["weeklyResetAt"].(string); ok && strings.TrimSpace(rawW) != "" {
+			if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(rawW)); err == nil && ts.After(nowUTC) {
+				start7d = ts.UTC().Add(-7 * 24 * time.Hour)
+			}
+		}
+
+		detail["localAppUsageScanned"] = true
+		detail["localAppUsage5h"] = aggregateAGYLocalWindow(steps, items[i].ModelKey, start5h, endUTC, false)
+		detail["localAppUsage7d"] = aggregateAGYLocalWindow(steps, items[i].ModelKey, start7d, endUTC, true)
+
+		if raw, err := json.Marshal(detail); err == nil {
+			items[i].Detail = raw
+		}
+	}
+	return items
+}
+
 func (a *Adapter) PollQuota(ctx context.Context, cwd string) ([]protocol.QuotaSnapshotItem, error) {
 	bin, err := rpc.ResolveBinary("CC_BIN_AGY", "agy")
 	if err != nil {
@@ -741,5 +1202,7 @@ func (a *Adapter) PollQuota(ctx context.Context, cwd string) ([]protocol.QuotaSn
 	if err != nil {
 		return nil, err
 	}
-	return parseAGYUsageJSON(raw, time.Now()), nil
+	now := time.Now().UTC()
+	items := parseAGYUsageJSON(raw, now)
+	return enrichAGYQuotasWithLocalUsage(items, resolveAGYScanHome(), now), nil
 }

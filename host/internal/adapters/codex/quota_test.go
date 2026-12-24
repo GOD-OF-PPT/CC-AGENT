@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"cc-agent/host/internal/adapters"
 	"cc-agent/host/internal/protocol"
@@ -416,4 +417,128 @@ func TestHandleNotificationRateLimitsUpdatedOnlyEmitsRateLimitWhenExhausted(t *t
 	if len(emitted) != 1 || emitted[0] != protocol.UnifiedEventTypeRateLimit {
 		t.Fatalf("expected 1 rate_limit event when exhausted, got %v", emitted)
 	}
+}
+
+func TestScanCodexLocalSessionsAndOvercountContainment(t *testing.T) {
+	codexHome := t.TempDir()
+	dayDir := filepath.Join(codexHome, "sessions", "2026", "12", "22")
+	if err := os.MkdirAll(dayDir, 0o755); err != nil {
+		t.Fatalf("mkdir sessions: %v", err)
+	}
+
+	// Root session:
+	// - Turn 1: total=20000, last(in=18000, cached=15000, out=2000, total=20000) -> uncached=3000, cached=15000, out=2000
+	// - Duplicate re-emitted snapshot: total=20000 -> MUST be dropped!
+	// - Interleaved smaller sub-agent lineage (CodexBar #2037): total=4000 < maxSeenTotal(20000) -> MUST be dropped!
+	// - Turn 2: total=50000, last(in=25000, cached=20000, out=5000, total=30000) -> uncached=5000, cached=20000, out=5000
+	// Plus embedded rate_limits (prolite weekly 34%).
+	rootLines := strings.Join([]string{
+		`{"timestamp":"2026-12-22T13:00:00Z","type":"session_meta","payload":{"id":"11111111-2222-3333-4444-555555555555"}}`,
+		`{"timestamp":"2026-12-22T13:00:01Z","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}`,
+		`{"timestamp":"2026-12-22T13:05:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":20000},"last_token_usage":{"input_tokens":18000,"cached_input_tokens":15000,"cache_write_input_tokens":0,"output_tokens":2000,"total_tokens":20000}}}}`,
+		`{"timestamp":"2026-12-22T13:05:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":20000},"last_token_usage":{"input_tokens":18000,"cached_input_tokens":15000,"cache_write_input_tokens":0,"output_tokens":2000,"total_tokens":20000}}}}`,
+		`{"timestamp":"2026-12-22T13:06:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":4000},"last_token_usage":{"input_tokens":3500,"cached_input_tokens":0,"output_tokens":500,"total_tokens":4000}}}}`,
+		`{"timestamp":"2026-12-22T13:10:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":50000},"last_token_usage":{"input_tokens":25000,"cached_input_tokens":20000,"cache_write_input_tokens":0,"output_tokens":5000,"total_tokens":30000}},"rate_limits":{"limit_id":"codex","plan_type":"prolite","primary":{"used_percent":34.0,"resets_at":1798376181,"window_minutes":10080}}}}`,
+	}, "\n") + "\n"
+	rootPath := filepath.Join(dayDir, "rollout-2026-12-22-11111111-2222-3333-4444-555555555555.jsonl")
+	if err := os.WriteFile(rootPath, []byte(rootLines), 0o644); err != nil {
+		t.Fatalf("write root rollout: %v", err)
+	}
+
+	// Forked child session whose first cumulative total copies 500,000 parent tokens while last_token_usage is 2,000.
+	// Must latch baseline at 500,000 and count ONLY the 2,000 new tokens (never 500,000!).
+	forkLines := strings.Join([]string{
+		`{"timestamp":"2026-12-22T14:00:00Z","type":"session_meta","payload":{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","forked_from_id":"11111111-2222-3333-4444-555555555555"}}`,
+		`{"timestamp":"2026-12-22T14:00:01Z","type":"turn_context","payload":{"model":"gpt-5-mini"}}`,
+		`{"timestamp":"2026-12-22T14:05:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":500000},"last_token_usage":{"input_tokens":1500,"cached_input_tokens":1000,"output_tokens":500,"total_tokens":2000}}}}`,
+	}, "\n") + "\n"
+	forkPath := filepath.Join(dayDir, "rollout-2026-12-22-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl")
+	if err := os.WriteFile(forkPath, []byte(forkLines), 0o644); err != nil {
+		t.Fatalf("write fork rollout: %v", err)
+	}
+
+	now := mustParseRFC3339Test(t, "2026-12-22T15:00:00Z")
+	steps, latestRL, scanned := scanCodexLocalSessions(codexHome, now)
+	if !scanned {
+		t.Fatalf("expected scanned=true")
+	}
+	if len(steps) != 3 {
+		t.Fatalf("expected exactly 3 deduplicated steps (2 root + 1 fork), got %d: %+v", len(steps), steps)
+	}
+	if latestRL == nil {
+		t.Fatalf("expected latestRL extracted from root session")
+	}
+
+	customProv := &codexCustomProviderMeta{
+		ID:          "seasun",
+		Name:        "Seasun Gateway",
+		BaseURLHost: "https://aihub.seasungame.com",
+	}
+	items := buildCodexCustomProviderTranscriptSnapshot(latestRL.Raw, latestRL.SampledAt, customProv, &codexAccountMeta{
+		Email:    "personal-free@example.com",
+		PlanType: "free",
+	})
+	items = enrichCodexQuotasWithLocalUsage(items, steps, scanned, now)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 quota item, got %d", len(items))
+	}
+	if items[0].Source != "local_transcript" || items[0].UsedPercent != 34 {
+		t.Fatalf("unexpected quota snapshot: source=%s used=%v", items[0].Source, items[0].UsedPercent)
+	}
+
+	var detail struct {
+		PlanType             string `json:"planType"`
+		ProviderMode         string `json:"providerMode"`
+		LocalAppUsageScanned bool   `json:"localAppUsageScanned"`
+		LocalAppUsage7d      struct {
+			Turns               int     `json:"turns"`
+			UncachedInputTokens int64   `json:"uncachedInputTokens"`
+			CacheReadTokens     int64   `json:"cacheReadTokens"`
+			OutputTokens        int64   `json:"outputTokens"`
+			TotalTokens         int64   `json:"totalTokens"`
+			EquivalentCostUsd   float64 `json:"equivalentCostUsd"`
+			ByConv              map[string]struct {
+				Turns       int   `json:"turns"`
+				TotalTokens int64 `json:"totalTokens"`
+			} `json:"byConv"`
+			ByModel map[string]struct {
+				Turns       int   `json:"turns"`
+				TotalTokens int64 `json:"totalTokens"`
+			} `json:"byModel"`
+		} `json:"localAppUsage7d"`
+	}
+	if err := json.Unmarshal(items[0].Detail, &detail); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	if detail.PlanType != "prolite" || detail.ProviderMode != "custom" || !detail.LocalAppUsageScanned {
+		t.Fatalf("unexpected metadata: %+v", detail)
+	}
+	// Root: uncached=8000, cached=35000, out=7000 (total=50000)
+	// Fork: uncached=500, cached=1000, out=500 (total=2000)
+	// Combined: turns=3, uncached=8500, cached=36000, out=7500, total=52000
+	if detail.LocalAppUsage7d.Turns != 3 ||
+		detail.LocalAppUsage7d.UncachedInputTokens != 8500 ||
+		detail.LocalAppUsage7d.CacheReadTokens != 36000 ||
+		detail.LocalAppUsage7d.OutputTokens != 7500 ||
+		detail.LocalAppUsage7d.TotalTokens != 52000 {
+		t.Fatalf("unexpected 7d local totals: %+v", detail.LocalAppUsage7d)
+	}
+	if detail.LocalAppUsage7d.ByConv["11111111-2222-3333-4444-555555555555"].TotalTokens != 50000 {
+		t.Fatalf("expected root session byConv=50000, got %+v", detail.LocalAppUsage7d.ByConv)
+	}
+	if detail.LocalAppUsage7d.ByConv["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"].TotalTokens != 2000 {
+		t.Fatalf("expected forked session byConv=2000 (no 500k inflation), got %+v", detail.LocalAppUsage7d.ByConv)
+	}
+	if detail.LocalAppUsage7d.ByModel["gpt-6.2-sol"].Turns != 2 || detail.LocalAppUsage7d.ByModel["gpt-5-mini"].Turns != 1 {
+		t.Fatalf("unexpected byModel breakdown: %+v", detail.LocalAppUsage7d.ByModel)
+	}
+}
+
+func mustParseRFC3339Test(t *testing.T, s string) time.Time {
+	t.Helper()
+	ts, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		t.Fatalf("parse %q: %v", s, err)
+	}
+	return ts
 }

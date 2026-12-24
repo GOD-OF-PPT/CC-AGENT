@@ -9,7 +9,7 @@ import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
-import { executorSwitches, modelChannels, quotaStates, sessions, tasks } from '../src/db/schema.js';
+import { executorSwitches, modelCatalogs, modelChannels, quotaStates, sessions, tasks } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -794,5 +794,184 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
     });
     expect(tDs.status).toBe(201);
     expect(receivedStarts[2]?.channel?.wireProtocol).toBe('openai_chat_completions');
+  });
+
+  it('preserves existing Antigravity catalog on empty error report, unions multi-host Droid catalogs + channel models, and persists probed channel models', async () => {
+    // 1. Seed a healthy 2-model Antigravity catalog on modernHostId via models.report
+    modernHostWs!.send(
+      JSON.stringify(
+        createWSFrame('models.report', {
+          hostId: modernHostId,
+          catalogs: [
+            {
+              harness: 'antigravity',
+              installed: true,
+              authenticated: true,
+              source: 'live_rpc',
+              defaultModel: 'gemini-4-neon',
+              defaultEffort: 'high',
+              probedAt: new Date().toISOString(),
+              models: [
+                { id: 'gemini-4-neon', displayName: 'Gemini Neon', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', isDefault: true },
+                { id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+              ],
+            },
+            {
+              harness: 'droid',
+              installed: true,
+              authenticated: true,
+              source: 'live_rpc',
+              defaultModel: 'claude-opus-4-6',
+              defaultEffort: 'high',
+              probedAt: new Date().toISOString(),
+              models: [
+                { id: 'claude-opus-4-6', displayName: 'Opus 4.6', efforts: ['off', 'low', 'medium', 'high', 'max'], defaultEffort: 'high', isDefault: true },
+                { id: 'deepseek-v4.1-flash', displayName: 'DeepSeek V4.1 Flash', efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high' },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Send a transient 0-model error report for Antigravity (e.g. agy context canceled on reconnect)
+    modernHostWs!.send(
+      JSON.stringify(
+        createWSFrame('models.report', {
+          hostId: modernHostId,
+          catalogs: [
+            {
+              harness: 'antigravity',
+              installed: true,
+              authenticated: false,
+              source: 'error',
+              error: 'start /usr/local/bin/agy: context canceled',
+              probedAt: new Date().toISOString(),
+              models: [],
+            },
+          ],
+        }),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+
+    const modelsAfterErr = await apiJson<{
+      items: Array<{ hostId: string; harness: string; models: Array<{ id: string }> }>;
+    }>(`/api/models?hostId=${modernHostId}`);
+    expect(modelsAfterErr.status).toBe(200);
+    const agyCat = modelsAfterErr.data.items.find((c) => c.harness === 'antigravity');
+    expect(agyCat?.models.map((m) => m.id)).toEqual(
+      expect.arrayContaining(['gemini-4-neon', 'claude-opus-5-5']),
+    );
+
+    // 2. Seed a peer host's richer Droid catalog directly in model_catalogs with deepseek-v4.1-flash-1017 & claude-opus-5-6
+    const peerDroidModelsJson = [
+      { __catalogMeta: { installed: true, authenticated: true, source: 'live_rpc', defaultModel: 'gemini-4-neon', defaultEffort: 'high', probedAt: new Date().toISOString() } },
+      { id: 'claude-opus-5-6', displayName: 'Opus 5.6', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'medium' },
+      { id: 'deepseek-v4.1-flash-1017', displayName: 'DeepSeek V4.1 Flash 1017', efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high' },
+      { id: 'deepseek-v4.1-flash-1214', displayName: 'DeepSeek V4.1 Flash 1214', efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high' },
+    ];
+    await server.dbHandle.db
+      .insert(modelCatalogs)
+      .values({
+        id: 'mcat_peer_droid',
+        hostId: legacyHostId,
+        harness: 'droid',
+        modelsJson: peerDroidModelsJson,
+        updatedAt: new Date(Date.now() - 60_000),
+      })
+      .onConflictDoUpdate({
+        target: [modelCatalogs.hostId, modelCatalogs.harness],
+        set: {
+          modelsJson: peerDroidModelsJson,
+          updatedAt: new Date(Date.now() - 60_000),
+        },
+      });
+
+    // Create a Factory Droid subscription channel storing deepseek-v4.1-flash-1017 as default
+    const createDroidCh = await apiJson<{
+      id: string;
+      models: Array<{ id: string; isDefault?: boolean; efforts?: string[] }>;
+    }>('/api/model-channels', {
+      method: 'POST',
+      body: {
+        name: 'Droid Sub Test',
+        wireProtocol: 'factory_subscription',
+        carrierHarness: 'droid',
+        baseUrl: 'https://api.factory.ai',
+        models: [
+          {
+            id: 'deepseek-v4.1-flash-1017',
+            displayName: 'DeepSeek V4.1 Flash 1017 (Droid Core)',
+            efforts: ['low', 'medium', 'high'],
+            defaultEffort: 'high',
+            isDefault: true,
+          },
+          { id: 'custom-pinned-droid-model', displayName: 'Pinned Model' },
+        ],
+      },
+    });
+    expect(createDroidCh.status).toBe(201);
+    const droidIds = createDroidCh.data.models.map((m) => m.id);
+    // Must union: saved channel models + peer host richer catalog + modern host catalog!
+    expect(droidIds).toEqual(
+      expect.arrayContaining([
+        'deepseek-v4.1-flash-1017',
+        'deepseek-v4.1-flash-1214',
+        'deepseek-v4.1-flash',
+        'claude-opus-5-6',
+        'claude-opus-4-6',
+        'custom-pinned-droid-model',
+      ]),
+    );
+    const ds1017 = createDroidCh.data.models.find((m) => m.id === 'deepseek-v4.1-flash-1017');
+    expect(ds1017?.isDefault).toBe(true);
+    expect(ds1017?.efforts).toEqual(['off', 'low', 'high', 'max']);
+
+    // 2b. Verify ModelChannelService.resolveRuntimeConfig preserves `deepseek-v4.1-flash-1214` verbatim
+    //     even if all host `model_catalogs` rows only have the date-stripped `deepseek-v4.1-flash`!
+    const { ModelChannelService } = await import('../src/channels/service.js');
+    const { eq: eqOp } = await import('drizzle-orm');
+    await server.dbHandle.db
+      .delete(modelCatalogs)
+      .where(eqOp(modelCatalogs.hostId, 'hst_peer_droid_rich'));
+    const directChannelSvc = new ModelChannelService(server.dbHandle.db, server.hub, 'test-secret');
+    const rt1214 = await directChannelSvc.resolveRuntimeConfig(
+      createDroidCh.data.id,
+      'deepseek-v4.1-flash-1214',
+      'droid',
+    );
+    expect(rt1214.effectiveModel).toBe('deepseek-v4.1-flash-1214');
+
+    // 3. Verify POST /api/model-channels/probe persists newly discovered models onto existing custom channels
+    const createHub = await apiJson<{ id: string; models: Array<{ id: string }> }>('/api/model-channels', {
+      method: 'POST',
+      body: {
+        name: 'Hub Probe Persist Test',
+        wireProtocol: 'openai_responses',
+        carrierHarness: 'codex',
+        baseUrl: 'https://hub.example.com/v1',
+        apiKey: syntheticKeyB,
+        models: [{ id: 'gpt-6.2-sol', isDefault: true }],
+      },
+    });
+    expect(createHub.status).toBe(201);
+    const probeHub = await apiJson<{ ok: boolean; discoveredModels: Array<{ id: string }> }>(
+      '/api/model-channels/probe',
+      {
+        method: 'POST',
+        body: { channelId: createHub.data.id, preferredHostId: modernHostId, verifyInference: false },
+      },
+    );
+    expect(probeHub.status).toBe(200);
+    expect(probeHub.data.ok).toBe(true);
+    const listedAfterProbe = await apiJson<{
+      items: Array<{ id: string; models: Array<{ id: string }> }>;
+    }>('/api/model-channels');
+    const persistedHub = listedAfterProbe.data.items.find((c) => c.id === createHub.data.id);
+    expect(persistedHub?.models.map((m) => m.id)).toEqual(
+      expect.arrayContaining(['gpt-6.2-sol', 'deepseek-reasoner', 'deepseek-chat']),
+    );
   });
 });

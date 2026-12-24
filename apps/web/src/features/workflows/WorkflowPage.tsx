@@ -931,6 +931,20 @@ function ExecutorModelEffortPicker({
     setCustomModelOpen(false);
   }
 
+  useEffect(() => {
+    if (!customModelOpen) return;
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setCustomModelOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyCapture, true);
+    return () => window.removeEventListener('keydown', onKeyCapture, true);
+  }, [customModelOpen]);
+
   return (
     <div className={`cc-wf-exec-picker${compact ? ' is-compact' : ''}`}>
       <StudioSelect
@@ -952,6 +966,7 @@ function ExecutorModelEffortPicker({
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'Enter') {
                 e.preventDefault();
+                e.stopPropagation();
                 commitCustomModel();
               } else if (e.key === 'Escape') {
                 e.preventDefault();

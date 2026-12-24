@@ -650,6 +650,6 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
     expect(css).toContain('.v3-model-popover.is-mobile-sheet .v3-model-effort-pill');
     expect(wbSrc).toContain('mobileRenameBackdropRef');
     expect(wbSrc).toContain('attachBackdropTouchLock(mobileRenameBackdropRef.current)');
-    expect(wfSrc).toMatch(/if \(e\.nativeEvent\.isComposing \|\| e\.keyCode === 229\) return;\s*if \(e\.key === 'Enter'\) \{\s*e\.preventDefault\(\);\s*commitCustomModel\(\);/);
+    expect(wfSrc).toMatch(/if \(e\.nativeEvent\.isComposing \|\| e\.keyCode === 229\) return;\s*if \(e\.key === 'Enter'\) \{\s*e\.preventDefault\(\);\s*(?:e\.stopPropagation\(\);\s*)?commitCustomModel\(\);/);
   });
 });

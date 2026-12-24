@@ -17,6 +17,12 @@ import {
   tasks,
 } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import {
+  FOUNDATION_AUTOMATION_ID,
+  FOUNDATION_CARRIER_SOURCE,
+  isResidentEvolutionTask,
+  type LearningAndEvolutionService,
+} from '../learning/service.js';
 import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from '../tasks/service.js';
 import type { WorkflowEngine } from '../workflows/engine.js';
@@ -69,7 +75,12 @@ export function hasStandaloneWatchdogDoneMarker(text: string): boolean {
 }
 
 function isSideChannelRole(role: string | null | undefined): boolean {
-  return role === 'supervisor' || role === 'cross_reviewer';
+  return (
+    role === 'supervisor' ||
+    role === 'cross_reviewer' ||
+    role === 'learning_distiller' ||
+    role === 'project_optimizer'
+  );
 }
 
 function summarizeEventPayload(payload: unknown): string {
@@ -302,6 +313,7 @@ export class AutomationScheduler {
   private readonly taskService: TaskService;
   private readonly workflowEngine: WorkflowEngine;
   private readonly sessionService?: SessionService;
+  private learningService?: LearningAndEvolutionService;
   private timer: NodeJS.Timeout | null = null;
   private lastTickMinute = '';
   private readonly activeTriggers = new Set<string>();
@@ -318,6 +330,14 @@ export class AutomationScheduler {
     this.taskService = taskService;
     this.workflowEngine = workflowEngine;
     this.sessionService = sessionService;
+  }
+
+  setLearningService(service: LearningAndEvolutionService): void {
+    this.learningService = service;
+  }
+
+  async syncFoundationAutoToggle(enabled: boolean): Promise<void> {
+    await this.learningService?.syncFoundationAutoRefineEnabled(enabled);
   }
 
   start(): void {
@@ -792,12 +812,33 @@ export class AutomationScheduler {
     return { ok: true, deletedIds };
   }
 
-  private async expandPromptMacros(rawPrompt: string): Promise<string> {
-    const pattern = /\{\{TASK_SNAPSHOT:([a-zA-Z0-9_-]+)\}\}/g;
-    const matches = Array.from(rawPrompt.matchAll(pattern));
-    if (matches.length === 0) return rawPrompt;
-
+  private async expandPromptMacros(
+    rawPrompt: string,
+    autoCtx?: { projectId?: string | null; runCount?: number | null },
+  ): Promise<string> {
     let rendered = rawPrompt;
+
+    if (this.learningService && rendered.includes('{{SELF_EVOLUTION_DIGEST}}')) {
+      const digest = await this.learningService
+        .buildSelfEvolutionDigestMarkdown(autoCtx?.projectId ?? null, autoCtx?.runCount ?? 0)
+        .catch(() => '[自进化遥测摘要暂不可用]');
+      rendered = rendered.replaceAll('{{SELF_EVOLUTION_DIGEST}}', digest);
+    }
+
+    if (this.learningService) {
+      const sigMatches = Array.from(rendered.matchAll(/\{\{LEARNING_SIGNALS:([a-zA-Z0-9_-]+)\}\}/g));
+      for (const pid of Array.from(new Set(sigMatches.map((m) => m[1]!)))) {
+        const digest = await this.learningService
+          .buildSelfEvolutionDigestMarkdown(pid, autoCtx?.runCount ?? 0)
+          .catch(() => `[项目 ${pid} 自进化遥测摘要暂不可用]`);
+        rendered = rendered.replaceAll(`{{LEARNING_SIGNALS:${pid}}}`, digest);
+      }
+    }
+
+    const pattern = /\{\{TASK_SNAPSHOT:([a-zA-Z0-9_-]+)\}\}/g;
+    const matches = Array.from(rendered.matchAll(pattern));
+    if (matches.length === 0) return rendered;
+
     const uniqueIds = Array.from(new Set(matches.map((m) => m[1])));
     for (const targetId of uniqueIds) {
       const [taskRow] = await this.db.select().from(tasks).where(eq(tasks.id, targetId)).limit(1);
@@ -939,6 +980,34 @@ export class AutomationScheduler {
       .from(tasks)
       .where(eq(tasks.id, targetTaskId))
       .limit(1);
+
+    // System 1 (Self-Evolution Foundation) scheduled automation runs through its dedicated
+    // incremental external-transcript harvester & quota-aware AI refinement pipeline.
+    if (
+      this.learningService &&
+      (auto.id === FOUNDATION_AUTOMATION_ID || targetTask?.source === FOUNDATION_CARRIER_SOURCE)
+    ) {
+      const res = await this.learningService.runScheduledFoundationAutomation(auto, now, actor);
+      const runId = await this.recordRunAndTouch(
+        auto.id,
+        now,
+        res.status,
+        res.taskId,
+        res.note,
+        res.persistRun,
+      );
+      await this.finalizeExecutionAccounting(auto, now, res.status);
+      await recordAudit(this.db, {
+        actor,
+        action: 'automation.triggered',
+        targetType: 'automation',
+        targetId: auto.id,
+        detail: { runId, mode: auto.mode, taskId: res.taskId, status: res.status },
+        ip,
+        userAgent,
+      });
+      return { ok: true, runId, status: res.status, taskId: res.taskId };
+    }
     if (!targetTask) {
       const runId = await this.recordRunAndTouch(
         auto.id,
@@ -952,8 +1021,9 @@ export class AutomationScheduler {
       return { ok: true, runId, status: 'skipped_missing_target', taskId: targetTaskId };
     }
 
+    const isResident = isResidentEvolutionTask(targetTask);
     if (
-      targetTask.status === 'completed' ||
+      (!isResident && targetTask.status === 'completed') ||
       targetTask.status === 'cancelled' ||
       targetTask.archivedAt != null
     ) {
@@ -969,12 +1039,12 @@ export class AutomationScheduler {
       return { ok: true, runId, status: 'skipped_terminal', taskId: targetTask.id };
     }
 
-    const [[pendingApproval], taskSessions] = await Promise.all([
+    const [pendingApprovalRows, taskSessions] = await Promise.all([
       this.db
-        .select({ id: approvals.id })
+        .select({ id: approvals.id, category: approvals.category })
         .from(approvals)
         .where(and(eq(approvals.taskId, targetTask.id), eq(approvals.status, 'pending')))
-        .limit(1),
+        .limit(10),
       this.db
         .select()
         .from(sessions)
@@ -982,6 +1052,10 @@ export class AutomationScheduler {
         .orderBy(desc(sessions.startedAt))
         .limit(15),
     ]);
+    // Async `optimization_review` proposals belong to completed isolated sandboxes, not a
+    // suspended CLI tool turn, so they must not block subsequent scheduled/manual scans.
+    const pendingApproval =
+      pendingApprovalRows.find((a) => a.category !== 'optimization_review') ?? null;
     const latestPrimary = taskSessions.find((s) => !isSideChannelRole(s.role)) ?? null;
 
     if (auto.mode === 'watchdog_task') {
@@ -1241,6 +1315,7 @@ export class AutomationScheduler {
         }
         const renderedPrompt = await this.expandPromptMacros(
           buildWatchdogPromptForTask(targetTask, auto.prompt),
+          { projectId: auto.projectId, runCount: auto.runCount },
         );
         await this.sessionService.sendMessage(
           taskForRevive,
@@ -1308,21 +1383,81 @@ export class AutomationScheduler {
       return { ok: true, runId, status: 'skipped_offline', taskId: targetTask.id };
     }
 
+    const priorTaskStatus = targetTask.status;
     let status = 'woken';
     let note = `Woke existing task ${targetTask.id}`;
+    let optimizationRunId: string | undefined;
+    let disposalPolicy: 'auto_merge_low_risk' | 'review_card' | undefined;
     try {
-      const renderedPrompt = await this.expandPromptMacros(auto.prompt || auto.name);
-      await this.sessionService.sendMessage(
-        targetTask,
-        renderedPrompt,
-        undefined,
-        actor,
-        ip,
-        userAgent,
-      );
+      const renderedPrompt = await this.expandPromptMacros(auto.prompt || auto.name, {
+        projectId: auto.projectId,
+        runCount: auto.runCount,
+      });
+      if (isResident && this.learningService) {
+        const woke = await this.learningService.wakeResidentForScheduledScan(
+          targetTask,
+          renderedPrompt,
+          actor,
+          ip,
+          userAgent,
+        );
+        optimizationRunId = woke.optimizationRunId;
+        disposalPolicy = woke.disposalPolicy;
+        if (woke.optimizationRunId) {
+          note = `Started isolated optimization run ${woke.optimizationRunId} (${woke.disposalPolicy === 'review_card' ? '门禁通过后待人工确认' : '门禁全绿自动合入'})`;
+        } else if (woke.executor.usedFallback && woke.executor.fallbackReason) {
+          note = `Woke existing task ${targetTask.id} (${woke.executor.fallbackReason})`;
+        }
+      } else {
+        await this.sessionService.sendMessage(
+          targetTask,
+          renderedPrompt,
+          undefined,
+          actor,
+          ip,
+          userAgent,
+        );
+      }
     } catch (err) {
-      status = 'failed';
-      note = (err as Error).message;
+      const errMsg = (err as Error).message || String(err);
+      const isTransientHostDisconnect =
+        isResident &&
+        (!this.hub.isHostOnline(targetTask.hostId) ||
+          /disconnected|socket_close|宿主机当前离线|host.*offline|not connected/i.test(errMsg));
+      if (isTransientHostDisconnect) {
+        // Brief grace window: a host that closed its WSS socket mid-handshake often reconnects
+        // within 1–2s while the launched subprocess is already running cleanly on the host.
+        await new Promise((resolve) => setTimeout(resolve, 2_500));
+        const [latestSes] = await this.db
+          .select({ status: sessions.status, role: sessions.role, startedAt: sessions.startedAt })
+          .from(sessions)
+          .where(eq(sessions.taskId, targetTask.id))
+          .orderBy(desc(sessions.startedAt))
+          .limit(1);
+        const revivedLive =
+          latestSes &&
+          !isSideChannelRole(latestSes.role) &&
+          (latestSes.status === 'running' || latestSes.status === 'idle');
+        if (revivedLive) {
+          status = 'woken';
+          note = `Woke existing task ${targetTask.id} (recovered after transient reconnect)`;
+        } else {
+          status = 'skipped_offline';
+          note = `Target host disconnected during wake handshake (${errMsg.slice(0, 120)})`;
+          if (priorTaskStatus === 'review' || priorTaskStatus === 'completed') {
+            await this.db
+              .update(tasks)
+              .set({ status: 'review', updatedAt: new Date() })
+              .where(and(eq(tasks.id, targetTask.id), eq(tasks.status, 'failed')));
+            this.hub.broadcastToClients(
+              createWSFrame('task.updated', { taskId: targetTask.id, status: 'review' }),
+            );
+          }
+        }
+      } else {
+        status = 'failed';
+        note = errMsg;
+      }
     }
 
     const runId = await this.recordRunAndTouch(auto.id, now, status, targetTask.id, note, true);
@@ -1340,7 +1475,14 @@ export class AutomationScheduler {
       ip,
       userAgent,
     });
-    return { ok: true, runId, status, taskId: targetTask.id };
+    return {
+      ok: true,
+      runId,
+      status,
+      taskId: targetTask.id,
+      ...(optimizationRunId ? { optimizationRunId } : {}),
+      ...(disposalPolicy ? { disposalPolicy } : {}),
+    };
   }
 
   async trigger(
@@ -1531,6 +1673,9 @@ export function createAutomationRoutes(db: AppDb, scheduler: AutomationScheduler
       ...(parsed.data.prompt !== undefined ? { prompt: parsed.data.prompt } : {}),
     };
     await db.update(automations).set(updates).where(eq(automations.id, id));
+    if (id === FOUNDATION_AUTOMATION_ID && typeof parsed.data.enabled === 'boolean') {
+      await scheduler.syncFoundationAutoToggle(parsed.data.enabled).catch(() => {});
+    }
     return c.json({ ok: true, id });
   });
 

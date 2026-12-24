@@ -23,6 +23,7 @@ import { CloseIcon } from './components/ui/icons';
 import { Banner, Button } from './components/ui/primitives';
 import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
 import { AutomationsUsagePage } from './features/automations/AutomationsUsagePage';
+import { SubscriptionQuotaDashboard } from './features/quotas/SubscriptionQuotaDashboard';
 import { UsageAnalyticsPage } from './features/usage/UsageAnalyticsPage';
 import { LoginPage } from './features/auth/LoginPage';
 import { KanbanBoardPage } from './features/board/KanbanBoardPage';
@@ -50,6 +51,7 @@ import {
   externalApi,
   hostsApi,
   isScratchChatProject,
+  learningsApi,
   modelChannelsApi,
   modelsApi,
   projectsApi,
@@ -66,6 +68,8 @@ import {
   type TaskDetailResponse,
   type TaskHistoryPageResponse,
   type TaskItem,
+  type ThreadCheckpointItem,
+  type ThreadQueueItem,
   type WorktreeSetupProgressItem,
 } from './lib/api';
 import {
@@ -88,7 +92,16 @@ import {
   useVisualViewport,
 } from './lib/mobileTouch';
 
-type SecondaryModalView = 'board' | 'automations' | 'workflows' | 'usage' | 'plan' | 'timeline' | 'diff' | null;
+type SecondaryModalView =
+  | 'board'
+  | 'automations'
+  | 'workflows'
+  | 'subscriptions'
+  | 'usage'
+  | 'plan'
+  | 'timeline'
+  | 'diff'
+  | null;
 
 /**
  * Inherit the currently active non-scratch project when creating a new thread
@@ -320,6 +333,9 @@ export function App() {
   const taskDetailCacheRef = useRef<Map<string, TaskDetailResponse>>(new Map());
   const pendingTaskLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
   const pendingExtLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
+  const queueEpochByTaskRef = useRef<Map<string, number>>(new Map());
+  const checkpointEpochByTaskRef = useRef<Map<string, number>>(new Map());
+  const lastSeenPosSeqBySessionRef = useRef<Map<string, number>>(new Map());
   const inFlightDetailRef = useRef<{ id: string; promise: Promise<void>; pending: boolean } | null>(null);
   const trailingDetailTimerRef = useRef<number | null>(null);
   const workspaceRefreshTimerRef = useRef<number | null>(null);
@@ -816,6 +832,8 @@ export function App() {
       pending: false,
       promise: Promise.resolve(),
     };
+    const reqQueueEpoch = queueEpochByTaskRef.current.get(id) ?? 0;
+    const reqCpEpoch = checkpointEpochByTaskRef.current.get(id) ?? 0;
     entry.promise = (async () => {
       try {
         const rawDetail = await tasksApi.detail(id);
@@ -828,9 +846,35 @@ export function App() {
             ? taskDetailRef.current
             : (taskDetailCacheRef.current.get(id) ?? null);
         const merged = mergeRefreshedTaskDetail(existing, d);
-        cacheTaskDetail(merged);
+        const queueChangedDuringFetch =
+          (queueEpochByTaskRef.current.get(id) ?? 0) !== reqQueueEpoch;
+        const cpChangedDuringFetch =
+          (checkpointEpochByTaskRef.current.get(id) ?? 0) !== reqCpEpoch;
+        const reconciled: TaskDetailResponse =
+          (queueChangedDuringFetch && existing?.task.id === id && Array.isArray(existing.queueItems)) ||
+          (cpChangedDuringFetch && existing?.task.id === id && Array.isArray(existing.checkpoints))
+            ? {
+                ...merged,
+                ...(queueChangedDuringFetch && existing?.task.id === id && Array.isArray(existing.queueItems)
+                  ? { queueItems: existing.queueItems }
+                  : {}),
+                ...(cpChangedDuringFetch && existing?.task.id === id && Array.isArray(existing.checkpoints)
+                  ? { checkpoints: existing.checkpoints }
+                  : {}),
+              }
+            : merged;
+        for (const evItem of reconciled.events) {
+          if (evItem.seq > 0) {
+            const seqKey = `${id}::${evItem.sessionId ?? ''}`;
+            const prevMax = lastSeenPosSeqBySessionRef.current.get(seqKey) ?? 0;
+            if (evItem.seq > prevMax) {
+              lastSeenPosSeqBySessionRef.current.set(seqKey, evItem.seq);
+            }
+          }
+        }
+        cacheTaskDetail(reconciled);
         if (selectedTaskIdRef.current === id) {
-          setTaskDetail(merged);
+          setTaskDetail(reconciled);
           setDetailError(null);
         }
       } catch (err) {
@@ -1130,6 +1174,54 @@ export function App() {
           void refreshTaskDetailRef.current(selectedTaskIdRef.current);
         }
       }
+      if (frame.type === 'thread.queue.updated') {
+        const p = (frame.payload ?? {}) as { taskId?: string; items?: ThreadQueueItem[] };
+        if (p.taskId && Array.isArray(p.items)) {
+          queueEpochByTaskRef.current.set(
+            p.taskId,
+            (queueEpochByTaskRef.current.get(p.taskId) ?? 0) + 1,
+          );
+          const cached = taskDetailCacheRef.current.get(p.taskId);
+          if (cached) {
+            cacheTaskDetail({ ...cached, queueItems: p.items });
+          }
+          setTaskDetail((prev) => {
+            if (!prev || prev.task.id !== p.taskId) return prev;
+            const updated = { ...prev, queueItems: p.items! };
+            cacheTaskDetail(updated);
+            return updated;
+          });
+        }
+      }
+      if (frame.type === 'thread.checkpoint.created') {
+        const p = (frame.payload ?? {}) as { taskId?: string; checkpoint?: ThreadCheckpointItem };
+        if (p.taskId && p.checkpoint) {
+          checkpointEpochByTaskRef.current.set(
+            p.taskId,
+            (checkpointEpochByTaskRef.current.get(p.taskId) ?? 0) + 1,
+          );
+          const upsertCp = (list: ThreadCheckpointItem[] | undefined): ThreadCheckpointItem[] => {
+            const prevList = Array.isArray(list) ? list : [];
+            const idx = prevList.findIndex((c) => c.turnSeq === p.checkpoint!.turnSeq);
+            if (idx >= 0) {
+              const copy = [...prevList];
+              copy[idx] = p.checkpoint!;
+              return copy;
+            }
+            return [...prevList, p.checkpoint!].sort((a, b) => a.turnSeq - b.turnSeq);
+          };
+          const cached = taskDetailCacheRef.current.get(p.taskId);
+          if (cached) {
+            cacheTaskDetail({ ...cached, checkpoints: upsertCp(cached.checkpoints) });
+          }
+          setTaskDetail((prev) => {
+            if (!prev || prev.task.id !== p.taskId) return prev;
+            const updated = { ...prev, checkpoints: upsertCp(prev.checkpoints) };
+            cacheTaskDetail(updated);
+            return updated;
+          });
+        }
+      }
       if (frame.type === 'host.event' && frame.payload) {
         const ev = frame.payload as {
           seq?: number;
@@ -1154,6 +1246,22 @@ export function App() {
             const payloadObj = ev.payload ?? {};
             const createdAt = ev.ts ?? new Date().toISOString();
             const sessionId = ev.sessionId ?? null;
+            let seqGapDetected = false;
+            if (seqVal > 0) {
+              const seqKey = `${ev.taskId}::${sessionId ?? ''}`;
+              let prevMaxPosSeq = lastSeenPosSeqBySessionRef.current.get(seqKey) ?? 0;
+              for (const x of curDetail.events) {
+                if (x.seq > 0 && (!sessionId || !x.sessionId || x.sessionId === sessionId)) {
+                  if (x.seq > prevMaxPosSeq) prevMaxPosSeq = x.seq;
+                }
+              }
+              if (prevMaxPosSeq > 0 && seqVal > prevMaxPosSeq + 1) {
+                seqGapDetected = true;
+              }
+              if (seqVal > prevMaxPosSeq) {
+                lastSeenPosSeqBySessionRef.current.set(seqKey, seqVal);
+              }
+            }
             setTaskDetail((prev) => {
               if (!prev || prev.task.id !== ev.taskId) return prev;
               if (prev.events.some((x) => x.seq === seqVal)) return prev;
@@ -1192,8 +1300,8 @@ export function App() {
             });
             if (isLifecycleEvent) {
               void refreshTaskDetailRef.current(ev.taskId);
-            } else {
-              scheduleDetailRefresh(ev.taskId, 1200);
+            } else if (seqGapDetected) {
+              scheduleDetailRefresh(ev.taskId, 1500);
             }
           } else {
             void refreshTaskDetailRef.current(ev.taskId);
@@ -1272,17 +1380,36 @@ export function App() {
     [markThreadVisited, updateSelection],
   );
 
-  // Deep-link support from Web Push notifications (/?task=...&approval=...) — consume ONCE and clean URL
-  const deepLinkRef = useRef<{ taskId: string | null; approvalId: string | null; taskConsumed: boolean; approvalConsumed: boolean } | null>(null);
+  // Deep-link support from Web Push notifications (/?task=...&approval=...&view=subscriptions) — consume ONCE and clean URL
+  const deepLinkRef = useRef<{
+    taskId: string | null;
+    approvalId: string | null;
+    view: string | null;
+    taskConsumed: boolean;
+    approvalConsumed: boolean;
+    viewConsumed: boolean;
+  } | null>(null);
   if (deepLinkRef.current === null && typeof window !== 'undefined') {
     const sp = new URLSearchParams(window.location.search);
+    const vParam = sp.get('view') || sp.get('tab');
     deepLinkRef.current = {
       taskId: sp.get('task'),
       approvalId: sp.get('approval'),
+      view: vParam,
       taskConsumed: false,
       approvalConsumed: false,
+      viewConsumed: false,
     };
   }
+
+  useEffect(() => {
+    const onOpenSubscriptions = () => {
+      setSettingsOpen(false);
+      setSecondaryView('subscriptions');
+    };
+    window.addEventListener('cc-agent:open-subscriptions', onOpenSubscriptions);
+    return () => window.removeEventListener('cc-agent:open-subscriptions', onOpenSubscriptions);
+  }, []);
 
   useEffect(() => {
     if (!user || !deepLinkRef.current) return;
@@ -1292,6 +1419,19 @@ export function App() {
       dl.taskConsumed = true;
       handleSelectSession({ kind: 'task', id: dl.taskId });
       urlDirty = true;
+    }
+    if (dl.view && !dl.viewConsumed) {
+      dl.viewConsumed = true;
+      if (dl.view === 'subscriptions') {
+        setSecondaryView('subscriptions');
+        urlDirty = true;
+      } else if (dl.view === 'usage') {
+        setSecondaryView('usage');
+        urlDirty = true;
+      } else if (dl.view === 'quotas') {
+        openSettingsModal('quotas');
+        urlDirty = true;
+      }
     }
     if (dl.approvalId && !dl.approvalConsumed && approvals.length > 0) {
       const hit = approvals.find((a) => a.id === dl.approvalId);
@@ -1304,6 +1444,8 @@ export function App() {
         const nextUrl = new URL(window.location.href);
         nextUrl.searchParams.delete('task');
         nextUrl.searchParams.delete('approval');
+        nextUrl.searchParams.delete('view');
+        nextUrl.searchParams.delete('tab');
         const cleaned =
           nextUrl.pathname +
           (nextUrl.searchParams.toString() ? `?${nextUrl.searchParams.toString()}` : '') +
@@ -1733,12 +1875,13 @@ export function App() {
 
   const handleBatchSettleCompleted = useCallback(
     (items: UnifiedSessionItem[]) => {
-      if (items.length === 0) return;
-      const taskIds = items.filter((i) => i.kind === 'task').map((i) => i.id);
-      const extItems = items.filter((i) => i.kind === 'external');
+      const eligibleItems = items.filter((i) => !i.isResident);
+      if (eligibleItems.length === 0) return;
+      const taskIds = eligibleItems.filter((i) => i.kind === 'task').map((i) => i.id);
+      const extItems = eligibleItems.filter((i) => i.kind === 'external');
       const extKeys = extItems.map((i) => i.key);
       const extIds = extItems.map((i) => i.id);
-      const settledKeySet = new Set(items.map((i) => i.key));
+      const settledKeySet = new Set(eligibleItems.map((i) => i.key));
       const wasCurrentIncluded =
         (selection.kind === 'task' && settledKeySet.has(`task:${selection.id}`)) ||
         (selection.kind === 'external' && settledKeySet.has(`ext:${selection.id}`));
@@ -1836,7 +1979,7 @@ export function App() {
           pickNextActiveSelection(settledKeySet, inheritedProjectId, selectedHostId),
         );
       }
-      showToast(`已清理 ${items.length} 个已完成会话到已结案`, () => {
+      showToast(`已清理 ${eligibleItems.length} 个已完成会话到已结案`, () => {
         apply('active');
         if (wasCurrentIncluded) {
           handleSelectSession(prevSelection);
@@ -2223,6 +2366,37 @@ export function App() {
           onOpenPlanApproval={() => setSecondaryView('plan')}
           onOpenTimeline={() => setSecondaryView('timeline')}
           onOpenUsageAnalytics={() => setSecondaryView('usage')}
+          onOpenResidentFeedback={async (feedbackPrompt) => {
+            try {
+              const trimmed = feedbackPrompt?.trim();
+              if (trimmed) {
+                const res = await learningsApi.sendFeedback({
+                  message: trimmed,
+                  fromTaskId: selectedTaskId,
+                });
+                await refreshWorkspace();
+                handleSelectSession({ kind: 'task', id: res.taskId });
+                showToast(
+                  res.delivery === 'queued'
+                    ? '常驻反馈会话正忙，已自动排入待处理队列'
+                    : '已将问题投递至常驻反馈与自进化会话，正在定位修复…',
+                  { tone: 'success' },
+                );
+              } else {
+                const ensured = await learningsApi.ensureResident();
+                await refreshWorkspace();
+                if (ensured.task?.id) {
+                  handleSelectSession({ kind: 'task', id: ensured.task.id });
+                } else {
+                  showToast('未检测到 CC-AGENT 仓库项目，请先在宿主机登记 CC-AGENT 项目', {
+                    tone: 'warning',
+                  });
+                }
+              }
+            } catch (err) {
+              showToast(formatUiError(err, '打开常驻问题反馈会话失败'), { tone: 'error' });
+            }
+          }}
           onOpenNewTask={(pid) => openNewTaskModal(pid)}
           onOpenAddProject={(hid) => openAddProjectModal(hid ?? selectedHostId, false)}
           onOpenJumpPalette={() => {
@@ -2274,6 +2448,10 @@ export function App() {
         onUserUpdated={setUser}
         onToggleTheme={toggleTheme}
         onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
+        onOpenSubscriptionBoard={() => {
+          setSettingsOpen(false);
+          setSecondaryView('subscriptions');
+        }}
         onLogout={handleLogout}
         onToast={showToast}
       />
@@ -2296,6 +2474,7 @@ export function App() {
                 {secondaryView === 'board' ||
                 secondaryView === 'automations' ||
                 secondaryView === 'workflows' ||
+                secondaryView === 'subscriptions' ||
                 secondaryView === 'usage' ? (
                   <div className="v3-segmented cc-secondary-tabs" role="tablist" aria-label="工作台视图">
                     <button
@@ -2324,6 +2503,15 @@ export function App() {
                       onClick={() => setSecondaryView('workflows')}
                     >
                       工作流
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={secondaryView === 'subscriptions'}
+                      className={secondaryView === 'subscriptions' ? 'active' : ''}
+                      onClick={() => setSecondaryView('subscriptions')}
+                    >
+                      订阅额度
                     </button>
                     <button
                       type="button"
@@ -2380,17 +2568,38 @@ export function App() {
                   projects={projects}
                   hosts={hosts}
                   tasks={tasks}
+                  quotas={quotas}
+                  sessionTpsByTaskId={sessionTpsByTaskId}
                   modelChannels={modelChannels}
+                  modelCatalogs={modelCatalogs}
+                  onRefreshModels={handleRefreshModels}
+                  onProbeChannelModels={handleProbeChannelModels}
+                  onRefreshChannels={handleRefreshChannels}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
                     setSecondaryView(null);
                   }}
+                />
+              ) : secondaryView === 'subscriptions' ? (
+                <SubscriptionQuotaDashboard
+                  hosts={hosts}
+                  quotas={quotas}
+                  modelChannels={modelChannels}
+                  sessionTpsByTaskId={sessionTpsByTaskId}
+                  selectedHostId={selectedHostId}
+                  onOpenUsageAnalytics={() => setSecondaryView('usage')}
+                  onOpenQuotaSettings={() => {
+                    setSecondaryView(null);
+                    openSettingsModal('quotas');
+                  }}
+                  onToast={showToast}
                 />
               ) : secondaryView === 'usage' ? (
                 <UsageAnalyticsPage
                   projects={projects}
                   hosts={hosts}
                   modelChannels={modelChannels}
+                  onOpenSubscriptionBoard={() => setSecondaryView('subscriptions')}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
                     setSecondaryView(null);
@@ -2554,6 +2763,19 @@ export function App() {
           });
         }}
         onOpenNewTask={() => openNewTaskModal(inheritedProjectId)}
+        onOpenResidentFeedback={() => {
+          void learningsApi
+            .ensureResident()
+            .then(async (ensured) => {
+              await refreshWorkspace();
+              if (ensured.task?.id) {
+                handleSelectSession({ kind: 'task', id: ensured.task.id });
+              }
+            })
+            .catch((err) => {
+              showToast(formatUiError(err, '打开常驻问题反馈会话失败'), { tone: 'error' });
+            });
+        }}
         onOpenAddProject={() => openAddProjectModal(selectedHostId, false)}
         onNewThreadInContext={startNewThreadInContext}
         onOpenSettings={() => openSettingsModal('models')}

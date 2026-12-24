@@ -9,7 +9,7 @@ import {
   type StoredHarnessCatalogItem,
 } from '../../lib/api';
 import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
-import { RefreshIcon } from '../../components/ui/icons';
+import { RefreshIcon, ZapIcon } from '../../components/ui/icons';
 import {
   Badge,
   Banner,
@@ -56,6 +56,7 @@ export function QuotaPage({
   modelCatalogs = [],
   embedded = false,
   onNavigateHosts,
+  onOpenSubscriptionBoard,
   onToast,
 }: {
   hosts: HostItem[];
@@ -64,6 +65,7 @@ export function QuotaPage({
   modelCatalogs?: StoredHarnessCatalogItem[];
   embedded?: boolean;
   onNavigateHosts?: () => void;
+  onOpenSubscriptionBoard?: () => void;
   onToast?: (msg: string) => void;
 }) {
   const [items, setItems] = useState<QuotaStateItem[]>(() => liveQuotas ?? []);
@@ -277,7 +279,7 @@ export function QuotaPage({
   function resolveCatalogForTarget(targetKey: string, modelHint?: string) {
     if (targetKey.startsWith('channel:')) {
       const ch = channelById.get(targetKey.slice('channel:'.length));
-      return resolveChannelModels(ch, modelHint);
+      return resolveChannelModels(ch, modelHint, modelCatalogs, preferredOnlineHostId);
     }
     const h = (targetKey.replace(/^builtin:/, '') || 'codex') as HarnessKind;
     return resolveHarnessModels(modelCatalogs, preferredOnlineHostId, h, modelHint);
@@ -492,10 +494,17 @@ export function QuotaPage({
               ? '已向宿主机发起实时采集，正在等待上报结果…'
               : '主动窗口额度采集 + 被动限流感知 · 支持跨引擎等价切换组与拖拽排序'}
           </span>
-          <Button type="button" variant="primary" size="sm" disabled={busy} onClick={handleRefresh}>
-            <RefreshIcon size={14} className={busy || awaitingReport ? 'v3-spin-icon' : ''} />{' '}
-            {busy ? '发起采集中…' : awaitingReport ? '等待上报…' : '立即刷新额度'}
-          </Button>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {onOpenSubscriptionBoard && (
+              <Button type="button" size="sm" onClick={onOpenSubscriptionBoard}>
+                <ZapIcon size={12} /> 5h / 周订阅看板
+              </Button>
+            )}
+            <Button type="button" variant="primary" size="sm" disabled={busy} onClick={handleRefresh}>
+              <RefreshIcon size={14} className={busy || awaitingReport ? 'v3-spin-icon' : ''} />{' '}
+              {busy ? '发起采集中…' : awaitingReport ? '等待上报…' : '立即刷新额度'}
+            </Button>
+          </div>
         </div>
       ) : (
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
@@ -505,10 +514,17 @@ export function QuotaPage({
               主动窗口额度采集 + 多平台被动限流感知，支持跨引擎等价模型组无损互通与拖拽重排备选链
             </p>
           </div>
-          <Button type="button" variant="primary" size="sm" disabled={busy} onClick={handleRefresh}>
-            <RefreshIcon size={14} className={busy || awaitingReport ? 'v3-spin-icon' : ''} />{' '}
-            {busy ? '发起采集中…' : awaitingReport ? '等待上报…' : '立即刷新额度'}
-          </Button>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {onOpenSubscriptionBoard && (
+              <Button type="button" size="sm" onClick={onOpenSubscriptionBoard}>
+                <ZapIcon size={12} /> 打开 5h / 周订阅看板
+              </Button>
+            )}
+            <Button type="button" variant="primary" size="sm" disabled={busy} onClick={handleRefresh}>
+              <RefreshIcon size={14} className={busy || awaitingReport ? 'v3-spin-icon' : ''} />{' '}
+              {busy ? '发起采集中…' : awaitingReport ? '等待上报…' : '立即刷新额度'}
+            </Button>
+          </div>
         </div>
       )}
 

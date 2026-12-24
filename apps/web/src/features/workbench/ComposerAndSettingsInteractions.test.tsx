@@ -185,16 +185,28 @@ describe('Composer & Settings Fine-Grained Interaction Regressions', () => {
     });
   });
 
-  it('QueueTray exposes 2nd item expand toggle on mobile and preserves in-progress editDraft across external updates', () => {
+  it('QueueTray exposes collapsed summary bar on mobile, supports touch reorder, and keeps editing slot highlighted across external updates', async () => {
     mockViewport(390, true);
     const baseItems: ThreadQueueItem[] = [
-      { id: 'q1', taskId: 't1', prompt: '第一条长队列消息内容', status: 'queued', position: 0, createdAt: NOW_ISO },
+      {
+        id: 'q1',
+        taskId: 't1',
+        prompt: '第一条长队列消息内容：这是一段需要折叠截断并在点击后展开查看完整上下文的多字指令文本，确保短文本不出现无意义的展开点击态，长文本支持单击展开全文。',
+        status: 'queued',
+        position: 0,
+        createdAt: NOW_ISO,
+      },
       { id: 'q2', taskId: 't1', prompt: '第二条队列消息', status: 'queued', position: 1, createdAt: NOW_ISO },
     ];
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
     let editingId: string | null = null;
+    const onEditInComposer = vi.fn((item: ThreadQueueItem) => {
+      editingId = item.id;
+      renderTray(baseItems);
+    });
+    const onReorderIds = vi.fn(async () => {});
 
     const renderTray = (items: ThreadQueueItem[]) => {
       act(() => {
@@ -203,12 +215,12 @@ describe('Composer & Settings Fine-Grained Interaction Regressions', () => {
             items={items}
             busy={false}
             editingItemId={editingId}
-            onStartEdit={(id) => {
-              editingId = id;
+            onEditInComposer={onEditInComposer}
+            onCancelEdit={() => {
+              editingId = null;
               renderTray(items);
             }}
-            onSaveEdit={vi.fn(async () => {})}
-            onReorder={vi.fn(async () => {})}
+            onReorderIds={onReorderIds}
             onMergeAll={vi.fn(async () => {})}
             onClearAll={vi.fn(async () => {})}
             onPromote={vi.fn(async () => {})}
@@ -238,29 +250,31 @@ describe('Composer & Settings Fine-Grained Interaction Regressions', () => {
     });
     expect(textBtn!.classList.contains('is-expanded')).toBe(true);
 
-    // Start editing item #1, type custom draft, then deliver an external WS update adding item #3
-    const editBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('.v3-queue-actions button')).find(
-      (b) => b.textContent?.trim() === '编辑',
-    );
-    expect(editBtn).toBeTruthy();
+    // Touch move down button calls atomic onReorderIds([q2, q1])
+    const moveDownBtn = container.querySelector<HTMLButtonElement>('button[aria-label="下移第 1 条"]');
+    expect(moveDownBtn).not.toBeNull();
+    await act(async () => {
+      moveDownBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onReorderIds).toHaveBeenCalledWith(['q2', 'q1']);
+
+    // Clicking Edit triggers Pull-Into-Composer callback and highlights editing slot even across external updates
+    const editBtn = container.querySelector<HTMLButtonElement>('button[aria-label="编辑第 1 条排队指令"]');
+    expect(editBtn).not.toBeNull();
     act(() => {
       editBtn!.click();
     });
-    const ta = container.querySelector<HTMLTextAreaElement>('.v3-queue-inline-textarea');
-    expect(ta).not.toBeNull();
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
-    act(() => {
-      setter.call(ta!, '未保存的新草稿内容');
-      ta!.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    expect(ta!.value).toBe('未保存的新草稿内容');
+    expect(onEditInComposer).toHaveBeenCalledWith(baseItems[0]);
+    expect(container.querySelector('.v3-queue-row.is-editing-slot')?.textContent).toContain('编辑中');
 
-    // External update appends item #3 — editDraft must NOT be clobbered
+    // External update appends item #3 — editing slot highlight must stay intact
     renderTray([
       ...baseItems,
       { id: 'q3', taskId: 't1', prompt: '第三条新消息', status: 'queued', position: 2, createdAt: NOW_ISO },
     ]);
-    expect(container.querySelector<HTMLTextAreaElement>('.v3-queue-inline-textarea')?.value).toBe('未保存的新草稿内容');
+    expect(container.querySelector('.v3-queue-row.is-editing-slot')?.getAttribute('data-queue-id')).toBe('q1');
 
     act(() => root.unmount());
   });

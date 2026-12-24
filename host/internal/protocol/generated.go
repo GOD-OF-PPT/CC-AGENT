@@ -216,6 +216,7 @@ const (
 	WSFrameTypeGitArtifactWrite WSFrameType = "git.artifact.write"
 	WSFrameTypeGitAgentsMdPreviewSync WSFrameType = "git.agents_md.preview_sync"
 	WSFrameTypeGitAgentsMdApplySync WSFrameType = "git.agents_md.apply_sync"
+	WSFrameTypeGitLearningWrite WSFrameType = "git.learning.write"
 	WSFrameTypeGitCheckpointCapture WSFrameType = "git.checkpoint.capture"
 	WSFrameTypeGitCheckpointDiff WSFrameType = "git.checkpoint.diff"
 	WSFrameTypeGitCheckpointRewind WSFrameType = "git.checkpoint.rewind"
@@ -295,6 +296,7 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeGitArtifactWrite,
 	WSFrameTypeGitAgentsMdPreviewSync,
 	WSFrameTypeGitAgentsMdApplySync,
+	WSFrameTypeGitLearningWrite,
 	WSFrameTypeGitCheckpointCapture,
 	WSFrameTypeGitCheckpointDiff,
 	WSFrameTypeGitCheckpointRewind,
@@ -1194,4 +1196,14 @@ type WorkspaceSnapshotCommand struct {
 type WorkspaceSnapshotPayload struct {
 	HeadSha string `json:"headSha"`
 	DirtyFiles []WorkspaceFileDigest `json:"dirtyFiles"`
+}
+
+// GitLearningWriteCommand: Safely write or delete a scoped repository or user-global learning file (AGENTS.md, CLAUDE.md, GEMINI.md, .agents/rules/<slug>.md, or .agents/skills/<slug>/SKILL.md) and optionally synchronize cross-harness rule files.
+type GitLearningWriteCommand struct {
+	RepoPath string `json:"repoPath,omitempty"`
+	Scope string `json:"scope,omitempty"`
+	RelPath string `json:"relPath"`
+	Content string `json:"content"`
+	SyncRuleTargets []string `json:"syncRuleTargets,omitempty"`
+	Delete bool `json:"delete,omitempty"`
 }

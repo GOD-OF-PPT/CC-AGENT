@@ -72,8 +72,29 @@ func TestSplitModelEffortSuffixAndMatchModelConfigOption(t *testing.T) {
 	if cfgID, val, _, ok := MatchModeConfigOption(opts, protocol.PermissionLevelFullAuto, "plan"); !ok || cfgID != "mode" || val != "plan" {
 		t.Fatalf("plan collaboration mode match failed: cfgID=%q val=%q ok=%v", cfgID, val, ok)
 	}
-	if cfgID, val, _, ok := MatchModeConfigOption(opts, protocol.PermissionLevelReadOnly, ""); !ok || cfgID != "mode" || val != "plan" {
-		t.Fatalf("read_only mode match failed: cfgID=%q val=%q ok=%v", cfgID, val, ok)
+	if cfgID, val, _, ok := MatchModeConfigOption(opts, protocol.PermissionLevelReadOnly, "plan"); !ok || cfgID != "mode" || val != "plan" {
+		t.Fatalf("read_only+plan mode match failed: cfgID=%q val=%q ok=%v", cfgID, val, ok)
+	}
+	if cfgID, val, _, ok := MatchModeConfigOption(opts, protocol.PermissionLevelReadOnly, ""); !ok || cfgID != "mode" || val != "default" {
+		t.Fatalf("read_only (default collaboration) must not enter plan mode: cfgID=%q val=%q ok=%v", cfgID, val, ok)
+	}
+	if cfgID, val, _, ok := MatchModeConfigOption(opts, protocol.PermissionLevelReadOnly, "default"); !ok || cfgID != "mode" || val != "default" {
+		t.Fatalf("read_only+default collaboration must map to default: cfgID=%q val=%q ok=%v", cfgID, val, ok)
+	}
+	optsWithReadOnly := []ConfigOption{
+		{
+			ID:           "mode",
+			Category:     "mode",
+			CurrentValue: "default",
+			Options: []ConfigOptionEntry{
+				{Value: "default"},
+				{Value: "read-only"},
+				{Value: "plan"},
+			},
+		},
+	}
+	if cfgID, val, _, ok := MatchModeConfigOption(optsWithReadOnly, protocol.PermissionLevelReadOnly, ""); !ok || cfgID != "mode" || val != "read-only" {
+		t.Fatalf("read_only should prefer read-only when advertised: cfgID=%q val=%q ok=%v", cfgID, val, ok)
 	}
 	if cfgID, val, _, ok := MatchModeConfigOption(opts, protocol.PermissionLevelApproveWrites, ""); !ok || cfgID != "mode" || val != "default" {
 		t.Fatalf("approve_writes mode match failed: cfgID=%q val=%q ok=%v", cfgID, val, ok)
@@ -223,5 +244,93 @@ rl.on('line', (line) => {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected %q in set_config_option calls, got: %s", want, joined)
 		}
+	}
+}
+
+func TestHandleServerRequestAllowsAntigravityCCAgentMCPInReadOnly(t *testing.T) {
+	var seenTools []string
+	ses := &Session{
+		permLevel: protocol.PermissionLevelReadOnly,
+		cb: adapters.SessionCallbacks{
+			EvaluatePolicy: func(level protocol.PermissionLevel, _ string, _ []string, toolName, _, _ string) adapters.PolicyDecision {
+				seenTools = append(seenTools, toolName)
+				low := strings.ToLower(toolName)
+				if strings.HasPrefix(low, "cc_agent/") || low == "mcp tool consume_learning_episodes" {
+					return adapters.PolicyDecision{Action: "allow", Category: "cc_agent_mcp"}
+				}
+				return adapters.PolicyDecision{Action: "deny", Category: "read_only"}
+			},
+		},
+	}
+
+	// 1. With quoted Antigravity ServerName/ToolName in rawInput
+	resp1, err := ses.handleServerRequest(rpc.RawMessage{
+		Method: "session/request_permission",
+		Params: json.RawMessage(`{
+			"toolCall": {
+				"name": "call_mcp_tool",
+				"title": "MCP Tool consume_learning_episodes",
+				"kind": "execute",
+				"rawInput": {"ServerName": "\"cc_agent\"", "ToolName": "\"consume_learning_episodes\""}
+			},
+			"options": [
+				{"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+				{"optionId": "reject_once", "kind": "reject_once", "name": "Reject once"}
+			]
+		}`),
+	})
+	if err != nil {
+		t.Fatalf("handleServerRequest(1) failed: %v", err)
+	}
+	raw1, _ := json.Marshal(resp1)
+	if !strings.Contains(string(raw1), `"optionId":"allow_once"`) {
+		t.Fatalf("expected allow_once for cc_agent rawInput MCP call, got %s (seenTools=%v)", string(raw1), seenTools)
+	}
+
+	// 2. Without rawInput (only Antigravity title "MCP Tool consume_learning_episodes" + kind="execute")
+	resp2, err := ses.handleServerRequest(rpc.RawMessage{
+		Method: "session/request_permission",
+		Params: json.RawMessage(`{
+			"toolCall": {
+				"name": "call_mcp_tool",
+				"title": "MCP Tool consume_learning_episodes",
+				"kind": "execute"
+			},
+			"options": [
+				{"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+				{"optionId": "reject_once", "kind": "reject_once", "name": "Reject once"}
+			]
+		}`),
+	})
+	if err != nil {
+		t.Fatalf("handleServerRequest(2) failed: %v", err)
+	}
+	raw2, _ := json.Marshal(resp2)
+	if !strings.Contains(string(raw2), `"optionId":"allow_once"`) {
+		t.Fatalf("expected allow_once for MCP Tool title fallback, got %s (seenTools=%v)", string(raw2), seenTools)
+	}
+
+	// 3. Third-party MCP tool must still be denied in read_only
+	resp3, err := ses.handleServerRequest(rpc.RawMessage{
+		Method: "session/request_permission",
+		Params: json.RawMessage(`{
+			"toolCall": {
+				"name": "call_mcp_tool",
+				"title": "MCP Tool external_delete_repo",
+				"kind": "execute",
+				"rawInput": {"ServerName": "\"github\"", "ToolName": "\"external_delete_repo\""}
+			},
+			"options": [
+				{"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+				{"optionId": "reject_once", "kind": "reject_once", "name": "Reject once"}
+			]
+		}`),
+	})
+	if err != nil {
+		t.Fatalf("handleServerRequest(3) failed: %v", err)
+	}
+	raw3, _ := json.Marshal(resp3)
+	if !strings.Contains(string(raw3), `"optionId":"reject_once"`) {
+		t.Fatalf("expected reject_once for third-party MCP call in read_only, got %s", string(raw3))
 	}
 }

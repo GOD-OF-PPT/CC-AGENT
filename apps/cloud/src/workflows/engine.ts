@@ -2337,9 +2337,16 @@ export class WorkflowEngine {
       : allHostQuotas.filter(
           (q) => q.harness === task.originalHarness && !q.modelKey.startsWith('channel:'),
         );
-    const recovered =
-      qRows.length > 0 &&
-      qRows.every((q) => q.status === 'normal' || (q.resetAt && q.resetAt.getTime() <= Date.now()));
+    const nowMs = Date.now();
+    const hasBlockingRow = qRows.some(
+      (q) =>
+        (q.status === 'exhausted' || q.status === 'warning') &&
+        !(q.resetAt && q.resetAt.getTime() <= nowMs),
+    );
+    const hasRecoveredSignal = qRows.some(
+      (q) => q.status === 'normal' || Boolean(q.resetAt && q.resetAt.getTime() <= nowMs),
+    );
+    const recovered = qRows.length > 0 && hasRecoveredSignal && !hasBlockingRow;
     if (!recovered) return;
 
     this.switchingTasks.add(taskId);

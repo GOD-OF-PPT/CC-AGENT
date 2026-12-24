@@ -92,12 +92,21 @@ func TestPolicyFourTierMatrixAndHardGuard(t *testing.T) {
 			"mcp_cc_agent_list_agents",
 			"[MCP] cc_agent:post_note",
 			"cc_agent:get_diff",
+			"MCP Tool consume_learning_episodes",
+			"MCP Tool record_learning",
+			"MCP Tool manage_learning",
+			"mcp(cc_agent/record_learning)",
 		} {
 			res := Evaluate(lvl, wt, nil, tool, "", "")
 			if res.Action != "allow" || res.Category != "cc_agent_mcp" {
 				t.Fatalf("level=%s tool=%s: expected allow/cc_agent_mcp, got %+v", lvl, tool, res)
 			}
 		}
+	}
+
+	// Non-cc_agent third-party MCP tools MUST still be denied in read_only mode
+	if res := Evaluate(protocol.PermissionLevelReadOnly, wt, nil, "MCP Tool third_party_dangerous_tool", "", ""); res.Action != "deny" || res.Category != "read_only" {
+		t.Fatalf("third-party MCP tool must be denied in read_only, got %+v", res)
 	}
 
 	// 8. auto_in_worktree allows read-only access to known global skill directories outside worktree,

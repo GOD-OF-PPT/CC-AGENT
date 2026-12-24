@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"cc-agent/host/internal/bridge"
 	"cc-agent/host/internal/protocol"
 	"cc-agent/host/internal/redact"
+	"cc-agent/host/internal/rpc"
 )
 
 func applyProbeHeaders(req *http.Request, cmd protocol.ChannelProbeCommand) {
@@ -573,14 +576,150 @@ func probeFactorySubscription(
 		preview = fmt.Sprintf("Standard 剩余 %d%% · Droid Core 剩余 %d%%", calcRem(stdVals), calcRem(coreVals))
 	}
 
+	discovered := discoverFactoryDroidModelsWithKey(ctx, apiKey, base)
+	if discovered == nil {
+		discovered = []protocol.ModelCatalogEntry{}
+	}
+
 	return protocol.ChannelProbeReportPayload{
 		Ok:                true,
 		LatencyMs:         time.Since(start).Milliseconds(),
-		DiscoveredModels:  []protocol.ModelCatalogEntry{},
+		DiscoveredModels:  discovered,
 		InferenceOk:       true,
 		InferencePreview:  preview,
 		NormalizedBaseUrl: base,
 	}
+}
+
+func cleanupFactoryProbeSession(sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" || strings.ContainsAny(sid, `/\`) || strings.Contains(sid, "..") {
+		return
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	pattern := filepath.Join(home, ".factory", "sessions", "*", sid+".jsonl")
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return
+	}
+	for _, jsonlPath := range matches {
+		fi, serr := os.Stat(jsonlPath)
+		if serr != nil || fi.Size() > 8192 {
+			continue
+		}
+		raw, rerr := os.ReadFile(jsonlPath)
+		if rerr != nil {
+			continue
+		}
+		if strings.Contains(string(raw), `"role":"user"`) || strings.Contains(string(raw), `"role": "user"`) {
+			continue
+		}
+		_ = os.Remove(jsonlPath)
+		_ = os.Remove(strings.TrimSuffix(jsonlPath, ".jsonl") + ".settings.json")
+	}
+}
+
+func discoverFactoryDroidModelsWithKey(ctx context.Context, apiKey, baseURL string) []protocol.ModelCatalogEntry {
+	bin, err := rpc.ResolveBinary("CC_BIN_DROID", "droid")
+	if err != nil {
+		return nil
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	cwd := os.TempDir()
+	env := rpc.EnvOverrides{
+		Set: map[string]string{
+			"FACTORY_API_KEY": apiKey,
+		},
+	}
+	if strings.TrimSpace(baseURL) != "" {
+		env.Set["FACTORY_API_BASE_URL"] = strings.TrimSpace(baseURL)
+	}
+	proc, err := rpc.StartWithEnv(pCtx, cwd, env, bin, "exec", "--input-format", "stream-jsonrpc", "--output-format", "stream-jsonrpc")
+	if err != nil {
+		return nil
+	}
+	var probeSessionID string
+	defer func() {
+		_ = proc.Close()
+		cleanupFactoryProbeSession(probeSessionID)
+	}()
+
+	initResp, err := proc.CallFactory(pCtx, "droid.initialize_session", map[string]any{
+		"machineId": "cc-agent-host",
+		"cwd":       cwd,
+	})
+	if err != nil {
+		return nil
+	}
+	var initMeta struct {
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(initResp.Result, &initMeta) == nil {
+		probeSessionID = strings.TrimSpace(initMeta.SessionID)
+	}
+
+	resp, err := proc.CallFactory(pCtx, "droid.list_models", map[string]any{})
+	if err != nil {
+		return nil
+	}
+	var data struct {
+		Models []struct {
+			ID                     string   `json:"id"`
+			ModelID                string   `json:"modelId"`
+			ModelProvider          string   `json:"modelProvider"`
+			DisplayName            string   `json:"displayName"`
+			SupportedReasoning     []string `json:"supportedReasoningEfforts"`
+			DefaultReasoningEffort string   `json:"defaultReasoningEffort"`
+			IsCustom               bool     `json:"isCustom"`
+			Deprecated             bool     `json:"deprecated"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(resp.Result, &data) != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]protocol.ModelCatalogEntry, 0, len(data.Models))
+	for _, m := range data.Models {
+		id := strings.TrimSpace(m.ModelID)
+		if id == "" {
+			id = strings.TrimSpace(m.ID)
+		}
+		low := strings.ToLower(id)
+		if id == "" || m.IsCustom || m.Deprecated || strings.HasPrefix(strings.ToLower(m.ID), "custom:") || strings.HasPrefix(low, "custom:") || seen[low] {
+			continue
+		}
+		seen[low] = true
+		effs := m.SupportedReasoning
+		if len(effs) == 0 {
+			effs = []string{"low", "medium", "high"}
+		}
+		defEff := strings.TrimSpace(m.DefaultReasoningEffort)
+		if defEff == "" {
+			defEff = "high"
+		}
+		disp := strings.TrimSpace(m.DisplayName)
+		if disp == "" {
+			disp = id
+		}
+		prov := strings.TrimSpace(m.ModelProvider)
+		if prov == "" {
+			prov = "factory"
+		}
+		out = append(out, protocol.ModelCatalogEntry{
+			ID:                 id,
+			DisplayName:        disp,
+			Provider:           prov,
+			Efforts:            effs,
+			DefaultEffort:      defEff,
+			SupportsImageInput: true,
+		})
+	}
+	return out
 }
 
 func compactProbeErrorBody(raw []byte) string {

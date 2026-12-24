@@ -159,15 +159,64 @@ func isInteractiveQuestionTool(toolName string) bool {
 	}
 }
 
+var knownCCAgentMCPTools = map[string]bool{
+	"list_agents":               true,
+	"list_hosts":                true,
+	"submit_plan":               true,
+	"create_task":               true,
+	"dispatch":                  true,
+	"list_external_sessions":    true,
+	"takeover_external_session": true,
+	"send_task_message":         true,
+	"wait_result":               true,
+	"get_diff":                  true,
+	"get_artifact":              true,
+	"ask_human":                 true,
+	"generate_image":            true,
+	"edit_image":                true,
+	"post_note":                 true,
+	"request_changes":           true,
+	"pause_task":                true,
+	"escalate":                  true,
+	"approve_milestone":         true,
+	"create_schedule":           true,
+	"list_schedules":            true,
+	"delete_schedule":           true,
+	"whoami_task":               true,
+	"list_tasks":                true,
+	"read_task_context":         true,
+	"send_session_message":      true,
+	"run_acceptance_check":      true,
+	"request_task_acceptance":   true,
+	"submit_acceptance_verdict": true,
+	"update_goal_progress":      true,
+	"inspect_learning_signals":  true,
+	"list_learnings":            true,
+	"record_learning":           true,
+	"manage_learning":           true,
+	"consume_learning_episodes": true,
+	"report_issue_to_resident":  true,
+}
+
 func isCCAgentControlTool(toolName string) bool {
 	low := strings.ToLower(strings.TrimSpace(toolName))
 	if low == "" {
 		return false
 	}
+	if strings.HasPrefix(low, "mcp tool ") {
+		name := strings.TrimSpace(strings.TrimPrefix(low, "mcp tool "))
+		if knownCCAgentMCPTools[name] {
+			return true
+		}
+	}
 	return strings.HasPrefix(low, "mcp__cc_agent__") ||
 		strings.HasPrefix(low, "mcp__cc-agent__") ||
 		strings.HasPrefix(low, "mcp_cc_agent_") ||
 		strings.HasPrefix(low, "mcp_cc-agent_") ||
+		strings.HasPrefix(low, "mcp(cc_agent/") ||
+		strings.HasPrefix(low, "mcp(cc-agent/") ||
+		strings.HasPrefix(low, "mcp(cc_agent:") ||
+		strings.HasPrefix(low, "mcp(cc-agent:") ||
 		strings.HasPrefix(low, "cc_agent___") ||
 		strings.HasPrefix(low, "cc-agent___") ||
 		strings.HasPrefix(low, "[mcp] cc_agent:") ||

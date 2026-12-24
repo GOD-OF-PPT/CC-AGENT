@@ -14,3 +14,6 @@ spikes/out/
 spikes/schemas/
 spikes/**/.venv/
 .deploy-prebuilt/
+.agents/task/
+remote-connection.txt
+

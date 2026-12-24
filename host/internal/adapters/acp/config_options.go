@@ -107,6 +107,100 @@ func ParseConfigOptions(raw json.RawMessage) []ConfigOption {
 	return nil
 }
 
+// ParseAvailableModels extracts advertised model IDs from an ACP `session/new` or `session/load`
+// `models.availableModels` array for servers that expose legacy `session/set_model`.
+func ParseAvailableModels(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var env struct {
+		Models struct {
+			AvailableModels []struct {
+				ModelID string `json:"modelId"`
+				ID      string `json:"id"`
+			} `json:"availableModels"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(raw, &env) != nil || len(env.Models.AvailableModels) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(env.Models.AvailableModels))
+	for _, m := range env.Models.AvailableModels {
+		id := strings.TrimSpace(m.ModelID)
+		if id == "" {
+			id = strings.TrimSpace(m.ID)
+		}
+		if id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// MatchAvailableModel matches a requested model (and optional effort) against an ACP server's
+// `models.availableModels` list, bridging bare IDs (`gemini-4-neon`) and effort-suffixed IDs
+// (`gemini-4-neon-high`, `gemini-4-neon-xhigh`) without ever switching model families.
+func MatchAvailableModel(available []string, requested, effort string) (string, bool) {
+	req := strings.TrimSpace(requested)
+	if req == "" || len(available) == 0 {
+		return "", false
+	}
+	for _, id := range available {
+		if strings.EqualFold(id, req) {
+			return id, true
+		}
+	}
+	base, reqSuf := SplitModelEffortSuffix(req)
+	eff := strings.TrimSpace(strings.ToLower(effort))
+	if eff == "" {
+		eff = reqSuf
+	}
+	tryEffs := make([]string, 0, 6)
+	addEff := func(e string) {
+		e = strings.TrimSpace(strings.ToLower(e))
+		if e == "" {
+			return
+		}
+		for _, prev := range tryEffs {
+			if prev == e {
+				return
+			}
+		}
+		tryEffs = append(tryEffs, e)
+	}
+	if eff != "" {
+		addEff(eff)
+		switch eff {
+		case "max":
+			addEff("xhigh")
+			addEff("high")
+		case "xhigh":
+			addEff("max")
+			addEff("high")
+		case "off", "none", "minimal":
+			addEff("low")
+		}
+	}
+	addEff("high")
+	addEff("medium")
+	addEff("low")
+
+	for _, candEff := range tryEffs {
+		cand := base + "-" + candEff
+		for _, id := range available {
+			if strings.EqualFold(id, cand) {
+				return id, true
+			}
+		}
+	}
+	for _, id := range available {
+		if strings.EqualFold(id, base) {
+			return id, true
+		}
+	}
+	return "", false
+}
+
 // ParseModelRouteValue decodes opaque ACP tuple values like `["deepseek-official","deepseek-v4-flash"]`.
 func ParseModelRouteValue(val string) (provider, model string, ok bool) {
 	trimmed := strings.TrimSpace(val)
@@ -328,7 +422,11 @@ func MatchModeConfigOption(
 	} else {
 		switch permLevel {
 		case protocol.PermissionLevelReadOnly:
-			tryOrder = []string{"plan", "read-only", "default"}
+			// Never hijack read_only sessions into ACP "plan" mode unless collaborationMode=="plan":
+			// Antigravity's internal plan-mode sandbox blocks audited cc_agent/* MCP tools before
+			// consulting cc-host's Layer 0.75 policy. Falling back to "default" delegates tool
+			// permissions to cc-host policy.Evaluate (allows cc_agent/* + read-only, denies writes).
+			tryOrder = []string{"read-only", "default"}
 		case protocol.PermissionLevelApproveWrites:
 			tryOrder = []string{"default"}
 		case protocol.PermissionLevelAutoInWorktree:

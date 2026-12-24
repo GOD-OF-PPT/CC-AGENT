@@ -97,6 +97,7 @@ export class HostHub {
   private readonly hostNames = new Map<string, string>();
   private readonly hostCapabilities = new Map<string, Set<string>>();
   private readonly hostLastAliveAt = new Map<string, number>();
+  private readonly hostLastAckSeq = new Map<string, number>();
   private readonly hostStatusChains = new Map<string, Promise<void>>();
   private readonly hostEventChains = new Map<string, Promise<void>>();
   private readonly clients = new Map<string, ClientConnection>();
@@ -515,6 +516,7 @@ export class HostHub {
     this.hostSockets.clear();
     this.hostCapabilities.clear();
     this.hostLastAliveAt.clear();
+    this.hostLastAckSeq.clear();
     for (const c of this.clients.values()) {
       try {
         c.ws.close(1001, 'server_shutdown');
@@ -737,7 +739,11 @@ export class HostHub {
           return;
         }
 
-        const lastAckSeq = Number(existing.lastAckSeq ?? 0);
+        const lastAckSeq = Math.max(
+          this.hostLastAckSeq.get(hostId) ?? 0,
+          Number(existing.lastAckSeq ?? 0),
+        );
+        this.hostLastAckSeq.set(hostId, lastAckSeq);
         const reportedLastSeq = Number(payload.lastSeq ?? 0);
         // A fresh cc-host OS process starts its ReplayBuffer at seq=0 and may buffer
         // `host_started` as seq=1 before sending `host.hello`, whereas a reconnecting

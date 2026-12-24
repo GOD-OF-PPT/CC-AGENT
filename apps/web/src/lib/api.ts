@@ -775,6 +775,8 @@ export interface TaskItem {
   role?: StandardRole | null;
   teamTemplateId?: string | null;
   lifecycleState?: 'active' | 'settled';
+  isResident?: boolean;
+  residentKind?: string | null;
   pinnedAt?: string | null;
   pinOrder?: number | null;
   lastVisitedAt?: string | null;
@@ -1201,6 +1203,21 @@ export const tasksApi = {
   deleteQueueItem(id: string, itemId: string) {
     return apiFetch<{ items: ThreadQueueItem[] }>(
       `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' },
+    );
+  },
+  reorderQueue(id: string, orderedIds: string[]) {
+    return apiFetch<{ items: ThreadQueueItem[] }>(
+      `/api/threads/${encodeURIComponent(id)}/queue/reorder`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ orderedIds }),
+      },
+    );
+  },
+  clearQueue(id: string) {
+    return apiFetch<{ items: ThreadQueueItem[] }>(
+      `/api/threads/${encodeURIComponent(id)}/queue`,
       { method: 'DELETE' },
     );
   },
@@ -2784,7 +2801,266 @@ export const usageApi = {
       method: 'DELETE',
     });
   },
+  subscriptions(params: { hostId?: string; tzOffsetMinutes?: number } = {}) {
+    const q = new URLSearchParams();
+    if (params.hostId) q.set('hostId', params.hostId);
+    if (params.tzOffsetMinutes !== undefined) {
+      q.set('tzOffsetMinutes', String(params.tzOffsetMinutes));
+    }
+    const qs = q.toString();
+    return apiFetch<SubscriptionQuotaDashboardResponse>(
+      `/api/usage/subscriptions${qs ? `?${qs}` : ''}`,
+    );
+  },
+  upsertSubscriptionPlan(payload: UpsertSubscriptionPlanPayload) {
+    return apiFetch<{ ok: true; config: Record<string, unknown> }>('/api/usage/subscriptions/plan', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
 };
+
+export interface SubscriptionPlanPoolBudget {
+  budget5hUsd: number | null;
+  budgetWeeklyUsd: number | null;
+  budgetMonthlyUsd?: number | null;
+}
+
+export interface SubscriptionPlanPreset {
+  id: string;
+  harness: string;
+  label: string;
+  shortLabel: string;
+  monthlyPriceUsd: number | null;
+  has5hWindow: boolean;
+  unsupported5hReason?: string;
+  hasWeeklyWindow: boolean;
+  unsupportedWeeklyReason?: string;
+  budget5hUsd: number | null;
+  budgetWeeklyUsd: number | null;
+  budgetMonthlyUsd?: number | null;
+  poolBudgets?: Record<string, SubscriptionPlanPoolBudget>;
+  referenceTokens5h: number | null;
+  referenceTokensWeekly: number | null;
+  highlights: string;
+}
+
+export interface SubscriptionWindowMetrics {
+  turns: number;
+  uncachedInputTokens: number;
+  cacheWriteTokens: number;
+  cacheReadTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  cacheHitRate: number;
+  equivalentCostUsd: number;
+  actualCostUsd: number;
+}
+
+export interface SubscriptionWindowGauge {
+  supported: boolean;
+  unsupportedReason: string | null;
+  usedPercent: number | null;
+  remainingPercent: number | null;
+  officialUsedPercent: number | null;
+  estimatedUsedPercent: number | null;
+  hasExplicitBudgetCeiling: boolean;
+  elapsedPercent: number | null;
+  expectedRemainingPercent: number | null;
+  paceDeltaPercent: number | null;
+  paceStage: 'on_pace' | 'reserve' | 'deficit' | 'critical_deficit' | null;
+  willLastUntilReset: boolean | null;
+  dailyTargetPercent: number | null;
+  externalUsageDetected: boolean;
+  partialCoverageDetected: boolean;
+  managedEquivalentCostUsd: number;
+  localExternalEquivalentCostUsd: number;
+  source:
+    | 'official_telemetry'
+    | 'calibrated_hybrid'
+    | 'local_transcript'
+    | 'ledger_estimate'
+    | 'unsupported';
+  status: 'normal' | 'warning' | 'exhausted' | 'unlimited';
+  windowStartAt: string | null;
+  resetAt: string | null;
+  burnRateUsdPerHour: number;
+  burnRateTokensPerMin: number;
+  pacingRatio: number | null;
+  projectedExhaustionAt: string | null;
+  budgetUsd: number | null;
+  budgetTokens: number | null;
+  impliedBudgetUsd: number | null;
+  planReferenceUsd: number | null;
+  estimatedRemainingUsd: number | null;
+  empiricalLowerBoundUsd: number | null;
+  empiricalWindowCapacityUsd: number | null;
+  estimatedRemainingTurns: number | null;
+  estimatedRemainingDecodeMinutes: number | null;
+  metrics: SubscriptionWindowMetrics;
+}
+
+export interface SubscriptionValueTrack {
+  window5hEquivalentUsd: number;
+  window5hManagedUsd: number;
+  window5hLocalExternalUsd: number;
+  window5hTokens: number;
+  weeklyEquivalentUsd: number;
+  weeklyManagedUsd: number;
+  weeklyLocalExternalUsd: number;
+  weeklyTokens: number;
+  weeklyTurns: number;
+  weeklyCacheHitRate: number;
+  projectedMonthlyEquivalentUsd: number;
+  monthlyPlanFeeUsd: number | null;
+  roiMultiplier: number | null;
+  plan5hCapacityUsd: number | null;
+  planWeeklyCapacityUsd: number | null;
+  planMonthlyCapacityUsd: number | null;
+  planWeeklyRemainingUsd: number | null;
+  planCapacityMultiplier: number | null;
+  coverageMode: 'full_local_and_managed' | 'managed_only' | 'partial_external' | 'none';
+}
+
+export interface SubscriptionSubPoolItem {
+  key: string;
+  label: string;
+  fiveHourUsedPct: number | null;
+  fiveHourResetAt: string | null;
+  weeklyUsedPct: number | null;
+  weeklyResetAt: string | null;
+  monthlyUsedPct: number | null;
+  monthlyResetAt: string | null;
+  equivalentCostUsd7d?: number | null;
+  sharePct7d?: number | null;
+}
+
+export interface SubscriptionModelTpsItem {
+  model: string;
+  avgDecodeTps: number | null;
+  peakDecodeTps: number | null;
+  avgTtftMs: number | null;
+  sampledTurns: number;
+  turns7d: number;
+  outputTokens7d: number;
+  totalTokens7d: number;
+  equivalentCostUsd7d: number;
+}
+
+export interface SubscriptionQuotaPoolItem {
+  key: string;
+  label: string;
+  modelsHint: string | null;
+  status: 'normal' | 'warning' | 'exhausted';
+  bindingWindow: '5h' | 'weekly' | 'monthly' | null;
+  bindingNote: string | null;
+  window5h: SubscriptionWindowGauge;
+  windowWeekly: SubscriptionWindowGauge;
+  windowMonthly: SubscriptionWindowGauge | null;
+  models: SubscriptionModelTpsItem[];
+}
+
+export interface SubscriptionQuotaCardItem {
+  key: string;
+  scopeKey: string;
+  harness: string;
+  channelId: string | null;
+  hostId: string | null;
+  hostName: string | null;
+  title: string;
+  accountEmail: string | null;
+  providerNote: string | null;
+  planId: string;
+  planLabel: string;
+  planPriceMonthlyUsd: number | null;
+  planSource: 'telemetry_detected' | 'auto_inferred' | 'user_configured' | 'unconfigured';
+  custom5hCostUsd: number | null;
+  customWeeklyCostUsd: number | null;
+  custom5hTokens: number | null;
+  customWeeklyTokens: number | null;
+  availablePlans: SubscriptionPlanPreset[];
+  telemetrySampledAt: string | null;
+  resetCreditsAvailable: number | null;
+  window5h: SubscriptionWindowGauge;
+  windowWeekly: SubscriptionWindowGauge;
+  pools: SubscriptionQuotaPoolItem[];
+  subPools: SubscriptionSubPoolItem[];
+  valueTrack: SubscriptionValueTrack;
+  tpsAndLatency: {
+    avgDecodeTps: number | null;
+    peakDecodeTps: number | null;
+    avgTtftMs: number | null;
+    sampledTurns: number;
+    byModel: SubscriptionModelTpsItem[];
+  };
+}
+
+export interface SubscriptionTimelineBucket {
+  bucket: string;
+  label: string;
+  totalTokens: number;
+  outputTokens: number;
+  equivalentCostUsd: number;
+  turns: number;
+  byHarness: Record<string, number>;
+}
+
+export interface SubscriptionQuotaDashboardResponse {
+  generatedAt: string;
+  summary: {
+    activeSubscriptions: number;
+    constrainedCount: number;
+    fastBurnCount: number;
+    tightest5h: {
+      title: string;
+      harness: string;
+      remainingPercent: number;
+      resetAt: string | null;
+    } | null;
+    tightestWeekly: {
+      title: string;
+      harness: string;
+      remainingPercent: number;
+      resetAt: string | null;
+    } | null;
+    earliestProjectedExhaustion: {
+      title: string;
+      harness: string;
+      window: '5h' | 'weekly';
+      at: string;
+    } | null;
+    window5hTotalEquivalentUsd: number;
+    window5hTotalTokens: number;
+    weeklyTotalEquivalentUsd: number;
+    weeklyTotalTokens: number;
+    overallAvgDecodeTps: number | null;
+    overallPeakDecodeTps: number | null;
+    overallAvgTtftMs: number | null;
+    estimatedMonthlySubscriptionFeeUsd: number;
+    projectedMonthlyEquivalentUsd: number;
+    valueRoiMultiplier: number | null;
+    totalPlanWeeklyCapacityUsd: number;
+    totalPlanWeeklyRemainingUsd: number;
+  };
+  items: SubscriptionQuotaCardItem[];
+  hourly5hTimeline: SubscriptionTimelineBucket[];
+  daily7dTimeline: SubscriptionTimelineBucket[];
+  planCatalog: SubscriptionPlanPreset[];
+}
+
+export interface UpsertSubscriptionPlanPayload {
+  scopeKey: string;
+  hostId?: string | null;
+  harness: string;
+  channelId?: string | null;
+  planId: string;
+  custom5hCostUsd?: number | null;
+  customWeeklyCostUsd?: number | null;
+  custom5hTokens?: number | null;
+  customWeeklyTokens?: number | null;
+}
 
 export interface PlanStepItem {
   stepNo: number;
@@ -2897,5 +3173,897 @@ export const teamsApi = {
   },
   delete(id: string) {
     return apiFetch<{ ok: true }>(`/api/team-templates/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+};
+
+export type LearningScope = 'global' | 'project';
+export type LearningCategory =
+  | 'persona_style'
+  | 'expression_defect'
+  | 'defect_guardrail'
+  | 'portable_skill'
+  | 'project_rule'
+  | 'project_skill';
+
+export interface LearningEvidenceItem {
+  arcId: string;
+  sourceKind: 'live_session' | 'cloud_history' | 'external_transcript' | 'local_corpus';
+  projectName?: string;
+  taskId?: string | null;
+  excerpt: string;
+  resolution?: string;
+  commitSha?: string;
+  timestamp?: string;
+  weight: number;
+}
+
+export interface LearningItem {
+  id: string;
+  scope?: LearningScope;
+  scopeKey?: string;
+  category?: LearningCategory;
+  projectId: string | null;
+  hostId: string | null;
+  sourceTaskId: string | null;
+  sourceSessionId: string | null;
+  kind: 'rule' | 'skill';
+  status: 'proposed' | 'applied' | 'archived';
+  slug: string;
+  title: string;
+  targetPath: string;
+  problemSummary: string;
+  rootCause: string;
+  fixSummary: string;
+  contentMarkdown: string;
+  confidence?: number;
+  hitCount?: number;
+  evidence?: LearningEvidenceItem[];
+  currentRevisionId?: string | null;
+  injectionTier?: 'turn1_core' | 'domain_triggered' | 'on_demand_skill';
+  triggerGlobs?: string[];
+  exposureCount?: number;
+  positiveOutcomeCount?: number;
+  negativeOutcomeCount?: number;
+  utilityScore?: number;
+  declarativeCheck?: Record<string, unknown> | null;
+  appliedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LearningRevisionItem {
+  id: string;
+  learningItemId: string;
+  parentRevisionId: string | null;
+  versionNo: number;
+  mutationKind: string;
+  title: string;
+  fixSummary: string;
+  contentMarkdown: string;
+  declarativeCheck: Record<string, unknown> | null;
+  gateReport: Record<string, unknown>;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface SlotBudgetSummary {
+  turn1CoreUsed: number;
+  turn1CoreMax: number;
+  byCategory: {
+    personaStyle: number;
+    expressionDefect: number;
+    defectGuardrail: number;
+  };
+  domainTriggeredCount: number;
+  onDemandSkillCount: number;
+  totalGlobalApplied: number;
+}
+
+export interface HarnessRoutingPriorItem {
+  id: string;
+  hostId: string;
+  taskDomain: 'ui_pwa' | 'backend_db' | 'host_go' | 'devops_deploy' | 'arch_plan' | 'general';
+  harness: string;
+  channelId: string | null;
+  channelName: string | null;
+  model: string;
+  sampleCount: number;
+  oneShotCount: number;
+  rescueWinCount: number;
+  switchAwayCount: number;
+  oneShotSuccessRate: number;
+  switchInWinRate: number;
+  switchOutFailRate: number;
+  avgTokensPerResolve: number;
+  compositeScore: number;
+  updatedAt: string;
+}
+
+export interface RoutingRecommendationItem {
+  taskDomain: HarnessRoutingPriorItem['taskDomain'];
+  harness: string;
+  channelId: string | null;
+  channelName: string | null;
+  model: string;
+  sampleCount: number;
+  oneShotSuccessRate: number;
+  switchInWinRate: number;
+  compositeScore: number;
+  reason: string;
+}
+
+export interface ProjectOptimizationConfigItem {
+  projectId: string;
+  projectName: string;
+  hostId: string | null;
+  hostOnline: boolean;
+  enabled: boolean;
+  residentTaskId: string | null;
+  automationId: string | null;
+  cronExpr: string;
+  executionMode: 'isolated_worktree' | 'main_dir_readonly_report';
+  disposalPolicy: 'auto_merge_low_risk' | 'review_card';
+  primaryExecutor: ExecutorFallbackSlot | null;
+  fallbackExecutors: ExecutorFallbackSlot[];
+  autoPoolFallbackEnabled: boolean;
+  verifyCommands: string[];
+  invariants: {
+    coChangePairs: Array<{ trigger: string; requiredAny: string[]; reason: string }>;
+    forbiddenPatterns: Array<{ pathPrefix: string; regex: string; reason: string }>;
+    budget: { maxTouchedFiles: number; maxNetAdditions: number };
+  };
+  hotspotSummary: {
+    commitsAnalyzed: number;
+    topDirectories: Array<{ path: string; fixCommits: number; totalCommits: number; riskScore: number }>;
+    topFiles: Array<{ path: string; fixCommits: number; totalCommits: number; riskScore: number }>;
+    synthesizedAt: string | null;
+  };
+  failureBlacklistCount: number;
+  rotationCursor: number;
+  lastSynthesizedAt: string | null;
+  updatedAt: string;
+}
+
+export interface ProjectOptimizationRunItem {
+  id: string;
+  projectId: string;
+  hostId: string | null;
+  candidateTaskId: string | null;
+  sessionId: string | null;
+  auditDimension: string;
+  branchName: string | null;
+  worktreePath: string | null;
+  harness: string;
+  channelId: string | null;
+  model: string;
+  usedFallback: boolean;
+  status: string;
+  disposalPolicy: 'auto_merge_low_risk' | 'review_card';
+  touchedFilesCount: number;
+  additions: number;
+  deletions: number;
+  gateReport: Record<string, unknown>;
+  summary: string;
+  mergedCommitSha: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface ProjectOptimizationRunDiffResponse {
+  runId: string;
+  projectId: string;
+  branchName: string | null;
+  status: string;
+  totalAdditions: number;
+  totalDeletions: number;
+  cleaned?: boolean;
+  files: Array<{
+    path: string;
+    status?: string;
+    additions: number;
+    deletions: number;
+    patch: string;
+  }>;
+}
+
+export interface ManagedProjectOptimizerSummaryItem {
+  projectId: string;
+  projectName: string;
+  repoPath: string;
+  hostId: string;
+  hostName?: string | null;
+  hostOnline: boolean;
+  enabled: boolean;
+  disposalPolicy: 'auto_merge_low_risk' | 'review_card';
+  executionMode: 'isolated_worktree' | 'main_dir_readonly_report';
+  verifyCommandsCount: number;
+  lastRunStatus: string | null;
+  lastRunAt: string | null;
+  autoMergedCount: number;
+  reviewReadyCount: number;
+}
+
+export interface LearningEpisodeItem {
+  id: string;
+  dedupKey: string;
+  scopeHint: LearningScope;
+  categoryHint: LearningCategory;
+  sourceKind: 'live_session' | 'cloud_history' | 'external_transcript' | 'local_corpus';
+  projectId: string | null;
+  hostId: string | null;
+  taskId: string | null;
+  sessionId: string | null;
+  clusterKey: string;
+  signalType: string;
+  signalWeight: number;
+  iterationDepth: number;
+  harness: string;
+  model: string;
+  userExcerpt: string;
+  arc: Record<string, unknown>;
+  status: 'pending' | 'distilled' | 'skipped';
+  learningItemIds: string[];
+  distilledAt: string | null;
+  createdAt: string;
+}
+
+export interface DistillationExecutorSpec {
+  hostId?: string | null;
+  harness: HarnessKind;
+  channelId?: string | null;
+  model: string;
+  effort?: string;
+}
+
+export interface ExecutorFallbackSlot {
+  hostId?: string | null;
+  hostName?: string | null;
+  harness: HarnessKind;
+  channelId: string | null;
+  channelName?: string | null;
+  model: string;
+  effort: string;
+}
+
+export interface ExecutorSlotHealthView {
+  slotIndex: number;
+  role: 'primary' | 'fallback';
+  hostId?: string | null;
+  hostName?: string | null;
+  harness: string;
+  channelId: string | null;
+  channelName: string | null;
+  model: string;
+  effort: string;
+  healthy: boolean;
+  usedPercent: number;
+  reason: string | null;
+  isActiveCandidate: boolean;
+}
+
+export interface ExecutorRotationChainView {
+  fallbackExecutors: ExecutorFallbackSlot[];
+  autoPoolFallbackEnabled: boolean;
+  slots: ExecutorSlotHealthView[];
+  effectiveNext: ResolvedDistillationExecutor | null;
+}
+
+export interface ResolvedDistillationExecutor {
+  hostId?: string | null;
+  hostName?: string | null;
+  harness: HarnessKind;
+  channelId: string | null;
+  channelName: string | null;
+  model: string;
+  effort: string;
+  usedFallback: boolean;
+  fallbackSlotIndex?: number | null;
+  fallbackReason: string | null;
+}
+
+export interface AiDistillationDispatchResult {
+  triggered: boolean;
+  reason: 'dispatched' | 'already_running' | 'no_pending_episodes' | 'host_offline' | 'resident_unavailable';
+  sessionId?: string;
+  candidateCount: number;
+  executor?: ResolvedDistillationExecutor;
+}
+
+export interface FoundationStatus {
+  config: {
+    hostId: string | null;
+    hostName: string | null;
+    hostOnline: boolean;
+    harness: string;
+    channelId: string | null;
+    channelName: string | null;
+    model: string;
+    effort: string;
+    fallbackExecutors?: ExecutorFallbackSlot[];
+    autoPoolFallbackEnabled?: boolean;
+    autoRefineEnabled: boolean;
+    autoInjectProjects: boolean;
+    lastRefinedAt: string | null;
+    lastRefineStatus: string | null;
+    lastRefineNote: string | null;
+    updatedAt: string;
+  };
+  rotationChain?: ExecutorRotationChainView;
+  automation?: {
+    id: string;
+    name: string;
+    cronExpr: string;
+    timezone: string;
+    enabled: boolean;
+    runCount: number;
+    lastRunAt: string | null;
+    lastRunStatus: string | null;
+    lastRunNote: string | null;
+  } | null;
+  recentRuns?: Array<{
+    id: string;
+    status: string;
+    note: string | null;
+    triggeredAt: string;
+  }>;
+  globalCounts: {
+    personaStyle: number;
+    expressionDefect: number;
+    defectGuardrail: number;
+    portableSkill: number;
+    total: number;
+  };
+  episodeCounts: {
+    pending: number;
+    distilled: number;
+    skipped: number;
+    total: number;
+  };
+  aiRefinement: {
+    running: boolean;
+    sessionId: string | null;
+    pendingHighSignalCount: number;
+    lastRunAt: string | null;
+    lastStatus: 'idle' | 'running' | 'completed' | 'failed' | null;
+    lastExecutor: ResolvedDistillationExecutor | null;
+  };
+  autoInjectedProjectCount: number;
+  slotBudget?: SlotBudgetSummary;
+  routingPriors?: HarnessRoutingPriorItem[];
+}
+
+export interface CcAgentSelfOptimizationStatus {
+  provisioned: boolean;
+  project: ResidentEvolutionStatus['project'];
+  task: ResidentEvolutionStatus['task'];
+  automation: ResidentEvolutionStatus['automation'];
+  rotationChain?: ExecutorRotationChainView;
+  recentRuns: Array<{
+    id: string;
+    status: string;
+    note: string | null;
+    triggeredAt: string;
+  }>;
+  nextAuditDimension: ResidentEvolutionStatus['nextAuditDimension'];
+  auditDimensions: Array<{
+    index: number;
+    slug: string;
+    title: string;
+    focusHint: string;
+    isNext: boolean;
+  }>;
+  projectLearningCounts: {
+    applied: number;
+    proposed: number;
+    archived: number;
+    total: number;
+  };
+  foundationDependency: {
+    active: boolean;
+    personaStyleCount: number;
+    expressionDefectCount: number;
+    defectGuardrailCount: number;
+    portableSkillCount: number;
+    totalFoundationCount: number;
+    pendingCcAgentFrictionCount: number;
+  };
+  recentSignals: {
+    errorCount: number;
+    failedTaskCount: number;
+    userCorrectionCount: number;
+    boundaryOmissionCount?: number;
+    acceptanceRejectionCount: number;
+  };
+  latestResidentTurn?: {
+    sessionId: string;
+    status: string;
+    harness: string;
+    model: string;
+    startedAt: string;
+    endedAt: string | null;
+    summaryExcerpt: string | null;
+  } | null;
+  projectConfig?: ProjectOptimizationConfigItem | null;
+  optimizationRuns?: ProjectOptimizationRunItem[];
+  managedProjects?: ManagedProjectOptimizerSummaryItem[];
+}
+
+export interface ResidentEvolutionStatus {
+  provisioned: boolean;
+  project: {
+    id: string;
+    hostId: string;
+    hostName?: string | null;
+    hostOnline?: boolean;
+    name: string;
+    repoPath: string;
+  } | null;
+  task: {
+    id: string;
+    projectId: string;
+    hostId: string;
+    hostName?: string | null;
+    hostOnline?: boolean;
+    title: string;
+    status: string;
+    harness: string;
+    channelId?: string | null;
+    channelName?: string | null;
+    model: string;
+    effort: string;
+    effectiveHarness?: string;
+    effectiveChannelId?: string | null;
+    effectiveModel?: string;
+    effectiveEffort?: string;
+    hasStagedSwitch?: boolean;
+    pinnedAt: string | null;
+    updatedAt: string;
+  } | null;
+  automation: {
+    id: string;
+    name: string;
+    cronExpr: string;
+    timezone: string;
+    enabled: boolean;
+    runCount: number;
+    lastRunAt: string | null;
+    lastRunStatus: string | null;
+    lastRunNote: string | null;
+  } | null;
+  nextAuditDimension: {
+    index: number;
+    slug: string;
+    title: string;
+    focusHint: string;
+  };
+  rotationChain?: ExecutorRotationChainView;
+  learningCounts: {
+    applied: number;
+    proposed: number;
+    archived: number;
+    total: number;
+  };
+  globalCounts?: {
+    personaStyle: number;
+    expressionDefect?: number;
+    defectGuardrail: number;
+    portableSkill: number;
+    total: number;
+  };
+  episodeCounts?: {
+    pending: number;
+    distilled: number;
+    skipped: number;
+    total: number;
+  };
+  aiDistillation?: {
+    running: boolean;
+    sessionId: string | null;
+    pendingHighSignalCount: number;
+    lastRunAt: string | null;
+    lastStatus: 'idle' | 'running' | 'completed' | 'failed' | null;
+    lastExecutor: ResolvedDistillationExecutor | null;
+  };
+}
+
+export interface LearningSignalsSummary {
+  projectId: string | null;
+  projectName: string | null;
+  sinceIso: string;
+  auditDimension: {
+    index: number;
+    slug: string;
+    title: string;
+    focusHint: string;
+  };
+  errorEvents: Array<{ taskId: string | null; eventType: string; summary: string; createdAt: string }>;
+  failedTasks: Array<{ taskId: string; title: string; harness: string; model: string; updatedAt: string }>;
+  userCorrectionSignals: Array<{ taskId: string | null; excerpt: string; createdAt: string }>;
+  acceptanceRejections: Array<{
+    contractId: string;
+    sourceTaskId: string;
+    round: number;
+    summary: string;
+    findingsCount: number;
+    updatedAt: string;
+  }>;
+  learningCounts: { applied: number; proposed: number; archived: number; total: number };
+  proposedLearnings: Array<{ id: string; kind: string; slug: string; title: string; targetPath: string }>;
+}
+
+export const learningsApi = {
+  list(params?: {
+    projectId?: string | null;
+    scope?: 'all' | 'global' | 'project';
+    category?: LearningCategory;
+    status?: 'proposed' | 'applied' | 'archived';
+    kind?: 'rule' | 'skill';
+    q?: string;
+  }) {
+    const sp = new URLSearchParams();
+    if (params?.projectId) sp.set('projectId', params.projectId);
+    if (params?.scope) sp.set('scope', params.scope);
+    if (params?.category) sp.set('category', params.category);
+    if (params?.status) sp.set('status', params.status);
+    if (params?.kind) sp.set('kind', params.kind);
+    if (params?.q) sp.set('q', params.q);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    return apiFetch<{
+      items: LearningItem[];
+      foundation?: FoundationStatus;
+      resident: ResidentEvolutionStatus;
+    }>(`/api/learnings${qs}`);
+  },
+  getFoundation() {
+    return apiFetch<FoundationStatus>('/api/learnings/foundation');
+  },
+  updateFoundationExecutor(payload: {
+    hostId?: string | null;
+    harness?: HarnessKind;
+    channelId?: string | null;
+    model?: string;
+    effort?: string;
+    fallbackExecutors?: Array<{
+      hostId?: string | null;
+      harness: HarnessKind;
+      channelId?: string | null;
+      model: string;
+      effort?: string;
+    }>;
+    autoPoolFallbackEnabled?: boolean;
+    autoRefineEnabled?: boolean;
+    autoInjectProjects?: boolean;
+  }) {
+    return apiFetch<FoundationStatus>('/api/learnings/foundation/executor', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  refineFoundationWithAi(payload?: {
+    projectId?: string | null;
+    batchSize?: number;
+    maxBatches?: number;
+    executorOverride?: DistillationExecutorSpec | null;
+  }) {
+    return apiFetch<AiDistillationDispatchResult & { foundation: FoundationStatus }>(
+      '/api/learnings/foundation/refine-ai',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      },
+    );
+  },
+  getSelfOptimization(projectId?: string | null) {
+    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    return apiFetch<CcAgentSelfOptimizationStatus>(`/api/learnings/self-optimization${qs}`);
+  },
+  episodes(params?: {
+    status?: 'pending' | 'distilled' | 'skipped';
+    scope?: LearningScope;
+    projectId?: string | null;
+    taskId?: string | null;
+    limit?: number;
+  }) {
+    const sp = new URLSearchParams();
+    if (params?.status) sp.set('status', params.status);
+    if (params?.scope) sp.set('scope', params.scope);
+    if (params?.projectId) sp.set('projectId', params.projectId);
+    if (params?.taskId) sp.set('taskId', params.taskId);
+    if (params?.limit) sp.set('limit', String(params.limit));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    return apiFetch<{
+      items: LearningEpisodeItem[];
+      counts: { pending: number; distilled: number; skipped: number; total: number };
+    }>(`/api/learnings/episodes${qs}`);
+  },
+  runPipeline(payload?: {
+    includeExternalTranscripts?: boolean;
+    maxExternalSessions?: number;
+    triggerAiDistill?: boolean;
+    maxAiBatches?: number;
+    executorOverride?: DistillationExecutorSpec | null;
+  }) {
+    return apiFetch<{
+      stats: {
+        rawTurnCount: number;
+        cleanedTurnCount: number;
+        droppedNoiseCount: number;
+        secretsRedactedCount: number;
+        correlatedArcCount: number;
+        globalArcCount: number;
+        projectArcCount: number;
+        matchedCommitCount: number;
+      };
+      persistedEpisodes: number;
+      updatedLearningCount: number;
+      externalTranscriptsRead: number;
+      novelArcCount: number;
+      globalHostsSynced: string[];
+      aiDistillation?: AiDistillationDispatchResult;
+    }>('/api/learnings/pipeline/run', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+  distillNow(payload?: {
+    taskId?: string;
+    notifyResident?: boolean;
+    triggerAi?: boolean;
+    executorOverride?: DistillationExecutorSpec | null;
+  }) {
+    return apiFetch<{
+      processedCount: number;
+      updatedLearningCount: number;
+      novelArcCount: number;
+      aiDistillation?: AiDistillationDispatchResult;
+    }>('/api/learnings/distill-now', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+  distillWithAi(payload?: {
+    projectId?: string | null;
+    batchSize?: number;
+    maxBatches?: number;
+    executorOverride?: DistillationExecutorSpec | null;
+  }) {
+    return apiFetch<AiDistillationDispatchResult & { resident: ResidentEvolutionStatus }>(
+      '/api/learnings/distill-ai',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      },
+    );
+  },
+  updateResidentExecutor(payload: {
+    projectId?: string | null;
+    hostId?: string | null;
+    harness?: HarnessKind;
+    channelId?: string | null;
+    model?: string;
+    effort?: string;
+    fallbackExecutors?: Array<{
+      hostId?: string | null;
+      harness: HarnessKind;
+      channelId?: string | null;
+      model: string;
+      effort?: string;
+    }>;
+    autoPoolFallbackEnabled?: boolean;
+  }) {
+    return apiFetch<ResidentEvolutionStatus>('/api/learnings/resident/executor', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  bootstrapProject(projectId: string) {
+    return apiFetch<{
+      projectId: string;
+      projectName: string;
+      repoPath: string;
+      writtenToHost: boolean;
+      syncedFiles: string[];
+      skillsRefreshed: boolean;
+    }>(`/api/learnings/projects/${encodeURIComponent(projectId)}/bootstrap`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+  signals(params?: { projectId?: string | null; sinceHours?: number; limit?: number }) {
+    const sp = new URLSearchParams();
+    if (params?.projectId) sp.set('projectId', params.projectId);
+    if (params?.sinceHours) sp.set('sinceHours', String(params.sinceHours));
+    if (params?.limit) sp.set('limit', String(params.limit));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    return apiFetch<LearningSignalsSummary>(`/api/learnings/signals${qs}`);
+  },
+  getResident(projectId?: string | null) {
+    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    return apiFetch<ResidentEvolutionStatus>(`/api/learnings/resident${qs}`);
+  },
+  ensureResident(payload?: { projectId?: string; hostId?: string; cronExpr?: string }) {
+    return apiFetch<ResidentEvolutionStatus>('/api/learnings/resident/ensure', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+  sendFeedback(payload: { message: string; fromTaskId?: string | null; projectId?: string | null }) {
+    return apiFetch<{
+      taskId: string;
+      delivery: 'dispatched' | 'queued';
+      sessionId?: string;
+      queueItemId?: string;
+    }>('/api/learnings/resident/feedback', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  triggerScan(projectId?: string | null) {
+    return apiFetch<{
+      ok: boolean;
+      runId: string;
+      status: string;
+      taskId: string | null;
+      optimizationRunId?: string;
+      disposalPolicy?: 'auto_merge_low_risk' | 'review_card';
+    }>('/api/learnings/resident/scan', {
+      method: 'POST',
+      body: JSON.stringify(projectId ? { projectId } : {}),
+    });
+  },
+  create(payload: {
+    projectId?: string;
+    kind: 'rule' | 'skill';
+    slug?: string;
+    title: string;
+    targetPath?: string;
+    problemSummary?: string;
+    rootCause?: string;
+    fixSummary?: string;
+    contentMarkdown?: string;
+    apply?: boolean;
+  }) {
+    return apiFetch<{ item: LearningItem }>('/api/learnings', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  apply(id: string) {
+    return apiFetch<{
+      item: LearningItem;
+      sync: { writtenToHost: boolean; syncedFiles: string[]; skillsRefreshed: boolean; note?: string };
+    }>(`/api/learnings/${encodeURIComponent(id)}/apply`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+  archive(id: string) {
+    return apiFetch<{ item: LearningItem }>(`/api/learnings/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: 'archived' }),
+    });
+  },
+  listRevisions(id: string) {
+    return apiFetch<{ items: LearningRevisionItem[] }>(
+      `/api/learnings/${encodeURIComponent(id)}/revisions`,
+    );
+  },
+  rollbackRevision(id: string, revisionId?: string) {
+    return apiFetch<{
+      item: LearningItem;
+      revision: LearningRevisionItem;
+      syncedToHost: boolean;
+    }>(`/api/learnings/${encodeURIComponent(id)}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify(revisionId ? { revisionId } : {}),
+    });
+  },
+  getRoutingPriors(params?: {
+    hostId?: string | null;
+    taskDomain?: string | null;
+    prompt?: string | null;
+    projectName?: string | null;
+    currentHarness?: string | null;
+    currentModel?: string | null;
+  }) {
+    const sp = new URLSearchParams();
+    if (params?.hostId) sp.set('hostId', params.hostId);
+    if (params?.taskDomain) sp.set('taskDomain', params.taskDomain);
+    if (params?.prompt) sp.set('prompt', params.prompt.slice(0, 240));
+    if (params?.projectName) sp.set('projectName', params.projectName);
+    if (params?.currentHarness) sp.set('currentHarness', params.currentHarness);
+    if (params?.currentModel) sp.set('currentModel', params.currentModel);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    return apiFetch<{
+      taskDomain: HarnessRoutingPriorItem['taskDomain'];
+      items: HarnessRoutingPriorItem[];
+      recommended: RoutingRecommendationItem | null;
+    }>(`/api/learnings/routing-priors${qs}`);
+  },
+  recomputeRoutingPriors(hostId?: string | null) {
+    return apiFetch<{
+      harvested: { rescueHarvested: number; goldenHarvested: number };
+      priors: HarnessRoutingPriorItem[];
+    }>('/api/learnings/routing-priors/recompute', {
+      method: 'POST',
+      body: JSON.stringify(hostId ? { hostId } : {}),
+    });
+  },
+  promoteCrossProject() {
+    return apiFetch<{
+      promotedCount: number;
+      promotedItems: Array<{ id: string; slug: string; title: string; sourceProjects: string[] }>;
+    }>('/api/learnings/foundation/promote-cross-project', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+  listProjectOptimizers() {
+    return apiFetch<{ items: ManagedProjectOptimizerSummaryItem[] }>('/api/learnings/project-optimizers');
+  },
+  getProjectOptimizer(projectId: string) {
+    return apiFetch<{
+      config: ProjectOptimizationConfigItem;
+      runs: ProjectOptimizationRunItem[];
+    }>(`/api/learnings/projects/${encodeURIComponent(projectId)}/optimizer`);
+  },
+  upsertProjectOptimizer(
+    projectId: string,
+    payload: {
+      enabled?: boolean;
+      cronExpr?: string;
+      executionMode?: 'isolated_worktree' | 'main_dir_readonly_report';
+      disposalPolicy?: 'auto_merge_low_risk' | 'review_card';
+      primaryExecutor?: { hostId?: string | null; harness: HarnessKind; channelId?: string | null; model: string; effort?: string } | null;
+      fallbackExecutors?: Array<{ hostId?: string | null; harness: HarnessKind; channelId?: string | null; model: string; effort?: string }>;
+      autoPoolFallbackEnabled?: boolean;
+      verifyCommands?: string[];
+    },
+  ) {
+    return apiFetch<{ config: ProjectOptimizationConfigItem }>(
+      `/api/learnings/projects/${encodeURIComponent(projectId)}/optimizer`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+  synthesizeProjectBench(projectId: string) {
+    return apiFetch<{ config: ProjectOptimizationConfigItem }>(
+      `/api/learnings/projects/${encodeURIComponent(projectId)}/synthesize-bench`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
+  },
+  triggerProjectOptimizationRun(
+    projectId: string,
+    payload?: { auditDimensionSlug?: string | null; customFocus?: string | null },
+  ) {
+    return apiFetch<{ run: ProjectOptimizationRunItem }>(
+      `/api/learnings/projects/${encodeURIComponent(projectId)}/optimize-run`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      },
+    );
+  },
+  getOptimizationRunDiff(runId: string) {
+    return apiFetch<ProjectOptimizationRunDiffResponse>(
+      `/api/learnings/optimization-runs/${encodeURIComponent(runId)}/diff`,
+    );
+  },
+  disposeOptimizationRun(runId: string, action: 'merge' | 'discard', note?: string) {
+    return apiFetch<{ run: ProjectOptimizationRunItem }>(
+      `/api/learnings/optimization-runs/${encodeURIComponent(runId)}/dispose`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          action,
+          ...(note?.trim() ? { note: note.trim() } : {}),
+        }),
+      },
+    );
   },
 };

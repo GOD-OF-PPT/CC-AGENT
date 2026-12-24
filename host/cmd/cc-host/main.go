@@ -40,7 +40,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.4.22"
+const HostVersion = "0.4.29"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -69,6 +69,8 @@ var HostCapabilities = []string{
 	"git.workspace.snapshot",
 	"git.worktree.push_deploy",
 	"git.worktree.verify",
+	"learning.write",
+	"learning.write_global",
 }
 
 func main() {
@@ -427,6 +429,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 				protocol.WSFrameTypeGitArtifactWrite,
 				protocol.WSFrameTypeGitAgentsMdPreviewSync,
 				protocol.WSFrameTypeGitAgentsMdApplySync,
+				protocol.WSFrameTypeGitLearningWrite,
 				protocol.WSFrameTypeGitCheckpointCapture,
 				protocol.WSFrameTypeGitCheckpointDiff,
 				protocol.WSFrameTypeGitCheckpointRewind,
@@ -619,7 +622,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 					adapterMgr.CloseAll()
 					ptyMgr.CloseAll()
 					_ = inhibitor.ForceRelease()
-					service.RequestStopFromDaemon()
+					service.RequestStopFromDaemon(cfgPath)
 					cancelLoop()
 				}()
 			case protocol.WSFrameTypeGhReposList,
@@ -672,7 +675,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 	}
 	if errors.Is(err, transport.ErrHostStopped) {
 		fmt.Println("[cc-host] host stopped explicitly; exiting cleanly.")
-		service.RequestStopFromDaemon()
+		service.RequestStopFromDaemon(cfgPath)
 		return nil
 	}
 	if errors.Is(err, context.Canceled) {
@@ -840,6 +843,27 @@ func handleGitCommand(client *transport.Client, hostID string, frame protocol.WS
 			return
 		}
 		res, err := gitops.SyncAgentsMd(cmd.RepoPath, cmd.TargetFiles, true)
+		sendResp(err == nil, res, err)
+
+	case protocol.WSFrameTypeGitLearningWrite:
+		var cmd protocol.GitLearningWriteCommand
+		if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
+			sendResp(false, nil, err)
+			return
+		}
+		var (
+			res *gitops.LearningWriteResult
+			err error
+		)
+		if strings.EqualFold(strings.TrimSpace(cmd.Scope), "global") {
+			if cmd.Delete {
+				res, err = gitops.DeleteGlobalLearningFile("", cmd.RelPath)
+			} else {
+				res, err = gitops.WriteGlobalLearningFile("", cmd.RelPath, cmd.Content)
+			}
+		} else {
+			res, err = gitops.WriteLearningFile(cmd.RepoPath, cmd.RelPath, cmd.Content, cmd.SyncRuleTargets)
+		}
 		sendResp(err == nil, res, err)
 
 	case protocol.WSFrameTypeGitCheckpointCapture:

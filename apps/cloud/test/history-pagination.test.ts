@@ -565,5 +565,121 @@ describe('Backward History Pagination (External Byte-Range, Managed Tasks & Resu
       expect(collected[0]!.text).toContain('User turn 001');
       expect(collected[139]!.text).toContain('Assistant reply 070');
     });
+
+    it('uses bounded tail window on large (>4500 raw events) tasks while preserving exact coalesced first.id cursors and ACP pre-ready filtering', async () => {
+      await server.dbHandle.db.insert(tasks).values({
+        id: 't_large_tail_4500',
+        projectId: 'prj_hist_test',
+        hostId: liveHostId,
+        title: 'Large Streaming Tail Window Task',
+        description: '4500+ raw events',
+        status: 'running',
+        harness: 'antigravity',
+        model: 'gemini-3-pro',
+        effort: 'high',
+      });
+
+      const baseMs = Date.parse('2026-12-23T00:00:00Z');
+      // 1 pre-ready replay event (seq 1) + ready marker (seq 2) + 300 turns * 15 raw rows (4500 rows)
+      // Each turn: 1 user message + 13 assistant delta chunks (coalesce into 1 wire event with first chunk id!) + 1 tool_call
+      // Total post-ready wire events = 1 (ready status) + 300 * 3 = 901 wire events
+      const rows: Array<typeof hostEvents.$inferInsert> = [
+        {
+          id: 'ev_lt_preready',
+          hostId: liveHostId,
+          seq: 900_001,
+          sessionId: 'ses_lt_1',
+          taskId: 't_large_tail_4500',
+          eventType: 'message',
+          payloadJson: { role: 'assistant', text: 'stale pre-ready replay' },
+          createdAt: new Date(baseMs),
+        },
+        {
+          id: 'ev_lt_ready',
+          hostId: liveHostId,
+          seq: 900_002,
+          sessionId: 'ses_lt_1',
+          taskId: 't_large_tail_4500',
+          eventType: 'status',
+          payloadJson: { status: 'ready', harness: 'antigravity' },
+          createdAt: new Date(baseMs + 100),
+        },
+      ];
+
+      let seqCursor = 900_003;
+      let tsCursor = baseMs + 1000;
+      for (let turn = 1; turn <= 300; turn++) {
+        rows.push({
+          id: `ev_lt_t${turn}_u`,
+          hostId: liveHostId,
+          seq: seqCursor++,
+          sessionId: 'ses_lt_1',
+          taskId: 't_large_tail_4500',
+          eventType: 'message',
+          payloadJson: { role: 'user', text: `Turn ${turn} prompt` },
+          createdAt: new Date((tsCursor += 10)),
+        });
+        for (let c = 1; c <= 13; c++) {
+          rows.push({
+            id: `ev_lt_t${turn}_a${c}`,
+            hostId: liveHostId,
+            seq: seqCursor++,
+            sessionId: 'ses_lt_1',
+            taskId: 't_large_tail_4500',
+            eventType: 'message',
+            payloadJson: { role: 'assistant', text: `chunk-${c} `, delta: true },
+            createdAt: new Date((tsCursor += 10)),
+          });
+        }
+        rows.push({
+          id: `ev_lt_t${turn}_tool`,
+          hostId: liveHostId,
+          seq: seqCursor++,
+          sessionId: 'ses_lt_1',
+          taskId: 't_large_tail_4500',
+          eventType: 'tool_call',
+          payloadJson: { toolName: 'read_file', callId: `call_${turn}` },
+          createdAt: new Date((tsCursor += 10)),
+        });
+      }
+
+      // Batch insert in chunks of 500 for fast PGlite execution
+      for (let i = 0; i < rows.length; i += 500) {
+        await server.dbHandle.db.insert(hostEvents).values(rows.slice(i, i + 500));
+      }
+
+      // Compare bounded eventsLimit=20 response against full eventsLimit=0 ground truth
+      const fullRes = await apiJson<{
+        events: Array<{ id: string; eventType: string; payload: { text?: string } }>;
+      }>('/api/tasks/t_large_tail_4500?eventsLimit=0');
+      expect(fullRes.status).toBe(200);
+      expect(fullRes.data.events.some((e) => e.id === 'ev_lt_preready')).toBe(false);
+      const expectedLast20 = fullRes.data.events.slice(-20);
+      const expectedPrev20 = fullRes.data.events.slice(-40, -20);
+
+      const boundedRes = await apiJson<{
+        events: Array<{ id: string; eventType: string; payload: { text?: string } }>;
+        eventsPagination: { hasMore: boolean; nextCursor: string | null; totalEvents: number };
+      }>('/api/tasks/t_large_tail_4500?eventsLimit=20');
+      expect(boundedRes.status).toBe(200);
+      expect(boundedRes.data.events).toHaveLength(20);
+      expect(boundedRes.data.events.map((e) => e.id)).toEqual(expectedLast20.map((e) => e.id));
+      expect(boundedRes.data.eventsPagination.hasMore).toBe(true);
+      expect(boundedRes.data.eventsPagination.nextCursor).toBe(`ev:${expectedLast20[0]!.id}`);
+
+      // Continue backward via /history using bounded nextCursor -> zero duplicate or missing events
+      const histPage = await apiJson<{
+        kind: 'events';
+        events: Array<{ id: string }>;
+        hasMore: boolean;
+        nextCursor: string | null;
+      }>(
+        `/api/tasks/t_large_tail_4500/history?before=${encodeURIComponent(boundedRes.data.eventsPagination.nextCursor!)}&limit=20`,
+      );
+      expect(histPage.status).toBe(200);
+      expect(histPage.data.kind).toBe('events');
+      expect(histPage.data.events.map((e) => e.id)).toEqual(expectedPrev20.map((e) => e.id));
+      expect(histPage.data.hasMore).toBe(true);
+    });
   });
 });

@@ -349,54 +349,77 @@ export class ModelChannelService {
   }
 
   async resolveDroidCatalogModels(): Promise<ChannelModelDef[]> {
+    const merged: ChannelModelDef[] = [];
+    const seen = new Set<string>();
+    const appendEntries = (entries: ChannelModelDef[]) => {
+      for (const entry of entries) {
+        const id = (entry?.id ?? '').trim();
+        if (!id || id.toLowerCase().startsWith('custom:')) continue;
+        const key = id.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(entry);
+      }
+    };
+
     try {
       const rows = await this.db
         .select({ modelsJson: modelCatalogs.modelsJson, updatedAt: modelCatalogs.updatedAt })
         .from(modelCatalogs)
         .where(eq(modelCatalogs.harness, 'droid'))
         .orderBy(desc(modelCatalogs.updatedAt))
-        .limit(5);
-      for (const row of rows) {
-        if (!Array.isArray(row.modelsJson) || row.modelsJson.length === 0) continue;
-        const mapped: ChannelModelDef[] = [];
-        for (const entry of row.modelsJson) {
-          if (!entry || typeof entry !== 'object') continue;
-          const obj = entry as Record<string, unknown>;
-          const id = typeof obj.id === 'string' ? obj.id.trim() : '';
-          if (!id || id.toLowerCase().startsWith('custom:')) continue;
-          const displayName =
-            typeof obj.displayName === 'string' && obj.displayName.trim()
-              ? obj.displayName.trim()
-              : id;
-          const efforts = Array.isArray(obj.efforts)
-            ? obj.efforts.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
-            : undefined;
-          const defaultEffort =
-            typeof obj.defaultEffort === 'string' && obj.defaultEffort.trim()
-              ? obj.defaultEffort.trim()
+        .limit(20);
+      const parsedRows = rows
+        .map((row) => {
+          const items: ChannelModelDef[] = [];
+          if (!Array.isArray(row.modelsJson)) return { items, updatedAt: row.updatedAt };
+          for (const entry of row.modelsJson) {
+            if (!entry || typeof entry !== 'object') continue;
+            const obj = entry as Record<string, unknown>;
+            const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+            if (!id || id.toLowerCase().startsWith('custom:')) continue;
+            const displayName =
+              typeof obj.displayName === 'string' && obj.displayName.trim()
+                ? obj.displayName.trim()
+                : id;
+            const efforts = Array.isArray(obj.efforts)
+              ? obj.efforts.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
               : undefined;
-          mapped.push({
-            id,
-            displayName,
-            ...(efforts && efforts.length > 0 ? { efforts } : {}),
-            ...(defaultEffort ? { defaultEffort } : {}),
-            supportsImageInput:
-              typeof obj.supportsImageInput === 'boolean' ? obj.supportsImageInput : true,
-            isDefault: Boolean(obj.isDefault),
-          });
-        }
-        if (mapped.length > 0) {
-          return normalizeChannelModels(mapped, 'droid', 'factory_subscription');
-        }
+            const defaultEffort =
+              typeof obj.defaultEffort === 'string' && obj.defaultEffort.trim()
+                ? obj.defaultEffort.trim()
+                : undefined;
+            items.push({
+              id,
+              displayName,
+              ...(efforts && efforts.length > 0 ? { efforts } : {}),
+              ...(defaultEffort ? { defaultEffort } : {}),
+              supportsImageInput:
+                typeof obj.supportsImageInput === 'boolean' ? obj.supportsImageInput : true,
+              isDefault: Boolean(obj.isDefault),
+            });
+          }
+          return { items, updatedAt: row.updatedAt };
+        })
+        .filter((r) => r.items.length > 0)
+        // Prefer the host with the richest live catalog first (e.g. authenticated 77-model Droid
+        // ahead of 54-model local fallback), then union every distinct model ID across all hosts.
+        .sort((a, b) => {
+          if (b.items.length !== a.items.length) return b.items.length - a.items.length;
+          const aTs = a.updatedAt instanceof Date ? a.updatedAt.getTime() : Date.parse(String(a.updatedAt)) || 0;
+          const bTs = b.updatedAt instanceof Date ? b.updatedAt.getTime() : Date.parse(String(b.updatedAt)) || 0;
+          return bTs - aTs;
+        });
+
+      for (const parsed of parsedRows) {
+        appendEntries(parsed.items);
       }
     } catch {
-      // Fallback below
+      // Fall through to fallback list below
     }
-    return normalizeChannelModels(
-      FALLBACK_FACTORY_DROID_MODELS.map((m) => ({ ...m })),
-      'droid',
-      'factory_subscription',
-    );
+
+    appendEntries(FALLBACK_FACTORY_DROID_MODELS.map((m) => ({ ...m })));
+    return normalizeChannelModels(merged, 'droid', 'factory_subscription', true);
   }
 
   private async upsertFactorySubscriptionQuotaForHosts(
@@ -563,16 +586,31 @@ export class ModelChannelService {
     const { apiKey, customHeaders } = this.decryptCredentials(row);
     const models = Array.isArray(row.modelsJson) ? row.modelsJson : [];
     const defaultEntry = models.find((m) => m.isDefault) ?? models[0];
-    const effectiveModel =
-      selectedModel?.trim() ||
-      row.slotMappingJson?.defaultModel?.trim() ||
-      defaultEntry?.id?.trim() ||
-      'default';
-
     const configuredWire: ChannelWireProtocol = (CHANNEL_WIRE_PROTOCOLS as readonly string[]).includes(row.wireProtocol)
       ? (row.wireProtocol as ChannelWireProtocol)
       : 'auto';
     const isFactorySub = configuredWire === 'factory_subscription';
+    let effectiveModel =
+      selectedModel?.trim() ||
+      row.slotMappingJson?.defaultModel?.trim() ||
+      defaultEntry?.id?.trim() ||
+      'default';
+    if (isFactorySub && effectiveModel && effectiveModel !== 'default') {
+      // Preserve exact requested model ID (including dated snapshots like `deepseek-v4.1-flash-1214`
+      // and `-1017`). Only normalize exact case-insensitive matches; Go Host handles runtime fallback
+      // only if a local older `droid` binary explicitly rejects the dated snapshot ID.
+      const lowerTarget = effectiveModel.toLowerCase();
+      const exactSaved = models.find((m) => m.id.trim().toLowerCase() === lowerTarget);
+      if (exactSaved?.id) {
+        effectiveModel = exactSaved.id.trim();
+      } else {
+        const liveDroidModels = await this.resolveDroidCatalogModels().catch(() => []);
+        const exactLive = liveDroidModels.find((m) => m.id.trim().toLowerCase() === lowerTarget);
+        if (exactLive?.id) {
+          effectiveModel = exactLive.id.trim();
+        }
+      }
+    }
     const effectiveHarness = isFactorySub
       ? 'droid'
       : targetHarness && SUPPORTED_CARRIER_HARNESSES.has(targetHarness)
@@ -744,6 +782,9 @@ export class ModelChannelService {
       this.db.select().from(quotaStates),
     ]);
 
+    const hasFactorySub = rows.some((r) => r.wireProtocol === 'factory_subscription');
+    const liveDroidModels = hasFactorySub ? await this.resolveDroidCatalogModels() : [];
+
     const sessionsByCh = new Map<string, Array<typeof sessions.$inferSelect>>();
     for (const s of allSessions) {
       if (!s.channelId) continue;
@@ -761,9 +802,16 @@ export class ModelChannelService {
       quotasByCh.set(cid, arr);
     }
 
-    return rows.map((r) =>
-      this.formatPublicItem(r, sessionsByCh.get(r.id) ?? [], quotasByCh.get(r.id) ?? []),
-    );
+    return rows.map((r) => {
+      const item = this.formatPublicItem(r, sessionsByCh.get(r.id) ?? [], quotasByCh.get(r.id) ?? []);
+      if (r.wireProtocol === 'factory_subscription' && liveDroidModels.length > 0) {
+        return {
+          ...item,
+          models: mergeFactorySubscriptionModels(item.models, liveDroidModels),
+        };
+      }
+      return item;
+    });
   }
 
   private async ensureUniqueSlug(desired: string, excludeId?: string): Promise<string> {
@@ -1093,15 +1141,74 @@ export class ModelChannelService {
     const customHeaders =
       input.customHeaders !== undefined ? input.customHeaders : storedCreds.customHeaders;
 
-    // Factory Droid Official Subscription Accounts probe directly from Cloud against api.factory.ai
-    // so fk-... key validation, official model sync, and live Standard + Droid Core dual-pool quotas
-    // work immediately regardless of cc-host version.
+    // Factory Droid Official Subscription Accounts probe billing directly from Cloud against
+    // api.factory.ai, and also attempt live `droid.list_models` discovery via an online host
+    // with the channel's `FACTORY_API_KEY` injected, unioning host-discovered + cross-host
+    // Droid catalogs + saved channel models so no entitled model is ever dropped.
     if (wireProtocol === 'factory_subscription') {
       const startMs = Date.now();
       const targetBase = normalizeFactoryApiBaseUrl(baseUrl || DEFAULT_FACTORY_API_BASE_URL);
       const billing = await fetchFactoryBillingLimits(targetBase, apiKey);
-      const droidModels = billing.ok ? await this.resolveDroidCatalogModels() : [];
-      const discoveredModels: ModelCatalogEntry[] = droidModels.map((m) => ({
+
+      let hostDiscovered: ChannelModelDef[] = [];
+      let executedVia = 'cloud';
+      if (billing.ok && apiKey && input.preferredHostId !== 'cloud') {
+        let probeHostId: string | null = null;
+        if (
+          input.preferredHostId &&
+          this.hub.isHostOnline(input.preferredHostId) &&
+          this.hub.hasHostCapability(input.preferredHostId, 'channels.probe')
+        ) {
+          probeHostId = input.preferredHostId;
+        } else {
+          const allHosts = await this.db.select().from(hosts);
+          const hit = allHosts.find(
+            (h) =>
+              !h.revokedAt &&
+              this.hub.isHostOnline(h.id) &&
+              this.hub.hasHostCapability(h.id, 'channels.probe'),
+          );
+          if (hit) probeHostId = hit.id;
+        }
+        if (probeHostId) {
+          const hostRes = await this.hub
+            .requestHost<ChannelProbeReportPayload>(
+              probeHostId,
+              createWSFrame<ChannelProbeCommand>('channel.probe', {
+                wireProtocol: 'factory_subscription',
+                authMode: 'bearer',
+                baseUrl: targetBase,
+                apiKey,
+              }),
+              15_000,
+            )
+            .catch(() => null);
+          if (hostRes && Array.isArray(hostRes.discoveredModels) && hostRes.discoveredModels.length > 0) {
+            executedVia = `host:${probeHostId}`;
+            hostDiscovered = hostRes.discoveredModels.map((m) => ({
+              id: m.id,
+              displayName: m.displayName || m.id,
+              ...(Array.isArray(m.efforts) && m.efforts.length > 0 ? { efforts: m.efforts } : {}),
+              ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+              supportsImageInput: m.supportsImageInput ?? true,
+              isDefault: Boolean(m.isDefault),
+            }));
+          }
+        }
+      }
+
+      const catalogDroidModels = billing.ok ? await this.resolveDroidCatalogModels() : [];
+      const savedExistingModels = Array.isArray(existing?.modelsJson) ? existing.modelsJson : [];
+      const mergedLiveDroid = normalizeChannelModels(
+        [...hostDiscovered, ...catalogDroidModels],
+        'droid',
+        'factory_subscription',
+        true,
+      );
+      const mergedChannelModels = billing.ok
+        ? mergeFactorySubscriptionModels(savedExistingModels, mergedLiveDroid).slice(0, 200)
+        : [];
+      const discoveredModels: ModelCatalogEntry[] = mergedChannelModels.map((m) => ({
         id: m.id,
         displayName: m.displayName || m.id,
         provider: 'factory',
@@ -1127,20 +1234,29 @@ export class ModelChannelService {
       };
 
       if (existing) {
+        const updatePayload: Record<string, unknown> = {
+          lastProbedAt: new Date(),
+          lastProbeOk: report.ok,
+          lastProbeError: report.error ?? null,
+          updatedAt: new Date(),
+        };
+        if (billing.ok && mergedChannelModels.length > 0) {
+          updatePayload.modelsJson = mergedChannelModels;
+        }
         await this.db
           .update(modelChannels)
-          .set({
-            lastProbedAt: new Date(),
-            lastProbeOk: report.ok,
-            lastProbeError: report.error ?? null,
-            updatedAt: new Date(),
-          })
+          .set(updatePayload)
           .where(eq(modelChannels.id, existing.id));
         if (billing.ok && billing.summary) {
           await this.upsertFactorySubscriptionQuotaForHosts(existing, billing.summary);
         }
+        if (billing.ok && mergedChannelModels.length > 0) {
+          this.hub.broadcastToClients(
+            createWSFrame('channels.updated', { channelId: existing.id, action: 'probed' }),
+          );
+        }
       }
-      return { ...report, executedVia: 'cloud' };
+      return { ...report, executedVia };
     }
 
     let targetHostId: string | null = null;
@@ -1269,15 +1385,48 @@ export class ModelChannelService {
     };
 
     if (existing) {
+      const updatePayload: Record<string, unknown> = {
+        lastProbedAt: new Date(),
+        lastProbeOk: normalizedReport.ok,
+        lastProbeError: normalizedReport.error ?? null,
+        updatedAt: new Date(),
+      };
+      let modelsPersisted = false;
+      if (normalizedReport.ok && normalizedReport.discoveredModels.length > 0) {
+        const existingModels = Array.isArray(existing.modelsJson) ? existing.modelsJson : [];
+        const existingIds = new Set(existingModels.map((m) => m.id.trim().toLowerCase()));
+        const additions: ChannelModelDef[] = [];
+        for (const dm of normalizedReport.discoveredModels) {
+          const id = (dm?.id ?? '').trim();
+          if (!id || existingIds.has(id.toLowerCase())) continue;
+          existingIds.add(id.toLowerCase());
+          additions.push({
+            id,
+            displayName: dm.displayName?.trim() || id,
+            ...(Array.isArray(dm.efforts) && dm.efforts.length > 0 ? { efforts: dm.efforts } : {}),
+            ...(dm.defaultEffort ? { defaultEffort: dm.defaultEffort } : {}),
+            supportsImageInput: dm.supportsImageInput ?? true,
+            isDefault: existingModels.length === 0 && additions.length === 0,
+          });
+        }
+        if (additions.length > 0) {
+          updatePayload.modelsJson = normalizeChannelModels(
+            [...existingModels, ...additions].slice(0, 200),
+            carrierHarness as CarrierHarnessKind,
+            wireProtocol,
+          );
+          modelsPersisted = true;
+        }
+      }
       await this.db
         .update(modelChannels)
-        .set({
-          lastProbedAt: new Date(),
-          lastProbeOk: normalizedReport.ok,
-          lastProbeError: normalizedReport.error ?? null,
-          updatedAt: new Date(),
-        })
+        .set(updatePayload)
         .where(eq(modelChannels.id, existing.id));
+      if (modelsPersisted) {
+        this.hub.broadcastToClients(
+          createWSFrame('channels.updated', { channelId: existing.id, action: 'probed' }),
+        );
+      }
     }
 
     return { ...normalizedReport, executedVia };
@@ -1527,14 +1676,109 @@ export function inferChannelModelEffortLadder(
   return { efforts: ['low', 'medium', 'high'], defaultEffort: 'high' };
 }
 
+function mergeFactorySubscriptionModels(
+  savedModels: ChannelModelDef[],
+  liveDroidModels: ChannelModelDef[],
+): ChannelModelDef[] {
+  const stripDate = (id: string) => id.trim().toLowerCase().replace(/-(?:20\d{6}|\d{4})$/, '');
+  const savedDefaultId = savedModels.find((m) => m.isDefault)?.id?.trim().toLowerCase() ?? '';
+  const savedDefaultBase = savedDefaultId ? stripDate(savedDefaultId) : '';
+
+  const liveById = new Map<string, ChannelModelDef>();
+  for (const lm of liveDroidModels) {
+    const id = (lm?.id ?? '').trim();
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (!liveById.has(key)) liveById.set(key, lm);
+  }
+
+  const out: ChannelModelDef[] = [];
+  const seen = new Set<string>();
+
+  // 1. Preserve every explicitly saved channel model (e.g. deepseek-v4.1-flash-1017), enriching
+  // its effort ladder from authoritative live RPC metadata when the saved entry used generic 3-tier efforts.
+  for (const sm of savedModels) {
+    const id = (sm?.id ?? '').trim();
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const liveHit = liveById.get(key);
+    const liveHasAuthEfforts =
+      Boolean(liveHit?.efforts && liveHit.efforts.length > 0) &&
+      !isLegacyGenericThreeTierEfforts(liveHit?.efforts);
+    const savedHasCustomEfforts =
+      Boolean(sm.efforts && sm.efforts.length > 0) && !isLegacyGenericThreeTierEfforts(sm.efforts);
+    const inferred = inferChannelModelEffortLadder(id, 'droid', 'factory_subscription');
+    const efforts = liveHasAuthEfforts
+      ? [...liveHit!.efforts!]
+      : savedHasCustomEfforts
+        ? [...sm.efforts!]
+        : inferred.efforts;
+    const prefDefaultEff =
+      (liveHasAuthEfforts ? liveHit?.defaultEffort : undefined) || sm.defaultEffort || inferred.defaultEffort;
+    const defaultEffort = efforts.includes(prefDefaultEff) ? prefDefaultEff : inferred.defaultEffort;
+
+    const savedDisp = sm.displayName?.trim() || '';
+    const liveDisp = liveHit?.displayName?.trim() || '';
+    const displayName =
+      savedDisp && (savedDisp.includes('Droid Core') || !liveDisp || liveDisp.toLowerCase() === key)
+        ? savedDisp
+        : liveDisp || savedDisp || id;
+
+    out.push({
+      ...sm,
+      id,
+      displayName,
+      efforts,
+      defaultEffort,
+      supportsImageInput: liveHit?.supportsImageInput ?? sm.supportsImageInput ?? true,
+      isDefault: false,
+    });
+  }
+
+  // 2. Append every additional live Droid catalog model across hosts & fallback baselines.
+  for (const lm of liveDroidModels) {
+    const id = (lm?.id ?? '').trim();
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      ...lm,
+      id,
+      displayName: lm.displayName?.trim() || id,
+      isDefault: false,
+    });
+  }
+
+  // 3. Exact-ID default priority first, then date-stripped fallback, then first live/saved entry.
+  if (out.length > 0) {
+    let defaultHit = savedDefaultId
+      ? out.find((m) => m.id.toLowerCase() === savedDefaultId)
+      : undefined;
+    if (!defaultHit && savedDefaultBase) {
+      defaultHit = out.find((m) => stripDate(m.id) === savedDefaultBase);
+    }
+    if (!defaultHit) {
+      const liveDefId = liveDroidModels.find((m) => m.isDefault)?.id?.toLowerCase();
+      defaultHit = (liveDefId ? out.find((m) => m.id.toLowerCase() === liveDefId) : undefined) ?? out[0];
+    }
+    if (defaultHit) defaultHit.isDefault = true;
+  }
+
+  return out;
+}
+
 function normalizeChannelModels(
   raw: ChannelModelDef[],
   carrierHarness?: CarrierHarnessKind,
   wireProtocol?: ChannelWireProtocol,
+  preserveAuthoritativeEfforts = false,
 ): ChannelModelDef[] {
   const seen = new Set<string>();
   const out: ChannelModelDef[] = [];
-  const isFactorySub = wireProtocol === 'factory_subscription';
   for (const item of raw) {
     const id = (item?.id ?? '').trim();
     if (!id) continue;
@@ -1546,7 +1790,8 @@ function normalizeChannelModels(
       : [];
     const inferred = inferChannelModelEffortLadder(id, carrierHarness, wireProtocol);
     const efforts =
-      providedEfforts.length > 0 && (isFactorySub || !isLegacyGenericThreeTierEfforts(providedEfforts))
+      providedEfforts.length > 0 &&
+      (preserveAuthoritativeEfforts || !isLegacyGenericThreeTierEfforts(providedEfforts))
         ? providedEfforts
         : inferred.efforts;
     const rawDefault = item.defaultEffort?.trim() || '';

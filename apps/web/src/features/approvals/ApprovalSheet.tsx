@@ -211,6 +211,8 @@ export function ApprovalCard({
 
   const showKeycaps = enableKeyboardShortcuts && isFinePointerDevice();
   const cmdOrFile = approval.commandText || approval.filePath;
+  const isOptimizationMergeReview =
+    approval.category === 'optimization_review' || approval.category === 'acceptance_disposal';
 
   return (
     <article
@@ -239,7 +241,17 @@ export function ApprovalCard({
           )}
         </div>
         <Badge tone={approval.status === 'pending' ? 'amber' : approval.status === 'allowed' ? 'green' : 'red'}>
-          {approval.status === 'pending' ? '待审批' : approval.status === 'allowed' ? '已允许' : '已拒绝'}
+          {approval.status === 'pending'
+            ? isOptimizationMergeReview
+              ? '待确认合入'
+              : '待审批'
+            : approval.status === 'allowed'
+              ? isOptimizationMergeReview
+                ? '已批准合入'
+                : '已允许'
+              : isOptimizationMergeReview
+                ? '已驳回丢弃'
+                : '已拒绝'}
         </Badge>
       </div>
 
@@ -334,11 +346,11 @@ export function ApprovalCard({
                 variant="danger"
                 size="sm"
                 loading={activeDecision === 'deny'}
-                loadingLabel="拒绝中…"
+                loadingLabel={isOptimizationMergeReview ? '驳回中…' : '拒绝中…'}
                 disabled={busy}
                 onClick={() => void act('deny')}
               >
-                拒绝
+                {isOptimizationMergeReview ? '驳回丢弃' : '拒绝'}
               </Button>
               <Button
                 type="button"
@@ -355,7 +367,7 @@ export function ApprovalCard({
                   }
                 }}
               >
-                {showNote ? '收起说明' : '附说明拒绝'}
+                {showNote ? '收起说明' : isOptimizationMergeReview ? '附说明驳回' : '附说明拒绝'}
                 {showKeycaps && !showNote && <span className="v3-kbd">E</span>}
               </Button>
             </div>
@@ -364,11 +376,11 @@ export function ApprovalCard({
               variant="primary"
               size="sm"
               loading={activeDecision === 'allow_once'}
-              loadingLabel="允许中…"
+              loadingLabel={isOptimizationMergeReview ? '合入中…' : '允许中…'}
               disabled={busy}
               onClick={() => void act('allow_once')}
             >
-              允许本次
+              {isOptimizationMergeReview ? '批准合入' : '允许本次'}
               {showKeycaps && <span className="v3-kbd">{formatShortcutForOs('⌘⏎')}</span>}
             </Button>
           </div>
@@ -378,16 +390,18 @@ export function ApprovalCard({
                 <input
                   ref={noteInputRef}
                   className="cc-input"
-                  aria-label="拒绝原因"
+                  aria-label={isOptimizationMergeReview ? '驳回原因' : '拒绝原因'}
                   value={note}
                   onChange={(e) => {
                     setNote(e.target.value);
                     if (emptyNoteHint && e.target.value.trim()) setEmptyNoteHint(false);
                   }}
                   placeholder={
-                    isFinePointerDevice()
-                      ? `输入拒绝原因，将作为指令反馈给 Agent（${formatShortcutForOs('⌘⏎')} 发送）…`
-                      : '输入拒绝原因，点击右侧按钮发送…'
+                    isOptimizationMergeReview
+                      ? '输入驳回原因（将记录到黑名单并反哺自进化记忆）…'
+                      : isFinePointerDevice()
+                        ? `输入拒绝原因，将作为指令反馈给 Agent（${formatShortcutForOs('⌘⏎')} 发送）…`
+                        : '输入拒绝原因，点击右侧按钮发送…'
                   }
                   enterKeyHint="send"
                   onKeyDown={(e) => {
@@ -411,11 +425,15 @@ export function ApprovalCard({
                   disabled={busy || !note.trim()}
                   onClick={() => void act('deny_with_note')}
                 >
-                  发送拒绝
+                  {isOptimizationMergeReview ? '发送驳回' : '发送拒绝'}
                 </Button>
               </div>
               {emptyNoteHint && (
-                <FieldHint tone="warn">请先填写拒绝原因，或直接点击「拒绝」</FieldHint>
+                <FieldHint tone="warn">
+                  {isOptimizationMergeReview
+                    ? '请先填写驳回原因，或直接点击「驳回丢弃」'
+                    : '请先填写拒绝原因，或直接点击「拒绝」'}
+                </FieldHint>
               )}
             </>
           )}
@@ -499,7 +517,12 @@ export function ApprovalSheet({
       >
         <div className="v3-approval-sheet-head">
           <strong style={{ color: 'var(--ink)', fontSize: 14.5 }}>
-            {approval.category === 'user_question' ? '回答 Agent 提问' : '确认高危操作'}
+            {approval.category === 'user_question'
+              ? '回答 Agent 提问'
+              : approval.category === 'optimization_review' ||
+                  approval.category === 'acceptance_disposal'
+                ? '确认自优化合入提案'
+                : '确认高危操作'}
           </strong>
           <button
             type="button"

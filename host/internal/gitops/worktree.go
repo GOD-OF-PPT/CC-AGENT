@@ -85,9 +85,22 @@ func DetectDefaultBranch(repoPath string) (string, error) {
 	return branch, nil
 }
 
-// EnsureAgentsExclude guarantees `.agents/task/` is listed in git's local
-// info/exclude so task handoff/attachment files never pollute git status (FR-GIT-02).
-func EnsureAgentsExclude(repoOrWorktree string) error {
+// EnsureGitExcludes guarantees every pattern in rules is listed in git's local
+// info/exclude (idempotently, without touching tracked .gitignore).
+func EnsureGitExcludes(repoOrWorktree string, rules []string) error {
+	cleanRules := make([]string, 0, len(rules))
+	seenNew := make(map[string]bool, len(rules))
+	for _, r := range rules {
+		t := strings.TrimSpace(r)
+		if t == "" || seenNew[t] {
+			continue
+		}
+		seenNew[t] = true
+		cleanRules = append(cleanRules, t)
+	}
+	if len(cleanRules) == 0 {
+		return nil
+	}
 	commonDir, err := runGit(repoOrWorktree, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return err
@@ -100,20 +113,56 @@ func EnsureAgentsExclude(repoOrWorktree string) error {
 		return err
 	}
 	existing, _ := os.ReadFile(excludePath)
-	const rule = ".agents/task/"
+	present := make(map[string]bool)
 	for _, line := range strings.Split(string(existing), "\n") {
-		if strings.TrimSpace(line) == rule {
-			return nil
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			present[trimmed] = true
 		}
+	}
+	var missing []string
+	for _, r := range cleanRules {
+		if !present[r] {
+			missing = append(missing, r)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
 	}
 	var buf bytes.Buffer
 	buf.Write(existing)
 	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
 		buf.WriteByte('\n')
 	}
-	buf.WriteString("# CC-AGENT local task scratch/handoff (FR-GIT-02)\n")
-	buf.WriteString(rule + "\n")
+	if !present[".agents/task/"] && len(missing) == 1 && missing[0] == ".agents/task/" {
+		buf.WriteString("# CC-AGENT local task scratch/handoff (FR-GIT-02)\n")
+	} else {
+		buf.WriteString("# CC-AGENT local worktree excludes\n")
+	}
+	for _, r := range missing {
+		buf.WriteString(r + "\n")
+	}
 	return os.WriteFile(excludePath, buf.Bytes(), 0o644)
+}
+
+// sharedDirExcludeRules converts relative directory paths (e.g. "node_modules",
+// "apps/cloud/node_modules") into anchored git exclude patterns WITHOUT trailing
+// slashes so git ignores both real directories AND symlinks (mode 120000).
+func sharedDirExcludeRules(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		clean := strings.Trim(filepath.ToSlash(strings.TrimSpace(p)), "/")
+		if clean == "" || clean == "." {
+			continue
+		}
+		out = append(out, "/"+clean)
+	}
+	return out
+}
+
+// EnsureAgentsExclude guarantees `.agents/task/` is listed in git's local
+// info/exclude so task handoff/attachment files never pollute git status (FR-GIT-02).
+func EnsureAgentsExclude(repoOrWorktree string) error {
+	return EnsureGitExcludes(repoOrWorktree, []string{".agents/task/"})
 }
 
 // CreateWorktree creates an isolated git worktree on branch `agent/<taskId>` or
@@ -242,6 +291,13 @@ func CreateWorktreeWithOptions(
 			if linkErr != nil {
 				return nil, linkErr
 			}
+			if len(linked) > 0 {
+				linkedPaths := make([]string, 0, len(linked))
+				for rel := range linked {
+					linkedPaths = append(linkedPaths, rel)
+				}
+				_ = EnsureGitExcludes(wtPath, sharedDirExcludeRules(linkedPaths))
+			}
 			if _, _, copyErr := materializeIncludePatterns(
 				absRepo,
 				wtPath,
@@ -356,6 +412,10 @@ var defaultSafeVerifyPrefixes = []string{
 	"pnpm run test",
 	"pnpm typecheck",
 	"pnpm run typecheck",
+	"pnpm protocol:check",
+	"pnpm run protocol:check",
+	"pnpm check",
+	"pnpm run check",
 	"pnpm lint",
 	"pnpm run lint",
 	"pnpm build",
@@ -364,12 +424,14 @@ var defaultSafeVerifyPrefixes = []string{
 	"npm test",
 	"npm run test",
 	"npm run typecheck",
+	"npm run check",
 	"npm run lint",
 	"npm run build",
 	"npx tsc",
 	"npx vitest",
 	"yarn test",
 	"yarn typecheck",
+	"yarn check",
 	"yarn lint",
 	"yarn build",
 	"go test",
@@ -439,6 +501,19 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 	}
 
 	commitIfDirty := func() (string, error) {
+		if !isMainDir {
+			if cfg, cerr := LoadWorktreeConfig(absRepo); cerr == nil && cfg != nil && len(cfg.SharedDirectories) > 0 {
+				excludeDirs := append([]string{}, cfg.SharedDirectories...)
+				for _, sd := range cfg.SharedDirectories {
+					if strings.Trim(filepath.ToSlash(strings.TrimSpace(sd)), "/") == "node_modules" {
+						for _, pkgRel := range discoverPnpmWorkspacePackages(absRepo) {
+							excludeDirs = append(excludeDirs, pkgRel+"/node_modules")
+						}
+					}
+				}
+				_ = EnsureGitExcludes(absWT, sharedDirExcludeRules(excludeDirs))
+			}
+		}
 		status, err := runGit(absWT, "status", "--porcelain")
 		if err != nil {
 			return "", err
@@ -569,6 +644,7 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 				}
 			}
 			if _, err := runGit(absRepo, "-c", "user.name=CC-AGENT", "-c", "user.email=cc-agent@local", "merge", "--no-ff", opts.BranchName, "-m", "Merge "+opts.BranchName); err != nil {
+				_, _ = runGit(absRepo, "merge", "--abort")
 				return nil, err
 			}
 			_, _ = runGit(absRepo, "worktree", "remove", "--force", absWT)

@@ -778,7 +778,7 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
         seq: 10 + i,
         sessionId: 'ses_1',
         eventType: 'reasoning',
-        payloadJson: { text: `t${i} ` },
+        payloadJson: { text: `t${i} `, delta: true },
         createdAt: new Date(baseTs + 100 + i * 10),
       })),
       {

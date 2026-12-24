@@ -134,3 +134,124 @@ rl.on('line', (line) => {
 	}
 	_ = ses3.Close()
 }
+
+func TestStartSessionResolvesAntigravityAvailableModelsAndSetModelSuffixFallback(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "rpc.log")
+	scriptPath := filepath.Join(dir, "mock-agy-legacy-acp.mjs")
+	script := `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const mode = process.env.MOCK_AGY_MODE || 'available_models';
+const logPath = process.env.MOCK_ACP_LOG;
+const accepted = new Set(['gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-5-nova-xhigh']);
+const rl = readline.createInterface({ input: process.stdin });
+
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let msg;
+  try { msg = JSON.parse(trimmed); } catch { return; }
+  if (logPath) {
+    fs.appendFileSync(logPath, JSON.stringify({ method: msg.method, params: msg.params }) + '\n');
+  }
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\n');
+  } else if (msg.method === 'session/new') {
+    const result = mode === 'available_models'
+      ? {
+          sessionId: 'agy_legacy_1',
+          models: {
+            currentModelId: 'gemini-4-neon-high',
+            availableModels: [
+              { modelId: 'gemini-4-neon-high', name: 'Gemini Neon (High)' },
+              { modelId: 'gemini-4-neon-xhigh', name: 'Gemini Neon (XHigh)' },
+            ],
+          },
+        }
+      : { sessionId: 'agy_legacy_1' };
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\n');
+  } else if (msg.method === 'session/load') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n');
+  } else if (msg.method === 'session/set_model') {
+    const mid = msg.params?.modelId || '';
+    if (accepted.has(mid)) {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n');
+    } else {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Unknown model ID: ' + mid } }) + '\n');
+    }
+  }
+});
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Legacy session/new returning models.availableModels (no configOptions) matches bare gemini-4-neon + xhigh -> gemini-4-neon-xhigh on first call
+	ses1, err := StartSession(ctx, Config{
+		Harness:          protocol.HarnessKindAntigravity,
+		Binary:           nodeBin,
+		Args:             []string{scriptPath},
+		Model:            "gemini-4-neon",
+		UseConfigOptions: true,
+		InitTimeout:      5 * time.Second,
+		Env:              rpc.EnvOverrides{Set: map[string]string{"MOCK_AGY_MODE": "available_models", "MOCK_ACP_LOG": logPath}},
+	}, adapters.StartParams{
+		SessionID:    "ses_agy_av",
+		TaskID:       "t_agy_av",
+		WorktreePath: dir,
+		Model:        "gemini-4-neon",
+		Effort:       "xhigh",
+	}, adapters.SessionCallbacks{})
+	if err != nil {
+		t.Fatalf("expected availableModels resolution to succeed, got: %v", err)
+	}
+	_ = ses1.Close()
+
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawLog), `"modelId":"gemini-4-neon-xhigh"`) {
+		t.Fatalf("expected session/set_model with gemini-4-neon-xhigh, got:\n%s", string(rawLog))
+	}
+
+	// 2. session/load returning empty {} recovers from -32602 Unknown model ID for bare future model by retrying effort-suffixed ID
+	ses2, err := StartSession(ctx, Config{
+		Harness:          protocol.HarnessKindAntigravity,
+		Binary:           nodeBin,
+		Args:             []string{scriptPath},
+		Model:            "gemini-5-nova",
+		UseConfigOptions: true,
+		InitTimeout:      5 * time.Second,
+		Env:              rpc.EnvOverrides{Set: map[string]string{"MOCK_AGY_MODE": "empty", "MOCK_ACP_LOG": logPath}},
+	}, adapters.StartParams{
+		SessionID:      "ses_agy_load",
+		TaskID:         "t_agy_load",
+		WorktreePath:   dir,
+		ResumeThreadID: "agy_prev_thread",
+		Model:          "gemini-5-nova",
+		Effort:         "xhigh",
+	}, adapters.SessionCallbacks{})
+	if err != nil {
+		t.Fatalf("expected session/load effort-suffix fallback to succeed, got: %v", err)
+	}
+	_ = ses2.Close()
+
+	rawLog2, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawLog2), `"modelId":"gemini-5-nova-xhigh"`) {
+		t.Fatalf("expected fallback session/set_model with gemini-5-nova-xhigh, got:\n%s", string(rawLog2))
+	}
+}

@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -213,5 +214,64 @@ func TestManagerDelaysIdleReleaseDuringPostTurnAutonomousActivity(t *testing.T) 
 
 	if !closed.Load() {
 		t.Fatalf("expected handle.Close() after quiet period")
+	}
+}
+
+type flakyModelAdapter struct {
+	kind   protocol.HarnessKind
+	fail   atomic.Bool
+	models []ModelInfo
+}
+
+func (f *flakyModelAdapter) Kind() protocol.HarnessKind { return f.kind }
+func (f *flakyModelAdapter) StartSession(_ context.Context, _ StartParams, _ SessionCallbacks) (SessionHandle, error) {
+	return nil, ErrNotSupported
+}
+func (f *flakyModelAdapter) PollQuota(_ context.Context, _ string) ([]protocol.QuotaSnapshotItem, error) {
+	return nil, nil
+}
+func (f *flakyModelAdapter) ListModels(ctx context.Context, _ string) ([]ModelInfo, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if f.fail.Load() {
+		return nil, errors.New("transient agy timeout")
+	}
+	return f.models, nil
+}
+
+func TestListAllModelsPreservesCacheOnTransientErrorAndCancelledContext(t *testing.T) {
+	adapter := &flakyModelAdapter{
+		kind: protocol.HarnessKindAntigravity,
+		models: []ModelInfo{
+			{ID: "gemini-4-neon", DisplayName: "Gemini Neon", IsDefault: true},
+			{ID: "claude-opus-5-5", DisplayName: "Claude Opus 5.5"},
+		},
+	}
+	mgr := NewManager(nil, nil, nil)
+	mgr.Register(adapter)
+
+	// 1. A canceled caller context must NOT poison the 5-minute catalog cache.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledRes := mgr.ListAllModels(canceledCtx, t.TempDir(), "", false)
+	if len(canceledRes) != 1 || len(canceledRes[0].Models) != 0 {
+		t.Fatalf("expected canceled initial probe to return empty error entry, got %+v", canceledRes)
+	}
+
+	// 2. Subsequent healthy non-forced probe must run live (not reuse poisoned cache) and populate 2 models.
+	healthy := mgr.ListAllModels(context.Background(), t.TempDir(), "", false)
+	if len(healthy) != 1 || len(healthy[0].Models) != 2 {
+		t.Fatalf("expected healthy probe after canceled ctx to discover 2 models, got %+v", healthy)
+	}
+
+	// 3. A later forced probe hitting a transient error must preserve the 2 previously cached models.
+	adapter.fail.Store(true)
+	afterTransientErr := mgr.ListAllModels(context.Background(), t.TempDir(), "", true)
+	if len(afterTransientErr) != 1 || len(afterTransientErr[0].Models) != 2 {
+		t.Fatalf("expected transient probe error to preserve 2 cached models, got %+v", afterTransientErr)
+	}
+	if afterTransientErr[0].Error == "" {
+		t.Fatalf("expected error metadata to be recorded alongside preserved models")
 	}
 }

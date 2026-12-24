@@ -98,6 +98,7 @@
       "git.artifact.write",
       "git.agents_md.preview_sync",
       "git.agents_md.apply_sync",
+      "git.learning.write",
       "git.checkpoint.capture",
       "git.checkpoint.diff",
       "git.checkpoint.rewind",
@@ -1094,6 +1095,17 @@
       "fields": [
         { "name": "headSha", "type": "string", "required": true },
         { "name": "dirtyFiles", "type": "WorkspaceFileDigest[]", "required": true }
+      ]
+    },
+    "GitLearningWriteCommand": {
+      "description": "Safely write or delete a scoped repository or user-global learning file (AGENTS.md, CLAUDE.md, GEMINI.md, .agents/rules/<slug>.md, or .agents/skills/<slug>/SKILL.md) and optionally synchronize cross-harness rule files.",
+      "fields": [
+        { "name": "repoPath", "type": "string", "required": false },
+        { "name": "scope", "type": "string", "required": false },
+        { "name": "relPath", "type": "string", "required": true },
+        { "name": "content", "type": "string", "required": true },
+        { "name": "syncRuleTargets", "type": "string[]", "required": false },
+        { "name": "delete", "type": "boolean", "required": false }
       ]
     }
   }

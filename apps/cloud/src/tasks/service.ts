@@ -777,6 +777,7 @@ export class TaskService {
     task: TaskRow,
     command: string,
     timeoutSeconds = 120,
+    extraSafeCommands?: string[],
   ): Promise<{
     ok: boolean;
     exitCode: number;
@@ -802,12 +803,22 @@ export class TaskService {
       );
     }
     const clampedTimeout = Math.max(5, Math.min(300, Math.floor(timeoutSeconds || 120)));
+    const mergedSafeCommands = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(project?.safeCommandsJson) ? project.safeCommandsJson : []),
+          ...(Array.isArray(extraSafeCommands) ? extraSafeCommands : []),
+        ]
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          .map((s) => s.trim()),
+      ),
+    );
     return this.hub.requestHost(
       task.hostId,
       createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
         worktreePath: effectiveWorktreePath,
         command: command.trim(),
-        safeCommands: Array.isArray(project?.safeCommandsJson) ? project.safeCommandsJson : [],
+        safeCommands: mergedSafeCommands,
         timeoutSeconds: clampedTimeout,
       }),
       (clampedTimeout + 15) * 1000,

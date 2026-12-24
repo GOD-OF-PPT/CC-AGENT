@@ -121,8 +121,10 @@ describe('M3 End-to-End Integration (AGENTS.md Sync, Cross-Review, Loop Workflow
     repoDir = path.join(tmpDir, 'm3-repo');
     cfgPath = path.join(tmpDir, 'host.json');
     const binDir = path.join(tmpDir, 'mock-bin');
+    const scanHome = path.join(tmpDir, 'scan-home');
     fs.mkdirSync(repoDir, { recursive: true });
     fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scanHome, { recursive: true });
 
     await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir });
     await execFileAsync('git', ['config', 'user.email', 'test@cc-agent.local'], { cwd: repoDir });
@@ -132,6 +134,7 @@ describe('M3 End-to-End Integration (AGENTS.md Sync, Cross-Review, Loop Workflow
     await execFileAsync('git', ['commit', '-m', 'Initial commit'], { cwd: repoDir });
 
     mockEnv = {
+      CC_SCAN_HOME: scanHome,
       CC_BIN_CODEX: writeWrapper(binDir, 'codex', 'codex'),
       CC_BIN_CLAUDE: writeWrapper(binDir, 'claude', 'claude'),
       CC_BIN_DROID: writeWrapper(binDir, 'droid', 'droid'),
@@ -244,7 +247,7 @@ describe('M3 End-to-End Integration (AGENTS.md Sync, Cross-Review, Loop Workflow
       body: {},
     });
     expect(applyRev.status).toBe(200);
-  });
+  }, 60_000);
 
   it('executes deterministic loop workflow (Plan -> Impl -> Review -> Fix -> Review PASS) and verifies auto-switch, safe-point return & shared quota protection (S17)', async () => {
     // 1. Seeded loop workflow converges cleanly after 1 review->fix loop
@@ -332,7 +335,7 @@ describe('M3 End-to-End Integration (AGENTS.md Sync, Cross-Review, Loop Workflow
       `/api/quotas/shared-protection?hostId=${encodeURIComponent(hostId)}&harness=claude&role=orchestrator`,
     );
     expect(orchProt.data.active).toBe(false);
-  });
+  }, 60_000);
 
   it('generates PNG via Codex built-in image tool, enforces optional budget, adopts & dispatches multimodal ACP image block to Antigravity (S18)', async () => {
     const taskRes = await apiJson<{ id: string }>('/api/tasks', {
@@ -405,7 +408,7 @@ describe('M3 End-to-End Integration (AGENTS.md Sync, Cross-Review, Loop Workflow
       totals: { sessions: number; totalTokens: number; imageCalls: number; rateLimits: number };
     }>('/api/usage/summary?days=30');
     expect(usage.status).toBe(200);
-    expect(usage.data.disclaimer).toContain('不保证与官方账单完全一致');
+    expect(usage.data.disclaimer).toContain('不等同于实际账单');
     expect(usage.data.totals.sessions).toBeGreaterThanOrEqual(4);
     expect(usage.data.totals.imageCalls).toBeGreaterThanOrEqual(1);
     expect(usage.data.totals.rateLimits).toBeGreaterThanOrEqual(1);

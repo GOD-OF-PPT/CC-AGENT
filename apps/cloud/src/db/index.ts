@@ -594,26 +594,245 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     output_price_per_1m DOUBLE PRECISION NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
+  `CREATE TABLE IF NOT EXISTS subscription_plan_configs (
+    id TEXT PRIMARY KEY,
+    scope_key TEXT NOT NULL UNIQUE,
+    host_id TEXT,
+    harness TEXT NOT NULL,
+    channel_id TEXT,
+    plan_id TEXT NOT NULL,
+    custom_5h_cost_usd DOUBLE PRECISION,
+    custom_weekly_cost_usd DOUBLE PRECISION,
+    custom_5h_tokens BIGINT,
+    custom_weekly_tokens BIGINT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_host_events_task_created_seq ON host_events(task_id, created_at, seq);`,
+  // Institutional Learning & Self-Evolution Ledger (Two-Tier Global + Project Memory)
+  `CREATE TABLE IF NOT EXISTS learning_items (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT 'project',
+    scope_key TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'project_rule',
+    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    host_id TEXT REFERENCES hosts(id) ON DELETE CASCADE,
+    source_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+    source_session_id TEXT,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    target_path TEXT NOT NULL,
+    problem_summary TEXT NOT NULL DEFAULT '',
+    root_cause TEXT NOT NULL DEFAULT '',
+    fix_summary TEXT NOT NULL DEFAULT '',
+    content_markdown TEXT NOT NULL DEFAULT '',
+    confidence INTEGER NOT NULL DEFAULT 85,
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    evidence_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    applied_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `ALTER TABLE learning_items ALTER COLUMN project_id DROP NOT NULL;`,
+  `ALTER TABLE learning_items ALTER COLUMN host_id DROP NOT NULL;`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT 'project';`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS scope_key TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'project_rule';`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS confidence INTEGER NOT NULL DEFAULT 85;`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS hit_count INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS evidence_json JSONB NOT NULL DEFAULT '[]'::jsonb;`,
+  `UPDATE learning_items SET scope_key = CASE WHEN scope = 'global' OR project_id IS NULL THEN '__global__' ELSE project_id END WHERE scope_key = '';`,
+  `UPDATE learning_items SET category = 'project_skill' WHERE scope = 'project' AND kind = 'skill' AND category = 'project_rule';`,
+  `CREATE INDEX IF NOT EXISTS idx_learning_items_project_status ON learning_items(project_id, status);`,
+  `CREATE INDEX IF NOT EXISTS idx_learning_items_scope_status ON learning_items(scope, status);`,
+  `DROP INDEX IF EXISTS uq_learning_items_project_kind_slug;`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_learning_items_scope_kind_slug ON learning_items(scope_key, kind, slug);`,
+  `CREATE TABLE IF NOT EXISTS learning_episodes (
+    id TEXT PRIMARY KEY,
+    dedup_key TEXT NOT NULL,
+    scope_hint TEXT NOT NULL DEFAULT 'project',
+    category_hint TEXT NOT NULL DEFAULT 'project_rule',
+    source_kind TEXT NOT NULL DEFAULT 'live_session',
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    host_id TEXT REFERENCES hosts(id) ON DELETE SET NULL,
+    task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+    session_id TEXT,
+    cluster_key TEXT NOT NULL DEFAULT '',
+    signal_type TEXT NOT NULL,
+    signal_weight INTEGER NOT NULL DEFAULT 1,
+    iteration_depth INTEGER NOT NULL DEFAULT 1,
+    harness TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    user_excerpt TEXT NOT NULL DEFAULT '',
+    arc_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'pending',
+    learning_item_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    distilled_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_learning_episodes_dedup_key ON learning_episodes(dedup_key);`,
+  `CREATE INDEX IF NOT EXISTS idx_learning_episodes_status_created ON learning_episodes(status, created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_learning_episodes_cluster_key ON learning_episodes(cluster_key);`,
+  `CREATE INDEX IF NOT EXISTS idx_learning_episodes_task_id ON learning_episodes(task_id);`,
+  `CREATE TABLE IF NOT EXISTS self_evolution_config (
+    id TEXT PRIMARY KEY,
+    host_id TEXT REFERENCES hosts(id) ON DELETE SET NULL,
+    harness TEXT NOT NULL DEFAULT 'codex',
+    channel_id TEXT,
+    model TEXT NOT NULL DEFAULT 'gpt-5.4',
+    effort TEXT NOT NULL DEFAULT 'high',
+    auto_refine_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    auto_inject_projects BOOLEAN NOT NULL DEFAULT TRUE,
+    fallback_executors_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    auto_pool_fallback_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    last_refined_at TIMESTAMPTZ,
+    last_refine_status TEXT,
+    last_refine_note TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `ALTER TABLE self_evolution_config ADD COLUMN IF NOT EXISTS fallback_executors_json JSONB NOT NULL DEFAULT '[]'::jsonb;`,
+  `ALTER TABLE self_evolution_config ADD COLUMN IF NOT EXISTS auto_pool_fallback_enabled BOOLEAN NOT NULL DEFAULT TRUE;`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS current_revision_id TEXT;`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS injection_tier TEXT NOT NULL DEFAULT 'turn1_core';`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS trigger_globs_json JSONB NOT NULL DEFAULT '[]'::jsonb;`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS exposure_count INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS positive_outcome_count INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS negative_outcome_count INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS utility_score DOUBLE PRECISION NOT NULL DEFAULT 0.6;`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS declarative_check_json JSONB;`,
+  `CREATE TABLE IF NOT EXISTS learning_revisions (
+    id TEXT PRIMARY KEY,
+    learning_item_id TEXT NOT NULL REFERENCES learning_items(id) ON DELETE CASCADE,
+    parent_revision_id TEXT,
+    version_no INTEGER NOT NULL DEFAULT 1,
+    mutation_kind TEXT NOT NULL DEFAULT 'ai_create',
+    title TEXT NOT NULL,
+    fix_summary TEXT NOT NULL DEFAULT '',
+    content_markdown TEXT NOT NULL DEFAULT '',
+    declarative_check_json JSONB,
+    gate_report_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_by TEXT NOT NULL DEFAULT 'system',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_learning_revisions_item_ver ON learning_revisions(learning_item_id, version_no DESC);`,
+  `CREATE TABLE IF NOT EXISTS session_learning_attributions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    host_id TEXT REFERENCES hosts(id) ON DELETE SET NULL,
+    harness TEXT NOT NULL DEFAULT '',
+    channel_id TEXT,
+    model TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT '',
+    task_domain TEXT NOT NULL DEFAULT 'general',
+    injected_learning_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    invoked_skills_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    steer_count INTEGER NOT NULL DEFAULT 0,
+    rewind_count INTEGER NOT NULL DEFAULT 0,
+    switch_away BOOLEAN NOT NULL DEFAULT FALSE,
+    verified_pass BOOLEAN NOT NULL DEFAULT FALSE,
+    settled_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_session_learning_attr_session ON session_learning_attributions(session_id);`,
+  `CREATE INDEX IF NOT EXISTS idx_session_learning_attr_task ON session_learning_attributions(task_id);`,
+  `CREATE TABLE IF NOT EXISTS harness_routing_priors (
+    id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    task_domain TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    channel_id TEXT,
+    channel_key TEXT NOT NULL DEFAULT 'native',
+    channel_name TEXT,
+    model TEXT NOT NULL,
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    one_shot_count INTEGER NOT NULL DEFAULT 0,
+    rescue_win_count INTEGER NOT NULL DEFAULT 0,
+    switch_away_count INTEGER NOT NULL DEFAULT 0,
+    one_shot_success_rate DOUBLE PRECISION NOT NULL DEFAULT 0,
+    switch_in_win_rate DOUBLE PRECISION NOT NULL DEFAULT 0,
+    switch_out_fail_rate DOUBLE PRECISION NOT NULL DEFAULT 0,
+    avg_tokens_per_resolve BIGINT NOT NULL DEFAULT 0,
+    composite_score DOUBLE PRECISION NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_harness_routing_prior ON harness_routing_priors(host_id, task_domain, harness, channel_key, model);`,
+  `CREATE TABLE IF NOT EXISTS project_optimization_configs (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    host_id TEXT REFERENCES hosts(id) ON DELETE SET NULL,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    resident_task_id TEXT,
+    automation_id TEXT,
+    cron_expr TEXT NOT NULL DEFAULT '0 */6 * * *',
+    execution_mode TEXT NOT NULL DEFAULT 'isolated_worktree',
+    disposal_policy TEXT NOT NULL DEFAULT 'auto_merge_low_risk',
+    primary_executor_json JSONB,
+    fallback_executors_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    auto_pool_fallback_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    verify_commands_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    invariants_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    hotspot_summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    failure_blacklist_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    rotation_cursor INTEGER NOT NULL DEFAULT 0,
+    last_synthesized_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE TABLE IF NOT EXISTS project_optimization_runs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    host_id TEXT REFERENCES hosts(id) ON DELETE SET NULL,
+    candidate_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+    session_id TEXT,
+    audit_dimension TEXT NOT NULL,
+    branch_name TEXT,
+    worktree_path TEXT,
+    harness TEXT NOT NULL DEFAULT '',
+    channel_id TEXT,
+    model TEXT NOT NULL DEFAULT '',
+    used_fallback BOOLEAN NOT NULL DEFAULT FALSE,
+    status TEXT NOT NULL DEFAULT 'running',
+    disposal_policy TEXT NOT NULL DEFAULT 'auto_merge_low_risk',
+    touched_files_count INTEGER NOT NULL DEFAULT 0,
+    additions INTEGER NOT NULL DEFAULT 0,
+    deletions INTEGER NOT NULL DEFAULT 0,
+    gate_report_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    summary TEXT NOT NULL DEFAULT '',
+    merged_commit_sha TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at TIMESTAMPTZ
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_proj_opt_runs_project_created ON project_optimization_runs(project_id, created_at DESC);`,
 ];
 
 const PG_SAFE_QUERY_PATCHED = Symbol.for('cc-agent.pgSafeQueryPatched');
 
-function patchPgQueryable<T extends { query: (...args: unknown[]) => unknown }>(target: T): T {
+export function patchPgQueryable<T extends { query: (...args: unknown[]) => unknown }>(target: T): T {
   const rec = target as unknown as Record<PropertyKey, unknown>;
   if (rec[PG_SAFE_QUERY_PATCHED]) {
     return target;
   }
   const origQuery = target.query.bind(target);
   rec.query = (...args: unknown[]) => {
+    // 1. Object config with embedded `.values` (e.g. `pool.query({ text, values })` or pg `Query` instance)
     if (args.length > 0 && args[0] && typeof args[0] === 'object') {
       const cfg = args[0] as { values?: unknown[] };
       if (Array.isArray(cfg.values)) {
         const cleaned = sanitizePgQueryParams(cfg.values);
         if (cleaned !== cfg.values) {
-          args[0] = { ...cfg, values: cleaned };
+          const proto = Object.getPrototypeOf(cfg);
+          if (proto === Object.prototype || proto === null) {
+            args[0] = { ...cfg, values: cleaned };
+          } else {
+            cfg.values = cleaned;
+          }
         }
       }
-    } else if (args.length > 1 && Array.isArray(args[1])) {
+    }
+    // 2. Positional params array — covers BOTH `query(sql, values)` AND Drizzle's
+    //    2-argument `client.query(queryConfigObject, params)` where `args[0]` is a config object!
+    if (args.length > 1 && Array.isArray(args[1])) {
       args[1] = sanitizePgQueryParams(args[1]);
     }
     return origQuery(...args);
@@ -622,7 +841,7 @@ function patchPgQueryable<T extends { query: (...args: unknown[]) => unknown }>(
   return target;
 }
 
-function wrapPgPoolForSafeParams(pool: pg.Pool): pg.Pool {
+export function wrapPgPoolForSafeParams(pool: pg.Pool): pg.Pool {
   patchPgQueryable(pool as unknown as { query: (...args: unknown[]) => unknown });
   const origConnect = pool.connect.bind(pool) as (...args: unknown[]) => unknown;
   (pool as unknown as Record<string, unknown>).connect = (...args: unknown[]) => {

@@ -56,6 +56,7 @@ import {
   type TaskRow,
 } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import type { LearningAndEvolutionService } from '../learning/service.js';
 import type { QuotaService } from '../quotas/routes.js';
 import {
   buildHarnessAnchorKey,
@@ -866,6 +867,7 @@ export class ExternalSessionService {
   private readonly hub: HostHub;
   private sessionService: SessionService | null = null;
   private quotaService: QuotaService | null = null;
+  private learningService: LearningAndEvolutionService | null = null;
   private readonly discoveringHosts = new Map<
     string,
     Promise<{ discoveredSessions: number; projectsDiscovered: number }>
@@ -1081,6 +1083,10 @@ export class ExternalSessionService {
 
   setQuotaService(quotaService: QuotaService): void {
     this.quotaService = quotaService;
+  }
+
+  setLearningService(learningService: LearningAndEvolutionService | null | undefined): void {
+    this.learningService = learningService ?? null;
   }
 
   async refreshCodexQuotasFromHosts(): Promise<void> {
@@ -2373,6 +2379,7 @@ export class ExternalSessionService {
             defaultBranch: 'main',
             safeCommandsJson: [],
           });
+          void this.learningService?.autoBootstrapProjectIfNeeded(projId, 'system:project-discovery').catch(() => {});
           projectsDiscovered++;
         }
       }
@@ -3870,6 +3877,9 @@ export class ExternalSessionService {
         safeCommandsJson: [],
       });
       [project] = await this.db.select().from(projects).where(eq(projects.id, projId)).limit(1);
+      if (project) {
+        void this.learningService?.autoBootstrapProjectIfNeeded(project, 'system:external-takeover').catch(() => {});
+      }
     }
 
     // Preserve prior clean conversation history snapshot & detected model on the resumed task

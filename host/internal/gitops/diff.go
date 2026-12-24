@@ -49,14 +49,23 @@ func ComputeDiff(worktreePath, baseBranch string) (*DiffResult, error) {
 		seen[f.Path] = true
 	}
 
-	// Include untracked non-ignored files (excluding .agents/task/)
+	// Include untracked non-ignored files (excluding .agents/task/ and shared node_modules symlinks)
 	untrackedRaw, _ := runGit(absWT, "ls-files", "--others", "--exclude-standard")
 	for _, rel := range strings.Split(untrackedRaw, "\n") {
 		rel = strings.TrimSpace(rel)
 		if rel == "" || seen[rel] || strings.HasPrefix(rel, ".agents/task/") {
 			continue
 		}
+		slashRel := filepath.ToSlash(rel)
+		if slashRel == "node_modules" || strings.HasSuffix(slashRel, "/node_modules") {
+			continue
+		}
 		full := filepath.Join(absWT, filepath.FromSlash(rel))
+		if lst, lerr := os.Lstat(full); lerr == nil && lst.Mode()&os.ModeSymlink != 0 {
+			if targetSt, terr := os.Stat(full); terr == nil && targetSt.IsDir() {
+				continue
+			}
+		}
 		st, err := os.Stat(full)
 		if err != nil || st.IsDir() || st.Size() > 512*1024 {
 			continue
@@ -211,6 +220,22 @@ func parseHunkHeader(header string) (int64, int64) {
 	return oldStart, newStart
 }
 
+func isSkippedDirEntry(fullPath string, d fs.DirEntry) bool {
+	name := d.Name()
+	if name != ".git" && name != "node_modules" && name != "dist" && name != ".next" {
+		return false
+	}
+	if d.IsDir() {
+		return true
+	}
+	if d.Type()&fs.ModeSymlink != 0 {
+		if st, err := os.Stat(fullPath); err == nil && st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
 // ListFiles returns read-only workspace files (skipping .git & node_modules).
 func ListFiles(worktreePath, subPath string) ([]FileEntry, error) {
 	absWT, err := filepath.Abs(worktreePath)
@@ -233,10 +258,10 @@ func ListFiles(worktreePath, subPath string) ([]FileEntry, error) {
 	if topEntries, rerr := os.ReadDir(root); rerr == nil {
 		for _, d := range topEntries {
 			name := d.Name()
-			if d.IsDir() && (name == ".git" || name == "node_modules" || name == "dist" || name == ".next") {
+			full := filepath.Join(root, name)
+			if isSkippedDirEntry(full, d) {
 				continue
 			}
-			full := filepath.Join(root, name)
 			rel, relErr := filepath.Rel(absWT, full)
 			if relErr != nil {
 				continue
@@ -267,9 +292,11 @@ func ListFiles(worktreePath, subPath string) ([]FileEntry, error) {
 		if p == root {
 			return nil
 		}
-		name := d.Name()
-		if d.IsDir() && (name == ".git" || name == "node_modules" || name == "dist" || name == ".next") {
-			return filepath.SkipDir
+		if isSkippedDirEntry(p, d) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		rel, rerr := filepath.Rel(absWT, p)
 		if rerr != nil {

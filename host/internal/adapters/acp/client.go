@@ -317,6 +317,7 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 	primaryOnlyMCPs := buildACPMCPServers(params.MCP, nil, readyFile)
 	mcpAttached := len(mcpServers) > 0
 	var sessionConfigOptions []ConfigOption
+	var sessionAvailableModels []string
 
 	resumeMethod := "session/load"
 	if cfg.UseSessionResume {
@@ -356,6 +357,7 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		}
 		if len(resp.Result) > 0 {
 			sessionConfigOptions = ParseConfigOptions(resp.Result)
+			sessionAvailableModels = ParseAvailableModels(resp.Result)
 		}
 		s.acpSessionID = params.ResumeThreadID
 	} else {
@@ -393,6 +395,7 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		_ = json.Unmarshal(resp.Result, &out)
 		s.acpSessionID = out.SessionID
 		sessionConfigOptions = ParseConfigOptions(resp.Result)
+		sessionAvailableModels = ParseAvailableModels(resp.Result)
 	}
 
 	if cfg.UseConfigOptions || len(sessionConfigOptions) > 0 {
@@ -423,7 +426,7 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		// without configOptions or model only listed in `models.availableModels`), fall back
 		// to `session/set_model` instead of silently ignoring the selected model.
 		if !modelMatched && strings.TrimSpace(s.model) != "" {
-			if err := applyACPSessionModel(initCtx, proc, s.cfg.Harness, s.acpSessionID, s.model, params.Channel != nil); err != nil {
+			if err := applyACPSessionModel(initCtx, proc, s.cfg.Harness, s.acpSessionID, s.model, s.effort, sessionAvailableModels, params.Channel != nil); err != nil {
 				if readyFile != "" {
 					_ = os.Remove(readyFile)
 				}
@@ -440,7 +443,7 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		// built-in model (e.g. Claude Opus 5). Explicitly apply `session/set_model` right after
 		// session initialization, and fail loudly on custom channels so we never silently fall back
 		// to official subscription models.
-		if err := applyACPSessionModel(initCtx, proc, s.cfg.Harness, s.acpSessionID, s.model, params.Channel != nil); err != nil {
+		if err := applyACPSessionModel(initCtx, proc, s.cfg.Harness, s.acpSessionID, s.model, s.effort, sessionAvailableModels, params.Channel != nil); err != nil {
 			if readyFile != "" {
 				_ = os.Remove(readyFile)
 			}
@@ -500,8 +503,10 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 
 	var p struct {
 		ToolCall struct {
+			Name     string          `json:"name"`
 			Title    string          `json:"title"`
 			Kind     string          `json:"kind"`
+			Args     json.RawMessage `json:"args"`
 			RawInput json.RawMessage `json:"rawInput"`
 		} `json:"toolCall"`
 		Options []struct {
@@ -514,15 +519,56 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 
 	cmdText := ""
 	targetPath := ""
+	mcpServer := ""
+	mcpTool := ""
 	var rawMap map[string]any
-	if len(p.ToolCall.RawInput) > 0 && json.Unmarshal(p.ToolCall.RawInput, &rawMap) == nil {
-		if v, ok := rawMap["command"].(string); ok {
-			cmdText = v
+	if len(p.ToolCall.RawInput) > 0 {
+		_ = json.Unmarshal(p.ToolCall.RawInput, &rawMap)
+	}
+	if len(rawMap) == 0 && len(p.ToolCall.Args) > 0 {
+		_ = json.Unmarshal(p.ToolCall.Args, &rawMap)
+	}
+	if len(rawMap) > 0 {
+		searchMaps := []map[string]any{rawMap}
+		if nested, ok := rawMap["args"].(map[string]any); ok && len(nested) > 0 {
+			searchMaps = append(searchMaps, nested)
 		}
-		for _, k := range []string{"file_path", "path", "target_file"} {
-			if v, ok := rawMap[k].(string); ok && v != "" {
-				targetPath = v
-				break
+		for _, m := range searchMaps {
+			if cmdText == "" {
+				for _, k := range []string{"CommandLine", "command", "cmd", "script"} {
+					if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+						cmdText = v
+						break
+					}
+				}
+			}
+			if targetPath == "" {
+				for _, k := range []string{"file_path", "path", "Path", "TargetFile", "target_file", "filePath"} {
+					if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+						targetPath = v
+						break
+					}
+				}
+			}
+			if mcpServer == "" {
+				for _, k := range []string{"ServerName", "serverName", "server_name", "server", "mcpServer"} {
+					if v, ok := m[k].(string); ok {
+						if cleaned := strings.Trim(strings.TrimSpace(v), `"' `); cleaned != "" {
+							mcpServer = cleaned
+							break
+						}
+					}
+				}
+			}
+			if mcpTool == "" {
+				for _, k := range []string{"ToolName", "toolName", "tool_name", "tool"} {
+					if v, ok := m[k].(string); ok {
+						if cleaned := strings.Trim(strings.TrimSpace(v), `"' `); cleaned != "" {
+							mcpTool = cleaned
+							break
+						}
+					}
+				}
 			}
 		}
 	}
@@ -564,10 +610,25 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 
 	policyTool := strings.TrimSpace(p.ToolCall.Kind)
 	titleTrim := strings.TrimSpace(p.ToolCall.Title)
+	nameTrim := strings.TrimSpace(p.ToolCall.Name)
 	lowTitle := strings.ToLower(titleTrim)
-	if titleTrim != "" && (strings.Contains(lowTitle, "cc_agent") || strings.Contains(lowTitle, "cc-agent")) {
-		// Droid classifies e.g. `cc_agent___submit_plan` as kind="think" or `edit_image` as kind="edit";
-		// always preserve the MCP tool title so Layer 0.75 policy recognizes cc_agent control tools.
+	if strings.EqualFold(mcpServer, "cc_agent") || strings.EqualFold(mcpServer, "cc-agent") {
+		// Antigravity ACP sends `call_mcp_tool` with kind="execute", title="MCP Tool <name>",
+		// and quoted ServerName="\"cc_agent\"" in rawInput/args; normalize to `cc_agent/<tool>`
+		// so Layer 0.75 policy allows audited cc_agent MCP tools in read_only sessions.
+		if mcpTool != "" {
+			policyTool = "cc_agent/" + mcpTool
+		} else {
+			policyTool = "cc_agent/call"
+		}
+	} else if titleTrim != "" && (strings.Contains(lowTitle, "cc_agent") ||
+		strings.Contains(lowTitle, "cc-agent") ||
+		strings.HasPrefix(lowTitle, "mcp tool ") ||
+		strings.HasPrefix(lowTitle, "mcp(") ||
+		strings.EqualFold(nameTrim, "call_mcp_tool")) {
+		// Droid classifies e.g. `cc_agent___submit_plan` as kind="think", and Antigravity sends
+		// `MCP Tool <name>` with kind="execute"; always preserve the MCP tool title so Layer 0.75
+		// policy recognizes cc_agent control tools (while still rejecting non-cc_agent MCP tools).
 		policyTool = titleTrim
 	} else if policyTool == "" || strings.EqualFold(policyTool, "other") || strings.EqualFold(policyTool, "mcp") {
 		if titleTrim != "" {
@@ -828,8 +889,10 @@ func (s *Session) reloadForModelLocked() error {
 		return err
 	}
 	var reloadedConfigOpts []ConfigOption
+	var reloadedAvailableModels []string
 	if len(loadResp.Result) > 0 {
 		reloadedConfigOpts = ParseConfigOptions(loadResp.Result)
+		reloadedAvailableModels = ParseAvailableModels(loadResp.Result)
 	}
 	if s.cfg.UseConfigOptions || len(reloadedConfigOpts) > 0 {
 		updatedOpts, modelMatched, optErr := applyACPConfigOptions(
@@ -856,7 +919,7 @@ func (s *Session) reloadForModelLocked() error {
 		}
 		s.configOptions = updatedOpts
 		if !modelMatched && strings.TrimSpace(s.model) != "" {
-			if err := applyACPSessionModel(initCtx, nextProc, s.cfg.Harness, s.acpSessionID, s.model, s.params.Channel != nil); err != nil {
+			if err := applyACPSessionModel(initCtx, nextProc, s.cfg.Harness, s.acpSessionID, s.model, s.effort, reloadedAvailableModels, s.params.Channel != nil); err != nil {
 				if reloadReadyFile != "" {
 					_ = os.Remove(reloadReadyFile)
 				}
@@ -867,7 +930,7 @@ func (s *Session) reloadForModelLocked() error {
 				return err
 			}
 		}
-	} else if err := applyACPSessionModel(initCtx, nextProc, s.cfg.Harness, s.acpSessionID, s.model, s.params.Channel != nil); err != nil {
+	} else if err := applyACPSessionModel(initCtx, nextProc, s.cfg.Harness, s.acpSessionID, s.model, s.effort, reloadedAvailableModels, s.params.Channel != nil); err != nil {
 		if reloadReadyFile != "" {
 			_ = os.Remove(reloadReadyFile)
 		}
@@ -946,7 +1009,7 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 		cfgCtx, cfgCancel := context.WithTimeout(s.ctx, 10*time.Second)
 		updatedOpts, modelMatched, optErr := applyACPConfigOptions(cfgCtx, proc, s.cfg.Harness, s.acpSessionID, curOpts, curModel, curEffort, curPerm, curCollab, strictChannel)
 		if optErr == nil && !modelMatched && strings.TrimSpace(curModel) != "" {
-			optErr = applyACPSessionModel(cfgCtx, proc, s.cfg.Harness, s.acpSessionID, curModel, strictChannel)
+			optErr = applyACPSessionModel(cfgCtx, proc, s.cfg.Harness, s.acpSessionID, curModel, curEffort, nil, strictChannel)
 		}
 		cfgCancel()
 		if optErr != nil {
@@ -1184,12 +1247,22 @@ func isACPMethodNotFoundErr(err error) bool {
 	return strings.Contains(low, "method not found") || strings.Contains(low, "-32601")
 }
 
+func isACPUnknownModelErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "unknown model") || strings.Contains(low, "-32602")
+}
+
 func applyACPSessionModel(
 	ctx context.Context,
 	proc *rpc.Process,
 	harness protocol.HarnessKind,
 	sessionID string,
 	model string,
+	effort string,
+	availableModels []string,
 	strictCustomChannel bool,
 ) error {
 	m := strings.TrimSpace(model)
@@ -1197,20 +1270,58 @@ func applyACPSessionModel(
 	if m == "" || sid == "" {
 		return nil
 	}
+	target := m
+	if !strictCustomChannel && len(availableModels) > 0 {
+		if matched, ok := MatchAvailableModel(availableModels, m, effort); ok {
+			target = matched
+		}
+	}
 	_, err := proc.Call(ctx, "session/set_model", map[string]any{
 		"sessionId": sid,
-		"modelId":   m,
+		"modelId":   target,
 	})
 	if err == nil {
 		return nil
 	}
 	if strictCustomChannel {
-		return fmt.Errorf("%s acp session/set_model (%s) failed (refusing silent fallback to official model): %w", harness, m, err)
+		return fmt.Errorf("%s acp session/set_model (%s) failed (refusing silent fallback to official model): %w", harness, target, err)
 	}
 	if isACPMethodNotFoundErr(err) {
 		return nil
 	}
-	return fmt.Errorf("%s acp session/set_model (%s): %w", harness, m, err)
+	// When an official ACP server (e.g. Antigravity `session/load` returning empty result)
+	// rejects a bare or effort-suffixed model ID with `-32602 Unknown model ID`, retry ONLY
+	// same-model effort-suffix formatting (never switching model families).
+	if isACPUnknownModelErr(err) && !strings.HasPrefix(strings.ToLower(target), "custom:") {
+		base, suf := SplitModelEffortSuffix(target)
+		var fallbacks []string
+		if suf == "" {
+			eff := strings.TrimSpace(strings.ToLower(effort))
+			switch eff {
+			case "", "default":
+				eff = "high"
+			case "max":
+				eff = "xhigh"
+			case "off", "none", "minimal":
+				eff = "low"
+			}
+			fallbacks = append(fallbacks, target+"-"+eff)
+			if eff != "high" {
+				fallbacks = append(fallbacks, target+"-high")
+			}
+		} else if base != "" && base != target {
+			fallbacks = append(fallbacks, base)
+		}
+		for _, fb := range fallbacks {
+			if _, fbErr := proc.Call(ctx, "session/set_model", map[string]any{
+				"sessionId": sid,
+				"modelId":   fb,
+			}); fbErr == nil {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%s acp session/set_model (%s): %w", harness, target, err)
 }
 
 func (s *Session) SetModel(model, effort string) error {

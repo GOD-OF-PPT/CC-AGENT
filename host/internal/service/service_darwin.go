@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"cc-agent/host/internal/rpc"
@@ -158,12 +160,89 @@ func Stop() error {
 	return nil
 }
 
-func RequestStopFromDaemon() {
+var (
+	launchctlDictPIDRe   = regexp.MustCompile(`"PID"\s*=\s*(\d+)\s*;`)
+	plistStringElementRe = regexp.MustCompile(`<string>([^<]*)</string>`)
+)
+
+func parseLaunchctlJobPID(output string) int {
+	if m := launchctlDictPIDRe.FindStringSubmatch(output); len(m) == 2 {
+		if pid, err := strconv.Atoi(m[1]); err == nil && pid > 0 {
+			return pid
+		}
+	}
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[2] == launchdLabel {
+			if pid, err := strconv.Atoi(fields[0]); err == nil && pid > 0 {
+				return pid
+			}
+		}
+	}
+	return 0
+}
+
+func extractPlistConfigPath(plistContent, home string) string {
+	matches := plistStringElementRe.FindAllStringSubmatch(plistContent, -1)
+	for i := 0; i+1 < len(matches); i++ {
+		if strings.TrimSpace(matches[i][1]) == "--config" {
+			cfg := strings.TrimSpace(matches[i+1][1])
+			if cfg != "" {
+				return filepath.Clean(cfg)
+			}
+		}
+	}
+	if strings.TrimSpace(home) != "" {
+		return filepath.Clean(filepath.Join(home, ".cc-agent", "host.json"))
+	}
+	return ""
+}
+
+func shouldUnloadLaunchdService(selfPID int, activeConfigPath, plistContent, launchctlListOut, home, noServiceEnv string) bool {
+	if strings.TrimSpace(noServiceEnv) == "1" {
+		return false
+	}
+	if selfPID <= 0 {
+		return false
+	}
+	jobPID := parseLaunchctlJobPID(launchctlListOut)
+	if jobPID != selfPID {
+		return false
+	}
+	if cfg := strings.TrimSpace(activeConfigPath); cfg != "" {
+		plistCfg := extractPlistConfigPath(plistContent, home)
+		if plistCfg != "" && filepath.Clean(cfg) != filepath.Clean(plistCfg) {
+			return false
+		}
+	}
+	return true
+}
+
+func RequestStopFromDaemon(activeConfigPath string) {
+	if strings.TrimSpace(os.Getenv("CC_HOST_NO_SERVICE_CONTROL")) == "1" {
+		return
+	}
 	p, err := plistPath()
 	if err != nil {
 		return
 	}
-	if _, err := os.Stat(p); err != nil {
+	plistBytes, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	home, _ := os.UserHomeDir()
+	out, err := exec.Command("launchctl", "list", launchdLabel).CombinedOutput()
+	if err != nil {
+		return
+	}
+	if !shouldUnloadLaunchdService(
+		os.Getpid(),
+		activeConfigPath,
+		string(plistBytes),
+		string(out),
+		home,
+		os.Getenv("CC_HOST_NO_SERVICE_CONTROL"),
+	) {
 		return
 	}
 	cmd := exec.Command("sh", "-c", `sleep 0.3 && launchctl unload -w "$1" >/dev/null 2>&1`, "sh", p)

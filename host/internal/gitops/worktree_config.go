@@ -380,6 +380,169 @@ func safeRelativeUnder(root, rel string) (string, string, error) {
 	return filepath.ToSlash(cleanRel), full, nil
 }
 
+func discoverPnpmWorkspacePackages(repoPath string) []string {
+	var raw []byte
+	var err error
+	for _, name := range []string{"pnpm-workspace.yaml", "pnpm-workspace.yml"} {
+		raw, err = os.ReadFile(filepath.Join(repoPath, name))
+		if err == nil {
+			break
+		}
+	}
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+
+	var posPatterns []string
+	var negPatterns []string
+	inPackages := false
+	for _, rawLine := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
+		if indent == 0 && strings.Contains(trimmed, ":") {
+			key := strings.TrimSpace(strings.SplitN(trimmed, ":", 2)[0])
+			inPackages = key == "packages"
+			continue
+		}
+		if !inPackages || !strings.HasPrefix(trimmed, "- ") {
+			continue
+		}
+		val := strings.Trim(strings.TrimSpace(trimmed[2:]), `"'`)
+		val = strings.TrimSuffix(val, "/**")
+		val = strings.TrimSuffix(val, "/")
+		if val == "" {
+			continue
+		}
+		if strings.HasPrefix(val, "!") {
+			neg := strings.TrimPrefix(val, "!")
+			if neg != "" {
+				negPatterns = append(negPatterns, filepath.ToSlash(neg))
+			}
+		} else {
+			posPatterns = append(posPatterns, filepath.ToSlash(val))
+		}
+	}
+	if len(posPatterns) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]bool)
+	var out []string
+	for _, pat := range posPatterns {
+		matches, gerr := filepath.Glob(filepath.Join(repoPath, filepath.FromSlash(pat)))
+		if gerr != nil {
+			continue
+		}
+		for _, full := range matches {
+			st, serr := os.Stat(full)
+			if serr != nil || !st.IsDir() {
+				continue
+			}
+			if _, perr := os.Stat(filepath.Join(full, "package.json")); perr != nil {
+				continue
+			}
+			rel, rerr := filepath.Rel(repoPath, full)
+			if rerr != nil || strings.HasPrefix(rel, "..") || rel == "." {
+				continue
+			}
+			relSlash := filepath.ToSlash(rel)
+			excluded := false
+			for _, neg := range negPatterns {
+				if relSlash == neg {
+					excluded = true
+					break
+				}
+				if ok, _ := filepath.Match(neg, relSlash); ok {
+					excluded = true
+					break
+				}
+			}
+			if excluded || seen[relSlash] {
+				continue
+			}
+			seen[relSlash] = true
+			out = append(out, relSlash)
+		}
+	}
+	return out
+}
+
+func isTransientNodeModulesCacheDir(name string) bool {
+	switch name {
+	case ".vite", ".vite-temp", ".cache", ".turbo":
+		return true
+	default:
+		return false
+	}
+}
+
+func mirrorNodeModulesEntries(srcDir, dstDir string, copyRegularFiles bool) error {
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return err
+	}
+	for _, d := range entries {
+		name := d.Name()
+		if isTransientNodeModulesCacheDir(name) {
+			continue
+		}
+		srcEntry := filepath.Join(srcDir, name)
+		dstEntry := filepath.Join(dstDir, name)
+		if _, err := os.Lstat(dstEntry); err == nil {
+			continue
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			target, rerr := os.Readlink(srcEntry)
+			if rerr != nil {
+				continue
+			}
+			if serr := os.Symlink(target, dstEntry); serr != nil {
+				return serr
+			}
+			continue
+		}
+		if d.IsDir() {
+			if name == ".bin" {
+				if berr := mirrorNodeModulesEntries(srcEntry, dstEntry, true); berr != nil {
+					return berr
+				}
+				continue
+			}
+			if strings.HasPrefix(name, "@") {
+				if serr := mirrorNodeModulesEntries(srcEntry, dstEntry, false); serr != nil {
+					return serr
+				}
+				continue
+			}
+			if serr := os.Symlink(srcEntry, dstEntry); serr != nil {
+				return serr
+			}
+			continue
+		}
+		if copyRegularFiles {
+			if info, ierr := d.Info(); ierr == nil && info.Mode().IsRegular() {
+				if cerr := copySingleFile(srcEntry, dstEntry, info.Mode()); cerr != nil {
+					return cerr
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func mirrorPnpmSubpackageNodeModules(srcNM, dstNM string) error {
+	if runtime.GOOS == "windows" {
+		return linkSharedDirectoryOS(srcNM, dstNM)
+	}
+	return mirrorNodeModulesEntries(srcNM, dstNM, false)
+}
+
 func linkSharedDirectories(repoPath, wtPath string, dirs []string) (map[string]bool, error) {
 	linked := map[string]bool{}
 	for _, rawDir := range dirs {
@@ -396,17 +559,42 @@ func linkSharedDirectories(repoPath, wtPath string, dirs []string) (map[string]b
 			continue
 		}
 		if _, err := os.Lstat(dstDir); err == nil {
-			// Target already exists in worktree (tracked or already linked)
 			linked[cleanSlash] = true
-			continue
+		} else {
+			if err := os.MkdirAll(filepath.Dir(dstDir), 0o755); err != nil {
+				return linked, err
+			}
+			if err := linkSharedDirectoryOS(srcDir, dstDir); err != nil {
+				return linked, fmt.Errorf("link shared dir %s: %w", cleanSlash, err)
+			}
+			linked[cleanSlash] = true
 		}
-		if err := os.MkdirAll(filepath.Dir(dstDir), 0o755); err != nil {
-			return linked, err
+
+		if cleanSlash == "node_modules" {
+			for _, pkgRel := range discoverPnpmWorkspacePackages(repoPath) {
+				subRel := pkgRel + "/node_modules"
+				_, subSrc, serr := safeRelativeUnder(repoPath, subRel)
+				if serr != nil {
+					continue
+				}
+				sst, statErr := os.Stat(subSrc)
+				if statErr != nil || !sst.IsDir() {
+					continue
+				}
+				_, subDst, derr := safeRelativeUnder(wtPath, subRel)
+				if derr != nil {
+					continue
+				}
+				if _, lerr := os.Lstat(subDst); lerr == nil {
+					linked[subRel] = true
+					continue
+				}
+				if err := mirrorPnpmSubpackageNodeModules(subSrc, subDst); err != nil {
+					return linked, fmt.Errorf("mirror workspace node_modules %s: %w", subRel, err)
+				}
+				linked[subRel] = true
+			}
 		}
-		if err := linkSharedDirectoryOS(srcDir, dstDir); err != nil {
-			return linked, fmt.Errorf("link shared dir %s: %w", cleanSlash, err)
-		}
-		linked[cleanSlash] = true
 	}
 	return linked, nil
 }

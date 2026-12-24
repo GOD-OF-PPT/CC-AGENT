@@ -1,0 +1,571 @@
+import {
+  createWSFrame,
+  type SessionStartCommand,
+  type ThreadQueueItemPayload,
+  type WSFrame,
+} from '@cc-agent/protocol';
+import { and, eq } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
+import { generateTotpCode } from '../src/auth/totp.js';
+import { threadQueueItems } from '../src/db/schema.js';
+import { startCloudServer, type RunningCloudServer } from '../src/server.js';
+
+function extractCookie(setCookieHeader: string | null, name: string): string | null {
+  if (!setCookieHeader) return null;
+  const parts = setCookieHeader.split(/,\s*(?=[^;]+=)/);
+  for (const part of parts) {
+    const first = part.split(';')[0]?.trim();
+    if (first?.startsWith(`${name}=`)) return first;
+  }
+  return null;
+}
+
+describe('Subtask Live Mid-Turn Delivery & User Queue Isolation', () => {
+  let server: RunningCloudServer;
+  let hostWs: WebSocket | null = null;
+  let sessionCookie = '';
+  let csrfToken = '';
+  let hostId = '';
+  let projectId = '';
+  let nextHostSeq = 1;
+
+  const receivedStarts: SessionStartCommand[] = [];
+  const receivedSteers: Array<{ sessionId: string; taskId?: string; prompt: string }> = [];
+  const receivedInterrupts: Array<{ sessionId: string; taskId?: string }> = [];
+
+  async function apiJson<T>(
+    pathname: string,
+    opts: { method?: string; body?: unknown; headers?: Record<string, string> } = {},
+  ): Promise<{ status: number; data: T; setCookie: string | null; rawText: string }> {
+    const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+    if (opts.body !== undefined) headers['content-type'] = 'application/json';
+    if (sessionCookie) headers.cookie = sessionCookie;
+    if (csrfToken && opts.method && !['GET', 'HEAD'].includes(opts.method)) {
+      headers['x-csrf-token'] = csrfToken;
+    }
+    const res = await fetch(`${server.url}${pathname}`, {
+      method: opts.method ?? 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const rawText = await res.text();
+    return {
+      status: res.status,
+      data: (rawText ? JSON.parse(rawText) : null) as T,
+      setCookie: res.headers.get('set-cookie'),
+      rawText,
+    };
+  }
+
+  function sendHostEvent(
+    taskId: string,
+    sessionId: string,
+    eventType: string,
+    payload: Record<string, unknown>,
+  ) {
+    hostWs!.send(
+      JSON.stringify(
+        createWSFrame('host.event', {
+          seq: nextHostSeq++,
+          hostId,
+          taskId,
+          sessionId,
+          eventType,
+          ts: new Date().toISOString(),
+          payload,
+        }),
+      ),
+    );
+  }
+
+  beforeAll(async () => {
+    server = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      bootstrapToken: 'test-bootstrap-subtask-live',
+      sessionSecret: 'test-subtask-live-secret-0123456789abcdef',
+    });
+
+    const startRes = await apiJson<{
+      userId: string;
+      username: string;
+      displayName: string;
+      totpSecret: string;
+    }>('/api/auth/bootstrap/start', {
+      method: 'POST',
+      body: {
+        bootstrapToken: 'test-bootstrap-subtask-live',
+        username: 'owner',
+        displayName: 'Owner',
+      },
+    });
+    const totpCode = generateTotpCode(startRes.data.totpSecret);
+    const completeRes = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+      method: 'POST',
+      body: {
+        bootstrapToken: 'test-bootstrap-subtask-live',
+        userId: startRes.data.userId,
+        username: startRes.data.username,
+        displayName: startRes.data.displayName,
+        totpSecret: startRes.data.totpSecret,
+        totpCode,
+      },
+    });
+    sessionCookie = extractCookie(completeRes.setCookie, 'cc_session') ?? '';
+    csrfToken = completeRes.data.csrfToken;
+
+    const pairCode = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+      method: 'POST',
+      body: { labelHint: 'SUBTASK-LIVE-HOST' },
+    });
+    const paired = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
+      method: 'POST',
+      body: {
+        code: pairCode.data.code,
+        name: 'SUBTASK-LIVE-HOST',
+        os: 'darwin',
+        arch: 'arm64',
+        version: '0.4.21',
+        defaultCloneRoot: '/tmp/work',
+      },
+    });
+    hostId = paired.data.hostId;
+
+    hostWs = new WebSocket(`${server.wsUrl}/ws/host`, {
+      headers: { Authorization: `Bearer ${paired.data.deviceToken}` },
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      hostWs!.once('open', () => {
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.hello', {
+              hostId,
+              name: 'SUBTASK-LIVE-HOST',
+              os: 'darwin',
+              arch: 'arm64',
+              version: '0.4.21',
+              lastSeq: 0,
+              capabilities: [
+                'session.steer',
+                'git.checkpoints',
+                'mcp.inject',
+              ],
+              clis: [
+                {
+                  kind: 'codex',
+                  installed: true,
+                  version: '0.171.0',
+                  capabilities: { activeSteer: true, conversationRollback: false },
+                },
+                {
+                  kind: 'antigravity',
+                  installed: true,
+                  version: '1.0.0',
+                  capabilities: { activeSteer: false, conversationRollback: false },
+                },
+              ],
+            }),
+          ),
+        );
+      });
+
+      hostWs!.on('message', (raw) => {
+        const frame = JSON.parse(String(raw)) as WSFrame;
+        if (frame.type === 'cloud.welcome') {
+          resolve();
+          return;
+        }
+        if (frame.type === 'git.worktree.create') {
+          const p = (frame.payload ?? {}) as {
+            branchName?: string;
+            taskId?: string;
+            mode?: string;
+            repoPath?: string;
+          };
+          const wtPath =
+            p.mode === 'main_dir' && p.repoPath
+              ? p.repoPath
+              : `/tmp/work/wt/${p.taskId ?? 'tsk'}`;
+          hostWs!.send(
+            JSON.stringify(
+              createWSFrame(
+                'git.response',
+                {
+                  ok: true,
+                  data: {
+                    worktreePath: wtPath,
+                    branchName: p.branchName ?? 'cc/wt',
+                    mode: p.mode ?? 'worktree',
+                  },
+                },
+                { id: frame.id },
+              ),
+            ),
+          );
+        } else if (frame.type === 'git.worktree.diff') {
+          hostWs!.send(
+            JSON.stringify(
+              createWSFrame(
+                'git.response',
+                { ok: true, data: { files: [], totalAdditions: 0, totalDeletions: 0 } },
+                { id: frame.id },
+              ),
+            ),
+          );
+        } else if (frame.type === 'session.start') {
+          const p = (frame.payload ?? {}) as SessionStartCommand;
+          receivedStarts.push(p);
+          hostWs!.send(
+            JSON.stringify(
+              createWSFrame(
+                'session.response',
+                {
+                  ok: true,
+                  data: {
+                    sessionId: p.sessionId,
+                    externalThreadId: `ext_${p.harness}_${receivedStarts.length}`,
+                  },
+                },
+                { id: frame.id },
+              ),
+            ),
+          );
+        } else if (frame.type === 'session.steer') {
+          const p = (frame.payload ?? {}) as { sessionId: string; taskId?: string; prompt: string };
+          receivedSteers.push(p);
+          hostWs!.send(
+            JSON.stringify(createWSFrame('session.response', { ok: true, data: { ok: true } }, { id: frame.id })),
+          );
+        } else if (frame.type === 'session.interrupt') {
+          const p = (frame.payload ?? {}) as { sessionId: string; taskId?: string };
+          receivedInterrupts.push(p);
+          hostWs!.send(
+            JSON.stringify(
+              createWSFrame('session.response', { ok: true, data: { interrupted: true } }, { id: frame.id }),
+            ),
+          );
+        } else if (frame.type === 'session.send' || frame.type === 'session.close') {
+          hostWs!.send(
+            JSON.stringify(createWSFrame('session.response', { ok: true, data: { ok: true } }, { id: frame.id })),
+          );
+        }
+      });
+
+      hostWs!.once('error', reject);
+    });
+
+    const prjRes = await apiJson<{ id: string }>('/api/projects', {
+      method: 'POST',
+      body: {
+        hostId,
+        name: 'subtask-live-repo',
+        repoPath: '/tmp/work/repo',
+        defaultBranch: 'main',
+      },
+    });
+    projectId = prjRes.data.id;
+  });
+
+  afterAll(async () => {
+    hostWs?.close();
+    await server?.close();
+  });
+
+  it('delivers child [SUBTASK_EVENT] live mid-turn via native session.steer on Codex without interrupting or blocking in thread_queue_items', async () => {
+    const parent = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Codex 总控实时子任务回执测试',
+        description: '验证 Codex 运行中实时接收子任务反馈',
+        mode: 'worktree',
+        harness: 'codex',
+        model: 'gpt-5.4',
+        autoStart: true,
+      },
+    });
+    const parentId = parent.data.id;
+    const parentSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+
+    sendHostEvent(parentId, parentSesId, 'status', {
+      status: 'ready',
+      harness: 'codex',
+      externalThreadId: 'ext_codex_parent_1',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const disp = await apiJson<{
+      result?: { structuredContent?: { subtaskId: string; sessionId: string } };
+    }>('/api/mcp', {
+      method: 'POST',
+      headers: { 'x-cc-task-id': parentId },
+      body: {
+        jsonrpc: '2.0',
+        id: 100,
+        method: 'tools/call',
+        params: {
+          name: 'dispatch',
+          arguments: {
+            role: 'implementer',
+            title: '子任务 Codex Live',
+            goal: '实现模块并回传',
+            worktreeMode: 'main_dir',
+          },
+        },
+      },
+    });
+    const childId = disp.data.result!.structuredContent!.subtaskId;
+    const childSesId = disp.data.result!.structuredContent!.sessionId;
+
+    const startsBefore = receivedStarts.length;
+    const steersBefore = receivedSteers.length;
+    const interruptsBefore = receivedInterrupts.length;
+
+    sendHostEvent(childId, childSesId, 'status', { status: 'idle', turn: 'completed' });
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Must deliver live via session.steer on the running parent without interrupting or spawning a new session
+    const newSteers = receivedSteers.slice(steersBefore).filter((s) => s.sessionId === parentSesId);
+    expect(newSteers).toHaveLength(1);
+    expect(newSteers[0]!.prompt).toContain('[SUBTASK_EVENT]');
+    expect(newSteers[0]!.prompt).toContain(childId);
+
+    const parentInterrupts = receivedInterrupts
+      .slice(interruptsBefore)
+      .filter((i) => i.sessionId === parentSesId);
+    expect(parentInterrupts).toHaveLength(0);
+
+    const dupParentStarts = receivedStarts
+      .slice(startsBefore)
+      .filter((s) => s.taskId === parentId);
+    expect(dupParentStarts).toHaveLength(0);
+
+    // Zero stuck rows in DB and zero rows in user queue API
+    const dbRows = await server.dbHandle.db
+      .select()
+      .from(threadQueueItems)
+      .where(and(eq(threadQueueItems.taskId, parentId), eq(threadQueueItems.status, 'queued')));
+    expect(dbRows).toHaveLength(0);
+
+    const userQueue = await apiJson<{ items: ThreadQueueItemPayload[] }>(
+      `/api/threads/${parentId}/queue`,
+    );
+    expect(userQueue.status).toBe(200);
+    expect(userQueue.data.items).toHaveLength(0);
+  });
+
+  it('isolates [SUBTASK_EVENT] from user queue API, reorder, clear, and interrupt, and piggybacks pending events on parent MCP calls for non-steer harnesses', async () => {
+    const parent = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Antigravity 子任务隔离与 MCP 捎带测试',
+        description: '验证用户队列隔离、原子重排/清空、中断不暂停系统事件，以及 MCP 捎带投递',
+        mode: 'worktree',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        autoStart: true,
+      },
+    });
+    const parentId = parent.data.id;
+    const parentSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+
+    sendHostEvent(parentId, parentSesId, 'status', {
+      status: 'ready',
+      harness: 'antigravity',
+      externalThreadId: 'ext_ag_parent_1',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Enqueue 2 user prompts
+    const qA = await apiJson<{ item: ThreadQueueItemPayload; items: ThreadQueueItemPayload[] }>(
+      `/api/threads/${parentId}/messages`,
+      { method: 'POST', body: { prompt: '用户排队指令 A', dispatchMode: 'queue' } },
+    );
+    expect(qA.status).toBe(202);
+    const qB = await apiJson<{ item: ThreadQueueItemPayload; items: ThreadQueueItemPayload[] }>(
+      `/api/threads/${parentId}/messages`,
+      { method: 'POST', body: { prompt: '用户排队指令 B', dispatchMode: 'queue' } },
+    );
+    expect(qB.status).toBe(202);
+
+    // Dispatch & settle child subtask -> creates coalesced [SUBTASK_EVENT] in DB (non-activeSteer parent)
+    const disp = await apiJson<{
+      result?: { structuredContent?: { subtaskId: string; sessionId: string } };
+    }>('/api/mcp', {
+      method: 'POST',
+      headers: { 'x-cc-task-id': parentId },
+      body: {
+        jsonrpc: '2.0',
+        id: 200,
+        method: 'tools/call',
+        params: {
+          name: 'dispatch',
+          arguments: {
+            role: 'reviewer',
+            title: '子任务 AG Review',
+            goal: '评审并回报',
+            worktreeMode: 'main_dir',
+          },
+        },
+      },
+    });
+    const childId = disp.data.result!.structuredContent!.subtaskId;
+    const childSesId = disp.data.result!.structuredContent!.sessionId;
+
+    sendHostEvent(childId, childSesId, 'status', { status: 'idle', turn: 'completed' });
+    await new Promise((r) => setTimeout(r, 150));
+
+    // 1. User queue endpoint & task detail MUST hide [SUBTASK_EVENT] and show only [qA, qB]
+    const queueRes = await apiJson<{ items: ThreadQueueItemPayload[]; paused: boolean }>(
+      `/api/threads/${parentId}/queue`,
+    );
+    expect(queueRes.status).toBe(200);
+    expect(queueRes.data.items.map((i) => i.id)).toEqual([qA.data.item.id, qB.data.item.id]);
+    expect(queueRes.data.items.some((i) => i.prompt.includes('[SUBTASK_EVENT]'))).toBe(false);
+
+    const detailRes = await apiJson<{ queueItems: ThreadQueueItemPayload[] }>(
+      `/api/tasks/${parentId}`,
+    );
+    expect(detailRes.data.queueItems.map((i) => i.id)).toEqual([qA.data.item.id, qB.data.item.id]);
+
+    // 2. Atomic reorder swaps [qB, qA] without touching [SUBTASK_EVENT]
+    const reorderRes = await apiJson<{ items: ThreadQueueItemPayload[] }>(
+      `/api/threads/${parentId}/queue/reorder`,
+      {
+        method: 'POST',
+        body: { orderedIds: [qB.data.item.id, qA.data.item.id] },
+      },
+    );
+    expect(reorderRes.status).toBe(200);
+    expect(reorderRes.data.items.map((i) => i.id)).toEqual([qB.data.item.id, qA.data.item.id]);
+
+    // 3. User interrupt pauses ONLY user items — [SUBTASK_EVENT] stays 'queued' in DB!
+    const intRes = await apiJson<{ ok: boolean }>(`/api/tasks/${parentId}/interrupt`, {
+      method: 'POST',
+    });
+    expect(intRes.status).toBe(200);
+    const dbAfterInterrupt = await server.dbHandle.db
+      .select()
+      .from(threadQueueItems)
+      .where(eq(threadQueueItems.taskId, parentId));
+    const sysRow = dbAfterInterrupt.find((r) => r.prompt.startsWith('[SUBTASK_EVENT]'));
+    const userRows = dbAfterInterrupt.filter((r) => !r.prompt.startsWith('[SUBTASK_EVENT]'));
+    expect(sysRow?.status).toBe('queued');
+    expect(userRows).toHaveLength(2);
+    expect(userRows.every((r) => r.status === 'paused')).toBe(true);
+
+    // 4. Atomic DELETE /api/threads/:id/queue removes ONLY user items, preserving [SUBTASK_EVENT]
+    const clearRes = await apiJson<{ items: ThreadQueueItemPayload[] }>(
+      `/api/threads/${parentId}/queue`,
+      { method: 'DELETE' },
+    );
+    expect(clearRes.status).toBe(200);
+    expect(clearRes.data.items).toHaveLength(0);
+
+    const dbAfterClear = await server.dbHandle.db
+      .select()
+      .from(threadQueueItems)
+      .where(and(eq(threadQueueItems.taskId, parentId), eq(threadQueueItems.status, 'queued')));
+    expect(dbAfterClear).toHaveLength(1);
+    expect(dbAfterClear[0]!.prompt).toContain(childId);
+
+    // 5. Parent calls MCP `list_tasks` -> receives pending [SUBTASK_EVENT] piggybacked mid-turn & marks it dispatched
+    const mcpCall1 = await apiJson<{
+      result?: {
+        content?: Array<{ type: string; text?: string }>;
+        structuredContent?: { pendingSubtaskEvents?: string[] };
+      };
+    }>('/api/mcp', {
+      method: 'POST',
+      headers: { 'x-cc-task-id': parentId },
+      body: {
+        jsonrpc: '2.0',
+        id: 201,
+        method: 'tools/call',
+        params: {
+          name: 'list_tasks',
+          arguments: {},
+        },
+      },
+    });
+    expect(mcpCall1.status).toBe(200);
+    const piggybacked = mcpCall1.data.result?.structuredContent?.pendingSubtaskEvents ?? [];
+    expect(piggybacked.length).toBeGreaterThanOrEqual(1);
+    expect(piggybacked.join('\n')).toContain('[SUBTASK_EVENT]');
+    expect(piggybacked.join('\n')).toContain(childId);
+
+    // Second MCP call must NOT re-deliver the already-dispatched [SUBTASK_EVENT]
+    const mcpCall2 = await apiJson<{
+      result?: { structuredContent?: { pendingSubtaskEvents?: string[] } };
+    }>('/api/mcp', {
+      method: 'POST',
+      headers: { 'x-cc-task-id': parentId },
+      body: {
+        jsonrpc: '2.0',
+        id: 202,
+        method: 'tools/call',
+        params: {
+          name: 'list_tasks',
+          arguments: {},
+        },
+      },
+    });
+    expect(mcpCall2.status).toBe(200);
+    expect(mcpCall2.data.result?.structuredContent?.pendingSubtaskEvents).toBeUndefined();
+  });
+
+  it('promotes a paused queued user prompt cleanly via mode="send" when task is idle without treating it as a steer interrupt', async () => {
+    const taskRes = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: '空闲态发送已暂停排队消息测试',
+        description: '验证空闲态点击发送队列项时走正常 send 模式而非 steer',
+        mode: 'worktree',
+        harness: 'codex',
+        model: 'gpt-5.4',
+        autoStart: true,
+      },
+    });
+    const taskId = taskRes.data.id;
+    const sesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+
+    sendHostEvent(taskId, sesId, 'status', {
+      status: 'ready',
+      harness: 'codex',
+      externalThreadId: 'ext_codex_idle_promote_1',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Queue a user follow-up while running, then interrupt so task is idle and item is paused
+    const q1 = await apiJson<{ item: ThreadQueueItemPayload; items: ThreadQueueItemPayload[] }>(
+      `/api/threads/${taskId}/messages`,
+      { method: 'POST', body: { prompt: '恢复后立即发送这条排队指令', dispatchMode: 'queue' } },
+    );
+    expect(q1.status).toBe(202);
+
+    const intRes = await apiJson<{ ok: boolean }>(`/api/tasks/${taskId}/interrupt`, {
+      method: 'POST',
+    });
+    expect(intRes.status).toBe(200);
+
+    const steersBefore = receivedSteers.length;
+    const promoteRes = await apiJson<{
+      sessionId: string;
+      steered: boolean;
+      mode: string;
+      items: ThreadQueueItemPayload[];
+    }>(`/api/threads/${taskId}/queue/${q1.data.item.id}/promote`, {
+      method: 'POST',
+      body: {},
+    });
+    expect(promoteRes.status).toBe(200);
+    expect(promoteRes.data.mode).toBe('send');
+    expect(promoteRes.data.steered).toBe(false);
+    expect(promoteRes.data.items).toHaveLength(0);
+    expect(receivedSteers.slice(steersBefore)).toHaveLength(0);
+  });
+});

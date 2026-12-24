@@ -1092,4 +1092,75 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
 
     act(() => root.unmount());
   });
+
+  it('guards WorkflowExecutorPicker custom model input against IME Enter and isolates Escape from parent modals', async () => {
+    const parentEsc = vi.fn();
+    const onWinKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') parentEsc();
+    };
+    window.addEventListener('keydown', onWinKey);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(
+          <WorkflowPage
+            projects={[MOCK_SCRATCH_PROJECT, MOCK_PROJECT]}
+            hosts={[MOCK_HOST]}
+            modelCatalogs={MOCK_CATALOGS}
+            modelChannels={[MOCK_CHANNEL]}
+            onWorkflowStarted={vi.fn()}
+            onOpenTask={vi.fn()}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Open step 1 model StudioSelect and pick the custom model option
+      const modelTrigger = container.querySelector(
+        'button[aria-label="步骤 1 规划 模型"]',
+      ) as HTMLButtonElement;
+      expect(modelTrigger).toBeTruthy();
+      await act(async () => {
+        modelTrigger.click();
+      });
+      const customOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+        el.textContent?.includes('手动输入模型 ID'),
+      ) as HTMLElement;
+      expect(customOpt).toBeTruthy();
+      await act(async () => {
+        customOpt.click();
+      });
+
+      const input = container.querySelector(
+        'input[aria-label="步骤 1 规划 自定义模型 ID"]',
+      ) as HTMLInputElement;
+      expect(input).toBeTruthy();
+
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      await act(async () => {
+        setter.call(input, 'my-custom-model');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+
+      // IME composing Enter must NOT commit/close the input
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+      });
+      expect(container.querySelector('input[aria-label="步骤 1 规划 自定义模型 ID"]')).toBeTruthy();
+
+      // Escape closes custom model input without bubbling to parent modal listener
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(parentEsc).not.toHaveBeenCalled();
+      expect(container.querySelector('input[aria-label="步骤 1 规划 自定义模型 ID"]')).toBeNull();
+    } finally {
+      window.removeEventListener('keydown', onWinKey);
+      act(() => root.unmount());
+    }
+  });
 });
