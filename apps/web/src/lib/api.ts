@@ -684,7 +684,9 @@ export type GoalIterationOutcome =
   | 'continued_missing_sentinel'
   | 'continued_unchecked_ac'
   | 'continued_verify_failed'
+  | 'continued_fallback_switch'
   | 'context_rotated'
+  | 'paused_executor_error'
   | 'blocked_thrash'
   | 'blocked_max_iterations'
   | 'completed';

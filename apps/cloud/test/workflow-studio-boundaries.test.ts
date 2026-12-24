@@ -3,8 +3,15 @@ import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
-import { quotaStates } from '../src/db/schema.js';
+import { ContextService } from '../src/context/service.js';
+import { hostEvents, quotaStates, sessions, stepRuns, tasks, workflowRuns } from '../src/db/schema.js';
+import { PushService } from '../src/push/service.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
+import { SessionService } from '../src/sessions/service.js';
+import { SupervisorEngine } from '../src/supervisor/engine.js';
+import { TaskService } from '../src/tasks/service.js';
+import { TeamService } from '../src/teams/routes.js';
+import { evaluateSharedQuotaProtection, WorkflowEngine } from '../src/workflows/engine.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
   if (!setCookieHeader) return null;
@@ -927,5 +934,91 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     const detail = await apiJson<{ task: { title: string } }>(`/api/tasks/${created.data.id}`);
     expect(detail.status).toBe(200);
     expect(detail.data.task.title).toBe('我们先聊聊登录模块的重构边界');
+  });
+
+  it('un-throttles evaluateSharedQuotaProtection past resetAt, reconciles orphaned running workflows across restarts, and guards offline/slash boundaries in SupervisorEngine', async () => {
+    const db = server.dbHandle.db;
+    await db.delete(quotaStates).where(eq(quotaStates.hostId, onlineHostId));
+    await db.insert(quotaStates).values({
+      id: 'quo_expired_reset_test',
+      hostId: onlineHostId,
+      harness: 'claude',
+      modelKey: 'claude-account',
+      usedPercent: 100,
+      status: 'exhausted',
+      source: 'passive_event',
+      resetAt: new Date(Date.now() - 60_000),
+      detailJson: {},
+    });
+    const sqAfterReset = await evaluateSharedQuotaProtection(db, onlineHostId, 'claude', 'supervisor');
+    expect(sqAfterReset.active).toBe(false);
+    expect(sqAfterReset.quotaStatus).toBe('normal');
+    await db.delete(quotaStates).where(eq(quotaStates.hostId, onlineHostId));
+
+    sessionBehavior = 'hang_for_cancel';
+    const wfRes = await apiJson<{ runId: string; taskId: string }>('/api/workflows/wf_builtin_audit/run', {
+      method: 'POST',
+      body: { projectId, title: 'Restart Reconcile Workflow', description: 'Simulate restart', mode: 'main_dir' },
+    });
+    expect(wfRes.status).toBe(201);
+    const activeStep = await waitFor(async () => {
+      const rows = await db.select().from(stepRuns).where(eq(stepRuns.workflowRunId, wfRes.data.runId));
+      return rows[0]?.sessionId ? rows[0] : null;
+    });
+    await db.update(sessions).set({ status: 'interrupted', endedAt: new Date() }).where(eq(sessions.id, activeStep.sessionId!));
+
+    const taskSvc = new TaskService(db, server.hub);
+    const sesSvc = new SessionService(db, server.hub);
+    const ctxSvc = new ContextService(db, server.hub, taskSvc, sesSvc);
+    const pushSvc = new PushService(db);
+    const freshWfEngine = new WorkflowEngine(db, server.hub, taskSvc, sesSvc, ctxSvc, pushSvc);
+    const rec = await freshWfEngine.reconcileRunningWorkflows(onlineHostId);
+    expect(rec.pausedInterrupted).toBeGreaterThanOrEqual(1);
+
+    const [pausedRun] = await db.select().from(workflowRuns).where(eq(workflowRuns.id, wfRes.data.runId));
+    const [pausedStep] = await db.select().from(stepRuns).where(eq(stepRuns.id, activeStep.id));
+    expect(pausedRun?.status).toBe('paused');
+    expect(pausedStep?.status).toBe('paused');
+    expect(pausedStep?.verdict).toBe('INTERRUPTED');
+    sessionBehavior = 'normal';
+
+    const supEngine = new SupervisorEngine({
+      db,
+      hub: server.hub,
+      taskService: taskSvc,
+      sessionService: sesSvc,
+      contextService: ctxSvc,
+      teamService: new TeamService(db),
+      pushService: pushSvc,
+    });
+    const offlineTask = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId: offlineProjectId,
+        title: 'Offline Supervisor /handoff Guard',
+        description: '',
+        mode: 'main_dir',
+        harness: 'codex',
+        model: 'gpt-5.4',
+        teamTemplateId: 'tpl_default_coding_team',
+        role: 'orchestrator',
+        allowOfflineQueue: true,
+      },
+    });
+    expect(offlineTask.status).toBe(201);
+    await db.insert(hostEvents).values({
+      id: 'ev_sup_slash_test',
+      hostId: offlineHostId,
+      seq: 777,
+      taskId: offlineTask.data.id,
+      sessionId: null,
+      eventType: 'message',
+      payloadJson: { role: 'user', text: '请勿误触发 /handoff 或 /plan 技能' },
+    });
+    const digest = await supEngine.buildProgressDigest(offlineTask.data.id);
+    expect(digest.digestMarkdown).toContain('／handoff');
+    expect(digest.digestMarkdown).toContain('／plan');
+    const wakeOffline = await supEngine.wakeSupervisor(offlineTask.data.id, 'periodic', '检查 /handoff');
+    expect(wakeOffline.skippedHostOffline).toBe(true);
   });
 });

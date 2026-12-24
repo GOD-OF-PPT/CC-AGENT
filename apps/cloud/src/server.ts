@@ -140,6 +140,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     workflowEngine.selectFallbackTarget(hostId, harness, model, channelId),
   );
   await workflowEngine.seedBuiltins();
+  await workflowEngine.reconcileRunningWorkflows();
   const automationScheduler = new AutomationScheduler(
     dbHandle.db,
     hub,
@@ -209,6 +210,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     sessionService,
     contextService,
     pushService,
+    selectFallbackTarget: (hostId, harness, model, channelId) =>
+      workflowEngine.selectFallbackTarget(hostId, harness, model, channelId ?? null),
     settleDelayMs: options.goalEngineOptions?.settleDelayMs,
     sweepIntervalMs: options.goalEngineOptions?.sweepIntervalMs,
   });

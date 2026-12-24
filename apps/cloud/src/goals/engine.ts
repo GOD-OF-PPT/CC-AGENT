@@ -6,7 +6,7 @@ import {
   type HarnessKind,
   type WorktreeReadFileCommand,
 } from '@cc-agent/protocol';
-import { and, desc, eq, isNull } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
@@ -46,6 +46,12 @@ export interface GoalEngineDeps {
   sessionService: SessionService;
   contextService?: ContextService;
   pushService?: PushService;
+  selectFallbackTarget?: (
+    hostId: string,
+    currentHarness: string,
+    currentModel: string,
+    currentChannelId?: string | null,
+  ) => Promise<{ harness: HarnessKind; channelId: string | null; model: string; effort: string; via: string } | null>;
   settleDelayMs?: number;
   sweepIntervalMs?: number;
 }
@@ -91,6 +97,7 @@ export class GoalEngine {
   private readonly settleDelayMs: number;
   private readonly sweepIntervalMs: number;
   private readonly activeEvaluations = new Set<string>();
+  private readonly activeVerifications = new Set<string>();
   private readonly pendingTimers = new Map<string, NodeJS.Timeout>();
   private sweepTimer: NodeJS.Timeout | null = null;
   private stopped = false;
@@ -104,6 +111,15 @@ export class GoalEngine {
       if (this.stopped) return;
       if (isSideChannelRole(info.sessionRole)) return;
       this.scheduleTurnEvaluation(info);
+    });
+
+    this.deps.hub.onHostOnline?.((hostId) => {
+      if (this.stopped) return;
+      const timer = setTimeout(() => {
+        if (this.stopped) return;
+        void this.runSafetyNetSweep(hostId).catch(() => {});
+      }, Math.min(250, this.settleDelayMs));
+      timer.unref?.();
     });
   }
 
@@ -143,27 +159,34 @@ export class GoalEngine {
   }
 
   /**
-   * Crash/reconnect recovery safety net: only picks up active goals stuck in `review`
-   * for >45s (e.g. if Cloud restarted or Host briefly disconnected right as a turn settled).
+   * Crash/reconnect recovery safety net: picks up active goals stuck in `review`/`failed`
+   * or orphaned in `verifying` across a Cloud restart / Host reconnect.
    */
-  async runSafetyNetSweep(): Promise<void> {
+  async runSafetyNetSweep(targetHostId?: string): Promise<void> {
     if (this.stopped) return;
-    const rows = await this.deps.db
-      .select()
-      .from(tasks)
-      .where(and(eq(tasks.status, 'review'), isNull(tasks.archivedAt)));
+    const whereClause = targetHostId
+      ? and(
+          eq(tasks.hostId, targetHostId),
+          inArray(tasks.status, ['review', 'failed']),
+          isNull(tasks.archivedAt),
+        )
+      : and(inArray(tasks.status, ['review', 'failed']), isNull(tasks.archivedAt));
+    const rows = await this.deps.db.select().from(tasks).where(whereClause);
     const nowMs = Date.now();
     for (const row of rows) {
       const goal = row.goalJson as TaskGoalContract | null | undefined;
-      if (!goal || goal.status !== 'active') continue;
+      const isOrphanedVerifying =
+        goal?.status === 'verifying' && !this.activeVerifications.has(row.id);
+      if (!goal || (goal.status !== 'active' && !isOrphanedVerifying)) continue;
       if (this.activeEvaluations.has(row.id) || this.pendingTimers.has(row.id)) continue;
       const updatedMs = row.updatedAt instanceof Date ? row.updatedAt.getTime() : 0;
-      if (nowMs - updatedMs < 45_000) continue;
+      const minAgeMs = targetHostId || isOrphanedVerifying ? 0 : 45_000;
+      if (nowMs - updatedMs < minAgeMs) continue;
       if (!this.deps.hub.isHostOnline(row.hostId)) continue;
       await this.evaluateSettledTurn({
         hostId: row.hostId,
         taskId: row.id,
-        status: 'idle',
+        status: row.status === 'failed' ? 'failed' : 'idle',
       }).catch(() => {});
     }
   }
@@ -539,6 +562,7 @@ export class GoalEngine {
       await this.persistAndBroadcastGoal(task, verifyingGoal, { syncArtifact: false });
 
       let verifyRes: { ok: boolean; exitCode: number; timedOut?: boolean; durationMs?: number; output: string };
+      this.activeVerifications.add(task.id);
       try {
         verifyRes = await this.deps.taskService.verifyWorktreeCommand(task, cmd, 180);
       } catch (err) {
@@ -547,6 +571,8 @@ export class GoalEngine {
           exitCode: 1,
           output: err instanceof Error ? err.message : String(err),
         };
+      } finally {
+        this.activeVerifications.delete(task.id);
       }
       const passed = Boolean(verifyRes.ok && verifyRes.exitCode === 0);
       const nextStatus = existing ? existing.status : 'active';
@@ -784,8 +810,13 @@ export class GoalEngine {
         .limit(1);
       if (!task) return;
 
-      const goal = task.goalJson as TaskGoalContract | null | undefined;
-      if (!goal || goal.status !== 'active') return;
+      const rawGoal = task.goalJson as TaskGoalContract | null | undefined;
+      const isOrphanedVerifying =
+        rawGoal?.status === 'verifying' && !this.activeVerifications.has(task.id);
+      if (!rawGoal || (rawGoal.status !== 'active' && !isOrphanedVerifying)) return;
+      const goal: TaskGoalContract = isOrphanedVerifying
+        ? { ...rawGoal, status: 'active', updatedAt: new Date().toISOString() }
+        : rawGoal;
       if (
         task.status === 'completed' ||
         task.status === 'cancelled' ||
@@ -864,7 +895,9 @@ export class GoalEngine {
         const isInfraInterrupt =
           statusPayload.kind === 'host_interrupted' ||
           statusPayload.reason === 'host_process_restarted' ||
-          statusPayload.reason === 'host_disconnected';
+          statusPayload.reason === 'host_disconnected' ||
+          statusPayload.reason === 'host_offline' ||
+          statusPayload.reason === 'startup_host_offline';
         if (!isInfraInterrupt) {
           const pausedGoal: TaskGoalContract = {
             ...goal,
@@ -879,6 +912,109 @@ export class GoalEngine {
           });
           return;
         }
+      }
+
+      // Guard 3.5: Failed primary turn (quota 429 / upstream 5xx / auth / CLI error)
+      if (latestPrimary?.status === 'failed' || task.status === 'failed' || (!latestPrimary && info.status === 'failed')) {
+        const recentFailEvents = latestPrimary
+          ? await this.deps.db
+              .select({ eventType: hostEvents.eventType, payloadJson: hostEvents.payloadJson })
+              .from(hostEvents)
+              .where(and(eq(hostEvents.taskId, task.id), eq(hostEvents.sessionId, latestPrimary.id)))
+              .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
+              .limit(12)
+          : [];
+        let errExcerpt = '';
+        let fallbackStatusReason = '';
+        for (const ev of recentFailEvents) {
+          const p = (ev.payloadJson ?? {}) as Record<string, unknown>;
+          const candidate = String(p.message ?? p.error ?? p.detail ?? p.reason ?? p.text ?? '').trim();
+          if (!candidate || candidate === 'failed') continue;
+          if (ev.eventType === 'rate_limit' || ev.eventType === 'error') {
+            errExcerpt = candidate;
+            break;
+          }
+          if (ev.eventType === 'status' && p.status === 'failed' && !fallbackStatusReason) {
+            fallbackStatusReason = candidate;
+          }
+        }
+        if (!errExcerpt) errExcerpt = fallbackStatusReason;
+        const ratchetOnFail = await this.readAndMergeWorktreeGoalJson(task, goal);
+        const preservedGoal = ratchetOnFail.contract;
+        const isHardConfigErr =
+          /invalid model|unknown model|unsupported model|authentication required|not logged in|binary not found/i.test(errExcerpt);
+
+        if (Boolean(task.autoSwitchEnabled) && !isHardConfigErr && this.deps.selectFallbackTarget && this.deps.hub.isHostOnline(task.hostId)) {
+          const fb = await this.deps.selectFallbackTarget(task.hostId, task.harness, task.model, task.channelId ?? null).catch(() => null);
+          if (fb) {
+            if (!task.originalHarness) {
+              await this.deps.db
+                .update(tasks)
+                .set({ originalHarness: task.harness, originalChannelId: task.channelId ?? null, originalModel: task.model, updatedAt: new Date() })
+                .where(eq(tasks.id, task.id));
+            }
+            const nextRound = Math.min(preservedGoal.maxIterations, preservedGoal.currentIteration + 1);
+            const nowIso = new Date().toISOString();
+            const provisionalGoal: TaskGoalContract = { ...preservedGoal, currentIteration: nextRound, updatedAt: nowIso };
+            const built = buildGoalContinuationPrompts({
+              goal: provisionalGoal,
+              reasonCode: 'missing_sentinel',
+              rejectedEmptyEvidenceIds: ratchetOnFail.rejectedEmptyEvidenceIds,
+            });
+            const switchReason = `执行器触发限流或异常${errExcerpt ? `（${errExcerpt.slice(0, 100)}）` : ''}，已自动轮转至备选 ${fb.harness}/${fb.model} 继续推进`;
+            const switchedGoal: TaskGoalContract = {
+              ...provisionalGoal,
+              lastDecisionReason: switchReason,
+              history: appendGoalHistory(preservedGoal.history, {
+                round: nextRound,
+                ts: nowIso,
+                sessionId: latestPrimary?.id ?? null,
+                outcome: 'continued_fallback_switch',
+                reason: switchReason,
+              }),
+            };
+            const persistedTask = await this.persistAndBroadcastGoal(task, switchedGoal, {
+              syncArtifact: true,
+              timelineStatus: 'active',
+              timelineSummary: switchReason,
+            });
+            await this.deps.sessionService.switchExecutor(persistedTask, this.deps.taskService, {
+              targetHarness: fb.harness,
+              targetChannelId: fb.channelId,
+              targetModel: fb.model,
+              targetEffort: fb.effort,
+              executionMode: 'execute',
+              followUpPrompt: built.wirePrompt,
+              reason: `目标模式异常/限流自动轮转 (${fb.via})`,
+              actor: 'system:goal-engine',
+            });
+            return;
+          }
+        }
+
+        const pausedAt = new Date().toISOString();
+        const pauseReason = errExcerpt
+          ? `执行器异常中断（${errExcerpt.slice(0, 140)}），目标模式已自动暂停以避免空耗重试；待配额恢复或切换可用模型后可一键继续推进`
+          : '执行器会话异常失败，目标模式已自动暂停以避免空耗重试；排查或切换模型后可一键继续推进';
+        const pausedGoal: TaskGoalContract = {
+          ...preservedGoal,
+          status: 'paused',
+          lastDecisionReason: pauseReason,
+          history: appendGoalHistory(preservedGoal.history, {
+            round: preservedGoal.currentIteration,
+            ts: pausedAt,
+            sessionId: latestPrimary?.id ?? null,
+            outcome: 'paused_executor_error',
+            reason: pauseReason,
+          }),
+          updatedAt: pausedAt,
+        };
+        await this.persistAndBroadcastGoal(task, pausedGoal, {
+          syncArtifact: true,
+          timelineStatus: 'paused',
+          timelineSummary: pauseReason,
+        });
+        return;
       }
 
       // Guard 4: Active child subtasks (helper awareness)
@@ -959,6 +1095,7 @@ export class GoalEngine {
           await this.persistAndBroadcastGoal(task, verifyingState, { syncArtifact: false });
 
           let verifyRes: { ok: boolean; exitCode: number; output: string };
+          this.activeVerifications.add(task.id);
           try {
             verifyRes = await this.deps.taskService.verifyWorktreeCommand(task, verifyCmd, 180);
           } catch (err) {
@@ -967,10 +1104,30 @@ export class GoalEngine {
               exitCode: 1,
               output: err instanceof Error ? err.message : String(err),
             };
+          } finally {
+            this.activeVerifications.delete(task.id);
           }
 
-          const clippedOut = (verifyRes.output ?? '').slice(-3000);
+          const rawVerifyOut = verifyRes.output ?? '';
           const verifyOk = Boolean(verifyRes.ok && verifyRes.exitCode === 0);
+          if (
+            !verifyOk &&
+            (!this.deps.hub.isHostOnline(task.hostId) ||
+              /\b(?:host .* disconnected|offline|not connected|cannot reach host)\b/i.test(
+                rawVerifyOut,
+              ))
+          ) {
+            const holdGoal: TaskGoalContract = {
+              ...workingGoal,
+              status: 'active',
+              lastDecisionReason: '验证门禁执行期间宿主机离线断连，待宿主机恢复在线后自动重新验证',
+              updatedAt: new Date().toISOString(),
+            };
+            await this.persistAndBroadcastGoal(task, holdGoal, { syncArtifact: false });
+            return;
+          }
+
+          const clippedOut = rawVerifyOut.slice(-3000);
           workingGoal = {
             ...workingGoal,
             status: 'active',

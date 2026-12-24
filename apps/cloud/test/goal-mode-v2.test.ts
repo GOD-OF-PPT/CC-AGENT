@@ -1,8 +1,11 @@
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
+import { tasks } from '../src/db/schema.js';
 import {
+  buildGoalContinuationPrompts,
   createInitialGoalContract,
   extractDefaultAcceptanceCriteria,
   extractGoalSlashCommand,
@@ -79,6 +82,24 @@ describe('Goal Mode 2.0: Pure Contract Helpers & End-to-End Event-Driven GoalEng
       extractSessionContextPercent({ tokenUsage: { last: { totalTokens: 210_000 }, modelContextWindow: 272_000 } }, 'codex')
         ?.percent,
     ).toBe(77);
+
+    // Neutralizes embedded slash commands in objective, criteria, and verifyOutput without mangling file paths
+    const slashGoal = createInitialGoalContract({
+      objective: '修复 /handoff 误触发并检查 /tmp/repo/src/auth.ts',
+      acceptanceCriteria: [{ id: 'ac-1', title: '禁止触发 /learn 或 /plan', passes: false }],
+      verifyCommand: 'pnpm test',
+    });
+    const builtSlash = buildGoalContinuationPrompts({
+      goal: slashGoal,
+      reasonCode: 'verify_failed',
+      verifyExitCode: 1,
+      verifyOutput: 'FAIL /tmp/repo/src/auth.ts\nHint: run /handoff or /compact to reset',
+    });
+    expect(builtSlash.wirePrompt).toContain('／handoff');
+    expect(builtSlash.wirePrompt).toContain('／learn');
+    expect(builtSlash.wirePrompt).toContain('／compact');
+    expect(builtSlash.wirePrompt).toContain('/tmp/repo/src/auth.ts');
+    expect(builtSlash.wirePrompt).not.toMatch(/(^|\s)\/(?:handoff|learn|plan|compact)\b/);
   });
 
   describe('Live Cloud GoalEngine Loop (Turn-Settled Interception, Ratchet, Verify Gate, Anti-Thrash & Auto-Handoff)', () => {
@@ -206,7 +227,10 @@ describe('Goal Mode 2.0: Pure Contract Helpers & End-to-End Event-Driven GoalEng
                   'git.worktree.read_file',
                   'git.checkpoints',
                 ],
-                clis: [{ kind: 'codex', installed: true, credentialPresent: true }],
+                clis: [
+                  { kind: 'codex', installed: true, credentialPresent: true },
+                  { kind: 'claude', installed: true, credentialPresent: true },
+                ],
               }),
             ),
           );
@@ -564,6 +588,73 @@ describe('Goal Mode 2.0: Pure Contract Helpers & End-to-End Event-Driven GoalEng
       expect(rotatedGoal.currentIteration).toBe(2);
       expect(rotatedGoal.lastDecisionReason).toContain('82%');
       expect((sessionStartsByTask.get(taskId) ?? 0)).toBeGreaterThan(initialStarts);
+    });
+
+    it('pauses honestly on failed turn without auto-switch, rotates to fallback when autoSwitchEnabled=true, and self-heals orphaned verifying state', async () => {
+      const noSwitch = await apiJson<{ id: string }>('/api/tasks', {
+        method: 'POST',
+        body: { projectId, title: 'Failed Turn Honest Pause', description: '/goal 验证失败回合自动暂停', harness: 'codex', model: 'gpt-5.4', goal: { enabled: true, maxIterations: 8 } },
+      });
+      const failTaskId = noSwitch.data.id;
+      const failSesId = (await apiJson<{ sessions: Array<{ id: string }> }>(`/api/tasks/${failTaskId}`)).data.sessions[0]!.id;
+      const promptsBeforeFail = (sessionPromptsByTask.get(failTaskId) ?? []).length;
+
+      emitHostEvent(failTaskId, failSesId, 'error', { message: 'Upstream 502 Bad Gateway' });
+      emitHostEvent(failTaskId, failSesId, 'status', { status: 'failed', reason: 'upstream_502' });
+
+      const pausedGoal = await waitFor(async () => {
+        const d = await apiJson<{ task: { goal: TaskGoalContract | null } }>(`/api/tasks/${failTaskId}`);
+        return d.data.task.goal?.status === 'paused' ? d.data.task.goal : null;
+      });
+      expect(pausedGoal.history.at(-1)?.outcome).toBe('paused_executor_error');
+      expect(pausedGoal.lastDecisionReason).toContain('502 Bad Gateway');
+      expect((sessionPromptsByTask.get(failTaskId) ?? []).length).toBe(promptsBeforeFail);
+
+      const withSwitch = await apiJson<{ id: string }>('/api/tasks', {
+        method: 'POST',
+        body: { projectId, title: 'Failed Turn Fallback Switch', description: '/goal 验证故障自动轮转', harness: 'codex', model: 'gpt-5.4', goal: { enabled: true, maxIterations: 8 } },
+      });
+      const swTaskId = withSwitch.data.id;
+      await server.dbHandle.db.update(tasks).set({ autoSwitchEnabled: true }).where(eq(tasks.id, swTaskId));
+      const swSesId = (await apiJson<{ sessions: Array<{ id: string }> }>(`/api/tasks/${swTaskId}`)).data.sessions[0]!.id;
+
+      emitHostEvent(swTaskId, swSesId, 'error', { message: 'Upstream 503 Service Unavailable' });
+      emitHostEvent(swTaskId, swSesId, 'status', { status: 'failed', reason: 'upstream_503' });
+
+      const switchedState = await waitFor(async () => {
+        const d = await apiJson<{ task: { harness: string; originalHarness: string | null; goal: TaskGoalContract | null } }>(`/api/tasks/${swTaskId}`);
+        return d.data.task.goal?.history.some((h) => h.outcome === 'continued_fallback_switch') ? d.data.task : null;
+      });
+      expect(switchedState.harness).not.toBe('codex');
+      expect(switchedState.originalHarness).toBe('codex');
+
+      verifyMockResult = { ok: true, exitCode: 0, output: 'All green' };
+      const orphan = await apiJson<{ id: string; goal: TaskGoalContract }>('/api/tasks', {
+        method: 'POST',
+        body: { projectId, title: 'Orphaned Verifying Self-Heal', description: '/goal 验证重启残留 verifying 自愈', harness: 'codex', model: 'gpt-5.4', goal: { enabled: true, verifyCommand: 'pnpm test', maxIterations: 6 } },
+      });
+      const orphanId = orphan.data.id;
+      const orphanSesId = (await apiJson<{ sessions: Array<{ id: string }> }>(`/api/tasks/${orphanId}`)).data.sessions[0]!.id;
+      await apiJson('/api/mcp', {
+        method: 'POST',
+        body: {
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'tools/call',
+          params: { name: 'update_goal_progress', arguments: { taskId: orphanId, criteriaUpdates: [{ id: 'ac-1', passes: true, evidence: 'verified locally' }] } },
+        },
+      });
+      const latestOrphan = await apiJson<{ goal: TaskGoalContract }>(`/api/tasks/${orphanId}/goal`);
+      await server.dbHandle.db.update(tasks).set({ status: 'review', goalJson: { ...latestOrphan.data.goal, status: 'verifying' } }).where(eq(tasks.id, orphanId));
+
+      emitHostEvent(orphanId, orphanSesId, 'message', { role: 'assistant', text: '全部验证通过。\n<!-- GOAL_COMPLETE -->' });
+      emitHostEvent(orphanId, orphanSesId, 'status', { status: 'idle' });
+
+      const healed = await waitFor(async () => {
+        const d = await apiJson<{ task: { goal: TaskGoalContract | null } }>(`/api/tasks/${orphanId}`);
+        return d.data.task.goal?.status === 'completed' ? d.data.task.goal : null;
+      });
+      expect(healed.status).toBe('completed');
     });
   });
 });
