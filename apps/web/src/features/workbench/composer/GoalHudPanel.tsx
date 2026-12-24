@@ -95,9 +95,13 @@ export function GoalHudPanel({
   const [editVerifyCmd, setEditVerifyCmd] = useState('');
   const [editMaxIter, setEditMaxIter] = useState(15);
   const [editAutoRotate, setEditAutoRotate] = useState(true);
+  const [isEditorDirty, setIsEditorDirty] = useState(false);
 
+  const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const objectiveRef = useRef<HTMLTextAreaElement | null>(null);
   const fetchedSuggestionsForRef = useRef<string | null>(null);
+  const prevTaskIdRef = useRef<string | null | undefined>(taskId);
+  const prevDrawerOpenRef = useRef(false);
 
   const isDrawerOpen = expanded || openConfigurator;
   const isTaskWithGoal = composerMode === 'task' && Boolean(taskGoal);
@@ -109,8 +113,36 @@ export function GoalHudPanel({
     window.setTimeout(() => objectiveRef.current?.focus(), 0);
   }, [openConfigurator]);
 
-  // Sync editor state from active taskGoal or draftGoal when drawer opens or source updates
+  // Sync editor state from active taskGoal or draftGoal when drawer opens or source updates,
+  // while protecting unsaved user edits in an open dirty drawer from background WS turn updates.
   useEffect(() => {
+    const taskChanged = prevTaskIdRef.current !== taskId;
+    const justOpened = !prevDrawerOpenRef.current && isDrawerOpen;
+    prevTaskIdRef.current = taskId;
+    prevDrawerOpenRef.current = isDrawerOpen;
+
+    const preserveDirtyEdits = isDrawerOpen && isEditorDirty && !taskChanged && !justOpened;
+    if (preserveDirtyEdits) {
+      if (composerMode === 'task' && taskGoal) {
+        const remoteById = new Map(taskGoal.acceptanceCriteria.map((c) => [c.id, c]));
+        setEditCriteria((prev) =>
+          prev.map((local) => {
+            const remote = remoteById.get(local.id);
+            if (!remote || local.passes || !remote.passes) return local;
+            return {
+              ...local,
+              passes: true,
+              evidence: remote.evidence || local.evidence,
+            };
+          }),
+        );
+      }
+      return;
+    }
+
+    if (taskChanged || justOpened) {
+      setIsEditorDirty(false);
+    }
     if (composerMode === 'task' && taskGoal) {
       setEditObjective(taskGoal.objective);
       setEditCriteria(taskGoal.acceptanceCriteria);
@@ -124,7 +156,7 @@ export function GoalHudPanel({
       setEditMaxIter(draftGoal.maxIterations);
       setEditAutoRotate(draftGoal.autoRotateContext);
     }
-  }, [composerMode, taskGoal, draftGoal, isDrawerOpen]);
+  }, [composerMode, taskId, taskGoal, draftGoal, isDrawerOpen, isEditorDirty]);
 
   // Lazily fetch suggested safe verify commands when drawer opens for a task
   useEffect(() => {
@@ -167,6 +199,7 @@ export function GoalHudPanel({
   }
 
   function closeDrawer() {
+    setIsEditorDirty(false);
     setExpanded(false);
     onCloseConfigurator?.();
   }
@@ -181,6 +214,7 @@ export function GoalHudPanel({
     ];
     setEditCriteria(nextList);
     setNewAcText('');
+    setIsEditorDirty(true);
   }
 
   function handleToggleCriterion(id: string) {
@@ -204,6 +238,7 @@ export function GoalHudPanel({
 
   function handleRemoveCriterion(id: string) {
     setEditCriteria((prev) => prev.filter((item) => item.id !== id));
+    setIsEditorDirty(true);
   }
 
   async function handleSaveContract(reviveNow: boolean) {
@@ -249,6 +284,7 @@ export function GoalHudPanel({
       {/* Compact 1-Line Live HUD Header */}
       <div className="v3-goal-hud-bar">
         <button
+          ref={toggleBtnRef}
           type="button"
           className="v3-goal-hud-toggle"
           onClick={() => (isDrawerOpen ? closeDrawer() : setExpanded(true))}
@@ -306,7 +342,7 @@ export function GoalHudPanel({
         <div className="v3-goal-hud-actions">
           {taskGoal ? (
             <>
-              {taskGoal.status === 'active' && (
+              {(taskGoal.status === 'active' || taskGoal.status === 'verifying') && (
                 <button
                   type="button"
                   className="cc-mini-btn"
@@ -386,7 +422,21 @@ export function GoalHudPanel({
 
       {/* Expandable Contract & Interactive Acceptance Checklist Drawer */}
       {isDrawerOpen && (
-        <div className="v3-goal-hud-drawer">
+        <div
+          className="v3-goal-hud-drawer"
+          data-escape-trap="true"
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!controlsDisabled) {
+                closeDrawer();
+                window.setTimeout(() => toggleBtnRef.current?.focus(), 0);
+              }
+            }
+          }}
+        >
           <div className="v3-goal-hud-field">
             <label className="v3-goal-hud-label">目标总纲（留空时自动以发送的首条指令作为目标）</label>
             <textarea
@@ -396,7 +446,10 @@ export function GoalHudPanel({
               value={editObjective}
               disabled={controlsDisabled}
               placeholder="例如：重构鉴权模块，补齐单测并确保 pnpm typecheck && pnpm test 全绿…"
-              onChange={(e) => setEditObjective(e.target.value)}
+              onChange={(e) => {
+                setEditObjective(e.target.value);
+                setIsEditorDirty(true);
+              }}
             />
           </div>
 
@@ -450,7 +503,10 @@ export function GoalHudPanel({
                 value={newAcText}
                 disabled={controlsDisabled}
                 placeholder="添加具体验收条件，按 Enter 加入清单…"
-                onChange={(e) => setNewAcText(e.target.value)}
+                onChange={(e) => {
+                  setNewAcText(e.target.value);
+                  setIsEditorDirty(true);
+                }}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Enter') {
@@ -481,7 +537,10 @@ export function GoalHudPanel({
                 value={editVerifyCmd}
                 disabled={controlsDisabled}
                 placeholder="如：pnpm test 或 go test ./..."
-                onChange={(e) => setEditVerifyCmd(e.target.value)}
+                onChange={(e) => {
+                  setEditVerifyCmd(e.target.value);
+                  setIsEditorDirty(true);
+                }}
               />
               {suggestedCmds.length > 0 && (
                 <div className="v3-goal-suggest-chips">
@@ -490,7 +549,10 @@ export function GoalHudPanel({
                       key={cmd}
                       type="button"
                       className={`v3-goal-suggest-chip mono ${editVerifyCmd === cmd ? 'active' : ''}`}
-                      onClick={() => setEditVerifyCmd(cmd)}
+                      onClick={() => {
+                        setEditVerifyCmd(cmd);
+                        setIsEditorDirty(true);
+                      }}
                     >
                       {cmd}
                     </button>
@@ -509,7 +571,10 @@ export function GoalHudPanel({
                       key={n}
                       type="button"
                       className={`v3-goal-suggest-chip mono ${editMaxIter === n ? 'active' : ''}`}
-                      onClick={() => setEditMaxIter(n)}
+                      onClick={() => {
+                        setEditMaxIter(n);
+                        setIsEditorDirty(true);
+                      }}
                     >
                       {n}
                     </button>
@@ -520,7 +585,10 @@ export function GoalHudPanel({
                     type="checkbox"
                     checked={editAutoRotate}
                     disabled={controlsDisabled}
-                    onChange={(e) => setEditAutoRotate(e.target.checked)}
+                    onChange={(e) => {
+                      setEditAutoRotate(e.target.checked);
+                      setIsEditorDirty(true);
+                    }}
                   />
                   <span>上下文 ≥ 75% 自动换新会话接力（防上下文腐烂）</span>
                 </label>

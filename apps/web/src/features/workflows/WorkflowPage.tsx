@@ -87,9 +87,25 @@ const WORKFLOW_RUN_STATUS_LABELS: Record<string, string> = {
   completed: '已完成',
   failed: '失败',
   cancelled: '已终止',
-  paused: '已暂停（额度耗尽）',
+  paused: '已暂停',
   queued: '排队中',
 };
+
+export function formatWorkflowRunStatusLabel(
+  run: Pick<WorkflowRunItem, 'status' | 'steps'>,
+): string {
+  if (run.status !== 'paused') {
+    return WORKFLOW_RUN_STATUS_LABELS[run.status] ?? run.status;
+  }
+  const latestPaused = [...(run.steps ?? [])].reverse().find((s) => s.status === 'paused');
+  if (latestPaused?.verdict === 'QUOTA_EXHAUSTED') {
+    return '已暂停（额度耗尽）';
+  }
+  if (latestPaused?.verdict === 'INTERRUPTED') {
+    return '已暂停（连接中断）';
+  }
+  return '已暂停';
+}
 
 const BUILTIN_HARNESS_OPTIONS: Array<{ kind: HarnessKind; label: string }> = [
   { kind: 'claude', label: 'Claude Code' },
@@ -2311,7 +2327,7 @@ export function WorkflowPage({
               <div key={r.id} className="cc-wf-active-strip-row">
                 <div className="cc-wf-active-strip-meta">
                   <Badge tone={r.status === 'paused' ? 'amber' : 'blue'}>
-                    {WORKFLOW_RUN_STATUS_LABELS[r.status] ?? r.status}
+                    {formatWorkflowRunStatusLabel(r)}
                   </Badge>
                   <strong className="cc-wf-active-strip-title">{r.taskTitle || wfName}</strong>
                   <span className="cc-wf-active-strip-sub">
@@ -3374,7 +3390,7 @@ export function WorkflowPage({
                   <div key={r.id} className="cc-wf-run-card">
                     <div className="cc-wf-run-head">
                       <div className="cc-wf-run-title-wrap">
-                        <Badge tone={statusTone}>{WORKFLOW_RUN_STATUS_LABELS[r.status] ?? r.status}</Badge>
+                        <Badge tone={statusTone}>{formatWorkflowRunStatusLabel(r)}</Badge>
                         <strong className="cc-wf-run-task-title">{r.taskTitle || wfName}</strong>
                         {projName && <Badge tone="default">{projName}</Badge>}
                       </div>
@@ -3461,7 +3477,9 @@ export function WorkflowPage({
                                       ? '达上限转复核'
                                       : sr.verdict === 'QUOTA_EXHAUSTED'
                                         ? '额度耗尽已暂停'
-                                        : '打回修复'}
+                                        : sr.verdict === 'INTERRUPTED'
+                                          ? '中断待恢复'
+                                          : '打回修复'}
                                 </span>
                               )}
                             </span>

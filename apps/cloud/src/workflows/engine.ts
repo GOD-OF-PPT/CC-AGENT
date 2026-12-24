@@ -5,7 +5,7 @@ import {
   type PermissionLevel,
   type SequencedEventEnvelope,
 } from '@cc-agent/protocol';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import { isDroidCoreModel } from '../channels/factorySubscription.js';
 import type { ModelChannelService } from '../channels/service.js';
@@ -13,11 +13,13 @@ import { isExhaustedRateLimitEventPayload } from '../context/ledger.js';
 import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
 import {
+  hostEvents,
   hosts,
   modelChannels,
   modelGroups,
   projects,
   quotaStates,
+  sessions,
   stepRuns,
   tasks,
   threadQueueItems,
@@ -129,8 +131,18 @@ export async function evaluateSharedQuotaProtection(
       .where(and(eq(quotaStates.hostId, hostId), eq(quotaStates.harness, harness)))
   ).filter((r) => !r.modelKey.startsWith('channel:'));
 
-  const worst = rows.find((r) => r.status === 'exhausted') ?? rows.find((r) => r.status === 'warning') ?? rows[0];
-  const status = worst?.status ?? 'normal';
+  const nowMs = Date.now();
+  const isRowStillWarning = (row: { status: string; resetAt?: Date | string | null }): boolean => {
+    if (row.status !== 'warning') return false;
+    if (row.resetAt) {
+      const ts = row.resetAt instanceof Date ? row.resetAt.getTime() : Date.parse(String(row.resetAt));
+      if (Number.isFinite(ts) && ts <= nowMs) return false;
+    }
+    return true;
+  };
+  const worstExhausted = rows.find((r) => isQuotaRowStillExhausted(r));
+  const worstWarning = rows.find((r) => isRowStillWarning(r));
+  const status = worstExhausted ? 'exhausted' : worstWarning ? 'warning' : 'normal';
 
   if (status === 'warning' || status === 'exhausted') {
     if (priority >= 4) {
@@ -453,6 +465,9 @@ export class WorkflowEngine {
     this.contextService = contextService;
     this.push = push;
     this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
+    this.hub.onHostOnline?.((hostId) => {
+      void this.reconcileRunningWorkflows(hostId).catch(() => {});
+    });
     this.sessionService.onSoftBudgetExceeded(({ taskId, sessionId }) => {
       void (async () => {
         const switched = await this.maybeAutoSwitch(taskId, sessionId);
@@ -482,6 +497,149 @@ export class WorkflowEngine {
 
   setChannelService(channelService: ModelChannelService): void {
     this.channelService = channelService;
+  }
+
+  private async loadWorkflowStepsForTask(task: TaskRow, workflowId: string): Promise<WorkflowStepDef[]> {
+    const ref = task.sourceRefJson && typeof task.sourceRefJson === 'object' ? (task.sourceRefJson as Record<string, unknown>) : null;
+    if (Array.isArray(ref?.stepsSnapshot) && ref.stepsSnapshot.length > 0) return ref.stepsSnapshot as WorkflowStepDef[];
+    const [wf] = await this.db.select().from(workflows).where(eq(workflows.id, workflowId)).limit(1);
+    return (wf?.stepsJson ?? []) as WorkflowStepDef[];
+  }
+
+  private async loadPersistedSessionAssistantText(sessionId: string): Promise<string[]> {
+    const evRows = await this.db
+      .select({ payloadJson: hostEvents.payloadJson })
+      .from(hostEvents)
+      .where(and(eq(hostEvents.sessionId, sessionId), eq(hostEvents.eventType, 'message')))
+      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+    const out: string[] = [];
+    for (const r of evRows) {
+      const p = (r.payloadJson ?? {}) as Record<string, unknown>;
+      if (p.role !== 'user' && typeof p.text === 'string' && p.text) out.push(p.text);
+    }
+    return out;
+  }
+
+  private async rehydrateStepTrackerForSession(sessionId: string): Promise<ActiveStepTracker | null> {
+    const existing = this.activeStepsBySession.get(sessionId);
+    if (existing) return existing;
+    const [activeStepRun] = await this.db
+      .select()
+      .from(stepRuns)
+      .where(and(eq(stepRuns.sessionId, sessionId), eq(stepRuns.status, 'running')))
+      .orderBy(desc(stepRuns.startedAt))
+      .limit(1);
+    if (!activeStepRun) return null;
+    const [run] = await this.db
+      .select()
+      .from(workflowRuns)
+      .where(and(eq(workflowRuns.id, activeStepRun.workflowRunId), eq(workflowRuns.status, 'running')))
+      .limit(1);
+    if (!run) return null;
+    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, run.taskId)).limit(1);
+    if (!task) return null;
+    const steps = await this.loadWorkflowStepsForTask(task, run.workflowId);
+    if (steps.length === 0) return null;
+    const collectedText = await this.loadPersistedSessionAssistantText(sessionId);
+    const tracker: ActiveStepTracker = {
+      workflowRunId: run.id,
+      stepRunId: activeStepRun.id,
+      taskId: task.id,
+      stepIndex: activeStepRun.stepIndex,
+      iteration: activeStepRun.iteration,
+      steps,
+      collectedText,
+    };
+    this.activeStepsBySession.set(sessionId, tracker);
+    return tracker;
+  }
+
+  /** Self-heals `running` workflow runs across Cloud restarts and Host disconnects. */
+  async reconcileRunningWorkflows(
+    hostId?: string,
+  ): Promise<{ rehydrated: number; pausedInterrupted: number; advancedSettled: number }> {
+    const runningRuns = await this.db.select().from(workflowRuns).where(eq(workflowRuns.status, 'running'));
+    if (runningRuns.length === 0) return { rehydrated: 0, pausedInterrupted: 0, advancedSettled: 0 };
+
+    let rehydrated = 0;
+    let pausedInterrupted = 0;
+    let advancedSettled = 0;
+
+    const pauseInterruptedRun = async (runId: string, taskId: string, stepIndex: number, stepRunId?: string) => {
+      for (const [sid, tracker] of this.activeStepsBySession.entries()) {
+        if (tracker.workflowRunId === runId) this.activeStepsBySession.delete(sid);
+      }
+      const now = new Date();
+      if (stepRunId) {
+        await this.db.update(stepRuns).set({ status: 'paused', verdict: 'INTERRUPTED', endedAt: now }).where(eq(stepRuns.id, stepRunId));
+      }
+      await this.db.update(workflowRuns).set({ status: 'paused', currentStepIndex: stepIndex }).where(eq(workflowRuns.id, runId));
+      await this.db.update(tasks).set({ status: 'review', updatedAt: now }).where(eq(tasks.id, taskId));
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', {
+          taskId,
+          workflowRunId: runId,
+          workflowStatus: 'paused',
+          status: 'review',
+          pauseReason: '宿主机断连或服务重启导致当前步骤中断，工作流已安全暂停，可一键继续运行',
+        }),
+      );
+      pausedInterrupted += 1;
+    };
+
+    for (const run of runningRuns) {
+      const [task] = await this.db.select().from(tasks).where(eq(tasks.id, run.taskId)).limit(1);
+      if (!task) {
+        await this.db.update(workflowRuns).set({ status: 'cancelled', endedAt: new Date() }).where(eq(workflowRuns.id, run.id));
+        continue;
+      }
+      if (hostId && task.hostId !== hostId) continue;
+
+      const [activeStepRun] = await this.db
+        .select()
+        .from(stepRuns)
+        .where(and(eq(stepRuns.workflowRunId, run.id), eq(stepRuns.status, 'running')))
+        .orderBy(desc(stepRuns.startedAt))
+        .limit(1);
+      if (!activeStepRun || !activeStepRun.sessionId) {
+        await pauseInterruptedRun(run.id, task.id, run.currentStepIndex ?? 0, activeStepRun?.id);
+        continue;
+      }
+
+      const [ses] = await this.db.select().from(sessions).where(eq(sessions.id, activeStepRun.sessionId)).limit(1);
+      if (ses && (ses.status === 'starting' || ses.status === 'running')) {
+        if (!this.activeStepsBySession.has(ses.id) && (await this.rehydrateStepTrackerForSession(ses.id))) rehydrated += 1;
+        continue;
+      }
+
+      if (ses && (ses.status === 'idle' || ses.status === 'completed')) {
+        if (!this.hub.isHostOnline(task.hostId)) continue;
+        const existingTracker = this.activeStepsBySession.get(ses.id);
+        this.activeStepsBySession.delete(ses.id);
+        const steps = existingTracker?.steps ?? (await this.loadWorkflowStepsForTask(task, run.workflowId));
+        if (steps.length > 0) {
+          const collectedText =
+            existingTracker && existingTracker.collectedText.length > 0
+              ? existingTracker.collectedText
+              : await this.loadPersistedSessionAssistantText(ses.id);
+          await this.completeWorkflowStep({
+            workflowRunId: run.id,
+            stepRunId: activeStepRun.id,
+            taskId: task.id,
+            stepIndex: activeStepRun.stepIndex,
+            iteration: activeStepRun.iteration,
+            steps,
+            collectedText,
+          });
+          advancedSettled += 1;
+        }
+        continue;
+      }
+
+      await pauseInterruptedRun(run.id, task.id, activeStepRun.stepIndex, activeStepRun.id);
+    }
+
+    return { rehydrated, pausedInterrupted, advancedSettled };
   }
 
   async seedBuiltins(): Promise<void> {
@@ -1918,6 +2076,13 @@ export class WorkflowEngine {
         p.willRetry !== true &&
         p.will_retry !== true &&
         isQuotaErrorPayload(p));
+    if (
+      env.sessionId &&
+      !this.activeStepsBySession.has(env.sessionId) &&
+      (isQuotaTrigger || env.eventType === 'status')
+    ) {
+      await this.rehydrateStepTrackerForSession(env.sessionId).catch(() => null);
+    }
     if (isQuotaTrigger && env.taskId) {
       const [task] = await this.db.select().from(tasks).where(eq(tasks.id, env.taskId)).limit(1);
       if (task) {

@@ -23,6 +23,7 @@ import {
 } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { McpCallContext, PlanStepItem, SupervisorToolHandler } from '../mcp/server.js';
+import { neutralizeEmbeddedSlashCommands } from '../learning/persona.js';
 import type { PushService } from '../push/service.js';
 import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from '../tasks/service.js';
@@ -116,6 +117,7 @@ export class SupervisorEngine implements SupervisorToolHandler {
     if (!task || !task.parentTaskId) return;
     const [rootTask] = await db.select().from(tasks).where(eq(tasks.id, task.parentTaskId)).limit(1);
     if (!rootTask || !rootTask.teamTemplateId) return;
+    if (!this.deps.hub.isHostOnline(rootTask.hostId)) return;
     if (this.activeWakes.has(rootTask.id)) return;
 
     await this.wakeSupervisor(
@@ -138,6 +140,7 @@ export class SupervisorEngine implements SupervisorToolHandler {
 
     const now = Date.now();
     for (const root of activeTeamRoots) {
+      if (!this.deps.hub.isHostOnline(root.hostId)) continue;
       const evs = await db
         .select({ seq: hostEvents.seq, createdAt: hostEvents.createdAt })
         .from(hostEvents)
@@ -213,7 +216,7 @@ export class SupervisorEngine implements SupervisorToolHandler {
     const lines: string[] = [
       `# 监督者进度摘要 (${rootTask.id})`,
       '',
-      `- **任务目标**: ${rootTask.title}`,
+      `- **任务目标**: ${neutralizeEmbeddedSlashCommands(rootTask.title)}`,
       `- **当前状态**: \`${rootTask.status}\` · 分支 \`${rootTask.branchName ?? rootTask.baseBranch}\``,
       `- **计划进度**: ${completedSteps} / ${totalSteps} 步`,
       `- **共享额度保护 (FR-QUO-07)**: ${sharedQuota.active ? `已激活 (${sharedQuota.reason})` : '正常'}`,
@@ -223,11 +226,11 @@ export class SupervisorEngine implements SupervisorToolHandler {
       ...(steps.length > 0
         ? steps.map(
             (s) =>
-              `- **${String(s.stepNo).padStart(2, '0')} [${s.role}] ${s.title}**: \`${s.status ?? 'pending'}\`` +
+              `- **${String(s.stepNo).padStart(2, '0')} [${s.role}] ${neutralizeEmbeddedSlashCommands(s.title)}**: \`${s.status ?? 'pending'}\`` +
               (s.subtaskId ? ` (subtask: \`${s.subtaskId}\`)` : ''),
           )
         : subtasks.length > 0
-          ? subtasks.map((st) => `- [${st.role ?? 'worker'}] ${st.title} (\`${st.id}\`): \`${st.status}\` via ${st.harness}/${st.model}`)
+          ? subtasks.map((st) => `- [${st.role ?? 'worker'}] ${neutralizeEmbeddedSlashCommands(st.title)} (\`${st.id}\`): \`${st.status}\` via ${st.harness}/${st.model}`)
           : ['- 暂无拆解步骤或子任务']),
       '',
       '## 主机额度概览',
@@ -237,7 +240,7 @@ export class SupervisorEngine implements SupervisorToolHandler {
       '',
       '## 最近监督笔记',
       ...(notes.length > 0
-        ? notes.map((n) => `- **[${n.action}]** ${n.summary}${n.targetRole ? ` (target: ${n.targetRole})` : ''}`)
+        ? notes.map((n) => `- **[${n.action}]** ${neutralizeEmbeddedSlashCommands(n.summary)}${n.targetRole ? ` (target: ${n.targetRole})` : ''}`)
         : ['- 暂无监督记录']),
       '',
       '## 近期关键事件（精简）',
@@ -245,7 +248,7 @@ export class SupervisorEngine implements SupervisorToolHandler {
         ? recentEvents.map((e) => {
             const p = (e.payloadJson ?? {}) as Record<string, unknown>;
             const snippet = typeof p.text === 'string' ? p.text.slice(0, 100) : JSON.stringify(p).slice(0, 100);
-            return `- [${e.eventType}] ${snippet}`;
+            return `- [${e.eventType}] ${neutralizeEmbeddedSlashCommands(snippet)}`;
           })
         : ['- 暂无近期事件']),
       '',
@@ -291,6 +294,15 @@ export class SupervisorEngine implements SupervisorToolHandler {
     const { db } = this.deps;
     const digest = await this.buildProgressDigest(taskId);
     const { rootTask, sharedQuota } = digest;
+
+    if (reason !== 'manual' && !this.deps.hub.isHostOnline(rootTask.hostId)) {
+      return {
+        ok: true,
+        skippedHostOffline: true,
+        sharedQuotaProtection: sharedQuota,
+        progress: { completedSteps: digest.completedSteps, totalSteps: digest.totalSteps },
+      };
+    }
 
     this.lastCheckedSeqByTask.set(taskId, digest.latestEventSeq);
     this.lastWakeAtByTask.set(taskId, Date.now());
@@ -343,8 +355,9 @@ export class SupervisorEngine implements SupervisorToolHandler {
       .orderBy(desc(sessions.startedAt));
     const prevSup = existingSessions.find((s) => s.role === 'supervisor');
 
+    const safeTriggerNote = triggerNote ? neutralizeEmbeddedSlashCommands(triggerNote) : '';
     const prompt =
-      `[SUPERVISOR_WAKE] reason=${reason}${triggerNote ? ` note="${triggerNote}"` : ''}\n` +
+      `[SUPERVISOR_WAKE] reason=${reason}${safeTriggerNote ? ` note="${safeTriggerNote}"` : ''}\n` +
       `你是独立只读监督者（不得修改业务代码）。你可通过已注入的 \`cc_agent\` MCP 工具（\`post_note\` / \`request_changes\` / \`pause_task\` / \`escalate\` / \`approve_milestone\` / \`get_diff\` / \`get_artifact\`；如启用延迟工具发现可先 \`ToolSearch\` 搜索 \`cc_agent\`）记录进度、发出纠偏或上报阻塞。请基于以下精简进度摘要评估进展、风险和是否需要纠偏：\n\n` +
       digest.digestMarkdown;
 

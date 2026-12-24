@@ -2,6 +2,8 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { TaskGoalContract } from '../../../lib/api';
+import { formatWorkflowRunStatusLabel } from '../../workflows/WorkflowPage';
 import { allocateCriterionId, DEFAULT_DRAFT_GOAL_STATE, GoalHudPanel } from './GoalHudPanel';
 
 function setNativeValue(input: HTMLInputElement, value: string) {
@@ -117,6 +119,104 @@ describe('GoalHudPanel acceptance-criteria editor', () => {
       newRowCheckbox.click();
     });
     expect(listItems().map((li) => li.classList.contains('passed'))).toEqual([false, false, true]);
+
+    act(() => root.unmount());
+  });
+
+  it('preserves unsaved dirty edits across live WS taskGoal updates, isolates Escape inside drawer, exposes pause while verifying, and renders honest workflow pause labels', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const parentEscapeSpy = vi.fn();
+    const onGoalAction = vi.fn().mockResolvedValue(undefined);
+    const root = createRoot(container);
+    const initialGoal: TaskGoalContract = {
+      version: 2,
+      status: 'verifying',
+      objective: '初始目标总纲',
+      acceptanceCriteria: [{ id: 'ac-1', title: '既有验收项', passes: false, locked: true }],
+      verifyCommand: 'pnpm typecheck',
+      completionPromise: 'GOAL_COMPLETE',
+      currentIteration: 1,
+      maxIterations: 15,
+      autoRotateContext: true,
+      contextRotatePercent: 75,
+      consecutiveNoProgress: 0,
+      history: [],
+      createdAt: '2026-12-25T00:00:00.000Z',
+      updatedAt: '2026-12-25T00:00:00.000Z',
+    };
+
+    act(() => {
+      root.render(
+        <div onKeyDown={(e) => e.key === 'Escape' && parentEscapeSpy()}>
+          <GoalHudPanel
+            composerMode="task"
+            taskId="t-goal-1"
+            taskGoal={initialGoal}
+            draftGoal={DEFAULT_DRAFT_GOAL_STATE}
+            onChangeDraftGoal={vi.fn()}
+            onGoalAction={onGoalAction}
+          />
+        </div>,
+      );
+    });
+
+    const pauseBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('暂停'))!;
+    expect(pauseBtn).toBeTruthy();
+    await act(async () => {
+      pauseBtn.click();
+    });
+    expect(onGoalAction).toHaveBeenCalledWith({ action: 'pause' });
+
+    act(() => (container.querySelector('button.v3-goal-hud-toggle') as HTMLButtonElement).click());
+    const textarea = container.querySelector('textarea.v3-goal-textarea') as HTMLTextAreaElement;
+    const taSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    act(() => {
+      taSetter.call(textarea, '用户正在编辑的新目标草稿');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const acInput = container.querySelector('input.v3-goal-ac-input') as HTMLInputElement;
+    act(() => setNativeValue(acInput, '本地新增未保存验收项'));
+    act(() => {
+      pressEnter(acInput);
+    });
+
+    act(() => {
+      root.render(
+        <div onKeyDown={(e) => e.key === 'Escape' && parentEscapeSpy()}>
+          <GoalHudPanel
+            composerMode="task"
+            taskId="t-goal-1"
+            taskGoal={{
+              ...initialGoal,
+              status: 'active',
+              currentIteration: 2,
+              acceptanceCriteria: [{ id: 'ac-1', title: '既有验收项', passes: true, evidence: 'exit 0', locked: true }],
+            }}
+            draftGoal={DEFAULT_DRAFT_GOAL_STATE}
+            onChangeDraftGoal={vi.fn()}
+            onGoalAction={onGoalAction}
+          />
+        </div>,
+      );
+    });
+
+    expect(container.querySelector('.v3-goal-hud-drawer')?.getAttribute('data-escape-trap')).toBe('true');
+
+    expect((container.querySelector('textarea.v3-goal-textarea') as HTMLTextAreaElement).value).toBe('用户正在编辑的新目标草稿');
+    const itemsAfterWs = Array.from(container.querySelectorAll('.v3-goal-ac-item'));
+    expect(itemsAfterWs).toHaveLength(2);
+    expect(itemsAfterWs[0]!.classList.contains('passed')).toBe(true);
+    expect(itemsAfterWs[1]!.textContent).toContain('本地新增未保存验收项');
+
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('.v3-goal-hud-drawer')).toBeNull();
+    expect(parentEscapeSpy).not.toHaveBeenCalled();
+
+    expect(formatWorkflowRunStatusLabel({ status: 'paused', steps: [{ status: 'paused', verdict: 'INTERRUPTED' } as never] })).toBe('已暂停（连接中断）');
+    expect(formatWorkflowRunStatusLabel({ status: 'paused', steps: [{ status: 'paused', verdict: 'QUOTA_EXHAUSTED' } as never] })).toBe('已暂停（额度耗尽）');
 
     act(() => root.unmount());
   });

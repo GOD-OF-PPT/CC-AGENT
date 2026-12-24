@@ -1,3 +1,5 @@
+import { neutralizeEmbeddedSlashCommands } from '../learning/persona.js';
+
 export type GoalModeStatus =
   | 'active'
   | 'verifying'
@@ -19,7 +21,9 @@ export type GoalIterationOutcome =
   | 'continued_missing_sentinel'
   | 'continued_unchecked_ac'
   | 'continued_verify_failed'
+  | 'continued_fallback_switch'
   | 'context_rotated'
+  | 'paused_executor_error'
   | 'blocked_thrash'
   | 'blocked_max_iterations'
   | 'completed';
@@ -546,16 +550,17 @@ export function buildGoalContractWireAppendix(
 ): string {
   const passed = goal.acceptanceCriteria.filter((c) => c.passes).length;
   const total = goal.acceptanceCriteria.length;
-  const checklistLines = goal.acceptanceCriteria.map(
-    (c) =>
-      `- [${c.passes ? 'x' : ' '}] \`${c.id}\` ${c.title}${c.evidence ? ` （证据：${c.evidence}）` : ''}`,
-  );
+  const checklistLines = goal.acceptanceCriteria.map((c) => {
+    const safeTitle = neutralizeEmbeddedSlashCommands(c.title);
+    const safeEvidence = c.evidence ? neutralizeEmbeddedSlashCommands(c.evidence) : '';
+    return `- [${c.passes ? 'x' : ' '}] \`${c.id}\` ${safeTitle}${safeEvidence ? ` （证据：${safeEvidence}）` : ''}`;
+  });
 
   const lines: string[] = [
     '',
     '---',
     `[GOAL_MODE_CONTRACT · 第 ${goal.currentIteration}/${goal.maxIterations} 轮 · 验收进度 ${passed}/${total}]`,
-    `目标总纲：${goal.objective.slice(0, 1800)}`,
+    `目标总纲：${neutralizeEmbeddedSlashCommands(goal.objective.slice(0, 1800))}`,
     '',
     '验收标准清单（禁止删除已有项；仅在具备客观验证证据时标记 passes: true）：',
     ...(checklistLines.length > 0 ? checklistLines : ['- [ ] `ac-1` 完成上述全部目标要求']),
@@ -603,7 +608,7 @@ export function buildGoalContinuationPrompts(opts: {
   if (reasonCode === 'verify_failed') {
     const codeLabel = typeof verifyExitCode === 'number' ? `退出码 ${verifyExitCode}` : '执行失败';
     decisionSummary = `硬验证命令「${goal.verifyCommand ?? ''}」未通过（${codeLabel}），已自动打回修复`;
-    const clippedOut = (verifyOutput ?? '').trim().slice(-2400);
+    const clippedOut = neutralizeEmbeddedSlashCommands((verifyOutput ?? '').trim().slice(-2400));
     diagnosis = [
       `你声明目标已完成，但宿主机确定性验证门禁 \`${goal.verifyCommand ?? ''}\` 失败（${codeLabel}），停机已被自动拦截。`,
       clippedOut ? `验证命令输出（尾部截断）：\n\`\`\`\n${clippedOut}\n\`\`\`` : '',
@@ -612,7 +617,7 @@ export function buildGoalContinuationPrompts(opts: {
       .filter(Boolean)
       .join('\n\n');
   } else if (reasonCode === 'unchecked_ac') {
-    const missingList = unchecked.map((c) => `\`${c.id}\`: ${c.title}`).join('；');
+    const missingList = unchecked.map((c) => `\`${c.id}\`: ${neutralizeEmbeddedSlashCommands(c.title)}`).join('；');
     const rejectedNote =
       rejectedEmptyEvidenceIds.length > 0
         ? `（其中 ${rejectedEmptyEvidenceIds.join(', ')} 因缺少客观 evidence 被 Ratchet 门禁驳回）`
@@ -620,7 +625,7 @@ export function buildGoalContinuationPrompts(opts: {
     decisionSummary = `尚有 ${unchecked.length}/${total} 项验收标准未附证据通过${rejectedNote}，已拦截完工并续跑`;
     diagnosis = [
       `你输出了完成标记，但目标契约中仍有 ${unchecked.length} 项验收标准未标记为通过（passes: true）${rejectedNote}：`,
-      unchecked.map((c) => `- [ ] \`${c.id}\`: ${c.title}`).join('\n'),
+      unchecked.map((c) => `- [ ] \`${c.id}\`: ${neutralizeEmbeddedSlashCommands(c.title)}`).join('\n'),
       '请逐项完成剩余工作并运行真实验证，通过 `update_goal_progress` 或更新 `.agents/task/goal.json` 为每项补充具体 `evidence` 后，再重新输出完成标记。',
     ].join('\n\n');
     if (!missingList && rejectedEmptyEvidenceIds.length > 0) {
@@ -631,7 +636,7 @@ export function buildGoalContinuationPrompts(opts: {
     diagnosis = [
       `上一轮在未输出完成标记的情况下提前结束回合（当前验收进度 ${passed}/${total}）。`,
       unchecked.length > 0
-        ? `请立即继续推进以下未完成验收项：\n${unchecked.map((c) => `- [ ] \`${c.id}\`: ${c.title}`).join('\n')}`
+        ? `请立即继续推进以下未完成验收项：\n${unchecked.map((c) => `- [ ] \`${c.id}\`: ${neutralizeEmbeddedSlashCommands(c.title)}`).join('\n')}`
         : '请核验全部交付物、运行测试/构建确认无遗漏，并通过工具确认所有证据完整后再输出完成标记。',
     ].join('\n\n');
   }
